@@ -84,7 +84,11 @@ from omnigent.host.frames import (
 )
 from omnigent.inner.native_attachments import parse_data_uri
 from omnigent.mcp_selection import mcp_selection_revision, selected_mcp_spec
-from omnigent.native.input_diagnostics import input_attributes
+from omnigent.native.input_diagnostics import (
+    input_attributes,
+    log_native_input_timing,
+    native_input_timing_start,
+)
 from omnigent.native_subagent_snapshot import parse_native_subagent_snapshot
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
@@ -1881,8 +1885,13 @@ def register_events_routes(
         """
         from omnigent.server.subtree_cancel import strip_http_cancel_stamp
 
-        user_id = _get_user_id(request, auth_provider)
         events = body if isinstance(body, list) else [body]
+        timing_started_ns = (
+            native_input_timing_start()
+            if any(event.type == "message" for event in events)
+            else None
+        )
+        user_id = _get_user_id(request, auth_provider)
         for event in events:
             event.data.pop("_input_approval_wait_seconds", None)
             strip_http_cancel_stamp(event.data)
@@ -1939,6 +1948,7 @@ def register_events_routes(
                                     in_flight=in_flight
                                     if event.type in _IN_FLIGHT_EVENT_TYPES
                                     else None,
+                                    timing_started_ns=timing_started_ns,
                                 )
                                 acks.append(ack)
                                 touched = touched or _event_touches_recent(event, ack)
@@ -1966,6 +1976,7 @@ def register_events_routes(
                     session_id,
                     body,
                     in_flight=in_flight if body.type in _IN_FLIGHT_EVENT_TYPES else None,
+                    timing_started_ns=timing_started_ns,
                 )
             except SteerRefusedError as exc:
                 from fastapi.responses import JSONResponse
@@ -2311,6 +2322,7 @@ def register_events_routes(
         acting_user_id: Any = _ACTING_USER_ID_UNSET,
         require_init_success: bool = False,
         trusted_peer: bool = False,
+        timing_started_ns: int | None = None,
     ) -> dict[str, bool | str | None]:
         """
         Submit a session event (input message, tool output,
@@ -2409,6 +2421,7 @@ def register_events_routes(
             control and internal transient events.
         :raises OmnigentError: 404 if no session exists.
         """
+        input_timing: Callable[[str], None] | None = None
         successor_id = await _subagent_wake_successor(request, session_id, body)
         if successor_id is None:
             return {"queued": False}
@@ -2766,6 +2779,7 @@ def register_events_routes(
                     acting_user_id=acting_user_id,
                     require_init_success=require_init_success,
                     trusted_peer=trusted_peer or peer_message,
+                    timing_started_ns=timing_started_ns,
                 )
                 return {**ack, "redirected_to": ack.get("redirected_to") or target_id}
         native_shell_authorized = False
@@ -2780,6 +2794,16 @@ def register_events_routes(
             )
             native_shell_authorized = True
         if body.type == "message" and _is_native_terminal_session(conv):
+            if timing_started_ns is not None:
+                input_timing = partial(
+                    log_native_input_timing,
+                    _logger,
+                    "native_first_input_dispatch",
+                    session_id,
+                    body.data.get("stable_id"),
+                    timing_started_ns,
+                )
+                input_timing("authorized_ingress")
             _logger.info(
                 "Native input received before runner initialization",
                 extra=debug_event(
@@ -6610,6 +6634,8 @@ def register_events_routes(
                         else None
                     ),
                 )
+        if input_timing is not None:
+            input_timing("runner_resolved")
         # A flipped collaboration or terminal-tools setting re-sends the
         # session-init envelope before this forward.
         if not _runner_needs_session_init and body.type in ("message", _SLASH_COMMAND_TYPE):
@@ -6635,6 +6661,8 @@ def register_events_routes(
             # Idle reconnects defer initialization until the next interaction.
             # The initializer coalesces completed handshakes for this generation.
             # Input is already persisted; only this forward should start its turn.
+            if input_timing is not None:
+                input_timing("runner_init_started")
             native_terminal_ready = await _ensure_runner_session_initialized(
                 session_id,
                 conv,
@@ -6645,6 +6673,8 @@ def register_events_routes(
                 require_success=require_init_success,
                 trigger="web_message",
             )
+            if input_timing is not None:
+                input_timing("runner_init_finished")
         # A legacy receiver cannot enforce the final execution fence.
         if (active_retry_dispatch() is not None or active_final_dispatch() is not None) and (
             runner_router is None
@@ -6654,6 +6684,8 @@ def register_events_routes(
             )
         ):
             raise RetryDispatchRefused("runner_admission_unsupported")
+        if input_timing is not None:
+            input_timing("relay_check_started")
         await _ensure_runner_relay_ready(
             session_id,
             conv.runner_id,
@@ -6661,6 +6693,8 @@ def register_events_routes(
             conversation_store,
             conversation=conv,
         )
+        if input_timing is not None:
+            input_timing("relay_check_finished")
         _agent = agent_store.get(conv.agent_id) if conv.agent_id else None
         # Determine whether the agent has MCP servers so the runner's
         # proxy_stream handler knows to initialise ProxyMcpManager.
@@ -6820,6 +6854,7 @@ def register_events_routes(
             host_registry=getattr(request.app.state, "host_registry", None),
             startup_input=request if isinstance(request, StartupInputContext) else None,
             allow_terminals=turn_allow_terminals,
+            input_timing=input_timing,
         )
         if not dispatch.forwarded and (
             comment_ids
@@ -6873,6 +6908,7 @@ def register_events_routes(
         acting_user_id: Any = _ACTING_USER_ID_UNSET,
         require_init_success: bool = False,
         trusted_peer: bool = False,
+        timing_started_ns: int | None = None,
     ) -> dict[str, bool | str | None]:
         service = getattr(request.app.state, "subagent_retry_admission", None)
         control_id = None
@@ -6911,6 +6947,7 @@ def register_events_routes(
                         acting_user_id=acting_user_id,
                         require_init_success=require_init_success,
                         trusted_peer=trusted_peer,
+                        timing_started_ns=timing_started_ns,
                     )
             except asyncio.CancelledError:
                 # An interrupted waiter cannot prove an in-flight control failed.

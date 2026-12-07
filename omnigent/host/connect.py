@@ -839,6 +839,7 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # Process logging controls. These are diagnostics knobs, not secrets.
         "OMNIGENT_LOG_LEVEL",
         "OMNIGENT_LOG_TO_STDERR",
+        "OMNIGENT_NATIVE_INPUT_TIMING",
         LOG_TTY_FD_ENV_VAR,
         # Debug-log sink config. A secret-provider command is preferred because
         # the uploader invokes it asynchronously and keeps its output in memory.

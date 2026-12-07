@@ -19654,6 +19654,37 @@ async def test_native_permission_control_relay_keeps_session_callback(tmp_path, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/policies/evaluate", "/hook/claude/evaluate-policy"])
+async def test_prompt_policy_timing_joins_relay_request_without_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, path: str
+) -> None:
+    monkeypatch.setenv("OMNIGENT_NATIVE_INPUT_TIMING", "1")
+    caplog.set_level(logging.INFO, logger="omnigent.harnesses.claude_native.bridge")
+    policy = _ScriptedPolicyClient({"result": "POLICY_ACTION_ALLOW"})
+    relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, policy)
+    try:
+        await asyncio.to_thread(
+            _relay_request_raw,
+            bridge_dir,
+            path,
+            {
+                "hook_event_name": "UserPromptSubmit",
+                "prompt": "unlogged prompt fixture",
+                "event": {"type": "PHASE_REQUEST"},
+                "_omnigent_elicitation_id": "elicit_evaluate_" + "b" * 32,
+            },
+        )
+    finally:
+        relay.close()
+    [body] = policy.bodies
+    request_id = body["_omnigent_elicitation_id"]
+    [trace] = [m for m in caplog.messages if m.startswith("native_prompt_policy ")]
+    assert f"stage=relay_finished session_id=conv_hook_eval correlation_id={request_id}" in trace
+    assert trace.endswith("status_code=200")
+    assert "unlogged prompt fixture" not in trace
+
+
+@pytest.mark.asyncio
 async def test_relay_tool_update_preserves_cached_policy_endpoint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
