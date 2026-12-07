@@ -6833,6 +6833,7 @@ async def _auto_create_codex_terminal(
         write_bridge_startup_timeout,
         write_bridge_state,
     )
+    from omnigent.harnesses.codex_native.launch_args import with_codex_config_override
     from omnigent.inner.codex_executor import codex_extended_catalog_env
 
     launch_config = await _codex_native_launch_config(
@@ -6850,8 +6851,6 @@ async def _auto_create_codex_terminal(
         await fetch_official_rules(server_client, session_id, "codex-native")
     )
     if auto_review_override is not None:
-        from omnigent.harnesses.codex_native.launch_args import with_codex_config_override
-
         launch_config = dataclasses.replace(
             launch_config,
             terminal_launch_args=with_codex_config_override(
