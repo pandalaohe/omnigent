@@ -2511,6 +2511,8 @@ def register_events_routes(
             )
             if workflow_answer:
                 body.data["workflow_answer"] = True
+                if service is not None:
+                    receipt = await asyncio.to_thread(service.journal.get_input, stable_input)
             if service is not None and (conv.parent_conversation_id or workflow_answer):
                 body.data["_input_admission_required"] = True
             raw_content = body.data.get("content")
