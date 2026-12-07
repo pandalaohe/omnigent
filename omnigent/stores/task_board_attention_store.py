@@ -119,6 +119,7 @@ class AttentionStore:
 
     def events(self, owner: str, ref: str) -> list[dict[str, Any]]:
         ref = self.resolve_ref(owner, ref)
+        internal_kinds = ("done_unticked", "stall_nudge")
 
         def read(session: Session) -> list[dict[str, Any]]:
             rows = session.scalars(
@@ -126,6 +127,7 @@ class AttentionStore:
                 .where(
                     *self.board._scope(SqlTaskBoardAttentionEvent, owner),
                     SqlTaskBoardAttentionEvent.ref == ref,
+                    SqlTaskBoardAttentionEvent.kind.not_in(internal_kinds),
                 )
                 .order_by(SqlTaskBoardAttentionEvent.time, SqlTaskBoardAttentionEvent.event_id)
             )

@@ -3711,7 +3711,6 @@ def create_app(
             if attention_hub_enabled(resolved_server_config):
                 from omnigent.server.attention.hub import AttentionHub
                 from omnigent.server.attention.reminders import ReminderStore
-                from omnigent.server.routes._sessions.orchestration import configure_attention_hub
                 from omnigent.server.routes.attention_schedule import add_attention_schedule_routes
 
                 attention_hub = AttentionHub(conversation_store.storage_location)
@@ -3720,14 +3719,9 @@ def create_app(
                 )
                 app.state.attention_hub = attention_hub
                 app.state.attention_reminders = attention_reminders
-                configure_attention_hub(conversation_store, attention_hub)
                 add_attention_schedule_routes(
                     attention_router, attention_hub, attention_reminders, auth_provider
                 )
-            else:
-                from omnigent.server.routes._sessions.orchestration import configure_attention_hub
-
-                configure_attention_hub(conversation_store, None)
 
             if isinstance(conversation_store, SqlAlchemyConversationStore):
                 _hub_reminders = attention_reminders

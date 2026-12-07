@@ -121,8 +121,8 @@ def evaluate_condition(
         if not _is_owned_live_session(owner, conv, conversation_store, permission_store):
             return False, None
         assert conv is not None
-        # Evaluate strictly against persisted DB live_status, never per-replica cache.
-        if conv.live_status not in {None, "idle"}:
+        # Evaluate strictly against explicit persisted DB live_status == "idle".
+        if conv.live_status != "idle":
             return False, None
         if conv.background_work_running or conv.pending_elicitation_count:
             return False, None
@@ -350,7 +350,8 @@ async def evaluate_tick_conditions(
     target_host_key: Callable[[int, str], str],
     now: float,
     all_workspaces: bool = True,
-) -> int:
+    session_idle_cursor: str | None = None,
+) -> tuple[int, str | None]:
     """Evaluate interval-polled conditions and non-interval ``session_idle`` conditions on tick."""
     att_store = (
         AttentionStore("", board=task_board_store) if task_board_store is not None else None
@@ -426,8 +427,10 @@ async def evaluate_tick_conditions(
             break
 
     # 2. Non-interval session_idle conditions ({condition: {kind: session_idle, ...}}).
+    # Rotate the keyset cursor across ticks so busy/repeat rows cannot starve later IDs.
     owned_idle = 0
-    after_id: str | None = None
+    after_id: str | None = session_idle_cursor
+    next_idle_cursor: str | None = None
     while owned_idle < _MAX_OWNED_PER_TICK:
         idle_rems = await asyncio.to_thread(
             reminders.list_active_session_idle_conditions,
@@ -436,6 +439,7 @@ async def evaluate_tick_conditions(
             after_id=after_id,
         )
         if not idle_rems:
+            next_idle_cursor = None
             break
         after_id = idle_rems[-1].id
         key_by_id = await asyncio.to_thread(
@@ -443,6 +447,7 @@ async def evaluate_tick_conditions(
             idle_rems,
         )
         owned = set(await owned_hosts(sorted(set(key_by_id.values()))))
+        budget_exhausted = False
         for rem in idle_rems:
             if key_by_id[rem.id] not in owned:
                 continue
@@ -496,8 +501,13 @@ async def evaluate_tick_conditions(
                 fired += 1
             owned_idle += 1
             if owned_idle >= _MAX_OWNED_PER_TICK:
+                next_idle_cursor = rem.id
+                budget_exhausted = True
                 break
+        if budget_exhausted:
+            break
         if len(idle_rems) < _SCAN_PAGE_SIZE:
+            next_idle_cursor = None
             break
 
-    return fired
+    return fired, next_idle_cursor

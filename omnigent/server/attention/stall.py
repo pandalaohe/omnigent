@@ -16,7 +16,11 @@ from omnigent.db.db_models import (
     current_workspace_id,
     workspace_scope,
 )
-from omnigent.server.attention.hub import MAX_DELIVERY_TEXT_LEN, AttentionHub
+from omnigent.server.attention.hub import (
+    MAX_DELIVERY_TEXT_LEN,
+    AttentionHub,
+    bounded_dedupe_key,
+)
 from omnigent.server.attention.star import follow_successor
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.task_board.models import OPEN_PROGRESS, utc_timestamp
@@ -159,56 +163,66 @@ def evaluate_done_unticked_for_items(
         if not isinstance(source, str) or not isinstance(uid, str):
             continue
         ref = f"{source}/{uid}"
-        dedupe_key = f"done_unticked:{ref}"
-        if hub.get_by_dedupe_key(owner, dedupe_key) is not None:
-            continue
-        att = att_store.get(owner, ref)
-        if att.get("star") == -1:
-            continue
-        unticked = [line for line in (att.get("checklist") or []) if not line.get("done")]
-        if not unticked:
-            continue
-        events = att_store.events(owner, ref)
-        if any(ev.get("kind") == "close_reason" for ev in events):
-            continue
-        project_id = _item_project_id(
-            owner,
-            item,
-            conversation_store=conversation_store,
-            permission_store=permission_store,
-        )
-        settings = _project_attention_settings(project_store, owner, project_id)
-        if not settings.done_unticked_nudge:
-            continue
-        target_sid = _resolve_owner_or_worker_session(
-            owner,
-            item,
-            conversation_store=conversation_store,
-            permission_store=permission_store,
-        )
-        if target_sid is None:
-            continue
-        title = str(item.get("title") or ref).strip()
-        text = (
-            f"Task {ref} ({title}) is completed with {len(unticked)} unticked checklist "
-            f"item(s) and no close reason. Verify remaining items or record a reason."
-        )
-        if len(text) > MAX_DELIVERY_TEXT_LEN:
-            text = text[: MAX_DELIVERY_TEXT_LEN - 1] + "…"
-        hub.enqueue(
-            owner,
-            f"session:{target_sid}",
-            "done_unticked",
-            text,
-            ref=ref,
-            urgency="normal",
-            mode="wake",
-            dedupe_key=dedupe_key,
-            created_actor="system",
-            window_minutes=window_minutes,
-            now=ts,
-        )
-        enqueued += 1
+        try:
+            dedupe_key = bounded_dedupe_key("done_unticked", ref)
+            durable = hub.list_durable_events(owner, ref, kind="done_unticked")
+            if (
+                "done_unticked:once" in durable
+                or hub.get_by_dedupe_key(owner, dedupe_key) is not None
+            ):
+                continue
+            att = att_store.get(owner, ref)
+            if att.get("star") == -1:
+                continue
+            unticked = [line for line in (att.get("checklist") or []) if not line.get("done")]
+            if not unticked:
+                continue
+            events = att_store.events(owner, ref)
+            if any(ev.get("kind") == "close_reason" for ev in events):
+                continue
+            project_id = _item_project_id(
+                owner,
+                item,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+            )
+            settings = _project_attention_settings(project_store, owner, project_id)
+            if not settings.done_unticked_nudge:
+                continue
+            target_sid = _resolve_owner_or_worker_session(
+                owner,
+                item,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+            )
+            if target_sid is None:
+                continue
+            title = str(item.get("title") or ref).strip()
+            text = (
+                f"Task {ref} ({title}) is completed with {len(unticked)} unticked checklist "
+                f"item(s) and no close reason. Verify remaining items or record a reason."
+            )
+            if len(text) > MAX_DELIVERY_TEXT_LEN:
+                text = text[: MAX_DELIVERY_TEXT_LEN - 1] + "…"
+            _, inserted = hub.enqueue_with_durable_event(
+                owner,
+                f"session:{target_sid}",
+                "done_unticked",
+                text,
+                ref=ref,
+                event_id="done_unticked:once",
+                event_kind="done_unticked",
+                urgency="normal",
+                mode="wake",
+                dedupe_key=dedupe_key,
+                created_actor="system",
+                window_minutes=window_minutes,
+                now=ts,
+            )
+            if inserted:
+                enqueued += 1
+        except Exception:
+            _logger.warning("Could not evaluate done_unticked for %s", ref, exc_info=True)
     return enqueued
 
 
@@ -259,78 +273,90 @@ def evaluate_stalls_for_owner(
         ):
             continue
         ref = f"{item['omnigent.ai:source']}/{item['uid']}"
-        att = att_store.get(owner, ref)
-        if att.get("star") == -1:
-            continue
-        snooze_until = att.get("snooze_until")
-        if isinstance(snooze_until, (int, float)) and snooze_until > ts:
-            continue
-        project_id = _item_project_id(
-            owner,
-            item,
-            conversation_store=conversation_store,
-            permission_store=permission_store,
-        )
-        settings = _project_attention_settings(project_store, owner, project_id)
-        if settings.stall_after_minutes <= 0 or settings.max_nudges <= 0:
-            continue
-        interval = settings.stall_after_minutes * 60.0
-        item_updated = utc_timestamp(item["updated"]) if item.get("updated") else 0.0
-        last_activity = max(item_updated, float(conv.updated_at or 0))
-        elapsed = ts - last_activity
-        expected = AttentionStore.effective_expected_by(att, dict(item), settings.model_dump())
-        overdue = expected is not None and ts >= expected
-        if elapsed < interval and not overdue:
-            continue
-
-        # Find the next unissued nudge number in 1..max_nudges.
-        next_nudge: int | None = None
-        prev_created_at: float | None = None
-        for n in range(1, settings.max_nudges + 1):
-            existing = hub.get_by_dedupe_key(owner, f"stall:{ref}:{n}")
-            if existing is None:
-                next_nudge = n
-                break
-            prev_created_at = existing.created_at
-        if next_nudge is None:
-            continue
-        if next_nudge >= 2:
-            # Subsequent nudges require >= n * interval idle (or interval after overdue/prev).
-            by_elapsed = elapsed >= next_nudge * interval
-            by_overdue = (
-                overdue
-                and expected is not None
-                and ts >= expected + (next_nudge - 1) * interval
-                and (prev_created_at is None or ts - prev_created_at >= interval)
+        try:
+            att = att_store.get(owner, ref)
+            if att.get("star") == -1:
+                continue
+            snooze_until = att.get("snooze_until")
+            if isinstance(snooze_until, (int, float)) and snooze_until > ts:
+                continue
+            project_id = _item_project_id(
+                owner,
+                item,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
             )
-            if not (by_elapsed or by_overdue):
+            settings = _project_attention_settings(project_store, owner, project_id)
+            if settings.stall_after_minutes <= 0 or settings.max_nudges <= 0:
+                continue
+            interval = settings.stall_after_minutes * 60.0
+            item_updated = utc_timestamp(item["updated"]) if item.get("updated") else 0.0
+            last_activity = max(item_updated, float(conv.updated_at or 0))
+            elapsed = ts - last_activity
+            expected = AttentionStore.effective_expected_by(att, dict(item), settings.model_dump())
+            overdue = expected is not None and ts >= expected
+            if elapsed < interval and not overdue:
                 continue
 
-        title = str(item.get("title") or ref).strip()
-        idle_minutes = max(0, int(elapsed // 60))
-        reason_part = (
-            "past expected-by" if overdue and elapsed < interval else f"idle {idle_minutes}m"
-        )
-        text = (
-            f"Stall nudge {next_nudge}/{settings.max_nudges} for {ref} ({title}): "
-            f"{reason_part}. Update progress or note what is blocking."
-        )
-        if len(text) > MAX_DELIVERY_TEXT_LEN:
-            text = text[: MAX_DELIVERY_TEXT_LEN - 1] + "…"
-        hub.enqueue(
-            owner,
-            f"session:{live_sid}",
-            "stall",
-            text,
-            ref=ref,
-            urgency="normal",
-            mode="wake",
-            dedupe_key=f"stall:{ref}:{next_nudge}",
-            created_actor="system",
-            window_minutes=window_minutes,
-            now=ts,
-        )
-        enqueued += 1
+            # Find next unissued nudge in 1..max_nudges using durable ledger + deliveries.
+            durable = hub.list_durable_events(owner, ref, kind="stall_nudge")
+            next_nudge: int | None = None
+            prev_created_at: float | None = None
+            for n in range(1, settings.max_nudges + 1):
+                marker = durable.get(f"stall:{n}")
+                if marker is not None:
+                    prev_created_at = marker[0]
+                    continue
+                existing = hub.get_by_dedupe_key(owner, bounded_dedupe_key("stall", ref, str(n)))
+                if existing is None:
+                    next_nudge = n
+                    break
+                prev_created_at = existing.created_at
+            if next_nudge is None:
+                continue
+            if next_nudge >= 2:
+                # Subsequent nudges require >= n * interval idle (or interval after overdue/prev).
+                by_elapsed = elapsed >= next_nudge * interval
+                by_overdue = (
+                    overdue
+                    and expected is not None
+                    and ts >= expected + (next_nudge - 1) * interval
+                    and (prev_created_at is None or ts - prev_created_at >= interval)
+                )
+                if not (by_elapsed or by_overdue):
+                    continue
+
+            title = str(item.get("title") or ref).strip()
+            idle_minutes = max(0, int(elapsed // 60))
+            reason_part = (
+                "past expected-by" if overdue and elapsed < interval else f"idle {idle_minutes}m"
+            )
+            text = (
+                f"Stall nudge {next_nudge}/{settings.max_nudges} for {ref} ({title}): "
+                f"{reason_part}. Update progress or note what is blocking."
+            )
+            if len(text) > MAX_DELIVERY_TEXT_LEN:
+                text = text[: MAX_DELIVERY_TEXT_LEN - 1] + "…"
+            _, inserted = hub.enqueue_with_durable_event(
+                owner,
+                f"session:{live_sid}",
+                "stall",
+                text,
+                ref=ref,
+                event_id=f"stall:{next_nudge}",
+                event_kind="stall_nudge",
+                event_payload={"nudge": next_nudge},
+                urgency="normal",
+                mode="wake",
+                dedupe_key=bounded_dedupe_key("stall", ref, str(next_nudge)),
+                created_actor="system",
+                window_minutes=window_minutes,
+                now=ts,
+            )
+            if inserted:
+                enqueued += 1
+        except Exception:
+            _logger.warning("Could not evaluate stall nudge for %s", ref, exc_info=True)
     return enqueued
 
 

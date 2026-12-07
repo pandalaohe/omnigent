@@ -402,6 +402,59 @@ class ReminderStore:
         )
         return len(active_ids) >= MAX_ACTIVE_REMINDERS_PER_OWNER
 
+    def create_in_session(
+        self,
+        session: Session,
+        owner: str,
+        actor: str,
+        *,
+        target: str,
+        text: str,
+        when: Mapping[str, Any],
+        ref: str | None = None,
+        initial_next_due_at: float | None = None,
+        now: float | None = None,
+    ) -> Reminder:
+        """Validate, check per-owner cap, and insert a reminder inside an open transaction."""
+        validate_target(target)
+        if not isinstance(text, str) or not text.strip() or len(text) > MAX_DELIVERY_TEXT_LEN:
+            raise ReportError(
+                "bad_value", "text", f"Reminder text must be 1–{MAX_DELIVERY_TEXT_LEN} characters"
+            )
+        if ref is not None:
+            parse_ref(ref)
+        ts = time.time() if now is None else float(now)
+        normalized_when, cond_kind, cond_ref, next_due = validate_when(when, now=ts, created_at=ts)
+        if initial_next_due_at is not None and next_due is not None:
+            next_due = float(initial_next_due_at)
+        workspace_id = current_workspace_id()
+        if self._active_cap_reached(session, workspace_id, owner):
+            raise ReportError(
+                "limit_exceeded",
+                "reminders",
+                f"At most {MAX_ACTIVE_REMINDERS_PER_OWNER} active reminders per owner",
+                status=409,
+            )
+        row = SqlAttentionReminder(
+            workspace_id=workspace_id,
+            id=f"r-{uuid.uuid4().hex}",
+            owner_id=owner,
+            target=target,
+            ref=ref,
+            text=text,
+            when=normalized_when,
+            condition_kind=cond_kind,
+            condition_ref=cond_ref,
+            next_due_at=next_due,
+            active=True,
+            created_actor=actor,
+            created_at=ts,
+            updated_at=ts,
+        )
+        session.add(row)
+        session.flush()
+        return _to_reminder(row)
+
     def create(
         self,
         owner: str,
@@ -411,6 +464,7 @@ class ReminderStore:
         text: str,
         when: Mapping[str, Any],
         ref: str | None = None,
+        initial_next_due_at: float | None = None,
         now: float | None = None,
     ) -> Reminder:
         validate_target(target)
@@ -421,36 +475,20 @@ class ReminderStore:
         if ref is not None:
             parse_ref(ref)
         ts = time.time() if now is None else float(now)
-        normalized_when, cond_kind, cond_ref, next_due = validate_when(when, now=ts, created_at=ts)
-        workspace_id = current_workspace_id()
+        validate_when(when, now=ts, created_at=ts)
 
         def write(session: Session) -> Reminder:
-            if self._active_cap_reached(session, workspace_id, owner):
-                raise ReportError(
-                    "limit_exceeded",
-                    "reminders",
-                    f"At most {MAX_ACTIVE_REMINDERS_PER_OWNER} active reminders per owner",
-                    status=409,
-                )
-            row = SqlAttentionReminder(
-                workspace_id=workspace_id,
-                id=f"r-{uuid.uuid4().hex}",
-                owner_id=owner,
+            return self.create_in_session(
+                session,
+                owner,
+                actor,
                 target=target,
-                ref=ref,
                 text=text,
-                when=normalized_when,
-                condition_kind=cond_kind,
-                condition_ref=cond_ref,
-                next_due_at=next_due,
-                active=True,
-                created_actor=actor,
-                created_at=ts,
-                updated_at=ts,
+                when=when,
+                ref=ref,
+                initial_next_due_at=initial_next_due_at,
+                now=ts,
             )
-            session.add(row)
-            session.flush()
-            return _to_reminder(row)
 
         return run_write_transaction(self._writes, "attention_reminder_create", write)
 

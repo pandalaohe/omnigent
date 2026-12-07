@@ -7,7 +7,12 @@ from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
 from omnigent.entities import Conversation
-from omnigent.server.attention.hub import MAX_DELIVERY_TEXT_LEN, AttentionHub, Delivery
+from omnigent.server.attention.hub import (
+    MAX_DELIVERY_TEXT_LEN,
+    AttentionHub,
+    Delivery,
+    bounded_dedupe_key,
+)
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.routes.sessions.routes_peer import (
     effective_owner_id,
@@ -17,7 +22,7 @@ from omnigent.server.task_board.models import OPEN_PROGRESS
 from omnigent.server.task_board.references import ItemRef, parse_ref
 from omnigent.server.task_board.settings import ProjectAttentionSettings
 from omnigent.stores import ConversationStore
-from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY
+from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY, SUCCEEDED_BY_LABEL_KEY
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.task_board_attention_store import AttentionStore
@@ -222,7 +227,7 @@ def notify_star_change(
         ref=ref,
         urgency="normal",
         mode="wake",
-        dedupe_key=f"star:{ref}:{event_id}",
+        dedupe_key=bounded_dedupe_key("star", ref, event_id),
         created_actor=actor,
         window_minutes=window_minutes,
         now=now,
@@ -341,6 +346,47 @@ def maybe_enqueue_star_list_for_app(
         return None
 
 
+def _coordinator_chain_archived_by_batch(
+    conversation_store: ConversationStore,
+    coord_id: str,
+    archived_ids: set[str],
+    *,
+    owner: str,
+    permission_store: PermissionStore | None = None,
+) -> bool:
+    """Return True when coord_id's owned successor chain ends archived and intersects batch."""
+    cur_id: str | None = coord_id
+    visited: list[str] = []
+    visited_set: set[str] = set()
+    end_conv: Conversation | None = None
+    while cur_id and cur_id not in visited_set and len(visited) < 32:
+        visited.append(cur_id)
+        visited_set.add(cur_id)
+        conv = conversation_store.get_conversation(cur_id)
+        if conv is None:
+            return False
+        end_conv = conv
+        nxt = (conv.labels or {}).get(SUCCEEDED_BY_LABEL_KEY)
+        if isinstance(nxt, str) and nxt and nxt not in visited_set:
+            cur_id = nxt
+            continue
+        break
+    if end_conv is None or not (visited_set & archived_ids):
+        return False
+    if permission_store is not None:
+        actual = effective_owner_id(end_conv, conversation_store, permission_store)
+        if actual is None:
+            if owner != RESERVED_USER_LOCAL:
+                return False
+        elif actual != owner:
+            return False
+    return bool(
+        end_conv.archived
+        or end_conv.archived_at is not None
+        or is_session_closed(end_conv.labels, end_conv.title)
+    )
+
+
 def clear_archived_coordinators(
     archived_session_ids: Iterable[str],
     *,
@@ -352,9 +398,13 @@ def clear_archived_coordinators(
     """Clear ``coordinator_session_id`` on projects whose coordinator chain ended archived."""
     if project_store is None:
         return []
+    archived_list = [str(sid) for sid in archived_session_ids if sid]
+    archived_set = set(archived_list)
+    if not archived_set:
+        return []
     cleared: list[str] = []
     checked_projects: set[str] = set()
-    for sid in archived_session_ids:
+    for sid in archived_list:
         conv = conversation_store.get_conversation(sid)
         if conv is None or not conv.project_id or conv.project_id in checked_projects:
             continue
@@ -371,14 +421,12 @@ def clear_archived_coordinators(
         coord_id = ProjectAttentionSettings.model_validate(raw_att).coordinator_session_id
         if not coord_id:
             continue
-        if (
-            follow_successor(
-                conversation_store,
-                coord_id,
-                owner=owner,
-                permission_store=permission_store,
-            )
-            is not None
+        if not _coordinator_chain_archived_by_batch(
+            conversation_store,
+            coord_id,
+            archived_set,
+            owner=owner,
+            permission_store=permission_store,
         ):
             continue
 
@@ -392,14 +440,12 @@ def clear_archived_coordinators(
             current_settings = ProjectAttentionSettings.model_validate(current_raw).model_dump()
             if current_settings["coordinator_session_id"] != expected_coord:
                 return config
-            if (
-                follow_successor(
-                    conversation_store,
-                    expected_coord,
-                    owner=expected_owner,
-                    permission_store=permission_store,
-                )
-                is not None
+            if not _coordinator_chain_archived_by_batch(
+                conversation_store,
+                expected_coord,
+                archived_set,
+                owner=expected_owner,
+                permission_store=permission_store,
             ):
                 return config
             updated_att = {**current_settings, "coordinator_session_id": None}

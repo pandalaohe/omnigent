@@ -12731,25 +12731,31 @@ async def _forward_event_to_runner(
     if taken_notes is not None:
         runner_body["content"] = shell_notes.prepend(runner_body["content"], taken_notes.prefix)
     resolved_attention_hub = _resolve_attention_hub(conversation_store, attention_hub)
-    claimed_ride_along = (
-        await asyncio.to_thread(
-            attention_ride_along.claim_for_session, resolved_attention_hub, session_id
-        )
-        if resolved_attention_hub is not None
+    ride_along_should_claim = (
+        resolved_attention_hub is not None
         and not sdk_peer
         and not approval_notice
+        and isinstance(runner_body.get("content"), list)
         and attention_ride_along.eligible(
             body.type, body.data, conv.labels, workflow_run_id=body.workflow_run_id
         )
-        else None
     )
-    if claimed_ride_along is not None and isinstance(runner_body.get("content"), list):
-        runner_body["content"] = attention_ride_along.append_block(
-            runner_body["content"], claimed_ride_along.block
-        )
+    ride_along_claim_task: asyncio.Task[Any] | None = None
+    claimed_ride_along: Any | None = None
     shell_forwarded = False
     ride_along_forwarded = False
     try:
+        if ride_along_should_claim:
+            ride_along_claim_task = asyncio.create_task(
+                asyncio.to_thread(
+                    attention_ride_along.claim_for_session, resolved_attention_hub, session_id
+                )
+            )
+            claimed_ride_along = await ride_along_claim_task
+            if claimed_ride_along is not None:
+                runner_body["content"] = attention_ride_along.append_block(
+                    runner_body["content"], claimed_ride_along.block
+                )
         if startup_context is not None:
             startup_context.forward_started = True
         if runner_body.get("input_admission_required") is True:
@@ -13024,13 +13030,12 @@ async def _forward_event_to_runner(
             shell_notes.restore(session_id, taken_notes)
         elif taken_notes is not None:
             shell_notes.release(session_id, taken_notes)
-        if claimed_ride_along is not None:
-            await asyncio.to_thread(
-                attention_ride_along.finalize_claim,
-                resolved_attention_hub,
-                claimed_ride_along,
-                forwarded=ride_along_forwarded,
-            )
+        await _finalize_ride_along_safe(
+            resolved_attention_hub,
+            ride_along_claim_task,
+            claimed_ride_along,
+            forwarded=ride_along_forwarded,
+        )
 
     if shell_forwarded:
         _schedule_sdk_launched_model_record(
@@ -13942,24 +13947,32 @@ async def _dispatch_session_event_to_runner_impl(
             resolved_attention_hub is not None
             and pane_harness in attention_ride_along.RIDE_ALONG_NATIVE_HARNESSES
         )
-        claimed_ride_along = (
-            await asyncio.to_thread(
-                attention_ride_along.claim_for_session, resolved_attention_hub, session_id
-            )
-            if queues_message
+        ride_along_should_claim = (
+            queues_message
             and ride_along_enabled
             and attention_ride_along.eligible(
                 body.type, body.data, conv.labels, workflow_run_id=body.workflow_run_id
             )
-            else None
         )
+        ride_along_claim_task: asyncio.Task[Any] | None = None
+        claimed_ride_along: Any | None = None
+        combined_prefix = ""
         forwarded = False
+        keep_pending_input = False
+        ride_along_forwarded = False
         native_receipt_pending = False
         try:
             # Native initialization or model routing may outlast the run shown by the UI.
             await require_current_workflow_run(
                 conversation_store, session_id, body.workflow_run_id
             )
+            if ride_along_should_claim:
+                ride_along_claim_task = asyncio.create_task(
+                    asyncio.to_thread(
+                        attention_ride_along.claim_for_session, resolved_attention_hub, session_id
+                    )
+                )
+                claimed_ride_along = await ride_along_claim_task
             combined_prefix = (taken_notes.prefix if taken_notes is not None else "") + (
                 claimed_ride_along.prefix if claimed_ride_along is not None else ""
             )
@@ -13971,13 +13984,14 @@ async def _dispatch_session_event_to_runner_impl(
                     shell_notes.restore(session_id, taken_notes)
                     taken_notes = None
                 if claimed_ride_along is not None:
-                    await asyncio.to_thread(
-                        attention_ride_along.finalize_claim,
+                    await _finalize_ride_along_safe(
                         resolved_attention_hub,
+                        None,
                         claimed_ride_along,
                         forwarded=False,
                     )
                     claimed_ride_along = None
+                    ride_along_claim_task = None
                 combined_prefix = ""
             forward_body = body
             if combined_prefix:
@@ -14019,6 +14033,8 @@ async def _dispatch_session_event_to_runner_impl(
                 **resolved_options,
             )
             forwarded = True
+            keep_pending_input = True
+            ride_along_forwarded = True
             if pending_id is not None:
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_accepted")
                 if (claude_native and supports_claim) or body.data.get("_runtime_notice") is True:
@@ -14048,17 +14064,26 @@ async def _dispatch_session_event_to_runner_impl(
             lost_confirmation = isinstance(exc, _NativeForwardReplyLost) and (
                 body.data.get("confirm_delivery") is True and claude_native
             )
-            # The runner's claim proves receipt even if its forward reply was lost.
+            # Only positive forwarding evidence spends the ride-along lease; ambiguous
+            # delivery / lost-reply with an injected prefix keeps pending_inputs metadata
+            # enrolled so late mirror echoes still restore the original bubble cleanly.
+            confirmed_delivery = claimed or buffered_notice or isinstance(exc, _NativePeerBuffered)
+            lost_prefix_reply = (
+                isinstance(exc, _NativeForwardReplyLost)
+                and pending_id is not None
+                and bool(combined_prefix)
+            )
             forwarded = (
                 forwarded
-                or claimed
-                or buffered_notice
+                or confirmed_delivery
                 or lost_confirmation
-                or isinstance(exc, (_NativeDeliveryUncertain, _NativePeerBuffered))
+                or isinstance(exc, _NativeDeliveryUncertain)
             )
+            keep_pending_input = keep_pending_input or forwarded or lost_prefix_reply
+            ride_along_forwarded = ride_along_forwarded or confirmed_delivery
             if (
                 pending_id is not None
-                and forwarded
+                and keep_pending_input
                 and isinstance(exc, (_NativeForwardReplyLost, _NativeDeliveryUncertain))
             ):
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_ambiguous")
@@ -14079,7 +14104,7 @@ async def _dispatch_session_event_to_runner_impl(
                 raise
         finally:
             if pending_id is not None:
-                if not forwarded:
+                if not keep_pending_input:
                     pending_inputs.resolve(session_id, pending_id)
                 elif pending_inputs.runner_lease_remaining(session_id, pending_id) is not None:
                     watcher = asyncio.create_task(
@@ -14091,13 +14116,12 @@ async def _dispatch_session_event_to_runner_impl(
                 shell_notes.restore(session_id, taken_notes)
             elif taken_notes is not None:
                 shell_notes.release(session_id, taken_notes)
-            if claimed_ride_along is not None:
-                await asyncio.to_thread(
-                    attention_ride_along.finalize_claim,
-                    resolved_attention_hub,
-                    claimed_ride_along,
-                    forwarded=forwarded,
-                )
+            await _finalize_ride_along_safe(
+                resolved_attention_hub,
+                ride_along_claim_task,
+                claimed_ride_along,
+                forwarded=ride_along_forwarded,
+            )
         # Emit the routing chip AFTER forwarding the message to the
         # terminal so the live SSE stream delivers the user bubble
         # (echoed back by the CLI) before the chip.
@@ -15023,33 +15047,55 @@ async def _relay_runner_stream(
 
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by per-app ConversationStore
 _relay_auto_rotation_app_states: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
-# custom-lint: disable-next=workspace-scoped-cache -- keyed by per-app ConversationStore
-_attention_hub_by_store: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
-
-
-def configure_attention_hub(conversation_store: Any, hub: Any | None) -> None:
-    """Bind an AttentionHub to a conversation store for dispatch-path ride-alongs."""
-    with contextlib.suppress(TypeError):
-        if hub is None:
-            _attention_hub_by_store.pop(conversation_store, None)
-        else:
-            _attention_hub_by_store[conversation_store] = hub
 
 
 def _resolve_attention_hub(conversation_store: Any, explicit_hub: Any | None = None) -> Any | None:
     if explicit_hub is not None:
         return explicit_hub
     try:
-        hub = _attention_hub_by_store.get(conversation_store)
-    except TypeError:
-        hub = None
-    if hub is not None:
-        return hub
-    try:
         app_state = _relay_auto_rotation_app_states.get(conversation_store)
     except TypeError:
         return None
     return getattr(app_state, "attention_hub", None) if app_state is not None else None
+
+
+async def _finalize_ride_along_safe(
+    hub: Any | None,
+    claim_task: asyncio.Task[Any] | None,
+    claimed: Any | None,
+    *,
+    forwarded: bool,
+) -> None:
+    """Resolve any in-flight claim and finalize the ride-along even across task cancellation."""
+    from omnigent.server.attention import ride_along as attention_ride_along
+
+    if claimed is None and claim_task is not None:
+        try:
+            claimed = await asyncio.shield(claim_task)
+        except asyncio.CancelledError:
+            if not claim_task.done() and hub is not None:
+
+                def _release_late(done_task: asyncio.Task[Any]) -> None:
+                    if not done_task.cancelled() and done_task.exception() is None:
+                        late = done_task.result()
+                        if late is not None:
+                            attention_ride_along.finalize_claim(hub, late, forwarded=False)
+
+                claim_task.add_done_callback(_release_late)
+            return
+        except Exception:  # noqa: BLE001
+            return
+    if claimed is None or hub is None:
+        return
+    with contextlib.suppress(asyncio.CancelledError):
+        await asyncio.shield(
+            asyncio.to_thread(
+                attention_ride_along.finalize_claim,
+                hub,
+                claimed,
+                forwarded=forwarded,
+            )
+        )
 
 
 def configure_relay_auto_rotation(conversation_store: Any, app_state: Any) -> None:

@@ -13,7 +13,7 @@ from datetime import time as dt_time
 from typing import Any, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import CursorResult, and_, delete, func, or_, select, update
+from sqlalchemy import CursorResult, and_, delete, func, not_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -51,6 +51,17 @@ ATTENTION_EVENT_RETENTION_DAYS = 365
 ATTENTION_EVENT_MAX_PER_REF = 500
 MAX_DELIVERY_TEXT_LEN = 1000
 MAX_USER_INBOX_BODY_BYTES = 12 * 1024
+MAX_DEDUPE_KEY_LEN = 255
+INTERNAL_ATTENTION_EVENT_KINDS = frozenset({"done_unticked", "stall_nudge"})
+
+
+def bounded_dedupe_key(prefix: str, *parts: str) -> str:
+    """Return a deterministic dedupe key within the 255-char DB bound."""
+    raw = ":".join((prefix, *parts))
+    if len(raw) <= MAX_DEDUPE_KEY_LEN:
+        return raw
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+    return f"{prefix}:sha256:{digest}"
 
 
 @dataclass(frozen=True)
@@ -356,6 +367,113 @@ class AttentionHub:
             created_actor=created_actor,
             now=ts,
         )
+
+    def list_durable_events(
+        self, owner: str, ref: str, *, kind: str
+    ) -> dict[str, tuple[float, dict[str, Any]]]:
+        """Return durable internal event ledger rows ``event_id -> (time, payload)``."""
+        workspace_id = current_workspace_id()
+        with self._reads("attention_durable_events") as session:
+            rows = session.scalars(
+                select(SqlTaskBoardAttentionEvent).where(
+                    SqlTaskBoardAttentionEvent.workspace_id == workspace_id,
+                    SqlTaskBoardAttentionEvent.owner_id == owner,
+                    SqlTaskBoardAttentionEvent.ref == ref,
+                    SqlTaskBoardAttentionEvent.kind == kind,
+                )
+            )
+            return {row.event_id: (float(row.time), dict(row.payload or {})) for row in rows}
+
+    def enqueue_with_durable_event(
+        self,
+        owner: str,
+        target: str,
+        kind: str,
+        text: str,
+        *,
+        ref: str,
+        event_id: str,
+        event_kind: str,
+        event_payload: dict[str, Any] | None = None,
+        due_at: float | None = None,
+        urgency: str = "normal",
+        mode: str = "wake",
+        dedupe_key: str,
+        created_actor: str = "system",
+        window_minutes: int = 30,
+        now: float | None = None,
+    ) -> tuple[Delivery | None, bool]:
+        """Atomically record a durable attention event marker and enqueue its delivery once."""
+        validate_target(target)
+        if kind not in DELIVERY_KINDS:
+            raise ReportError("bad_value", "kind", f"Unknown delivery kind {kind!r}")
+        if urgency not in DELIVERY_URGENCIES:
+            raise ReportError("bad_value", "urgency", f"Unknown urgency {urgency!r}")
+        if mode not in DELIVERY_MODES:
+            raise ReportError("bad_value", "mode", f"Unknown mode {mode!r}")
+        if not isinstance(text, str) or not text.strip() or len(text) > MAX_DELIVERY_TEXT_LEN:
+            raise ReportError(
+                "bad_value", "text", f"Delivery text must be 1–{MAX_DELIVERY_TEXT_LEN} characters"
+            )
+        parse_ref(ref)
+        if not dedupe_key or len(dedupe_key) > MAX_DEDUPE_KEY_LEN:
+            raise ReportError("bad_value", "dedupe_key", "dedupe_key must be 1–255 characters")
+
+        ts = time.time() if now is None else float(now)
+        effective_due = ts if due_at is None else float(due_at)
+        slot = (
+            effective_due
+            if urgency == "decision" or mode == "ride_along"
+            else window_slot(effective_due, window_minutes)
+        )
+        workspace_id = current_workspace_id()
+
+        def write(session: Session) -> tuple[Delivery | None, bool]:
+            existing = session.get(
+                SqlTaskBoardAttentionEvent, (workspace_id, owner, ref, event_id)
+            )
+            if existing is not None:
+                return None, False
+            delivery = self.enqueue_in_session(
+                session,
+                owner=owner,
+                target=target,
+                kind=kind,
+                text=text,
+                ref=ref,
+                due_at=effective_due,
+                window_at=slot,
+                urgency=urgency,
+                mode=mode,
+                dedupe_key=dedupe_key,
+                created_actor=created_actor,
+                now=ts,
+            )
+            payload = dict(event_payload or {})
+            payload.setdefault("delivery_id", delivery.id)
+            session.add(
+                SqlTaskBoardAttentionEvent(
+                    workspace_id=workspace_id,
+                    owner_id=owner,
+                    ref=ref,
+                    event_id=event_id,
+                    time=ts,
+                    actor=created_actor,
+                    kind=event_kind,
+                    payload=payload,
+                )
+            )
+            session.flush()
+            return delivery, True
+
+        try:
+            return run_write_transaction(
+                self._writes, "attention_enqueue_with_durable_event", write
+            )
+        except IntegrityError:
+            if event_id in self.list_durable_events(owner, ref, kind=event_kind):
+                return None, False
+            raise
 
     def enqueue_in_session(
         self,
@@ -724,6 +842,10 @@ class AttentionHub:
                     SqlAttentionDelivery.lease_until <= ts,
                 ),
             )
+            superseded_star_list = and_(
+                SqlAttentionDelivery.kind == "star_list",
+                SqlAttentionDelivery.dedupe_key.is_(None),
+            )
             session.execute(
                 update(SqlAttentionDelivery)
                 .where(
@@ -731,6 +853,7 @@ class AttentionHub:
                     SqlAttentionDelivery.target == target,
                     SqlAttentionDelivery.mode == "ride_along",
                     claimable,
+                    not_(superseded_star_list),
                     SqlAttentionDelivery.created_at > cutoff,
                 )
                 .values(
@@ -946,6 +1069,33 @@ class AttentionHub:
             values["target"] = new_target
 
         def write(session: Session) -> int:
+            superseded_star_list = and_(
+                SqlAttentionDelivery.kind == "star_list",
+                SqlAttentionDelivery.dedupe_key.is_(None),
+            )
+            cancel_values: dict[str, Any] = {
+                "state": "cancelled",
+                "lease_owner": None,
+                "lease_token": None,
+                "lease_until": None,
+                "updated_at": ts,
+            }
+            if clear_batch_id:
+                cancel_values["batch_id"] = None
+            cancelled = cast(
+                CursorResult[Any],
+                session.execute(
+                    update(SqlAttentionDelivery)
+                    .where(
+                        SqlAttentionDelivery.workspace_id == workspace_id,
+                        SqlAttentionDelivery.id.in_(list(ids)),
+                        SqlAttentionDelivery.state == "leased",
+                        SqlAttentionDelivery.lease_token == token,
+                        superseded_star_list,
+                    )
+                    .values(**cancel_values)
+                ),
+            )
             result = cast(
                 CursorResult[Any],
                 session.execute(
@@ -955,11 +1105,12 @@ class AttentionHub:
                         SqlAttentionDelivery.id.in_(list(ids)),
                         SqlAttentionDelivery.state == "leased",
                         SqlAttentionDelivery.lease_token == token,
+                        not_(superseded_star_list),
                     )
                     .values(**values)
                 ),
             )
-            return int(result.rowcount or 0)
+            return int(cancelled.rowcount or 0) + int(result.rowcount or 0)
 
         return run_write_transaction(self._writes, "attention_delivery_release", write)
 
@@ -1259,14 +1410,23 @@ class AttentionHub:
             updated = 0
             for row in rows:
                 if row.mode == "ride_along":
-                    values: dict[str, Any] = {
-                        "state": "pending",
-                        "next_attempt_at": ts,
-                        "lease_owner": None,
-                        "lease_token": None,
-                        "lease_until": None,
-                        "updated_at": ts,
-                    }
+                    if row.kind == "star_list" and row.dedupe_key is None:
+                        values: dict[str, Any] = {
+                            "state": "cancelled",
+                            "lease_owner": None,
+                            "lease_token": None,
+                            "lease_until": None,
+                            "updated_at": ts,
+                        }
+                    else:
+                        values = {
+                            "state": "pending",
+                            "next_attempt_at": ts,
+                            "lease_owner": None,
+                            "lease_token": None,
+                            "lease_until": None,
+                            "updated_at": ts,
+                        }
                 else:
                     next_attempts = row.attempts + 1
                     if next_attempts >= MAX_DELIVERY_ATTEMPTS:
@@ -1350,6 +1510,26 @@ class AttentionHub:
             if not all_workspaces:
                 stmt = stmt.where(SqlAttentionDelivery.workspace_id == current_workspace_id())
             result = cast(CursorResult[Any], session.execute(stmt))
+            superseded_stmt = (
+                update(SqlAttentionDelivery)
+                .where(
+                    expirable_state,
+                    SqlAttentionDelivery.kind == "star_list",
+                    SqlAttentionDelivery.dedupe_key.is_(None),
+                )
+                .values(
+                    state="cancelled",
+                    lease_owner=None,
+                    lease_token=None,
+                    lease_until=None,
+                    updated_at=ts,
+                )
+            )
+            if not all_workspaces:
+                superseded_stmt = superseded_stmt.where(
+                    SqlAttentionDelivery.workspace_id == current_workspace_id()
+                )
+            session.execute(superseded_stmt)
             return int(result.rowcount or 0)
 
         return run_write_transaction(self._writes, "attention_delivery_expire_stale", write)
@@ -1404,12 +1584,14 @@ class AttentionHub:
                 ).rowcount
                 or 0
             )
+            internal_kinds = sorted(INTERNAL_ATTENTION_EVENT_KINDS)
             events_deleted = int(
                 cast(
                     CursorResult[Any],
                     session.execute(
                         delete(SqlTaskBoardAttentionEvent).where(
                             *ws_filter_e,
+                            SqlTaskBoardAttentionEvent.kind.not_in(internal_kinds),
                             SqlTaskBoardAttentionEvent.time < event_cutoff,
                         )
                     ),
@@ -1417,7 +1599,7 @@ class AttentionHub:
                 or 0
             )
 
-            # Enforce at most 500 attention events per (workspace_id, owner_id, ref).
+            # Enforce at most 500 user-facing attention events per (workspace_id, owner_id, ref).
             over_cap_refs = session.execute(
                 select(
                     SqlTaskBoardAttentionEvent.workspace_id,
@@ -1425,7 +1607,10 @@ class AttentionHub:
                     SqlTaskBoardAttentionEvent.ref,
                     func.count().label("cnt"),
                 )
-                .where(*ws_filter_e)
+                .where(
+                    *ws_filter_e,
+                    SqlTaskBoardAttentionEvent.kind.not_in(internal_kinds),
+                )
                 .group_by(
                     SqlTaskBoardAttentionEvent.workspace_id,
                     SqlTaskBoardAttentionEvent.owner_id,
@@ -1442,6 +1627,7 @@ class AttentionHub:
                             SqlTaskBoardAttentionEvent.workspace_id == ws_id,
                             SqlTaskBoardAttentionEvent.owner_id == owner_id,
                             SqlTaskBoardAttentionEvent.ref == ref,
+                            SqlTaskBoardAttentionEvent.kind.not_in(internal_kinds),
                         )
                         .order_by(
                             SqlTaskBoardAttentionEvent.time.asc(),

@@ -56,7 +56,6 @@ from omnigent.server.routes._sessions.orchestration import (
     _forward_event_to_runner,
     _persist_external_conversation_item,
     _persist_external_session_usage,
-    configure_attention_hub,
 )
 from omnigent.server.scheduled.schedule import timer_rule
 from omnigent.server.schemas import SessionEventInput
@@ -238,59 +237,59 @@ async def test_sdk_ride_along_trailing_block_persistence_and_lease_rollback(
         now=now - 25 * 3600,
     )
 
-    configure_attention_hub(conv_store, hub)
-    try:
-        # 1. Peer message skips ride-along; delivery remains pending.
-        peer_runner = _FakeRunnerClient()
-        peer_body = SessionEventInput(
-            type="message",
-            data={
-                "role": "user",
-                "content": [{"type": "input_text", "text": "[Peer message from s2]\nhello"}],
-                "peer_delivery": {"attempt_id": "att-1"},
-            },
-        )
-        await _forward_event_to_runner(sid, conv, peer_body, conv_store, peer_runner)
-        assert "[System: attention context]" not in json.dumps(peer_runner.calls[-1][1])
-        assert hub.get_delivery(RESERVED_USER_LOCAL, d_fresh.id).state == "pending"  # type: ignore[union-attr]
+    # 1. Peer message skips ride-along; delivery remains pending.
+    peer_runner = _FakeRunnerClient()
+    peer_body = SessionEventInput(
+        type="message",
+        data={
+            "role": "user",
+            "content": [{"type": "input_text", "text": "[Peer message from s2]\nhello"}],
+            "peer_delivery": {"attempt_id": "att-1"},
+        },
+    )
+    await _forward_event_to_runner(
+        sid, conv, peer_body, conv_store, peer_runner, attention_hub=hub
+    )
+    assert "[System: attention context]" not in json.dumps(peer_runner.calls[-1][1])
+    assert hub.get_delivery(RESERVED_USER_LOCAL, d_fresh.id).state == "pending"  # type: ignore[union-attr]
 
-        # 2. Failed forward releases ride-along back to pending without incrementing attempts.
-        fail_runner = _FakeRunnerClient(exc=httpx.ConnectError("runner down"))
-        user_body = SessionEventInput(
-            type="message",
-            data={"role": "user", "content": [{"type": "input_text", "text": "please continue"}]},
+    # 2. Failed forward releases ride-along back to pending without incrementing attempts.
+    fail_runner = _FakeRunnerClient(exc=httpx.ConnectError("runner down"))
+    user_body = SessionEventInput(
+        type="message",
+        data={"role": "user", "content": [{"type": "input_text", "text": "please continue"}]},
+    )
+    with pytest.raises(OmnigentError):
+        await _forward_event_to_runner(
+            sid, conv, user_body, conv_store, fail_runner, attention_hub=hub
         )
-        with pytest.raises(OmnigentError):
-            await _forward_event_to_runner(sid, conv, user_body, conv_store, fail_runner)
-        after_fail = hub.get_delivery(RESERVED_USER_LOCAL, d_fresh.id)
-        assert (
-            after_fail is not None and after_fail.state == "pending" and after_fail.attempts == 0
-        )
+    after_fail = hub.get_delivery(RESERVED_USER_LOCAL, d_fresh.id)
+    assert after_fail is not None and after_fail.state == "pending" and after_fail.attempts == 0
 
-        # 3. Successful forward attaches ONE trailing block to runner_body only; stored item clean.
-        ok_runner = _FakeRunnerClient()
-        user_body2 = SessionEventInput(
-            type="message",
-            data={"role": "user", "content": [{"type": "input_text", "text": "next step"}]},
-        )
-        item_id = await _forward_event_to_runner(sid, conv, user_body2, conv_store, ok_runner)
-        sent_content = ok_runner.calls[-1][1]["content"]
-        assert len(sent_content) == 2
-        assert sent_content[0] == {"type": "input_text", "text": "next step"}
-        assert sent_content[1]["type"] == "input_text"
-        assert sent_content[1]["text"].startswith("[System: attention context]\n")
-        assert "native/n-1: Ship C2" in sent_content[1]["text"]
-        assert "stale ride-along" not in sent_content[1]["text"]
+    # 3. Successful forward attaches ONE trailing block to runner_body only; stored item clean.
+    ok_runner = _FakeRunnerClient()
+    user_body2 = SessionEventInput(
+        type="message",
+        data={"role": "user", "content": [{"type": "input_text", "text": "next step"}]},
+    )
+    item_id = await _forward_event_to_runner(
+        sid, conv, user_body2, conv_store, ok_runner, attention_hub=hub
+    )
+    sent_content = ok_runner.calls[-1][1]["content"]
+    assert len(sent_content) == 2
+    assert sent_content[0] == {"type": "input_text", "text": "next step"}
+    assert sent_content[1]["type"] == "input_text"
+    assert sent_content[1]["text"].startswith("[System: attention context]\n")
+    assert "native/n-1: Ship C2" in sent_content[1]["text"]
+    assert "stale ride-along" not in sent_content[1]["text"]
 
-        # Original request body and persisted conversation item are unchanged.
-        assert user_body2.data["content"] == [{"type": "input_text", "text": "next step"}]
-        stored = conv_store.get_item(sid, item_id)
-        assert stored is not None
-        assert stored.data.content == [{"type": "input_text", "text": "next step"}]  # type: ignore[union-attr]
-        assert hub.get_delivery(RESERVED_USER_LOCAL, d_fresh.id).state == "delivered"  # type: ignore[union-attr]
-        assert hub.get_delivery(RESERVED_USER_LOCAL, d_old.id).state == "pending"  # type: ignore[union-attr]
-    finally:
-        configure_attention_hub(conv_store, None)
+    # Original request body and persisted conversation item are unchanged.
+    assert user_body2.data["content"] == [{"type": "input_text", "text": "next step"}]
+    stored = conv_store.get_item(sid, item_id)
+    assert stored is not None
+    assert stored.data.content == [{"type": "input_text", "text": "next step"}]  # type: ignore[union-attr]
+    assert hub.get_delivery(RESERVED_USER_LOCAL, d_fresh.id).state == "delivered"  # type: ignore[union-attr]
+    assert hub.get_delivery(RESERVED_USER_LOCAL, d_old.id).state == "pending"  # type: ignore[union-attr]
 
 
 @pytest.mark.asyncio
@@ -325,7 +324,6 @@ async def test_native_ride_along_round_trip_and_allow_list(
         data={"role": "user", "content": list(original_content), "stable_id": stable_id},
     )
     runner = _FakeRunnerClient(status_code=202, payload={"accepted": True})
-    configure_attention_hub(conv_store, hub)
     try:
         result = await _dispatch_session_event_to_runner(
             sid,
@@ -338,6 +336,7 @@ async def test_native_ride_along_round_trip_and_allow_list(
             artifact_store=None,
             created_by="user:alice",
             native_terminal_ready=True,
+            attention_hub=hub,
         )
         assert result.pending_id is not None
         forwarded_content = runner.calls[-1][1]["content"]
@@ -376,7 +375,6 @@ async def test_native_ride_along_round_trip_and_allow_list(
             assert forwarded_content == original_content
             assert hub.get_delivery(RESERVED_USER_LOCAL, deliv.id).state == "pending"  # type: ignore[union-attr]
     finally:
-        configure_attention_hub(conv_store, None)
         pending_inputs.reset_for_tests()
 
 
@@ -395,12 +393,11 @@ async def test_native_failed_forward_releases_ride_along(db_uri: str) -> None:
         mode="ride_along",
         dedupe_key=f"star_list:{sid}",
     )
-    runner = _FakeRunnerClient(exc=ConnectionError("tmux unreachable"))
+    runner = _FakeRunnerClient(exc=httpx.ConnectError("tmux unreachable"))
     body = SessionEventInput(
         type="message",
         data={"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
     )
-    configure_attention_hub(conv_store, hub)
     try:
         with pytest.raises(HTTPException):
             await _dispatch_session_event_to_runner(
@@ -413,11 +410,11 @@ async def test_native_failed_forward_releases_ride_along(db_uri: str) -> None:
                 file_store=None,
                 artifact_store=None,
                 native_terminal_ready=True,
+                attention_hub=hub,
             )
         assert hub.get_delivery(RESERVED_USER_LOCAL, deliv.id).state == "pending"  # type: ignore[union-attr]
         assert not pending_inputs.has_pending(sid)
     finally:
-        configure_attention_hub(conv_store, None)
         pending_inputs.reset_for_tests()
 
 
@@ -1118,9 +1115,7 @@ async def test_suggest_merge_root_only_tool_dispatch_and_descriptions(
     target_day = (
         datetime(now_dt.year, now_dt.month, now_dt.day, 10, 0, tzinfo=UTC).timestamp() + 86400
     )
-    t_1015 = target_day + 15 * 60
     t_1020 = target_day + 20 * 60
-    t_1025 = target_day + 25 * 60
 
     rem_task = task_store.create(
         scheduled_task_id="77777777777777777777777777777701",
@@ -1170,6 +1165,8 @@ async def test_suggest_merge_root_only_tool_dispatch_and_descriptions(
     client = TestClient(app, client=("127.0.0.1", 50000))
 
     # 1. Creating a reminder 5m away returns legacy-rem-1 and legacy-timer-1 in merge_suggestions.
+    from omnigent.server.attention.hub import window_slot
+
     add_resp = client.post(
         "/v1/me/schedule/reminders",
         json={
@@ -1178,7 +1175,6 @@ async def test_suggest_merge_root_only_tool_dispatch_and_descriptions(
             "when": {"at": rem_fire - 5 * 60},
         },
     )
-    assert t_1015 < t_1020 < t_1025
     assert add_resp.status_code == 200
     suggested_ids = {item["id"] for item in add_resp.json()["merge_suggestions"]}
     assert {rem_task.id, timer_task.id} <= suggested_ids
@@ -1202,7 +1198,7 @@ async def test_suggest_merge_root_only_tool_dispatch_and_descriptions(
     assert child_merge.status_code == 403
     assert "root" in json.dumps(child_merge.json()).lower()
 
-    # 4. Root confirms merge: converts reminder + timer, skips automation & follow-up.
+    # 4. Root confirms merge: converts reminder + timer aligned to 30m window, skips automation/fu.
     merge_resp = client.post(
         "/v1/me/schedule/merge",
         json={"ids": [rem_task.id, timer_task.id, auto_task.id, "fu1"]},
@@ -1210,7 +1206,10 @@ async def test_suggest_merge_root_only_tool_dispatch_and_descriptions(
     )
     assert merge_resp.status_code == 200, merge_resp.text
     merge_body = merge_resp.json()
-    assert {m["scheduled_task_id"] for m in merge_body["merged"]} == {rem_task.id, timer_task.id}
+    merged_by_tid = {m["scheduled_task_id"]: m["reminder"] for m in merge_body["merged"]}
+    assert set(merged_by_tid) == {rem_task.id, timer_task.id}
+    assert merged_by_tid[rem_task.id]["next_due_at"] == window_slot(rem_fire, 30)
+    assert merged_by_tid[timer_task.id]["next_due_at"] == window_slot(rem_fire + 5 * 60, 30)
     skipped_ids = {s["id"] for s in merge_body["skipped"]}
     assert {auto_task.id, "fu1"} <= skipped_ids
     # Original reminder and timer rows deleted; automation untouched.
@@ -1269,3 +1268,714 @@ async def test_suggest_merge_root_only_tool_dispatch_and_descriptions(
     assert "30 minutes" in SysReminderSetTool.description()
     assert "sys_schedule" in SysTimerSetTool.description()
     assert "30 minutes" in SysTimerSetTool.description()
+
+
+def test_long_ref_dedupe_keys_bounded_for_star_stall_and_done_unticked(
+    db_uri: str, tmp_path: Path
+) -> None:
+    app = _build_app(db_uri, tmp_path)
+    conv_store: SqlAlchemyConversationStore = app.state.conversation_store
+    proj_store: SqlAlchemyProjectStore = app.state.project_store
+    board: TaskBoardStore = app.state.task_board_store
+    att = AttentionStore("", board=board)
+    hub: AttentionHub = app.state.attention_hub
+
+    proj = proj_store.create(
+        name="LongRef",
+        project_id=_PROJ_1,
+        user_id=None,
+        config={
+            "orchestration": {
+                "attention": {
+                    "stall_after_minutes": 30,
+                    "max_nudges": 2,
+                    "done_unticked_nudge": True,
+                }
+            }
+        },
+    )
+    sid = "88888888888888888888888888888801"
+    _make_conv(conv_store, sid, project_id=proj.id)
+    conv_store.set_session_live_status(sid, "idle")
+
+    long_uid = "u" * 240  # source "ext-long/" (9) + 240 = 249 chars; with prefix/suffix > 255!
+    long_ref = f"ext-long/{long_uid}"
+    assert 245 < len(long_ref) <= 320
+
+    report = parse_report(
+        json.dumps(
+            {
+                "@type": "Group",
+                "uid": "g-long",
+                "updated": "2026-06-10T09:00:00Z",
+                "entries": [
+                    {
+                        "@type": "Task",
+                        "uid": long_uid,
+                        "title": "Long ref task",
+                        "progress": "in-process",
+                        "updated": "2026-06-10T09:00:00Z",
+                        "omnigent.ai:owner": f"session:{sid}",
+                        "omnigent.ai:workedBy": [
+                            {"session": f"session:{sid}", "from": "2026-06-10T09:00:00Z"}
+                        ],
+                    }
+                ],
+            }
+        ).encode(),
+        "application/json",
+        board.limits,
+    )
+    board.write(RESERVED_USER_LOCAL, "ext-long", report)
+    att.checklist_add(RESERVED_USER_LOCAL, "user:local", long_ref, "check long ref")
+
+    # Star notice with long ref must succeed and keep full ref while dedupe_key <= 255.
+    star_deliv = notify_star_change(
+        RESERVED_USER_LOCAL,
+        "user:local",
+        long_ref,
+        1,
+        "event-id-long-0001",
+        hub=hub,
+        task_board_store=board,
+        project_store=proj_store,
+        conversation_store=conv_store,
+    )
+    assert star_deliv is not None
+    assert star_deliv.ref == long_ref
+    assert star_deliv.dedupe_key is not None and len(star_deliv.dedupe_key) <= 255
+
+    # Stall nudge with long ref must succeed and keep full ref.
+    base_now = time.time()
+    assert (
+        evaluate_stalls_for_owner(
+            RESERVED_USER_LOCAL,
+            hub=hub,
+            task_board_store=board,
+            attention_store=att,
+            project_store=proj_store,
+            conversation_store=conv_store,
+            now=base_now + 45 * 60,
+        )
+        == 1
+    )
+
+    # Done-unticked with long ref must succeed and keep full ref.
+    completed_item = {
+        "omnigent.ai:source": "ext-long",
+        "uid": long_uid,
+        "title": "Long ref task",
+        "progress": "completed",
+        "omnigent.ai:owner": f"session:{sid}",
+    }
+    assert (
+        evaluate_done_unticked_for_items(
+            RESERVED_USER_LOCAL,
+            [completed_item],
+            hub=hub,
+            task_board_store=board,
+            attention_store=att,
+            project_store=proj_store,
+            conversation_store=conv_store,
+            now=base_now + 50 * 60,
+        )
+        == 1
+    )
+    all_delivs = hub.list_deliveries(RESERVED_USER_LOCAL, target=f"session:{sid}")
+    assert {d.kind for d in all_delivs} == {"star", "stall", "done_unticked"}
+    assert all(d.ref == long_ref for d in all_delivs)
+
+
+@pytest.mark.asyncio
+async def test_native_ambiguous_confirmation_and_lost_codex_reply_ride_along(
+    db_uri: str,
+) -> None:
+    import asyncio
+
+    from omnigent.server.routes._sessions.orchestration import (
+        _NativeDeliveryUncertain,
+        _NativeForwardReplyLost,
+    )
+
+    pending_inputs.reset_for_tests()
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    hub = AttentionHub(db_uri)
+
+    # 1. Claude-native confirm_delivery=True + lost reply:
+    #    raises _NativeDeliveryUncertain, keeps pending prefix, releases ride-along.
+    claude_sid = uuid.uuid4().hex
+    claude_conv = _make_conv(conv_store, claude_sid, harness_override="claude-native")
+    claude_deliv = hub.enqueue(
+        RESERVED_USER_LOCAL,
+        f"session:{claude_sid}",
+        "star_list",
+        "Starred (+1) items for this project:\n- native/n-c1: Claude uncertain",
+        mode="ride_along",
+        dedupe_key=f"star_list:{claude_sid}",
+    )
+    claude_runner = _FakeRunnerClient(exc=httpx.ReadTimeout("lost reply"))
+    claude_body = SessionEventInput(
+        type="message",
+        data={
+            "role": "user",
+            "content": [{"type": "input_text", "text": "confirm me"}],
+            "confirm_delivery": True,
+            "stable_id": uuid.uuid4().hex,
+        },
+    )
+    with pytest.raises(_NativeDeliveryUncertain):
+        await _dispatch_session_event_to_runner(
+            claude_sid,
+            claude_conv,
+            claude_body,
+            conv_store,
+            claude_runner,
+            agent_name="claude-native-ui",
+            file_store=None,
+            artifact_store=None,
+            created_by="user:alice",
+            native_terminal_ready=True,
+            attention_hub=hub,
+        )
+    # Ride-along MUST be released back to pending (not spent without positive confirmation).
+    assert hub.get_delivery(RESERVED_USER_LOCAL, claude_deliv.id).state == "pending"  # type: ignore[union-attr]
+    # Pending input metadata MUST remain enrolled so a late mirror echo still restores cleanly.
+    assert pending_inputs.has_pending(claude_sid)
+
+    # 2. Codex-native ordinary lost reply:
+    #    raises _NativeForwardReplyLost, releases ride-along, AND keeps pending prefix
+    #    so a late mirror echo restores clean bubble, created_by, and stable_id.
+    codex_sid = uuid.uuid4().hex
+    codex_conv = _make_conv(conv_store, codex_sid, harness_override="codex-native")
+    codex_deliv = hub.enqueue(
+        RESERVED_USER_LOCAL,
+        f"session:{codex_sid}",
+        "star_list",
+        "Starred (+1) items for this project:\n- native/n-x1: Codex late echo",
+        mode="ride_along",
+        dedupe_key=f"star_list:{codex_sid}",
+    )
+    codex_stable = uuid.uuid4().hex
+    codex_orig = [{"type": "input_text", "text": "codex prompt"}]
+    codex_runner = _FakeRunnerClient(exc=httpx.ReadTimeout("lost codex reply"))
+    codex_body = SessionEventInput(
+        type="message",
+        data={
+            "role": "user",
+            "content": list(codex_orig),
+            "stable_id": codex_stable,
+        },
+    )
+    with pytest.raises(_NativeForwardReplyLost):
+        await _dispatch_session_event_to_runner(
+            codex_sid,
+            codex_conv,
+            codex_body,
+            conv_store,
+            codex_runner,
+            agent_name="codex-native-ui",
+            file_store=None,
+            artifact_store=None,
+            created_by="user:bob",
+            native_terminal_ready=True,
+            attention_hub=hub,
+        )
+    assert hub.get_delivery(RESERVED_USER_LOCAL, codex_deliv.id).state == "pending"  # type: ignore[union-attr]
+    assert pending_inputs.has_pending(codex_sid)
+    forwarded_content = codex_runner.calls[-1][1]["content"]
+    mirrored_text = "\n".join(block["text"] for block in forwarded_content)
+    mirror_body = SessionEventInput(
+        type="external_conversation_item",
+        data={
+            "item_type": "message",
+            "item_data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": mirrored_text}],
+            },
+            "response_id": "native:codex-native:late-1",
+        },
+    )
+    item_id, _ = await _persist_external_conversation_item(
+        codex_sid, codex_conv, mirror_body, conv_store
+    )
+    assert item_id is not None
+    persisted = conv_store.get_item(codex_sid, item_id)
+    assert persisted is not None
+    assert persisted.data.content == codex_orig  # type: ignore[union-attr]
+    assert persisted.created_by == "user:bob"
+    assert persisted.id == codex_stable
+
+    # 3. Cancellation during SDK forward releases claimed ride-along immediately.
+    sdk_sid = uuid.uuid4().hex
+    sdk_conv = _make_conv(conv_store, sdk_sid, harness_override="claude-sdk")
+    sdk_deliv = hub.enqueue(
+        RESERVED_USER_LOCAL,
+        f"session:{sdk_sid}",
+        "star_list",
+        "Starred (+1) items for this project:\n- native/n-s1: Cancel me",
+        mode="ride_along",
+        dedupe_key=f"star_list:{sdk_sid}",
+    )
+
+    class _CancelRunner:
+        async def post(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise asyncio.CancelledError()
+
+    with pytest.raises(asyncio.CancelledError):
+        await _forward_event_to_runner(
+            sdk_sid,
+            sdk_conv,
+            SessionEventInput(
+                type="message",
+                data={"role": "user", "content": [{"type": "input_text", "text": "go"}]},
+            ),
+            conv_store,
+            _CancelRunner(),
+            attention_hub=hub,
+        )
+    assert hub.get_delivery(RESERVED_USER_LOCAL, sdk_deliv.id).state == "pending"  # type: ignore[union-attr]
+    pending_inputs.reset_for_tests()
+
+
+def test_superseded_leased_star_list_does_not_return_to_pending_on_failure(db_uri: str) -> None:
+    hub = AttentionHub(db_uri)
+    sid = "88888888888888888888888888888802"
+    now = time.time()
+    d1 = hub.enqueue(
+        RESERVED_USER_LOCAL,
+        f"session:{sid}",
+        "star_list",
+        "Starred (+1): old list",
+        mode="ride_along",
+        dedupe_key=f"star_list:{sid}",
+        now=now,
+    )
+    claimed = hub.claim_ride_along(sid, "ride-along", now=now + 1)
+    assert len(claimed) == 1 and claimed[0].id == d1.id and claimed[0].lease_token
+
+    # Compaction refreshes star_list while d1 is leased -> d1 loses dedupe_key, d2 is pending.
+    d2 = hub.enqueue(
+        RESERVED_USER_LOCAL,
+        f"session:{sid}",
+        "star_list",
+        "Starred (+1): fresh list",
+        mode="ride_along",
+        dedupe_key=f"star_list:{sid}",
+        now=now + 2,
+    )
+    assert d2.id != d1.id
+
+    # In-flight send of d1 fails -> d1 must NOT return to pending alongside d2!
+    hub.finalize([d1.id], claimed[0].lease_token, False, now=now + 3)
+    d1_after = hub.get_delivery(RESERVED_USER_LOCAL, d1.id)
+    d2_after = hub.get_delivery(RESERVED_USER_LOCAL, d2.id)
+    assert d1_after is not None and d1_after.state == "cancelled"
+    assert d2_after is not None and d2_after.state == "pending"
+
+    next_claim = hub.claim_ride_along(sid, "ride-along", now=now + 4)
+    assert [row.id for row in next_claim] == [d2.id]
+
+
+def test_coordinator_clear_ignores_unrelated_archive_and_non_archived_endpoints(
+    db_uri: str, tmp_path: Path
+) -> None:
+    app = _build_app(db_uri, tmp_path)
+    conv_store: SqlAlchemyConversationStore = app.state.conversation_store
+    proj_store: SqlAlchemyProjectStore = app.state.project_store
+
+    proj = proj_store.create(
+        name="CoordGuard",
+        project_id=_PROJ_1,
+        user_id=None,
+        config={
+            "orchestration": {
+                "attention": {"coordinator_session_id": "99999999999999999999999999999999"}
+            }
+        },
+    )
+    unrelated_sid = "88888888888888888888888888888803"
+    _make_conv(conv_store, unrelated_sid, project_id=proj.id)
+
+    # Archiving an unrelated session in the project must NOT clear a missing coordinator marker.
+    conv_store.update_conversation(unrelated_sid, archived=True)
+    refreshed = proj_store.get(proj.id, user_id=None)
+    assert refreshed is not None
+    assert (
+        refreshed.config.get("orchestration", {})
+        .get("attention", {})
+        .get("coordinator_session_id")
+        == "99999999999999999999999999999999"
+    )
+
+
+@pytest.mark.asyncio
+async def test_session_idle_requires_explicit_idle_status_and_rotates_cursor_past_200(
+    db_uri: str, tmp_path: Path
+) -> None:
+    app = _build_app(db_uri, tmp_path)
+    conv_store: SqlAlchemyConversationStore = app.state.conversation_store
+    hub: AttentionHub = app.state.attention_hub
+    reminders: ReminderStore = app.state.attention_reminders
+    inbox: SqlAlchemyInboxItemStore = app.state.inbox_item_store
+
+    _seed_host(db_uri, _HOST_A, "host-a")
+    unset_sid = "88888888888888888888888888888804"
+    busy_sid = "88888888888888888888888888888805"
+    idle_sid = "88888888888888888888888888888806"
+    _make_conv(conv_store, unset_sid, host_id=_HOST_A)  # live_status stays None
+    _make_conv(conv_store, busy_sid, host_id=_HOST_A)
+    _make_conv(conv_store, idle_sid, host_id=_HOST_A)
+    conv_store.set_session_live_status(busy_sid, "running")
+    conv_store.set_session_live_status(idle_sid, "idle")
+
+    # 1. Unset live_status (None) must NOT match session_idle.
+    rem_unset = reminders.create(
+        RESERVED_USER_LOCAL,
+        "user:local",
+        target=f"session:{idle_sid}",
+        text="unset should not fire",
+        when={"condition": {"kind": "session_idle", "session": unset_sid, "minutes": 15}},
+    )
+
+    # 2. Seed > 200 active session_idle reminders across 2 owners so first 200 are busy and
+    #    the last ones are idle (sorted by id asc).
+    from omnigent.db.db_models import SqlAttentionReminder, current_workspace_id
+    from omnigent.db.utils import run_write_transaction
+
+    now_ts = time.time()
+
+    def _seed_many(session: Any) -> None:
+        ws = current_workspace_id()
+        for i in range(205):
+            owner_key = "owner-a" if i < 150 else "owner-b"
+            is_target = i >= 200
+            watched = idle_sid if is_target else busy_sid
+            session.add(
+                SqlAttentionReminder(
+                    workspace_id=ws,
+                    id=f"r-{i:04d}",
+                    owner_id=owner_key,
+                    target=f"session:{idle_sid}",
+                    ref=None,
+                    text=f"idle check {i}",
+                    when={
+                        "condition": {"kind": "session_idle", "session": watched, "minutes": 15}
+                    },
+                    condition_kind="session_idle",
+                    condition_ref=f"session:{watched}",
+                    next_due_at=None,
+                    active=True,
+                    created_actor="user:test",
+                    created_at=now_ts,
+                    updated_at=now_ts,
+                )
+            )
+
+    run_write_transaction(reminders._writes, "seed_205_session_idle", _seed_many)
+
+    dispatcher = AttentionDispatcher(
+        hub=hub,
+        reminders=reminders,
+        conversation_store=conv_store,
+        permission_store=None,
+        inbox_item_store=inbox,
+        user_preferences_store=None,
+        task_board_store=app.state.task_board_store,
+        project_store=app.state.project_store,
+        true_state=AsyncMock(return_value=("busy", True)),
+        post_event=AsyncMock(return_value={"forwarded": True}),
+    )
+
+    future_ts = now_ts + 3600
+    await dispatcher.tick(now=future_ts)
+    assert reminders.get(RESERVED_USER_LOCAL, rem_unset.id).active is True  # type: ignore[union-attr]
+    # Tick 2 advances cursor past the first 200 busy reminders and fires r-0200..r-0204!
+    await dispatcher.tick(now=future_ts + 60)
+    assert reminders.get("owner-b", "r-0200").active is False  # type: ignore[union-attr]
+    assert reminders.get("owner-b", "r-0204").active is False  # type: ignore[union-attr]
+    assert reminders.get(RESERVED_USER_LOCAL, rem_unset.id).active is True  # type: ignore[union-attr]
+
+
+def test_stall_and_done_unticked_limits_survive_30_day_delivery_housekeeping(
+    db_uri: str, tmp_path: Path
+) -> None:
+    app = _build_app(db_uri, tmp_path)
+    conv_store: SqlAlchemyConversationStore = app.state.conversation_store
+    proj_store: SqlAlchemyProjectStore = app.state.project_store
+    board: TaskBoardStore = app.state.task_board_store
+    att = AttentionStore("", board=board)
+    hub: AttentionHub = app.state.attention_hub
+
+    proj = proj_store.create(
+        name="DurableLimits",
+        project_id=_PROJ_1,
+        user_id=None,
+        config={
+            "orchestration": {
+                "attention": {
+                    "stall_after_minutes": 60,
+                    "max_nudges": 2,
+                    "close_gate": "off",
+                    "done_unticked_nudge": True,
+                }
+            }
+        },
+    )
+    sid = "88888888888888888888888888888807"
+    _make_conv(conv_store, sid, project_id=proj.id)
+    conv_store.set_session_live_status(sid, "idle")
+
+    open_task = board.native_create(
+        RESERVED_USER_LOCAL,
+        f"session:{sid}",
+        {
+            "title": "Stalled task",
+            "group": {"id": proj.id, "name": proj.name},
+            "owner": f"session:{sid}",
+        },
+    )
+    done_task = board.native_create(
+        RESERVED_USER_LOCAL,
+        f"session:{sid}",
+        {
+            "title": "Completed unticked",
+            "group": {"id": proj.id, "name": proj.name},
+            "owner": f"session:{sid}",
+        },
+    )
+    open_ref = f"native/{open_task['uid']}"
+    done_ref = f"native/{done_task['uid']}"
+    att.checklist_add(RESERVED_USER_LOCAL, "user:local", done_ref, "unticked line")
+    closed = board.native_close(
+        RESERVED_USER_LOCAL, f"session:{sid}", done_task["uid"], "done", close_gate="off"
+    )
+
+    base_now = time.time()
+    assert (
+        evaluate_stalls_for_owner(
+            RESERVED_USER_LOCAL,
+            hub=hub,
+            task_board_store=board,
+            attention_store=att,
+            project_store=proj_store,
+            conversation_store=conv_store,
+            now=base_now + 65 * 60,
+        )
+        == 1
+    )
+    assert (
+        evaluate_stalls_for_owner(
+            RESERVED_USER_LOCAL,
+            hub=hub,
+            task_board_store=board,
+            attention_store=att,
+            project_store=proj_store,
+            conversation_store=conv_store,
+            now=base_now + 125 * 60,
+        )
+        == 1
+    )
+    assert (
+        evaluate_done_unticked_for_items(
+            RESERVED_USER_LOCAL,
+            [closed],
+            hub=hub,
+            task_board_store=board,
+            attention_store=att,
+            project_store=proj_store,
+            conversation_store=conv_store,
+            now=base_now + 130 * 60,
+        )
+        == 1
+    )
+
+    # Deliver all 3 wakes and run 40-day housekeeping to prune every terminal delivery row!
+    deliveries = hub.list_deliveries(RESERVED_USER_LOCAL, target=f"session:{sid}")
+    assert len(deliveries) == 3
+    token, batch = hub.claim_group(
+        0, [d.id for d in deliveries], lease_owner="test", now=base_now + 180 * 60
+    )
+    assert token and len(batch) == 3
+    hub.finalize(
+        [d.id for d in batch], token, True, batch_id="b-prune-test", now=base_now + 180 * 60
+    )
+
+    pruned = hub.prune_housekeeping(base_now + 40 * 86400)
+    assert pruned["deliveries_pruned"] == 3
+    assert hub.list_deliveries(RESERVED_USER_LOCAL, target=f"session:{sid}") == []
+
+    # After 40-day delivery pruning, neither stall nudges nor done_unticked may re-fire!
+    assert (
+        evaluate_stalls_for_owner(
+            RESERVED_USER_LOCAL,
+            hub=hub,
+            task_board_store=board,
+            attention_store=att,
+            project_store=proj_store,
+            conversation_store=conv_store,
+            now=base_now + 40 * 86400 + 60,
+        )
+        == 0
+    )
+    assert (
+        evaluate_done_unticked_for_items(
+            RESERVED_USER_LOCAL,
+            [closed],
+            hub=hub,
+            task_board_store=board,
+            attention_store=att,
+            project_store=proj_store,
+            conversation_store=conv_store,
+            now=base_now + 40 * 86400 + 60,
+        )
+        == 0
+    )
+    # User-facing attention events must not expose internal nudge-ledger markers.
+    assert not any(
+        ev["kind"] in {"stall_nudge", "done_unticked"}
+        for ev in att.events(RESERVED_USER_LOCAL, open_ref)
+        + att.events(RESERVED_USER_LOCAL, done_ref)
+    )
+
+
+def test_merge_atomic_repeating_timer_cadence_and_tasks_key_denial(
+    db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from fastapi import APIRouter, FastAPI, Request
+    from fastapi.responses import JSONResponse
+
+    from omnigent.db.account_authority import account_authority_scope
+    from omnigent.server.accounts_store import SqlAlchemyAccountStore
+    from omnigent.server.api_key_store import UserApiKeyStore
+    from omnigent.server.attention.hub import window_slot
+    from omnigent.server.attention.merge import merge_scheduled_tasks
+    from omnigent.server.auth import AccountAuthenticationMiddleware
+    from omnigent.server.routes.attention_schedule import add_attention_schedule_routes
+    from tests.server.routes.test_usage_read_auth import _provider
+
+    app = _build_app(db_uri, tmp_path)
+    conv_store: SqlAlchemyConversationStore = app.state.conversation_store
+    task_store: SqlAlchemyScheduledTaskStore = app.state.scheduled_task_store
+    reminders: ReminderStore = app.state.attention_reminders
+    hub: AttentionHub = app.state.attention_hub
+
+    _seed_host(db_uri, _HOST_A, "host-a")
+    sid = "88888888888888888888888888888808"
+    _make_conv(conv_store, sid, host_id=_HOST_A, runner_id="runner-1")
+    agent = app.state.agent_store.create(
+        "66666666666666666666666666666609", "helper", "/opt/work/agent"
+    )
+
+    now_ts = _utc(9, 10)
+    upcoming_fire = _utc(9, 15)  # 5 minutes from now on a 60-minute repeating timer!
+    rep_timer = task_store.create(
+        scheduled_task_id="88888888888888888888888888888811",
+        name="Hourly check",
+        prompt="hourly check",
+        rrule=timer_rule(3600, repeat=True),
+        user_id=RESERVED_USER_LOCAL,
+        agent_id=agent.id,
+        timezone="UTC",
+        session_mode="continue",
+        session_id=sid,
+        host_id=_HOST_A,
+        first_run_at=int(upcoming_fire),
+        schedule_anchor=int(upcoming_fire) - 3600,
+        kind="timer",
+    )
+    submin_timer = task_store.create(
+        scheduled_task_id="88888888888888888888888888888812",
+        name="Sub-minute timer",
+        prompt="sub-minute",
+        rrule=timer_rule(1830, repeat=True),
+        user_id=RESERVED_USER_LOCAL,
+        agent_id=agent.id,
+        timezone="UTC",
+        session_mode="continue",
+        session_id=sid,
+        host_id=_HOST_A,
+        first_run_at=int(upcoming_fire),
+        schedule_anchor=int(upcoming_fire) - 1830,
+        kind="timer",
+    )
+
+    result = merge_scheduled_tasks(
+        RESERVED_USER_LOCAL,
+        "user:local",
+        [rep_timer.id, submin_timer.id],
+        reminders=reminders,
+        scheduled_task_store=task_store,
+        session_lookup=conv_store.get_conversation,
+        check_task_owner=False,
+        window_minutes=30,
+        now=now_ts,
+    )
+    # 1. Repeating 60m timer preserves upcoming window_slot(09:15, 30) == 09:30 (not 10:10!).
+    assert len(result["merged"]) == 1
+    merged_rem = result["merged"][0]["reminder"]
+    assert merged_rem["when"] == {"every_minutes": 60}
+    assert merged_rem["next_due_at"] == window_slot(upcoming_fire, 30)
+    assert task_store.get(rep_timer.id) is None
+
+    # 2. Sub-minute repeating timer (1830s) is rejected and NOT deleted!
+    assert len(result["skipped"]) == 1
+    assert result["skipped"][0]["id"] == submin_timer.id
+    assert result["skipped"][0]["reason"] == "sub_minute_interval_unsupported"
+    assert task_store.get(submin_timer.id) is not None
+
+    # 2b. Paused task is skipped inside the atomic lock with no orphaned attention reminder.
+    task_store.update(submin_timer.id, state="paused")
+    before_count = len(reminders.list(RESERVED_USER_LOCAL, target=f"session:{sid}"))
+    paused_res = merge_scheduled_tasks(
+        RESERVED_USER_LOCAL,
+        "user:local",
+        [submin_timer.id],
+        reminders=reminders,
+        scheduled_task_store=task_store,
+        session_lookup=conv_store.get_conversation,
+        check_task_owner=False,
+        window_minutes=30,
+        now=now_ts,
+    )
+    assert paused_res["merged"] == []
+    assert paused_res["skipped"] == [
+        {"id": submin_timer.id, "kind": "timer", "reason": "task_state_paused"}
+    ]
+    assert len(reminders.list(RESERVED_USER_LOCAL, target=f"session:{sid}")) == before_count
+
+    # 3. Authenticated tasks-scoped API key is denied on POST /suggest and POST /merge.
+    accounts = SqlAlchemyAccountStore(db_uri)
+    accounts.create_user_with_password("owner-c2", "synthetic-hash")
+    key_store = UserApiKeyStore(db_uri)
+    with account_authority_scope(None, None):
+        _, token = key_store.create(
+            "owner-c2", name="schedule-reader", scopes=("tasks",), expires_at=None, now=1
+        )
+    provider = _provider()
+    provider.set_account_check(accounts.accepts_generation)
+    provider.set_api_key_store(key_store.resolve, key_store.touch)
+
+    auth_app = FastAPI()
+    auth_app.state.conversation_store = conv_store
+    auth_app.state.scheduled_task_store = task_store
+
+    @auth_app.exception_handler(OmnigentError)
+    async def _handle_err(_request: Request, exc: OmnigentError) -> JSONResponse:
+        return JSONResponse(status_code=exc.http_status, content={"code": exc.code})
+
+    auth_app.add_middleware(AccountAuthenticationMiddleware, auth_provider=provider)
+    router = APIRouter()
+    add_attention_schedule_routes(router, hub, reminders, provider)
+    auth_app.include_router(router, prefix="/v1")
+    monkeypatch.setenv("OMNIGENT_WS_ALLOWED_ORIGINS", "")
+    with TestClient(
+        auth_app,
+        base_url="https://omni.example.test",
+        headers={"Authorization": "Bearer " + token},
+    ) as auth_client:
+        assert auth_client.get("/v1/me/schedule").status_code == 200
+        assert auth_client.post("/v1/me/schedule/suggest", json={}).status_code in (401, 403)
+        assert auth_client.post("/v1/me/schedule/merge", json={"ids": ["x"]}).status_code in (
+            401,
+            403,
+        )

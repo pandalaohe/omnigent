@@ -118,6 +118,7 @@ class AttentionDispatcher:
         self._clock = clock
         self._all_workspaces = all_workspaces
         self._last_housekeeping_at: float | None = None
+        self._session_idle_cursor: str | None = None
         self._app: Any | None = None
         self._task: asyncio.Task[None] | None = None
 
@@ -291,32 +292,42 @@ class AttentionDispatcher:
         from omnigent.server.attention.conditions import evaluate_tick_conditions
         from omnigent.server.attention.stall import evaluate_stalls_and_done_unticked_tick
 
-        stats["conditions_fired"] = await evaluate_tick_conditions(
-            reminders=self._reminders,
-            task_board_store=self._task_board_store,
-            conversation_store=self._conversation_store,
-            permission_store=self._permission_store,
-            inbox_item_store=self._inbox_item_store,
-            user_preferences_store=self._user_preferences_store,
-            owned_hosts=self._owned_hosts,
-            target_host_key=self._target_host_key,
-            now=ts,
-            all_workspaces=self._all_workspaces,
-        )
-        stall_stats = await evaluate_stalls_and_done_unticked_tick(
-            hub=self._hub,
-            task_board_store=self._task_board_store,
-            project_store=self._project_store,
-            conversation_store=self._conversation_store,
-            permission_store=self._permission_store,
-            user_preferences_store=self._user_preferences_store,
-            owned_hosts=self._owned_hosts,
-            target_host_key=self._target_host_key,
-            now=ts,
-            all_workspaces=self._all_workspaces,
-        )
-        stats["stalls_enqueued"] = stall_stats["stalls_enqueued"]
-        stats["done_unticked_enqueued"] = stall_stats["done_unticked_enqueued"]
+        try:
+            cond_fired, self._session_idle_cursor = await evaluate_tick_conditions(
+                reminders=self._reminders,
+                task_board_store=self._task_board_store,
+                conversation_store=self._conversation_store,
+                permission_store=self._permission_store,
+                inbox_item_store=self._inbox_item_store,
+                user_preferences_store=self._user_preferences_store,
+                owned_hosts=self._owned_hosts,
+                target_host_key=self._target_host_key,
+                now=ts,
+                all_workspaces=self._all_workspaces,
+                session_idle_cursor=self._session_idle_cursor,
+            )
+            stats["conditions_fired"] = cond_fired
+        except Exception:
+            _logger.warning(
+                "Attention condition tick failed; continuing wake dispatch", exc_info=True
+            )
+        try:
+            stall_stats = await evaluate_stalls_and_done_unticked_tick(
+                hub=self._hub,
+                task_board_store=self._task_board_store,
+                project_store=self._project_store,
+                conversation_store=self._conversation_store,
+                permission_store=self._permission_store,
+                user_preferences_store=self._user_preferences_store,
+                owned_hosts=self._owned_hosts,
+                target_host_key=self._target_host_key,
+                now=ts,
+                all_workspaces=self._all_workspaces,
+            )
+            stats["stalls_enqueued"] = stall_stats["stalls_enqueued"]
+            stats["done_unticked_enqueued"] = stall_stats["done_unticked_enqueued"]
+        except Exception:
+            _logger.warning("Attention stall tick failed; continuing wake dispatch", exc_info=True)
 
         grouped: dict[tuple[int, str, str], list[str]] = defaultdict(list)
         after: tuple[float, float, str] | None = None
