@@ -27,6 +27,11 @@ from omnigent.entities import Agent, Conversation
 from omnigent.errors import ElicitationDeclinedError, ErrorCode, OmnigentError
 from omnigent.harness_plugins import harness_display_name
 from omnigent.harnesses.codex_native.elicitation import codex_elicitation_id
+from omnigent.native.input_diagnostics import (
+    log_native_input_timing,
+    native_input_timing_start,
+    prompt_policy_timing_id,
+)
 from omnigent.native.native_coding_agents import (
     native_coding_agent_for_harness,
     native_coding_agent_for_wrapper_label,
@@ -2336,7 +2341,23 @@ def register_hooks_routes(
         request: Request,
         session_id: str,
     ) -> Response:
-        result = await _evaluate_policy_impl(request, session_id)
+        timing_started_ns = native_input_timing_start()
+        result: Response | None = None
+        try:
+            result = await _evaluate_policy_impl(
+                request, session_id, record_timing=timing_started_ns is not None
+            )
+        finally:
+            if timing_started_ns is not None:
+                log_native_input_timing(
+                    _logger,
+                    "native_prompt_policy",
+                    session_id,
+                    getattr(request.state, "prompt_policy_timing_id", None),
+                    timing_started_ns,
+                    "server_finished",
+                    status_code=result.status_code if result is not None else None,
+                )
         admission = getattr(request.state, "usage_admission", None)
         if admission is not None and result.body:
             payload = json.loads(bytes(result.body))
@@ -2360,6 +2381,8 @@ def register_hooks_routes(
     async def _evaluate_policy_impl(
         request: Request,
         session_id: str,
+        *,
+        record_timing: bool = False,
     ) -> Response:
         """
         Generic policy evaluation endpoint (proto-compatible).
@@ -2421,6 +2444,8 @@ def register_hooks_routes(
             payload = await request.json()
         except json.JSONDecodeError:
             return await independent_policy()
+        if record_timing:
+            request.state.prompt_policy_timing_id = prompt_policy_timing_id(payload)
         event = payload.get("event") if isinstance(payload, dict) else None
         if isinstance(event, dict) and event.get("type") == "PHASE_TOOL_CALL":
             data = event.get("data")

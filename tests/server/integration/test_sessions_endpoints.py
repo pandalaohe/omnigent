@@ -1359,6 +1359,7 @@ async def test_native_message_repeat_with_same_stable_id_forwards_once(
     client: httpx.AsyncClient,
     app: Any,
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
     harness: str,
     message_text: str,
     rejected_auth: bool,
@@ -1372,6 +1373,8 @@ async def test_native_message_repeat_with_same_stable_id_forwards_once(
     from omnigent.runtime import pending_inputs
     from omnigent.server.routes import sessions as sessions_module
 
+    monkeypatch.setenv("OMNIGENT_NATIVE_INPUT_TIMING", "1")
+    caplog.set_level("INFO", logger="omnigent.server.routes.sessions")
     pending_inputs.reset_for_tests()
     forwarded: list[httpx.Request] = []
 
@@ -1457,6 +1460,17 @@ async def test_native_message_repeat_with_same_stable_id_forwards_once(
                 return
             assert first.status_code == 202, first.text
             assert first.json()["forwarded"] is True
+            trace = [m for m in caplog.messages if m.startswith("native_first_input_dispatch ")]
+            assert [m.split()[1] for m in trace] == [
+                "stage=authorized_ingress",
+                "stage=runner_resolved",
+                "stage=relay_check_started",
+                "stage=relay_check_finished",
+            ]
+            assert all(m.split()[2] == f"session_id={session_id}" for m in trace)
+            stable_id = message["data"]["stable_id"]
+            assert all(m.split()[3] == f"correlation_id={stable_id}" for m in trace)
+            assert all(message_text not in m for m in trace)
             assert message_forwards() == 1
             # The runner learns the message's id so a failed turn can name it.
             forwarded_body = json.loads(

@@ -13374,6 +13374,7 @@ async def _dispatch_session_event_to_runner_impl(
     allow_terminals: bool | None = None,
     resolved_question_content: list[dict[str, Any]] | None = None,
     attention_hub: Any | None = None,
+    input_timing: Callable[[str], None] | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -13496,6 +13497,8 @@ async def _dispatch_session_event_to_runner_impl(
                 and (connection := host_registry.get(conv.host_id)) is not None
             ):
                 owner = connection.owner
+            if input_timing is not None:
+                input_timing("usage_admission_started")
             usage_id = await asyncio.to_thread(
                 admit_turn,
                 storage_location,
@@ -13504,6 +13507,8 @@ async def _dispatch_session_event_to_runner_impl(
                 resolve_harness=_resolve_session_harness,
                 owner_id=owner,
             )
+            if input_timing is not None:
+                input_timing("usage_admission_finished")
             from omnigent.usage_export.cutover import UsageCutoverStore
 
             if usage_id is not None:

@@ -76,6 +76,7 @@ from omnigent.models.model_override import (
     normalize_model_for_provider,
     validate_model_override,
 )
+from omnigent.native.input_diagnostics import log_native_input_timing, native_input_timing_start
 from omnigent.native.native_coding_agents import public_agent_name
 from omnigent.policies.builtins.safety import scheduled_task_review_error
 from omnigent.runner import flows
@@ -6161,6 +6162,8 @@ async def _post_created_child_message(
     message: str,
     *,
     remote: bool,
+    input_id: str | None = None,
+    record_timing: Callable[[str], None] | None = None,
 ) -> str | None:
     """Post a newly created child's first message, waiting out a remote launch.
 
@@ -6177,7 +6180,9 @@ async def _post_created_child_message(
     :returns: ``None`` on success; a short error description otherwise.
     """
     content: list[_JsonObject] = [{"type": "input_text", "text": message}]
-    input_id = uuid.uuid4().hex
+    input_id = input_id or uuid.uuid4().hex
+    if record_timing is not None:
+        record_timing("post_started")
     try:
         resp = await _post_child_message_event(
             server_client,
@@ -6702,7 +6707,22 @@ async def _finalize_created_session(
     message: object = None,
     placement: _CreatePlacement | None = None,
     inherited_host_id: str | None = None,
+    timing_started_ns: int | None = None,
 ) -> str:
+    initial_input_id = uuid.uuid4().hex if timing_started_ns is not None else None
+
+    def record_timing(stage: str) -> None:
+        log_native_input_timing(
+            _logger,
+            "child_first_input_submit",
+            str(data.get("id", "")),
+            initial_input_id,
+            timing_started_ns,
+            stage,
+        )
+
+    record_timing("finalization_started")
+
     async def deliver() -> str:
         try:
             if isinstance(message, str) and message:
@@ -6712,6 +6732,7 @@ async def _finalize_created_session(
                     _INITIAL_MESSAGE_LABEL,
                     json.dumps({"status": "pending"}),
                 )
+                record_timing("pending_stamp_finished")
             result = await _complete_created_session(
                 data,
                 server_client=server_client,
@@ -6722,6 +6743,8 @@ async def _finalize_created_session(
                 message=message,
                 placement=placement,
                 inherited_host_id=inherited_host_id,
+                initial_input_id=initial_input_id,
+                record_timing=record_timing if timing_started_ns is not None else None,
             )
         except Exception as exc:  # noqa: BLE001 - creation succeeded; retain its handle.
             _logger.warning("Created child finalization unsettled: %s", type(exc).__name__)
@@ -6761,6 +6784,8 @@ async def _complete_created_session(
     message: object = None,
     placement: _CreatePlacement | None = None,
     inherited_host_id: str | None = None,
+    initial_input_id: str | None = None,
+    record_timing: Callable[[str], None] | None = None,
 ) -> str:
     """
     Register the created child, post its first message, and build the handle.
@@ -6808,6 +6833,8 @@ async def _complete_created_session(
     )
 
     meta = await _fetch_session_metadata(server_client, child_id)
+    if record_timing is not None:
+        record_timing("metadata_read_finished")
     meta_host = _optional_string(meta.get("host_id")) if meta is not None else None
     workspace = _optional_string(meta.get("workspace")) if meta is not None else None
     if workspace is None and placement is not None:
@@ -6818,6 +6845,8 @@ async def _complete_created_session(
     host_name = placement.host_name if placement is not None else None
     if host_name is None and host_id is not None:
         host_name = await _host_name_for(server_client, host_id)
+    if record_timing is not None:
+        record_timing("host_lookup_finished")
     placement_label = _placement_label(host_name, workspace)
     remote = (
         placement is not None
@@ -6836,6 +6865,8 @@ async def _complete_created_session(
         stamp_error = await _patch_subagent_label(
             server_client, child_id, _subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY, work_id
         )
+        if record_timing is not None:
+            record_timing("dispatch_stamp_finished")
         if stamp_error is not None:
             initial_message = {
                 "status": "failed",
@@ -6854,10 +6885,17 @@ async def _complete_created_session(
                 placement_label=placement_label,
                 registered_by="sys_session_create",
             )
+            if record_timing is not None:
+                record_timing("registration_finished")
             delivery_unknown = None
             try:
                 post_error = await _post_created_child_message(
-                    server_client, child_id, message, remote=remote
+                    server_client,
+                    child_id,
+                    message,
+                    remote=remote,
+                    input_id=initial_input_id,
+                    record_timing=record_timing,
                 )
             except _ChildMessageDeliveryUnknown as exc:
                 delivery_unknown = exc
@@ -7719,6 +7757,9 @@ async def _execute_session_create_impl(
         if placement_mode != "child":
             return json.dumps(unconfirmed_creation)
         return json.dumps({"error": "server did not return a child session id"})
+    timing_started_ns = (
+        native_input_timing_start() if placement_mode == "child" and args.get("message") else None
+    )
     progress.data = data
     # A managed create is addressed to host_id; the session stays there, so cache it now.
     remember_session_host(data["id"], _optional_string(data.get("host_id")) or host_id)
@@ -7785,6 +7826,7 @@ async def _execute_session_create_impl(
         publish_event=publish_event,
         placement=placement,
         inherited_host_id=placement.caller_host_id,
+        timing_started_ns=timing_started_ns,
     )
 
 
@@ -8222,6 +8264,7 @@ async def _session_create_from_config_path(
     )
     if isinstance(data, str):
         return data
+    timing_started_ns = native_input_timing_start() if args.get("message") else None
     child_session_id = data.get("session_id")
     if not isinstance(child_session_id, str) or not child_session_id:
         return json.dumps({"error": "server did not return a child session id"})
@@ -8258,6 +8301,7 @@ async def _session_create_from_config_path(
         inherited_host_id=await _effective_host_id(
             server_client, conversation_id, metadata_only=True
         ),
+        timing_started_ns=timing_started_ns,
     )
 
 

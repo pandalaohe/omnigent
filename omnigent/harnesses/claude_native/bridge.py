@@ -146,6 +146,11 @@ from omnigent.inner.terminal_lifecycle import (
     TERMINAL_LAUNCH_SESSION_ID_ENV,
 )
 from omnigent.native import native_bridge_common, policy_allow_cache
+from omnigent.native.input_diagnostics import (
+    log_native_input_timing,
+    native_input_timing_start,
+    prompt_policy_timing_id,
+)
 from omnigent.native.native_cost_popup import _TMUX_LIST_TIMEOUT_S, _tmux_last_client_input
 from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 
@@ -11282,6 +11287,27 @@ def _tool_relay_handler_factory(
     # Remember a cancellation that races ahead of its /tool request.
     cancelled_ids: deque[str] = deque(maxlen=_MAX_CONCURRENT_MCP_REQUESTS * 2)
 
+    async def post_policy(
+        client: httpx.AsyncClient, target_session: str, url: str, payload: _JsonObject
+    ) -> httpx.Response:
+        started_ns = native_input_timing_start()
+        if started_ns is None or (request_id := prompt_policy_timing_id(payload)) is None:
+            return await client.post(url, json=payload)
+        response: httpx.Response | None = None
+        try:
+            response = await client.post(url, json=payload)
+            return response
+        finally:
+            log_native_input_timing(
+                _logger,
+                "native_prompt_policy",
+                target_session,
+                request_id,
+                started_ns,
+                "relay_finished",
+                status_code=response.status_code if response is not None else None,
+            )
+
     class _ToolRelayHandler(BaseHTTPRequestHandler):
         """HTTP handler for active Omnigent tool relay calls."""
 
@@ -11619,7 +11645,7 @@ def _tool_relay_handler_factory(
                 attempts += 1
                 retry_delay = 0.4
                 future = asyncio.run_coroutine_threadsafe(
-                    policy_client.post(url, json=request_body), loop
+                    post_policy(policy_client, session_id, url, request_body), loop
                 )
                 try:
                     timeout = (
@@ -11781,7 +11807,9 @@ def _tool_relay_handler_factory(
                 return
             session_component = urllib.parse.quote(session_id, safe="")
             url = f"/v1/sessions/{session_component}{path}"
-            future = asyncio.run_coroutine_threadsafe(policy_client.post(url, json=payload), loop)
+            future = asyncio.run_coroutine_threadsafe(
+                post_policy(policy_client, session_id, url, payload), loop
+            )
             try:
                 if watch_disconnect:
                     deadline = time.monotonic() + 86400.0

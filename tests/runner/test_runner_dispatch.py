@@ -10343,7 +10343,10 @@ async def test_sys_session_create_preserves_agent_paused_refusal() -> None:
 
 
 @pytest.mark.asyncio
-async def test_sys_session_create_spawns_child_and_posts_first_message() -> None:
+@pytest.mark.parametrize("trace_enabled", [False, True])
+async def test_sys_session_create_spawns_child_and_posts_first_message(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, trace_enabled: bool
+) -> None:
     """
     ``sys_session_create`` POSTs a JSON create with
     ``parent_session_id`` forced to the caller (child-only), then posts the
@@ -10357,6 +10360,8 @@ async def test_sys_session_create_spawns_child_and_posts_first_message() -> None
     from omnigent.runner import app as runner_app
     from omnigent.runner.tool_dispatch import execute_tool
 
+    monkeypatch.setenv("OMNIGENT_NATIVE_INPUT_TIMING", "1" if trace_enabled else "0")
+    caplog.set_level(logging.INFO, logger="omnigent.runner.tool_dispatch")
     captured: dict[str, Any] = {}
     event_posts: list[dict[str, Any]] = []
     entry_at_post: list[Any] = []
@@ -10396,7 +10401,7 @@ async def test_sys_session_create_spawns_child_and_posts_first_message() -> None
                     {
                         "agent_id": "ag_x",
                         "title": "auth",
-                        "message": "start",
+                        "message": "unlogged child prompt fixture",
                         "speed": "fast",
                         "permission_tier": "auto",
                     }
@@ -10421,7 +10426,23 @@ async def test_sys_session_create_spawns_child_and_posts_first_message() -> None
     assert "initial_items" not in captured
     # The message posts after the work entry exists.
     assert len(event_posts) == 1
-    assert event_posts[0]["data"]["content"][0]["text"] == "start"
+    assert event_posts[0]["data"]["content"][0]["text"] == "unlogged child prompt fixture"
+    trace = [m for m in caplog.messages if m.startswith("child_first_input_submit ")]
+    if trace_enabled:
+        assert [m.split()[1] for m in trace] == [
+            "stage=finalization_started",
+            "stage=pending_stamp_finished",
+            "stage=metadata_read_finished",
+            "stage=host_lookup_finished",
+            "stage=dispatch_stamp_finished",
+            "stage=registration_finished",
+            "stage=post_started",
+        ]
+        stable_id = event_posts[0]["data"]["stable_id"]
+        assert all(f"session_id=conv_child correlation_id={stable_id}" in m for m in trace)
+        assert all("unlogged child prompt fixture" not in m for m in trace)
+    else:
+        assert trace == []
     assert entry_at_post and entry_at_post[0] is not None
     assert entry is not None and entry.status == "launching"
     handle = json.loads(output)

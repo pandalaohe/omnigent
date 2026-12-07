@@ -1,5 +1,41 @@
 # Native harness diagnostics
 
+## First-input timings
+
+Set `OMNIGENT_NATIVE_INPUT_TIMING=1` on the server and host before starting
+their processes. The host passes the flag to new runners. This flag enables
+only the timing lines below in ordinary process logs. Remove it after taking the
+sample. Collect process logs at INFO level. For a Compose deployment, put the
+flag in the server service's `environment` in a temporary Compose override.
+
+- `child_first_input_submit` starts when the caller processes the successful
+  create response and ends when it is about to POST the initial message.
+  `finalization_started` shows elapsed time since the create response,
+  including the multipart route's caller-host lookup. Subsequent stages
+  identify metadata, label writes and registration.
+- `native_first_input_dispatch` follows native message requests that carry a
+  stable input ID. It starts at the HTTP handler before authorization and
+  records runner lookup, optional session initialization, the relay readiness
+  check and usage admission. Use the existing relay logs to identify new
+  subscriptions and heartbeats. This trace covers inline dispatch. A message
+  queued for managed startup has an ingress row. Its deferred dispatch runs
+  outside the HTTP trace.
+  Match these rows to the caller by session ID and stable input ID. A native
+  message sent independently from the web has only server rows.
+- `native_prompt_policy` records each prompt policy POST at the runner relay
+  and the evaluation time at the server. Match by session ID and policy request
+  ID. Retries reuse the same policy ID and emit separate rows. The relay
+  duration covers the HTTP round trip. The server duration covers the policy
+  handler, including authorization, usage admission and any approval wait.
+  These rows cover native prompts during the sample window.
+
+Elapsed milliseconds for caller and dispatch stages are cumulative within each
+process. Take stage differences within a process and use log timestamps to
+line up phases across processes. The timing lines carry IDs, stage names,
+elapsed milliseconds and HTTP status when available.
+
+## Harness stderr and terminal output
+
 `OMNIGENT_HARNESS_STDERR_ENABLED=1` enables the additional native diagnostic text
 exports described here. The flag defaults off. `true`, `yes`, and `on` also
 enable them; unset, `0`, or other values disable them. Set it in the environment

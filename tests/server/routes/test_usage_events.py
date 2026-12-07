@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import uuid
 from pathlib import Path
 
@@ -216,7 +217,7 @@ def _cutover_app(
 
 @pytest.mark.asyncio
 async def test_native_hook_and_plan_followup_cannot_bypass_a_hold(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     from unittest.mock import AsyncMock
 
@@ -237,13 +238,31 @@ async def test_native_hook_and_plan_followup_cannot_bypass_a_hold(
     app.include_router(
         create_sessions_router(conversations, SqlAlchemyAgentStore(uri)), prefix="/v1"
     )
+    monkeypatch.setenv("OMNIGENT_NATIVE_INPUT_TIMING", "1")
+    logger = logging.getLogger("omnigent.server.routes.sessions")
+    # The server's logging setup can have already installed a non-propagating handler.
+    monkeypatch.setattr(logger, "handlers", [caplog.handler])
+    monkeypatch.setattr(logger, "propagate", False)
+    caplog.set_level(logging.INFO, logger=logger.name)
     store = UsageCutoverStore(uri)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="https://omni.test"
     ) as client:
-        request = {"event": {"type": "PHASE_REQUEST", "data": {}, "context": {}}}
+        request_id = "elicit_evaluate_" + "b" * 32
+        request = {
+            "_omnigent_elicitation_id": request_id,
+            "event": {
+                "type": "PHASE_REQUEST",
+                "data": {"text": "unlogged prompt fixture"},
+                "context": {},
+            },
+        }
         admitted = await client.post(f"/v1/sessions/{conv.id}/policies/evaluate", json=request)
         assert admitted.status_code == 200, admitted.text
+        [trace] = [m for m in caplog.messages if m.startswith("native_prompt_policy ")]
+        assert f"stage=server_finished session_id={conv.id} correlation_id={request_id}" in trace
+        assert trace.endswith("status_code=200")
+        assert "unlogged prompt fixture" not in trace
         admission_id = admitted.json()["admission_id"]
         pending = pending_inputs.record(conv.id, [], admission_id=admission_id)
         store.create_hold("alice", host, "claude-native", 1)
