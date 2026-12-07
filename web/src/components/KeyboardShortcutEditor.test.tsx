@@ -71,11 +71,16 @@ describe("KeyboardShortcutEditor", () => {
     const { container } = renderEditor();
     const groups = [...container.querySelectorAll("details")];
     const tabList = screen.getByRole("tablist", { name: "Shortcut categories" });
-    expect(tabList.closest("[data-settings-item]")).toHaveTextContent(
-      SHORTCUT_CATEGORIES_ENTRY.label,
-    );
+    const categoryItem = tabList.closest("[data-settings-item]");
+    expect(categoryItem).toHaveTextContent(SHORTCUT_CATEGORIES_ENTRY.label);
     const tabs = within(tabList);
     expect(tabs.getAllByRole("tab")).toHaveLength(6);
+    for (const tab of tabs.getAllByRole("tab")) {
+      const panelId = tab.getAttribute("aria-controls");
+      expect(document.getElementById(panelId ?? "")?.closest("[data-settings-item]")).toBe(
+        categoryItem,
+      );
+    }
     expect(tabs.getByRole("tab", { name: /^General \d+$/, selected: true })).toBeVisible();
     expect(screen.getByRole("tabpanel")).toHaveTextContent("Start a new session");
     expect(screen.getByTestId("shortcut-editor-row-pollSessions")).not.toBeVisible();

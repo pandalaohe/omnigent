@@ -1166,13 +1166,14 @@ export function KeyboardShortcutEditor() {
   return (
     <div className="min-w-0">
       {toolbar}
-      <Tabs value={category} onValueChange={selectCategory} className="min-w-0">
-        <SettingsItem entry={SHORTCUT_CATEGORIES_ENTRY} hidden={forceOpen}>
+      <SettingsItem entry={SHORTCUT_CATEGORIES_ENTRY} className="min-w-0">
+        <Tabs value={category} onValueChange={selectCategory} className="min-w-0">
           <span className="sr-only">{SHORTCUT_CATEGORIES_ENTRY.label}</span>
           <TabsList
             ref={tabListRef}
             {...settingsControlProps(SHORTCUT_CATEGORIES_ENTRY, "category")}
             tabIndex={0}
+            hidden={forceOpen}
             className="h-auto! min-h-9 w-full min-w-0 max-w-full justify-start overflow-x-auto"
           >
             {SHORTCUT_CATEGORIES.map(({ id, label }) => {
@@ -1202,47 +1203,51 @@ export function KeyboardShortcutEditor() {
               );
             })}
           </TabsList>
-        </SettingsItem>
-        {forceOpen && (
-          <h2 className="text-ui font-medium">{interfaceText("shortcutsAllResults")}</h2>
-        )}
-        {SHORTCUT_CATEGORIES.map(({ id }) => {
-          const groups = visibleGroups.filter((group) => shortcutCategoryForGroup(group.id) === id);
-          const hasContent =
-            groups.length > 0 ||
-            (id === "general" && showMacKeyPositions) ||
-            (id === "menus" && showTerminalGroup) ||
-            (id === "mobile" && mobileControlsMatch);
-          return (
-            <TabsContent
-              key={id}
-              value={id}
-              forceMount
-              hidden={forceOpen ? !hasContent : category !== id}
-              tabIndex={-1}
-              {...(forceOpen && {
-                role: undefined,
-                "aria-labelledby": undefined,
-              })}
-              className="min-w-0"
-            >
-              {renderCategory(id, groups)}
-              {id === "mobile" && (
-                <div className="rounded-xl border border-border bg-card px-3 py-2">
-                  <h2 className="text-ui font-medium">{mobileControlsLabel}</h2>
-                  <p className="mt-1 text-sm text-muted-foreground">{mobileControlsDescription}</p>
-                  <TerminalBarEditor preferences={mobilePreferences} />
-                </div>
-              )}
-            </TabsContent>
-          );
-        })}
-        {forceOpen && !hasMatches && (
-          <p role="status" className="py-6 text-center text-ui text-muted-foreground">
-            {trimmedSearch ? `No shortcuts match “${trimmedSearch}”` : "No matching shortcuts."}
-          </p>
-        )}
-      </Tabs>
+          {forceOpen && (
+            <h2 className="text-ui font-medium">{interfaceText("shortcutsAllResults")}</h2>
+          )}
+          {SHORTCUT_CATEGORIES.map(({ id }) => {
+            const groups = visibleGroups.filter(
+              (group) => shortcutCategoryForGroup(group.id) === id,
+            );
+            const hasContent =
+              groups.length > 0 ||
+              (id === "general" && showMacKeyPositions) ||
+              (id === "menus" && showTerminalGroup) ||
+              (id === "mobile" && mobileControlsMatch);
+            return (
+              <TabsContent
+                key={id}
+                value={id}
+                forceMount
+                hidden={forceOpen ? !hasContent : category !== id}
+                tabIndex={-1}
+                {...(forceOpen && {
+                  role: undefined,
+                  "aria-labelledby": undefined,
+                })}
+                className="min-w-0"
+              >
+                {renderCategory(id, groups)}
+                {id === "mobile" && (
+                  <div className="rounded-xl border border-border bg-card px-3 py-2">
+                    <h2 className="text-ui font-medium">{mobileControlsLabel}</h2>
+                    <p className="mt-1 text-sm text-muted-foreground">
+                      {mobileControlsDescription}
+                    </p>
+                    <TerminalBarEditor preferences={mobilePreferences} />
+                  </div>
+                )}
+              </TabsContent>
+            );
+          })}
+          {forceOpen && !hasMatches && (
+            <p role="status" className="py-6 text-center text-ui text-muted-foreground">
+              {trimmedSearch ? `No shortcuts match “${trimmedSearch}”` : "No matching shortcuts."}
+            </p>
+          )}
+        </Tabs>
+      </SettingsItem>
       <span className="sr-only">
         Current platform: {platformLabel(currentShortcutPlatform())}. Effective shortcuts update
         immediately.
