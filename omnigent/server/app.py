@@ -2450,7 +2450,6 @@ def create_app(
         load_picker_curation,
         load_server_config,
         session_title_instructions,
-        startup_admission_policy,
     )
 
     resolved_server_config = load_server_config() if server_config is None else server_config
@@ -2495,7 +2494,6 @@ def create_app(
     branding_snapshot = load_branding_snapshot(resolved_server_config)
     picker_curation = load_picker_curation(resolved_server_config)
     title_instructions = session_title_instructions(resolved_server_config)
-    startup_policy = startup_admission_policy(resolved_server_config)
     trigger_poll_minutes = automation_trigger_poll_minutes(resolved_server_config)
     resolved_feature_flags = feature_flags or resolve_feature_flags()
     if harness_install is None:
@@ -2757,16 +2755,6 @@ def create_app(
         conversation_store, permission_store, user_preferences_store, project_store
     )
     from omnigent.entities import Conversation
-    from omnigent.server.startup_admission import active_startup_attempt
-    from omnigent.startup_protocol import StartupAttemptRef
-
-    async def _startup_recovery_control(
-        conversation: Conversation,
-    ) -> tuple[bool, StartupAttemptRef | None]:
-        if startup_admission is None:
-            return False, None
-        return await startup_admission.initialization_control(conversation)
-
     from omnigent.server.builtin_agent_prompts import session_instructions_override
     from omnigent.server.session_collab import collab_owner_for
 
@@ -2821,11 +2809,6 @@ def create_app(
             prefs_store=user_preferences_store,
         ),
         allow_terminals_resolver=_allow_terminals,
-        startup_control_resolver=lambda conversation: (
-            startup_policy is not None,
-            active_startup_attempt(conversation.id) if startup_policy is not None else None,
-        ),
-        startup_recovery_resolver=_startup_recovery_control,
         conversation_store=conversation_store,
         file_store=file_store,
         agent_store=agent_store,
@@ -2913,7 +2896,6 @@ def create_app(
         await archive_close_coordinator.start()
         subtree_cancel_coordinator.bind_runtime(
             scheduled_task_store=getattr(app_inst.state, "scheduled_task_store", None),
-            subagent_retry_admission=getattr(app_inst.state, "subagent_retry_admission", None),
             startup_inputs=getattr(app_inst.state, "startup_inputs", None),
             host_load_inputs=getattr(app_inst.state, "host_load_inputs", None),
             host_session_recoverer=getattr(app_inst.state, "host_session_recoverer", None),
@@ -3469,8 +3451,6 @@ def create_app(
                 drain_s=sandbox_config.shutdown_drain_s if sandbox_config is not None else 0.0
             )
             await cancel_detached_elicitation_tasks()
-            if startup_admission is not None:
-                await startup_admission.shutdown()
             if startup_inputs is not None:
                 await startup_inputs.shutdown()
             if host_session_recoverer is not None:
@@ -3537,8 +3517,7 @@ def create_app(
 
     startup_inputs = (
         ManagedStartupInputs(conversation_store, host_registry)
-        if startup_policy is not None
-        or isinstance(conversation_store, SqlAlchemyConversationStore)
+        if isinstance(conversation_store, SqlAlchemyConversationStore)
         or (sandbox_config is not None and sandbox_config.managed_launch_supported)
         or (
             isinstance(auth_provider, UnifiedAuthProvider)
@@ -3562,25 +3541,6 @@ def create_app(
         if startup_inputs is not None:
             startup_inputs.dispatch = handler
 
-    from omnigent.stores.session_startup_store import SessionStartupStore
-
-    app.state.startup_policy = startup_policy
-    app.state.startup_store = (
-        SessionStartupStore(conversation_store.storage_location)
-        if startup_policy is not None
-        or isinstance(conversation_store, SqlAlchemyConversationStore)
-        else None
-    )
-    from omnigent.server.startup_admission import StartupAdmission
-
-    startup_admission = (
-        StartupAdmission(
-            app.state.startup_store, conversation_store, host_registry, startup_policy
-        )
-        if startup_policy is not None
-        else None
-    )
-    app.state.startup_admission = startup_admission
     from omnigent.server.subagent_retry_admission import SubagentRetryAdmission
     from omnigent.stores.subagent_retry_store.sqlalchemy_store import (
         SqlAlchemySubagentRetryStore,
@@ -3599,8 +3559,6 @@ def create_app(
         if isinstance(conversation_store, SqlAlchemyConversationStore)
         else None
     )
-    if startup_admission is not None:
-        startup_admission.bind(app)
     app.state.permission_store = permission_store
     app.state.host_store = host_store
     app.state.project_host_binding_store = project_host_binding_store
@@ -6459,10 +6417,8 @@ def create_app(
             prefix="/v1",
             tags=["calling_defaults"],
         )
-    # Cross-host collaboration configuration (registered repositories,
-    # per-host bindings). Mounted only when the project store and both
-    # config stores are wired; the surface is always on (the former
-    # project_assignments flag is a deprecated no-op).
+    # Project code locations (registered repositories, per-host bindings).
+    # Mounted whenever the project store and both config stores are wired.
     if (
         project_store is not None
         and project_repository_store is not None
@@ -7184,17 +7140,6 @@ def create_app(
         # with no bound session still gets a session-less row.
         for session_id in [conv.id for conv in affected] or [None]:
             log_runner_exited(host_id, runner_id, error, session_id=session_id)
-        startups = app.state.startup_store
-        if startups is not None:
-            for conv in affected:
-                current = await asyncio.to_thread(startups.for_session, conv.id)
-                if current is not None and current.host_id == host_id and current.attempt_id:
-                    await asyncio.to_thread(
-                        startups.confirm_stopped,
-                        current.id,
-                        current.attempt_id,
-                        expected_runner_id=runner_id,
-                    )
         await _mark_runner_sessions_offline(
             affected,
             ErrorDetail(code=failure_code, message=error),
@@ -7889,7 +7834,6 @@ def create_app(
                 on_host_disconnect=_on_hosts_changed,
                 on_host_update=_on_hosts_changed,
                 conversation_store=conversation_store,
-                startup_store=app.state.startup_store,
                 agent_quota_service=agent_quota_service,
                 harness_install=app.state.harness_install,
                 sandbox_config=sandbox_config,
@@ -7908,11 +7852,6 @@ def create_app(
                 agent_cache=agent_cache,
                 feature_flags=resolved_feature_flags,
                 cli_retention_coordinator=cli_retention_coordinator,
-                register_startup_prepare=(
-                    lambda dispatch: setattr(startup_admission, "prepare_dispatch", dispatch)
-                )
-                if startup_admission is not None
-                else None,
                 harness_install=app.state.harness_install,
                 catalog_store=host_model_catalog_cache_store,
             ),

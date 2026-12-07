@@ -226,7 +226,6 @@ from omnigent.runner.session_runtime_lifecycle import (
     SessionRuntimeLock,
 )
 from omnigent.runner.sign_in_watch import build_sign_in_watch
-from omnigent.runner.startup_admission import StartupAdmission
 from omnigent.runner.subagent_recovery import build_subagent_recovery
 from omnigent.runner.subagent_routing import (
     PLAIN_SESSION,
@@ -311,18 +310,11 @@ from omnigent.server.schemas import (
     BackgroundSessionTitleRequest,
     BackgroundSessionTitleResponse,
     InputExecutionClaimEvent,
-    StartupClaimRequestEvent,
-    StartupProofEvent,
 )
 from omnigent.session_default_modes import SPEED_TIER_LABEL_KEY, valid_speed_tier
 from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
 from omnigent.spec.skill_sources import resolve_session_skills, session_skill_roots
 from omnigent.spec.types import AgentSpec, LocalToolInfo, SkillSpec
-from omnigent.startup_protocol import (
-    QUEUE_STARTUP_SOURCES,
-    SDK_STARTUP_SOURCES,
-    StartupAttemptRef,
-)
 from omnigent.util.dedicated_executor import DedicatedExecutor
 from omnigent.util.json_types import JsonObject as _JsonObject
 
@@ -1253,98 +1245,6 @@ def _wrap_as_message_event(body: _JsonObject) -> _JsonObject:
     if "input" in event_body:
         event_body["content"] = event_body.pop("input")
     return event_body
-
-
-async def _relay_startup_proof(
-    server_client: httpx.AsyncClient,
-    session_id: str,
-    event: object,
-    expected: StartupAttemptRef,
-    *,
-    admission: StartupAdmission | None = None,
-    expected_source: str = "codex",
-) -> bool:
-    """Consume a harness control frame using the runner's authenticated AP client."""
-    try:
-        proof = StartupProofEvent.model_validate(event)
-    except ValueError:
-        return False
-    observation = proof.observation
-    if observation.attempt != expected or not (
-        (observation.source in SDK_STARTUP_SOURCES and observation.source == expected_source)
-        or (
-            expected.mode == "startup_only"
-            and observation.phase == "opening_settled"
-            and observation.source == "runner"
-            and expected_source in QUEUE_STARTUP_SOURCES
-        )
-    ):
-        return False
-    if admission is not None and not admission.record_observation(session_id, observation):
-        return False
-    # The store accepts runner readiness before an input has a vendor binding.
-    # This runner reports it only after an owning SDK observation.
-    if observation.phase in ("runtime_ready", "tools_ready"):
-        observation = observation.model_copy(update={"source": "runner"})
-    for _ in range(3):
-        try:
-            response = await server_client.post(
-                f"/v1/sessions/{session_id}/startup/receipts",
-                json=observation.model_dump(),
-                timeout=5.0,
-            )
-        except httpx.TransportError:
-            continue
-        if response.status_code >= 500:
-            continue
-        if not 200 <= response.status_code < 300:
-            break
-        try:
-            result = response.json()
-        except ValueError:
-            break
-        return isinstance(result, dict) and result.get("accepted") is True
-    _logger.warning("Startup proof relay failed for session %s", session_id)
-    return False
-
-
-async def _relay_startup_claim(
-    server_client: httpx.AsyncClient,
-    harness_client: httpx.AsyncClient,
-    session_id: str,
-    event: object,
-    expected: StartupAttemptRef | None,
-) -> None:
-    """Answer a cold-boundary claim through the authenticated runner client."""
-    try:
-        claim = StartupClaimRequestEvent.model_validate(event)
-    except ValueError:
-        return
-    granted = False
-    if expected is not None and claim.attempt == expected:
-        try:
-            response = await server_client.post(
-                f"/v1/sessions/{session_id}/startup/claims",
-                json={
-                    "attempt": claim.attempt.model_dump(),
-                    "boundary": claim.boundary,
-                    "claim_id": claim.claim_id,
-                },
-                timeout=5.0,
-            )
-            response.raise_for_status()
-            granted = response.json().get("granted") is True
-        except (httpx.HTTPError, ValueError):
-            _logger.warning("Startup claim relay failed for session %s", session_id)
-    try:
-        response = await harness_client.post(
-            f"/v1/sessions/{session_id}/events",
-            json={"type": "startup_claim_result", "claim_id": claim.claim_id, "granted": granted},
-            timeout=5.0,
-        )
-        response.raise_for_status()
-    except httpx.HTTPError:
-        _logger.warning("Startup claim reply failed for session %s", session_id)
 
 
 class _RefusedTurnCancelled(asyncio.CancelledError):
@@ -2432,8 +2332,6 @@ def create_runner_app(
     mcp_manager: RunnerMcpManager | None = None,
     auth_token: str | None = None,
     auth_token_factory: Callable[[], str | None] | None = None,
-    root_startup_session_id: str | None = None,
-    root_startup_attempt: StartupAttemptRef | None = None,
     native_pane_idle_timeout_s: float | None = None,
 ) -> FastAPI:
     """Build a fresh runner FastAPI app.
@@ -2490,31 +2388,6 @@ def create_runner_app(
 
     observation_build = loaded_build()
     app = FastAPI(title="omnigent-runner")
-    startup_admission = StartupAdmission(
-        server_client,
-        root_session_id=root_startup_session_id,
-        root_attempt=root_startup_attempt,
-    )
-    app.state.startup_admission = startup_admission
-    app.state.register_startup_attempt = startup_admission.register
-    if process_manager is not None and hasattr(process_manager, "set_startup_admitter"):
-        process_manager.set_startup_admitter(startup_admission.admit_harness)
-
-    def _register_startup_control(
-        session_id: str, body: Mapping[str, object], *, initialization: bool = False
-    ) -> None:
-        raw_attempt = body.get("startup_attempt")
-        required = body.get("startup_required") is True or raw_attempt is not None
-        if initialization and type(body.get("startup_policy_enabled")) is bool:
-            startup_admission.set_policy(body.get("startup_policy_enabled") is True or required)
-        elif not required:
-            return
-        attempt = None
-        if raw_attempt is not None:
-            with contextlib.suppress(ValueError):
-                attempt = StartupAttemptRef.model_validate(raw_attempt)
-        startup_admission.register(session_id, attempt, required=required)
-
     from omnigent.usage_export.runtime import usage_capture_router
 
     app.include_router(usage_capture_router(server_client))
@@ -3116,7 +2989,7 @@ def create_runner_app(
     _desync_terminalized: dict[str, int] = {}
     app.state.desync_terminalized = _desync_terminalized
     _background_tasks: set[asyncio.Task[Any]] = set()
-    _input_execution_claims: dict[tuple[str, str], tuple[object, float, str, str | None]] = {}
+    _input_execution_claims: dict[tuple[str, str], tuple[float, str, str | None]] = {}
     _pending_input_executions: dict[tuple[str, str], InputExecutionClaim] = {}
     _abandoned_input_executions: dict[tuple[str, str], InputExecutionClaim] = {}
     # Refused receiver claims of live turns: (session id, turn id, input id).
@@ -3148,9 +3021,6 @@ def create_runner_app(
                 result.raise_for_status()
                 if result.json().get("state") in {"accepted", "rejected", "closed"}:
                     _control_receipts.pop((target, input_id), None)
-                    retry_runtime = getattr(app.state, "subagent_retry_runtime", None)
-                    if retry_runtime is not None:
-                        await retry_runtime.observe_control(target)
             except (httpx.HTTPError, KeyError, ValueError, RuntimeError):
                 # Keep the same receipt for the next input/reconnect boundary.
                 continue
@@ -3196,7 +3066,6 @@ def create_runner_app(
             _pending_input_executions.pop(key, None)
             expected = _input_execution_claims.get(key)
             if expected == (
-                claim.retry,
                 claim.admission_deadline,
                 claim.kind,
                 claim.workflow_answer_digest,
@@ -3355,12 +3224,11 @@ def create_runner_app(
         result = InputExecutionReceipt(reason="input_identity_conflict")
         if (
             expected is not ...
-            and frame.claim.retry == expected[0]
-            and frame.claim.admission_deadline == expected[1]
+            and frame.claim.admission_deadline == expected[0]
             and frame.claim.turn_id == _live_response_id.get(session_id)
         ):
             claim = frame.claim.model_copy(
-                update={"kind": expected[2], "workflow_answer_digest": expected[3]}
+                update={"kind": expected[1], "workflow_answer_digest": expected[2]}
             )
             _pending_input_executions[key] = claim
             while True:
@@ -3376,13 +3244,13 @@ def create_runner_app(
                     result = InputExecutionReceipt(
                         state="pending", reason="input_admission_unavailable"
                     )
-                if result.reason != "control_pending" or time.time() >= expected[1]:
+                if result.reason != "control_pending" or time.time() >= expected[0]:
                     break
                 await asyncio.sleep(0.05)
             while result.state == "pending":
                 # Query the original attempt while its receiver is still waiting.
                 # Closing early would fence a valid in-flight admission write.
-                expired = time.time() >= expected[1]
+                expired = time.time() >= expected[0]
                 result = await _resolve_receiver_input(session_id, claim, close=expired)
                 if result.state != "pending" or expired:
                     break
@@ -3451,7 +3319,7 @@ def create_runner_app(
                     peer is not None
                     and peer["attempt_id"] == frame.claim.input_id
                     and expected is not ...
-                    and expected[2] == "ordinary"
+                    and expected[1] == "ordinary"
                     and closed is not None
                     and closed.kind == "human"
                     and closed.state == "closed"
@@ -5278,12 +5146,8 @@ def create_runner_app(
                     status_code=409,
                     content={"error": "stale_generation", "detail": "session is archiving"},
                 )
-            raw_attempt = body.get("startup_attempt")
-            attempt = raw_attempt if isinstance(raw_attempt, dict) else {}
             started = time.monotonic()
             with log_attributes_scope(
-                startup_id=attempt.get("startup_id"),
-                startup_attempt=attempt.get("attempt_id"),
                 runner_generation=os.environ.get("OMNIGENT_RUNNER_ID"),
                 session_runtime_generation=expected_runtime_token,
             ):
@@ -5727,9 +5591,6 @@ def create_runner_app(
                 session_open_enabled=_session_open_enabled.get(session_id, False),
                 global_instructions=_session_global_instructions.get(session_id),
                 rebind_bridge=_rebind_claude_bridge,
-                startup_required=startup_admission.required(session_id),
-                admit_cold=startup_admission.native_admitter(session_id),
-                settle_empty=startup_admission.empty_settler(session_id),
             )
             _launch_pre: Callable[[bool], Awaitable[PreLaunchResult]] | None = None
             _launch_build: (
@@ -6089,7 +5950,7 @@ def create_runner_app(
         # the message, and re-process it once the recovery turn finishes —
         # causing the first message to be silently ignored (sandbox/lakebox
         # wake) or processed twice (managed relaunch).
-        _suppress_recovery = startup_admission.suppress_initialization_recovery(session_id) or (
+        _suppress_recovery = (
             init_context.envelope is not None and init_context.envelope.suppress_recovery_turn
         )
         recovery_usage_admission = None
@@ -6382,12 +6243,6 @@ def create_runner_app(
                 last_item_type=history[-1].get("type") if history else None,
             ),
         )
-        if harness_name in (*SDK_STARTUP_SOURCES, "acp"):
-            raw_attempt = body.get("startup_attempt")
-            if isinstance(raw_attempt, dict):
-                await startup_admission.opening_settled(
-                    session_id, StartupAttemptRef.model_validate(raw_attempt), waiting_input=True
-                )
         return JSONResponse(
             status_code=201,
             content={
@@ -6427,16 +6282,6 @@ def create_runner_app(
             },
         )
 
-    @app.post("/v1/sessions/{session_id}/startup/observations")
-    async def startup_observations(session_id: str, attempt: StartupAttemptRef) -> JSONResponse:
-        observations = startup_admission.observations_for(session_id, attempt)
-        if observations is None:
-            return JSONResponse(status_code=404, content={"error": "startup_attempt_not_current"})
-        return JSONResponse(
-            status_code=200,
-            content={"observations": [item.model_dump() for item in observations]},
-        )
-
     @app.post("/v1/sessions")
     async def create_session(request: Request) -> JSONResponse:
         body = await request.json()
@@ -6450,8 +6295,6 @@ def create_runner_app(
             )
         session_id = body.get("session_id")
         agent_id = body.get("agent_id")
-        if isinstance(session_id, str):
-            _register_startup_control(session_id, body, initialization=True)
         if not isinstance(session_id, str) or not isinstance(agent_id, str):
             return await _initialize_session(body)
         sub_agent_name = body.get("sub_agent_name")
@@ -6816,7 +6659,6 @@ def create_runner_app(
     @app.delete("/v1/sessions/{session_id}")
     async def delete_session(session_id: str) -> JSONResponse:
         _pending_codex_releases.pop(session_id, None)
-        startup_admission.forget(session_id)
         resource_registry.note_terminal_control_request(session_id, "delete_session")
         _cancel_claude_prompt_waiter(session_id)
         _unknown_sdk_peers(session_id, "runner_session_deleted")
@@ -8571,22 +8413,15 @@ def create_runner_app(
         """Give a buffered ordinary message a fresh consumption budget when it runs.
 
         The earlier forward's admission deadline was consumed by the queue wait.
-        Only ordinary frames are refreshed: a retry or wake keeps its own
-        deadline, so retry budgets never relax across a continuation turn.
+        Only ordinary frames are refreshed: a recovered input keeps its own deadline.
         """
-        if (
-            body.get("input_admission_required") is not True
-            or body.get("retry_guard") is not None
-            or body.get("_final_wake") is True
-            or body.get("recovered") is True
-        ):
+        if body.get("input_admission_required") is not True or body.get("recovered") is True:
             return
         deadline = time.time() + _BUFFERED_INPUT_ADMISSION_TIMEOUT_S
         body["input_admission_deadline"] = deadline
         input_id = body.get("input_id")
         if isinstance(input_id, str) and input_id:
             _input_execution_claims[(conv_id, input_id)] = (
-                None,
                 deadline,
                 "ordinary",
                 body.get("workflow_answer_digest"),
@@ -8621,7 +8456,7 @@ def create_runner_app(
                         else None
                     )
                     original_digest = (
-                        expectation[3]
+                        expectation[2]
                         if expectation is not None
                         else (original or _turn_message_bodies.get(conv_id, {})).get(
                             "workflow_answer_digest"
@@ -10577,7 +10412,6 @@ def create_runner_app(
         error: Mapping[str, object] | None = None,
         recovered: bool = False,
         terminal: TerminalEnvelope | None = None,
-        _retry_bypass: bool = False,
         confirmed_completion: bool = False,
         confirmed_cancellation: bool = False,
     ) -> _SubagentDeliveryAck:
@@ -10605,59 +10439,6 @@ def create_runner_app(
                 recovered=recovered
                 or (identity_data is not None and identity_data.get("recovered") is True),
             )
-        retry_runtime = getattr(app.state, "subagent_retry_runtime", None)
-        if retry_runtime is not None and not _retry_bypass:
-            retry_runtime.on_delivered = _settle_member_obligation_for_child
-
-            async def accept() -> _SubagentDeliveryAck:
-                assert retry_runtime is not None
-                if only_if_work_id is not None and (
-                    entry is None or entry.work_id != only_if_work_id
-                ):
-                    return _SubagentDeliveryAck(entry, False, False, "superseded_dispatch")
-                try:
-                    accepted = await retry_runtime.accept_terminal(
-                        terminal,
-                        output,
-                        parent_harness=_session_harness_name(entry.parent_session_id)
-                        if entry
-                        else None,
-                    )
-                except (httpx.HTTPError, ValueError, RuntimeError, OSError):
-                    if entry is not None:
-                        entry.recovery_result = (status, result_key, output)
-                        entry.terminal = terminal
-                    _logger.warning(
-                        "Retry terminal acknowledgement unavailable; child=%s", child_session_id
-                    )
-                    return _SubagentDeliveryAck(entry, False, False, "retry_state_unavailable")
-                if accepted is not None:
-                    if accepted.reason == "missing_parent_inbox" and not reported_by_server:
-                        _post_untracked_subagent_terminal_soon(
-                            child_session_id,
-                            status=status,
-                            output=output,
-                            terminal=terminal,
-                            require_parent=True,
-                        )
-                    return accepted
-                return _mark_subagent_terminal_and_wake(
-                    child_session_id,
-                    status=status,
-                    output=output,
-                    result_key=result_key,
-                    reported_by_server=reported_by_server,
-                    only_if_work_id=entry.work_id if entry else only_if_work_id,
-                    terminal=terminal,
-                    _retry_bypass=True,
-                    confirmed_completion=confirmed_completion,
-                    confirmed_cancellation=confirmed_cancellation,
-                )
-
-            task = asyncio.create_task(accept())
-            _background_tasks.add(task)
-            task.add_done_callback(_background_tasks.discard)
-            return _SubagentDeliveryAck(entry, False, False, "pending", pending=task)
         ack = mark_subagent_work_terminal(
             child_session_id,
             status=status,
@@ -10948,7 +10729,6 @@ def create_runner_app(
                 child_session_id, work_id=entry.work_id, remember_drained_delivery=True
             )
 
-    app.state.retry_final_delivered = _settle_member_obligation_for_child
     _subagent_recovery = build_subagent_recovery(
         app,
         _background_tasks=_background_tasks,
@@ -11876,14 +11656,6 @@ def create_runner_app(
             "model": msg_body.get("model", ""),
             "usage_admission": msg_body.get("usage_admission"),
         }
-        if startup_admission.required(conv):
-            harness_body["startup_required"] = True
-        if harness_name in QUEUE_STARTUP_SOURCES and isinstance(
-            msg_body.get("startup_attempt"), dict
-        ):
-            with contextlib.suppress(ValueError):
-                startup_ref = StartupAttemptRef.model_validate(msg_body["startup_attempt"])
-                harness_body["startup_attempt"] = startup_ref.model_dump()
         if isinstance(msg_body.get("peer_delivery"), dict):
             harness_body["peer_delivery"] = msg_body["peer_delivery"]
             if msg_body.get("peer_delivery_start") is True:
@@ -11924,8 +11696,6 @@ def create_runner_app(
             harness_body["_cancel_generation"] = cancel_gen
         for admission_field in (
             "input_admission_required",
-            "retry_guard",
-            "auto_retry",
             "input_admission_deadline",
             "strict_native_steer",
             "expected_native_turn_id",
@@ -12644,9 +12414,6 @@ def create_runner_app(
                         peer_messaging_enabled=_session_peer_messaging_enabled.get(conv_id, False),
                         session_open_enabled=_session_open_enabled.get(conv_id, False),
                         global_instructions=_session_global_instructions.get(conv_id),
-                        startup_required=startup_admission.required(conv_id),
-                        admit_cold=startup_admission.native_admitter(conv_id),
-                        settle_empty=startup_admission.empty_settler(conv_id),
                     ),
                     ensure_locks=_opencode_terminal_ensure_locks,
                     resolve_agent_spec=(
@@ -12818,12 +12585,6 @@ def create_runner_app(
                 should_dispatch_locally,
             )
 
-            startup_ref = None
-            if harness_name in QUEUE_STARTUP_SOURCES and isinstance(
-                body.get("startup_attempt"), dict
-            ):
-                with contextlib.suppress(ValueError):
-                    startup_ref = StartupAttemptRef.model_validate(body["startup_attempt"])
             turn_input_identity = _input_identity(body)
             _native_acceptance: NativeTurnAcceptance | None = None
 
@@ -12967,10 +12728,6 @@ def create_runner_app(
                         await asyncio.to_thread(
                             begin_admitted_turn, conv_id, harness_name, usage_admission
                         )
-            if startup_admission.required(conv_id):
-                event_body["startup_required"] = True
-            else:
-                event_body.pop("startup_required", None)
             event_body.pop("permission_tier", None)
             event_body.pop("host_permission_full", None)
             event_body.pop("acp_session_id", None)
@@ -13190,19 +12947,13 @@ def create_runner_app(
                 if (
                     event_body.get("input_admission_required") is True
                     and execution is not None
-                    and execution[0] is None
-                    and execution[2] == "ordinary"
-                    and execution[1] <= time.time()
+                    and execution[1] == "ordinary"
+                    and execution[0] <= time.time()
                 ):
                     # Queue wait and harness setup are outside the consumption attempt.
                     deadline = time.time() + _BUFFERED_INPUT_ADMISSION_TIMEOUT_S
                     event_body["input_admission_deadline"] = deadline
-                    _input_execution_claims[execution_key] = (
-                        None,
-                        deadline,
-                        "ordinary",
-                        execution[3],
-                    )
+                    _input_execution_claims[execution_key] = (deadline, "ordinary", execution[2])
                 _notice_check_body = {
                     k: event_body[k]
                     for k in ("pending_id", "delivery_attempt_id", "_approval_notice_claim_id")
@@ -13374,26 +13125,6 @@ def create_runner_app(
                                 _evt_type = event.get("type")
                                 if _evt_type == "input.execution.claim":
                                     await _relay_input_execution_claim(client, conv_id, event)
-                                    continue
-                                if _evt_type == "startup.claim.requested":
-                                    await _relay_startup_claim(
-                                        server_client,
-                                        client,
-                                        conv_id,
-                                        event,
-                                        startup_ref,
-                                    )
-                                    continue
-                                if _evt_type == "startup.proof":
-                                    if startup_ref is not None:
-                                        await _relay_startup_proof(
-                                            server_client,
-                                            conv_id,
-                                            event,
-                                            startup_ref,
-                                            admission=startup_admission,
-                                            expected_source=harness_name,
-                                        )
                                     continue
                                 if _evt_type == SDK_PEER_STREAM_EVENT:
                                     try:
@@ -14183,9 +13914,6 @@ def create_runner_app(
                     status_code=409, content={"error": "input_acceptance_unresolved"}
                 )
             await _flush_control_receipts(conversation_id)
-            _register_startup_control(conversation_id, body)
-            if body.get("startup_attempt") is None:
-                await startup_admission.refresh_exemption(conversation_id)
         _logger.info(
             "post_session_events: conv=%s type=%s active=%s buffer_len=%d content_types=%s "
             "model_override=%s",
@@ -14998,20 +14726,11 @@ def create_runner_app(
                     )
             execution_claim = None
             if message_body.get("input_admission_required") is True:
-                from omnigent.entities.subagent_retry import RetryExecutionGuard
-
                 input_id = message_body.get("input_id")
                 if not isinstance(input_id, str) or not input_id:
                     return JSONResponse(
                         status_code=422, content={"error": "missing_input_identity"}
                     )
-                retry_guard = (
-                    RetryExecutionGuard.model_validate(message_body["retry_guard"])
-                    if message_body.get("retry_guard") is not None
-                    else None
-                )
-                if retry_guard is not None and conversation_id in _active_turns:
-                    return JSONResponse(status_code=409, content={"error": "retry_receiver_busy"})
                 deadline = message_body.get("input_admission_deadline")
                 if not isinstance(deadline, (float, int)) or isinstance(deadline, bool):
                     return JSONResponse(
@@ -15020,11 +14739,8 @@ def create_runner_app(
                 execution_claim = (
                     (conversation_id, input_id),
                     (
-                        retry_guard,
                         deadline,
-                        "wake"
-                        if message_body.get("_final_wake") is True
-                        else ("recovery" if message_body.get("recovered") is True else "ordinary"),
+                        "recovery" if message_body.get("recovered") is True else "ordinary",
                         message_body.get("workflow_answer_digest"),
                     ),
                 )
@@ -16282,8 +15998,6 @@ def create_runner_app(
                         reported_by_server=True,
                         terminal_data=data if isinstance(data, dict) else None,
                     )
-            if delivery_ack is not None and delivery_ack.pending is not None:
-                delivery_ack = await asyncio.shield(delivery_ack.pending)
             if delivery_ack is not None:
                 settled = delivery_ack.entry
                 if (
@@ -16339,8 +16053,6 @@ def create_runner_app(
             return Response(status_code=204)
 
         if body_type == "stop_session":
-            if startup_admission.required(conversation_id):
-                startup_admission.register(conversation_id, None)
             _recovery_blocked_sessions.add(conversation_id)
             resource_registry.note_terminal_control_request(conversation_id, "stop_session")
             _cancel_claude_prompt_waiter(conversation_id)
@@ -16425,8 +16137,6 @@ def create_runner_app(
                 _observe_cancel_generation(conversation_id, g)
                 _cli_runtime_lifecycle.observe_cancel_generation(conversation_id, g)
                 _recovery_blocked_sessions.add(conversation_id)
-                if startup_admission.required(conversation_id):
-                    startup_admission.register(conversation_id, None)
                 # Step 2: move queued buffer into the merged hold synchronously.
                 _merge_cancel_hold(conversation_id, g)
                 # Step 3: cancel setup-phase turn first, then quiesce non-cancellable deliveries.
@@ -17764,9 +17474,6 @@ def create_runner_app(
             if not async_task.done():
                 async_task.cancel()
             dropped.append({"kind": "async", "id": handle_id, "label": async_task.get_name()})
-        retry_runtime = getattr(app.state, "subagent_retry_runtime", None)
-        if retry_runtime is not None:
-            await retry_runtime.succeed_parent(session_id, target_session_id)
         return JSONResponse(
             status_code=200,
             content={"status": "rekeyed", "dropped": dropped, "moved_timers": moved_timers},
@@ -17787,17 +17494,12 @@ def create_runner_app(
         _deliver_retained_subagent_results(session_id)
         if held:
             entries = [
-                entry
-                for entry in list_subagent_work(session_id)
-                if entry.completed_at is not None and entry.retry_chain_id is None
+                entry for entry in list_subagent_work(session_id) if entry.completed_at is not None
             ]
             if entries:
                 _wake_for_delivered_result(
                     max(entries, key=lambda entry: entry.completed_at or 0.0)
                 )
-        retry_runtime = getattr(app.state, "subagent_retry_runtime", None)
-        if retry_runtime is not None:
-            await retry_runtime.recover_parent(session_id)
         return JSONResponse(
             status_code=200,
             content={"status": "released", "delivered": len(held)},
@@ -17988,7 +17690,6 @@ def create_runner_app(
         _session_open_enabled=_session_open_enabled,
         _session_peer_messaging_enabled=_session_peer_messaging_enabled,
         _session_worktree_value=_session_worktree_value,
-        startup_admission=startup_admission,
         auth_token_factory=auth_token_factory,
         filesystem_registry=filesystem_registry,
         resource_registry=resource_registry,

@@ -126,7 +126,6 @@ class FakeHost:
                     if isinstance(frame, HostLaunchRunnerFrame):
                         assert frame.purpose == "host_terminals"
                         assert frame.session_id is None and frame.harness is None
-                        assert not frame.startup_required
                         if self.terminal_runner_id:
                             reply = HostLaunchRunnerResultFrame(
                                 frame.request_id, "exists", exists=self.terminal_runner_id
@@ -227,7 +226,6 @@ def setup(runtime_init, db_uri, tmp_path, monkeypatch):
             auth_provider=provider,
             account_store=accounts if auth_mode == "accounts" else None,
             host_sharded=True,
-            server_config={"startup_admission": {"enabled": True, "mode": "startup_only"}},
         )
         app.state.host_terminals.reconnect_timeout_s = 2
         app.state.host_terminals.launch_timeout_s = 2
@@ -262,27 +260,13 @@ def conversation_count(app):
         return session.scalar(select(func.count()).select_from(SqlConversationMetadata))
 
 
-async def test_standalone_terminal_with_full_startup_queue_and_session_churn(setup, tmp_path):
+async def test_standalone_terminal_with_session_churn(setup, tmp_path):
     make_server, owner_headers, other_headers, owner = setup
     server = make_server()
     host = FakeHost(server, tmp_path, owner_headers)
     await server.start()
     try:
         await host.start()
-        startups = server.app.state.startup_store
-        with account_authority_scope(owner.id, owner.account_generation):
-            startups.configure(_HOST, mode="startup_only")
-            for _ in range(3):
-                startups.enqueue(
-                    owner_user_id=owner.id,
-                    host_id=_HOST,
-                    session_id=uuid.uuid4().hex,
-                    operation_key=uuid.uuid4().hex,
-                    input_id=uuid.uuid4().hex,
-                )
-            assert startups.reserve(_HOST) is not None
-            assert startups.reserve(_HOST) is not None
-            assert startups.reserve(_HOST) is None
         before = conversation_count(server.app)
         async with httpx.AsyncClient(base_url=server.url, headers=owner_headers) as client:
             assert (await client.get(f"/v1/hosts/{_HOST}/terminals")).json() == {"terminals": []}
@@ -319,7 +303,7 @@ async def test_standalone_terminal_with_full_startup_queue_and_session_churn(set
                     await other.post(f"/v1/hosts/{_HOST}/terminals", json={})
                 ).status_code == 403
             with account_authority_scope(owner.id, owner.account_generation):
-                conversations = server.app.state.startup_admission.conversations
+                conversations = server.app.state.conversation_store
                 conv = conversations.create_conversation(
                     host_id=_HOST, workspace="/opt/work/sample"
                 )

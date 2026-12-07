@@ -5676,3 +5676,98 @@ async def test_live_mcp_routes_reach_only_an_executor_that_reports_them() -> Non
             await client.post(reconnect_path, json={"name": "docs"}),
         ):
             assert (resp.status_code, resp.json()["error"]) == (404, "unsupported")
+
+
+async def test_rejected_overlap_preserves_first_adapter_stream_and_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A refused overlapping turn leaves the first turn's stream, callbacks and client intact."""
+    from unittest.mock import patch
+
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor, _ClaudeClientState
+    from omnigent.inner.executor import TextChunk, ToolCallRequest, TurnComplete
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import PolicyVerdictPayload, TurnContext
+    from omnigent.server.schemas import CreateResponseRequest
+
+    def refuse_real_sdk() -> None:
+        pytest.fail("This test must supply a fake SDK before running a query")
+
+    monkeypatch.setattr("omnigent.inner.claude_sdk_executor._ensure_sdk", refuse_real_sdk)
+    monkeypatch.setattr("omnigent.inner.claude_sdk_executor._find_system_claude", lambda: None)
+    executor = ClaudeSDKExecutor()
+    client = AsyncMock()
+    state = _ClaudeClientState(client=client, model=None)
+    executor._clients["session"] = state
+    adapter = ExecutorAdapter(lambda: executor, session_key="session")
+    adapter._executor = executor
+    ready = asyncio.Event()
+    release = asyncio.Event()
+    bridge_results: list[Any] = []
+    policy_verdicts: list[Any] = []
+    turn_count = 0
+
+    async def fake_impl(*args: Any) -> AsyncIterator[Any]:
+        nonlocal turn_count
+        turn_count += 1
+        if turn_count > 1:
+            yield TurnComplete(response="unexpected overlapping turn")
+            return
+        yield TextChunk(text="first response")
+        yield ToolCallRequest(
+            name="mcp__omnigent__search.web",
+            args={"q": "first"},
+            metadata={"call_id": "call_first"},
+        )
+        ready.set()
+        await release.wait()
+        bridge_results.append(await executor._tool_executor("search.web", {"q": "first"}))
+        policy_verdicts.append(
+            await executor._policy_evaluator("PHASE_TOOL_CALL", {"name": "search.web"})
+        )
+        yield TurnComplete(response="finished")
+
+    first = CreateResponseRequest(model="agent", input="first")
+    second = CreateResponseRequest(model="agent", input="second")
+    first_ctx = TurnContext("resp_" + "a" * 32, asyncio.Queue(), asyncio.Event(), "session")
+    second_ctx = TurnContext("resp_" + "b" * 32, asyncio.Queue(), asyncio.Event(), "session")
+    first_ctx.dispatch_tool = AsyncMock(return_value="first tool output")
+    second_ctx.dispatch_tool = AsyncMock(return_value="wrong turn")
+    first_ctx.evaluate_policy = AsyncMock(
+        return_value=PolicyVerdictPayload(action="POLICY_ACTION_ALLOW")
+    )
+    second_ctx.evaluate_policy = AsyncMock(
+        return_value=PolicyVerdictPayload(action="POLICY_ACTION_DENY")
+    )
+    with (
+        patch.object(executor, "_run_turn_impl", fake_impl),
+        patch.object(adapter, "_safe_interrupt", new_callable=AsyncMock) as cleanup,
+        patch.object(executor, "_force_close_client", new_callable=AsyncMock),
+    ):
+        first_task = asyncio.create_task(adapter.run_turn(first, first_ctx))
+        try:
+            await asyncio.wait_for(ready.wait(), timeout=2)
+            with pytest.raises(RuntimeError, match="query already active"):
+                await adapter.run_turn(second, second_ctx)
+        finally:
+            release.set()
+            await first_task
+        assert bridge_results == [{"result": "first tool output"}]
+        assert [verdict.action for verdict in policy_verdicts] == ["POLICY_ACTION_ALLOW"]
+        assert turn_count == 1
+        first_ctx.dispatch_tool.assert_awaited_once_with(
+            call_id="call_first",
+            name="search.web",
+            arguments='{"q": "first"}',
+            agent="agent",
+        )
+        second_ctx.dispatch_tool.assert_not_awaited()
+        first_ctx.evaluate_policy.assert_awaited_once()
+        second_ctx.evaluate_policy.assert_not_awaited()
+        await asyncio.sleep(0)
+        cleanup.assert_not_awaited()
+        assert adapter._executor is executor
+        assert executor._clients["session"] is state
+        assert "session" not in executor._crashed_sessions
+        await executor.close_session("session")
+        client.disconnect.assert_awaited_once()

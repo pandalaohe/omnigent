@@ -20,7 +20,7 @@ _logger = logging.getLogger(__name__)
 FEATURES_ENV_VAR = "OMNIGENT_FEATURES"
 _REMOVED_HARNESS_INSTALL_ENV_VAR = "OMNIGENT_HARNESS_INSTALL_ENABLED"
 # Features made unconditional; leftover names or ``-name`` kill switches are ignored.
-_RETIRED_FEATURES = frozenset({"custom_agents_settings_ui"})
+_RETIRED_FEATURES = frozenset({"custom_agents_settings_ui", "project_assignments"})
 
 
 class Feature(StrEnum):
@@ -38,7 +38,6 @@ class Feature(StrEnum):
     MCP_DISABLED_SERVERS_CLAUDE = "mcp_disabled_servers_claude"
     MCP_DISABLED_SERVERS_CODEX = "mcp_disabled_servers_codex"
     CANVAS = "canvas"
-    PROJECT_ASSIGNMENTS = "project_assignments"
     SESSION_PEER_MESSAGING = "session_peer_messaging"
     SDK_PEER_STEERING = "sdk_peer_steering"
     IMPORT_REVIEW = "import_review"
@@ -258,16 +257,6 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         default_enabled=True,
     ),
     FeatureDefinition(
-        feature=Feature.PROJECT_ASSIGNMENTS,
-        description=(
-            "Deprecated no-op (removal target 0.17.0): project repositories and "
-            "host bindings are always on; accepted so OMNIGENT_FEATURES keeps "
-            "resolving and old web clients keep showing their tab"
-        ),
-        owner="server",
-        review_by_release="0.16.0",
-    ),
-    FeatureDefinition(
         feature=Feature.SESSION_PEER_MESSAGING,
         description=(
             "Peer messaging between sessions the same user owns: "
@@ -438,17 +427,9 @@ class FeatureFlags:
         return self.intents.get(feature, FeatureIntent.AUTOMATIC)
 
     def frontend_dict(self) -> dict[str, bool]:
-        """Return every frontend-visible feature and its resolved value.
-
-        ``project_assignments`` always reports true: the routes are ungated,
-        so a web client from before the change must keep showing its tab.
-        """
+        """Return every frontend-visible feature and its resolved value."""
         return {
-            definition.feature.value: (
-                True
-                if definition.feature is Feature.PROJECT_ASSIGNMENTS
-                else self.enabled(definition.feature)
-            )
+            definition.feature.value: self.enabled(definition.feature)
             for definition in FEATURE_DEFINITIONS
             if definition.frontend_visible
         }

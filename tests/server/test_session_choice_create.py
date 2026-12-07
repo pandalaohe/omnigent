@@ -3818,7 +3818,6 @@ async def project_choice_env(runtime_init, db_uri, tmp_path, mock_llm, monkeypat
     )
     app.state.host_store = host_store
     app.state.host_registry = None
-    app.state.startup_admission = None
     from omnigent.server.routes import _session_create_validation, _workspace_validation
     from omnigent.server.routes._sessions import helpers as helpers_mod
     from omnigent.server.routes._sessions import orchestration as orch_mod
@@ -4306,7 +4305,6 @@ async def test_project_blocked_agents_enforced_at_funnel_choice_routing_and_suba
     from omnigent.server.routes._sessions import orchestration as orch_mod
 
     with monkeypatch.context() as mp:
-        mp.setattr(env.app.state, "startup_admission", None)
         mp.setattr(
             orch_mod,
             "native_coding_agent_for_agent_name",

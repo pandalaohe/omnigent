@@ -373,12 +373,7 @@ def create_global_instructions_router(
                 if approval_service is not None
                 else ""
             )
-            text = compose_session_text(
-                "\n\n".join(part for part in (text, pass_line) if part),
-                has_parent=False,
-                spawn=False,
-                session_text=conv.session_prompt or "",
-            )
+            text = "\n\n".join(part for part in (text, pass_line) if part and part.strip())
             result = _to_response(None)
             result["text"] = text or ""
             return result
@@ -605,7 +600,6 @@ def create_global_instructions_router(
                 if conv is not None and approval_service is not None
                 else ""
             ),
-            session_prompt=conv.session_prompt or "" if conv is not None else "",
         )
         result["route"] = {
             "host_id": host_id,

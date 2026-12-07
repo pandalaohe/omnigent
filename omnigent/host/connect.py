@@ -172,8 +172,6 @@ from omnigent.host.frames import (
     HostSkillContentResultFrame,
     HostSkillsFrame,
     HostSkillsResultFrame,
-    HostStartupClaimFrame,
-    HostStartupClaimResultFrame,
     HostStatFrame,
     HostStatResultFrame,
     HostStopRunnerFrame,
@@ -1769,7 +1767,6 @@ class HostProcess:
         # Status queries wait for this runner's queued launch before deciding
         # that an unregistered runner is unknown.
         self._pending_runner_launches: dict[str, set[asyncio.Future[None]]] = {}
-        self._startup_claims: dict[str, asyncio.Future[bool]] = {}
         self._startup_generation: str | None = None
         # Launch request ids whose runner process has been spawned; a handler
         # fault after that point is not reported as a failed launch.
@@ -2406,8 +2403,8 @@ class HostProcess:
             runner_log_scope(frame.session_id, log_runner_id),
             scheduled_run_scope(frame.scheduled_run, session_id=frame.session_id),
             log_attributes_scope(
-                startup_id=frame.startup.startup_id if frame.startup else frame.request_id,
-                startup_attempt=frame.startup.attempt_id if frame.startup else frame.request_id,
+                startup_id=frame.request_id,
+                startup_attempt=frame.request_id,
                 runner_generation=log_runner_id,
             ),
         ):
@@ -2442,42 +2439,6 @@ class HostProcess:
                     ),
                 )
 
-    async def _claim_startup(self, frame: HostLaunchRunnerFrame, *, spawn: bool = False) -> bool:
-        """Revalidate permission on this authenticated connection before cold work."""
-        if frame.startup is None:
-            return not frame.startup_required
-        ws = self._ws
-        generation = self._startup_generation
-        if (
-            ws is None
-            or not frame.session_id
-            or not frame.binding_token.strip()
-            or generation is None
-        ):
-            return False
-        request_id = uuid.uuid4().hex
-        future: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
-        self._startup_claims[request_id] = future
-        try:
-            await self._send_text(
-                ws,
-                encode_host_frame(
-                    HostStartupClaimFrame(
-                        request_id=request_id,
-                        session_id=frame.session_id,
-                        runner_id=token_bound_runner_id(frame.binding_token),
-                        attempt=frame.startup,
-                        boundary="runner_spawn" if spawn else "runner_prepare",
-                    )
-                ),
-            )
-            granted = await asyncio.wait_for(future, timeout=125)
-            return granted and self._ws is ws and self._startup_generation == generation
-        except (ConnectionError, OSError, TimeoutError):
-            return False
-        finally:
-            self._startup_claims.pop(request_id, None)
-
     async def _handle_launch_impl(
         self,
         frame: HostLaunchRunnerFrame,
@@ -2501,7 +2462,7 @@ class HostProcess:
         terminal_runner = frame.purpose == "host_terminals"
         prepare_started = time.monotonic()
         if terminal_runner:
-            if frame.session_id or frame.harness or frame.inference_config or frame.startup:
+            if frame.session_id or frame.harness or frame.inference_config:
                 return self._launch_failed(frame, "terminal runners cannot host sessions")
             if not self._host_terminals_supported():
                 return self._launch_failed(frame, "host terminals are not supported")
@@ -2519,8 +2480,6 @@ class HostProcess:
         known_runner_id = (
             token_bound_runner_id(frame.binding_token) if frame.binding_token.strip() else None
         )
-        # Reusing the exact live generation performs no cold work and must not
-        # consume the one-shot startup boundary a second time.
         existing = self._runners.get(known_runner_id) if known_runner_id is not None else None
         if existing is not None and await asyncio.to_thread(existing.proc.poll) is None:
             if existing.session_id != (frame.session_id or None):
@@ -2530,10 +2489,6 @@ class HostProcess:
                 status="exists",
                 runner_id=known_runner_id or "",
                 exists=known_runner_id,
-            )
-        if not await self._claim_startup(frame):
-            return self._launch_failed(
-                frame, "Startup permission is no longer current", error_code="startup_not_admitted"
             )
         # Refuse to spawn for a harness this machine can't actually run —
         # otherwise the runner starts, the session looks alive, and the
@@ -2703,8 +2658,6 @@ class HostProcess:
         # pass it so runner-level log records can be attributed to that session.
         if frame.session_id:
             env[PRIMARY_SESSION_ID_ENV_VAR] = frame.session_id
-        if frame.startup is not None:
-            env["OMNIGENT_STARTUP_ATTEMPT"] = frame.startup.model_dump_json()
         # The runner is 1:1 with this host's owner (cross-owner co-location is
         # rejected server-side), so hand it our resolved owner for user_id
         # attribution of runner-level log records.
@@ -2732,10 +2685,6 @@ class HostProcess:
         # abandoned fork would never be watched, stopped, or reaped, and the
         # zygote would retain its exit status forever. On cancellation we let
         # the spawn land and then tear that runner down.
-        if not await self._claim_startup(frame, spawn=True):
-            return self._launch_failed(
-                frame, "Startup permission changed before spawn", error_code="startup_not_admitted"
-            )
         _logger.info(
             "Runner startup preparation finished",
             extra=debug_event(
@@ -7093,9 +7042,6 @@ class HostProcess:
                     self._start_frame_task(ws, raw)
         finally:
             self._startup_generation = None
-            for claim in tuple(self._startup_claims.values()):
-                if not claim.done():
-                    claim.set_result(False)
             rate_limits_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await rate_limits_task
@@ -8408,11 +8354,7 @@ class HostProcess:
             # Defensive for direct callers; production handles this inline in
             # _serve_frames so detached request tasks cannot swallow it.
             self._raise_connection_error(frame)
-        if isinstance(frame, HostStartupClaimResultFrame):
-            pending = self._startup_claims.get(frame.request_id)
-            if pending is not None and not pending.done():
-                pending.set_result(frame.granted)
-        elif isinstance(frame, HostLaunchRunnerFrame):
+        if isinstance(frame, HostLaunchRunnerFrame):
             completion: asyncio.Future[None] = asyncio.get_running_loop().create_future()
             if frame.binding_token.strip():
                 self._track_pending_runner_launch(

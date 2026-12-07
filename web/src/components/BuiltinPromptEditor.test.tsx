@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { BuiltinPromptEditor } from "./BuiltinPromptEditor";
-import { SessionPromptField } from "./SessionPromptField";
+import { PromptNotSent } from "./PromptNotSent";
 
 const fetch = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/identity", () => ({ authenticatedFetch: fetch }));
@@ -83,22 +83,11 @@ it("keeps failures visible and leaves the editor's draft intact", async () => {
 });
 
 it("labels agents that build their own prompt and explains it on click", async () => {
-  render(<SessionPromptField value="" onChange={vi.fn()} name="Agent Z" injectsPrompt={false} />);
+  render(<PromptNotSent name="Agent Z" />);
   expect(screen.getByText("Not sent · builds its own prompt")).toBeInTheDocument();
   expect(screen.queryByRole("textbox")).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Why startup prompts do not reach Agent Z" }));
   expect(
     await screen.findByText(/Agent Z builds its own prompt on the machine/),
   ).toBeInTheDocument();
-});
-
-it("enforces the 60 KiB UTF-8 byte cap in SessionPromptField", () => {
-  const { rerender } = render(
-    <SessionPromptField value={"a".repeat(61440)} onChange={vi.fn()} name="Agent A" />,
-  );
-  expect(screen.getByRole("textbox")).toHaveAttribute("aria-invalid", "false");
-  expect(screen.queryByRole("alert")).toBeNull();
-  rerender(<SessionPromptField value={"a".repeat(61441)} onChange={vi.fn()} name="Agent A" />);
-  expect(screen.getByRole("textbox")).toHaveAttribute("aria-invalid", "true");
-  expect(screen.getByRole("alert")).toHaveTextContent("60 KiB");
 });

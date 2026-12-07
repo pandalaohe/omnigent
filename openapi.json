@@ -1976,42 +1976,6 @@
         "title": "ArtifactOpenRequestEvent",
         "type": "object"
       },
-      "AutoRetryMetadata": {
-        "additionalProperties": false,
-        "description": "Visible input correlation; execution still requires a trusted admission receipt.",
-        "properties": {
-          "attempt": {
-            "format": "int64",
-            "minimum": 1.0,
-            "title": "Attempt",
-            "type": "integer"
-          },
-          "chain_id": {
-            "pattern": "^[0-9a-f]{32}$",
-            "title": "Chain Id",
-            "type": "string"
-          },
-          "input_id": {
-            "pattern": "^[0-9a-f]{32}$",
-            "title": "Input Id",
-            "type": "string"
-          },
-          "of": {
-            "format": "int64",
-            "minimum": 1.0,
-            "title": "Of",
-            "type": "integer"
-          }
-        },
-        "required": [
-          "chain_id",
-          "input_id",
-          "attempt",
-          "of"
-        ],
-        "title": "AutoRetryMetadata",
-        "type": "object"
-      },
       "AutomaticSessionRenameRequest": {
         "additionalProperties": false,
         "description": "Proposed title for a framework or agent-initiated rename.",
@@ -2776,34 +2740,6 @@
           }
         },
         "title": "CallingDefaultsSyncRequest",
-        "type": "object"
-      },
-      "CancelStartupRequest": {
-        "additionalProperties": false,
-        "properties": {
-          "attempt_id": {
-            "anyOf": [
-              {
-                "pattern": "^[0-9a-f]{32}$",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Attempt Id"
-          },
-          "startup_id": {
-            "pattern": "^[0-9a-f]{32}$",
-            "title": "Startup Id",
-            "type": "string"
-          }
-        },
-        "required": [
-          "startup_id",
-          "attempt_id"
-        ],
-        "title": "CancelStartupRequest",
         "type": "object"
       },
       "CancelledEvent": {
@@ -8934,16 +8870,6 @@
       "MessageData": {
         "description": "Data for a message item (user or assistant).\n\n**Parameters**\n\n- `agent` \u2014 Agent name (required for assistant messages, absent for user). Serialized as `\"model\"` in JSON.",
         "properties": {
-          "auto_retry": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/AutoRetryMetadata"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "content": {
             "description": "Heterogeneous content blocks, e.g. `[{\"type\": \"input_text\", \"text\": \"Hello\"}]`.",
             "items": {
@@ -11063,6 +10989,11 @@
             "default": null,
             "title": "Reasoning Effort"
           },
+          "require_work_type": {
+            "default": false,
+            "title": "Require Work Type",
+            "type": "boolean"
+          },
           "sandbox_profile_id": {
             "anyOf": [
               {
@@ -11102,18 +11033,6 @@
             ],
             "default": null,
             "title": "Sandbox Provider"
-          },
-          "session_prompt": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Session Prompt"
           },
           "sibling_source_id": {
             "anyOf": [
@@ -11870,6 +11789,15 @@
         ],
         "title": "ReplaceCliRetentionPolicyRequest",
         "type": "object"
+      },
+      "ReplyState": {
+        "enum": [
+          "needs_reply",
+          "background_running",
+          "done_for_review",
+          "unknown"
+        ],
+        "type": "string"
       },
       "ReportModel": {
         "properties": {
@@ -13282,6 +13210,11 @@
             "title": "Session Create Permission Modes",
             "type": "boolean"
           },
+          "session_create_require_work_type": {
+            "default": true,
+            "title": "Session Create Require Work Type",
+            "type": "boolean"
+          },
           "session_create_workflow_id": {
             "default": true,
             "title": "Session Create Workflow Id",
@@ -13521,7 +13454,6 @@
             "session.sandbox_status": "#/components/schemas/SessionSandboxStatusEvent",
             "session.speed_tier": "#/components/schemas/SessionSpeedTierEvent",
             "session.standing_approval": "#/components/schemas/SessionStandingApprovalEvent",
-            "session.startup": "#/components/schemas/SessionStartupEvent",
             "session.status": "#/components/schemas/SessionStatusEvent",
             "session.superseded": "#/components/schemas/SessionSupersededEvent",
             "session.terminal.activity": "#/components/schemas/SessionTerminalActivityEvent",
@@ -13582,9 +13514,6 @@
           },
           {
             "$ref": "#/components/schemas/SessionSandboxStatusEvent"
-          },
-          {
-            "$ref": "#/components/schemas/SessionStartupEvent"
           },
           {
             "$ref": "#/components/schemas/SessionMcpStartupEvent"
@@ -14449,18 +14378,6 @@
             "description": "Which configured sandbox provider to provision on `host_type: \"managed\"` (one of the server's `sandbox_providers`); `None` takes the server's first. Only valid with `host_type: \"managed\"`.",
             "title": "Sandbox Provider"
           },
-          "session_prompt": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Session Prompt"
-          },
           "sibling_source_id": {
             "anyOf": [
               {
@@ -14763,6 +14680,11 @@
             "default": null,
             "title": "Reasoning Effort"
           },
+          "require_work_type": {
+            "default": false,
+            "title": "Require Work Type",
+            "type": "boolean"
+          },
           "sandbox_profile_id": {
             "anyOf": [
               {
@@ -14802,18 +14724,6 @@
             ],
             "default": null,
             "title": "Sandbox Provider"
-          },
-          "session_prompt": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Session Prompt"
           },
           "sibling_source_id": {
             "anyOf": [
@@ -17040,6 +16950,17 @@
             "description": "Per-session reasoning-effort hint.",
             "title": "Reasoning Effort"
           },
+          "reply_state": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReplyState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Heuristic reply state for the most recently completed turn."
+          },
           "runner_id": {
             "anyOf": [
               {
@@ -17373,16 +17294,6 @@
       "SessionMessageItem": {
         "description": "`message` item as returned by `GET /v1/sessions/{id}/items`.\n\nMirrors `MessageData` field for field. The entity keeps the blocks\nas free-form dicts, so this variant spells out the typed block shape\ninstead of inheriting it.",
         "properties": {
-          "auto_retry": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/AutoRetryMetadata"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "content": {
             "description": "Content blocks in order.",
             "items": {
@@ -18819,6 +18730,22 @@
             ],
             "title": "Blocked On"
           },
+          "choice_source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "session_choice",
+                  "project_default",
+                  "explicit_agent"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Choice Source"
+          },
           "context_window": {
             "anyOf": [
               {
@@ -19202,6 +19129,17 @@
             "description": "For sub-agent sessions, the parent conversation's id, e.g. `\"conv_parent987\"`. `None` for top-level sessions. Lets clients identify a session as a child and link back to its parent without an extra round-trip \u2014 the same conversation row exposes this via `parent_conversation_id` internally.",
             "title": "Parent Session Id"
           },
+          "pending_elicitation_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending Elicitation Key"
+          },
           "pending_elicitations": {
             "description": "Outstanding approval prompts on this session at the moment the snapshot was built \u2014 the original `response.elicitation_request` event dicts. Lets the UI render the ApprovalCard on cold load, since the live SSE stream has no replay and a prompt emitted before the user opened the chat would otherwise vanish. Empty list when no prompts are outstanding. Sourced from the Omnigent server's in-memory `omnigent.runtime.pending_elicitations` index.",
             "items": {
@@ -19474,17 +19412,6 @@
             ],
             "title": "Session Choice"
           },
-          "session_prompt": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Session Prompt"
-          },
           "share_workspace_files": {
             "default": false,
             "description": "Whether the owner opted into letting view-level collaborators browse the workspace (Files/Changes/GitHub surfaces). `False` by default \u2014 read grants share the conversation only. The web share dialog reads this to render the toggle, and the rail reads it to decide whether to mount the file surfaces for a view-only viewer.",
@@ -19520,9 +19447,6 @@
           },
           "startup": {
             "anyOf": [
-              {
-                "$ref": "#/components/schemas/SessionStartupStatus"
-              },
               {
                 "additionalProperties": true,
                 "type": "object"
@@ -20305,49 +20229,6 @@
         "title": "SessionStandingApprovalEvent",
         "type": "object"
       },
-      "SessionStartupEvent": {
-        "properties": {
-          "conversation_id": {
-            "title": "Conversation Id",
-            "type": "string"
-          },
-          "sequence_number": {
-            "anyOf": [
-              {
-                "format": "int64",
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Sequence Number"
-          },
-          "startup": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/SessionStartupStatus"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "type": {
-            "const": "session.startup",
-            "title": "Type",
-            "type": "string"
-          }
-        },
-        "required": [
-          "type",
-          "conversation_id",
-          "startup"
-        ],
-        "title": "SessionStartupEvent",
-        "type": "object"
-      },
       "SessionStartupInput": {
         "description": "A first user input the server accepts durably before provisioning a host.",
         "properties": {
@@ -20418,150 +20299,6 @@
           "type"
         ],
         "title": "SessionStartupInput",
-        "type": "object"
-      },
-      "SessionStartupStatus": {
-        "description": "Permission-filtered presentation carries no provider identity or input payload.",
-        "properties": {
-          "admitted_elapsed_seconds": {
-            "anyOf": [
-              {
-                "format": "int64",
-                "minimum": 0.0,
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Admitted Elapsed Seconds"
-          },
-          "attempt_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Attempt Id"
-          },
-          "can_cancel": {
-            "default": false,
-            "title": "Can Cancel",
-            "type": "boolean"
-          },
-          "elapsed_seconds": {
-            "format": "int64",
-            "minimum": 0.0,
-            "title": "Elapsed Seconds",
-            "type": "integer"
-          },
-          "evidence": {
-            "$ref": "#/components/schemas/StartupEvidence"
-          },
-          "host_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Host Id"
-          },
-          "id": {
-            "title": "Id",
-            "type": "string"
-          },
-          "input_elapsed_seconds": {
-            "anyOf": [
-              {
-                "format": "int64",
-                "minimum": 0.0,
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Input Elapsed Seconds"
-          },
-          "input_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Input Id"
-          },
-          "queue_position_estimate": {
-            "anyOf": [
-              {
-                "format": "int64",
-                "minimum": 1.0,
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Queue Position Estimate"
-          },
-          "reason": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Reason"
-          },
-          "state": {
-            "enum": [
-              "queued",
-              "starting",
-              "verifying",
-              "uncertain",
-              "blocked",
-              "cancelling",
-              "ready_empty",
-              "waiting_input",
-              "working",
-              "opened",
-              "operator_released",
-              "cancelled",
-              "stopped",
-              "command_completed"
-            ],
-            "title": "State",
-            "type": "string"
-          },
-          "unconfirmed_startups": {
-            "default": 0,
-            "format": "int64",
-            "minimum": 0.0,
-            "title": "Unconfirmed Startups",
-            "type": "integer"
-          }
-        },
-        "required": [
-          "id",
-          "attempt_id",
-          "input_id",
-          "state",
-          "reason",
-          "elapsed_seconds",
-          "evidence"
-        ],
-        "title": "SessionStartupStatus",
         "type": "object"
       },
       "SessionStatusEvent": {
@@ -21892,34 +21629,6 @@
         "title": "StartedRun",
         "type": "object"
       },
-      "StartupEvidence": {
-        "properties": {
-          "input_accepted": {
-            "title": "Input Accepted",
-            "type": "boolean"
-          },
-          "runtime_ready": {
-            "title": "Runtime Ready",
-            "type": "boolean"
-          },
-          "tools_ready": {
-            "title": "Tools Ready",
-            "type": "boolean"
-          },
-          "work_started": {
-            "title": "Work Started",
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "runtime_ready",
-          "tools_ready",
-          "input_accepted",
-          "work_started"
-        ],
-        "title": "StartupEvidence",
-        "type": "object"
-      },
       "StartupInputOptions": {
         "description": "Request options retained only while a startup input awaits delivery.",
         "properties": {
@@ -21988,228 +21697,6 @@
           }
         },
         "title": "StartupInputOptions",
-        "type": "object"
-      },
-      "StartupReleasePreview": {
-        "properties": {
-          "current_host_generation": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Current Host Generation"
-          },
-          "targets": {
-            "items": {
-              "$ref": "#/components/schemas/StartupReleasePreviewItem"
-            },
-            "title": "Targets",
-            "type": "array"
-          }
-        },
-        "required": [
-          "current_host_generation",
-          "targets"
-        ],
-        "title": "StartupReleasePreview",
-        "type": "object"
-      },
-      "StartupReleasePreviewItem": {
-        "properties": {
-          "target": {
-            "$ref": "#/components/schemas/StartupReleaseTarget"
-          },
-          "title": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Title"
-          },
-          "work_hint": {
-            "default": "unknown",
-            "enum": [
-              "working",
-              "unknown"
-            ],
-            "title": "Work Hint",
-            "type": "string"
-          }
-        },
-        "required": [
-          "target",
-          "title"
-        ],
-        "title": "StartupReleasePreviewItem",
-        "type": "object"
-      },
-      "StartupReleaseReceipt": {
-        "additionalProperties": false,
-        "properties": {
-          "actor_account_generation": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Actor Account Generation"
-          },
-          "actor_user_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Actor User Id"
-          },
-          "current_host_generation": {
-            "maxLength": 128,
-            "minLength": 1,
-            "title": "Current Host Generation",
-            "type": "string"
-          },
-          "released_at": {
-            "format": "int64",
-            "title": "Released At",
-            "type": "integer"
-          },
-          "targets": {
-            "items": {
-              "$ref": "#/components/schemas/StartupReleaseTarget"
-            },
-            "maxItems": 2,
-            "minItems": 1,
-            "title": "Targets",
-            "type": "array"
-          }
-        },
-        "required": [
-          "current_host_generation",
-          "targets",
-          "actor_user_id",
-          "actor_account_generation",
-          "released_at"
-        ],
-        "title": "StartupReleaseReceipt",
-        "type": "object"
-      },
-      "StartupReleaseRequest": {
-        "additionalProperties": false,
-        "properties": {
-          "current_host_generation": {
-            "maxLength": 128,
-            "minLength": 1,
-            "title": "Current Host Generation",
-            "type": "string"
-          },
-          "targets": {
-            "items": {
-              "$ref": "#/components/schemas/StartupReleaseTarget"
-            },
-            "maxItems": 2,
-            "minItems": 1,
-            "title": "Targets",
-            "type": "array"
-          }
-        },
-        "required": [
-          "current_host_generation",
-          "targets"
-        ],
-        "title": "StartupReleaseRequest",
-        "type": "object"
-      },
-      "StartupReleaseTarget": {
-        "additionalProperties": false,
-        "properties": {
-          "attempt_id": {
-            "pattern": "^[0-9a-f]{32}$",
-            "title": "Attempt Id",
-            "type": "string"
-          },
-          "host_generation": {
-            "anyOf": [
-              {
-                "maxLength": 128,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Host Generation"
-          },
-          "input_id": {
-            "anyOf": [
-              {
-                "pattern": "^[0-9a-f]{32}$",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Input Id"
-          },
-          "runner_id": {
-            "anyOf": [
-              {
-                "maxLength": 128,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Runner Id"
-          },
-          "runtime_id": {
-            "anyOf": [
-              {
-                "maxLength": 128,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Runtime Id"
-          },
-          "session_id": {
-            "pattern": "^[0-9a-f]{32}$",
-            "title": "Session Id",
-            "type": "string"
-          },
-          "startup_id": {
-            "pattern": "^[0-9a-f]{32}$",
-            "title": "Startup Id",
-            "type": "string"
-          }
-        },
-        "required": [
-          "startup_id",
-          "session_id",
-          "attempt_id",
-          "input_id",
-          "runtime_id",
-          "host_generation",
-          "runner_id"
-        ],
-        "title": "StartupReleaseTarget",
         "type": "object"
       },
       "StoreHarnessCredentialRequest": {
@@ -26471,6 +25958,7 @@
                 "calling_last",
                 "session_collab",
                 "host_colors",
+                "task_board",
                 "instruction_grid",
                 "keep_warm",
                 "child_idle",
@@ -31872,98 +31360,6 @@
         ]
       }
     },
-    "/v1/hosts/{host_id}/startup-releases": {
-      "get": {
-        "operationId": "preview_startup_releases_v1_hosts__host_id__startup_releases_get",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "host_id",
-            "required": true,
-            "schema": {
-              "title": "Host Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/StartupReleasePreview"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Preview Startup Releases",
-        "tags": [
-          "sessions"
-        ]
-      },
-      "post": {
-        "operationId": "release_startups_v1_hosts__host_id__startup_releases_post",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "host_id",
-            "required": true,
-            "schema": {
-              "title": "Host Id",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/StartupReleaseRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/StartupReleaseReceipt"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Release Startups",
-        "tags": [
-          "sessions"
-        ]
-      }
-    },
     "/v1/hosts/{host_id}/terminals": {
       "get": {
         "operationId": "list_terminals_v1_hosts__host_id__terminals_get",
@@ -32662,6 +32058,7 @@
                         "session_navigation",
                         "sidebar_layout",
                         "sound_alerts",
+                        "task_board",
                         "usage_context",
                         "voice_input",
                         "worktree_archive",
@@ -32828,6 +32225,7 @@
                 "calling_last",
                 "session_collab",
                 "host_colors",
+                "task_board",
                 "instruction_grid",
                 "keep_warm",
                 "child_idle",
@@ -32854,6 +32252,18 @@
               "schema": {
                 "additionalProperties": false,
                 "properties": {
+                  "task_board_host_aliases": {
+                    "additionalProperties": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "type": "object"
+                  },
+                  "task_board_import": {
+                    "type": "object"
+                  },
                   "terminal_keyboard": {
                     "type": "object"
                   },
@@ -33012,6 +32422,72 @@
     "/v1/me/session-choice": {
       "get": {
         "operationId": "read_v1_me_session_choice_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "target_host",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Target Host"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project"
+            }
+          },
+          {
+            "in": "query",
+            "name": "profile",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Profile"
+            }
+          },
+          {
+            "in": "query",
+            "name": "caller_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Caller Id"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -33024,6 +32500,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
           }
         },
         "summary": "Read",
@@ -33959,6 +33445,24 @@
     "/v1/me/tasks/sources": {
       "get": {
         "operationId": "read_sources_v1_me_tasks_sources_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "source",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Source"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -33967,6 +33471,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
           }
         },
         "summary": "Read Sources"
@@ -44394,6 +43908,64 @@
         ]
       }
     },
+    "/v1/sessions/by-harness-session/{harness_session_id}": {
+      "get": {
+        "description": "Resolve a harness's own conversation id to the Omnigent session.\n\nAn agent CLI records the id ITS vendor conversation carries (Claude's\nsession uuid, a codex thread, an ACP `sessionId`, agy's cascade) so a\nlater resume can find it again. A caller holding only such an id \u2014 an\nold one, recorded before a `/clear` \u2014 needs the Omnigent session it\nbelonged to; this is that read-only join. The caller's own access level\non the matched session decides whether it is named at all.\n\n**Returns:** `{\"data\": [...], \"has_more\": false}` \u2014 the same envelope as the list routes; empty when nothing records the id.",
+        "operationId": "find_session_by_harness_session_v1_sessions_by_harness_session__harness_session_id__get",
+        "parameters": [
+          {
+            "description": "A harness-native session/conversation id.",
+            "in": "path",
+            "name": "harness_session_id",
+            "required": true,
+            "schema": {
+              "title": "Harness Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Find Session By Harness Session",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
     "/v1/sessions/projects": {
       "get": {
         "description": "Return the caller's project summaries in their preferred display order.\n\nDual-reads both project representations and unions them by name:\n- **First-class projects** (`project_store`) \u2014 carry an `id` and\n  appear even when empty (the whole point of the first-class entity).\n- **Legacy label-projects** (implicit `omni_project` label) \u2014 exist\n  while at least one owned session carries the label; `id` is\n  `None` until such a project is promoted to first-class.\n\nA name present in both sources collapses to one entry that keeps the\nfirst-class `id`. Filing is owner-only, so both halves are scoped to\nthe caller (label-projects to their owned sessions, first-class to\ntheir owned rows) \u2014 a project shared to them but owned by another user\ndoes not surface as one of their own folders.\n\n**Returns:** Project summaries in custom order, or alphabetical order by default.",
@@ -44602,6 +44174,26 @@
               "default": false,
               "title": "Include Preview",
               "type": "boolean"
+            }
+          },
+          {
+            "description": "Limit the pending prompt snapshot to these IDs and return its actionable prompt revision.",
+            "in": "query",
+            "name": "pending_prompt_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Pending Prompt Id"
             }
           }
         ],
@@ -50888,67 +50480,6 @@
           }
         },
         "summary": "Get Permission Startup Observation V1",
-        "tags": [
-          "sessions"
-        ]
-      }
-    },
-    "/v1/sessions/{session_id}/startup/cancel": {
-      "post": {
-        "operationId": "cancel_startup_v1_sessions__session_id__startup_cancel_post",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "session_id",
-            "required": true,
-            "schema": {
-              "title": "Session Id",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CancelStartupRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SessionStartupStatus"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "403": {
-            "description": "Owner access required"
-          },
-          "404": {
-            "description": "Session startup not found"
-          },
-          "409": {
-            "description": "Startup attempt changed or already completed"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Cancel Startup",
         "tags": [
           "sessions"
         ]

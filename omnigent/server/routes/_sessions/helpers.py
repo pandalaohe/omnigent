@@ -355,7 +355,6 @@ from omnigent.server.schemas import (
     SessionResourcePaginatedList,
     SessionSandboxStatusEvent,
     SessionSpeedTierEvent,
-    SessionStartupEvent,
     SessionStatusEvent,
     SessionSupersededEvent,
     SessionTerminalPendingEvent,
@@ -5369,11 +5368,11 @@ def _parse_external_conversation_item(
             code=ErrorCode.INVALID_INPUT,
         )
     if item_type == "message":
-        # Admission receipts, the handover route and pending notices own these markers.
+        # The handover route and pending notices own these markers.
         item_data = {
             key: value
             for key, value in item_data.items()
-            if key not in {"auto_retry", "is_handover_note", "runtime_notice"}
+            if key not in {"is_handover_note", "runtime_notice"}
         }
     response_id = body.data.get("response_id")
     if response_id is None:
@@ -8860,7 +8859,7 @@ async def _launch_runner_on_host_locked(
     retained = await asyncio.to_thread(
         retained_runner_ids, conversation_store, host_conn.host_id, conv.id
     )
-    startup = await host_registry.admit_launch(host_conn, conv.id)
+    await host_registry.admit_launch(host_conn, conv.id)
     if caller == "card_answer":
         fresh = await asyncio.to_thread(conversation_store.get_conversation, conv.id)
         if fresh is None or not _can_wake_for_card_answer(fresh):
@@ -9000,8 +8999,6 @@ async def _launch_runner_on_host_locked(
                 scheduled_run=current_scheduled_run(),
                 workspace=conv.workspace,
                 session_id=conv.id,
-                startup=startup,
-                startup_required=startup is not None,
                 # Canonical harness (see _resolve_harness) so the host runs the
                 # same configuration check it does at create-time launch. None
                 # (agent not resolvable) skips the host-side check — fail open.
@@ -12925,7 +12922,6 @@ async def _stream_live_events(
     viewer_user_id: str | None = None,
     viewer_idle: bool = False,
     presence_root_id: str | None = None,
-    startup_can_cancel: bool = False,
 ) -> AsyncIterator[str]:
     """
     Yield SSE-formatted events from the conversation's live stream.
@@ -13031,17 +13027,6 @@ async def _stream_live_events(
                         f"session stream event missing string ``type`` field: {event!r}",
                     )
                 validated = _SERVER_STREAM_EVENT_ADAPTER.validate_python(event)
-                if isinstance(validated, SessionStartupEvent) and validated.startup is not None:
-                    validated = validated.model_copy(
-                        update={
-                            "startup": validated.startup.model_copy(
-                                update={
-                                    "can_cancel": startup_can_cancel
-                                    and validated.startup.can_cancel
-                                }
-                            )
-                        }
-                    )
                 payload = validated.model_dump()
                 if isinstance(validated, SessionCodexApprovalModeEvent):
                     # The typed model re-materializes absent optional fields as null;
@@ -14608,17 +14593,12 @@ def _reject_server_reserved_label_seed(
             "permission observation labels are server-internal and cannot be set by clients",
             code=ErrorCode.INVALID_INPUT,
         )
-    from omnigent.server.startup_registration import (
-        STARTUP_CREATE_PREPARATION_LABEL_KEY,
-        STARTUP_REGISTRATION_LABEL_KEY,
-    )
-
     reserved_startup_key = next(
         (
             key
             for key in (
-                STARTUP_REGISTRATION_LABEL_KEY,
-                STARTUP_CREATE_PREPARATION_LABEL_KEY,
+                "omnigent.startup.registration",
+                "omnigent.startup.create_preparation",
                 "omnigent.startup.host_load",
                 "omnigent.startup.session_choice",
             )
@@ -15435,7 +15415,6 @@ def _persist_stored_session_bundle(
             worktree=worktree,
             git_branch=git_branch,
             terminal_launch_args=metadata.terminal_launch_args,
-            session_prompt=metadata.session_prompt,
             parent_conversation_id=metadata.parent_session_id,
             runner_id=runner_id,
             project_id=metadata.project_id,
@@ -15529,7 +15508,6 @@ def _persist_session_for_uploaded_agent(
             worktree=worktree,
             git_branch=git_branch,
             terminal_launch_args=metadata.terminal_launch_args,
-            session_prompt=metadata.session_prompt,
             project_id=metadata.project_id,
             inference_snapshot=inference_snapshot,
             **project_owner_kwargs,

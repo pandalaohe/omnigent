@@ -51,7 +51,6 @@ from fastapi import APIRouter, FastAPI, Request, Response, status
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from omnigent.entities.conversation import AutoRetryMetadata
 from omnigent.entities.subagent_retry import InputExecutionReceipt
 from omnigent.errors import ErrorCode, HarnessTransportClosedError, OmnigentError
 from omnigent.inner.executor import (
@@ -87,13 +86,11 @@ from omnigent.server.schemas import (
     SessionAcpSessionIdEvent,
     SessionAutoTitleEvent,
     SessionModelEvent,
-    StartupClaimRequestEvent,
     Usage,
 )
 from omnigent.startup_protocol import (
     CONTEXT_INVENTORY_V2,
     ContextEvidenceV2,
-    StartupAttemptRef,
     unknown_context_evidence_v2,
 )
 
@@ -137,7 +134,6 @@ _POLICY_EVAL_TIMEOUT_S = 86400.0
 # lost in delivery must not stall the turn for the full human-wait budget.
 _HUMAN_GATED_POLICY_PHASES = frozenset({"PHASE_TOOL_CALL", "PHASE_LLM_REQUEST", "PHASE_REQUEST"})
 _UNGATED_POLICY_EVAL_TIMEOUT_S = 120.0
-_STARTUP_CLAIM_TIMEOUT_S = 125.0
 _INPUT_CLAIM_TIMEOUT_S = 120.0
 _RESIDENT_THREAD_INVENTORY_TIMEOUT_S = 5.0
 
@@ -301,9 +297,6 @@ class MessageEvent(BaseModel):
     content: str | list[dict[str, Any]]
     model: str
     previous_response_id: str | None = None
-    auto_retry: AutoRetryMetadata | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
     # Allow runner-side passthrough of CreateResponseRequest fields
     # (instructions, conversation, reasoning, context_management,
     # tools, plus the ignored-but-tolerated controls). Forwarded
@@ -475,13 +468,6 @@ class KeepWarmEvent(BaseModel):
     family: str
 
 
-class StartupClaimResultEvent(BaseModel):
-    type: Literal["startup_claim_result"]
-    claim_id: str
-    granted: bool
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-
 class InputExecutionResultEvent(BaseModel):
     type: Literal["input_execution_result"]
     claim_id: str
@@ -501,7 +487,6 @@ InboundEventRequest = Annotated[
     | ToolResultEvent
     | ApprovalEvent
     | PolicyVerdictEvent
-    | StartupClaimResultEvent
     | InputExecutionResultEvent
     | KeepWarmEvent,
     Field(discriminator="type"),
@@ -597,11 +582,9 @@ class TurnContext:
         # Populated by ``evaluate_policy``; resolved by the
         # ``policy_verdict`` /events handler.
         self._pending_policy_evaluations: dict[str, asyncio.Future[PolicyVerdictPayload]] = {}
-        self._pending_startup_claims: dict[str, asyncio.Future[bool]] = {}
         self._pending_input_claims: dict[str, asyncio.Future[InputExecutionReceipt]] = {}
         self._pending_steer_results: dict[str, asyncio.Future[tuple[bool | None, str | None]]] = {}
         self._dispatched_steer_keys: set[str] = set()
-        self.retry_input = False
         # In-band injections (steering, async completions) the
         # scaffold's ``message`` /events handler pushes here when
         # ``previous_response_id`` matches this turn. Subclass
@@ -657,7 +640,6 @@ class TurnContext:
         if isinstance(
             event,
             (
-                StartupClaimRequestEvent,
                 InputExecutionClaimEvent,
                 SessionAcpSessionIdEvent,
                 SessionAutoTitleEvent,
@@ -853,49 +835,17 @@ class TurnContext:
         future.set_result(result)
         return True
 
-    async def claim_startup(
-        self,
-        attempt: StartupAttemptRef,
-        boundary: Literal["executor_construct", "executor_prepare"],
-    ) -> bool:
-        if self.cancelled.is_set():
-            return False
-        claim_id = uuid.uuid4().hex
-        future: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
-        self._pending_startup_claims[claim_id] = future
-        self.emit(
-            StartupClaimRequestEvent(
-                type="startup.claim.requested",
-                claim_id=claim_id,
-                attempt=attempt,
-                boundary=boundary,
-            )
-        )
-        try:
-            granted = await asyncio.wait_for(future, timeout=_STARTUP_CLAIM_TIMEOUT_S)
-            return granted and not self.cancelled.is_set()
-        except TimeoutError:
-            return False
-        finally:
-            self._pending_startup_claims.pop(claim_id, None)
-
     async def claim_input_execution(
         self,
         request: CreateResponseRequest,
         *,
         boundary: Literal[
             "receiver",
-            "native_reserve",
-            "native_accept",
-            "native_refuse",
             "native_delivery",
             "injection_reserve",
             "injection_accept",
             "injection_refuse",
         ] = "receiver",
-        native_turn_id: str | None = None,
-        native_reason: str | None = None,
-        native_detail: str | None = None,
         delivery_deadline: float | None = None,
     ) -> bool:
         from omnigent.entities.subagent_retry import InputExecutionClaim
@@ -912,12 +862,8 @@ class TurnContext:
                 claim=InputExecutionClaim(
                     input_id=input_id,
                     turn_id=self.response_id,
-                    retry=request.retry_guard,
                     admission_deadline=delivery_deadline or request.input_admission_deadline,
                     boundary=boundary,
-                    native_turn_id=native_turn_id,
-                    native_reason=native_reason,
-                    native_detail=native_detail,
                     delivery_attempt_id=(
                         request.delivery_attempt_id if boundary == "native_delivery" else None
                     ),
@@ -945,13 +891,6 @@ class TurnContext:
         if future is None or future.done():
             return False
         future.set_result(result)
-        return True
-
-    def _complete_startup_claim(self, claim_id: str, granted: bool) -> bool:
-        future = self._pending_startup_claims.get(claim_id)
-        if future is None or future.done():
-            return False
-        future.set_result(granted)
         return True
 
     async def evaluate_policy(
@@ -1101,9 +1040,6 @@ class TurnContext:
         for policy_future in self._pending_policy_evaluations.values():
             if not policy_future.done():
                 policy_future.cancel()
-        for startup_future in self._pending_startup_claims.values():
-            if not startup_future.done():
-                startup_future.cancel()
 
 
 # Long enough for a harness's reason, short enough for one row of the /mcp panel.
@@ -1782,11 +1718,6 @@ class HarnessApp:
             )
         if isinstance(body, PolicyVerdictEvent):
             return await self._handle_policy_verdict_event(body)
-        if isinstance(body, StartupClaimResultEvent):
-            for ctx in self._in_flight.values():
-                if ctx._complete_startup_claim(body.claim_id, body.granted):
-                    break
-            return Response(status_code=status.HTTP_204_NO_CONTENT)
         if isinstance(body, InputExecutionResultEvent):
             matched = False
             for ctx in self._in_flight.values():
@@ -1985,7 +1916,7 @@ class HarnessApp:
                     "detail": self._steer_refusal_detail("no_active_turn"),
                 },
             )
-        if target_ctx.retry_input or not await self._admit_live_injection(request, target_ctx):
+        if not await self._admit_live_injection(request, target_ctx):
             return JSONResponse(
                 status_code=status.HTTP_409_CONFLICT,
                 content={
@@ -2066,18 +1997,12 @@ class HarnessApp:
         if request.delivery_mode == "steer":
             return await self._handle_strict_steer(request)
 
-        if request.retry_guard is not None and (
-            self._active_turn_ctx is not None and not self._active_turn_ctx.cancelled.is_set()
-        ):
-            return Response(status_code=status.HTTP_409_CONFLICT)
         if (
             request.previous_response_id is not None
             and request.previous_response_id in self._in_flight
             and not self._in_flight[request.previous_response_id].cancelled.is_set()
         ):
             ctx = self._in_flight[request.previous_response_id]
-            if ctx.retry_input:
-                return Response(status_code=status.HTTP_409_CONFLICT)
             if not await self._admit_live_injection(request, ctx):
                 return Response(status_code=status.HTTP_409_CONFLICT)
             ctx._push_injection(request)
@@ -2096,8 +2021,6 @@ class HarnessApp:
                         and self._active_turn_ctx is not None
                         and not self._active_turn_ctx.cancelled.is_set()
                     ):
-                        if request.retry_guard is not None or self._active_turn_ctx.retry_input:
-                            return Response(status_code=status.HTTP_409_CONFLICT)
                         if not await self._admit_live_injection(request, self._active_turn_ctx):
                             return Response(status_code=status.HTTP_409_CONFLICT)
                         self._active_turn_ctx._push_injection(request)
@@ -2138,7 +2061,6 @@ class HarnessApp:
                         session_id=session_id,
                     )
                     self._in_flight[response_id] = ctx
-                    ctx.retry_input = request.retry_guard is not None
                     self._active_turn_ctx = ctx
                     break
                 keep_warm_done = self._keep_warm_done
@@ -2360,19 +2282,12 @@ class HarnessApp:
         absolute_timeout = _TURN_ABSOLUTE_TIMEOUT_S
         # ``asyncio.timeout(None)`` is a no-op, so ``<= 0`` disables each.
         absolute_wd = asyncio.timeout(absolute_timeout if absolute_timeout > 0 else None)
-        attempts = (
-            1
-            if getattr(request, "retry_guard", None) is not None
-            else 1 + max(0, _WEDGED_TURN_RECOVERY_RETRIES)
-        )
+        attempts = 1 + max(0, _WEDGED_TURN_RECOVERY_RETRIES)
         idle_wd: asyncio.Timeout | None = None
         attempt = 0
         loop = asyncio.get_running_loop()
         try:
-            if getattr(request, "input_admission_required", False) and not (
-                request.retry_guard is not None
-                and getattr(self, "_startup_source", None) == "native"
-            ):
+            if getattr(request, "input_admission_required", False):
                 if not await ctx.claim_input_execution(request):
                     if request.input_stable_id:
                         # A sender's message (web, session, peer, wake, recovery) keeps

@@ -11256,7 +11256,6 @@ async def test_session_create_relay_waits_for_created_handle(
         "omnigent.entities.subagent_terminal",
         "omnigent.sandbox.copy_on_write",
         "omnigent.server.schemas",
-        "omnigent.server.startup_registration",
     ):
         importlib.import_module(module_name)
     monkeypatch.setattr(claude_native_bridge, "_TOOL_CALL_TIMEOUT_S", 0.3)

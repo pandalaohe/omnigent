@@ -73,7 +73,6 @@ from omnigent.startup_protocol import (
     ContextAuthorityV2,
     ContextEvidenceV2,
     SourceEvidenceV2,
-    StartupAttemptRef,
     UnresolvedContextV2,
     host_context_scope_v2,
 )
@@ -165,7 +164,6 @@ CAP_AGY_ACP_PERMISSIONS_PREFIX = "agy_acp_permissions:"
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
     CAP_CACHED_MODEL_OPTIONS,
-    "startup_queue_v1",
     CAP_CODEX_SIDE_CHAT,
     CAP_CODEX_SIDE_CHAT_RESUME,
     CAP_CODEX_PLAN_AT_LAUNCH,
@@ -318,8 +316,6 @@ class HostFrameKind(str, Enum):
     CLAUDE_USAGE = "host.claude_usage"
     LAUNCH_RUNNER = "host.launch_runner"
     LAUNCH_RUNNER_RESULT = "host.launch_runner_result"
-    STARTUP_CLAIM = "host.startup_claim"
-    STARTUP_CLAIM_RESULT = "host.startup_claim_result"
     STOP_RUNNER = "host.stop_runner"
     STOP_RUNNER_RESULT = "host.stop_runner_result"
     RUNNER_EXITED = "host.runner_exited"
@@ -602,8 +598,6 @@ class HostLaunchRunnerFrame:
     session_id: str | None = None
     harness: str | None = None
     inference_config: dict[str, Any] | None = None
-    startup: StartupAttemptRef | None = None
-    startup_required: bool = False
     retain_runner_ids: list[str] | None = None
     superseded_runner_ids: tuple[str, ...] | None = None
     scheduled_run: ScheduledRunLogContext | None = None
@@ -611,21 +605,6 @@ class HostLaunchRunnerFrame:
     session_env_handoff_id: str | None = None
     recovery: bool = False
     purpose: Literal["host_terminals"] | None = None
-
-
-@dataclass
-class HostStartupClaimFrame:
-    request_id: str
-    session_id: str
-    runner_id: str
-    attempt: StartupAttemptRef
-    boundary: Literal["runner_prepare", "runner_spawn"] = "runner_prepare"
-
-
-@dataclass
-class HostStartupClaimResultFrame:
-    request_id: str
-    granted: bool
 
 
 @dataclass
@@ -2315,8 +2294,6 @@ HostFrame = (
     | HostClaudeUsageFrame
     | HostLaunchRunnerFrame
     | HostLaunchRunnerResultFrame
-    | HostStartupClaimFrame
-    | HostStartupClaimResultFrame
     | HostStopRunnerFrame
     | HostStopRunnerResultFrame
     | HostRunnerExitedFrame
@@ -2559,8 +2536,6 @@ def encode_host_frame(frame: HostFrame) -> str:
             "session_id": frame.session_id,
             "harness": frame.harness,
             "inference_config": frame.inference_config,
-            "startup": frame.startup.model_dump() if frame.startup else None,
-            "startup_required": frame.startup_required,
             **({"purpose": frame.purpose} if frame.purpose is not None else {}),
             "session_env_handoff_id": frame.session_env_handoff_id,
         }
@@ -2577,25 +2552,6 @@ def encode_host_frame(frame: HostFrame) -> str:
         if frame.superseded_runner_ids is not None:
             payload["superseded_runner_ids"] = list(frame.superseded_runner_ids)
         return _encode_payload(payload)
-    if isinstance(frame, HostStartupClaimFrame):
-        return _encode_payload(
-            {
-                "kind": HostFrameKind.STARTUP_CLAIM.value,
-                "request_id": frame.request_id,
-                "session_id": frame.session_id,
-                "runner_id": frame.runner_id,
-                "attempt": frame.attempt.model_dump(),
-                "boundary": frame.boundary,
-            }
-        )
-    if isinstance(frame, HostStartupClaimResultFrame):
-        return _encode_payload(
-            {
-                "kind": HostFrameKind.STARTUP_CLAIM_RESULT.value,
-                "request_id": frame.request_id,
-                "granted": frame.granted,
-            }
-        )
     if isinstance(frame, HostLaunchRunnerResultFrame):
         return _encode_payload(
             {
@@ -3893,22 +3849,6 @@ def _decode_known_host_frame(
             return _decode_launch_runner(msg)
         case HostFrameKind.LAUNCH_RUNNER_RESULT:
             return _decode_launch_runner_result(msg)
-        case HostFrameKind.STARTUP_CLAIM:
-            boundary = msg.get("boundary", "runner_prepare")
-            if boundary not in ("runner_prepare", "runner_spawn"):
-                raise ValueError("Unsupported startup claim boundary")
-            return HostStartupClaimFrame(
-                request_id=_required_str(msg, "request_id"),
-                session_id=_required_str(msg, "session_id"),
-                runner_id=_required_str(msg, "runner_id"),
-                attempt=StartupAttemptRef.model_validate(msg.get("attempt")),
-                boundary="runner_spawn" if boundary == "runner_spawn" else "runner_prepare",
-            )
-        case HostFrameKind.STARTUP_CLAIM_RESULT:
-            return HostStartupClaimResultFrame(
-                request_id=_required_str(msg, "request_id"),
-                granted=_required_bool(msg, "granted"),
-            )
         case HostFrameKind.STOP_RUNNER:
             return _decode_stop_runner(msg)
         case HostFrameKind.STOP_RUNNER_RESULT:
@@ -4329,14 +4269,6 @@ def _decode_launch_runner(msg: _JsonObject) -> HostLaunchRunnerFrame:
         session_id=_optional_nullable_str(msg, "session_id"),
         harness=_optional_nullable_str(msg, "harness"),
         inference_config=inference_config,
-        startup=(
-            StartupAttemptRef.model_validate(msg["startup"])
-            if msg.get("startup") is not None
-            else None
-        ),
-        startup_required=(
-            _required_bool(msg, "startup_required") if "startup_required" in msg else False
-        ),
         retain_runner_ids=(
             _optional_str_list(msg, "retain_runner_ids")
             if msg.get("retain_runner_ids") is not None

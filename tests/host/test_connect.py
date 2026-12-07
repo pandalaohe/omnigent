@@ -56,6 +56,8 @@ from omnigent.host.frames import (
     HostCloneRepositoryResultFrame,
     HostCodexRateLimitsFrame,
     HostConnectionErrorFrame,
+    HostContextInventoryV2Frame,
+    HostContextInventoryV2ResultFrame,
     HostCreateDirFrame,
     HostCreateDirResultFrame,
     HostCreateWorktreeFrame,
@@ -13154,8 +13156,6 @@ async def test_handle_launch_supersedes_previous_runner_for_same_session(
     variables.
     """
     host = _make_host_process()
-    startup_claim = AsyncMock(return_value=True)
-    host._claim_startup = startup_claim  # type: ignore[method-assign]
     maintenance_reasons: list[str] = []
     host._maintenance_janitor = SimpleNamespace(trigger=maintenance_reasons.append)  # type: ignore[assignment]
     host._auth_token_factory = lambda: "host-bootstrap-bearer"
@@ -13199,7 +13199,6 @@ async def test_handle_launch_supersedes_previous_runner_for_same_session(
                 superseded_runner_ids=(),
             )
         )
-        assert startup_claim.await_count == 2
         assert retry.status == "exists"
         assert retry.runner_id == first.runner_id
         assert host._runners[first.runner_id] is first_handle
@@ -16492,3 +16491,53 @@ async def test_host_recovery_loop_uses_opt_in_and_current_inventory(
     assert all(isinstance(frame, HostRecoverSessionsFrame) for frame in sent)
     assert sent[0].runners == ["surviving"]
     assert sent[-1].runners == []
+
+
+class _LiveProcess:
+    """A resident runner process stand-in: alive, no output, never reaped here."""
+
+    returncode = None
+
+    def poll(self) -> None:
+        return None
+
+
+async def test_host_answers_context_inventory_v2_only_on_its_connection(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A read for another connection gets neither the owner inventory nor evidence."""
+    host = _make_host_process()
+    ws = object()
+    host._ws = ws  # type: ignore[assignment]
+    host._startup_generation = "connection"
+    host._runners["runner-one"] = _RunnerHandle(
+        proc=_LiveProcess(),  # type: ignore[arg-type]
+        log_path=tmp_path / "runner-one.log",
+        session_id="session-one",
+    )
+    replies = []
+
+    async def reply(connection: object, raw: str) -> None:
+        assert connection is ws
+        replies.append(decode_host_frame(raw))
+
+    monkeypatch.setattr(host, "_send_text", reply)
+    await host._dispatch_host_frame(
+        ws,  # type: ignore[arg-type]
+        HostContextInventoryV2Frame(
+            "read-one", "connection", "connection", "read-one", "session-one"
+        ),
+    )
+    result = replies[0]
+    assert isinstance(result, HostContextInventoryV2ResultFrame)
+    assert result.evidence is not None and result.inventory is not None
+    assert result.inventory.runners[0].session_id == "session-one"
+    assert result.evidence["sources"][0]["coverage"] == "unsupported"
+
+    await host._dispatch_host_frame(
+        ws,  # type: ignore[arg-type]
+        HostContextInventoryV2Frame(
+            "read-two", "replacement", "replacement", "read", "session-one"
+        ),
+    )
+    assert replies[1].evidence is None and replies[1].inventory is None

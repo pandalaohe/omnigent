@@ -136,7 +136,6 @@ from omnigent.process_logging import current_process_log_path, display_log_path
 from omnigent.runner.identity import OMNIGENT_SESSION_ID_ENV_VAR
 from omnigent.runtime.content_resolver import MAX_ATTACHMENT_UPLOAD_BYTES
 from omnigent.runtime.tool_call_deadline import pause_tool_call_deadline
-from omnigent.startup_evidence import claim_startup_boundary, opening_settled
 from omnigent.startup_protocol import ContextEvidenceV2
 from omnigent.tools.exposure import CALL_TOOL, SEARCH_TOOL, unwrap_meta_call
 
@@ -7915,8 +7914,6 @@ class AcpExecutor(Executor):
         # told which Omnigent session they belong to.
         self._capture_omnigent_session_id(config)
         try:
-            if self._proc is None or self._proc.returncode is not None or self._session_id is None:
-                await claim_startup_boundary("executor_prepare")
             if self._proc is None or self._proc.returncode is not None:
                 await self._start_process()
             self._start_effort = config.extra.get("reasoning_effort") if config else None
@@ -8342,7 +8339,6 @@ class AcpExecutor(Executor):
             if sending_panel_guidance:
                 self._panel_guidance_sent = True
 
-            opening_settled()
             tool_window = max(_RUNNING_TOOL_TIMEOUT_SECONDS, _PROMPT_TIMEOUT_SECONDS)
             deadline = self._now() + _PROMPT_TIMEOUT_SECONDS
             notification_deadline = deadline

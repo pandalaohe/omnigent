@@ -27,14 +27,6 @@ from omnigent.inner.executor import (
     TurnComplete,
 )
 from omnigent.inner.native_attachments import attachment_reference_line
-from omnigent.native.auto_retry import (
-    NativeRetryRejected,
-    claim_execution,
-    current_guard,
-    get_snapshot,
-    prepare_submission,
-    submission_scope,
-)
 
 
 class PiNativeExecutor(Executor):
@@ -88,13 +80,7 @@ class PiNativeExecutor(Executor):
             return False
         async with self._enqueue_lock:
             await asyncio.to_thread(self._refresh_auth_headers)
-            try:
-                self._prepare_retry(text)
-                await claim_execution()
-            except NativeRetryRejected:
-                return False
-            with submission_scope(self._bridge_dir):
-                enqueue_user_message(self._bridge_dir, text)
+            enqueue_user_message(self._bridge_dir, text)
         return True
 
     async def run_turn(
@@ -131,17 +117,6 @@ class PiNativeExecutor(Executor):
         if delivery_mode == "steer":
             async with self._enqueue_lock:
                 await asyncio.to_thread(self._refresh_auth_headers)
-                try:
-                    self._prepare_retry(text)
-                    await claim_execution()
-                except NativeRetryRejected as exc:
-                    yield ExecutorError(
-                        message=exc.reason,
-                        code=exc.reason,
-                        undelivered=True,
-                        preserve_session=True,
-                    )
-                    return
                 raw_expected_turn_id = (
                     config.extra.get("expected_native_turn_id") if config is not None else None
                 )
@@ -150,10 +125,9 @@ class PiNativeExecutor(Executor):
                     if isinstance(raw_expected_turn_id, str) and raw_expected_turn_id
                     else None
                 )
-                with submission_scope(self._bridge_dir):
-                    message_id, inbox_path = enqueue_strict_steer_message(
-                        self._bridge_dir, text, expected_turn_id=expected_turn_id
-                    )
+                message_id, inbox_path = enqueue_strict_steer_message(
+                    self._bridge_dir, text, expected_turn_id=expected_turn_id
+                )
                 result = await await_steer_ack(self._bridge_dir, message_id, inbox_path)
             if result.accepted is True:
                 yield TurnComplete(response=None)
@@ -176,28 +150,13 @@ class PiNativeExecutor(Executor):
         deliver_as = "followUp" if delivery_mode == "queue" else None
         async with self._enqueue_lock:
             await asyncio.to_thread(self._refresh_auth_headers)
-            try:
-                self._prepare_retry(text)
-                await claim_execution()
-            except NativeRetryRejected as exc:
-                yield ExecutorError(
-                    message=exc.reason, code=exc.reason, undelivered=True, preserve_session=True
-                )
-                return
-            with submission_scope(self._bridge_dir):
-                if model:
-                    enqueue_model_change(self._bridge_dir, model)
-                if deliver_as is not None:
-                    enqueue_user_message(self._bridge_dir, text, deliver_as=deliver_as)
-                else:
-                    enqueue_user_message(self._bridge_dir, text)
+            if model:
+                enqueue_model_change(self._bridge_dir, model)
+            if deliver_as is not None:
+                enqueue_user_message(self._bridge_dir, text, deliver_as=deliver_as)
+            else:
+                enqueue_user_message(self._bridge_dir, text)
         yield TurnComplete(response=None)
-
-    def _prepare_retry(self, text: str) -> None:
-        guard = current_guard()
-        if guard is not None:
-            snapshot = get_snapshot(self._bridge_dir, guard.session_id)
-            prepare_submission(self._bridge_dir, native_idle=snapshot.idle, text=text)
 
     def _refresh_auth_headers(self) -> None:
         """

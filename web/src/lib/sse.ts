@@ -15,7 +15,6 @@ import { assistantMessagePhase } from "./conversationItems";
 import type { JournalEntry } from "./sessionJournal";
 import { readSubagentActivity } from "./subagentActivity";
 import { codexPermissionObservationFromEvent } from "./codexApprovalMode";
-import { sessionStartupFromWire } from "./sessionStartup";
 import { readTaskActivity } from "./taskActivity";
 import type {
   ArtifactOpenRequestEvent,
@@ -952,13 +951,6 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       provider: typeof data.provider === "string" ? data.provider : undefined,
       details: typeof data.details === "string" ? data.details : null,
     } satisfies SessionSandboxStatusEvent;
-  }
-  if (eventType === "session.startup") {
-    const conversationId = data.conversation_id;
-    if (typeof conversationId !== "string" || !conversationId) return null;
-    const startup = sessionStartupFromWire(data.startup);
-    if (data.startup !== null && startup === null) return null;
-    return { type: "session_startup", conversationId, startup };
   }
   if (eventType === "session.mcp_startup") {
     const conversationId = data.conversation_id;

@@ -771,10 +771,6 @@ class HarnessProcessManager:
         # Only fires when the replaced process had an in-flight response; invoked
         # outside the spawn lock so the callback can re-enter get_client without deadlock.
         self._on_harness_respawn: Callable[[str, str, str], Awaitable[None]] | None = None
-        self._startup_admitter: Callable[[str, str], Awaitable[None]] | None = None
-
-    def set_startup_admitter(self, admitter: Callable[[str, str], Awaitable[None]] | None) -> None:
-        self._startup_admitter = admitter
 
     def set_respawn_hook(self, hook: Callable[[str, str, str], Awaitable[None]] | None) -> None:
         """Register the runner-side respawn→resync hook.
@@ -1375,15 +1371,10 @@ class HarnessProcessManager:
         # Non-None only for a deliberate replacement of an in-flight entry
         # (not crash respawns — those are already covered by the orphan watchdog).
         respawn_reason: str | None = None
-        admitted = False
 
-        async def admit_cold() -> None:
-            nonlocal admitted
-            if not admitted and self._startup_admitter is not None:
-                await self._startup_admitter(conversation_id, harness)
+        def refuse_when_shutting_down() -> None:
             if self._shutting_down:
-                raise RuntimeError("HarnessProcessManager stopped during startup admission")
-            admitted = True
+                raise RuntimeError("HarnessProcessManager stopped during harness spawn")
 
         # The replaced entry's in-flight response id, captured at the respawn
         # decision (before ``_close_entry``). ``None`` means the replaced process
@@ -1444,7 +1435,7 @@ class HarnessProcessManager:
                 and entry.endpoint.socket_path.parent == self._instance_dir
                 and not entry.endpoint.socket_path.exists()
             ):
-                await admit_cold()
+                refuse_when_shutting_down()
                 replaced_response_id = self._in_flight_response_ids.get(conversation_id)
                 _logger.warning(
                     "harness %s for conversation %s lost its socket; respawning",
@@ -1471,7 +1462,7 @@ class HarnessProcessManager:
                 respawn_reason = "harness_respawn_socket_missing"
             if entry is not None and entry.process.returncode is not None:
                 if harness != "any":
-                    await admit_cold()
+                    refuse_when_shutting_down()
                 # Prior subprocess died; drop the stale entry and
                 # respawn below. The dead client is closed on
                 # next ``release`` / ``shutdown`` — leaving it in
@@ -1562,7 +1553,7 @@ class HarnessProcessManager:
                     )
                     respawn_reason = "harness_respawn_model_switch"
             if entry is not None and respawn_reason is not None:
-                await admit_cold()
+                refuse_when_shutting_down()
                 replaced_response_id = self._in_flight_response_ids.get(conversation_id)
                 if not await self._close_entry(entry):
                     raise RuntimeError(
@@ -1577,7 +1568,7 @@ class HarnessProcessManager:
                     raise NoLiveHarnessError(
                         f"no live harness subprocess for conversation {conversation_id!r}"
                     )
-                await admit_cold()
+                refuse_when_shutting_down()
                 self._spawning_sessions.add(conversation_id)
                 try:
                     entry = await self._spawn_entry(conversation_id, harness, env)

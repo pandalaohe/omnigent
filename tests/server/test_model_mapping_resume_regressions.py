@@ -14,11 +14,10 @@ from omnigent.server.model_resolution import (
     resolution_labels,
     resolve_session_model,
 )
-from omnigent.server.startup_admission import StartupQueued
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests._helpers.session import post_session_bundle
 from tests.server.helpers import build_agent_bundle
-from tests.server.test_model_references import HOST, OWNER
+from tests.server.test_model_references import HOST, OWNER, stub_host_launch
 from tests.server.test_model_references import references_env as references_env
 
 
@@ -151,12 +150,7 @@ async def test_create_and_resume_keep_overlong_member_with_warning(
         "omnigent.server.routes._workspace_validation.validate_workspace",
         AsyncMock(return_value="/opt/work/example"),
     )
-    monkeypatch.setattr(
-        env.app.state.host_registry,
-        "admit_launch",
-        AsyncMock(side_effect=StartupQueued(None)),
-        raising=False,
-    )
+    stub_host_launch(monkeypatch, env)
     response = await post_session_bundle(
         env.client.post,
         "/v1/sessions",

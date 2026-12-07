@@ -4,13 +4,49 @@ import asyncio
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
 
-from omnigent.entities.subagent_retry import InputExecutionClaim, RetryExecutionGuard
-from tests.stores.test_subagent_retry_store import _journal, _open
-from tests.stores.test_subagent_retry_store import journal as journal
+from omnigent.entities.subagent_retry import InputExecutionClaim
+
+
+@pytest.fixture
+def journal(db_uri, conversation_store):
+    return _journal(db_uri, conversation_store)
+
+
+def _journal(db_uri, conversation_store, *, agent_id=None):
+    from omnigent.stores.subagent_retry_store.sqlalchemy_store import (
+        SqlAlchemySubagentRetryStore,
+    )
+
+    parent = conversation_store.create_conversation(agent_id=agent_id)
+    child = conversation_store.create_conversation(
+        parent_conversation_id=parent.id, agent_id=agent_id
+    )
+    assert conversation_store.set_runner_id(parent.id, "runner-original")
+    return SimpleNamespace(
+        store=SqlAlchemySubagentRetryStore(db_uri),
+        uri=db_uri,
+        conversations=conversation_store,
+        parent=parent.id,
+        child=child.id,
+        runner="runner-original",
+    )
+
+
+def _ordinary(turn_id="actual-harness-turn"):
+    return InputExecutionClaim(input_id=uuid4().hex, turn_id=turn_id)
+
+
+def _admitted_root(journal, runner="child-runner"):
+    """Bind the child's receiver and admit its first input (generation 1)."""
+    assert journal.conversations.set_runner_id(journal.child, runner)
+    root = InputExecutionClaim(input_id=uuid4().hex, turn_id="root-turn")
+    assert journal.store.admit_execution(journal.child, root, runner_id=runner).accepted
+    return root
 
 
 @pytest.mark.parametrize("override", ["cancel", "hold", "new_input", "none"])
@@ -19,19 +55,17 @@ def test_recovery_receiver_fences_controls_and_can_retry_only_expired_attempts(j
     from omnigent.server.turn_recovery import RECOVERY_INPUT_LABEL
 
     identity = uuid4().hex
-    journal.conversations.set_runner_id(journal.child, journal.owner.runner_id)
+    journal.conversations.set_runner_id(journal.child, journal.runner)
     journal.conversations.set_labels(journal.child, {RECOVERY_INPUT_LABEL: identity})
     stale = InputExecutionClaim(
         input_id=identity, kind="recovery", turn_id="abandoned", admission_deadline=1
     )
     assert not journal.store.resolve_execution(
-        journal.child, stale, runner_id=journal.owner.runner_id, close=True
+        journal.child, stale, runner_id=journal.runner, close=True
     ).accepted
     # The same abandoned frame remains fenced; only a new, live attempt may consume it.
     assert (
-        journal.store.admit_execution(
-            journal.child, stale, runner_id=journal.owner.runner_id
-        ).reason
+        journal.store.admit_execution(journal.child, stale, runner_id=journal.runner).reason
         == "input_closed"
     )
     if override in {"cancel", "new_input"}:
@@ -43,12 +77,12 @@ def test_recovery_receiver_fences_controls_and_can_retry_only_expired_attempts(j
     fresh = stale.model_copy(
         update={"turn_id": "replacement", "admission_deadline": time.time() + 30}
     )
-    result = journal.store.admit_execution(journal.child, fresh, runner_id=journal.owner.runner_id)
+    result = journal.store.admit_execution(journal.child, fresh, runner_id=journal.runner)
     assert result.accepted is (override == "none")
     if result.accepted:
         duplicate = fresh.model_copy(update={"turn_id": "duplicate"})
         assert not journal.store.admit_execution(
-            journal.child, duplicate, runner_id=journal.owner.runner_id
+            journal.child, duplicate, runner_id=journal.runner
         ).accepted
 
 
@@ -57,7 +91,7 @@ def test_closed_recovery_attempt_never_revives_and_successor_waits_for_deadline(
 ):
     from omnigent.server.turn_recovery import RECOVERY_INPUT_LABEL
 
-    journal.conversations.set_runner_id(journal.child, journal.owner.runner_id)
+    journal.conversations.set_runner_id(journal.child, journal.runner)
     identity = uuid4().hex
     journal.conversations.set_labels(journal.child, {RECOVERY_INPUT_LABEL: identity})
     first = InputExecutionClaim(
@@ -67,27 +101,27 @@ def test_closed_recovery_attempt_never_revives_and_successor_waits_for_deadline(
         "omnigent.stores.subagent_retry_store.sqlalchemy_store.time.time", lambda: 100
     )
     assert not journal.store.resolve_execution(
-        journal.child, first, runner_id=journal.owner.runner_id, close=True
+        journal.child, first, runner_id=journal.runner, close=True
     ).accepted
     assert not journal.store.admit_execution(
-        journal.child, first, runner_id=journal.owner.runner_id
+        journal.child, first, runner_id=journal.runner
     ).accepted
     successor = first.model_copy(update={"turn_id": "successor", "admission_deadline": 300})
     assert not journal.store.admit_execution(
-        journal.child, successor, runner_id=journal.owner.runner_id
+        journal.child, successor, runner_id=journal.runner
     ).accepted
     monkeypatch.setattr(
         "omnigent.stores.subagent_retry_store.sqlalchemy_store.time.time", lambda: 201
     )
     assert journal.store.admit_execution(
-        journal.child, successor, runner_id=journal.owner.runner_id
+        journal.child, successor, runner_id=journal.runner
     ).accepted
 
 
 def test_every_abandoned_recovery_attempt_is_fenced(journal, monkeypatch):
     from omnigent.server.turn_recovery import RECOVERY_INPUT_LABEL
 
-    journal.conversations.set_runner_id(journal.child, journal.owner.runner_id)
+    journal.conversations.set_runner_id(journal.child, journal.runner)
     identity = uuid4().hex
     journal.conversations.set_labels(journal.child, {RECOVERY_INPUT_LABEL: identity})
     first = InputExecutionClaim(
@@ -99,21 +133,19 @@ def test_every_abandoned_recovery_attempt_is_fenced(journal, monkeypatch):
     )
     for claim in (first, second):
         assert not journal.store.resolve_execution(
-            journal.child, claim, runner_id=journal.owner.runner_id, close=True
+            journal.child, claim, runner_id=journal.runner, close=True
         ).accepted
     monkeypatch.setattr(
         "omnigent.stores.subagent_retry_store.sqlalchemy_store.time.time", lambda: 201
     )
     assert not journal.store.admit_execution(
-        journal.child, second, runner_id=journal.owner.runner_id
+        journal.child, second, runner_id=journal.runner
     ).accepted
     third = first.model_copy(update={"turn_id": "third", "admission_deadline": 300})
     monkeypatch.setattr(
         "omnigent.stores.subagent_retry_store.sqlalchemy_store.time.time", lambda: 251
     )
-    assert journal.store.admit_execution(
-        journal.child, third, runner_id=journal.owner.runner_id
-    ).accepted
+    assert journal.store.admit_execution(journal.child, third, runner_id=journal.runner).accepted
 
 
 @pytest.mark.parametrize(
@@ -132,247 +164,43 @@ def test_recovery_control_labels_take_admission_conversation_lock(journal, monke
     assert journal.child in locked
 
 
-@pytest.mark.parametrize("drained", [False, True])
-def test_final_wake_receiver_admits_one_turn_and_cannot_be_claimed_as_human(journal, drained):
-    from tests.stores.test_subagent_retry_store import _finish
-
-    chain = _open(journal)
-    final = _finish(journal, chain)
-    assert journal.store.record_inbox(
-        chain.chain_id, owner=journal.owner, result_id=final.result_id
-    )
-    assert journal.store.claim_input(final.notice_id, owner=journal.owner).claimed
-    human = InputExecutionClaim(input_id=final.notice_id, turn_id="wake-turn")
-    assert (
-        journal.store.admit_execution(
-            journal.parent, human, runner_id=journal.owner.runner_id
-        ).reason
-        == "input_identity_conflict"
-    )
-    # An intervening human admission does not consume the final input.
-    assert journal.store.record_input(
-        journal.parent,
-        input_id="human-intervention",
-        turn_id="human-turn",
-        expected_generation=0,
-        payload={"text": "human work"},
-    )
-    if drained:
-        assert journal.store.record_drain(
-            chain.chain_id, owner=journal.owner, result_id=final.result_id
-        )
-    claim = human.model_copy(update={"kind": "wake"})
-    result = journal.store.admit_execution(
-        journal.parent, claim, runner_id=journal.owner.runner_id
-    )
-    if drained:
-        assert not result.accepted
-        assert journal.store.get_control(journal.parent).turn_id == "human-turn"
-    else:
-        assert result.accepted and result.receipt.input_generation == 2
-        assert (
-            journal.store.admit_execution(journal.parent, claim, runner_id=journal.owner.runner_id)
-            == result
-        )
-        duplicate_turn = claim.model_copy(update={"turn_id": "second-wake-turn"})
-        assert (
-            journal.store.admit_execution(
-                journal.parent, duplicate_turn, runner_id=journal.owner.runner_id
-            ).reason
-            == "input_already_consumed"
-        )
-        assert journal.store.get_control(journal.parent).generation == 2
-        assert journal.store.get_final(chain.chain_id).wake_receipt == final.notice_id
-
-
-def test_abandoned_wake_attempt_fences_its_turn_without_losing_the_logical_input(journal):
-    from tests.stores.test_subagent_retry_store import _finish
-
-    chain = _open(journal)
-    final = _finish(journal, chain)
-    assert journal.store.record_inbox(
-        chain.chain_id, owner=journal.owner, result_id=final.result_id
-    )
-    assert journal.store.claim_input(final.notice_id, owner=journal.owner).claimed
-    first = InputExecutionClaim(
-        input_id=final.notice_id, kind="wake", turn_id="abandoned-wake-turn"
-    )
-    resolved = journal.store.resolve_execution(
-        journal.parent, first, runner_id=journal.owner.runner_id, close=True
-    )
-    assert resolved.reason == "wake_attempt_abandoned" and resolved.receipt.state == "dispatching"
-    assert (
-        journal.store.admit_execution(
-            journal.parent, first, runner_id=journal.owner.runner_id
-        ).reason
-        == "wake_attempt_abandoned"
-    )
-    second = first.model_copy(update={"turn_id": "replacement-wake-turn"})
-    admitted = journal.store.admit_execution(
-        journal.parent, second, runner_id=journal.owner.runner_id
-    )
-    assert admitted.accepted and admitted.receipt.input_id == final.notice_id
-    assert (
-        journal.store.resolve_execution(
-            journal.parent, second, runner_id=journal.owner.runner_id, close=True
-        )
-        == admitted
-    )
-    assert journal.store.get_final(chain.chain_id).wake_receipt == final.notice_id
-
-
-@pytest.mark.parametrize("split", [False, True])
-@pytest.mark.parametrize("wake_phase", ["prepared", "dispatching", "accepted"])
-def test_recorded_succession_recovers_after_old_runner_unbinds(
-    journal, split_db_conversation_store, split, wake_phase
-):
-    from tests.stores.test_subagent_retry_store import _finish
-
-    if split:
-        conversations = split_db_conversation_store
-        journal = _journal(conversations.storage_location, conversations)
-        journal.store = type(journal.store)(
-            conversations.storage_location, conversations.conversation_storage_location
-        )
-    chain = _open(journal)
-    final = _finish(journal, chain)
-    original_payload = journal.store.get_input(final.notice_id).payload
-    if wake_phase != "prepared":
-        assert journal.store.record_inbox(
-            chain.chain_id, owner=journal.owner, result_id=final.result_id
-        )
-        assert journal.store.claim_input(final.notice_id, owner=journal.owner).claimed
-    if wake_phase == "accepted":
-        assert journal.store.admit_execution(
-            journal.parent,
-            InputExecutionClaim(input_id=final.notice_id, kind="wake", turn_id="old-parent-wake"),
-            runner_id=journal.owner.runner_id,
-        ).accepted
-    successor = journal.conversations.create_conversation(
-        title="successor", runner_id="successor-runner"
-    )
-    owner = journal.store.claim_owner(successor.id, "successor-runner", expected_epoch=0)
-    chain = journal.store.get_chain(chain.chain_id)
-    assert (
-        journal.store.adopt_parent(chain.chain_id, successor=owner, expected_version=chain.version)
-        is None
-    )
-    assert not journal.store.list_chains(owner=owner)
-    direct, _moved = journal.conversations.reassign_live_children(
-        journal.parent, successor.id, uuid4().hex
-    )
-    assert direct == [journal.child]
-    journal.conversations.clear_runner_id(journal.parent)
-    [listed] = journal.store.list_chains(owner=owner)
-    assert listed.chain_id == chain.chain_id
-    adopted = journal.store.adopt_parent(
-        chain.chain_id, successor=owner, expected_version=chain.version
-    )
-    assert adopted.parent_id == successor.id and adopted.owner == owner and adopted.retry_closed
-    actual = journal.store.get_final(chain.chain_id)
-    assert (actual.notice_id, actual.result_id, actual.outcome) == (
-        final.notice_id,
-        final.result_id,
-        final.outcome,
-    )
-    assert journal.store.get_input(final.notice_id).payload == original_payload
-    assert journal.store.get_input(final.notice_id).target_id == (
-        journal.parent if wake_phase == "accepted" else successor.id
-    )
-    assert not journal.store.record_inbox(
-        chain.chain_id, owner=journal.owner, result_id=final.result_id
-    )
-    assert journal.store.record_inbox(chain.chain_id, owner=owner, result_id=final.result_id)
-    if wake_phase == "accepted":
-        assert actual.wake_receipt == final.notice_id
-        assert not journal.store.claim_input(final.notice_id, owner=owner).claimed
-        return
-    assert journal.store.claim_input(final.notice_id, owner=owner).claimed
-    assert (
-        journal.store.admit_execution(
-            journal.parent,
-            InputExecutionClaim(
-                input_id=final.notice_id, kind="wake", turn_id="late-old-parent-wake"
-            ),
-            runner_id=journal.owner.runner_id,
-        ).reason
-        == "stale_runner"
-    )
-    assert journal.store.admit_execution(
-        successor.id,
-        InputExecutionClaim(input_id=final.notice_id, kind="wake", turn_id="successor-wake"),
-        runner_id=owner.runner_id,
-    ).accepted
-
-
-def _prepared(journal):
-    chain = _open(journal)
-    receipt = journal.store.prepare_attempt(
-        chain.chain_id, owner=journal.owner, expected_version=chain.version, now=160
-    )
-    claim = journal.store.claim_input(receipt.input_id, owner=journal.owner)
-    assert claim.claimed
-    guard = RetryExecutionGuard(
-        chain_id=chain.chain_id,
-        input_id=receipt.input_id,
-        owner=journal.owner,
-        expected_turn_id=chain.expected_turn_id,
-        expected_input_generation=chain.expected_input_generation,
-        attempt=receipt.attempt,
-        of=chain.limit,
-    )
-    return chain, InputExecutionClaim(
-        input_id=receipt.input_id, turn_id="actual-harness-turn", retry=guard
-    )
-
-
-def test_claimed_transport_does_not_count_until_final_receiver_admission(journal):
-    chain, claim = _prepared(journal)
-    assert journal.store.get_chain(chain.chain_id).accepted_attempts == 0
-    assert journal.conversations.set_runner_id(journal.child, "child-runner")
+def test_replayed_admission_returns_the_same_receipt(journal):
+    _admitted_root(journal)
+    claim = _ordinary()
     first = journal.store.admit_execution(journal.child, claim, runner_id="child-runner")
     second = journal.store.admit_execution(journal.child, claim, runner_id="child-runner")
     assert first.accepted and second == first
     assert first.receipt.input_generation == 2
-    assert journal.store.get_chain(chain.chain_id).accepted_attempts == 1
 
 
-@pytest.mark.parametrize("human_first", [False, True])
 @pytest.mark.parametrize("control", [False, True])
-def test_human_and_retry_have_one_durable_admission_order(journal, human_first, control):
-    chain, retry = _prepared(journal)
-    journal.conversations.set_runner_id(journal.child, "child-runner")
-    human = InputExecutionClaim(input_id=uuid4().hex, turn_id=None if control else "human-turn")
-    claims = [human, retry] if human_first else [retry, human]
+def test_ordinary_inputs_have_one_durable_admission_order(journal, control):
+    _admitted_root(journal)
+    first = _ordinary()
+    second = InputExecutionClaim(input_id=uuid4().hex, turn_id=None if control else "second-turn")
     results = [
         journal.store.admit_execution(journal.child, claim, runner_id="child-runner")
-        for claim in claims
+        for claim in (first, second)
     ]
-    assert results[0].accepted
-    assert results[1].accepted is (not human_first)
-    control = journal.store.get_control(journal.child)
-    assert control.input_id == human.input_id and control.turn_id == human.turn_id
-    assert journal.store.get_chain(chain.chain_id).accepted_attempts == int(not human_first)
+    assert [result.receipt.input_generation for result in results] == [2, 3]
+    current = journal.store.get_control(journal.child)
+    assert current.input_id == second.input_id and current.turn_id == second.turn_id
 
 
 @pytest.mark.parametrize("target", ["child", "parent"])
 def test_retirement_between_transport_and_consumption_refuses_execution(journal, target):
-    chain, claim = _prepared(journal)
-    journal.conversations.set_runner_id(journal.child, "child-runner")
+    _admitted_root(journal)
     journal.conversations.update_conversation(
         getattr(journal, target), archived=True, close_cli_on_archive=True
     )
-    receipt = journal.store.admit_execution(journal.child, claim, runner_id="child-runner")
+    receipt = journal.store.admit_execution(journal.child, _ordinary(), runner_id="child-runner")
     assert not receipt.accepted and receipt.reason == "child_retired"
-    assert journal.store.get_chain(chain.chain_id).accepted_attempts == 0
 
 
-def test_rebound_receiver_cannot_accept_a_previously_forwarded_retry(journal):
-    chain, claim = _prepared(journal)
-    journal.conversations.set_runner_id(journal.child, "replacement-runner")
-    receipt = journal.store.admit_execution(journal.child, claim, runner_id="old-runner")
+def test_rebound_receiver_cannot_accept_a_previously_forwarded_input(journal):
+    assert journal.conversations.set_runner_id(journal.child, "replacement-runner")
+    receipt = journal.store.admit_execution(journal.child, _ordinary(), runner_id="old-runner")
     assert not receipt.accepted and receipt.reason == "stale_runner"
-    assert journal.store.get_chain(chain.chain_id).accepted_attempts == 0
 
 
 @pytest.mark.parametrize("split", [False, True])
@@ -385,8 +213,8 @@ def test_ap_retirement_cannot_overtake_final_admission(
         journal.store = type(journal.store)(
             conversations.storage_location, conversations.conversation_storage_location
         )
-    chain, claim = _prepared(journal)
-    journal.conversations.set_runner_id(journal.child, "child-runner")
+    claim = _ordinary()
+    assert journal.conversations.set_runner_id(journal.child, "child-runner")
     locked, release, archiving = threading.Event(), threading.Event(), threading.Event()
     bindings = journal.store._bindings
 
@@ -416,7 +244,6 @@ def test_ap_retirement_cannot_overtake_final_admission(
             release.set()
         assert accepted.result(timeout=5).accepted
         assert retired.result(timeout=5).archived
-    assert journal.store.get_chain(chain.chain_id).accepted_attempts == 1
     after = journal.store.admit_execution(
         journal.child,
         InputExecutionClaim(input_id=uuid4().hex, turn_id="later-input"),
@@ -426,53 +253,45 @@ def test_ap_retirement_cannot_overtake_final_admission(
 
 
 def test_closed_label_fences_before_execution(journal):
-    chain, claim = _prepared(journal)
-    journal.conversations.set_runner_id(journal.child, "child-runner")
+    _admitted_root(journal)
     journal.conversations.set_labels(journal.parent, {"omnigent.closed": "true"})
-    result = journal.store.admit_execution(journal.child, claim, runner_id="child-runner")
+    result = journal.store.admit_execution(journal.child, _ordinary(), runner_id="child-runner")
     assert not result.accepted and result.reason == "child_retired"
-    assert journal.store.get_chain(chain.chain_id).accepted_attempts == 0
 
 
 @pytest.mark.parametrize("accepted_first", [False, True])
-def test_uncertainty_closes_same_input_and_acceptance_wins_when_already_committed(
+def test_resolve_closes_unseen_input_and_acceptance_wins_when_already_committed(
     journal, accepted_first
 ):
-    chain, claim = _prepared(journal)
-    journal.conversations.set_runner_id(journal.child, "child-runner")
-    pending = journal.store.get_input(claim.input_id)
+    _admitted_root(journal)
+    claim = _ordinary()
     if accepted_first:
         assert journal.store.admit_execution(
             journal.child, claim, runner_id="child-runner"
         ).accepted
-    closed = journal.store.close_input(
-        claim.input_id,
-        owner=journal.owner,
-        expected_version=pending.version,
-        reason={"code": "acceptance_unknown"},
+    closed = journal.store.resolve_execution(
+        journal.child, claim, runner_id="child-runner", close=True
     )
-    assert closed.state == ("accepted" if accepted_first else "closed")
+    assert closed.accepted is accepted_first
     result = journal.store.admit_execution(journal.child, claim, runner_id="child-runner")
     assert result.accepted is accepted_first
-    assert journal.store.get_chain(chain.chain_id).accepted_attempts == int(accepted_first)
 
 
 def test_native_binding_joins_receiver_admission_and_never_overwrites_newer_human(journal):
-    chain, claim = _prepared(journal)
-    journal.conversations.set_runner_id(journal.child, "child-runner")
+    _admitted_root(journal)
+    claim = _ordinary()
     assert journal.store.admit_execution(journal.child, claim, runner_id="child-runner").accepted
     human = InputExecutionClaim(input_id=uuid4().hex, turn_id="native-human", native_generation=4)
     assert journal.store.admit_execution(journal.child, human, runner_id="child-runner").accepted
     native = journal.store.bind_native_turn(
         journal.child,
         input_id=claim.input_id,
-        turn_id="real-native-retry",
+        turn_id="real-native-turn",
         runner_id="child-runner",
         native_generation=3,
     )
-    assert native.accepted and native.receipt.turn_id == "real-native-retry"
+    assert native.accepted and native.receipt.turn_id == "real-native-turn"
     assert journal.store.get_control(journal.child).turn_id == "native-human"
-    assert journal.store.get_chain(chain.chain_id).accepted_attempts == 1
     stale = journal.store.admit_execution(
         journal.child,
         InputExecutionClaim(input_id=uuid4().hex, turn_id="delayed-native", native_generation=2),
@@ -482,110 +301,15 @@ def test_native_binding_joins_receiver_admission_and_never_overwrites_newer_huma
 
 
 def test_native_hook_without_receiver_admission_is_not_execution(journal):
-    chain, claim = _prepared(journal)
-    journal.conversations.set_runner_id(journal.child, "child-runner")
+    _admitted_root(journal)
     hook = journal.store.bind_native_turn(
         journal.child,
-        input_id=claim.input_id,
+        input_id=uuid4().hex,
         turn_id="native-hook-only",
         runner_id="child-runner",
         native_generation=1,
     )
     assert not hook.accepted and hook.reason == "execution_not_admitted"
-    assert journal.store.get_chain(chain.chain_id).accepted_attempts == 0
-
-
-@pytest.mark.parametrize("source", ["rpc", "status"])
-def test_native_reservation_commits_only_on_native_acceptance(journal, source):
-    chain, claim = _prepared(journal)
-    journal.conversations.set_runner_id(journal.child, "child-runner")
-    reserve = claim.model_copy(update={"boundary": "native_reserve"})
-    first = journal.store.admit_execution(journal.child, reserve, runner_id="child-runner")
-    assert first.state == "reserved" and not first.accepted
-    assert journal.store.get_control(journal.child).turn_id == "root-turn"
-    assert journal.store.get_chain(chain.chain_id).accepted_attempts == 0
-    if source == "rpc":
-        accept = reserve.model_copy(
-            update={"boundary": "native_accept", "native_turn_id": "native-turn"}
-        )
-        result = journal.store.admit_execution(journal.child, accept, runner_id="child-runner")
-        assert (
-            journal.store.admit_execution(journal.child, accept, runner_id="child-runner")
-            == result
-        )
-    else:
-        result = journal.store.bind_native_turn(
-            journal.child,
-            input_id=claim.input_id,
-            turn_id="native-turn",
-            native_generation=2,
-            runner_id="child-runner",
-        )
-    assert result.accepted and result.receipt.turn_id == "native-turn"
-    assert journal.store.get_chain(chain.chain_id).accepted_attempts == 1
-    assert journal.store.get_control(journal.child).turn_id == "native-turn"
-    refused = reserve.model_copy(
-        update={"boundary": "native_refuse", "native_reason": "late_refusal"}
-    )
-    assert journal.store.admit_execution(journal.child, refused, runner_id="child-runner").accepted
-    assert journal.store.get_final(chain.chain_id) is None
-
-
-def test_human_wins_before_reserved_native_acceptance(journal):
-    chain, claim = _prepared(journal)
-    journal.conversations.set_runner_id(journal.child, "child-runner")
-    reserve = claim.model_copy(update={"boundary": "native_reserve"})
-    assert (
-        journal.store.admit_execution(journal.child, reserve, runner_id="child-runner").state
-        == "reserved"
-    )
-    human = InputExecutionClaim(input_id=uuid4().hex, turn_id="human-turn", native_generation=2)
-    assert journal.store.admit_execution(journal.child, human, runner_id="child-runner").accepted
-    late = journal.store.bind_native_turn(
-        journal.child,
-        input_id=claim.input_id,
-        turn_id="late-native",
-        runner_id="child-runner",
-        native_generation=1,
-    )
-    assert not late.accepted and late.reason == "superseded"
-    assert journal.store.get_chain(chain.chain_id).accepted_attempts == 0
-    assert journal.store.get_control(journal.child).turn_id == "human-turn"
-
-
-@pytest.mark.parametrize("stale", ["runner", "owner", "human", "guard"])
-def test_unreserved_native_refusal_cannot_settle_a_stale_dispatch(journal, stale):
-    chain, claim = _prepared(journal)
-    journal.conversations.set_runner_id(journal.child, "child-runner")
-    runner_id = "child-runner"
-    if stale == "runner":
-        runner_id = "old-runner"
-    elif stale == "owner":
-        owner = claim.retry.owner.model_copy(update={"epoch": claim.retry.owner.epoch + 1})
-        claim = claim.model_copy(update={"retry": claim.retry.model_copy(update={"owner": owner})})
-    elif stale == "guard":
-        claim = claim.model_copy(
-            update={
-                "retry": claim.retry.model_copy(update={"expected_turn_id": "another-predecessor"})
-            }
-        )
-    else:
-        human = InputExecutionClaim(input_id=uuid4().hex, turn_id="new-human-turn")
-        assert journal.store.admit_execution(journal.child, human, runner_id=runner_id).accepted
-    before = journal.store.get_control(journal.child)
-    refusal = claim.model_copy(
-        update={
-            "boundary": "native_refuse",
-            "native_reason": "agent_unavailable",
-            "native_detail": "Connection refused before submission",
-        }
-    )
-    result = journal.store.admit_execution(journal.child, refusal, runner_id=runner_id)
-    assert not result.accepted
-    assert journal.store.get_input(claim.input_id).state == "dispatching"
-    assert journal.store.get_control(journal.child) == before
-    assert journal.store.get_final(chain.chain_id) is None
-    assert journal.store.get_chain(chain.chain_id).accepted_attempts == 0
 
 
 def _http_client(journal):
@@ -599,52 +323,13 @@ def _http_client(journal):
     return client
 
 
-@pytest.mark.parametrize("outcome", ["accept", "refuse"])
-def test_http_same_id_resolve_preserves_native_outcome(journal, outcome):
-    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
-
-    chain, claim = _prepared(journal)
-    journal.conversations.update_conversation(journal.child, harness_override="codex-native")
-    token = "native-receiver"
-    journal.conversations.set_runner_id(journal.child, token_bound_runner_id(token))
-    client = _http_client(journal)
-    headers = {RUNNER_TUNNEL_TOKEN_HEADER: token}
-    url = f"/sessions/{journal.child}/input-admission"
-    reserved = claim.model_copy(update={"boundary": "native_reserve"})
-    assert (
-        client.post(url, json=reserved.model_dump(), headers=headers).json()["state"] == "reserved"
-    )
-    observed = claim.model_copy(
-        update={
-            "boundary": "native_" + outcome,
-            "native_turn_id": "codex_native-turn" if outcome == "accept" else None,
-            "native_reason": "codex_native_input_refused" if outcome == "refuse" else None,
-        }
-    )
-    first = client.post(url + "/resolve", json=observed.model_dump(), headers=headers)
-    repeated = client.post(url + "/resolve", json=observed.model_dump(), headers=headers)
-    assert first.status_code == repeated.status_code == 200
-    assert first.json() == repeated.json()
-    assert first.json()["state"] == ("accepted" if outcome == "accept" else "refused")
-    assert journal.store.get_chain(chain.chain_id).accepted_attempts == int(outcome == "accept")
-    if outcome == "refuse":
-        assert (
-            journal.store.get_final(chain.chain_id).outcome.reason == "codex_native_input_refused"
-        )
-        closed = client.post(url + "/resolve", json=reserved.model_dump(), headers=headers)
-        assert closed.json()["reason"] == "codex_native_input_refused"
-
-
-def test_http_execution_and_lookup_require_exact_bound_receiver_and_owner(journal):
+def test_http_execution_requires_exact_bound_receiver(journal):
     from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 
     parent_token, child_token = "parent-admission-token", "child-admission-token"
     journal.conversations.clear_runner_id(journal.parent)
     journal.conversations.set_runner_id(journal.parent, token_bound_runner_id(parent_token))
-    journal.owner = journal.store.claim_owner(
-        journal.parent, token_bound_runner_id(parent_token), expected_epoch=journal.owner.epoch
-    )
-    chain, claim = _prepared(journal)
+    claim = _ordinary()
     journal.conversations.set_runner_id(journal.child, token_bound_runner_id(child_token))
     client = _http_client(journal)
     url = f"/sessions/{journal.child}/input-admission"
@@ -652,20 +337,9 @@ def test_http_execution_and_lookup_require_exact_bound_receiver_and_owner(journa
     for token in (None, parent_token, "stale-receiver"):
         headers = {RUNNER_TUNNEL_TOKEN_HEADER: token} if token else {}
         assert client.post(url, json=payload, headers=headers).status_code == 403
+        assert client.post(url + "/resolve", json=payload, headers=headers).status_code == 403
     accepted = client.post(url, json=payload, headers={RUNNER_TUNNEL_TOKEN_HEADER: child_token})
     assert accepted.status_code == 200 and accepted.json()["accepted"]
-    lookup = f"/sessions/{journal.child}/retry-inputs/{claim.input_id}/lookup"
-    control = {"owner": journal.owner.model_dump(), "expected_version": 1}
-    assert client.post(lookup, json=control).status_code == 403
-    assert (
-        client.post(
-            lookup, json=control, headers={RUNNER_TUNNEL_TOKEN_HEADER: child_token}
-        ).status_code
-        == 403
-    )
-    found = client.post(lookup, json=control, headers={RUNNER_TUNNEL_TOKEN_HEADER: parent_token})
-    assert found.status_code == 200 and found.json()["state"] == "accepted"
-    assert journal.store.get_chain(chain.chain_id).accepted_attempts == 1
 
 
 @pytest.mark.asyncio
@@ -716,8 +390,8 @@ async def test_actual_scaffold_parks_at_receipt_before_calling_the_executor(acce
 def test_control_reservation_blocks_execution_until_actual_delivery_settles(
     journal, cancel_accepted
 ):
-    chain, claim = _prepared(journal)
-    journal.conversations.set_runner_id(journal.child, "child-runner")
+    _admitted_root(journal)
+    claim = _ordinary()
     control_id = uuid4().hex
     assert journal.store.begin_control(journal.child, control_id, runner_id="child-runner")
     pending = journal.store.admit_execution(journal.child, claim, runner_id="child-runner")
@@ -728,8 +402,7 @@ def test_control_reservation_blocks_execution_until_actual_delivery_settles(
         is cancel_accepted
     )
     settled = journal.store.admit_execution(journal.child, claim, runner_id="child-runner")
-    assert settled.accepted is (not cancel_accepted)
-    assert journal.store.get_chain(chain.chain_id).accepted_attempts == int(not cancel_accepted)
+    assert settled.accepted
 
 
 @pytest.mark.asyncio
@@ -738,8 +411,8 @@ async def test_cancelled_waiter_preserves_pending_admission_until_same_id_closur
 ):
     from omnigent.server.subagent_retry_admission import SubagentRetryAdmission
 
-    chain, claim = _prepared(journal)
-    journal.conversations.set_runner_id(journal.child, "child-runner")
+    _admitted_root(journal)
+    claim = _ordinary()
     entered, release, done = threading.Event(), threading.Event(), threading.Event()
     original = journal.store.admit_execution
 
@@ -768,11 +441,11 @@ async def test_cancelled_waiter_preserves_pending_admission_until_same_id_closur
     assert closed.state == "refused" and closed.receipt.state == "closed"
     release.set()
     assert await asyncio.to_thread(done.wait, 2)
-    assert journal.store.get_chain(chain.chain_id).accepted_attempts == 0
+    assert journal.store.get_input(claim.input_id).state == "closed"
 
 
 def test_resolving_unseen_ordinary_input_tombstones_a_late_worker_without_generation(journal):
-    journal.conversations.set_runner_id(journal.child, "child-runner")
+    _admitted_root(journal)
     claim = InputExecutionClaim(input_id=uuid4().hex, turn_id="ordinary-turn")
     closed = journal.store.resolve_execution(
         journal.child, claim, runner_id="child-runner", close=True
@@ -783,15 +456,15 @@ def test_resolving_unseen_ordinary_input_tombstones_a_late_worker_without_genera
 
 
 @pytest.mark.parametrize("delivery_accepted", [False, True])
-def test_real_control_route_holds_retry_fence_across_the_runner_effect(
+def test_real_control_route_holds_the_admission_fence_across_the_runner_effect(
     journal, monkeypatch, delivery_accepted
 ):
     from omnigent.errors import ErrorCode
     from omnigent.server.routes.sessions import routes_events
     from omnigent.server.subagent_retry_admission import ControlDeliveryRefused
 
-    chain, claim = _prepared(journal)
-    journal.conversations.set_runner_id(journal.child, "child-runner")
+    _admitted_root(journal)
+    claim = _ordinary()
     client = _http_client(journal)
     entered, release = threading.Event(), threading.Event()
 
@@ -817,8 +490,7 @@ def test_real_control_route_holds_retry_fence_across_the_runner_effect(
         result = response.result(timeout=5)
     assert (result.status_code < 300) is delivery_accepted
     after = journal.store.admit_execution(journal.child, claim, runner_id="child-runner")
-    assert after.accepted is (not delivery_accepted)
-    assert journal.store.get_chain(chain.chain_id).accepted_attempts == int(not delivery_accepted)
+    assert after.accepted
 
 
 def test_control_with_lost_runner_response_keeps_the_reservation(journal, monkeypatch):
@@ -826,8 +498,8 @@ def test_control_with_lost_runner_response_keeps_the_reservation(journal, monkey
 
     from omnigent.server.routes.sessions import routes_events
 
-    chain, claim = _prepared(journal)
-    journal.conversations.set_runner_id(journal.child, "child-runner")
+    _admitted_root(journal)
+    claim = _ordinary()
     client = _http_client(journal)
     effects = []
 
@@ -842,7 +514,6 @@ def test_control_with_lost_runner_response_keeps_the_reservation(journal, monkey
     assert result.status_code >= 400 and effects == ["interrupt applied"]
     pending = journal.store.admit_execution(journal.child, claim, runner_id="child-runner")
     assert pending.state == "pending" and pending.reason == "control_pending"
-    assert journal.store.get_chain(chain.chain_id).accepted_attempts == 0
 
 
 def test_control_known_not_sent_releases_the_reservation(journal, monkeypatch):
@@ -850,8 +521,8 @@ def test_control_known_not_sent_releases_the_reservation(journal, monkeypatch):
 
     from omnigent.server.routes._sessions import helpers
 
-    chain, claim = _prepared(journal)
-    journal.conversations.set_runner_id(journal.child, "child-runner")
+    _admitted_root(journal)
+    claim = _ordinary()
     client = _http_client(journal)
     monkeypatch.setattr(helpers, "_get_runner_client", AsyncMock(return_value=None))
     monkeypatch.setattr("omnigent.runtime.get_runner_client", lambda: None)
@@ -861,7 +532,6 @@ def test_control_known_not_sent_releases_the_reservation(journal, monkeypatch):
     assert result.status_code >= 400
     assert journal.store.list_controls(journal.child) == []
     assert journal.store.admit_execution(journal.child, claim, runner_id="child-runner").accepted
-    assert journal.store.get_chain(chain.chain_id).accepted_attempts == 1
 
 
 def test_receiver_receipt_resolves_control_before_its_transport_ack_is_lost(journal, monkeypatch):
@@ -871,9 +541,8 @@ def test_receiver_receipt_resolves_control_before_its_transport_ack_is_lost(jour
     from omnigent.server.routes.sessions import routes_events
     from omnigent.server.subagent_retry_admission import control_transport_event
 
-    chain, claim = _prepared(journal)
     token = "control-receiver"
-    journal.conversations.set_runner_id(journal.child, token_bound_runner_id(token))
+    _admitted_root(journal, runner=token_bound_runner_id(token))
     client = _http_client(journal)
     headers = {RUNNER_TUNNEL_TOKEN_HEADER: token}
     applied = []
@@ -902,26 +571,20 @@ def test_receiver_receipt_resolves_control_before_its_transport_ack_is_lost(jour
     assert result.status_code >= 400 and len(applied) == 1
     assert journal.store.list_controls(journal.child) == []
     assert journal.store.get_control(journal.child).generation == 2
-    assert not journal.store.admit_execution(
-        journal.child, claim, runner_id=token_bound_runner_id(token)
-    ).accepted
     next_input = journal.store.admit_execution(
         journal.child,
         InputExecutionClaim(input_id=uuid4().hex, turn_id="next-human"),
         runner_id=token_bound_runner_id(token),
     )
     assert next_input.accepted and next_input.receipt.input_generation == 3
-    assert journal.store.get_chain(chain.chain_id).accepted_attempts == 0
 
 
-def test_control_unknown_can_close_only_after_old_retry_is_finalized(journal):
-    from omnigent.entities.subagent_retry import RetryOutcome
+def test_unknown_control_is_retired_by_its_receiver(journal):
     from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 
-    chain, claim = _prepared(journal)
     token = "control-recovery-receiver"
     runner_id = token_bound_runner_id(token)
-    journal.conversations.set_runner_id(journal.child, runner_id)
+    _admitted_root(journal, runner=runner_id)
     control_id = uuid4().hex
     assert journal.store.begin_control(journal.child, control_id, runner_id=runner_id)
     client = _http_client(journal)
@@ -929,31 +592,6 @@ def test_control_unknown_can_close_only_after_old_retry_is_finalized(journal):
     url = f"/sessions/{journal.child}/input-controls/{control_id}/resolve"
     payload = {"outcome": "retired", "expected_version": 0}
     assert client.post(url, json=payload).status_code == 403
-    assert client.post(url, json=payload, headers=headers).json()["state"] == "prepared"
-    pending = journal.store.get_input(claim.input_id)
-    journal.store.close_input(
-        claim.input_id,
-        owner=journal.owner,
-        expected_version=pending.version,
-        reason={"code": "acceptance_unknown"},
-    )
-    current = journal.store.get_chain(chain.chain_id)
-    final = journal.store.finalize(
-        chain.chain_id,
-        owner=journal.owner,
-        expected_version=current.version,
-        outcome=RetryOutcome(
-            status="failed",
-            reason="acceptance_unknown",
-            output="held error",
-            error=current.latest_error,
-        ),
-        wake_payload={
-            "type": "message",
-            "data": {"role": "user", "content": [{"type": "input_text", "text": "held error"}]},
-        },
-    )
-    assert final is not None and final.outcome.error == journal.terminal.error
     closed = client.post(url, json=payload, headers=headers)
     assert closed.status_code == 200 and closed.json()["state"] == "closed"
     assert closed.json()["reason"]["code"] == "control_outcome_unknown"
@@ -964,4 +602,19 @@ def test_control_unknown_can_close_only_after_old_retry_is_finalized(journal):
         runner_id=runner_id,
     )
     assert fresh.accepted and fresh.receipt.input_generation == 3
-    assert journal.store.get_final(chain.chain_id) == final
+
+
+def test_replayed_admission_cannot_advance_or_rewind_generation(journal):
+    root = _admitted_root(journal)
+    original = journal.store.get_control(journal.child)
+    control = InputExecutionClaim(input_id=uuid4().hex, turn_id=None)
+    assert journal.store.admit_execution(journal.child, control, runner_id="child-runner").accepted
+    updated = journal.store.get_control(journal.child)
+    assert updated.generation == 2 and updated.turn_id is None
+    replayed = journal.store.admit_execution(journal.child, root, runner_id="child-runner")
+    assert replayed.accepted and replayed.receipt.input_generation == original.generation
+    assert journal.store.get_control(journal.child) == updated
+    changed = root.model_copy(update={"turn_id": "another-turn"})
+    conflict = journal.store.admit_execution(journal.child, changed, runner_id="child-runner")
+    assert not conflict.accepted and conflict.reason == "input_identity_conflict"
+    assert journal.store.get_control(journal.child) == updated

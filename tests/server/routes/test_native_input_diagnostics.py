@@ -20,12 +20,10 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 
 
 @pytest.mark.parametrize("harness", ["claude-native", "codex-native", "pi-native"])
-@pytest.mark.parametrize("automatic", [False, True])
-def test_native_message_event_preserves_typed_retry_metadata(harness, automatic):
+def test_native_message_event_preserves_typed_input_admission(harness):
     from omnigent.entities.conversation import Conversation
     from omnigent.server.routes._sessions.orchestration import _build_native_terminal_message_event
 
-    marker = {"chain_id": "a" * 32, "input_id": "b" * 32, "attempt": 2, "of": 5}
     conv = Conversation(
         id="child",
         root_conversation_id="parent",
@@ -43,17 +41,13 @@ def test_native_message_event_preserves_typed_retry_metadata(harness, automatic)
             "stable_id": "b" * 32,
             "_input_admission_required": True,
             "_input_admission_deadline": 1300.0,
-            **({"auto_retry": marker} if automatic else {}),
         },
     )
     event = _build_native_terminal_message_event(conv, body)
     assert event["content"] == [{"type": "input_text", "text": "retry"}]
     assert event["stable_id"] == "b" * 32
     assert event["input_admission_deadline"] == 1300.0
-    if automatic:
-        assert event["auto_retry"] == marker
-    else:
-        assert "auto_retry" not in event
+    assert "auto_retry" not in event
 
 
 @pytest.mark.asyncio

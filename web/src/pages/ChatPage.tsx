@@ -1384,7 +1384,6 @@ export function ChatPage() {
           ? activeSession
           : null
       }
-      hostId={activeSession?.hostId ?? activeConv?.host_id ?? null}
       status={status}
       isWorking={isWorking}
       showsWorking={showsWorking}
@@ -1529,7 +1528,6 @@ function SessionLayout({ mainAgent }: SessionLayoutProps) {
 
 interface MainAgentSurfaceProps {
   terminalSession?: Session | null;
-  hostId?: string | null;
   onNewSession: () => void;
   /**
    * Active conversation id, or null when on the landing page. Forwarded
@@ -1748,7 +1746,6 @@ export function updateWarmTerminalSurfaces(
 const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   conversationId,
   terminalSession,
-  hostId,
   status,
   isWorking,
   showsWorking,
@@ -2110,7 +2107,6 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
           <CodeBlockSendContext.Provider value={sendCodeBlock}>
             <EditSentMessageContext.Provider value={composerReadOnly ? null : editSentMessage}>
               <Transcript
-                hostId={hostId}
                 setConversationEl={setConversationEl}
                 containerEl={containerEl}
                 scroller={scroller}
@@ -2122,7 +2118,6 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
                 showsWorking={showsWorking}
                 agentsError={agentsError}
                 sandboxLaunching={sandboxLaunching}
-                canCancelStartup={isOwnerLevel(permissionLevel)}
                 conversationId={conversationId}
                 scrollToBottomOnSessionOpen={scrollToBottomOnSessionOpen}
                 openedConversationIdRef={autoScrolledConversationIdRef}

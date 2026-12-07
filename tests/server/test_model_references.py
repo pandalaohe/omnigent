@@ -2,6 +2,7 @@
 
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import httpx
@@ -70,6 +71,26 @@ async def references_env(db_uri, tmp_path):
             custom=custom,
             agent=agent_id,
         )
+
+
+def stub_host_launch(monkeypatch, env):
+    """Accept the create route's runner launch without a live host connection."""
+    registry = env.app.state.host_registry
+    conn = SimpleNamespace(host_id=HOST, pending_launches={})
+
+    def launch_target(*, conversation_store, session_id, **_kwargs):
+        return SimpleNamespace(conn=conn, conv=conversation_store.get_conversation(session_id))
+
+    def acknowledge(_conn, _frame):
+        for pending in list(conn.pending_launches.values()):
+            pending.set_result({"status": "launched"})
+
+    monkeypatch.setattr("omnigent.server.routes._host_launch.resolve_host_launch", launch_target)
+    monkeypatch.setattr(registry, "admit_launch", AsyncMock(), raising=False)
+    monkeypatch.setattr(registry, "send_text", acknowledge, raising=False)
+    monkeypatch.setattr(
+        registry, "mcp_disabled_servers_active_harnesses", lambda: None, raising=False
+    )
 
 
 async def test_legacy_and_explicit_create_values_resolve_and_missing_is_unknown(references_env):
@@ -1385,7 +1406,6 @@ async def test_bundle_create_carries_calling_default_mapping_provenance(
 ):
     from unittest.mock import AsyncMock
 
-    from omnigent.server.startup_admission import StartupQueued
     from tests._helpers.session import post_session_bundle
 
     env = references_env
@@ -1399,12 +1419,7 @@ async def test_bundle_create_carries_calling_default_mapping_provenance(
         "omnigent.server.routes._workspace_validation.validate_workspace",
         AsyncMock(return_value="/opt/work/example"),
     )
-    monkeypatch.setattr(
-        env.app.state.host_registry,
-        "admit_launch",
-        AsyncMock(side_effect=StartupQueued(None)),
-        raising=False,
-    )
+    stub_host_launch(monkeypatch, env)
     env.prefs.patch_namespace(
         OWNER,
         "calling_defaults",
@@ -1473,18 +1488,12 @@ async def test_session_choice_maps_before_provider_alias_and_refuses_missing_tar
     monkeypatch.setattr(
         env.app.state.host_registry, "get", lambda host: conn if host == HOST else None
     )
-    from omnigent.server.startup_admission import StartupQueued
 
     monkeypatch.setattr(
         "omnigent.server.routes._workspace_validation.validate_workspace",
         AsyncMock(return_value="/opt/work/example"),
     )
-    monkeypatch.setattr(
-        env.app.state.host_registry,
-        "admit_launch",
-        AsyncMock(side_effect=StartupQueued(None)),
-        raising=False,
-    )
+    stub_host_launch(monkeypatch, env)
     parent = env.app.state.conversation_store.create_conversation(
         agent_id=env.agent,
         host_id=HOST,
@@ -1635,18 +1644,12 @@ async def test_non_acp_single_bundle_create_maps_and_refuses_missing_while_joint
     monkeypatch.setattr(
         env.app.state.host_registry, "get", lambda host: conn if host == HOST else None
     )
-    from omnigent.server.startup_admission import StartupQueued
 
     monkeypatch.setattr(
         "omnigent.server.routes._workspace_validation.validate_workspace",
         AsyncMock(return_value="/opt/work/example"),
     )
-    monkeypatch.setattr(
-        env.app.state.host_registry,
-        "admit_launch",
-        AsyncMock(side_effect=StartupQueued(None)),
-        raising=False,
-    )
+    stub_host_launch(monkeypatch, env)
     env.catalogs.upsert(HOST, "codex", [{"id": "resolved/b"}], 4)
     env.prefs.patch_namespace(
         OWNER,
@@ -2026,18 +2029,12 @@ async def test_empty_model_map_create_paths_match_base_byte_for_byte(references_
     monkeypatch.setattr(
         env.app.state.host_registry, "get", lambda host: conn if host == HOST else None
     )
-    from omnigent.server.startup_admission import StartupQueued
 
     monkeypatch.setattr(
         "omnigent.server.routes._workspace_validation.validate_workspace",
         AsyncMock(return_value="/opt/work/example"),
     )
-    monkeypatch.setattr(
-        env.app.state.host_registry,
-        "admit_launch",
-        AsyncMock(side_effect=StartupQueued(None)),
-        raising=False,
-    )
+    stub_host_launch(monkeypatch, env)
     env.prefs.patch_namespace(OWNER, "agent_controls", {"version": 1, "agents": {}})
     env.prefs.patch_namespace(
         OWNER, "calling_defaults", {HOST: {"codex": {"model": "new/x", "effort": "high"}}}
@@ -2108,7 +2105,6 @@ async def test_single_non_acp_bundle_persists_final_mapped_override(references_e
     """H1: explicit model on a single non-ACP bundle persists the mapped selection B."""
     from unittest.mock import AsyncMock
 
-    from omnigent.server.startup_admission import StartupQueued
     from tests._helpers.session import post_session_bundle
 
     env = references_env
@@ -2122,12 +2118,7 @@ async def test_single_non_acp_bundle_persists_final_mapped_override(references_e
         "omnigent.server.routes._workspace_validation.validate_workspace",
         AsyncMock(return_value="/opt/work/example"),
     )
-    monkeypatch.setattr(
-        env.app.state.host_registry,
-        "admit_launch",
-        AsyncMock(side_effect=StartupQueued(None)),
-        raising=False,
-    )
+    stub_host_launch(monkeypatch, env)
     env.prefs.patch_namespace(
         OWNER,
         "agent_controls",
@@ -2536,7 +2527,6 @@ async def test_empty_model_map_acp_bundle_with_aliases_matches_base(references_e
 
     from omnigent.models.model_reference import ALIASES_NAMESPACE
     from omnigent.server.model_resolution import notes_from_labels
-    from omnigent.server.startup_admission import StartupQueued
     from tests._helpers.session import post_session_bundle
 
     env = references_env
@@ -2550,12 +2540,7 @@ async def test_empty_model_map_acp_bundle_with_aliases_matches_base(references_e
         "omnigent.server.routes._workspace_validation.validate_workspace",
         AsyncMock(return_value="/opt/work/example"),
     )
-    monkeypatch.setattr(
-        env.app.state.host_registry,
-        "admit_launch",
-        AsyncMock(side_effect=StartupQueued(None)),
-        raising=False,
-    )
+    stub_host_launch(monkeypatch, env)
     env.catalogs.upsert(HOST, "acp:ag-acp", [{"id": "new/x"}], 1)
     env.prefs.patch_namespace(OWNER, ALIASES_NAMESPACE, {"pairs": [["legacy", "new"]]})
     env.prefs.patch_namespace(OWNER, "agent_controls", {"version": 1, "agents": {}})
@@ -2618,7 +2603,6 @@ async def test_create_and_patch_reject_client_model_resolution_labels(references
     """H7: clients cannot seed or patch server-internal omnigent.model_resolution labels."""
     from unittest.mock import AsyncMock
 
-    from omnigent.server.startup_admission import StartupQueued
     from tests._helpers.session import post_session_bundle
 
     env = references_env
@@ -2632,12 +2616,7 @@ async def test_create_and_patch_reject_client_model_resolution_labels(references
         "omnigent.server.routes._workspace_validation.validate_workspace",
         AsyncMock(return_value="/opt/work/example"),
     )
-    monkeypatch.setattr(
-        env.app.state.host_registry,
-        "admit_launch",
-        AsyncMock(side_effect=StartupQueued(None)),
-        raising=False,
-    )
+    stub_host_launch(monkeypatch, env)
     env.prefs.patch_namespace(
         OWNER,
         "agent_controls",
@@ -2704,7 +2683,6 @@ async def test_session_choice_required_model_maps_and_carries_provenance_onto_ta
     from omnigent.server.auth import LEVEL_OWNER
     from omnigent.server.model_resolution import notes_from_labels
     from omnigent.server.session_choice_runtime import CHOICE_PROTOCOL_HEADER
-    from omnigent.server.startup_admission import StartupQueued
     from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 
     env = references_env
@@ -2725,12 +2703,7 @@ async def test_session_choice_required_model_maps_and_carries_provenance_onto_ta
         "omnigent.server.routes._workspace_validation.validate_workspace",
         AsyncMock(return_value="/opt/work/example"),
     )
-    monkeypatch.setattr(
-        env.app.state.host_registry,
-        "admit_launch",
-        AsyncMock(side_effect=StartupQueued(None)),
-        raising=False,
-    )
+    stub_host_launch(monkeypatch, env)
     parent = env.app.state.conversation_store.create_conversation(
         agent_id=env.agent, host_id=HOST, workspace="/opt/work/example"
     )
@@ -2848,7 +2821,6 @@ async def test_executor_model_default_and_hostless_multipart_reach_model_map(
     from unittest.mock import AsyncMock
 
     from omnigent.server.model_resolution import notes_from_labels
-    from omnigent.server.startup_admission import StartupQueued
     from tests._helpers.session import post_session_bundle
     from tests.server.helpers import create_test_agent
 
@@ -2863,12 +2835,7 @@ async def test_executor_model_default_and_hostless_multipart_reach_model_map(
         "omnigent.server.routes._workspace_validation.validate_workspace",
         AsyncMock(return_value="/opt/work/example"),
     )
-    monkeypatch.setattr(
-        env.app.state.host_registry,
-        "admit_launch",
-        AsyncMock(side_effect=StartupQueued(None)),
-        raising=False,
-    )
+    stub_host_launch(monkeypatch, env)
     registered = await create_test_agent(
         env.client,
         include_llm=False,

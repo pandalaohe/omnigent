@@ -65,7 +65,7 @@ async def test_interrupted_pi_turn_is_saved_and_delivered_once_after_restart(
     assert "Check any interrupted operation's outcome before repeating it." in str(pending.data)
     connection = SimpleNamespace(host_id=row.host_id, registered_with_managed_token=False)
     hosts = Mock(get=lambda _: connection)
-    app = SimpleNamespace(state=SimpleNamespace(startup_admission=None, startup_store=None))
+    app = SimpleNamespace(state=SimpleNamespace())
     received = []
 
     async def dispatch(context: Any, session_id: str, event: Any) -> dict:
@@ -123,7 +123,7 @@ async def test_interrupted_pi_continuation_yields_to_later_user_work(
     [continuation] = store.list_pending_inputs(row.id)
     connection = SimpleNamespace(host_id=row.host_id, registered_with_managed_token=False)
     service = ManagedStartupInputs(store, Mock(get=lambda _: connection))
-    app = SimpleNamespace(state=SimpleNamespace(startup_admission=None, startup_store=None))
+    app = SimpleNamespace(state=SimpleNamespace())
     received = []
 
     async def dispatch(context: Any, session_id: str, event: Any) -> dict:
@@ -188,7 +188,7 @@ async def test_resume_claim_checks_user_control_in_the_same_transaction(
         return transition(*args, **kwargs)
 
     monkeypatch.setattr(store, "transition_pending_input", race)
-    app = SimpleNamespace(state=SimpleNamespace(startup_store=None, startup_admission=None))
+    app = SimpleNamespace(state=SimpleNamespace())
     context = StartupInputContext(app, Headers(), None, saved.id, recovery_id=saved.id)
     assert not await context.claim(store, row.id)
     assert store.get_item(row.id, saved.id).status == "in_progress"

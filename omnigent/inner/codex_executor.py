@@ -106,7 +106,6 @@ from omnigent.sdk_permission_modes import CODEX_SDK_TURN_POLICIES, codex_approva
 from omnigent.session_default_modes import codex_service_tier, valid_speed_tier
 from omnigent.spec.repo_scope import repo_scope_dirs
 from omnigent.spec.types import RetryPolicy
-from omnigent.startup_evidence import CodexTurnEvidence, claim_startup_boundary, opening_settled
 from omnigent.startup_protocol import (
     ContextEvidenceV2,
     executor_context_scope_v2,
@@ -5006,7 +5005,6 @@ class _CodexAppServerSession:
         active_turn_id: str,
         message_buffers: dict[str, str],
         final_response: str,
-        startup_evidence: CodexTurnEvidence,
     ) -> str:
         """Collect a trailing final-answer item that arrives after ``turn/completed``.
 
@@ -5033,10 +5031,6 @@ class _CodexAppServerSession:
                 # A completed turn remains successful when its process exits.
                 return final_response
             self._record_event(message)
-            method = message.get("method")
-            params = message.get("params", {})
-            if isinstance(method, str) and isinstance(params, dict):
-                startup_evidence.notification(method, params)
             if await self._answer_server_request(message, None):
                 continue
             params = message.get("params", {})
@@ -5459,11 +5453,6 @@ class _CodexAppServerSession:
                 self.thread_id,
                 active_turn_id,
             )
-        startup_evidence = CodexTurnEvidence(self.thread_id, active_turn_id, source="codex")
-        # thread/start established the owned runtime. A configured dynamic-tool
-        # bridge is ready only after the thread and turn RPCs have both returned.
-        startup_evidence.ready(tool_bridge_installed=not tools or self._tool_executor is not None)
-        opening_settled()
 
         retained_events: list[CodexMessage | HarnessTransportClosedError] = []
         retaining_current_turn = False
@@ -5618,8 +5607,6 @@ class _CodexAppServerSession:
                 raw_method = message.get("method")
                 method: str | None = raw_method if isinstance(raw_method, str) else None
                 params = message.get("params", {})
-                if method is not None and isinstance(params, dict):
-                    startup_evidence.notification(method, params)
 
                 if await self._answer_server_request(message, active_turn_id):
                     continue
@@ -5858,7 +5845,6 @@ class _CodexAppServerSession:
                             active_turn_id=active_turn_id,
                             message_buffers=message_buffers,
                             final_response=final_response,
-                            startup_evidence=startup_evidence,
                         )
                     turn_usage = self._consume_turn_usage()
                     _notify_usage_from_dict(model=model, usage=turn_usage)
@@ -7637,10 +7623,7 @@ class CodexExecutor(Executor):
         cfg = config or ExecutorConfig()
         session_key = _session_key(messages)
         state = self._session_states.get(session_key) or _CodexSessionState()
-        cold_admitted = False
         if state.codex_path is None:
-            await claim_startup_boundary("executor_prepare")
-            cold_admitted = True
             state.launch_env = dict(self._env)
             state.codex_path = await asyncio.to_thread(
                 snapshot_codex_binary, self._codex_path, env=state.launch_env
@@ -7673,17 +7656,6 @@ class CodexExecutor(Executor):
             effective_cwd,
             _tool_signature(tools),
         )
-        app_session = state.app_session
-        if (
-            state.signature != signature
-            or app_session is None
-            or not getattr(app_session, "_started", False)
-            or state.closing
-            or getattr(app_session, "_closing", False)
-            or getattr(app_session, "_transport_error", None) is not None
-        ):
-            if not cold_admitted:
-                await claim_startup_boundary("executor_prepare")
         if self._signer_backed and (
             None in binary_identity or binary_identity != self._brokered_version_identity
         ):

@@ -197,7 +197,6 @@ import type {
   NativeModelOption,
   PendingInput,
   SandboxStatus,
-  SessionStartupStatus,
   Session,
   SessionStatus,
 } from "@/lib/types";
@@ -1346,7 +1345,6 @@ export interface ConversationState {
    * launch.
    */
   sandboxStatus: SandboxStatus | null;
-  startup: SessionStartupStatus | null;
   /**
    * The `action_required` details the user dismissed for this session's launch, or `null`.
    * Keeps the launch's banner hidden while it keeps asking for the same thing; a
@@ -2862,7 +2860,6 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   runnerLaunchedAt: null,
   viewers: [],
   sandboxStatus: null,
-  startup: null,
   sandboxActionDismissed: null,
   startupPending: false,
   failedInputs: [],
@@ -6536,11 +6533,9 @@ function sessionBindingPatch(
     | "llmModel"
     | "sessionModelOverride"
     | "sandboxActionDismissed"
-    | "startup"
     | "reportedContextReading"
   >,
   launchBeforeFetch: ConversationState["mcpStartupLaunch"] | undefined,
-  startupBeforeFetch: ConversationState["startup"] | undefined,
   readingBeforeFetch: ConversationState["reportedContextReading"] | undefined,
 ): Pick<
   ChatState,
@@ -6568,7 +6563,6 @@ function sessionBindingPatch(
   | "codexModelOptions"
   | "terminalPending"
   | "sandboxStatus"
-  | "startup"
   | "sandboxActionDismissed"
   | "startupPending"
   | "failedInputs"
@@ -6614,7 +6608,6 @@ function sessionBindingPatch(
     codexModelOptions: session.codexModelOptions ?? [],
     terminalPending: session.terminalPending ?? false,
     sandboxStatus: session.sandboxStatus ?? null,
-    startup: state.startup === startupBeforeFetch ? (session.startup ?? null) : state.startup,
     // A reload that shows the launch moved on ends the dismissal of its last warning.
     sandboxActionDismissed:
       session.sandboxStatus?.stage === "action_required" ? state.sandboxActionDismissed : null,
@@ -6688,7 +6681,6 @@ async function refreshSessionBinding(id: string): Promise<void> {
   if (queryClient === null) return;
   const stateBeforeFetch = setterForState(id);
   const launchBeforeFetch = mcpStartupBeforeSnapshot(id, stateBeforeFetch);
-  const startupBeforeFetch = stateBeforeFetch?.startup;
   const permissionBeforeFetch = useChatStore.getState().codexPermissionReadbacks[id];
   const modelDisplayBeforeFetch = streamModelDisplayRevisions(id);
   let session: Session;
@@ -6704,13 +6696,7 @@ async function refreshSessionBinding(id: string): Promise<void> {
   // binding (most importantly `isNativeTerminalSession`, which gates the
   // optimistic-bubble lifecycle). `setterFor` no-ops once it is evicted.
   setterFor(id)((s) =>
-    sessionBindingPatch(
-      session,
-      s,
-      launchBeforeFetch,
-      startupBeforeFetch,
-      stateBeforeFetch?.reportedContextReading,
-    ),
+    sessionBindingPatch(session, s, launchBeforeFetch, stateBeforeFetch?.reportedContextReading),
   );
 }
 
@@ -6943,7 +6929,6 @@ async function bindStream(
   }
   const stateBeforeFetch = get();
   const launchBeforeFetch = mcpStartupBeforeSnapshot(id, stateBeforeFetch);
-  const startupBeforeFetch = stateBeforeFetch.startup;
   const permissionBeforeFetch = useChatStore.getState().codexPermissionReadbacks[id];
   const modelDisplayBeforeFetch = streamModelDisplayRevisions(id);
   try {
@@ -6986,7 +6971,6 @@ async function bindStream(
         session,
         state,
         launchBeforeFetch,
-        startupBeforeFetch,
         stateBeforeFetch.reportedContextReading,
       );
       const racedOptions = racedNativeModelOptions.get(id);
@@ -7414,7 +7398,7 @@ function launchSnapshotPatch(
 
 /**
  * Session-snapshot state every reconnect path recovers: `sessionStatus`,
- * token/context/cost counters, startup, the MCP startup band, and — when the turn
+ * token/context/cost counters, the MCP startup band, and — when the turn
  * ended during the gap —
  * the terminal `activeResponse` transition the missed `session.status`
  * event would have applied, so "Working…" clears. `settleTurn: false` leaves
@@ -7433,7 +7417,6 @@ function reconnectStatusPatch(
   s: ChatState,
   todosAtReconnectStart: ChatState["todos"] | undefined,
   launchBeforeFetch: ConversationState["mcpStartupLaunch"] | undefined,
-  startupBeforeFetch: ChatState["startup"],
   readingBeforeFetch: ConversationState["reportedContextReading"],
   latchBeforeFetch: SendLatchEvidence = s,
   settleTurn = true,
@@ -7454,8 +7437,6 @@ function reconnectStatusPatch(
   if (todosAtReconnectStart === undefined || s.todos === todosAtReconnectStart) {
     patch.todos = session.todos ?? [];
   }
-  // A live startup event may arrive while this snapshot is in flight.
-  if (s.startup === startupBeforeFetch) patch.startup = session.startup ?? null;
   // Recover the background-shell tally across the gap too, so the spinner
   // returns to "N background tasks still running" rather than vanishing on reconnect.
   patch.backgroundTaskCount = session.backgroundTaskCount ?? 0;
@@ -7719,7 +7700,6 @@ async function reconcileActiveSessionStatus(
       s,
       undefined,
       stateBeforeFetch.mcpStartupLaunch,
-      stateBeforeFetch.startup,
       stateBeforeFetch.reportedContextReading,
       stateBeforeFetch,
       true,
@@ -8409,7 +8389,6 @@ async function reconcileOnReconnect(
           s,
           todosAtReconnectStart,
           launchBeforeFetch,
-          stateBeforeFetch.startup,
           stateBeforeFetch.reportedContextReading,
           stateBeforeFetch,
           (streamTurnEdgeRevisions.get(id) ?? 0) === turnEdgesBeforeFetch &&
@@ -11151,7 +11130,6 @@ async function refetchRunnerBackedSessionState(
   if (isConversationDisposed(conversationId)) return;
   const stateBeforeFetch = setterForState(conversationId);
   const launchBeforeFetch = mcpStartupBeforeSnapshot(conversationId, stateBeforeFetch);
-  const startupBeforeFetch = stateBeforeFetch?.startup;
   const permissionBeforeFetch = useChatStore.getState().codexPermissionReadbacks[conversationId];
   const modelDisplayBeforeFetch = streamModelDisplayRevisions(conversationId);
   let session: Session;
@@ -11206,7 +11184,6 @@ async function refetchRunnerBackedSessionState(
           session,
           currentState,
           launchBeforeFetch,
-          startupBeforeFetch,
           stateBeforeFetch?.reportedContextReading,
         )
       : { codexModelOptions: session.codexModelOptions ?? [] };
@@ -11634,9 +11611,6 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       }
       return;
     }
-    case "session_startup":
-      applyToNamedConversation(event.conversationId, { startup: event.startup });
-      return;
     case "session_mcp_startup": {
       // Mirror the harness's per-MCP-server startup map while the round
       // is in flight; cleared once no server is still `starting`.

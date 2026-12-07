@@ -2183,9 +2183,8 @@ async def test_pre_prompt_model_report_steers_first_turn_switch(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("queue_mode", [False, True])
 async def test_end_to_end_against_fake_acp_agent(
-    tmp_path: Path, queue_mode, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.DEBUG, logger=acp_executor_module.__name__)
     agent_path = tmp_path / "fake_acp_agent.py"
@@ -2201,31 +2200,10 @@ async def test_end_to_end_against_fake_acp_agent(
 
     ex._elicitation_handler = elicit  # type: ignore[assignment]
 
-    from omnigent.startup_evidence import startup_evidence_scope
-    from omnigent.startup_protocol import StartupAttemptRef
-
-    ref = StartupAttemptRef(
-        startup_id="a" * 32,
-        attempt_id="b" * 32,
-        input_id="c" * 32,
-        runtime_id="runtime",
-        host_generation="generation",
-        mode="startup_only",
-    )
-    observed, claims = [], []
-
-    async def claim(attempt, boundary):
-        assert ex._proc is None
-        claims.append((attempt, boundary))
-        return True
-
     events = []
     try:
-        with startup_evidence_scope(ref if queue_mode else None, observed.append, claim):
-            async for ev in ex.run_turn([{"role": "user", "content": "hi"}], [], "you are a bot"):
-                events.append(ev)
-        assert claims == ([(ref, "executor_prepare")] if queue_mode else [])
-        assert [item.phase for item in observed] == (["opening_settled"] if queue_mode else [])
+        async for ev in ex.run_turn([{"role": "user", "content": "hi"}], [], "you are a bot"):
+            events.append(ev)
     finally:
         await ex.close()
 

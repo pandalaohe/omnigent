@@ -183,7 +183,7 @@ def _register_host(app: FastAPI, host_id: str) -> None:
     )
 
 
-@pytest.mark.parametrize("surface", ["catalog", "create", "model-refresh"])
+@pytest.mark.parametrize("surface", ["catalog", "model-refresh"])
 @pytest.mark.parametrize("status", ["ok", "failed"])
 async def test_acp_delivery_metadata_without_manual_sync(
     client, app, stores, monkeypatch, surface, status
@@ -205,26 +205,6 @@ async def test_acp_delivery_metadata_without_manual_sync(
         response = await client.get("/v1/calling-defaults/catalogs")
         assert response.status_code == 200, response.text
         assert response.json()["rows"][0]["injects_prompt"] is False
-    elif surface == "create":
-        from starlette.requests import Request
-
-        from omnigent.entities import Conversation
-        from omnigent.server.routes._session_create_validation import session_prompt_warnings
-
-        request = Request({"type": "http", "app": app})
-        warnings = await session_prompt_warnings(
-            request,
-            Conversation(
-                id="test",
-                created_at=1,
-                updated_at=1,
-                root_conversation_id="test",
-                host_id=HOST_A,
-                session_prompt="Keep this",
-            ),
-            "acp:neutral",
-        )
-        assert warnings == ["session_prompt not sent: this agent builds its own prompt"]
     else:
         response = await client.get(
             f"/v1/hosts/{HOST_A}/harnesses/acp:neutral/model-options?refresh=force"
@@ -1943,16 +1923,12 @@ async def test_acp_mode_crosses_server_runner_and_scripted_agent(
             "parent_session_id": parent.id,
             **({"permission_mode": requested_mode} if requested_mode else {}),
             "reasoning_effort": "high",
-            "session_prompt": "Kept for this chat",
         },
     )
     assert created.status_code == 201, created.text
     saved = conversations.get_conversation(created.json()["id"])
     assert saved.labels.get(ACP_SESSION_MODE_LABEL_KEY) == requested_mode
-    assert saved.session_prompt == "Kept for this chat"
-    assert created.json()["warnings"] == [
-        "session_prompt not sent: this agent builds its own prompt"
-    ]
+    assert created.json()["warnings"] == []
     assert created.json()["harness"] == "acp"
     assert created.json()["harness_namespace"] == "acp:neutral"
     assert created.json()["effective_host_id"] == HOST_A
