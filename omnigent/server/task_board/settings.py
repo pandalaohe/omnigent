@@ -1,9 +1,17 @@
 """Typed personal and project attention settings and their defaults."""
 
+import time
+from datetime import UTC, datetime
 from typing import Any, Literal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from omnigent.server.scheduled.rrule import (
+    RRuleValidationError,
+    get_next_fire_time,
+    validate_rrule,
+)
 
 
 class _Settings(BaseModel):
@@ -39,6 +47,19 @@ class DigestSchedule(_Settings):
     def zone(cls, value: str) -> str:
         return _timezone(value)
 
+    @model_validator(mode="after")
+    def valid_rrule(self) -> "DigestSchedule":
+        try:
+            validate_rrule(
+                self.rrule,
+                ZoneInfo(self.timezone),
+                session_mode="continue",
+                allow_single_fire=True,
+            )
+        except RRuleValidationError as exc:
+            raise ValueError(str(exc)) from None
+        return self
+
 
 class DigestScope(_Settings):
     projects: list[str] = Field(default_factory=list, max_length=100)
@@ -51,15 +72,31 @@ class DigestSettings(_Settings):
     schedule: DigestSchedule
     include: list[
         Literal["starred", "watched", "stalled", "overdue", "waiting_on_me", "closed", "stuck"]
-    ] = Field(max_length=7)
+    ] = Field(min_length=1, max_length=7)
     scope: DigestScope = Field(default_factory=DigestScope)
-    target: str = Field(pattern=r"^(?:user|coordinator:.+|session:.+)$", max_length=160)
+    target: str = Field(pattern=r"^(?:user|coordinator:[^/]+|session:[^/]+)$", max_length=160)
     session_kind: Literal["all", "root", "child"] = "all"
     unseen_only: bool = True
     skip_empty: bool = True
     max_items: int = Field(default=30, ge=1, le=200)
+    paused: bool = False
     last_run_at: float | None = Field(default=None, ge=0)
+    next_run_at: float | None = Field(default=None, ge=0)
     updated_actor: str | None = Field(default=None, max_length=256)
+
+    @field_validator("include")
+    @classmethod
+    def unique_include(
+        cls,
+        values: list[
+            Literal["starred", "watched", "stalled", "overdue", "waiting_on_me", "closed", "stuck"]
+        ],
+    ) -> list[
+        Literal["starred", "watched", "stalled", "overdue", "waiting_on_me", "closed", "stuck"]
+    ]:
+        if len(set(values)) != len(values):
+            raise ValueError("Digest include entries must be unique")
+        return values
 
 
 class PersonalAttentionSettings(_Settings):
@@ -100,17 +137,45 @@ def normalize_stored_attention(value: Any) -> Any:
     return {**value, "digests": digests}
 
 
+def compute_next_digest_run(schedule: DigestSchedule, *, after: float) -> float | None:
+    """Return the next UTC epoch timestamp strictly after ``after`` for ``schedule``."""
+    try:
+        nxt = get_next_fire_time(
+            schedule.rrule,
+            datetime.fromtimestamp(after, UTC),
+            ZoneInfo(schedule.timezone),
+        )
+    except (RRuleValidationError, ValueError, ZoneInfoNotFoundError):
+        return None
+    return nxt.timestamp() if nxt is not None else None
+
+
 def preserve_digest_run_state(
-    settings: PersonalAttentionSettings, previous: PersonalAttentionSettings, actor: str
+    settings: PersonalAttentionSettings,
+    previous: PersonalAttentionSettings,
+    actor: str,
+    *,
+    now: float | None = None,
 ) -> None:
     prior_by_id = {digest.id: digest for digest in previous.digests}
-    protected = {"last_run_at", "updated_actor"}
+    protected = {"last_run_at", "next_run_at", "updated_actor"}
+    ts = time.time() if now is None else float(now)
     for digest in settings.digests:
         prior = prior_by_id.get(digest.id)
         unchanged = prior is not None and digest.model_dump(exclude=protected) == prior.model_dump(
             exclude=protected
         )
         digest.last_run_at = prior.last_run_at if prior is not None else None
+        resumed = prior is not None and prior.paused and not digest.paused
+        if (
+            prior is not None
+            and prior.schedule == digest.schedule
+            and prior.next_run_at is not None
+            and not resumed
+        ):
+            digest.next_run_at = prior.next_run_at
+        else:
+            digest.next_run_at = compute_next_digest_run(digest.schedule, after=ts)
         digest.updated_actor = prior.updated_actor if unchanged and prior is not None else actor
 
 

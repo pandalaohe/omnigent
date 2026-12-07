@@ -3708,7 +3708,10 @@ def create_app(
             if attention_hub_enabled(resolved_server_config):
                 from omnigent.server.attention.hub import AttentionHub
                 from omnigent.server.attention.reminders import ReminderStore
-                from omnigent.server.routes.attention_schedule import add_attention_schedule_routes
+                from omnigent.server.routes.attention_schedule import (
+                    add_attention_digest_routes,
+                    add_attention_schedule_routes,
+                )
 
                 attention_hub = AttentionHub(conversation_store.storage_location)
                 attention_reminders = ReminderStore(
@@ -3719,6 +3722,7 @@ def create_app(
                 add_attention_schedule_routes(
                     attention_router, attention_hub, attention_reminders, auth_provider
                 )
+                add_attention_digest_routes(attention_router, auth_provider)
             app.include_router(attention_router, prefix="/v1")
     app.state.mcp_gateway_backend = mcp_gateway_backend
     app.state.mcp_registry = mcp_registry

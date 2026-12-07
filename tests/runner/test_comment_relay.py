@@ -514,6 +514,7 @@ async def test_terminal_launch_with_bridge_inject_advertises_comment_tools(
         "sys_schedule",
         "sys_task",
         "sys_attention",
+        "sys_digest",
         "open_in_panel",
         "ask_user_async",
     }

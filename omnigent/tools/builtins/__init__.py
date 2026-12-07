@@ -36,6 +36,7 @@ from omnigent.tools.builtins.async_inbox import (
     SysCancelAsyncTool,
     SysReadInboxTool,
 )
+from omnigent.tools.builtins.digest import SysDigestTool
 from omnigent.tools.builtins.journal import (
     SysJournalReadTool,
     SysJournalWriteNoteTool,
@@ -123,6 +124,7 @@ __all__ = [
     "SysAttentionTool",
     "SysCallAsyncTool",
     "SysCancelAsyncTool",
+    "SysDigestTool",
     "SysJournalReadTool",
     "SysJournalWriteNoteTool",
     "SysJournalWritePlanTool",
@@ -339,6 +341,7 @@ _BUILTIN_REGISTRY: dict[str, _BuiltinFactory | None] = {
     "ui_open_file": None,
     "sys_task": None,
     "sys_attention": None,
+    "sys_digest": None,
 }
 
 # Hindsight long-term memory (optional ``hindsight`` extra). Registered only

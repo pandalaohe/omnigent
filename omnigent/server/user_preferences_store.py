@@ -2985,6 +2985,101 @@ class SqlAlchemyUserPreferencesStore:
                 continue
         return result
 
+    def attention_digest_owners(
+        self, *, all_workspaces: bool = True
+    ) -> list[tuple[int, str, PersonalAttentionSettings]]:
+        """Find owners with configured attention digests across workspaces."""
+        with self._session("find_attention_digest_owners") as session:
+            stmt = select(
+                SqlPreference.workspace_id,
+                SqlPreference.user_id,
+                type_coerce(SqlPreference.value, LargeBinary),
+            ).where(SqlPreference.key == _settings_key("attention"))
+            if not all_workspaces:
+                stmt = stmt.where(SqlPreference.workspace_id == current_workspace_id())
+            rows = session.execute(stmt).all()
+        result: list[tuple[int, str, PersonalAttentionSettings]] = []
+        for workspace, owner, raw in rows:
+            try:
+                value = json.loads(decode(raw, max_decoded_bytes=USER_PREFERENCES_MAX_BYTES) or "")
+                parsed = PersonalAttentionSettings.model_validate(
+                    normalize_stored_attention(value or {})
+                )
+            except (ValueError, ValidationError, zstandard.ZstdError):
+                continue
+            if parsed.digests:
+                result.append((workspace, owner, parsed))
+        return result
+
+    def update_digest_runtime(
+        self,
+        user_id: str,
+        digest_id: str,
+        *,
+        expected_last_run_at: Any = ...,
+        expected_next_run_at: Any = ...,
+        expected_target: Any = ...,
+        expected_paused: Any = ...,
+        last_run_at: Any = ...,
+        next_run_at: Any = ...,
+        target: Any = ...,
+        paused: Any = ...,
+        on_change: Callable[[Session], None] | None = None,
+    ) -> bool:
+        """Atomically update one digest's server-owned runtime state with optional CAS."""
+
+        def write(session: Session) -> bool:
+            self._upsert_row(
+                session,
+                user_id=user_id,
+                key=_ENVELOPE_VERSION_KEY,
+                value=_encode_value(USER_PREFERENCE_VERSION),
+            )
+            settings, _ = _read_settings(session, user_id)
+            raw_attention = settings.get("attention")
+            if not isinstance(raw_attention, dict):
+                return False
+            try:
+                parsed = PersonalAttentionSettings.model_validate(
+                    normalize_stored_attention(raw_attention)
+                )
+            except ValidationError:
+                return False
+            matched = next((d for d in parsed.digests if d.id == digest_id), None)
+            if matched is None:
+                return False
+            if expected_last_run_at is not ... and matched.last_run_at != expected_last_run_at:
+                return False
+            if expected_next_run_at is not ... and matched.next_run_at != expected_next_run_at:
+                return False
+            if expected_target is not ... and matched.target != expected_target:
+                return False
+            if expected_paused is not ... and matched.paused != expected_paused:
+                return False
+            if last_run_at is not ...:
+                matched.last_run_at = last_run_at
+            if next_run_at is not ...:
+                matched.next_run_at = next_run_at
+            if target is not ...:
+                matched.target = target
+            if paused is not ...:
+                matched.paused = paused
+            updated_attention = {
+                **raw_attention,
+                "digests": [digest.model_dump() for digest in parsed.digests],
+            }
+            if on_change is not None:
+                on_change(session)
+            self._upsert_row(
+                session,
+                user_id=user_id,
+                key=_settings_key("attention"),
+                value=_encode_namespace("attention", updated_attention),
+            )
+            return True
+
+        return run_write_transaction(self._write_session, "update_attention_digest_runtime", write)
+
     def namespace_values(self, namespace: str) -> list[tuple[str, Any]]:
         """Return ``(user_id, value)`` for every user storing *namespace* here.
 

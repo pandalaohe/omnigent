@@ -6,10 +6,11 @@ import asyncio
 from typing import Any
 
 from fastapi import APIRouter, Query, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.responses import JSONResponse
 
 from omnigent.entities import Conversation, ScheduledTask
+from omnigent.server.attention.digests import render_digest
 from omnigent.server.attention.hub import MAX_DELIVERY_TEXT_LEN, AttentionHub, validate_target
 from omnigent.server.attention.reminders import (
     ReminderStore,
@@ -26,6 +27,7 @@ from omnigent.server.routes.task_attention import (
     personal_settings,
 )
 from omnigent.server.task_board.models import ReportError
+from omnigent.server.task_board.settings import DigestSettings
 
 
 class _Body(BaseModel):
@@ -213,3 +215,70 @@ def add_attention_schedule_routes(
         return JSONResponse(
             {"reminder": cancelled.to_dict()}, headers={"Cache-Control": "no-store"}
         )
+
+
+class DigestPreviewBody(_Body):
+    digest: dict[str, Any] | None = None
+
+
+def add_attention_digest_routes(
+    router: APIRouter,
+    auth_provider: AuthProvider | None,
+) -> None:
+    def owner_of(request: Request) -> str:
+        return require_user(request, auth_provider) or RESERVED_USER_LOCAL
+
+    @router.post("/me/digests/preview")
+    async def preview_digest(
+        request: Request,
+        id: str | None = Query(default=None, min_length=1, max_length=128),
+        body: DigestPreviewBody | None = None,
+    ) -> JSONResponse:
+        owner = owner_of(request)
+        require_trusted_origin(request)
+        # Validate agent session origin when called from a runner; read-only so children allowed.
+        await asyncio.to_thread(
+            get_attention_actor, request, owner, auth_provider, root_only=False
+        )
+
+        def render() -> dict[str, Any]:
+            board = getattr(request.app.state, "task_board_store", None)
+            if board is None:
+                raise ReportError("not_found", "digests", "Task board is disabled", status=404)
+            settings = personal_settings(request, owner)
+            saved_by_id = {d.id: d for d in settings.digests}
+            draft_raw = body.digest if body is not None else None
+            if draft_raw is not None:
+                merged_draft = dict(draft_raw)
+                if id is not None and "id" not in merged_draft:
+                    merged_draft["id"] = id
+                prior = (
+                    saved_by_id.get(str(merged_draft["id"]))
+                    if isinstance(merged_draft.get("id"), str)
+                    else None
+                )
+                try:
+                    digest = DigestSettings.model_validate(merged_draft)
+                except ValidationError as exc:
+                    raise ReportError("bad_value", "digest", str(exc)) from None
+                if prior is not None and "last_run_at" not in merged_draft:
+                    digest.last_run_at = prior.last_run_at
+            elif id is not None:
+                found = saved_by_id.get(id)
+                if found is None:
+                    raise ReportError("not_found", "id", "Digest not found", status=404)
+                digest = found
+            else:
+                raise ReportError("bad_value", "id", "Provide a digest id or digest definition")
+            rendered = render_digest(
+                owner,
+                digest,
+                task_board_store=board,
+                conversation_store=getattr(request.app.state, "conversation_store", None),
+                permission_store=getattr(request.app.state, "permission_store", None),
+                project_store=getattr(request.app.state, "project_store", None),
+            )
+            return rendered.to_dict()
+
+        payload = await asyncio.to_thread(render)
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})

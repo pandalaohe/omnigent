@@ -14,6 +14,7 @@ from typing import Any
 from omnigent.db.db_models import workspace_scope
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
+from omnigent.server.attention.digests import process_due_digests
 from omnigent.server.attention.hub import (
     AttentionHub,
     Delivery,
@@ -402,6 +403,7 @@ class AttentionDispatcher:
         ts = self._clock() if now is None else float(now)
         stats = {
             "reminders_fired": 0,
+            "digests_run": 0,
             "batches_delivered": 0,
             "batches_deferred": 0,
             "batches_failed": 0,
@@ -412,6 +414,18 @@ class AttentionDispatcher:
             self._hub.expire_stale, ts, all_workspaces=self._all_workspaces
         )
         stats["reminders_fired"] = await self._process_due_reminders(ts)
+        stats["digests_run"] = await process_due_digests(
+            ts,
+            hub=self._hub,
+            task_board_store=self._task_board_store,
+            conversation_store=self._conversation_store,
+            permission_store=self._permission_store,
+            project_store=self._project_store,
+            inbox_item_store=self._inbox_item_store,
+            user_preferences_store=self._user_preferences_store,
+            owned_hosts=self._owned_hosts,
+            all_workspaces=self._all_workspaces,
+        )
 
         grouped: dict[tuple[int, str, str], list[str]] = defaultdict(list)
         after: tuple[float, float, str] | None = None

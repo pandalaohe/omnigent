@@ -562,6 +562,7 @@ def plan_visible_tool_names(
         "sys_schedule",
         "sys_task",
         "sys_attention",
+        "sys_digest",
     }
     return tuple(dict.fromkeys(name for name in names if name in allowed))
 
@@ -1326,6 +1327,15 @@ def _adapt_unbound_call(
 
             action = validate_attention_arguments(arguments)
             kind = ToolKind.READ if action in ATTENTION_READ_ACTIONS else ToolKind.OTHER
+            return ToolIntent(kind, name, digest, context)
+        if name == "sys_digest":
+            from omnigent.tools.builtins.digest import (
+                DIGEST_READ_ACTIONS,
+                validate_digest_arguments,
+            )
+
+            action = validate_digest_arguments(arguments)
+            kind = ToolKind.READ if action in DIGEST_READ_ACTIONS else ToolKind.OTHER
             return ToolIntent(kind, name, digest, context)
         if name in _OPERATIONAL_TOOLS:
             return ToolIntent(ToolKind.OTHER, name, digest, context)

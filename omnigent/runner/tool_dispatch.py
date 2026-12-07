@@ -87,7 +87,11 @@ from omnigent.runner.journal_tools import (
     server_workflows_enabled,
 )
 from omnigent.runner.session_requests import remember_session_host
-from omnigent.runner.task_board_tools import execute_attention_tool, execute_task_tool
+from omnigent.runner.task_board_tools import (
+    execute_attention_tool,
+    execute_digest_tool,
+    execute_task_tool,
+)
 from omnigent.runtime.mcp_tool_result import encode_mcp_image_result, native_image_payload
 from omnigent.server.session_open_rate import (
     CREATE_ORIGIN_AGENT,
@@ -107,6 +111,7 @@ from omnigent.tools.builtins.async_inbox import (
     SysReadInboxTool,
 )
 from omnigent.tools.builtins.browser import BROWSER_TOOL_NAMES
+from omnigent.tools.builtins.digest import SysDigestTool
 from omnigent.tools.builtins.download_file import DownloadFileTool
 from omnigent.tools.builtins.flow import validate_flow_start_args
 from omnigent.tools.builtins.list_comments import ListCommentsTool
@@ -715,7 +720,7 @@ _JOURNAL_TOOLS = JOURNAL_TOOL_NAMES
 # Priority 5l.2: Owner Inbox — the runner proxies /v1/inbox/items. Registered
 # only for agents that opt into ``tool_groups.user_inbox``.
 _USER_INBOX_TOOLS = frozenset({"sys_user_inbox_post", "sys_user_inbox_list"})
-_TASK_BOARD_TOOLS = TASK_BOARD_TOOL_NAMES
+_TASK_BOARD_TOOLS = TASK_BOARD_TOOL_NAMES | frozenset({SysDigestTool.name()})
 
 # Priority 5l.3: Long-term memory — proxied to the server's /v1/memory routes, which
 # decide whose memory it is. Proxy them only for memory-enabled specs; otherwise
@@ -1012,6 +1017,7 @@ def build_native_relay_tool_schemas(
             AskUserAsyncTool,
             SysTaskTool,
             SysAttentionTool,
+            SysDigestTool,
         ):
             if _cls is SysSessionMessageTool and not peer_session_messaging_enabled():
                 continue
@@ -14492,6 +14498,10 @@ async def execute_tool(
         elif tool_name in _TASK_BOARD_TOOLS:
             if tool_name == SysTaskTool.name():
                 output = await execute_task_tool(
+                    args, server_client=server_client, conversation_id=conversation_id
+                )
+            elif tool_name == SysDigestTool.name():
+                output = await execute_digest_tool(
                     args, server_client=server_client, conversation_id=conversation_id
                 )
             else:

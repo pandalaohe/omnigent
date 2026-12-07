@@ -10,6 +10,7 @@ import httpx
 
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.task_board.references import ItemRef, parse_ref
+from omnigent.tools.builtins.digest import DIGEST_READ_ACTIONS, validate_digest_arguments
 from omnigent.tools.builtins.task_board import (
     ATTENTION_READ_ACTIONS,
     TASK_READ_ACTIONS,
@@ -454,3 +455,127 @@ async def execute_attention_tool(
         return _error_payload(resp) if resp.is_error else json.dumps(resp.json())
     except Exception as exc:  # noqa: BLE001
         return json.dumps({"error": f"sys_attention failed: {exc}"})
+
+
+async def execute_digest_tool(
+    args: dict[str, Any],
+    *,
+    server_client: httpx.AsyncClient | None,
+    conversation_id: str | None,
+) -> str:
+    """Dispatch ``sys_digest`` to attention settings, preferences, and digest preview routes."""
+    if server_client is None:
+        return json.dumps({"error": "sys_digest requires server access"})
+    try:
+        action = validate_digest_arguments(args)
+        headers = {ORCHESTRATION_SOURCE_HEADER: conversation_id} if conversation_id else None
+
+        if action == "list":
+            resp = await server_client.get("/v1/me/attention/settings", timeout=_TIMEOUT_S)
+            if resp.is_error:
+                return _error_payload(resp)
+            data = resp.json()
+            personal = data.get("personal") if isinstance(data, dict) else None
+            digests = personal.get("digests", []) if isinstance(personal, dict) else []
+            return json.dumps({"digests": digests})
+
+        if action == "preview":
+            params = {"id": str(args["id"])} if "id" in args else None
+            body = {"digest": args["digest"]} if "digest" in args else None
+            resp = await server_client.post(
+                "/v1/me/digests/preview",
+                params=params,
+                json=body,
+                headers=headers,
+                timeout=_TIMEOUT_S,
+            )
+            return _error_payload(resp) if resp.is_error else json.dumps(resp.json())
+
+        if action not in DIGEST_READ_ACTIONS and not conversation_id:
+            return json.dumps({"error": "sys_digest write actions require a session id"})
+        assert headers is not None
+
+        current_resp = await server_client.get("/v1/me/attention/settings", timeout=_TIMEOUT_S)
+        if current_resp.is_error:
+            return _error_payload(current_resp)
+        current_data = current_resp.json()
+        personal = current_data.get("personal") if isinstance(current_data, dict) else None
+        existing = (
+            [d for d in personal.get("digests", []) if isinstance(d, dict)]
+            if isinstance(personal, dict) and isinstance(personal.get("digests"), list)
+            else []
+        )
+
+        if action == "upsert":
+            incoming = dict(args["digest"])
+            target_id = str(incoming["id"])
+            updated_list: list[dict[str, Any]] = []
+            replaced = False
+            for entry in existing:
+                if entry.get("id") == target_id:
+                    updated_list.append(incoming)
+                    replaced = True
+                else:
+                    updated_list.append(entry)
+            if not replaced:
+                updated_list.append(incoming)
+            patch_resp = await server_client.patch(
+                "/v1/me/preferences/attention",
+                json={"value": {"digests": updated_list}},
+                headers=headers,
+                timeout=_TIMEOUT_S,
+            )
+            if patch_resp.is_error:
+                return _error_payload(patch_resp)
+            envelope = patch_resp.json()
+            saved_digests = (
+                (envelope.get("settings") or {}).get("attention", {}).get("digests", [])
+                if isinstance(envelope, dict)
+                else []
+            )
+            saved_one = next(
+                (d for d in saved_digests if isinstance(d, dict) and d.get("id") == target_id),
+                None,
+            )
+            return json.dumps({"digest": saved_one, "digests": saved_digests})
+
+        # action == "delete"
+        target_id = str(args["id"])
+        remaining = [entry for entry in existing if entry.get("id") != target_id]
+        if len(remaining) == len(existing):
+            # Enforce server-side root-session authorization even when id is absent.
+            auth_check = await server_client.patch(
+                "/v1/me/preferences/attention",
+                json={"value": {}},
+                headers=headers,
+                timeout=_TIMEOUT_S,
+            )
+            if auth_check.is_error:
+                return _error_payload(auth_check)
+            return json.dumps(
+                {
+                    "error": {
+                        "code": "not_found",
+                        "path": "id",
+                        "message": "Digest not found",
+                    },
+                    "status_code": 404,
+                }
+            )
+        patch_resp = await server_client.patch(
+            "/v1/me/preferences/attention",
+            json={"value": {"digests": remaining}},
+            headers=headers,
+            timeout=_TIMEOUT_S,
+        )
+        if patch_resp.is_error:
+            return _error_payload(patch_resp)
+        envelope = patch_resp.json()
+        saved_digests = (
+            (envelope.get("settings") or {}).get("attention", {}).get("digests", [])
+            if isinstance(envelope, dict)
+            else []
+        )
+        return json.dumps({"deleted": target_id, "digests": saved_digests})
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"error": f"sys_digest failed: {exc}"})

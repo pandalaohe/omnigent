@@ -67,6 +67,7 @@ _REQUIRED_DESCRIPTION_FLOOR = 240
 class _CatalogTier(NamedTuple):
     patterns: tuple[str, ...]
     core: bool = False
+    optional: bool = False
 
 
 # Ordered highest-to-lowest priority for agy's 52 KB MCP catalog budget.
@@ -188,7 +189,7 @@ _AGY_TOOL_PRIORITY_TIERS: tuple[_CatalogTier, ...] = (
     # re-inflate a surviving description: the budget is already saturated by
     # required prose (667b9d901b), and any byte a new tool adds comes out of a
     # survivor rather than out of an optional tool.
-    _CatalogTier(("sys_keep_warm_*", "sys_schedule")),
+    _CatalogTier(("sys_keep_warm_*", "sys_schedule", "sys_digest"), optional=True),
 )
 _REGISTRY_MCP_TIER_INDEX = next(
     index for index, tier in enumerate(_AGY_TOOL_PRIORITY_TIERS) if "*__*" in tier.patterns
@@ -397,6 +398,7 @@ def _fit_descriptions_for_retained(
     *,
     originals: list[_JsonObject] | None = None,
     allow_deep_trim: bool = False,
+    trim_required_regular: bool = True,
 ) -> int:
     """Trim retained descriptions in priority order toward the 52 KB budget.
 
@@ -451,9 +453,10 @@ def _fit_descriptions_for_retained(
             current_size = _trim_descriptions_to_budget(
                 low_params, current_size, floor=_LOW_PRIORITY_PARAM_FLOOR
             )
-            current_size = _trim_descriptions_to_budget(
-                regular + low_params, current_size, floor=_REQUIRED_DESCRIPTION_FLOOR
-            )
+            if trim_required_regular:
+                current_size = _trim_descriptions_to_budget(
+                    regular + low_params, current_size, floor=_REQUIRED_DESCRIPTION_FLOOR
+                )
 
     if not allow_deep_trim or current_size <= _AGY_MCP_CATALOG_BUDGET_BYTES:
         return current_size
@@ -587,12 +590,36 @@ def _fit_agy_mcp_catalog(tools: list[_JsonObject]) -> list[_JsonObject]:
         remaining=remaining,
     )
 
-    # Next trim external MCP, non-required, and verbose required prose before evicting tools.
-    size = _fit_descriptions_for_retained(compacted, ranked, dropped, size, originals=tools)
-
-    # If still over budget, drop non-core tiers lowest-priority first.
+    # Next trim external MCP, non-required prose, and low-priority required parameter
+    # prose, then drop optional settings tiers before trimming required tool descriptions.
+    size = _fit_descriptions_for_retained(
+        compacted, ranked, dropped, size, originals=tools, trim_required_regular=False
+    )
     for tier_index in range(len(_AGY_TOOL_PRIORITY_TIERS) - 1, -1, -1):
-        if _AGY_TOOL_PRIORITY_TIERS[tier_index].core or size <= _AGY_MCP_CATALOG_BUDGET_BYTES:
+        tier = _AGY_TOOL_PRIORITY_TIERS[tier_index]
+        if not tier.optional or size <= _AGY_MCP_CATALOG_BUDGET_BYTES:
+            continue
+        tier_items = [
+            (idx, pat_idx)
+            for idx, t_idx, pat_idx in ranked
+            if t_idx == tier_index and idx not in dropped
+        ]
+        if tier_items:
+            size, remaining = _compact_tier(
+                compacted,
+                tier_items,
+                current_size=size,
+                dropped=dropped,
+                remaining=remaining,
+            )
+
+    if size > _AGY_MCP_CATALOG_BUDGET_BYTES:
+        size = _fit_descriptions_for_retained(compacted, ranked, dropped, size, originals=tools)
+
+    # If still over budget, drop remaining non-core tiers lowest-priority first.
+    for tier_index in range(len(_AGY_TOOL_PRIORITY_TIERS) - 1, -1, -1):
+        tier = _AGY_TOOL_PRIORITY_TIERS[tier_index]
+        if tier.core or tier.optional or size <= _AGY_MCP_CATALOG_BUDGET_BYTES:
             continue
         tier_items = [
             (idx, pat_idx)

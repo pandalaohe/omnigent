@@ -187,6 +187,7 @@ def test_builtin_names_size_matches_registry() -> None:
                 "ui_open_file",
                 "sys_task",
                 "sys_attention",
+                "sys_digest",
             }
             | ADVANCED_BROWSER_TOOL_NAMES
         )

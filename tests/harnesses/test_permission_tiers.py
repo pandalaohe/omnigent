@@ -437,7 +437,18 @@ def test_checkin_read_and_writes_use_distinct_tiers() -> None:
 
 
 def test_task_and_attention_read_and_write_actions_use_distinct_tiers() -> None:
-    assert plan_visible_tool_names(("sys_task", "sys_attention")) == ("sys_task", "sys_attention")
+    assert plan_visible_tool_names(("sys_task", "sys_attention", "sys_digest")) == (
+        "sys_task",
+        "sys_attention",
+        "sys_digest",
+    )
+    sample_digest = {
+        "id": "morning",
+        "name": "Morning digest",
+        "schedule": {"rrule": "FREQ=DAILY;BYHOUR=9", "timezone": "UTC"},
+        "include": ["starred", "overdue"],
+        "target": "user",
+    }
     for tool_name, read_args in (
         ("sys_task", {"action": "get", "ref": "native/n-1"}),
         ("sys_task", {"action": "list", "project": "p1", "state": "open"}),
@@ -445,6 +456,9 @@ def test_task_and_attention_read_and_write_actions_use_distinct_tiers() -> None:
         ("sys_attention", {"action": "list", "ref": "native/n-1"}),
         ("sys_attention", {"action": "settings_get", "project": "p1"}),
         ("sys_attention", {"action": "coordinator_get", "project": "p1"}),
+        ("sys_digest", {"action": "list"}),
+        ("sys_digest", {"action": "preview", "id": "morning"}),
+        ("sys_digest", {"action": "preview", "digest": sample_digest}),
     ):
         for tier in PERMISSION_TIERS:
             assert decision(tier, tool_name, read_args).action == Verdict.ALLOW, (
@@ -476,6 +490,8 @@ def test_task_and_attention_read_and_write_actions_use_distinct_tiers() -> None:
         ),
         ("sys_attention", {"action": "coordinator_claim", "project": "p1"}),
         ("sys_attention", {"action": "coordinator_release", "project": "p1"}),
+        ("sys_digest", {"action": "upsert", "digest": sample_digest}),
+        ("sys_digest", {"action": "delete", "id": "morning"}),
     ):
         assert decision("ask", tool_name, write_args).action == Verdict.ASK
         assert decision("plan", tool_name, write_args).action == Verdict.DENY
@@ -492,6 +508,9 @@ def test_task_and_attention_read_and_write_actions_use_distinct_tiers() -> None:
             "sys_attention",
             {"action": "settings_update", "scope": "personal", "settings": {"window_minutes": 15}},
         ),
+        ("sys_digest", {"action": "preview"}),
+        ("sys_digest", {"action": "delete"}),
+        ("sys_digest", {"action": "upsert", "digest": {**sample_digest, "include": []}}),
     ):
         assert decision("plan", tool_name, bad_args).reason == "unclassified:invalid-intent"
 

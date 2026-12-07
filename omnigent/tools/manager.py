@@ -33,6 +33,7 @@ from omnigent.tools.builtins import (
     SysAttentionTool,
     SysCallAsyncTool,
     SysCancelAsyncTool,
+    SysDigestTool,
     SysListModelsTool,
     SysProjectListTool,
     SysProjectUpdateTool,
@@ -362,12 +363,12 @@ class ToolManager:
             self._tools[tool.name()] = tool
 
     def _register_task_board_tools(self) -> None:
-        """Register task-board, attention, and schedule tools under ``tool_groups.task_board``."""
+        """Register task-board, attention, schedule, and digest tools."""
         if not self._spec.tool_groups.task_board:
             return
         from omnigent.tools.builtins.schedule import SysScheduleTool
 
-        for tool in (SysTaskTool(), SysAttentionTool(), SysScheduleTool()):
+        for tool in (SysTaskTool(), SysAttentionTool(), SysScheduleTool(), SysDigestTool()):
             self._tools[tool.name()] = tool
 
     def _register_memory_tools(self) -> None:

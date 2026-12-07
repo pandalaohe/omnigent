@@ -1,0 +1,1183 @@
+"""Attention digests: committed-source rendering, unseen logic, and scheduled delivery."""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections.abc import Awaitable, Callable, Collection, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from omnigent.db.db_models import (
+    SqlTaskBoardAttention,
+    SqlTaskBoardAttentionEvent,
+    normalize_uuid,
+    workspace_scope,
+)
+from omnigent.entities import Conversation
+from omnigent.server.attention.hub import (
+    MAX_DELIVERY_TEXT_LEN,
+    AttentionHub,
+    in_quiet_hours,
+    window_slot,
+)
+from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.routes._sessions.helpers import (
+    Placement,
+    _effective_placement,
+    _inherited_placement,
+)
+from omnigent.server.routes.sessions.routes_peer import (
+    effective_owner_id,
+    resolve_succeeded_by,
+)
+from omnigent.server.scheduled.schedule import host_ownership_key
+from omnigent.server.task_board.models import OPEN_PROGRESS, utc_timestamp
+from omnigent.server.task_board.references import ItemRef, SessionRef, parse_ref
+from omnigent.server.task_board.settings import (
+    DigestSettings,
+    PersonalAttentionSettings,
+    ProjectAttentionSettings,
+    compute_next_digest_run,
+)
+from omnigent.stores import ConversationStore
+from omnigent.stores.inbox_item_store import InboxItemStore
+from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
+from omnigent.stores.permission_store import PermissionStore
+from omnigent.stores.project_store import ProjectStore
+from omnigent.stores.task_board_attention_store import AttentionStore
+from omnigent.stores.task_board_store import TaskBoardStore
+from omnigent.util.session_lifecycle import is_session_closed
+
+_logger = logging.getLogger(__name__)
+
+MAX_DIGEST_INBOX_BODY_BYTES = 12 * 1024
+MAX_DIGEST_SESSION_TEXT_LEN = MAX_DELIVERY_TEXT_LEN
+_MAX_OCCURRENCE_CATCHUP_STEPS = 512
+
+OwnedHostsFn = Callable[[Sequence[str]], Awaitable[Collection[str]]]
+
+_REASON_LABELS = {
+    "starred": "starred",
+    "watched": "watched",
+    "stalled": "stalled",
+    "overdue": "overdue",
+    "waiting_on_me": "waiting on you",
+    "closed": "closed",
+    "stuck": "stuck",
+}
+
+
+@dataclass(frozen=True)
+class DigestEntry:
+    ref: str
+    title: str
+    progress: str | None
+    star: int
+    reasons: tuple[str, ...]
+    reason_since: float | None
+    project_id: str | None
+    source: str | None
+    gone: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ref": self.ref,
+            "title": self.title,
+            "progress": self.progress,
+            "star": self.star,
+            "reasons": list(self.reasons),
+            "reason_since": self.reason_since,
+            "project_id": self.project_id,
+            "source": self.source,
+            "gone": self.gone,
+        }
+
+
+@dataclass(frozen=True)
+class RenderedDigest:
+    digest_id: str
+    name: str
+    target: str
+    resolved_target: str | None
+    would_send: bool
+    empty: bool
+    items: tuple[DigestEntry, ...]
+    total_matched: int
+    truncated_count: int
+    partial: tuple[str, ...]
+    title: str
+    body_md: str
+    session_text: str
+    next_run_at: float | None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "digest_id": self.digest_id,
+            "name": self.name,
+            "target": self.target,
+            "resolved_target": self.resolved_target,
+            "would_send": self.would_send,
+            "empty": self.empty,
+            "item_count": len(self.items),
+            "total_matched": self.total_matched,
+            "truncated_count": self.truncated_count,
+            "partial": list(self.partial),
+            "title": self.title,
+            "body_md": self.body_md,
+            "session_text": self.session_text,
+            "items": [entry.to_dict() for entry in self.items],
+            "next_run_at": self.next_run_at,
+        }
+
+
+def _is_live_session(conv: Conversation | None) -> bool:
+    return (
+        conv is not None
+        and not conv.archived
+        and conv.archived_at is None
+        and not is_session_closed(conv.labels, conv.title)
+    )
+
+
+def _is_owned_session(
+    owner: str,
+    conv: Conversation | None,
+    conversation_store: ConversationStore | None,
+    permission_store: PermissionStore | None,
+) -> bool:
+    if conv is None or conversation_store is None:
+        return False
+    if permission_store is None:
+        return True
+    actual = effective_owner_id(conv, conversation_store, permission_store)
+    if actual is None:
+        return owner == RESERVED_USER_LOCAL
+    return actual == owner
+
+
+def _owned_live_session(
+    owner: str,
+    session_id: str,
+    conversation_store: ConversationStore | None,
+    permission_store: PermissionStore | None,
+) -> Conversation | None:
+    if conversation_store is None:
+        return None
+    normalized = normalize_uuid(session_id)
+    if normalized is None:
+        return None
+    conv = conversation_store.get_conversation(normalized)
+    if not _is_live_session(conv):
+        return None
+    if not _is_owned_session(owner, conv, conversation_store, permission_store):
+        return None
+    return conv
+
+
+def _follow_owned_successor(
+    owner: str,
+    session_id: str,
+    conversation_store: ConversationStore | None,
+    permission_store: PermissionStore | None,
+) -> str | None:
+    if conversation_store is None:
+        return None
+    normalized = normalize_uuid(session_id)
+    if normalized is None:
+        return None
+    resolved = resolve_succeeded_by(conversation_store, normalized)
+    conv = _owned_live_session(owner, resolved, conversation_store, permission_store)
+    return conv.id if conv is not None else None
+
+
+def _effective_host_id(
+    conversation_store: ConversationStore | None, conv: Conversation | None
+) -> str | None:
+    if conv is None or conversation_store is None:
+        return None
+    inherited = (
+        _inherited_placement(conversation_store, conv.parent_conversation_id)
+        if conv.parent_conversation_id is not None
+        else Placement(None, None, None)
+    )
+    return _effective_placement(conv, inherited).host_id
+
+
+def _project_for_owner(
+    owner: str,
+    project_id: str,
+    project_store: ProjectStore | None,
+) -> Any | None:
+    if project_store is None:
+        return None
+    project = project_store.get(project_id, user_id=owner)
+    if project is None and owner == RESERVED_USER_LOCAL:
+        project = project_store.get(project_id, user_id=None)
+    return project
+
+
+def resolve_digest_target(
+    owner: str,
+    target: str,
+    *,
+    conversation_store: ConversationStore | None,
+    permission_store: PermissionStore | None = None,
+    project_store: ProjectStore | None = None,
+) -> tuple[str | None, str | None, bool]:
+    """Resolve a digest target to ``(resolved_target, moved_target, is_dead)``."""
+    if target == "user":
+        return "user", None, False
+    if target.startswith("session:"):
+        sid = target.removeprefix("session:")
+        live = _owned_live_session(owner, sid, conversation_store, permission_store)
+        if live is not None:
+            return f"session:{live.id}", None, False
+        successor = _follow_owned_successor(owner, sid, conversation_store, permission_store)
+        if successor is not None and successor != sid:
+            moved = f"session:{successor}"
+            return moved, moved, False
+        return None, None, True
+    if target.startswith("coordinator:"):
+        project_id = target.removeprefix("coordinator:")
+        project = _project_for_owner(owner, project_id, project_store)
+        if project is None:
+            return None, None, True
+        raw_att = (project.config or {}).get("orchestration", {}).get("attention") or {}
+        settings = ProjectAttentionSettings.model_validate(raw_att)
+        if not settings.coordinator_session_id:
+            return None, None, True
+        live_coord = _follow_owned_successor(
+            owner, settings.coordinator_session_id, conversation_store, permission_store
+        )
+        if live_coord is None:
+            return None, None, True
+        return f"session:{live_coord}", None, False
+    return None, None, True
+
+
+def due_occurrence(digest: DigestSettings, now: float) -> float | None:
+    """Return the latest scheduled occurrence ``<= now`` when ``digest`` is due, else ``None``."""
+    if digest.paused:
+        return None
+    if digest.next_run_at is not None:
+        occ = digest.next_run_at
+        if occ > now:
+            return None
+    elif digest.last_run_at is not None:
+        nxt = compute_next_digest_run(digest.schedule, after=digest.last_run_at)
+        if nxt is None or nxt > now:
+            return None
+        occ = nxt
+    else:
+        return None
+
+    # Collapse any missed occurrences during downtime into the latest occurrence <= now.
+    latest = occ
+    for _ in range(_MAX_OCCURRENCE_CATCHUP_STEPS):
+        nxt = compute_next_digest_run(digest.schedule, after=latest)
+        if nxt is None or nxt > now:
+            break
+        latest = nxt
+    return latest
+
+
+def _max_non_none(*values: float | None) -> float | None:
+    present = [val for val in values if val is not None]
+    return max(present) if present else None
+
+
+def _item_closed_at(item: dict[str, Any]) -> float | None:
+    for key in ("progressUpdated", "omnigent.ai:closedSeen", "updated"):
+        raw = item.get(key)
+        if isinstance(raw, str) and raw:
+            try:
+                return utc_timestamp(raw)
+            except ValueError:
+                continue
+    return None
+
+
+def _item_waiting_since(item: dict[str, Any]) -> float | None:
+    waiting = item.get("omnigent.ai:waiting")
+    if isinstance(waiting, dict):
+        since = waiting.get("since")
+        if isinstance(since, str) and since:
+            try:
+                return utc_timestamp(since)
+            except ValueError:
+                pass
+    updated = item.get("updated")
+    if isinstance(updated, str) and updated:
+        try:
+            return utc_timestamp(updated)
+        except ValueError:
+            return None
+    return None
+
+
+def _span_session_id(entry: dict[str, Any]) -> str | None:
+    raw = entry.get("session") or entry.get("session_id")
+    if not isinstance(raw, str) or not raw:
+        return None
+    return raw.removeprefix("session:")
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    if max_bytes <= 3:
+        return encoded[:max_bytes].decode("utf-8", errors="ignore")
+    return encoded[: max_bytes - 3].decode("utf-8", errors="ignore") + "…"
+
+
+def _truncate_chars(text: str, max_chars: int) -> str:
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= 1:
+        return text[:max_chars]
+    return text[: max_chars - 1] + "…"
+
+
+def _format_entry_md(entry: DigestEntry) -> str:
+    reasons_text = ", ".join(_REASON_LABELS.get(r, r) for r in entry.reasons)
+    star_prefix = "★ " if entry.star > 0 else ("(muted) " if entry.star < 0 else "")
+    title = entry.title.replace("\n", " ").strip()
+    if len(title) > 160:
+        title = title[:157] + "..."
+    return f"- {star_prefix}`{entry.ref}` {title} ({reasons_text})"
+
+
+def _format_entry_short(entry: DigestEntry) -> str:
+    reasons_text = ",".join(entry.reasons)
+    title = entry.title.replace("\n", " ").strip()
+    if len(title) > 64:
+        title = title[:61] + "..."
+    return f"{entry.ref} {title} [{reasons_text}]"
+
+
+def _render_body_md(
+    name: str,
+    entries: Sequence[DigestEntry],
+    *,
+    total_matched: int,
+    partial: Sequence[str],
+    max_bytes: int = MAX_DIGEST_INBOX_BODY_BYTES,
+) -> tuple[str, int]:
+    """Render Markdown digest strictly within ``max_bytes`` UTF-8 bytes with ``+N more``."""
+    header_lines = [f"# {name}"]
+    if partial:
+        header_lines.append(f"> Partial: skipped staging sources: {', '.join(partial)}")
+    header = "\n".join(header_lines)
+    if not entries:
+        body = f"{header}\n\nNo matching items."
+        return _truncate_utf8(body, max_bytes), 0
+
+    header_bytes = len(header.encode("utf-8"))
+    if header_bytes >= max_bytes:
+        return _truncate_utf8(header, max_bytes), total_matched
+
+    lines: list[str] = []
+    used = header_bytes + 2  # "\n\n"
+    included = 0
+    for idx, entry in enumerate(entries):
+        line = _format_entry_md(entry)
+        line_bytes = len(line.encode("utf-8"))
+        sep = 1 if lines else 0
+        remaining_after = total_matched - (idx + 1)
+        footer_reserve = len(f"\n\n+{remaining_after} more".encode()) if remaining_after > 0 else 0
+        if used + sep + line_bytes + footer_reserve > max_bytes:
+            if not lines:
+                # Guarantee room for at least the footer and a truncated first line when possible.
+                avail = max_bytes - used - footer_reserve
+                if avail >= 16:
+                    lines.append(_truncate_utf8(line, avail))
+                    included += 1
+            break
+        lines.append(line)
+        used += sep + line_bytes
+        included += 1
+
+    omitted = max(0, total_matched - included)
+    parts = [header]
+    if lines:
+        parts.append("\n".join(lines))
+    if omitted > 0:
+        parts.append(f"+{omitted} more")
+    rendered = "\n\n".join(parts)
+    if len(rendered.encode("utf-8")) > max_bytes:
+        rendered = _truncate_utf8(rendered, max_bytes)
+    return rendered, omitted
+
+
+def _render_session_text(
+    name: str,
+    entries: Sequence[DigestEntry],
+    *,
+    total_matched: int,
+    partial: Sequence[str],
+    max_chars: int = MAX_DIGEST_SESSION_TEXT_LEN,
+) -> str:
+    """Render concise wake delivery text within ``MAX_DELIVERY_TEXT_LEN`` characters."""
+    prefix = f"Digest '{name}'"
+    if partial:
+        prefix += f" (partial: skipped {', '.join(partial)})"
+    if not entries:
+        return _truncate_chars(f"{prefix}: no matching items.", max_chars)
+
+    header = f"{prefix} ({total_matched}):"
+    if len(header) >= max_chars:
+        return _truncate_chars(header, max_chars)
+
+    parts: list[str] = [header]
+    used = len(header)
+    included = 0
+    for idx, entry in enumerate(entries):
+        item_str = _format_entry_short(entry)
+        sep = " | " if included > 0 else " "
+        remaining_after = total_matched - (idx + 1)
+        footer = f" (+{remaining_after} more)" if remaining_after > 0 else ""
+        if used + len(sep) + len(item_str) + len(footer) > max_chars:
+            if included == 0:
+                avail = max_chars - used - len(sep) - len(footer)
+                if avail >= 16:
+                    parts.append(sep + _truncate_chars(item_str, avail))
+                    included += 1
+            break
+        parts.append(sep + item_str)
+        used += len(sep) + len(item_str)
+        included += 1
+
+    omitted = max(0, total_matched - included)
+    if omitted > 0:
+        parts.append(f" (+{omitted} more)")
+    return _truncate_chars("".join(parts), max_chars)
+
+
+def render_digest(
+    owner: str,
+    digest: DigestSettings,
+    *,
+    task_board_store: TaskBoardStore,
+    conversation_store: ConversationStore | None = None,
+    permission_store: PermissionStore | None = None,
+    project_store: ProjectStore | None = None,
+    now: float | None = None,
+) -> RenderedDigest:
+    """Render ``digest`` from committed sources without mutating run state or sending."""
+    ts = time.time() if now is None else float(now)
+    include_set = set(digest.include)
+    scope_sources = set(digest.scope.sources) if digest.scope.sources else None
+    scope_projects = set(digest.scope.projects) if digest.scope.projects else None
+
+    def read_attention(
+        session: Session,
+    ) -> tuple[dict[str, dict[str, Any]], dict[str, float], dict[tuple[str, str], float]]:
+        att_rows = session.scalars(
+            select(SqlTaskBoardAttention).where(
+                *task_board_store._scope(SqlTaskBoardAttention, owner)
+            )
+        )
+        annotations: dict[str, dict[str, Any]] = {}
+        for row in att_rows:
+            annotations[row.ref] = {
+                "ref": row.ref,
+                "star": row.star,
+                "star_actor": row.star_actor,
+                "star_at": row.star_at,
+                "watch": row.watch,
+                "watch_reason": row.watch_reason,
+                "expected_by": row.expected_by,
+                "snooze_until": row.snooze_until,
+                "snooze_on_activity": row.snooze_on_activity,
+                "pinned_note": row.pinned_note,
+                "pinned_actor": row.pinned_actor,
+                "checklist": row.checklist,
+                "updated_at": row.updated_at,
+            }
+        event_rows = session.execute(
+            select(
+                SqlTaskBoardAttentionEvent.ref,
+                SqlTaskBoardAttentionEvent.kind,
+                func.max(SqlTaskBoardAttentionEvent.time),
+            )
+            .where(*task_board_store._scope(SqlTaskBoardAttentionEvent, owner))
+            .group_by(SqlTaskBoardAttentionEvent.ref, SqlTaskBoardAttentionEvent.kind)
+        ).all()
+        latest_any: dict[str, float] = {}
+        latest_by_kind: dict[tuple[str, str], float] = {}
+        for ref_key, kind, max_time in event_rows:
+            if max_time is None:
+                continue
+            ftime = float(max_time)
+            latest_by_kind[(ref_key, kind)] = ftime
+            prev = latest_any.get(ref_key)
+            if prev is None or ftime > prev:
+                latest_any[ref_key] = ftime
+        return annotations, latest_any, latest_by_kind
+
+    annotations, latest_any_event, latest_event_by_kind = task_board_store._read(
+        "read_digest_attention", read_attention
+    )
+
+    annotation_only = bool(include_set) and include_set <= {"starred", "watched"}
+    if annotation_only:
+        item_refs: set[tuple[str, str]] = set()
+        for ref_key, att in annotations.items():
+            if not (att["star"] > 0 or att["watch"]):
+                continue
+            parsed = parse_ref(ref_key)
+            if isinstance(parsed, ItemRef):
+                if scope_sources is None or parsed.source_id in scope_sources:
+                    item_refs.add((parsed.source_id, parsed.uid))
+        committed_items, partial = task_board_store.read_committed(
+            owner, scope_sources, refs=item_refs
+        )
+    elif "closed" not in include_set and not (include_set & {"starred", "watched"}):
+        committed_items, partial = task_board_store.read_committed(
+            owner, scope_sources, progress=set(OPEN_PROGRESS)
+        )
+    else:
+        committed_items, partial = task_board_store.read_committed(owner, scope_sources)
+
+    partial_set = set(partial)
+    by_ref = {f"{item['omnigent.ai:source']}/{item['uid']}": item for item in committed_items}
+
+    project_settings_cache: dict[str | None, dict[str, Any]] = {}
+    session_cache: dict[str, Conversation | None] = {}
+
+    def lookup_session(sid: str) -> Conversation | None:
+        normalized = normalize_uuid(sid)
+        if normalized is None:
+            return None
+        if normalized not in session_cache:
+            if conversation_store is None:
+                session_cache[normalized] = None
+            else:
+                conv = conversation_store.get_conversation(normalized)
+                session_cache[normalized] = (
+                    conv
+                    if _is_owned_session(owner, conv, conversation_store, permission_store)
+                    else None
+                )
+        return session_cache[normalized]
+
+    def lookup_project_settings(project_id: str | None) -> dict[str, Any]:
+        if project_id not in project_settings_cache:
+            proj = _project_for_owner(owner, project_id, project_store) if project_id else None
+            raw_att = (
+                (proj.config or {}).get("orchestration", {}).get("attention") if proj else None
+            )
+            project_settings_cache[project_id] = ProjectAttentionSettings.model_validate(
+                raw_att or {}
+            ).model_dump()
+        return project_settings_cache[project_id]
+
+    def default_att(ref_key: str) -> dict[str, Any]:
+        return {
+            "ref": ref_key,
+            "star": 0,
+            "star_actor": None,
+            "star_at": None,
+            "watch": False,
+            "watch_reason": None,
+            "expected_by": None,
+            "snooze_until": None,
+            "snooze_on_activity": False,
+            "pinned_note": None,
+            "pinned_actor": None,
+            "checklist": [],
+            "updated_at": None,
+        }
+
+    cutoff = digest.last_run_at if digest.unseen_only else None
+    matched_entries: list[DigestEntry] = []
+
+    for ref_key in sorted(set(by_ref) | set(annotations)):
+        parsed = parse_ref(ref_key)
+        if isinstance(parsed, ItemRef):
+            if parsed.source_id in partial_set:
+                continue
+            if scope_sources is not None and parsed.source_id not in scope_sources:
+                continue
+        elif isinstance(parsed, SessionRef):
+            if scope_sources is not None:
+                continue
+        else:
+            continue
+
+        item = by_ref.get(ref_key)
+        conversation = (
+            lookup_session(parsed.session_id) if isinstance(parsed, SessionRef) else None
+        )
+        group: str | None = None
+        if item is not None:
+            raw_group = item.get("omnigent.ai:group")
+            if isinstance(raw_group, dict) and isinstance(raw_group.get("id"), str):
+                group = raw_group["id"] or None
+        elif conversation is not None:
+            group = conversation.project_id
+
+        if scope_projects is not None and group not in scope_projects:
+            continue
+
+        # Determine the responsible session for session_kind filtering and stall evaluation.
+        worker: Conversation | None = None
+        if item is not None:
+            item_owner = item.get("omnigent.ai:owner")
+            if isinstance(item_owner, str) and item_owner.startswith("session:"):
+                worker = lookup_session(item_owner.removeprefix("session:"))
+        responsible_session = worker or conversation
+        if responsible_session is None and item is not None:
+            worked_by = item.get("omnigent.ai:workedBy")
+            if isinstance(worked_by, list):
+                for span in reversed(worked_by):
+                    if not isinstance(span, dict):
+                        continue
+                    sid = _span_session_id(span)
+                    if sid:
+                        cand = lookup_session(sid)
+                        if cand is not None:
+                            responsible_session = cand
+                            break
+
+        if digest.session_kind != "all":
+            if responsible_session is None:
+                continue
+            is_child = responsible_session.parent_conversation_id is not None
+            if digest.session_kind == "root" and is_child:
+                continue
+            if digest.session_kind == "child" and not is_child:
+                continue
+
+        data = annotations.get(ref_key) or default_att(ref_key)
+        settings = lookup_project_settings(group)
+        expected = AttentionStore.effective_expected_by(data, item, settings)
+        gone = (
+            (item is None)
+            if isinstance(parsed, ItemRef)
+            else bool(conversation_store is not None and conversation is None)
+        ) or bool(item and item.get("omnigent.ai:gone"))
+        opened = bool(item and item["progress"] in OPEN_PROGRESS and not gone) or bool(
+            conversation and not conversation.archived
+        )
+
+        item_updated = 0.0
+        if item is not None and isinstance(item.get("updated"), str):
+            try:
+                item_updated = utc_timestamp(item["updated"])
+            except ValueError:
+                item_updated = 0.0
+        last_activity = max(
+            item_updated,
+            worker.updated_at if worker is not None else 0.0,
+            conversation.updated_at if conversation is not None else 0.0,
+        )
+
+        snooze_until = data["snooze_until"]
+        snoozed = snooze_until is not None and snooze_until > ts
+        if snoozed and data["snooze_on_activity"]:
+            snooze_event_time = latest_event_by_kind.get((ref_key, "snooze"), 0.0)
+            if last_activity > snooze_event_time:
+                snoozed = False
+
+        reason_times: dict[str, float | None] = {}
+
+        if "starred" in include_set and data["star"] > 0:
+            reason_times["starred"] = _max_non_none(
+                data["star_at"],
+                latest_event_by_kind.get((ref_key, "star")),
+                data["updated_at"],
+            )
+
+        if "watched" in include_set and data["watch"]:
+            reason_times["watched"] = _max_non_none(
+                latest_any_event.get(ref_key),
+                data["updated_at"],
+            )
+
+        overdue = opened and not snoozed and expected is not None and expected < ts
+        if "overdue" in include_set and overdue:
+            reason_times["overdue"] = _max_non_none(
+                expected, latest_event_by_kind.get((ref_key, "expect"))
+            )
+
+        item_waiting = bool(
+            item
+            and isinstance(item.get("omnigent.ai:waiting"), dict)
+            and item["omnigent.ai:waiting"].get("on") == "user"
+            and opened
+        )
+        session_waiting = bool(conversation and conversation.pending_elicitation_count and opened)
+        if "waiting_on_me" in include_set and not snoozed and (item_waiting or session_waiting):
+            reason_times["waiting_on_me"] = _max_non_none(
+                _item_waiting_since(item) if item_waiting and item is not None else None,
+                conversation.updated_at if session_waiting and conversation is not None else None,
+            )
+
+        interval = settings.get("stall_after_minutes", 120) * 60
+        active_session = worker or conversation
+        elapsed = ts - last_activity
+        stalled = (
+            opened
+            and not snoozed
+            and data["star"] != -1
+            and bool(
+                interval
+                and (elapsed >= interval or overdue)
+                and active_session is not None
+                and not active_session.archived
+                and active_session.live_status not in {"running", "waiting"}
+                and not active_session.background_work_running
+                and not active_session.pending_elicitation_count
+                and not (item and item.get("omnigent.ai:waiting"))
+            )
+        )
+        if stalled:
+            stall_starts: list[float] = []
+            if elapsed >= interval:
+                stall_starts.append(last_activity + interval)
+            if overdue and expected is not None:
+                stall_starts.append(expected)
+            if "stalled" in include_set and stall_starts:
+                reason_times["stalled"] = min(stall_starts)
+            stuck_threshold = interval * max(1, settings.get("max_nudges", 2))
+            if "stuck" in include_set and elapsed >= stuck_threshold:
+                reason_times["stuck"] = last_activity + stuck_threshold
+
+        if (
+            "closed" in include_set
+            and item is not None
+            and not gone
+            and item["progress"] not in OPEN_PROGRESS
+        ):
+            reason_times["closed"] = _item_closed_at(item)
+
+        if not reason_times:
+            continue
+
+        if cutoff is not None:
+            qualifying = {
+                reason: since
+                for reason, since in reason_times.items()
+                if since is not None and since > cutoff
+            }
+            if not qualifying:
+                continue
+        else:
+            qualifying = reason_times
+
+        ordered_reasons = tuple(r for r in digest.include if r in qualifying)
+        reason_since = _max_non_none(*qualifying.values())
+        title = (
+            str(item.get("title") or ref_key)
+            if item is not None
+            else (
+                conversation.title if conversation is not None and conversation.title else ref_key
+            )
+        )
+        matched_entries.append(
+            DigestEntry(
+                ref=ref_key,
+                title=title,
+                progress=str(item["progress"]) if item is not None else None,
+                star=int(data["star"]),
+                reasons=ordered_reasons,
+                reason_since=reason_since,
+                project_id=group,
+                source=parsed.source_id if isinstance(parsed, ItemRef) else None,
+                gone=gone,
+            )
+        )
+
+    matched_entries.sort(key=lambda e: (-e.star, -(e.reason_since or 0.0), e.ref))
+    total_matched = len(matched_entries)
+    capped = tuple(matched_entries[: digest.max_items])
+    body_md, omitted_md = _render_body_md(
+        digest.name, capped, total_matched=total_matched, partial=partial
+    )
+    session_text = _render_session_text(
+        digest.name, capped, total_matched=total_matched, partial=partial
+    )
+    resolved_target, _moved, _dead = resolve_digest_target(
+        owner,
+        digest.target,
+        conversation_store=conversation_store,
+        permission_store=permission_store,
+        project_store=project_store,
+    )
+    empty = total_matched == 0
+    would_send = (not empty) or (not digest.skip_empty)
+    return RenderedDigest(
+        digest_id=digest.id,
+        name=digest.name,
+        target=digest.target,
+        resolved_target=resolved_target,
+        would_send=would_send,
+        empty=empty,
+        items=capped,
+        total_matched=total_matched,
+        truncated_count=omitted_md,
+        partial=tuple(partial),
+        title=digest.name,
+        body_md=body_md,
+        session_text=session_text,
+        next_run_at=digest.next_run_at
+        if digest.next_run_at is not None
+        else compute_next_digest_run(digest.schedule, after=ts),
+    )
+
+
+def _digest_host_key(
+    workspace_id: int,
+    owner: str,
+    target: str,
+    *,
+    conversation_store: ConversationStore,
+    permission_store: PermissionStore | None,
+    project_store: ProjectStore | None,
+) -> str:
+    if target == "user":
+        return host_ownership_key(workspace_id, None)
+    with workspace_scope(workspace_id):
+        resolved, _, _ = resolve_digest_target(
+            owner,
+            target,
+            conversation_store=conversation_store,
+            permission_store=permission_store,
+            project_store=project_store,
+        )
+        if resolved is None or not resolved.startswith("session:"):
+            return host_ownership_key(workspace_id, None)
+        sid = normalize_uuid(resolved.removeprefix("session:"))
+        conv = conversation_store.get_conversation(sid) if sid is not None else None
+        host = _effective_host_id(conversation_store, conv)
+    return host_ownership_key(workspace_id, host)
+
+
+def _pause_dead_digest(
+    *,
+    owner: str,
+    digest: DigestSettings,
+    occurrence: float,
+    user_preferences_store: Any,
+    inbox_item_store: InboxItemStore | None,
+) -> bool:
+    title = "Digest paused: target unavailable"
+    body_md = (
+        f"Digest `{digest.name}` (`{digest.id}`) for `{digest.target}` was paused because "
+        "its target session or project coordinator is archived or unavailable with no successor."
+    )
+    dedupe_key = f"dead-target:digest:{digest.id}:{int(occurrence)}"
+    pref_engine = getattr(user_preferences_store, "_engine", None)
+    same_engine_inbox = (
+        inbox_item_store
+        if isinstance(inbox_item_store, SqlAlchemyInboxItemStore)
+        and pref_engine is not None
+        and inbox_item_store._engine is pref_engine
+        else None
+    )
+
+    if same_engine_inbox is not None:
+
+        def on_change(session: Session) -> None:
+            same_engine_inbox.create_system_in_transaction(
+                session,
+                user_id=owner,
+                title=title,
+                body_md=body_md,
+                dedupe_key=dedupe_key,
+            )
+
+        return bool(
+            user_preferences_store.update_digest_runtime(
+                owner,
+                digest.id,
+                expected_target=digest.target,
+                expected_paused=False,
+                paused=True,
+                on_change=on_change,
+            )
+        )
+
+    changed = bool(
+        user_preferences_store.update_digest_runtime(
+            owner,
+            digest.id,
+            expected_target=digest.target,
+            expected_paused=False,
+            paused=True,
+        )
+    )
+    if changed and inbox_item_store is not None:
+        inbox_item_store.create_system(
+            owner,
+            title=title,
+            body_md=body_md,
+            dedupe_key=dedupe_key,
+        )
+    return changed
+
+
+def _run_one_digest(
+    *,
+    owner: str,
+    personal: PersonalAttentionSettings,
+    digest: DigestSettings,
+    now: float,
+    hub: AttentionHub,
+    task_board_store: TaskBoardStore,
+    conversation_store: ConversationStore,
+    permission_store: PermissionStore | None,
+    project_store: ProjectStore | None,
+    inbox_item_store: InboxItemStore | None,
+    user_preferences_store: Any,
+) -> bool:
+    # Arm legacy digests seeded without last_run_at/next_run_at so they fire at their next slot.
+    if not digest.paused and digest.last_run_at is None and digest.next_run_at is None:
+        armed_next = compute_next_digest_run(digest.schedule, after=now)
+        user_preferences_store.update_digest_runtime(
+            owner,
+            digest.id,
+            expected_last_run_at=None,
+            expected_next_run_at=None,
+            next_run_at=armed_next,
+        )
+        return False
+
+    occ = due_occurrence(digest, now)
+    if occ is None:
+        return False
+
+    # User digests respect quiet hours: hold without advancing until quiet hours end.
+    if digest.target == "user" and in_quiet_hours(now, personal):
+        return False
+
+    resolved_target, moved_target, is_dead = resolve_digest_target(
+        owner,
+        digest.target,
+        conversation_store=conversation_store,
+        permission_store=permission_store,
+        project_store=project_store,
+    )
+    if is_dead or resolved_target is None:
+        try:
+            _pause_dead_digest(
+                owner=owner,
+                digest=digest,
+                occurrence=occ,
+                user_preferences_store=user_preferences_store,
+                inbox_item_store=inbox_item_store,
+            )
+        except Exception:
+            _logger.warning(
+                "Could not pause dead-target digest %s for %s with Inbox notice",
+                digest.id,
+                owner,
+                exc_info=True,
+            )
+        return False
+
+    rendered = render_digest(
+        owner,
+        digest,
+        task_board_store=task_board_store,
+        conversation_store=conversation_store,
+        permission_store=permission_store,
+        project_store=project_store,
+        now=now,
+    )
+    new_next = compute_next_digest_run(digest.schedule, after=now)
+    dedupe_key = f"digest:{digest.id}:{int(occ)}"
+    pref_engine = getattr(user_preferences_store, "_engine", None)
+    update_kwargs: dict[str, Any] = {
+        "expected_last_run_at": digest.last_run_at,
+        "expected_next_run_at": digest.next_run_at,
+        "expected_paused": False,
+        "last_run_at": now,
+        "next_run_at": new_next,
+    }
+    if moved_target is not None:
+        update_kwargs["target"] = moved_target
+    if new_next is None:
+        update_kwargs["paused"] = True
+
+    if not rendered.would_send:
+        return bool(
+            user_preferences_store.update_digest_runtime(owner, digest.id, **update_kwargs)
+        )
+
+    if resolved_target == "user":
+        if inbox_item_store is None:
+            _logger.warning("Inbox store unavailable; deferring user digest %s", digest.id)
+            return False
+        same_engine_inbox = (
+            inbox_item_store
+            if isinstance(inbox_item_store, SqlAlchemyInboxItemStore)
+            and pref_engine is not None
+            and inbox_item_store._engine is pref_engine
+            else None
+        )
+        if same_engine_inbox is not None:
+
+            def write_inbox(session: Session) -> None:
+                same_engine_inbox.create_system_in_transaction(
+                    session,
+                    user_id=owner,
+                    title=rendered.title,
+                    body_md=rendered.body_md,
+                    dedupe_key=dedupe_key,
+                )
+
+            return bool(
+                user_preferences_store.update_digest_runtime(
+                    owner, digest.id, on_change=write_inbox, **update_kwargs
+                )
+            )
+        advanced = bool(
+            user_preferences_store.update_digest_runtime(owner, digest.id, **update_kwargs)
+        )
+        if advanced:
+            inbox_item_store.create_system(
+                owner,
+                title=rendered.title,
+                body_md=rendered.body_md,
+                dedupe_key=dedupe_key,
+            )
+        return advanced
+
+    # Session-targeted delivery goes through the schedule hub (windowed & capped).
+    slot = window_slot(occ, personal.window_minutes)
+    same_engine_hub = pref_engine is not None and hub._engine is pref_engine
+    if same_engine_hub:
+
+        def write_delivery(session: Session) -> None:
+            hub.enqueue_in_session(
+                session,
+                owner=owner,
+                target=resolved_target,
+                kind="digest",
+                text=rendered.session_text,
+                due_at=occ,
+                window_at=slot,
+                urgency="normal",
+                mode="wake",
+                dedupe_key=dedupe_key,
+                created_actor="system",
+                now=now,
+            )
+
+        return bool(
+            user_preferences_store.update_digest_runtime(
+                owner, digest.id, on_change=write_delivery, **update_kwargs
+            )
+        )
+
+    advanced = bool(
+        user_preferences_store.update_digest_runtime(owner, digest.id, **update_kwargs)
+    )
+    if advanced:
+        hub.enqueue(
+            owner,
+            resolved_target,
+            "digest",
+            rendered.session_text,
+            due_at=occ,
+            urgency="normal",
+            mode="wake",
+            dedupe_key=dedupe_key,
+            created_actor="system",
+            window_minutes=personal.window_minutes,
+            now=now,
+        )
+    return advanced
+
+
+async def process_due_digests(
+    now: float,
+    *,
+    hub: AttentionHub,
+    task_board_store: TaskBoardStore | None,
+    conversation_store: ConversationStore,
+    permission_store: PermissionStore | None,
+    project_store: ProjectStore | None,
+    inbox_item_store: InboxItemStore | None,
+    user_preferences_store: Any | None,
+    owned_hosts: OwnedHostsFn,
+    all_workspaces: bool = True,
+) -> int:
+    """Evaluate all due digests owned by this replica and enqueue or post them."""
+    import asyncio
+
+    if user_preferences_store is None or task_board_store is None:
+        return 0
+    if not hasattr(user_preferences_store, "attention_digest_owners"):
+        return 0
+
+    owners = await asyncio.to_thread(
+        user_preferences_store.attention_digest_owners, all_workspaces=all_workspaces
+    )
+    if not owners:
+        return 0
+
+    candidates: list[tuple[int, str, PersonalAttentionSettings, DigestSettings]] = []
+    for workspace_id, owner_id, personal in owners:
+        for digest in personal.digests:
+            if digest.paused:
+                continue
+            needs_arm = digest.last_run_at is None and digest.next_run_at is None
+            if needs_arm or due_occurrence(digest, now) is not None:
+                candidates.append((workspace_id, owner_id, personal, digest))
+    if not candidates:
+        return 0
+
+    key_by_idx = await asyncio.to_thread(
+        lambda rows: {
+            idx: _digest_host_key(
+                ws_id,
+                owner_id,
+                digest.target,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+                project_store=project_store,
+            )
+            for idx, (ws_id, owner_id, _personal, digest) in enumerate(rows)
+        },
+        candidates,
+    )
+    owned = set(await owned_hosts(sorted(set(key_by_idx.values()))))
+
+    ran = 0
+    for idx, (workspace_id, owner_id, personal, digest) in enumerate(candidates):
+        if key_by_idx[idx] not in owned:
+            continue
+        with workspace_scope(workspace_id):
+            try:
+                did_run = await asyncio.to_thread(
+                    _run_one_digest,
+                    owner=owner_id,
+                    personal=personal,
+                    digest=digest,
+                    now=now,
+                    hub=hub,
+                    task_board_store=task_board_store,
+                    conversation_store=conversation_store,
+                    permission_store=permission_store,
+                    project_store=project_store,
+                    inbox_item_store=inbox_item_store,
+                    user_preferences_store=user_preferences_store,
+                )
+                if did_run:
+                    ran += 1
+            except Exception:
+                _logger.warning(
+                    "Digest run failed for owner=%s digest=%s",
+                    owner_id,
+                    digest.id,
+                    exc_info=True,
+                )
+    return ran

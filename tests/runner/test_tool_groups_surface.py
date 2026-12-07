@@ -55,6 +55,7 @@ def _gated() -> frozenset[str]:
         "sys_task",
         "sys_attention",
         "sys_schedule",
+        "sys_digest",
         *_FILE_TOOL_NAMES,
         *JOURNAL_TOOL_NAMES,
         *MEMORY_TOOL_NAMES,
