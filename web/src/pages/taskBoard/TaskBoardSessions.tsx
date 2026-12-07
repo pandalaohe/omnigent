@@ -65,6 +65,7 @@ import {
 import type { SourceCache } from "./taskBoardSnapshotData";
 import { formatDate, formatNumber, t } from "./taskBoardText";
 import { interfaceText } from "@/lib/interfaceText";
+import { TaskScheduleList } from "./TaskScheduleList";
 
 const sessionPaneUnit = 136;
 const minRootHeight = 60;
@@ -487,16 +488,19 @@ export function TaskBoardSessionDetail({
   if (!row) return <p>{t("sidePanel.missing")}</p>;
   if (row.task) {
     return (
-      <TaskBoardDetail
-        inSidePanel
-        task={row.task}
-        selectedSessionId={sessionId}
-        tasks={tasks}
-        sessions={hydrated}
-        sourceCache={sourceCaches?.[row.task["omnigent.ai:source"]]}
-        onSelect={(task) => sidePanel.open(taskIdentity(task))}
-        onClose={sidePanel.close}
-      />
+      <>
+        <TaskBoardDetail
+          inSidePanel
+          task={row.task}
+          selectedSessionId={sessionId}
+          tasks={tasks}
+          sessions={hydrated}
+          sourceCache={sourceCaches?.[row.task["omnigent.ai:source"]]}
+          onSelect={(task) => sidePanel.open(taskIdentity(task))}
+          onClose={sidePanel.close}
+        />
+        <TaskScheduleList sessionId={sessionId} />
+      </>
     );
   }
   return (
@@ -513,6 +517,7 @@ export function TaskBoardSessionDetail({
           {t("sessions.open", { title: row.session.label })}
         </Link>
       )}
+      <TaskScheduleList sessionId={sessionId} />
     </section>
   );
 }

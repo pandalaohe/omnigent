@@ -4148,6 +4148,12 @@ def register_core_routes(
                 app_state=request.app.state,
                 host_registry=getattr(request.app.state, "host_registry", None),
             )
+        if conv is not None and getattr(request.app.state, "attention_hub", None) is not None:
+            from omnigent.server.attention.star import maybe_enqueue_star_list_for_app
+
+            await asyncio.to_thread(
+                maybe_enqueue_star_list_for_app, request.app.state, conv, owner_id=user_id
+            )
         deferred_initial_item = (
             body.initial_items[0]
             if getattr(request.app.state, "startup_admission", None) is not None
@@ -5258,6 +5264,18 @@ def register_core_routes(
                 await asyncio.to_thread(
                     permission_store.grant, user_id, result.session_id, LEVEL_OWNER
                 )
+        if getattr(request.app.state, "attention_hub", None) is not None:
+            from omnigent.server.attention.star import maybe_enqueue_star_list_for_app
+
+            _created_conv = await asyncio.to_thread(
+                conversation_store.get_conversation, result.session_id
+            )
+            await asyncio.to_thread(
+                maybe_enqueue_star_list_for_app,
+                request.app.state,
+                _created_conv,
+                owner_id=user_id,
+            )
         await _accept_initial_input(
             request, result.session_id, parsed_metadata.initial_input, user_id
         )
@@ -11225,6 +11243,16 @@ def register_core_routes(
                 host_id=new_conv.host_id,
             )
 
+        if (
+            not body.side_chat
+            and not continue_source
+            and getattr(request.app.state, "attention_hub", None) is not None
+        ):
+            from omnigent.server.attention.star import maybe_enqueue_star_list_for_app
+
+            await asyncio.to_thread(
+                maybe_enqueue_star_list_for_app, request.app.state, new_conv, owner_id=user_id
+            )
         # Bound the response like the GET-session snapshot: newest item page,
         # chronological. Clients navigate by the fork's id and hydrate the
         # transcript via the paged items endpoint, so returning the whole
@@ -11520,6 +11548,12 @@ def register_core_routes(
             await asyncio.to_thread(permission_store.ensure_user, user_id)
             await asyncio.to_thread(permission_store.grant, user_id, conv.id, LEVEL_OWNER)
         _announce_session_added(user_id, conv.id)
+        if getattr(request.app.state, "attention_hub", None) is not None:
+            from omnigent.server.attention.star import maybe_enqueue_star_list_for_app
+
+            await asyncio.to_thread(
+                maybe_enqueue_star_list_for_app, request.app.state, conv, owner_id=user_id
+            )
         await _grant_default_public(
             request.app.state,
             permission_store,
@@ -12060,6 +12094,18 @@ def register_core_routes(
                     raise
                 # Placed and shared as the source is: now the owner's tabs list it.
                 _announce_session_added(user_id, fork.id)
+                if getattr(request.app.state, "attention_hub", None) is not None:
+                    from omnigent.server.attention.star import maybe_enqueue_star_list_for_app
+
+                    _fork_conv = await asyncio.to_thread(
+                        conversation_store.get_conversation, fork.id
+                    )
+                    await asyncio.to_thread(
+                        maybe_enqueue_star_list_for_app,
+                        request.app.state,
+                        _fork_conv,
+                        owner_id=user_id,
+                    )
 
                 # Best-effort, as for native supersession: the fork already holds the
                 # work, so a lost notice must not strand it unreturned.

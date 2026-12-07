@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+
 import pytest
 
 from omnigent.stores.inbox_item_store import (
     INBOX_ITEMS_PER_SESSION,
+    SYSTEM_INBOX_ITEMS_PER_USER,
     DuplicateInboxItemError,
     InboxItemTooLargeError,
     InboxSessionCapError,
@@ -88,6 +92,78 @@ def test_session_cap_is_enforced_in_the_insert(store: SqlAlchemyInboxItemStore) 
     with pytest.raises(DuplicateInboxItemError):
         store.create(_new(dedupe_key="v1:0"))
     store.create(_new(dedupe_key="v1:other-session", source_session_id="f" * 32))
+
+
+def test_system_notices_own_cap_and_dedupe(store: SqlAlchemyInboxItemStore) -> None:
+    for n in range(INBOX_ITEMS_PER_SESSION):
+        store.create(_new(dedupe_key=f"agent:{n}"))
+
+    def notice(n):
+        return store.create_system(
+            "alice", title="System notice", body_md="Attention", dedupe_key=f"digest:example:{n}"
+        )
+
+    first = notice(0)
+    assert notice(0) == first
+    assert first.origin == "system"
+    assert first.source_session_id is None and first.agent_id is None
+    for n in range(1, 50):
+        notice(n)
+    assert len(store.list_for_user("alice", limit=100)[0]) == 60
+    store.update(first.id, "alice", status="read", now=2)
+    notice(50)
+    assert store.get(first.id, "alice") is None
+    notice(51)
+    assert len(store.list_for_user("alice", limit=100)[0]) == 60
+
+
+def test_system_notice_cap_with_concurrent_external_owner_writes(store: SqlAlchemyInboxItemStore):
+    owner = "external@example.com"
+    limit = SYSTEM_INBOX_ITEMS_PER_USER
+    ready = Barrier(3)
+
+    def notice(index: int, *, concurrent: bool = False):
+        if concurrent:
+            ready.wait(timeout=10)
+        return store.create_system(
+            owner, title="System notice", body_md="Attention", dedupe_key=f"notice:{index}"
+        )
+
+    for index in range(limit - 1):
+        notice(index)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        writes = [pool.submit(notice, index, concurrent=True) for index in (limit - 1, limit)]
+        ready.wait(timeout=10)
+        for write in writes:
+            assert store.get(write.result().id, owner) is not None
+    assert len(store.list_for_user(owner, limit=limit + 2)[0]) == limit
+
+
+def test_mysql_system_notices_isolate_collation_equivalent_owners(store):
+    if store._engine.dialect.name != "mysql":
+        pytest.skip("Requires MySQL case-insensitive owner comparison")
+    owner, other = "alice@example.com", "ALICE@example.com"
+    first = store.create_system(owner, title="Private", body_md="First", dedupe_key="same")
+    assert store.get_by_dedupe_key(other, "same") is None
+    second = store.create_system(other, title="Other", body_md="Second", dedupe_key="same")
+    assert first.id != second.id
+    assert store.get_by_dedupe_key(owner, "same") == first
+    assert store.get_by_dedupe_key(other, "same") == second
+    assert store.get(first.id, other) is None
+    for index in range(SYSTEM_INBOX_ITEMS_PER_USER):
+        store.create_system(other, title="Other", body_md="Second", dedupe_key=f"notice:{index}")
+    assert store.get(first.id, owner) == first
+    assert store.list_for_user(owner, limit=1) == ([first], None)
+    assert store.count_unread(owner, limit=100) == 1
+    others, _ = store.list_for_user(other, limit=100)
+    assert len(others) == SYSTEM_INBOX_ITEMS_PER_USER
+    assert all(item.user_id == other for item in others)
+    from sqlalchemy import func, select
+
+    from omnigent.db.db_models import SqlInboxSystemOwner
+
+    with store._session("inspect_system_owner_lock") as session:
+        assert session.scalar(select(func.count()).select_from(SqlInboxSystemOwner)) == 1
 
 
 def test_replacing_an_expired_item_in_a_full_session_reports_the_cap(

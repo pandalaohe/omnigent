@@ -7,6 +7,11 @@ import { DAY, HOUR } from "./taskBoardRouteData";
 import { boardSessionLiveness } from "./taskBoardSessionData";
 import { t } from "./taskBoardText";
 import type { BoardTaskState } from "./boardTags";
+import { isWatchedAttentionEligible, taskRef, type AttentionRowRecord } from "./taskAttentionApi";
+
+export function countWaitingRows(waiting: AttentionRow[]): number {
+  return waiting.filter((row) => !row.placeholder && row.state !== "forReview").length;
+}
 
 export function sessionReplyTier(session: BoardSession) {
   if (
@@ -40,6 +45,8 @@ export interface AttentionRow {
   from?: string;
   at?: number;
   state?: BoardTaskState;
+  watchedKind?: "stalled" | "overdue";
+  effectiveExpectedBy?: number | null;
 }
 /** Source identity is explicit; native observations replace the runtime tuple as a unit. */
 export function boardAttention(
@@ -48,6 +55,7 @@ export function boardAttention(
   silent: Set<string>,
   now = Date.now(),
   replyTier = false,
+  watchedAttention: AttentionRowRecord[] = [],
 ) {
   const nativeById = new Map(native.map((session) => [session.id, session]));
   const supplied = new Map<string, DisplaySession>();
@@ -265,12 +273,53 @@ export function boardAttention(
       );
     }
   }
+  const watchedTiers: AttentionRow[] = [];
+  if (watchedAttention.length > 0) {
+    const taskByRef = new Map(tasks.map((task) => [taskRef(task), task]));
+    const alreadyWaitingRefs = new Set(
+      waiting
+        .map((row) => (row.task ? taskRef(row.task) : undefined))
+        .filter((value): value is string => Boolean(value)),
+    );
+    const nowSec = now / 1000;
+    for (const record of watchedAttention) {
+      const task = taskByRef.get(record.ref) ?? record.item ?? undefined;
+      if (!task || !isWatchedAttentionEligible(record, nowSec, task)) continue;
+      if (alreadyWaitingRefs.has(record.ref)) continue;
+      const watchedKind: "overdue" | "stalled" = record.overdue ? "overdue" : "stalled";
+      const display = task["omnigent.ai:sourceDisplay"];
+      const title = display?.identity?.label || task.title || task.uid;
+      watchedTiers.push(
+        describe(
+          {
+            id: `${taskIdentity(task)}:watched-${watchedKind}`,
+            text: title,
+            caption: t(`attn.tier.${watchedKind}`),
+            task,
+            watchedKind,
+            effectiveExpectedBy: record.effective_expected_by ?? record.expected_by,
+          },
+          "waiting",
+        ),
+      );
+    }
+  }
+  const clearedSinceYesterday = tasks.filter((task) => {
+    if (isOpenTask(task)) return false;
+    const closedAt = Date.parse(
+      task.progressUpdated ?? task["omnigent.ai:closedSeen"] ?? task.updated ?? "",
+    );
+    return Number.isFinite(closedAt) && now - DAY <= closedAt && closedAt <= now;
+  }).length;
   return {
     waiting: [
       ...waiting.map((row) => describe(row, "waiting")),
       ...tiers.filter((row) => row.state === "needsReply"),
+      ...watchedTiers,
       ...tiers.filter((row) => row.state === "forReview"),
     ],
+    watchedCount: watchedTiers.length,
+    clearedSinceYesterday,
     anomalies: anomalies.map((row) =>
       describe(row, row.id.endsWith(":failed") ? "failed" : "blocked"),
     ),

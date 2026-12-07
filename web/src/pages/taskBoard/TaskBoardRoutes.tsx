@@ -34,10 +34,17 @@ import {
   BanIcon,
   PackageCheckIcon,
   ActivityIcon,
+  EyeIcon,
   PinIcon,
   Rows3Icon,
   Rows4Icon,
+  StarIcon,
 } from "lucide-react";
+import { taskBoardNativeAttentionAvailable } from "@/lib/capabilities";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { taskRef, type AttentionRowRecord } from "./taskAttentionApi";
+import { TaskRowAttentionMarks } from "./TaskAttentionGlyphs";
+import { TaskNativeCreate } from "./TaskNativeCreate";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { Link } from "@/lib/routing";
 import { boardExitProps } from "@/lib/boardFrame";
@@ -402,6 +409,9 @@ interface TaskBoardRoutesProps {
   lodStation?: number;
   lodPhase?: number;
   boardControls?: BoardViewControls;
+  attentionByRef?: Map<string, AttentionRowRecord>;
+  reminderCountsByRef?: Map<string, number>;
+  silentIds?: Set<string>;
 }
 
 export function TaskBoardRoutes(props: TaskBoardRoutesProps) {
@@ -474,6 +484,18 @@ function RouteLanes(props: TaskBoardRoutesProps) {
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [showTimeHelp, setShowTimeHelp] = useState(false);
   const [timelineOpen, setTimelineOpen] = useState(false);
+  const [watchedOnly, setWatchedOnly] = useState(false);
+  const [starredOnly, setStarredOnly] = useState(false);
+  const [createRequest, setCreateRequest] = useState<{
+    projectId: string;
+    projectName?: string;
+    seq: number;
+  } | null>(null);
+  const info = useServerInfo();
+  const nativeAttentionOn = taskBoardNativeAttentionAvailable(info);
+  const attentionByRef = props.attentionByRef;
+  const reminderCountsByRef = props.reminderCountsByRef;
+  const silentIds = props.silentIds;
   const changeFilters = (next: BoardFilters) => {
     setSelectedView("");
     onFilterChange(next);
@@ -561,9 +583,31 @@ function RouteLanes(props: TaskBoardRoutesProps) {
     undated: t("sessions.unknown"),
     defaultGroup: t("group.default"),
   };
-  const matching = sourceEntries.filter((entry) =>
+  const baseMatching = sourceEntries.filter((entry) =>
     matchesRouteFilters(entry, filters, focused, now),
   );
+  const watchedMatchCount =
+    nativeAttentionOn && attentionByRef
+      ? baseMatching.filter(
+          (entry) =>
+            isOpenTask(entry.task) && Boolean(attentionByRef.get(taskRef(entry.task))?.watch),
+        ).length
+      : 0;
+  const matching = baseMatching.filter((entry) => {
+    if (!nativeAttentionOn || (!watchedOnly && !starredOnly)) return true;
+    const row = attentionByRef?.get(taskRef(entry.task));
+    if (watchedOnly && (!row?.watch || !isOpenTask(entry.task))) return false;
+    if (starredOnly && (row?.star ?? 0) <= 0) return false;
+    return true;
+  });
+  const starByRef = useMemo(() => {
+    if (!nativeAttentionOn || !attentionByRef) return undefined;
+    const map = new Map<string, number>();
+    for (const [ref, row] of attentionByRef) {
+      if (row.star !== 0) map.set(ref, row.star);
+    }
+    return map.size > 0 ? map : undefined;
+  }, [nativeAttentionOn, attentionByRef]);
   const rank = new Map(pins.tasks.map((id, index) => [id, index]));
   const pinned = matching
     .filter(({ task }) => rank.has(taskIdentity(task)))
@@ -575,6 +619,7 @@ function RouteLanes(props: TaskBoardRoutesProps) {
     laneOrder,
     pins,
     filters.sort,
+    starByRef,
   );
   const visibleLanes = new Map(
     lanes.map((lane) => {
@@ -642,8 +687,22 @@ function RouteLanes(props: TaskBoardRoutesProps) {
       props.sourceCaches?.[source]?.display.identity?.label ||
       sourceNames.get(source) ||
       source;
+    const attentionRow = attentionByRef?.get(taskRef(task));
+    const reminderCount = reminderCountsByRef?.get(taskRef(task)) ?? 0;
+    const ownerRaw = (task as BoardTask & { "omnigent.ai:owner"?: string })["omnigent.ai:owner"];
+    const ownerSessionId = ownerRaw?.startsWith("session:")
+      ? ownerRaw.slice("session:".length)
+      : undefined;
+    const taskSilent = Boolean(
+      silentIds &&
+      ((ownerSessionId && silentIds.has(ownerSessionId)) ||
+        task["omnigent.ai:workedBy"]?.some((span) => silentIds.has(span.session))),
+    );
     return (
-      <div key={id} className="rt-route-task">
+      <div
+        key={id}
+        className={`rt-route-task${attentionRow?.star === -1 ? " tb-attn-deprioritized" : ""}`}
+      >
         <button
           type="button"
           className="rt-route-task-detail"
@@ -676,6 +735,16 @@ function RouteLanes(props: TaskBoardRoutesProps) {
             kind="from"
             text={provenance ? t("tag.provenance", { from: provenance, to: title }) : sourceName}
           />
+          {nativeAttentionOn && (
+            <TaskRowAttentionMarks
+              task={task}
+              attention={attentionRow}
+              effectiveExpectedBy={attentionRow?.effective_expected_by}
+              reminderCount={reminderCount}
+              silent={taskSilent}
+              nowMs={now}
+            />
+          )}
         </div>
       </div>
     );
@@ -713,6 +782,17 @@ function RouteLanes(props: TaskBoardRoutesProps) {
       : expanded.has(foldId(lane.id, "allDone"))
         ? completed
         : [];
+    let laneProjectId = "";
+    if (mode === "project") {
+      try {
+        const parsed = JSON.parse(lane.id) as unknown;
+        if (Array.isArray(parsed) && parsed[0] === "project" && typeof parsed[1] === "string") {
+          laneProjectId = parsed[1];
+        }
+      } catch {
+        laneProjectId = "";
+      }
+    }
     return (
       <SortableRouteLane
         key={lane.id}
@@ -724,7 +804,33 @@ function RouteLanes(props: TaskBoardRoutesProps) {
         {(actions) => (
           <RouteLaneRow
             label={lane.label}
-            actions={actions}
+            actions={
+              nativeAttentionOn &&
+              mode === "project" &&
+              laneProjectId.length > 0 &&
+              laneProjectId !== unassignedRouteValue ? (
+                <>
+                  <button
+                    type="button"
+                    className="rt-route-pin"
+                    aria-label={t("attn.create.newTaskIn", { project: lane.label })}
+                    title={t("attn.create.newTaskIn", { project: lane.label })}
+                    onClick={() =>
+                      setCreateRequest((prev) => ({
+                        projectId: laneProjectId,
+                        projectName: lane.label,
+                        seq: (prev?.seq ?? 0) + 1,
+                      }))
+                    }
+                  >
+                    <PlusIcon size={13} aria-hidden="true" />
+                  </button>
+                  {actions}
+                </>
+              ) : (
+                actions
+              )
+            }
             compact={compactRouteLane(entries, foldShelved)}
             resting={
               unfinished.length ? (
@@ -827,9 +933,48 @@ function RouteLanes(props: TaskBoardRoutesProps) {
             onFilterChange={changeFilters}
             options={options}
             savedFilters={savedFilters}
+            extra={
+              nativeAttentionOn ? (
+                <>
+                  <button
+                    type="button"
+                    className="tb-fchip"
+                    aria-pressed={watchedOnly}
+                    onClick={() => setWatchedOnly((value) => !value)}
+                  >
+                    <EyeIcon size={13} aria-hidden="true" />
+                    {t("attn.filter.watching")}
+                    {watchedMatchCount > 0 && (
+                      <span className="tb-fchip-count">{watchedMatchCount}</span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    className="tb-fchip"
+                    aria-pressed={starredOnly}
+                    onClick={() => setStarredOnly((value) => !value)}
+                  >
+                    <StarIcon size={13} aria-hidden="true" />
+                    {t("attn.filter.starred")}
+                  </button>
+                </>
+              ) : undefined
+            }
           />
         )}
       </div>
+      {nativeAttentionOn && (
+        <TaskNativeCreate
+          sessions={sessions}
+          defaultProjectId={
+            filters.project && filters.project !== unassignedRouteValue
+              ? filters.project
+              : undefined
+          }
+          createRequest={createRequest}
+          onCreated={(created) => selectTask(created)}
+        />
+      )}
       <div className="rt-board-toolbar rt-saved-views">
         {savedViews.length > 0 && (
           <label className="tb-filter-control">

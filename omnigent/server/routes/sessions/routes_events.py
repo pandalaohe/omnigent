@@ -1790,10 +1790,13 @@ def register_events_routes(
                 return user_id, conv
             if _has_bound_runner_authority(request, conv):
                 return user_id, conv
+        require_owner = external_transcript or (
+            isinstance(request, Request) and getattr(request.state, "require_owner", False)
+        )
         access = await _require_access_and_level(
             user_id,
             session_id,
-            LEVEL_OWNER if external_transcript else LEVEL_EDIT,
+            LEVEL_OWNER if require_owner else LEVEL_EDIT,
             permission_store,
             conversation_store,
         )
@@ -2597,6 +2600,7 @@ def register_events_routes(
         # A person writing to the session, not an agent, workflow or runner.
         human_input = (
             isinstance(request, Request)
+            and not getattr(request.state, "runtime_notice", False)
             and not peer_message
             and body.workflow_run_id is None
             and not request.headers.get(ORCHESTRATION_SOURCE_HEADER)
@@ -3194,7 +3198,10 @@ def register_events_routes(
         if (
             (body.type == "message" and body.data.get("role", "user") == "user")
             or body.type in (_INTERRUPT_TYPE, _STOP_SESSION_TYPE, _CLEAR_TYPE)
-        ) and not (isinstance(request, StartupInputContext) and request.recovery_id is not None):
+        ) and not (
+            (isinstance(request, Request) and getattr(request.state, "runtime_notice", False))
+            or (isinstance(request, StartupInputContext) and request.recovery_id is not None)
+        ):
             from omnigent.server.turn_recovery import cancel_turn_recovery
 
             await cancel_turn_recovery(conversation_store, session_id)
@@ -3213,6 +3220,10 @@ def register_events_routes(
                         headers=request.headers,
                         first=False,
                         while_label=LABEL,
+                        runtime_notice=(
+                            isinstance(request, Request)
+                            and getattr(request.state, "runtime_notice", False)
+                        ),
                     )
                 except ConversationLabelConditionFailed:
                     refreshed = await asyncio.to_thread(
@@ -3336,6 +3347,10 @@ def register_events_routes(
                 headers=request.headers,
                 first=False,
                 held_runner_id=current.runner_id,
+                runtime_notice=(
+                    isinstance(request, Request)
+                    and getattr(request.state, "runtime_notice", False)
+                ),
             )
             if current.host_id is not None:
                 startup.host_changed(request.app, current.host_id)
@@ -4434,6 +4449,14 @@ def register_events_routes(
                         type="session.compaction_count.changed"
                     ).model_dump(exclude_none=True),
                 )
+                if getattr(request.app.state, "attention_hub", None) is not None:
+                    from omnigent.server.attention.star import maybe_enqueue_star_list_for_app
+
+                    await asyncio.to_thread(
+                        maybe_enqueue_star_list_for_app,
+                        request.app.state,
+                        conv,
+                    )
             return {
                 "queued": True,
                 "item_id": persisted[0].id,

@@ -63,7 +63,7 @@ const icons = {
   test: FlaskConical,
   commit: GitBranch,
 };
-type LogCategory = "created" | "done" | "relation" | "changes" | "activity";
+type LogCategory = "created" | "done" | "relation" | "changes" | "activity" | "reminder";
 type RichEvent = NonNullable<TaskDisplay["events"]>[number];
 interface LogEvent extends BoardEvent {
   rich?: { task: BoardTask; event: RichEvent };
@@ -91,6 +91,7 @@ function filterOptions(choices: [string | undefined, string | undefined][]) {
   return [...seen].map(([value, label]) => ({ value, label }));
 }
 const logCategory = (kind: string): LogCategory => {
+  if (kind.startsWith("reminder")) return "reminder";
   if (["field", "assignee", "other"].includes(kind)) return "changes";
   if (["open", "created"].includes(kind)) return "created";
   if (["outcome", "done", "closed"].includes(kind)) return "done";
@@ -162,6 +163,7 @@ export function TaskBoardLog({
   filters = EMPTY_FILTERS,
   onFilterChange,
   savedFilters,
+  showReminderKind = false,
 }: {
   tasks: BoardTask[];
   sessions: BoardSession[];
@@ -173,6 +175,7 @@ export function TaskBoardLog({
   /** Writes the shared filters; without it the bar offers no controls. */
   onFilterChange?: (filters: BoardFilters) => void;
   savedFilters?: SavedBoardFilter[];
+  showReminderKind?: boolean;
 }) {
   const [by, setBy] = useState("time"),
     [kind, setKind] = useState("all"),
@@ -499,10 +502,17 @@ export function TaskBoardLog({
           value={kind}
           small={false}
           onChange={change(setKind)}
-          items={["all", "created", "done", "relation", "changes", "activity"].map((k) => [
-            k,
-            t(`g6.log.kind.${k}`),
-          ])}
+          items={[
+            "all",
+            "created",
+            "done",
+            "relation",
+            "changes",
+            "activity",
+            ...(showReminderKind || rawLive.some((event) => logCategory(event.kind) === "reminder")
+              ? ["reminder"]
+              : []),
+          ].map((k) => [k, t(`g6.log.kind.${k}`)])}
         />
         <button
           type="button"

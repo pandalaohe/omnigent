@@ -443,6 +443,7 @@ class ManagedStartupInputs:
         first: bool = True,
         while_label: str | None = None,
         held_runner_id: str | None = None,
+        runtime_notice: bool = False,
     ) -> ConversationItem:
         from omnigent.server.background_session_titles import background_session_titles_enabled
         from omnigent.server.routes._sessions.helpers import (
@@ -471,7 +472,8 @@ class ManagedStartupInputs:
                 cancel_generation = admitted_gen
             if not first and held_runner_id is None:
                 held_runner_id = current.runner_id
-        await cancel_turn_recovery(self.conversations, session_id)
+        if not runtime_notice:
+            await cancel_turn_recovery(self.conversations, session_id)
         raw_id = event.data.get("stable_id")
         input_id = (
             initial_input_id(session_id)

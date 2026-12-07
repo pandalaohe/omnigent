@@ -408,6 +408,9 @@ def test_unfiltered_reads_skip_staging_and_snapshot_sources(db_uri):
 
     items, _ = store.list_items("owner", ItemQuery())
     assert {row["uid"] for row in items} == {"legacy-1", "pub-1"}
+    committed, partial = store.read_committed("owner")
+    assert {row["uid"] for row in committed} == {"legacy-1", "pub-1"}
+    assert partial == ["staging"]
     changed, _ = store.list_items("owner", ItemQuery(changed_after="2026-11-01T00:00:00Z"))
     assert [row["uid"] for row in changed] == ["legacy-1"]
     history, _ = store.list_history("owner", HistoryQuery())

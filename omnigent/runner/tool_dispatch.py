@@ -87,6 +87,11 @@ from omnigent.runner.journal_tools import (
     server_workflows_enabled,
 )
 from omnigent.runner.session_requests import remember_session_host
+from omnigent.runner.task_board_tools import (
+    execute_attention_tool,
+    execute_digest_tool,
+    execute_task_tool,
+)
 from omnigent.runtime.mcp_tool_result import encode_mcp_image_result, native_image_payload
 from omnigent.server.session_open_rate import (
     CREATE_ORIGIN_AGENT,
@@ -106,6 +111,7 @@ from omnigent.tools.builtins.async_inbox import (
     SysReadInboxTool,
 )
 from omnigent.tools.builtins.browser import BROWSER_TOOL_NAMES
+from omnigent.tools.builtins.digest import SysDigestTool
 from omnigent.tools.builtins.download_file import DownloadFileTool
 from omnigent.tools.builtins.flow import validate_flow_start_args
 from omnigent.tools.builtins.list_comments import ListCommentsTool
@@ -167,6 +173,11 @@ from omnigent.tools.builtins.sys_terminal import (
     SysTerminalReadTool,
     SysTerminalRequestAccessTool,
     SysTerminalSendTool,
+)
+from omnigent.tools.builtins.task_board import (
+    TASK_BOARD_TOOL_NAMES,
+    SysAttentionTool,
+    SysTaskTool,
 )
 from omnigent.tools.builtins.timer import (
     # Shared with the in-process tool and the server's timer route, so every
@@ -372,6 +383,7 @@ _TURN_ACTOR_LABEL = "omnigent.turn_actor"
 _SESSION_CREATE_TOOLS = frozenset({"sys_session_create"})
 _CHILD_CAP_TOOLS = frozenset({"sys_child_cap"})
 _CHILD_CHECKIN_TOOLS = frozenset({"sys_child_checkin"})
+_SCHEDULE_TOOLS = frozenset({"sys_schedule"})
 _HOST_LOAD_TOOLS = frozenset({"sys_host_load"})
 _HOST_RESTART_TOOLS = frozenset({"sys_host_restart"})
 
@@ -708,6 +720,7 @@ _JOURNAL_TOOLS = JOURNAL_TOOL_NAMES
 # Priority 5l.2: Owner Inbox — the runner proxies /v1/inbox/items. Registered
 # only for agents that opt into ``tool_groups.user_inbox``.
 _USER_INBOX_TOOLS = frozenset({"sys_user_inbox_post", "sys_user_inbox_list"})
+_TASK_BOARD_TOOLS = TASK_BOARD_TOOL_NAMES | frozenset({SysDigestTool.name()})
 
 # Priority 5l.3: Long-term memory — proxied to the server's /v1/memory routes, which
 # decide whose memory it is. Proxy them only for memory-enabled specs; otherwise
@@ -789,6 +802,7 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
     | _SESSION_CREATE_TOOLS
     | _CHILD_CAP_TOOLS
     | _CHILD_CHECKIN_TOOLS
+    | _SCHEDULE_TOOLS
     | _HOST_LOAD_TOOLS
     | _HOST_RESTART_TOOLS
     | _SESSION_OPEN_TOOLS
@@ -804,6 +818,7 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
     | _SCHEDULED_TASK_TOOLS
     | _JOURNAL_TOOLS
     | _USER_INBOX_TOOLS
+    | _TASK_BOARD_TOOLS
     | _MEMORY_TOOLS
     | _TERMINAL_TOOLS
     # ``browser_*`` must ride the native relay: the Omnigent desktop app
@@ -1000,6 +1015,9 @@ def build_native_relay_tool_schemas(
             SysPolicyRegistryTool,
             OpenInPanelTool,
             AskUserAsyncTool,
+            SysTaskTool,
+            SysAttentionTool,
+            SysDigestTool,
         ):
             if _cls is SysSessionMessageTool and not peer_session_messaging_enabled():
                 continue
@@ -1031,9 +1049,10 @@ def build_native_relay_tool_schemas(
                 function = _string_object_dict(fallback_schema.get("function"))
                 if function is not None:
                     _append(function)
+        from omnigent.tools.builtins.schedule import SysScheduleTool
         from omnigent.tools.builtins.timer import SysTimerCancelTool, SysTimerSetTool
 
-        for timer_cls in (SysTimerSetTool, SysTimerCancelTool):
+        for timer_cls in (SysTimerSetTool, SysTimerCancelTool, SysScheduleTool):
             function = _string_object_dict(timer_cls().get_schema().get("function"))
             if function is not None:
                 _append(function)
@@ -1411,6 +1430,7 @@ _ALL_LOCAL_TOOLS = (
     | _SESSION_CREATE_TOOLS
     | _CHILD_CAP_TOOLS
     | _CHILD_CHECKIN_TOOLS
+    | _SCHEDULE_TOOLS
     | _HOST_LOAD_TOOLS
     | _HOST_RESTART_TOOLS
     | _SESSION_OPEN_TOOLS
@@ -1447,6 +1467,7 @@ _ALL_LOCAL_TOOLS = (
     | _ASK_USER_TOOLS
     | _JOURNAL_TOOLS
     | _USER_INBOX_TOOLS
+    | _TASK_BOARD_TOOLS
     | _MEMORY_TOOLS
 )
 _PLACEHOLDER_CWDS = (None, "", ".", "./")
@@ -12224,6 +12245,76 @@ async def _execute_child_checkin(
         return json.dumps({"error": f"sys_child_checkin failed: {exc}"})
 
 
+async def _execute_schedule(
+    args: _JsonObject, client: httpx.AsyncClient | None, conversation_id: str | None
+) -> str:
+    from omnigent.tools.builtins.schedule import validate_schedule_arguments
+
+    if client is None:
+        return json.dumps({"error": "sys_schedule requires server access"})
+    try:
+        action = validate_schedule_arguments(args)
+        headers = {ORCHESTRATION_SOURCE_HEADER: conversation_id} if conversation_id else None
+        if action == "list":
+            params = {"target": str(args["target"])} if "target" in args else None
+            response = await client.get("/v1/me/schedule", params=params, timeout=30)
+        elif action == "add":
+            target = args.get("target")
+            if target is None:
+                if not conversation_id:
+                    return json.dumps(
+                        {"error": "sys_schedule add requires target or a session id"}
+                    )
+                target = f"session:{conversation_id}"
+            body: _JsonObject = {
+                "target": target,
+                "text": args["text"],
+                "when": args["when"],
+            }
+            if "ref" in args:
+                body["ref"] = args["ref"]
+            response = await client.post(
+                "/v1/me/schedule/reminders", json=body, headers=headers, timeout=30
+            )
+        elif action == "update":
+            rid = str(args["id"])
+            body = {key: value for key, value in args.items() if key not in {"action", "id"}}
+            response = await client.patch(
+                "/v1/me/schedule/reminders",
+                params={"id": rid},
+                json=body,
+                headers=headers,
+                timeout=30,
+            )
+        elif action == "cancel":
+            rid = str(args["id"])
+            response = await client.delete(
+                "/v1/me/schedule/reminders", params={"id": rid}, headers=headers, timeout=30
+            )
+        elif action == "suggest":
+            body = {"target": args["target"]} if "target" in args else {}
+            response = await client.post(
+                "/v1/me/schedule/suggest", json=body, headers=headers, timeout=30
+            )
+        else:
+            raw_ids = args["ids"]
+            response = await client.post(
+                "/v1/me/schedule/merge",
+                json={"ids": list(raw_ids) if isinstance(raw_ids, list) else []},
+                headers=headers,
+                timeout=30,
+            )
+        if response.is_error:
+            try:
+                detail: object = response.json()
+            except ValueError:
+                detail = response.text
+            return json.dumps({"error": detail, "status_code": response.status_code})
+        return json.dumps(response.json())
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"error": f"sys_schedule failed: {exc}"})
+
+
 async def _execute_host_load(args: _JsonObject, client: httpx.AsyncClient | None) -> str:
     if args:
         return json.dumps({"error": "sys_host_load takes no arguments"})
@@ -14157,6 +14248,8 @@ async def execute_tool(
             output = await _execute_child_cap(args, server_client, conversation_id)
         elif tool_name in _CHILD_CHECKIN_TOOLS:
             output = await _execute_child_checkin(args, server_client, conversation_id)
+        elif tool_name in _SCHEDULE_TOOLS:
+            output = await _execute_schedule(args, server_client, conversation_id)
         elif tool_name in _HOST_LOAD_TOOLS:
             output = await _execute_host_load(args, server_client)
         elif tool_name in _HOST_RESTART_TOOLS:
@@ -14415,6 +14508,19 @@ async def execute_tool(
                 server_client=server_client,
                 conversation_id=conversation_id,
             )
+        elif tool_name in _TASK_BOARD_TOOLS:
+            if tool_name == SysTaskTool.name():
+                output = await execute_task_tool(
+                    args, server_client=server_client, conversation_id=conversation_id
+                )
+            elif tool_name == SysDigestTool.name():
+                output = await execute_digest_tool(
+                    args, server_client=server_client, conversation_id=conversation_id
+                )
+            else:
+                output = await execute_attention_tool(
+                    args, server_client=server_client, conversation_id=conversation_id
+                )
         elif tool_name in _MEMORY_TOOLS and _memory_tool_on(agent_spec, tool_name):
             output = await _execute_memory_tool(
                 tool_name,

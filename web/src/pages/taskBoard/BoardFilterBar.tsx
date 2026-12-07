@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useRef, type ReactNode } from "react";
 import { Combobox, COMBOBOX_OPTION_THRESHOLD } from "@/components/ui/combobox";
 import { useSearchParams } from "@/lib/routing";
 import { useBoardKeyboard } from "./boardKeyboard";
@@ -58,9 +58,11 @@ export function BoardFilterBar({
   onFilterChange,
   options,
   savedFilters = EMPTY_SAVED_FILTERS,
+  extra,
 }: ReturnType<typeof useBoardFilters> & {
   options: BoardFilterOptions;
   savedFilters?: SavedBoardFilter[];
+  extra?: ReactNode;
 }) {
   const bar = useRef<HTMLDivElement>(null);
   useBoardKeyboard({ "/": () => bar.current?.querySelector<HTMLElement>("select,input")?.focus() });
@@ -128,6 +130,7 @@ export function BoardFilterBar({
           </select>
         </label>
       )}
+      {extra}
     </div>
   );
 }

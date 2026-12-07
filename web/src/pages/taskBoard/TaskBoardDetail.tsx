@@ -55,6 +55,7 @@ import {
 import { boardExitProps } from "@/lib/boardFrame";
 import type { SystemStatusView } from "@/hooks/useSystemStatus";
 import { hostLabel, Tag } from "./boardTags";
+import { TaskAttentionBlocks } from "./TaskAttentionBlocks";
 import "./taskBoardDetail.css";
 
 export const taskTitle = (task: BoardTask) => activityTaskName(task);
@@ -673,6 +674,15 @@ export function TaskBoardDetail({
               </a>
             )}
           </div>
+          <TaskAttentionBlocks
+            task={current}
+            sessions={sessions}
+            silent={Boolean(
+              primary &&
+              sessionObservation(primary.session, primary.native ? new Date().toISOString() : asOf)
+                .state === "stale",
+            )}
+          />
         </>
       )}
       <div className="tb-dc-body">
@@ -891,6 +901,15 @@ export function TaskBoardDetail({
         </details>
       ) : (
         <>
+          <TaskAttentionBlocks
+            task={current}
+            sessions={sessions}
+            silent={Boolean(
+              primary &&
+              sessionObservation(primary.session, primary.native ? new Date().toISOString() : asOf)
+                .state === "stale",
+            )}
+          />
           {footer}
           {actions}
         </>

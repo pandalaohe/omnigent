@@ -10,6 +10,7 @@ from omnigent.entities import InboxItem
 
 # Items one session may post.
 INBOX_ITEMS_PER_SESSION = 10
+SYSTEM_INBOX_ITEMS_PER_USER = 50
 
 
 class DuplicateInboxItemError(Exception):
@@ -68,6 +69,19 @@ class InboxItemStore(ABC):
             e.g. ``"sqlite:///chat.db"`` for SQLAlchemy.
         """
         self.storage_location = storage_location
+
+    def create_system(
+        self,
+        user_id: str,
+        *,
+        title: str,
+        body_md: str,
+        dedupe_key: str,
+        kind: str = "info",
+        topic: str = "attention",
+    ) -> InboxItem:
+        """Post an internal system notice, idempotent by dedupe key."""
+        raise NotImplementedError
 
     @abstractmethod
     def get(self, item_id: str, user_id: str) -> InboxItem | None:

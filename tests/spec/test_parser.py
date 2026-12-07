@@ -3494,6 +3494,7 @@ def test_parse_tool_groups_default_every_group_but_files_on(agent_dir: Path) -> 
     assert spec.tool_groups.comments is True
     assert spec.tool_groups.policies is True
     assert spec.tool_groups.agent_discovery is True
+    assert spec.tool_groups.task_board is True
     assert spec.tool_groups.files is False
 
 

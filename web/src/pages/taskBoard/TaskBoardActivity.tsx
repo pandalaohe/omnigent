@@ -1,5 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState, type ReactNode } from "react";
+import { attentionHubAvailable } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { usageRangeQuery } from "@/pages/usageBoard/UsageRangeControl";
 import type { UsageActivity } from "@/pages/usageBoard/usageActivityData";
@@ -11,6 +12,11 @@ import { localDay, useBoardHistory, readLocalClosedCounts } from "./taskBoardAct
 import { TaskBoardLog } from "./TaskBoardLog";
 import { TaskBoardHistory, type HistoryDetailSelection } from "./TaskBoardHistory";
 import { TaskBoardToday } from "./TaskBoardToday";
+import {
+  mapScheduleToLogEvents,
+  useUnifiedSchedule,
+  type AttentionRowRecord,
+} from "./taskAttentionApi";
 import { t } from "./taskBoardText";
 import "./taskBoardActivity.css";
 
@@ -27,17 +33,19 @@ export function TaskBoardActivity({
   sources,
   hiddenSources = EMPTY_HIDDEN,
   boardControls,
+  attentionByRef,
 }: {
   view: "log" | "history" | "today";
   tasks: BoardTask[];
   sessions: BoardSession[];
-  onSelect: (task: BoardTask) => void;
+  onSelect: (task: BoardTask, contextTasks?: BoardTask[]) => void;
   inlineDetail?: ReactNode;
   detailSelection?: HistoryDetailSelection;
   sourceCaches?: Record<string, SourceCache>;
   sources?: TaskSource[];
   hiddenSources?: string[];
   boardControls?: BoardViewControls;
+  attentionByRef?: Map<string, AttentionRowRecord>;
 }) {
   const cadence = useBoardCadence(),
     info = useServerInfo(),
@@ -51,6 +59,8 @@ export function TaskBoardActivity({
     today = localDay(now),
     offset = -new Date(now).getTimezoneOffset();
   const history = useBoardHistory(view === "log", sourceCaches, sources);
+  const hubEnabled = attentionHubAvailable(info);
+  const schedule = useUnifiedSchedule(undefined, view === "log" && hubEnabled, true);
   const counts = useQuery({
     queryKey: ["taskBoard", "closedCounts", offset],
     queryFn: () => readLocalClosedCounts(),
@@ -66,13 +76,14 @@ export function TaskBoardActivity({
       readBoardJson<UsageActivity>(`/v1/me/usage/activity?${usageRangeQuery({ key: "today" })}`),
     refetchInterval: cadence,
   });
-  const select = (task: BoardTask) => {
+  const select = (task: BoardTask, contextTasks?: BoardTask[]) => {
     setDetail(true);
-    onSelect(task);
+    onSelect(task, contextTasks);
   };
-  const events = (
-    sourceCaches ? sourceHistory(caches).concat(history.events) : history.events
-  ).filter((e) => !excluded.includes(e.source));
+  const reminderEvents = view === "log" && hubEnabled ? mapScheduleToLogEvents(schedule.data) : [];
+  const events = (sourceCaches ? sourceHistory(caches).concat(history.events) : history.events)
+    .concat(reminderEvents)
+    .filter((e) => !excluded.includes(e.source));
   const list = useQueryClient().getQueryData<BoardData>(["taskBoard", "list"]);
   const sourceLabels = Object.fromEntries([
     ...(list?.sources ?? []).filter((s) => s.name).map((s) => [s.id, s.name!] as const),
@@ -119,6 +130,7 @@ export function TaskBoardActivity({
           onFilterChange={boardControls?.onFilterChange}
           savedFilters={boardControls?.preferences.savedFilters}
           onSelect={select}
+          showReminderKind={hubEnabled}
         />
       ) : view === "history" ? (
         <TaskBoardHistory
@@ -130,6 +142,7 @@ export function TaskBoardActivity({
           onSelect={select}
           sourceLabels={sourceLabels}
           detailSelection={detailSelection}
+          attentionByRef={attentionByRef}
         />
       ) : (
         <TaskBoardToday

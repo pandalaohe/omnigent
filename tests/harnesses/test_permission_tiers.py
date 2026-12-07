@@ -436,6 +436,95 @@ def test_checkin_read_and_writes_use_distinct_tiers() -> None:
         assert decision("full", "sys_child_checkin", args).action == Verdict.ALLOW
 
 
+def test_task_and_attention_read_and_write_actions_use_distinct_tiers() -> None:
+    assert plan_visible_tool_names(("sys_task", "sys_attention", "sys_digest")) == (
+        "sys_task",
+        "sys_attention",
+        "sys_digest",
+    )
+    sample_digest = {
+        "id": "morning",
+        "name": "Morning digest",
+        "schedule": {"rrule": "FREQ=DAILY;BYHOUR=9", "timezone": "UTC"},
+        "include": ["starred", "overdue"],
+        "target": "user",
+    }
+    for tool_name, read_args in (
+        ("sys_task", {"action": "get", "ref": "native/n-1"}),
+        ("sys_task", {"action": "list", "project": "p1", "state": "open"}),
+        ("sys_attention", {"action": "list", "filter": "starred"}),
+        ("sys_attention", {"action": "list", "ref": "native/n-1"}),
+        ("sys_attention", {"action": "settings_get", "project": "p1"}),
+        ("sys_attention", {"action": "coordinator_get", "project": "p1"}),
+        ("sys_digest", {"action": "list"}),
+        ("sys_digest", {"action": "preview", "id": "morning"}),
+        ("sys_digest", {"action": "preview", "digest": sample_digest}),
+    ):
+        for tier in PERMISSION_TIERS:
+            assert decision(tier, tool_name, read_args).action == Verdict.ALLOW, (
+                tier,
+                tool_name,
+                read_args,
+            )
+
+    for tool_name, write_args in (
+        ("sys_task", {"action": "create", "title": "Ship slice B"}),
+        ("sys_task", {"action": "update", "ref": "native/n-1", "title": "Renamed"}),
+        ("sys_task", {"action": "comment", "ref": "native/n-1", "text": "Ready"}),
+        ("sys_task", {"action": "close", "ref": "native/n-1", "disposition": "done"}),
+        ("sys_task", {"action": "reopen", "ref": "native/n-1"}),
+        ("sys_attention", {"action": "star", "ref": "native/n-1", "star": 1, "reason": "Top"}),
+        ("sys_attention", {"action": "watch", "ref": "native/n-1", "watch": True}),
+        ("sys_attention", {"action": "expect", "ref": "native/n-1", "expected_by": 1700000000}),
+        ("sys_attention", {"action": "snooze", "ref": "native/n-1", "snooze_on_activity": True}),
+        ("sys_attention", {"action": "pin", "ref": "native/n-1", "pinned_note": "Keep visible"}),
+        ("sys_attention", {"action": "check", "ref": "native/n-1", "op": "add", "text": "Run CI"}),
+        (
+            "sys_attention",
+            {
+                "action": "settings_update",
+                "scope": "personal",
+                "settings": {"window_minutes": 30},
+                "reason": "Align windows",
+            },
+        ),
+        ("sys_attention", {"action": "coordinator_claim", "project": "p1"}),
+        ("sys_attention", {"action": "coordinator_release", "project": "p1"}),
+    ):
+        assert decision("ask", tool_name, write_args).action == Verdict.ASK
+        assert decision("plan", tool_name, write_args).action == Verdict.DENY
+        assert decision("accept-edits", tool_name, write_args).action == Verdict.ASK
+        assert decision("auto", tool_name, write_args).action == Verdict.ALLOW
+        assert decision("full", tool_name, write_args).action == Verdict.ALLOW
+
+    for write_args in (
+        {"action": "upsert", "digest": sample_digest},
+        {"action": "delete", "id": "morning"},
+    ):
+        intent = adapt_tool_call("sys_digest", write_args, posix_host())
+        assert intent.kind == ToolKind.OTHER
+        assert decision("plan", "sys_digest", write_args).action == Verdict.DENY
+        assert decision("ask", "sys_digest", write_args).action == Verdict.ALLOW
+        assert decision("accept-edits", "sys_digest", write_args).action == Verdict.ALLOW
+        assert decision("auto", "sys_digest", write_args).action == Verdict.ALLOW
+        assert decision("full", "sys_digest", write_args).action == Verdict.ALLOW
+
+    for tool_name, bad_args in (
+        ("sys_task", {"action": "get"}),
+        ("sys_task", {"action": "get", "ref": "session:11111111-1111-1111-1111-111111111111"}),
+        ("sys_task", {"action": "update", "ref": "ext/1", "title": "Nope"}),
+        ("sys_attention", {"action": "star", "ref": "native/n-1", "star": 1}),
+        (
+            "sys_attention",
+            {"action": "settings_update", "scope": "personal", "settings": {"window_minutes": 15}},
+        ),
+        ("sys_digest", {"action": "preview"}),
+        ("sys_digest", {"action": "delete"}),
+        ("sys_digest", {"action": "upsert", "digest": {**sample_digest, "include": []}}),
+    ):
+        assert decision("plan", tool_name, bad_args).reason == "unclassified:invalid-intent"
+
+
 @pytest.mark.parametrize("encode_arguments", [False, True], ids=["object", "json"])
 @pytest.mark.parametrize(
     ("name", "args", "expected"),

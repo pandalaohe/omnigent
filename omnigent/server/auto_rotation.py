@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -48,6 +48,8 @@ ATTEMPT_COMPACTIONS_LABEL_KEY = f"{AUTO_ROTATION_STATE_PREFIX}attempt_compaction
 DRAFT_LABEL_KEY = f"{AUTO_ROTATION_STATE_PREFIX}draft_may_remain"
 COMPACTIONS_AFTER_LABEL_KEY = f"{AUTO_ROTATION_STATE_PREFIX}compactions_after"
 RECONCILED_CLEAR_LABEL_KEY = f"{AUTO_ROTATION_STATE_PREFIX}reconciled_clear"
+STAR_LIST_COMPACTION_MARKER_KEY = "omnigent.attention.star_list_compaction_marker"
+_TOKEN_DROP_HARNESSES = frozenset({"antigravity-native", "ag-acp", "pi"})
 
 
 def rotation_attempt(labels: Mapping[str, str], revision: int | str) -> str:
@@ -249,6 +251,7 @@ def record_auto_rotation_usage(
     conv: Conversation | None = None,
     *,
     label_updates: dict[str, str] | None = None,
+    on_compaction: Callable[[Conversation], Any] | None = None,
 ) -> tuple[dict[str, object], AutoRotationStatus | None]:
     """Persist context and infer the round from the prior reading in one transaction."""
     from omnigent.server.routes._sessions.helpers import _resolve_harness
@@ -260,9 +263,11 @@ def record_auto_rotation_usage(
         raise ConversationNotFoundError(session_id)
     eligibility_read_failed = False
     rotation_observed = False
+    compaction_detected = False
 
     def observe(current: dict[str, str], context_change: LabelGroupChange) -> LabelGroupChange:
-        nonlocal eligibility_read_failed, rotation_observed
+        nonlocal eligibility_read_failed, rotation_observed, compaction_detected
+        compaction_detected = False
         updates = dict(label_updates or {}) | context_change.upserts
         deletes = set(context_change.deletes)
         labels = {key: value for key, value in current.items() if key not in deletes} | updates
@@ -275,10 +280,40 @@ def record_auto_rotation_usage(
                 "Could not read auto-rotation harness for %s", session_id, exc_info=True
             )
             return LabelGroupChange(updates, deletes)
+
+        # Lift token-drop / pi round-compaction detection above auto-rotation
+        # eligibility and enabled checks so post-compaction star lists still fire
+        # even when auto-rotation is off or ineligible.
+        latest_for_check = replace(conv, labels=labels)
+        token_dropped = False
+        if harness in _TOKEN_DROP_HARNESSES:
+            point = compaction_point(latest_for_check, harness)
+            before = _label_int(current.get("omnigent.last_context_tokens"))
+            after = _label_int(labels.get("omnigent.last_context_tokens"))
+            if (
+                point is not None
+                and before is not None
+                and after is not None
+                and before * 2 >= point
+                and after * 2 < before
+            ):
+                token_dropped = True
+                compaction_detected = True
+            if harness == "pi" and on_compaction is not None:
+                try:
+                    stats = _round_compaction_stats(latest_for_check, conversation_store)
+                except SQLAlchemyError:
+                    stats = None
+                if stats is not None and stats.count > 0:
+                    marker = f"{stats.count}:{stats.last_compaction_at or 0}"
+                    if current.get(STAR_LIST_COMPACTION_MARKER_KEY) != marker:
+                        updates[STAR_LIST_COMPACTION_MARKER_KEY] = marker
+                        compaction_detected = True
+
         if harness not in _ROTATION_NATIVE_HARNESSES:
             return LabelGroupChange(updates, deletes)
         status = auto_rotation_for(
-            replace(conv, labels=labels), conversation_store, permission_store, prefs_store
+            latest_for_check, conversation_store, permission_store, prefs_store
         )
         if not status.eligible or not status.enabled:
             return LabelGroupChange(updates, deletes)
@@ -297,22 +332,12 @@ def record_auto_rotation_usage(
         status = auto_rotation_for(latest, conversation_store, permission_store, prefs_store)
         if not status.eligible or not status.enabled:
             return LabelGroupChange(updates, deletes)
-        if status.harness in {"antigravity-native", "ag-acp"}:
-            point = compaction_point(latest, status.harness)
-            before = _label_int(current.get("omnigent.last_context_tokens"))
-            after = _label_int(labels.get("omnigent.last_context_tokens"))
-            if (
-                point is not None
-                and before is not None
-                and after is not None
-                and before * 2 >= point
-                and after * 2 < before
-            ):
-                inferred = (_label_int(current.get(INFERRED_COMPACTIONS_LABEL_KEY)) or 0) + 1
-                updates[INFERRED_COMPACTIONS_LABEL_KEY] = str(inferred)
-                if status.harness == "antigravity-native" or inferred > status.compactions:
-                    status.compactions = inferred
-                    status.round_marker = inferred
+        if status.harness in {"antigravity-native", "ag-acp"} and token_dropped:
+            inferred = (_label_int(current.get(INFERRED_COMPACTIONS_LABEL_KEY)) or 0) + 1
+            updates[INFERRED_COMPACTIONS_LABEL_KEY] = str(inferred)
+            if status.harness == "antigravity-native" or inferred > status.compactions:
+                status.compactions = inferred
+                status.round_marker = inferred
         if (
             status.remaining_pct is not None
             and status.remaining_pct > status.remaining_pct_setting
@@ -326,10 +351,22 @@ def record_auto_rotation_usage(
     payload = persist_context_reading(
         conversation_store, session_id, context_patch, observer=observe
     )
+    reloaded: Conversation | None = None
+    if compaction_detected and on_compaction is not None:
+        try:
+            reloaded = conversation_store.get_conversation(session_id)
+            target_conv = reloaded or conv
+            if target_conv.parent_conversation_id is None and not target_conv.archived:
+                on_compaction(target_conv)
+        except Exception:
+            logger.warning(
+                "Could not handle inferred compaction for %s", session_id, exc_info=True
+            )
     if eligibility_read_failed or not rotation_observed:
         return payload, None
     try:
-        reloaded = conversation_store.get_conversation(session_id)
+        if reloaded is None:
+            reloaded = conversation_store.get_conversation(session_id)
         if reloaded is not None:
             return payload, auto_rotation_for(
                 reloaded, conversation_store, permission_store, prefs_store

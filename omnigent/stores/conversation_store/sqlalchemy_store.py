@@ -1550,6 +1550,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             ``storage_location`` when ``None`` (single-DB mode).
         """
         super().__init__(storage_location, conversation_storage_location)
+        self._task_board_archive_hook: (
+            Callable[[Session, list[SqlConversation], int | None], int] | None
+        ) = None
+        self._post_archive_hook: Callable[[list[str]], None] | None = None
         self._host_binding_store = HostStore(storage_location)
         # Omnigent DB: agents, hosts, policies, files, user_daily_costs,
         # session_permissions, comments, omnigent_conversation_metadata,
@@ -9222,6 +9226,10 @@ class SqlAlchemyConversationStore(ConversationStore):
         # Two transactions: AP (the conversation row, which carries the agent
         # binding + per-session override blob) and Omnigent (metadata).
         archive_admission_session: Session | None = None
+        archived_ids_committed: list[str] = []
+
+        class _TaskSpansCommitted(Exception):
+            """Restart admission after a split-database span closure commits."""
 
         def update_ap(
             ap_sess: Session,
@@ -9235,7 +9243,10 @@ class SqlAlchemyConversationStore(ConversationStore):
             ]
             | None
         ):
+            nonlocal archived_ids_committed
+            archived_ids_committed = []
             guard_session = archive_admission_session or ap_sess
+
             archive_update_ids: list[str] = []
             if archive_updates_project_or_pin:
                 # Match family/project writes: lock project and membership before AP rows.
@@ -9336,21 +9347,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                 self._require_family_representative(
                     ap_sess, archive_update_ids, conversation_id, expected_archive_family_id
                 )
-            if move_to_project is not None:
-                if expected_archive_family_id is not None and guard_session is ap_sess:
-                    self._clear_family_project_labels(ap_sess, archive_update_ids)
-                guard_session.execute(
-                    update(SqlConversationMetadata)
-                    .where(
-                        SqlConversationMetadata.workspace_id == current_workspace_id(),
-                        SqlConversationMetadata.id.in_(archive_update_ids),
-                    )
-                    .values(project_id=move_to_project or None)
-                )
-            if family_pin_value is not None:
-                self._write_family_pin(
-                    ap_sess, archive_update_ids, family_pin_value, user_id=family_pin_user_id
-                )
             ap_changed = False
             if title is not None:
                 row.title = title or ""
@@ -9447,6 +9443,38 @@ class SqlAlchemyConversationStore(ConversationStore):
                             and child.archive_revision == child_revision
                         ):
                             archive_targets.append(child)
+            if (
+                archived is not None
+                and archive_admission_session is not None
+                and self._task_board_archive_hook is not None
+            ):
+                # Commit span closure before changing AP archive state. Release
+                # AP and metadata locks, then repeat admission in its original
+                # lock order. A late native write will be closed on the next pass.
+                if self._task_board_archive_hook(
+                    archive_admission_session,
+                    archive_targets
+                    if archived
+                    else [target for target in archive_targets if target.archived],
+                    now if archived else None,
+                ):
+                    archive_admission_session.commit()
+                    raise _TaskSpansCommitted
+            if move_to_project is not None:
+                if expected_archive_family_id is not None and guard_session is ap_sess:
+                    self._clear_family_project_labels(ap_sess, archive_update_ids)
+                guard_session.execute(
+                    update(SqlConversationMetadata)
+                    .where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.id.in_(archive_update_ids),
+                    )
+                    .values(project_id=move_to_project or None)
+                )
+            if family_pin_value is not None:
+                self._write_family_pin(
+                    ap_sess, archive_update_ids, family_pin_value, user_id=family_pin_user_id
+                )
             for row in archive_targets:
                 if archived is None:
                     continue
@@ -9618,6 +9646,16 @@ class SqlAlchemyConversationStore(ConversationStore):
                     ap_changed = True
                 row.updated_at = now
             row = root_row
+            if (
+                archived is True
+                and self._conv_engine is self._engine
+                and self._task_board_archive_hook is not None
+            ):
+                self._task_board_archive_hook(ap_sess, archive_targets, None)
+            if archived is True:
+                archived_ids_committed = [
+                    target.id for target in archive_targets if target.archived
+                ]
             if archived is not None:
                 ap_sess.execute(
                     delete(SqlConversationLabel).where(
@@ -9706,6 +9744,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             or archive_project_id is not None
             or expected_binding is not None
             or archive_updates_project_or_pin
+            or (archived is True and self._task_board_archive_hook is not None)
         ) and self._conv_engine is not self._engine:
 
             def update_with_metadata_lock(meta_sess: Session):
@@ -9719,13 +9758,24 @@ class SqlAlchemyConversationStore(ConversationStore):
                     max_retries=0 if move_to_project is not None else 3,
                 )
 
-            ap_result = run_write_transaction(
-                self._session_immediate,
-                "check_conversation_settings_binding"
-                if expected_binding is not None
-                else "restore_conversation_project_admission",
-                update_with_metadata_lock,
-            )
+            ap_result = None
+            for attempt in range(4):
+                try:
+                    ap_result = run_write_transaction(
+                        self._session_immediate,
+                        "check_conversation_settings_binding"
+                        if expected_binding is not None
+                        else "restore_conversation_project_admission",
+                        update_with_metadata_lock,
+                    )
+                except _TaskSpansCommitted:
+                    if attempt == 3:
+                        raise OmnigentError(
+                            "Task work is still changing; retry the archive operation",
+                            code=ErrorCode.CONFLICT,
+                        ) from None
+                else:
+                    break
         else:
             ap_result = run_write_transaction(
                 self._conv_session_immediate,
@@ -9736,8 +9786,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             return None
         row, labels, reasoning_effort_changed, model_override_changed, archive_outcome = ap_result
         if archive_outcome in ("conflict", "already"):
+            conversation = _to_conversation(row, self._get_meta(conversation_id), labels)
             return ConversationUpdateResult(
-                conversation=_to_conversation(row, self._get_meta(conversation_id), labels),
+                conversation=conversation,
                 reasoning_effort_changed=False,
                 model_override_changed=False,
                 archive_outcome=archive_outcome,
@@ -9795,12 +9846,73 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
         else:
             meta = self._get_meta(conversation_id)
+        conversation = _to_conversation(row, meta, labels)
+        if archived is True and archived_ids_committed and self._post_archive_hook is not None:
+            try:
+                self._post_archive_hook(list(archived_ids_committed))
+            except Exception:
+                _logger.warning(
+                    "Post-archive attention hook failed for %s",
+                    conversation_id,
+                    exc_info=True,
+                )
         return ConversationUpdateResult(
-            conversation=_to_conversation(row, meta, labels),
+            conversation=conversation,
             reasoning_effort_changed=reasoning_effort_changed,
             model_override_changed=model_override_changed,
             archive_outcome=archive_outcome,
         )
+
+    def set_task_board_archive_hook(
+        self, callback: Callable[[Session, list[SqlConversation], int | None], int] | None
+    ) -> None:
+        self._task_board_archive_hook = callback
+
+    def set_post_archive_hook(self, callback: Callable[[list[str]], None] | None) -> None:
+        self._post_archive_hook = callback
+
+    @contextmanager
+    def fence_task_board_session(self, transaction: Session, session_id: str) -> Iterator[bool]:
+        """Hold the live-session check until the task writer commits."""
+        split = self._conv_engine is not self._engine
+        with ExitStack() as stack:
+            session = (
+                stack.enter_context(self._conv_session_immediate("fence_native_task_session"))
+                if split
+                else transaction
+            )
+            row = session.get(
+                SqlConversation, (current_workspace_id(), session_id), with_for_update=True
+            )
+            if row is None or row.archived:
+                raise OmnigentError("Unknown source session", code=ErrorCode.FORBIDDEN)
+            yield split
+
+    def task_board_session_rows(
+        self, transaction: Session, session_ids: set[str]
+    ) -> list[tuple[str, str, int | None]]:
+        """Fetch session identity and archived time for scoped task-board reads."""
+        with ExitStack() as stack:
+            session = (
+                stack.enter_context(self._conv_session("read_task_board_sessions"))
+                if self._conv_engine is not self._engine
+                else transaction
+            )
+            ids = sorted(session_ids)
+            return [
+                (session_id, root_id or session_id, archived_at)
+                for offset in range(0, len(ids), 500)
+                for session_id, root_id, archived_at in session.execute(
+                    select(
+                        SqlConversation.id,
+                        SqlConversation.root_conversation_id,
+                        SqlConversation.archived_at,
+                    ).where(
+                        SqlConversation.workspace_id == current_workspace_id(),
+                        SqlConversation.id.in_(ids[offset : offset + 500]),
+                    )
+                ).tuples()
+            ]
 
     def update_conversation(
         self,

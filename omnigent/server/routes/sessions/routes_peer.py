@@ -2638,6 +2638,8 @@ def register_peer_routes(
         app_state.peer_sweeper = sweeper
         app_state.child_keep_warm = child_keep_warm
         app_state.child_idle = child_idle
+        app_state.attention_true_state = _true_state
+        app_state.attention_post_event = post_event_impl
     return PeerRoutes(peer_send, _true_state)
 
 

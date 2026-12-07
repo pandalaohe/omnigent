@@ -293,6 +293,7 @@ import { archiveDateRangeBounds } from "@/lib/archiveDateRange";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { usageBoardAvailable, taskBoardAvailable, isFeatureEnabled } from "@/lib/capabilities";
 import { TaskBoardSettings, TaskBoardSourceSettings } from "@/pages/taskBoard/TaskBoardSettings";
+import { PersonalAttentionSettingsSection } from "@/pages/taskBoard/TaskAttentionSettings";
 import { t as taskBoardText } from "@/pages/taskBoard/taskBoardText";
 import { t as usageText } from "@/pages/usageBoard/usageText";
 import { ParentSessionsSettings } from "@/components/ParentSessionsSettings";
@@ -2856,6 +2857,7 @@ function GeneralSection() {
             <ExpandableSettings id="task-board-settings" title={taskBoardText("board.title")}>
               <TaskBoardSettings />
               <TaskBoardSourceSettings />
+              <PersonalAttentionSettingsSection />
             </ExpandableSettings>
           </SettingsGroup>
         )}

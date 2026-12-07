@@ -617,12 +617,24 @@ export class ApiError extends Error {
   readonly code: string | null;
   readonly successorId?: string;
   readonly redirectedTo?: string;
+  readonly path?: string;
+  readonly reason?: string;
+  readonly params?: Record<string, unknown>;
   readonly retryAfterMs: number | null;
   constructor(
     message: string,
     status: number,
     code: string | null,
-    targets: { successorId?: string; redirectedTo?: string } | number | null = {},
+    targets:
+      | {
+          successorId?: string;
+          redirectedTo?: string;
+          path?: string;
+          reason?: string;
+          params?: Record<string, unknown>;
+        }
+      | number
+      | null = {},
     retryAfterMs: number | null = null,
   ) {
     super(message);
@@ -631,6 +643,9 @@ export class ApiError extends Error {
     this.code = code;
     this.successorId = typeof targets === "object" && targets ? targets.successorId : undefined;
     this.redirectedTo = typeof targets === "object" && targets ? targets.redirectedTo : undefined;
+    this.path = typeof targets === "object" && targets ? targets.path : undefined;
+    this.reason = typeof targets === "object" && targets ? targets.reason : undefined;
+    this.params = typeof targets === "object" && targets ? targets.params : undefined;
     this.retryAfterMs = typeof targets === "number" ? targets : retryAfterMs;
   }
 }
@@ -678,8 +693,15 @@ export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
   let code: string | null = null;
   let successorId: string | undefined;
   let redirectedTo: string | undefined;
+  let path: string | undefined;
+  let reason: string | undefined;
+  let params: Record<string, unknown> | undefined;
   try {
     const body = (await res.json()) as {
+      code?: unknown;
+      path?: unknown;
+      reason?: unknown;
+      params?: unknown;
       error?: { code?: string; message?: string; successor_id?: unknown; redirected_to?: unknown };
       successor_id?: unknown;
       redirected_to?: unknown;
@@ -690,7 +712,10 @@ export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
     // FastAPI's validation errors put a list in `detail`; only a plain
     // string is a message meant for the user.
     if (body.error?.message) message = body.error.message;
-    else if (typeof body.detail === "string" && body.detail) message = body.detail;
+    else if (typeof body.reason === "string" && body.reason) {
+      message = body.reason;
+      reason = body.reason;
+    } else if (typeof body.detail === "string" && body.detail) message = body.detail;
     else if (
       body.detail &&
       typeof body.detail === "object" &&
@@ -698,8 +723,17 @@ export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
       typeof body.detail.message === "string"
     )
       message = body.detail.message;
-    else if (typeof body.message === "string" && body.message) message = body.message;
+    else if (
+      body.detail &&
+      typeof body.detail === "object" &&
+      "reason" in body.detail &&
+      typeof body.detail.reason === "string"
+    ) {
+      message = body.detail.reason;
+      reason = body.detail.reason;
+    } else if (typeof body.message === "string" && body.message) message = body.message;
     if (body.error?.code) code = body.error.code;
+    else if (typeof body.code === "string" && body.code) code = body.code;
     else if (
       body.detail &&
       typeof body.detail === "object" &&
@@ -712,6 +746,12 @@ export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
       body.detail && typeof body.detail === "object"
         ? (body.detail as Record<string, unknown>)
         : undefined;
+    const rawPath = body.path ?? detail?.path;
+    if (typeof rawPath === "string") path = rawPath;
+    const rawParams = body.params ?? detail?.params;
+    if (rawParams && typeof rawParams === "object" && !Array.isArray(rawParams)) {
+      params = rawParams as Record<string, unknown>;
+    }
     const successor = body.error?.successor_id ?? detail?.successor_id ?? body.successor_id;
     const redirected = body.error?.redirected_to ?? detail?.redirected_to ?? body.redirected_to;
     if (typeof successor === "string" && successor) successorId = successor;
@@ -721,7 +761,13 @@ export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
   }
   // `headers` is optional on hand-built Response stand-ins.
   const retryAfterMs = parseRetryAfterMs(res.headers?.get("Retry-After") ?? null);
-  return new ApiError(message, res.status, code, { successorId, redirectedTo }, retryAfterMs);
+  return new ApiError(
+    message,
+    res.status,
+    code,
+    { successorId, redirectedTo, path, reason, params },
+    retryAfterMs,
+  );
 }
 
 function postEventResponseFromWire(wire: {

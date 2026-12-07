@@ -122,5 +122,24 @@ def test_speed_migration_roundtrip(db_uri):
                 connection.execute(sa.select(sa.func.count()).select_from(migrated)).scalar_one()
                 == 3
             )
+        if engine.dialect.name == "mysql":
+            _alembic_command(db_uri, migration_engine, "upgrade", "head")
+            ddl = []
+
+            def capture_ddl(_connection, _cursor, statement, _parameters, context, _executemany):
+                if context.isddl or statement.lstrip().upper().startswith(
+                    ("ALTER ", "DROP ", "CREATE ")
+                ):
+                    ddl.append(statement)
+
+            sa.event.listen(engine, "before_cursor_execute", capture_ddl)
+            try:
+                with pytest.raises(RuntimeError, match="multiple producers"):
+                    _alembic_command(db_uri, migration_engine, "downgrade", "a79c20261130")
+            finally:
+                sa.event.remove(engine, "before_cursor_execute", capture_ddl)
+            assert ddl == []
+            with engine.connect() as connection:
+                assert connection.scalar(sa.select(version.c.version_num)) == heads[0]
     finally:
         _alembic_command(db_uri, migration_engine, "upgrade", "head")

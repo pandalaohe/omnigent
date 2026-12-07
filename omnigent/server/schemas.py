@@ -147,6 +147,7 @@ UserPreferenceNamespace = Literal[
     "session_collab",
     "host_colors",
     "task_board",
+    "attention",
     "instruction_grid",
     "keep_warm",
     "child_idle",
@@ -190,6 +191,8 @@ class UserPreferenceNamespacePatchRequest(BaseModel):
     usage_board_bands: dict[str, JsonValue] | None = None
     task_board_import: dict[str, JsonValue] | None = None
     task_board_host_aliases: dict[str, str | None] | None = None
+    attention_digest_upsert: dict[str, JsonValue] | None = None
+    attention_digest_delete: str | None = None
 
 
 class CurrentUserResponse(BaseModel):

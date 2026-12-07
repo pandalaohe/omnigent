@@ -21,13 +21,14 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import httpx
 import yaml
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, ValidationError
 from sqlalchemy.exc import StatementError
+from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
 from starlette.responses import Response
@@ -36,7 +37,12 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from omnigent._platform import resolve_repo_symlink
 from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
-from omnigent.db.db_models import InvalidUuidError, current_workspace_id, workspace_scope
+from omnigent.db.db_models import (
+    InvalidUuidError,
+    SqlConversation,
+    current_workspace_id,
+    workspace_scope,
+)
 from omnigent.debug_logging import (
     add_audit_attrs,
     audit_event_logger,
@@ -94,6 +100,7 @@ from omnigent.server import (
 )
 from omnigent.server.attachment_archive_cleanup import AttachmentArchiveCleanup
 from omnigent.server.auth import (
+    LEVEL_OWNER,
     RESERVED_USER_LOCAL,
     AdminViewMiddleware,
     AuthProvider,
@@ -223,6 +230,7 @@ from omnigent.server.telemetry_settings import TelemetryStatus
 from omnigent.server.user_preferences_store import (
     USER_PREFERENCE_NAMESPACES,
     USER_PREFERENCES_MAX_BYTES,
+    AttentionDigestNotFoundError,
     KeepWarmIdentity,
     SqlAlchemyUserPreferencesStore,
     TerminalKeyboardConflictError,
@@ -383,6 +391,8 @@ class ServerInfoResponse(BaseModel):
     # absent on older servers, which clients read as off.
     usage_board_enabled: bool = False
     task_board_enabled: bool = False
+    task_board_native_attention_enabled: bool = False
+    attention_hub_enabled: bool = False
     worktree_status: bool = True
     # GET /v1/sessions accepts ``search_scope``; older servers ignore it.
     session_search_scope: bool = True
@@ -2633,7 +2643,9 @@ def create_app(
     from omnigent.server.agent_quota import AgentQuotaService, UsageStorageUnavailableError
     from omnigent.server.routes.agent_quota import create_agent_quota_router
     from omnigent.server.server_config import (
+        attention_hub_enabled,
         task_board_enabled,
+        task_board_native_attention_enabled,
         usage_evidence_body_limit,
         usage_evidence_retention_days,
         usage_import_body_limit,
@@ -3337,6 +3349,36 @@ def create_app(
             await auto_rotation_notices.start(app_inst)
         configure_relay_auto_rotation(conversation_store, app_inst.state)
 
+        attention_dispatcher = None
+        attention_hub = getattr(app_inst.state, "attention_hub", None)
+        attention_reminders = getattr(app_inst.state, "attention_reminders", None)
+        attention_true_state = getattr(app_inst.state, "attention_true_state", None)
+        attention_post_event = getattr(app_inst.state, "attention_post_event", None)
+        if (
+            attention_hub is not None
+            and attention_reminders is not None
+            and attention_true_state is not None
+            and attention_post_event is not None
+        ):
+            from omnigent.server.attention.dispatcher import AttentionDispatcher
+
+            dispatch_hooks = scheduled_task_dispatch or ScheduledTaskDispatchHooks()
+            attention_dispatcher = AttentionDispatcher(
+                hub=attention_hub,
+                reminders=attention_reminders,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+                inbox_item_store=inbox_item_store,
+                user_preferences_store=user_preferences_store,
+                task_board_store=getattr(app_inst.state, "task_board_store", None),
+                project_store=project_store,
+                true_state=attention_true_state,
+                post_event=attention_post_event,
+                owned_hosts=dispatch_hooks.owned_hosts,
+            )
+            app_inst.state.attention_dispatcher = attention_dispatcher
+            await attention_dispatcher.start(app_inst)
+
         session_pull_requests.install_refresher(pull_request_refresher)
         try:
             with monitor_event_loop():
@@ -3346,6 +3388,8 @@ def create_app(
             quota_line_task.cancel()
             with suppress(asyncio.CancelledError):
                 await quota_line_task
+            if attention_dispatcher is not None:
+                await attention_dispatcher.shutdown()
             if auto_rotation_notices is not None:
                 await auto_rotation_notices.shutdown()
             if usage_price_task is not None:
@@ -3569,6 +3613,7 @@ def create_app(
     app.state.user_preferences_store = user_preferences_store
     app.state.standing_approval_service = standing_approval_service
     app.state.agent_quota_service = agent_quota_service
+    app.state.inbox_item_store = inbox_item_store
     app.include_router(
         create_agent_quota_router(
             agent_quota_service,
@@ -3588,21 +3633,134 @@ def create_app(
         prefix="/v1",
     )
     app.state.host_model_catalog_cache_store = host_model_catalog_cache_store
+    if isinstance(conversation_store, SqlAlchemyConversationStore):
+        conversation_store.set_task_board_archive_hook(None)
+        conversation_store.set_post_archive_hook(None)
     if task_board_enabled(resolved_server_config):
-        from omnigent.server.routes.task_board import create_task_board_router
+        from omnigent.server.routes.task_attention import add_attention_settings_routes
+        from omnigent.server.routes.task_board import _TaskBoardRoute, create_task_board_router
         from omnigent.server.task_board.models import TaskBoardLimits
         from omnigent.stores.task_board_store import TaskBoardStore
 
+        task_board_store = TaskBoardStore(
+            conversation_store.storage_location,
+            TaskBoardLimits.from_config(resolved_server_config),
+        )
+        native_enabled = task_board_native_attention_enabled(resolved_server_config)
+        if isinstance(conversation_store, SqlAlchemyConversationStore):
+            from omnigent.server.routes._auth_helpers import get_session_owner_id
+
+            sqlalchemy_conversations = conversation_store
+
+            def owned_task_sessions(
+                session: Session, owner: str, ids: set[str]
+            ) -> dict[str, int | None]:
+                rows = sqlalchemy_conversations.task_board_session_rows(session, ids)
+                if (
+                    owner == RESERVED_USER_LOCAL
+                    or auth_provider is None
+                    or permission_store is None
+                ):
+                    return {session_id: archived_at for session_id, _, archived_at in rows}
+                owned_roots = {
+                    root
+                    for root in {root for _, root, _ in rows}
+                    if (grant := permission_store.get(owner, root)) is not None
+                    and grant.user_id == owner
+                    and grant.level >= LEVEL_OWNER
+                }
+                return {
+                    session_id: archived_at
+                    for session_id, root, archived_at in rows
+                    if root in owned_roots
+                }
+
+            def close_task_work_spans(
+                session: Session, rows: list[SqlConversation], archive_time: int | None
+            ) -> int:
+                owners: dict[str, str] = {}
+                groups: dict[tuple[str, int], set[str]] = {}
+                for row in rows:
+                    archived_at = row.archived_at if row.archived else archive_time
+                    if archived_at is None:
+                        continue
+                    root = row.root_conversation_id or row.id
+                    if root not in owners:
+                        owners[root] = (
+                            get_session_owner_id(root, permission_store) or RESERVED_USER_LOCAL
+                        )
+                    groups.setdefault((owners[root], archived_at), set()).add(row.id)
+                return sum(
+                    task_board_store.close_worked_by(owner, ids, archived_at, transaction=session)
+                    for (owner, archived_at), ids in sorted(groups.items())
+                )
+
+            task_board_store.session_lookup = owned_task_sessions
+            if native_enabled:
+                task_board_store.session_fence = sqlalchemy_conversations.fence_task_board_session
+                sqlalchemy_conversations.set_task_board_archive_hook(close_task_work_spans)
         app.include_router(
             create_task_board_router(
-                TaskBoardStore(
-                    conversation_store.storage_location,
-                    TaskBoardLimits.from_config(resolved_server_config),
-                ),
+                task_board_store,
                 auth_provider=auth_provider,
+                native_attention=native_enabled,
             ),
             prefix="/v1",
         )
+        if native_enabled:
+            app.state.task_board_store = task_board_store
+            attention_router = APIRouter(route_class=_TaskBoardRoute)
+            add_attention_settings_routes(attention_router, auth_provider)
+            attention_hub = None
+            attention_reminders = None
+            if attention_hub_enabled(resolved_server_config):
+                from omnigent.server.attention.hub import AttentionHub
+                from omnigent.server.attention.reminders import ReminderStore
+                from omnigent.server.routes.attention_schedule import (
+                    add_attention_digest_routes,
+                    add_attention_schedule_routes,
+                )
+
+                attention_hub = AttentionHub(conversation_store.storage_location)
+                attention_reminders = ReminderStore(
+                    conversation_store.storage_location, hub=attention_hub
+                )
+                app.state.attention_hub = attention_hub
+                app.state.attention_reminders = attention_reminders
+                add_attention_schedule_routes(
+                    attention_router, attention_hub, attention_reminders, auth_provider
+                )
+                add_attention_digest_routes(attention_router, auth_provider)
+
+            if isinstance(conversation_store, SqlAlchemyConversationStore):
+                _hub_reminders = attention_reminders
+
+                def _on_sessions_archived(archived_ids: list[str]) -> None:
+                    from omnigent.server.attention.conditions import (
+                        evaluate_session_archived_conditions,
+                    )
+                    from omnigent.server.attention.star import clear_archived_coordinators
+                    from omnigent.server.routes.sessions import announce_projects_changed
+
+                    clear_archived_coordinators(
+                        archived_ids,
+                        conversation_store=conversation_store,
+                        project_store=project_store,
+                        permission_store=permission_store,
+                        announce_projects_changed=announce_projects_changed,
+                    )
+                    if _hub_reminders is not None:
+                        evaluate_session_archived_conditions(
+                            archived_ids,
+                            reminders=_hub_reminders,
+                            conversation_store=conversation_store,
+                            permission_store=permission_store,
+                            inbox_item_store=inbox_item_store,
+                            user_preferences_store=user_preferences_store,
+                        )
+
+                conversation_store.set_post_archive_hook(_on_sessions_archived)
+            app.include_router(attention_router, prefix="/v1")
     app.state.mcp_gateway_backend = mcp_gateway_backend
     app.state.mcp_registry = mcp_registry
     app.state.mcp_registry_auth = auth_provider
@@ -5269,6 +5427,10 @@ def create_app(
                 "automations_enabled": automations_enabled,
                 "usage_board_enabled": agent_quota_service.usage_enabled,
                 "task_board_enabled": task_board_enabled(resolved_server_config),
+                "task_board_native_attention_enabled": task_board_native_attention_enabled(
+                    resolved_server_config
+                ),
+                "attention_hub_enabled": attention_hub_enabled(resolved_server_config),
                 "inbox_items_available": app.state.inbox_items_available(),
                 "proactive_agent_available": app.state.proactive_agent_available(),
                 "automation_trigger_poll_minutes": trigger_poll_minutes,
@@ -5487,6 +5649,8 @@ def create_app(
                 "type": "object",
                 "additionalProperties": {"type": ["string", "null"]},
             },
+            "attention_digest_upsert": {"type": "object"},
+            "attention_digest_delete": {"type": "string", "minLength": 1, "maxLength": 128},
             "usage_board_bands": {
                 "type": "object",
                 "required": ["expected", "next"],
@@ -5561,12 +5725,25 @@ def create_app(
         _check_preference_write_rate(owner)
         body = await _read_preferences_body(request, UserPreferencesEnvelope)
         assert isinstance(body, UserPreferencesEnvelope)
+        attention_actor = None
+        if "attention" in body.settings:
+            from omnigent.server.routes.task_attention import get_attention_actor
+
+            actor = await asyncio.to_thread(
+                get_attention_actor, request, owner, auth_provider, root_only=True
+            )
+            if actor.session is not None:
+                raise StarletteHTTPException(
+                    status_code=403, detail="Use the attention namespace PATCH"
+                )
+            attention_actor = actor.id
         try:
             persisted = await asyncio.to_thread(
                 store.initialize,
                 owner,
                 body.model_dump(mode="python"),
                 create_if_missing=create_if_missing,
+                attention_actor=attention_actor,
             )
         except UserPreferencesUserNotFoundError as exc:
             raise StarletteHTTPException(
@@ -5607,6 +5784,22 @@ def create_app(
             invalid_detail="Invalid preference update",
         )
         assert isinstance(body, UserPreferenceNamespacePatchRequest)
+        attention_actor = None
+        on_attention_change = None
+        if namespace == "attention":
+            from omnigent.server.routes.task_attention import (
+                get_attention_actor,
+                settings_notice,
+            )
+
+            if getattr(app.state, "task_board_store", None) is None:
+                raise StarletteHTTPException(status_code=404, detail="Attention is disabled")
+            attention_actor = await asyncio.to_thread(
+                get_attention_actor, request, owner, auth_provider, root_only=True
+            )
+            notice = settings_notice(request, owner, attention_actor)
+            if notice is not None:
+                on_attention_change = partial(notice, "personal")
 
         def write() -> dict[str, Any]:
             pools = (
@@ -5625,6 +5818,10 @@ def create_app(
                     task_board_host_aliases=body.task_board_host_aliases,
                     live_usage_pools=live_pools,
                     create_if_missing=create_if_missing,
+                    attention_actor=attention_actor.id if attention_actor else None,
+                    attention_digest_upsert=body.attention_digest_upsert,
+                    attention_digest_delete=body.attention_digest_delete,
+                    on_attention_change=on_attention_change,
                 )
 
         try:
@@ -5648,6 +5845,11 @@ def create_app(
         except UsageBoardBandsConflictError as exc:
             raise HTTPException(
                 status_code=409, detail={"code": "usage_board_bands_conflict", "bands": exc.bands}
+            ) from exc
+        except AttentionDigestNotFoundError as exc:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "not_found", "path": "id", "message": "Digest not found"},
             ) from exc
         except UserPreferencesValidationError as exc:
             raise StarletteHTTPException(status_code=422, detail=str(exc)) from exc

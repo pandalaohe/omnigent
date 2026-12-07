@@ -246,6 +246,7 @@ import {
   isFeatureEnabled,
   isSingleUserMode,
   taskBoardAvailable,
+  taskBoardNativeAttentionAvailable,
   usageBoardAvailable,
   SHARING_OFF_REASON,
 } from "@/lib/capabilities";
@@ -275,6 +276,7 @@ import { useActiveRootSessionId } from "@/hooks/useSession";
 import { ProjectIconGlyph } from "@/lib/tablerIcon";
 import { useSessionNavigationPreferences } from "@/hooks/useSessionNavigationPreferences";
 import { t as taskBoardText } from "@/pages/taskBoard/taskBoardText";
+import { TaskBoardNavBadge } from "@/pages/taskBoard/TaskAttentionGlyphs";
 import { useNewSessionTarget } from "@/hooks/useNewSessionTarget";
 import {
   newSessionRoute,
@@ -1919,6 +1921,11 @@ function SidebarImpl({
                   onClick={onNavClick}
                   componentId="sidebar.task_board"
                   testId="task-board-nav"
+                  trailing={
+                    taskBoardNativeAttentionAvailable(serverInfo) ? (
+                      <TaskBoardNavBadge isTaskBoardPage={isTaskBoardPage} />
+                    ) : undefined
+                  }
                 />
               )}
               {usageBoardOn && (

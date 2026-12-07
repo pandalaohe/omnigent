@@ -56,6 +56,7 @@ from omnigent.server.standing_approval import (
     STANDING_APPROVAL_MAX_EXCEPTIONS,
     STANDING_APPROVAL_MAX_KINDS,
 )
+from omnigent.server.task_board.settings import ProjectAttentionSettings
 from omnigent.session_default_modes import mode_values, valid_mode
 from omnigent.util.reasoning_effort import efforts_for_harness
 
@@ -110,6 +111,7 @@ class _OrchestrationPatch(BaseModel):
     model_config = ConfigDict(extra="forbid")
     child_cap: Annotated[StrictInt, Field(gt=0)] | Literal["none"] | None = None
     session_choice: Literal["off"] | _ProjectChoicePin | None = None
+    attention: ProjectAttentionSettings | None = None
     standing_approval: _ProjectStandingApprovalPatch = Field(
         default_factory=_ProjectStandingApprovalPatch,
         validation_alias=AliasChoices("standing_approval", "standing_pass"),
@@ -576,6 +578,8 @@ def create_project_settings_router(
             raise OmnigentError(
                 "Project settings changed. Read again before updating.", code=ErrorCode.CONFLICT
             )
+        if "attention" in body.orchestration.model_fields_set:
+            raise _invalid("orchestration.attention", "use the project attention route")
         next_config, named = _apply_patch(project.config, body)
         check_default_agents_not_blocked(next_config)
         warnings: list[str] = []
