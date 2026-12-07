@@ -19,6 +19,7 @@ import os
 import re
 import secrets
 import tempfile
+import threading
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
@@ -234,6 +235,23 @@ def validate_month_key(month: str) -> str:
     if not _MONTH_RE.fullmatch(month):
         raise OmnigentError(f"Invalid month format: {month!r}", code=ErrorCode.INVALID_INPUT)
     return month
+
+
+def _open_nofollow(path: Path, flags: int, mode: int = 0o600) -> int:
+    """Open *path* refusing symlinks on POSIX (``O_NOFOLLOW``)."""
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if path.is_symlink():
+        raise ColdArchiveError(f"Refusing symlink inside cold archive: {path}")
+    return os.open(str(path), flags | nofollow, mode)
+
+
+def _fsync_file(path: Path) -> None:
+    """Flush file data and metadata to disk without following symlinks."""
+    fd = _open_nofollow(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def _fsync_dir(path: Path) -> None:
@@ -592,6 +610,7 @@ class ColdArchive:
         self._session_maker = make_named_managed_session_maker(
             store.engine, query_name_prefix="omnigent.session_archive"
         )
+        self._local_io_lock = threading.RLock()
 
     @property
     def root(self) -> Path | None:
@@ -682,7 +701,7 @@ class ColdArchive:
         if _fcntl is None:
             yield
             return
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        fd = _open_nofollow(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
         try:
             _fcntl.flock(fd, _fcntl.LOCK_EX)
             try:
@@ -691,6 +710,31 @@ class ColdArchive:
                 _fcntl.flock(fd, _fcntl.LOCK_UN)
         finally:
             os.close(fd)
+
+    @contextlib.contextmanager
+    def io_lock(self) -> Iterator[None]:
+        """Serialize restore blob/DB writes against retention blob cleanup across workers."""
+        with self._local_io_lock:
+            if self._root is None or _fcntl is None:
+                yield
+                return
+            lock_path = self._root / ".io.lock"
+            if lock_path.is_symlink():
+                raise ColdArchiveError(f"Refusing symlink lock file: {lock_path}")
+            try:
+                fd = _open_nofollow(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+            except OSError:
+                # Read-only archive mount: no writer can be active on the same disk.
+                yield
+                return
+            try:
+                _fcntl.flock(fd, _fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    _fcntl.flock(fd, _fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
 
     def _free_bytes_and_writable(self, path: Path) -> tuple[int | None, bool]:
         try:
@@ -873,7 +917,11 @@ class ColdArchive:
             iso_level = "REPEATABLE READ"
 
         with self._session_maker("cold_archive_extract_tree") as session:
-            if iso_level is not None:
+            if dialect_name == "sqlite":
+                # pysqlite does not start a transaction on SELECT; begin explicitly so
+                # all 30 table reads share one consistent snapshot.
+                session.execute(text("BEGIN DEFERRED"))
+            elif iso_level is not None:
                 session.connection(execution_options={"isolation_level": iso_level})
             for table_name in PACKED_TABLE_ORDER:
                 rule = SESSION_TABLES[table_name]
@@ -1161,15 +1209,17 @@ class ColdArchive:
     def _sanitize_manifest_tail(manifest_path: Path) -> None:
         """Ensure an existing manifest ends cleanly on a newline before appending.
 
-        If a prior crash left an unterminated trailing fragment, truncate back
-        to the last newline when the fragment is not valid JSON (torn write),
-        or append a newline if the fragment is a complete JSON object.
+        Checks symlink status *before* existence so dangling symlinks cannot
+        bypass containment. If a prior crash left an unterminated trailing
+        fragment, truncate back to the last LF when invalid JSON, or append LF
+        when the fragment is a complete JSON object.
         """
-        if not manifest_path.exists():
-            return
         if manifest_path.is_symlink():
             raise ColdArchiveError(f"Refusing symlink manifest: {manifest_path}")
-        with manifest_path.open("r+b") as handle:
+        if not manifest_path.exists():
+            return
+        fd = _open_nofollow(manifest_path, os.O_RDWR)
+        with os.fdopen(fd, "r+b") as handle:
             handle.seek(0, os.SEEK_END)
             size = handle.tell()
             if size == 0:
@@ -1242,7 +1292,8 @@ class ColdArchive:
         line = (json.dumps(event, separators=(",", ":"), ensure_ascii=False) + "\n").encode(
             "utf-8"
         )
-        with manifest_path.open("ab") as handle:
+        fd = _open_nofollow(manifest_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "ab") as handle:
             handle.write(line)
             handle.flush()
             os.fsync(handle.fileno())
@@ -1301,13 +1352,19 @@ class ColdArchive:
             return []
         by_gen: dict[str, dict[str, Any]] = {}
         order: list[str] = []
-        for raw_line in manifest_path.read_text(encoding="utf-8").splitlines():
-            line = raw_line.strip()
-            if not line:
+        try:
+            rfd = _open_nofollow(manifest_path, os.O_RDONLY)
+            with os.fdopen(rfd, "rb") as handle:
+                raw_bytes = handle.read()
+        except (OSError, ColdArchiveError):
+            return []
+        for raw_line in raw_bytes.split(b"\n"):
+            stripped = raw_line.strip(b" \t\r")
+            if not stripped:
                 continue
             try:
-                ev = json.loads(line)
-            except json.JSONDecodeError:
+                ev = json.loads(stripped.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
                 _logger.warning("Skipping corrupt manifest line in %s", manifest_path)
                 continue
             if not isinstance(ev, dict):
@@ -1405,11 +1462,26 @@ class ColdArchive:
         return found
 
     def open_packed_generation(self, workspace_id: int, root_id: str) -> PackRecord | None:
-        """Return an open ``packed`` generation (neither ``deleted`` nor ``interrupted``)."""
-        for rec in self.generations(workspace_id, root_id):
-            if rec.status == "packed":
-                return rec
+        """Return an open ``packed`` generation under the publish lock."""
+        with self._publish_lock():
+            for rec in self.generations(workspace_id, root_id):
+                if rec.status == "packed":
+                    return rec
         return None
+
+    def ensure_pack_durable(self, record: PackRecord) -> None:
+        """Fsync the pack file, manifest, and directory chain before resuming deletion."""
+        if self._root is None:
+            raise ColdArchiveError("session_archive_dir is unset")
+        month_dir = self._month_dir(record.workspace_id, record.month)
+        ws_dir = self._root / f"w{record.workspace_id}"
+        manifest_path = month_dir / MANIFEST_FILENAME
+        with self._publish_lock():
+            _fsync_file(record.path)
+            _fsync_file(manifest_path)
+            _fsync_dir(month_dir)
+            _fsync_dir(ws_dir)
+            _fsync_dir(self._root)
 
     def verify_generation_checksum(self, record: PackRecord) -> bool:
         """Verify *record*'s compressed file SHA-256 against its manifest entry."""
@@ -1646,113 +1718,116 @@ class ColdArchive:
                     ]
             parsed_generations.append((rec, typed_rows, blobs))
 
-        # Write blobs referenced only by absent members supplied by each generation.
+        # Serialize blob writes + DB insert against in-flight retention blob cleanup.
         missing_blobs: set[str] = set()
         written_blobs: set[str] = set()
-        for rec, typed_rows, blobs in parsed_generations:
-            supplied_for_rec = {
-                mid
-                for mid, supplier in member_supplier.items()
-                if supplier.generation == rec.generation
-            }
-            needed_blob_keys = {
-                str(row.get("blob_key") or row.get("id"))
-                for row in typed_rows.get("files", ())
-                if (row.get("blob_key") or row.get("id"))
-                and self._row_belongs_to_restore_plan("files", row, supplied_for_rec)
-            }
-            for key in sorted(needed_blob_keys):
-                blob_bytes = blobs.get(key)
-                if blob_bytes is None:
-                    missing_blobs.add(key)
-                    continue
-                if key in written_blobs:
-                    continue
-                if self._artifact_store is not None and not self._artifact_store.exists(key):
-                    self._artifact_store.put(key, blob_bytes)
-                written_blobs.add(key)
-
-        # Insert planned absent rows across selected generations in ONE database transaction,
-        # rechecking live membership at write time so concurrent restores cannot collide.
         inserted_members: list[str] = []
         fts_rows: list[tuple[str, str, str]] = []
         skipped_live_members: list[str] = []
 
-        with (
-            workspace_scope(workspace_id),
-            self._session_maker("cold_archive_restore_tree") as session,
-        ):
-            live_now_rows = session.scalars(
-                select(SqlConversation.id).where(
-                    SqlConversation.workspace_id == workspace_id,
-                    SqlConversation.id.in_(all_packed_members),
-                )
-            ).all()
-            live_now = {normalize_root_id(sid) for sid in live_now_rows}
-            to_restore_now = {m for m in absent_members if m not in live_now}
-            if not to_restore_now:
-                raise OmnigentError(
-                    "Session tree is already restored.",
-                    code=ErrorCode.CONFLICT,
-                )
-            skipped_live_members = sorted(live_now)
-
-            for rec, typed_rows, _blobs in parsed_generations:
-                supplied_now = {
+        with self.io_lock():
+            for rec, typed_rows, blobs in parsed_generations:
+                supplied_for_rec = {
                     mid
-                    for mid in to_restore_now
-                    if member_supplier.get(mid) is not None
-                    and member_supplier[mid].generation == rec.generation
+                    for mid, supplier in member_supplier.items()
+                    if supplier.generation == rec.generation
                 }
-                if not supplied_now:
-                    continue
-                for table_name in PACKED_TABLE_ORDER:
-                    rows_list = typed_rows.get(table_name)
-                    if not rows_list:
+                needed_blob_keys = {
+                    str(row.get("blob_key") or row.get("id"))
+                    for row in typed_rows.get("files", ())
+                    if (row.get("blob_key") or row.get("id"))
+                    and self._row_belongs_to_restore_plan("files", row, supplied_for_rec)
+                }
+                for key in sorted(needed_blob_keys):
+                    blob_bytes = blobs.get(key)
+                    if blob_bytes is None:
+                        missing_blobs.add(key)
                         continue
-                    table = table_for_name(table_name)
-                    pk_cols = list(table.primary_key.columns)
-                    for row_dict in rows_list:
-                        if not self._row_belongs_to_restore_plan(
-                            table_name, row_dict, supplied_now
-                        ):
+                    if key in written_blobs:
+                        continue
+                    if self._artifact_store is not None and not self._artifact_store.exists(key):
+                        self._artifact_store.put(key, blob_bytes)
+                    written_blobs.add(key)
+
+            # Insert planned absent rows across selected generations in ONE database transaction,
+            # rechecking live membership at write time so concurrent restores cannot collide.
+            with (
+                workspace_scope(workspace_id),
+                self._session_maker("cold_archive_restore_tree") as session,
+            ):
+                live_now_rows = session.scalars(
+                    select(SqlConversation.id).where(
+                        SqlConversation.workspace_id == workspace_id,
+                        SqlConversation.id.in_(all_packed_members),
+                    )
+                ).all()
+                live_now = {normalize_root_id(sid) for sid in live_now_rows}
+                to_restore_now = {m for m in absent_members if m not in live_now}
+                if not to_restore_now:
+                    raise OmnigentError(
+                        "Session tree is already restored.",
+                        code=ErrorCode.CONFLICT,
+                    )
+                skipped_live_members = sorted(live_now)
+
+                for rec, typed_rows, _blobs in parsed_generations:
+                    supplied_now = {
+                        mid
+                        for mid in to_restore_now
+                        if member_supplier.get(mid) is not None
+                        and member_supplier[mid].generation == rec.generation
+                    }
+                    if not supplied_now:
+                        continue
+                    for table_name in PACKED_TABLE_ORDER:
+                        rows_list = typed_rows.get(table_name)
+                        if not rows_list:
                             continue
-                        row_to_insert = dict(row_dict)
-                        # Enforce caller workspace scope on every restored row.
-                        if "workspace_id" in table.c:
-                            row_to_insert["workspace_id"] = workspace_id
-                        pk_clause = and_(*(col == row_to_insert[col.name] for col in pk_cols))
-                        exists = session.execute(
-                            select(pk_cols[0]).where(pk_clause).limit(1)
-                        ).first()
-                        if exists is not None:
-                            continue
-                        if table_name == "conversations":
-                            sid = normalize_root_id(str(row_to_insert["id"]))
-                            row_to_insert["deletion_claim_token"] = None
-                            row_to_insert["deletion_claimed_at"] = None
-                            row_to_insert["archive_close_claim_token"] = None
-                            row_to_insert["archive_close_claimed_at"] = None
-                            if sid == norm_root:
-                                row_to_insert["archived"] = False
-                                row_to_insert["archived_at"] = None
-                                row_to_insert["archive_revision"] = (
-                                    int(row_to_insert.get("archive_revision") or 0) + 1
-                                )
-                            inserted_members.append(sid)
-                        session.execute(insert(table).values(row_to_insert))
-                        if table_name == "conversation_items":
-                            search_text = row_to_insert.get("search_text")
-                            if isinstance(search_text, str) and search_text:
-                                fts_rows.append(
-                                    (
-                                        normalize_root_id(str(row_to_insert["id"])),
-                                        normalize_root_id(str(row_to_insert["conversation_id"])),
-                                        search_text,
+                        table = table_for_name(table_name)
+                        pk_cols = list(table.primary_key.columns)
+                        for row_dict in rows_list:
+                            if not self._row_belongs_to_restore_plan(
+                                table_name, row_dict, supplied_now
+                            ):
+                                continue
+                            row_to_insert = dict(row_dict)
+                            # Enforce caller workspace scope on every restored row.
+                            if "workspace_id" in table.c:
+                                row_to_insert["workspace_id"] = workspace_id
+                            pk_clause = and_(*(col == row_to_insert[col.name] for col in pk_cols))
+                            exists = session.execute(
+                                select(pk_cols[0]).where(pk_clause).limit(1)
+                            ).first()
+                            if exists is not None:
+                                continue
+                            if table_name == "conversations":
+                                sid = normalize_root_id(str(row_to_insert["id"]))
+                                row_to_insert["deletion_claim_token"] = None
+                                row_to_insert["deletion_claimed_at"] = None
+                                row_to_insert["archive_close_claim_token"] = None
+                                row_to_insert["archive_close_claimed_at"] = None
+                                if sid == norm_root:
+                                    row_to_insert["archived"] = False
+                                    row_to_insert["archived_at"] = None
+                                    row_to_insert["archive_revision"] = (
+                                        int(row_to_insert.get("archive_revision") or 0) + 1
                                     )
-                                )
-            if fts_rows:
-                insert_fts_bulk(session, fts_rows)
+                                inserted_members.append(sid)
+                            session.execute(insert(table).values(row_to_insert))
+                            if table_name == "conversation_items":
+                                search_text = row_to_insert.get("search_text")
+                                if isinstance(search_text, str) and search_text:
+                                    fts_rows.append(
+                                        (
+                                            normalize_root_id(str(row_to_insert["id"])),
+                                            normalize_root_id(
+                                                str(row_to_insert["conversation_id"])
+                                            ),
+                                            search_text,
+                                        )
+                                    )
+                if fts_rows:
+                    insert_fts_bulk(session, fts_rows)
 
         used_gens = [rec.generation for rec, _, _ in parsed_generations]
         latest_record = selected_gens[0]

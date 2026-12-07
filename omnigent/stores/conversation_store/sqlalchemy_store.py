@@ -13548,12 +13548,12 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         from omnigent.server.scheduled.schedule import continued_sandbox_host_id
 
-        def subtree_ids_in(session: Session) -> list[str]:
+        def subtree_ids_in(session: Session, start_id: str = conversation_id) -> list[str]:
             cte = (
                 select(SqlConversation.id)
                 .where(
                     SqlConversation.workspace_id == current_workspace_id(),
-                    SqlConversation.id == conversation_id,
+                    SqlConversation.id == start_id,
                 )
                 .cte(name="subtree", recursive=True)
             )
@@ -13596,14 +13596,18 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         def delete_ap(ap_sess: Session) -> tuple[list[str], dict[str, str], bool] | None:
             workspace_id = current_workspace_id()
+            verified_counts: dict[str, int] | None = None
             if retention_guard is not None:
                 from omnigent.server.session_archive_tables import (
                     RetentionGuardError,
-                    delete_conversation_base_rows,
-                    delete_omnigent_base_rows,
+                    table_for_name,
                     verify_session_rows_against_guard,
                 )
 
+                retention_guard.deleted_blob_keys.clear()
+                expected_remaining = {
+                    uuid_to_bytes(sid).hex() for sid in retention_guard.remaining_member_ids
+                }
                 lock_ids = sorted(set(retention_guard.remaining_member_ids))
                 locked_stmt = (
                     select(SqlConversation)
@@ -13621,7 +13625,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                 norm_target = uuid_to_bytes(conversation_id).hex()
                 if norm_target not in locked_rows:
                     return None
-                if set(locked_rows.keys()) != {uuid_to_bytes(sid).hex() for sid in lock_ids}:
+                if set(locked_rows.keys()) != expected_remaining:
+                    raise RetentionGuardError("membership_changed")
+
+                # Re-traverse the entire tree from the archive root under the conversation
+                # locks so any newly attached sibling anywhere in the tree aborts deletion.
+                live_root_subtree = subtree_ids_in(ap_sess, start_id=retention_guard.root_id)
+                if {uuid_to_bytes(s).hex() for s in live_root_subtree} != expected_remaining:
                     raise RetentionGuardError("membership_changed")
 
                 norm_root = uuid_to_bytes(retention_guard.root_id).hex()
@@ -13654,8 +13664,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                 ):
                     raise RetentionGuardError("membership_changed")
 
-                # Verify owned & shared rows matching conversation_id under row locks.
-                verify_session_rows_against_guard(
+                # Verify owned & shared rows matching conversation_id under row locks and
+                # capture exact row counts so subsequent DELETEs catch phantom inserts.
+                verified_counts = verify_session_rows_against_guard(
                     ap_sess,
                     workspace_id,
                     conversation_id,
@@ -13711,20 +13722,50 @@ class SqlAlchemyConversationStore(ConversationStore):
             }
             delete_fts_by_conversation_ids(ap_sess, list(subtree_ids))
             from omnigent.server.session_archive_tables import (
+                RetentionGuardError,
                 delete_conversation_base_rows,
                 delete_omnigent_base_rows,
+                table_for_name,
             )
 
+            allowed_hashes = (
+                retention_guard.packed_row_hashes if retention_guard is not None else None
+            )
             delete_conversation_base_rows(
                 ap_sess,
                 workspace_id,
                 subtree_ids,
                 root_conversation_id=conversation_id,
+                expected_owned_counts=verified_counts,
+                allowed_row_hashes=allowed_hashes,
             )
             cleaned_omnigent_atomically = False
-            if retention_guard is not None:
-                # Single-DB guarded delete removes owned/shared Omnigent rows and journals
-                # in the same transaction as the guard checks and conversation removal.
+            if retention_guard is not None and verified_counts is not None:
+                # Capture host_ids BEFORE deleting omnigent_conversation_metadata so
+                # scheduled-task retained-sandbox markers and unused host cleanup run intact.
+                ap_host_ids = ap_sess.scalars(
+                    select(SqlConversationMetadata.host_id)
+                    .where(
+                        SqlConversationMetadata.workspace_id == workspace_id,
+                        SqlConversationMetadata.id.in_(subtree_ids),
+                        SqlConversationMetadata.host_id.is_not(None),
+                    )
+                    .distinct()
+                ).all()
+                ap_hosts = []
+                if ap_host_ids:
+                    hosts_stmt = (
+                        select(SqlHost)
+                        .where(
+                            SqlHost.workspace_id == workspace_id,
+                            SqlHost.host_id.in_(ap_host_ids),
+                        )
+                        .order_by(SqlHost.host_id)
+                    )
+                    if self._engine.dialect.name != "sqlite":
+                        hosts_stmt = hosts_stmt.with_for_update()
+                    ap_hosts = list(ap_sess.scalars(hosts_stmt).all())
+
                 def _live_in_same_tx(candidates: set[str]) -> set[str]:
                     if not candidates:
                         return set()
@@ -13743,10 +13784,89 @@ class SqlAlchemyConversationStore(ConversationStore):
                     _live_in_same_tx,
                     root_conversation_id=conversation_id,
                     preserve_host_binding=preserve_host_binding,
+                    expected_owned_counts=verified_counts,
+                    allowed_row_hashes=allowed_hashes,
                 )
-                delete_journal_heads(ap_sess, subtree_ids)
-                while delete_journal_entries_batch(ap_sess, subtree_ids) == JOURNAL_DELETE_BATCH:
-                    pass
+
+                # Delete verified file rows inside the same transaction so no file row can
+                # slip in post-verification or race a concurrent restore.
+                file_blob_rows = ap_sess.execute(
+                    select(SqlFile.id, SqlFile.blob_key).where(
+                        SqlFile.workspace_id == workspace_id,
+                        SqlFile.session_id.in_(subtree_ids),
+                    )
+                ).all()
+                retention_guard.deleted_blob_keys.update(
+                    str(blob_key or file_id) for file_id, blob_key in file_blob_rows
+                )
+                file_del_res = cast(
+                    _RowCountResult,
+                    ap_sess.execute(
+                        delete(SqlFile).where(
+                            SqlFile.workspace_id == workspace_id,
+                            SqlFile.session_id.in_(subtree_ids),
+                        )
+                    ),
+                )
+                if (file_del_res.rowcount or 0) != verified_counts.get("files", 0):
+                    raise RetentionGuardError(
+                        "content_changed",
+                        "Phantom file row detected during guarded deletion",
+                    )
+
+                head_table = table_for_name("session_journal_heads")
+                head_del_res = cast(
+                    _RowCountResult,
+                    ap_sess.execute(
+                        delete(head_table).where(
+                            head_table.c["workspace_id"] == workspace_id,
+                            head_table.c["conversation_id"].in_(subtree_ids),
+                        )
+                    ),
+                )
+                if (head_del_res.rowcount or 0) != verified_counts.get("session_journal_heads", 0):
+                    raise RetentionGuardError(
+                        "content_changed",
+                        "Phantom journal head detected during guarded deletion",
+                    )
+
+                deleted_entries = 0
+                while True:
+                    batch_deleted = delete_journal_entries_batch(ap_sess, subtree_ids)
+                    deleted_entries += batch_deleted
+                    if batch_deleted < JOURNAL_DELETE_BATCH:
+                        break
+                if deleted_entries != verified_counts.get("session_journal_entries", 0):
+                    raise RetentionGuardError(
+                        "content_changed",
+                        "Phantom journal entry detected during guarded deletion",
+                    )
+
+                for host in ap_hosts:
+                    task_id = retained_tasks.get(host.host_id)
+                    if task_id is not None:
+                        key = (
+                            workspace_id,
+                            "__host_lifecycle__",
+                            "retained_sandbox:" + host.host_id,
+                        )
+                        marker = ap_sess.get(SqlPreference, key, with_for_update=True)
+                        if marker is None:
+                            ap_sess.add(
+                                SqlPreference(
+                                    workspace_id=key[0],
+                                    user_id=key[1],
+                                    key=key[2],
+                                    value=task_id,
+                                )
+                            )
+                        else:
+                            marker.value = task_id
+                if ap_hosts:
+                    ap_sess.flush()
+                    for host in ap_hosts:
+                        delete_unused_host_in_session(ap_sess, host)
+
                 cleaned_omnigent_atomically = True
             return subtree_ids, retained_tasks, cleaned_omnigent_atomically
 
@@ -13837,13 +13957,13 @@ class SqlAlchemyConversationStore(ConversationStore):
             for host in hosts:
                 delete_unused_host_in_session(session, host)
 
-        for batch_ids in batched(subtree_ids, _DELETE_METADATA_BATCH_SIZE):
-            run_write_transaction(
-                self._session_immediate,
-                "delete_conversation_metadata",
-                lambda session, batch=batch_ids: delete_metadata(session, batch),
-            )
         if not cleaned_omnigent_atomically:
+            for batch_ids in batched(subtree_ids, _DELETE_METADATA_BATCH_SIZE):
+                run_write_transaction(
+                    self._session_immediate,
+                    "delete_conversation_metadata",
+                    lambda session, batch=batch_ids: delete_metadata(session, batch),
+                )
             self._delete_session_journals(subtree_ids)
 
         return True

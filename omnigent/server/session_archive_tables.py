@@ -11,7 +11,8 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from contextlib import AbstractContextManager
+from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
 from sqlalchemy import ColumnElement, Table, and_, delete, or_, select
@@ -66,6 +67,8 @@ class RetentionDeleteGuard:
     cutoff: int
     expected_owned_digest: str
     packed_row_hashes: frozenset[str]
+    deleted_blob_keys: set[str] = field(default_factory=set)
+    io_lock_factory: Callable[[], AbstractContextManager[None]] | None = None
 
 
 @dataclass(frozen=True)
@@ -394,17 +397,28 @@ def _delete_shared_table_rows(
     live_session_lookup: Callable[[set[str]], set[str]],
     *,
     extra_predicate: ColumnElement[bool] | None = None,
+    allowed_row_hashes: frozenset[str] | None = None,
 ) -> int:
     """Delete rows from a ``shared`` table only when every referenced session is gone."""
     pk_cols = list(table.primary_key.columns)
-    selector_cols = [table.c[col] for col in rule.selectors]
-    query_cols = list(dict.fromkeys([*pk_cols, *selector_cols]))
     predicate = table_match_predicate(table, rule, workspace_id, session_ids)
     if extra_predicate is not None:
         predicate = and_(predicate, extra_predicate)
-    rows = session.execute(select(*query_cols).where(predicate)).mappings().all()
+    if allowed_row_hashes is not None:
+        rows = session.execute(select(table).where(predicate)).mappings().all()
+    else:
+        selector_cols = [table.c[col] for col in rule.selectors]
+        query_cols = list(dict.fromkeys([*pk_cols, *selector_cols]))
+        rows = session.execute(select(*query_cols).where(predicate)).mappings().all()
     if not rows:
         return 0
+    if allowed_row_hashes is not None:
+        for row in rows:
+            if canonical_row_hash(table.name, dict(row)) not in allowed_row_hashes:
+                raise RetentionGuardError(
+                    "content_changed",
+                    f"Shared row in {table.name} changed before deletion",
+                )
     referenced: set[str] = set()
     for row in rows:
         for col in rule.selectors:
@@ -501,9 +515,14 @@ def verify_session_rows_against_guard(
     guard: RetentionDeleteGuard,
     *,
     lock_rows: bool,
-) -> None:
-    """Verify every packed table row for *session_id* matches *guard* inside a transaction."""
+) -> dict[str, int]:
+    """Verify every packed table row for *session_id* matches *guard* inside a transaction.
+
+    Returns exact verified row counts per table so subsequent ``DELETE``
+    statements can reject any phantom row inserted between scan and delete.
+    """
     live_single_hashes: list[str] = []
+    verified_counts: dict[str, int] = {}
     for table_name in PACKED_TABLE_ORDER:
         rule = SESSION_TABLES[table_name]
         table = table_for_name(table_name)
@@ -511,6 +530,7 @@ def verify_session_rows_against_guard(
         if lock_rows:
             stmt = stmt.with_for_update()
         rows = session.execute(stmt).mappings().all()
+        verified_counts[table_name] = len(rows)
         is_single = len(rule.selectors) == 1
         for row in rows:
             row_hash = canonical_row_hash(table_name, dict(row))
@@ -527,6 +547,7 @@ def verify_session_rows_against_guard(
             "content_changed",
             f"Owned rows for session {session_id} changed after packing",
         )
+    return verified_counts
 
 
 def delete_conversation_base_rows(
@@ -535,12 +556,16 @@ def delete_conversation_base_rows(
     subtree_ids: Sequence[str],
     *,
     root_conversation_id: str | None = None,
+    expected_owned_counts: Mapping[str, int] | None = None,
+    allowed_row_hashes: frozenset[str] | None = None,
 ) -> None:
     """Delete every ``ConversationBase`` row owned by *subtree_ids* per :data:`SESSION_TABLES`.
 
     Deletes ``conversations`` before ``shared`` tables (including settled
     ``subtree_cancel_targets``) so shared-row liveness checks see only
     surviving sessions as live while active cancel operations stay untouched.
+    When *expected_owned_counts* is provided, every owned-table ``DELETE``
+    asserts its exact rowcount so phantom inserts roll back the transaction.
     """
     if not subtree_ids:
         return
@@ -555,6 +580,13 @@ def delete_conversation_base_rows(
         .mappings()
         .all()
     )
+    if allowed_row_hashes is not None:
+        for row in candidate_targets:
+            if canonical_row_hash("subtree_cancel_targets", dict(row)) not in allowed_row_hashes:
+                raise RetentionGuardError(
+                    "content_changed",
+                    "Shared row in subtree_cancel_targets changed before deletion",
+                )
     settled_ops = ap_sess.execute(
         select(SqlSubtreeCancelOp.root_id, SqlSubtreeCancelOp.root_generation).where(
             SqlSubtreeCancelOp.workspace_id == workspace_id,
@@ -583,32 +615,60 @@ def delete_conversation_base_rows(
         if name == "conversations" or rule.skip_active_cancel:
             continue
         table = table_for_name(name)
-        ap_sess.execute(
-            delete(table).where(table_match_predicate(table, rule, workspace_id, subtree_ids))
+        res = cast(
+            Any,
+            ap_sess.execute(
+                delete(table).where(table_match_predicate(table, rule, workspace_id, subtree_ids))
+            ),
         )
+        if expected_owned_counts is not None:
+            actual = res.rowcount or 0
+            expected = expected_owned_counts.get(name, 0)
+            if actual != expected:
+                raise RetentionGuardError(
+                    "content_changed",
+                    f"Phantom write detected in {name} during deletion ({actual} != {expected})",
+                )
 
     # Delete the conversation rows themselves so shared-table live checks see them gone.
     conv_table = table_for_name("conversations")
+    deleted_convs = 0
     if root_conversation_id is not None:
-        ap_sess.execute(
-            delete(conv_table).where(
-                conv_table.c["workspace_id"] == workspace_id,
-                conv_table.c["id"].in_(subtree_ids),
-                conv_table.c["id"] != root_conversation_id,
-            )
+        other_res = cast(
+            Any,
+            ap_sess.execute(
+                delete(conv_table).where(
+                    conv_table.c["workspace_id"] == workspace_id,
+                    conv_table.c["id"].in_(subtree_ids),
+                    conv_table.c["id"] != root_conversation_id,
+                )
+            ),
         )
+        deleted_convs += other_res.rowcount or 0
         root_row = ap_sess.get(SqlConversation, (workspace_id, root_conversation_id))
         if root_row is not None:
             ap_sess.delete(root_row)
+            deleted_convs += 1
         ap_sess.flush()
     else:
-        ap_sess.execute(
-            delete(conv_table).where(
-                conv_table.c["workspace_id"] == workspace_id,
-                conv_table.c["id"].in_(subtree_ids),
-            )
+        all_res = cast(
+            Any,
+            ap_sess.execute(
+                delete(conv_table).where(
+                    conv_table.c["workspace_id"] == workspace_id,
+                    conv_table.c["id"].in_(subtree_ids),
+                )
+            ),
         )
+        deleted_convs += all_res.rowcount or 0
         ap_sess.flush()
+    if expected_owned_counts is not None:
+        expected_convs = expected_owned_counts.get("conversations", 0)
+        if deleted_convs != expected_convs:
+            raise RetentionGuardError(
+                "content_changed",
+                f"Conversation count changed ({deleted_convs} != {expected_convs})",
+            )
 
     def _live_in_ap(candidates: set[str]) -> set[str]:
         if not candidates:
@@ -683,7 +743,15 @@ def delete_conversation_base_rows(
         if rule.skip_active_cancel:
             continue
         table = table_for_name(name)
-        _delete_shared_table_rows(ap_sess, table, rule, workspace_id, subtree_ids, _live_in_ap)
+        _delete_shared_table_rows(
+            ap_sess,
+            table,
+            rule,
+            workspace_id,
+            subtree_ids,
+            _live_in_ap,
+            allowed_row_hashes=allowed_row_hashes,
+        )
 
 
 def delete_omnigent_base_rows(
@@ -694,12 +762,15 @@ def delete_omnigent_base_rows(
     *,
     root_conversation_id: str | None = None,
     preserve_host_binding: str | None = None,
+    expected_owned_counts: Mapping[str, int] | None = None,
+    allowed_row_hashes: frozenset[str] | None = None,
 ) -> None:
     """Delete every ``OmnigentBase`` row owned by *batch_ids* per :data:`SESSION_TABLES`.
 
     ``files`` and ``session_journal_*`` keep their dedicated batched/blob cleanup
     paths; ``omnigent_conversation_metadata`` preserves *preserve_host_binding*
-    when requested.
+    when requested. When *expected_owned_counts* is supplied, every owned-table
+    ``DELETE`` checks its rowcount so phantom inserts roll back the transaction.
     """
     if not batch_ids:
         return
@@ -721,12 +792,39 @@ def delete_omnigent_base_rows(
                         table.c["host_id"] != preserve_host_binding,
                     )
                 )
-            meta_sess.execute(stmt)
+            res = cast(Any, meta_sess.execute(stmt))
+            if expected_owned_counts is not None and preserve_host_binding is None:
+                actual = res.rowcount or 0
+                expected = expected_owned_counts.get(name, 0)
+                if actual != expected:
+                    raise RetentionGuardError(
+                        "content_changed",
+                        f"Phantom write in {name} ({actual} != {expected})",
+                    )
         elif rule.disposition == "owned":
-            meta_sess.execute(
-                delete(table).where(table_match_predicate(table, rule, workspace_id, batch_ids))
+            res = cast(
+                Any,
+                meta_sess.execute(
+                    delete(table).where(
+                        table_match_predicate(table, rule, workspace_id, batch_ids)
+                    )
+                ),
             )
+            if expected_owned_counts is not None:
+                actual = res.rowcount or 0
+                expected = expected_owned_counts.get(name, 0)
+                if actual != expected:
+                    raise RetentionGuardError(
+                        "content_changed",
+                        f"Phantom write in {name} ({actual} != {expected})",
+                    )
         else:
             _delete_shared_table_rows(
-                meta_sess, table, rule, workspace_id, batch_ids, live_session_lookup
+                meta_sess,
+                table,
+                rule,
+                workspace_id,
+                batch_ids,
+                live_session_lookup,
+                allowed_row_hashes=allowed_row_hashes,
             )

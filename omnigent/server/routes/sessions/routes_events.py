@@ -8031,7 +8031,38 @@ def register_events_routes(
             for deleted_id in (session_id, *owners):
                 forget_live_status(deleted_id)
             if file_store is not None and artifact_store is not None:
-                await _delete_session_tree_files(file_store, artifact_store, session_id, owners)
+                if retention_guard is not None:
+                    # File rows were already removed atomically inside delete_conversation;
+                    # serialize orphan blob cleanup with ColdArchive.restore_tree.
+                    blob_keys = sorted(retention_guard.deleted_blob_keys)
+                    lock_factory = retention_guard.io_lock_factory
+                    if blob_keys:
+
+                        def _cleanup_orphaned_blobs() -> None:
+                            ctx = (
+                                lock_factory()
+                                if lock_factory is not None
+                                else contextlib.nullcontext()
+                            )
+                            with ctx:
+                                for blob_key in blob_keys:
+                                    try:
+                                        if not file_store.is_blob_key_orphaned(blob_key):
+                                            continue
+                                        artifact_store.delete(blob_key)
+                                    except Exception as exc:
+                                        _logger.warning(
+                                            "Failed to clean cold-archived blob %s for %s: %s",
+                                            blob_key,
+                                            session_id,
+                                            type(exc).__name__,
+                                        )
+
+                        await asyncio.to_thread(_cleanup_orphaned_blobs)
+                else:
+                    await _delete_session_tree_files(
+                        file_store, artifact_store, session_id, owners
+                    )
             # The session is gone, so is its launch-progress state. Failed
             # launches are retained in the cache for reload visibility while
             # the session exists; without this eviction every deleted

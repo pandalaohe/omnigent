@@ -381,6 +381,7 @@ class SessionRetention:
                     # failure under max_trees=1 never spills over onto another tree.
                     trees_handled += 1
                     deleted_ids, interrupted_reason = await self._delete_packed_tree(
+                        archive,
                         root_id,
                         archived_at,
                         cutoff,
@@ -491,6 +492,7 @@ class SessionRetention:
                 )
                 return None, [], [], False
             already_deleted = [m for m in open_gen.member_ids if m not in live_norm_set]
+            await asyncio.to_thread(archive.ensure_pack_durable, open_gen)
             digests, row_hashes = await asyncio.to_thread(archive.load_pack_digests, open_gen)
             hydrated = replace(
                 open_gen,
@@ -510,6 +512,7 @@ class SessionRetention:
 
     async def _delete_packed_tree(
         self,
+        archive: ColdArchive,
         root_id: str,
         archived_at: int,
         cutoff: int,
@@ -547,6 +550,7 @@ class SessionRetention:
                 cutoff=cutoff,
                 expected_owned_digest=record.member_owned_digests.get(norm_sid, ""),
                 packed_row_hashes=record.packed_row_hashes,
+                io_lock_factory=archive.io_lock,
             )
             try:
                 delete_fn: Any = self._delete_session

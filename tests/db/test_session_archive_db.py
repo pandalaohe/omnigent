@@ -236,11 +236,29 @@ async def test_db_archive_identity_pack_delete_shared_and_restore(
     assert record.table_counts["session_successions"] == 1
     assert record.blob_count == 1
 
-    # Delete subtree via conversation_store (plus file rows + blob)
-    assert await store.delete_conversation(child.id)
-    assert await store.delete_conversation(root.id)
-    files.delete_session_files_batch(root.id, limit=100)
-    artifacts.delete(blob_key)
+    # Delete subtree via guarded conversation_store path (atomically cleans files rows too)
+    from omnigent.server.session_archive_tables import RetentionDeleteGuard
+
+    cutoff = _utc(2026, 10, 1)
+    for remaining in ([child.id, root.id], [root.id]):
+        target_id = remaining[0]
+        norm_target = normalize_root_id(target_id)
+        guard = RetentionDeleteGuard(
+            root_id=root.id,
+            expected_subtree_ids=frozenset({norm_target}),
+            remaining_member_ids=tuple(remaining),
+            expected_fences=dict(record.member_fences),
+            expected_archived_at=ts,
+            cutoff=cutoff,
+            expected_owned_digest=record.member_owned_digests[norm_target],
+            packed_row_hashes=record.packed_row_hashes,
+            io_lock_factory=archive.io_lock,
+        )
+        assert await store.delete_conversation(target_id, retention_guard=guard)
+        for bkey in guard.deleted_blob_keys:
+            if files.is_blob_key_orphaned(bkey):
+                artifacts.delete(bkey)
+    assert not artifacts.exists(blob_key)
     archive.append_event(
         record,
         "deleted",

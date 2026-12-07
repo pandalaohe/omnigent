@@ -1353,3 +1353,351 @@ async def test_mounted_http_auth_workspace_isolation_and_malformed_inputs(
             assert ws7_months.json()["trees"] == []
             ws7_restore = await admin.post("/v1/session-archive/restore", json={"root_id": root})
             assert ws7_restore.status_code == 404
+
+
+# ── Post-Round-2 hardening proofs ─────────────────────────────────────────
+
+
+async def test_new_sibling_on_root_aborts_leaf_deletion_inside_transaction(
+    env: SimpleNamespace,
+) -> None:
+    env.archive.initialize()
+    root, child = _make_tree(
+        env,
+        title="Sibling guard tree",
+        activity_ts=_utc(2026, 9, 10),
+        archived_ts=_utc(2026, 9, 11),
+    )
+    orig_delete = env.app.state.delete_session_authorized
+    added_sibling = False
+
+    async def attach_sibling_before_leaf_delete(session_id: str, **kwargs: object) -> object:
+        nonlocal added_sibling
+        if session_id == child and not added_sibling:
+            added_sibling = True
+            sib = env.store.create_conversation(
+                parent_conversation_id=root, title="New live sibling"
+            )
+            _age(env, sib.id, archived=False, updated_at=_utc(2026, 12, 7))
+        return await orig_delete(session_id, **kwargs)
+
+    env.job._delete_session = attach_sibling_before_leaf_delete
+    summary = await env.job.sweep_once(now=_utc(2026, 12, 7))
+    assert summary.trees_deleted == 0
+    assert summary.sessions_deleted == 0
+    assert env.store.get_conversation(child) is not None
+    assert env.store.get_conversation(root) is not None
+
+
+async def test_phantom_comment_insert_after_verify_rolls_back_guarded_delete(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server import session_archive_tables
+
+    env.archive.initialize()
+    root, child = _make_tree(
+        env,
+        title="Phantom comment rollback",
+        activity_ts=_utc(2026, 9, 10),
+        archived_ts=_utc(2026, 9, 11),
+    )
+    orig_verify = session_archive_tables.verify_session_rows_against_guard
+    injected = False
+
+    def _verify_then_phantom_insert(
+        session: object, workspace_id: int, session_id: str, guard: object, *, lock_rows: bool
+    ) -> dict[str, int]:
+        nonlocal injected
+        counts = orig_verify(
+            session,  # type: ignore[arg-type]
+            workspace_id,
+            session_id,
+            guard,  # type: ignore[arg-type]
+            lock_rows=lock_rows,
+        )
+        if not injected and normalize_root_id(session_id) == normalize_root_id(child):
+            injected = True
+            # Simulate a phantom row becoming visible between scan and DELETE.
+            session.execute(  # type: ignore[attr-defined]
+                insert(SqlComment).values(
+                    workspace_id=workspace_id,
+                    conversation_id=session_id,
+                    id="f9" * 16,
+                    path="/opt/work/omnigent/fork/wt/phantom.py",
+                    start_index=1,
+                    end_index=2,
+                    body="phantom comment",
+                    status=1,
+                    created_at=_utc(2026, 9, 10),
+                    updated_at=_utc(2026, 9, 10),
+                )
+            )
+        return counts
+
+    monkeypatch.setattr(
+        session_archive_tables, "verify_session_rows_against_guard", _verify_then_phantom_insert
+    )
+    summary = await env.job.sweep_once(now=_utc(2026, 12, 7))
+    assert summary.trees_deleted == 0
+    assert summary.sessions_deleted == 0
+    # Transaction rolled back: both child and root survive!
+    assert env.store.get_conversation(child) is not None
+    assert env.store.get_conversation(root) is not None
+
+
+async def test_restore_racing_blob_cleanup_preserves_restored_attachment(
+    env: SimpleNamespace,
+) -> None:
+    from omnigent.server.session_archive_tables import RetentionDeleteGuard
+
+    env.archive.initialize()
+    root, child = _make_tree(
+        env,
+        title="Blob race safety",
+        activity_ts=_utc(2026, 9, 10),
+        archived_ts=_utc(2026, 9, 11),
+    )
+    f_row = env.files.create(
+        session_id=child,
+        filename="keep.bin",
+        bytes=4,
+        content_type="application/octet-stream",
+    )
+    blob_key = f_row.blob_key or f_row.id
+    env.artifacts.put(blob_key, b"KEEP")
+
+    rows = env.archive.extract_tree_rows(0, root, [child, root])
+    record = env.archive.write_pack(0, rows, packed_at=_utc(2026, 12, 7))
+    norm_child = normalize_root_id(child)
+    guard = RetentionDeleteGuard(
+        root_id=root,
+        expected_subtree_ids=frozenset({norm_child}),
+        remaining_member_ids=(child, root),
+        expected_fences=dict(record.member_fences),
+        expected_archived_at=_utc(2026, 9, 11),
+        cutoff=month_cutoff_epoch(2, now=_utc(2026, 12, 7)),
+        expected_owned_digest=record.member_owned_digests[norm_child],
+        packed_row_hashes=record.packed_row_hashes,
+        io_lock_factory=env.archive.io_lock,
+    )
+    # Guarded delete removes child AND its SqlFile row atomically inside one DB transaction.
+    assert await env.store.delete_conversation(child, retention_guard=guard)
+    assert blob_key in guard.deleted_blob_keys
+    assert env.files.is_blob_key_orphaned(blob_key)
+
+    # Restore slips in before post-delete blob cleanup runs.
+    restored = env.archive.restore_tree(0, root)
+    assert restored.inserted == [norm_child]
+    # Because restore recreated the SqlFile row, orphan check now protects the blob!
+    assert not env.files.is_blob_key_orphaned(blob_key)
+    assert env.artifacts.get(blob_key) == b"KEEP"
+
+
+async def test_resume_requires_durable_fsync_before_deleting(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env.archive.initialize()
+    root, child = _make_tree(
+        env,
+        title="Resume durability gate",
+        activity_ts=_utc(2026, 9, 10),
+        archived_ts=_utc(2026, 9, 11),
+    )
+    rows = env.archive.extract_tree_rows(0, root, [child, root])
+    env.archive.write_pack(0, rows, packed_at=_utc(2026, 12, 7))
+
+    def _fail_fsync(_path: Path) -> None:
+        raise OSError(errno.EIO, "Simulated resume fsync failure")
+
+    monkeypatch.setattr("omnigent.server.session_archive._fsync_file", _fail_fsync)
+    summary = await env.job.sweep_once(now=_utc(2026, 12, 7))
+    assert summary.errors == 1
+    assert summary.trees_deleted == 0
+    assert env.store.get_conversation(child) is not None
+    assert env.store.get_conversation(root) is not None
+
+
+async def test_manifest_handles_unicode_line_separator_and_torn_multibyte_tail(
+    env: SimpleNamespace,
+) -> None:
+    env.archive.initialize()
+    tricky_title = "Line\u2028Separator\u2029Title"
+    root, child = _make_tree(
+        env,
+        title=tricky_title,
+        activity_ts=_utc(2026, 9, 10),
+        archived_ts=_utc(2026, 9, 11),
+    )
+    summary = await env.job.sweep_once(now=_utc(2026, 12, 7))
+    assert summary.trees_deleted == 1
+
+    # Append a torn multibyte UTF-8 sequence (incomplete 3-byte char) at EOF.
+    manifest = env.archive_dir / "w0" / "2026-09" / MANIFEST_FILENAME
+    with manifest.open("ab") as handle:
+        handle.write(b'{"event":"packed","title":"\xe4\xb8')
+
+    months = env.archive.months(0)
+    assert len(months) == 1 and months[0].month == "2026-09"
+    trees = env.archive.month_trees(0, "2026-09")
+    assert len(trees) == 1 and trees[0].title == tricky_title
+    restored = env.archive.restore_tree(0, root)
+    assert set(restored.inserted) == {normalize_root_id(root), normalize_root_id(child)}
+
+
+async def test_dangling_manifest_symlink_is_refused(env: SimpleNamespace) -> None:
+    from omnigent.server.session_archive import ColdArchiveError
+
+    env.archive.initialize()
+    root, child = _make_tree(
+        env,
+        title="Dangling symlink test",
+        activity_ts=_utc(2026, 9, 10),
+        archived_ts=_utc(2026, 9, 11),
+    )
+    month_dir = env.archive_dir / "w0" / "2026-09"
+    month_dir.mkdir(parents=True, exist_ok=True)
+    outside_target = env.tmp_path / "outside-manifest.jsonl"
+    assert not outside_target.exists()
+    (month_dir / MANIFEST_FILENAME).symlink_to(outside_target)
+
+    rows = env.archive.extract_tree_rows(0, root, [child, root])
+    with pytest.raises((ColdArchiveError, OSError)):
+        env.archive.write_pack(0, rows, packed_at=_utc(2026, 12, 7))
+    assert not outside_target.exists()
+
+
+async def test_sqlite_extract_holds_consistent_read_snapshot(env: SimpleNamespace) -> None:
+    if env.engine.dialect.name != "sqlite":
+        pytest.skip("SQLite explicit BEGIN DEFERRED snapshot check")
+    env.archive.initialize()
+    root, child = _make_tree(
+        env,
+        title="SQLite snapshot tree",
+        activity_ts=_utc(2026, 9, 10),
+        archived_ts=_utc(2026, 9, 11),
+    )
+
+    from omnigent.server.session_archive import _encode_row
+
+    committed_after_conv = False
+
+    def _serialize_and_concurrently_insert(table: object, row: object) -> dict[str, object]:
+        nonlocal committed_after_conv
+        if not committed_after_conv and getattr(table, "name", "") == "conversations":
+            committed_after_conv = True
+            # Commit a new comment on a separate connection mid-extraction.
+            with env.engine.begin() as other_conn:
+                other_conn.execute(
+                    insert(SqlComment).values(
+                        workspace_id=0,
+                        conversation_id=root,
+                        id="a8" * 16,
+                        path="/opt/work/omnigent/fork/wt/mid.py",
+                        start_index=1,
+                        end_index=2,
+                        body="committed after snapshot began",
+                        status=1,
+                        created_at=_utc(2026, 9, 10),
+                        updated_at=_utc(2026, 9, 10),
+                    )
+                )
+        return _encode_row(table, row)  # type: ignore[arg-type]
+
+    snap_archive = ColdArchive(
+        env.archive_dir,
+        env.store,
+        artifact_store=env.artifacts,
+        min_free_bytes=0,
+        row_serializer=_serialize_and_concurrently_insert,
+    )
+    extracted = snap_archive.extract_tree_rows(0, root, [child, root])
+    assert committed_after_conv
+    # Snapshot isolation: comments table read in same tx must NOT see post-BEGIN commit!
+    assert extracted.table_rows.get("comments", []) == []
+
+
+async def test_guarded_retention_preserves_scheduled_task_retained_sandbox_marker(
+    env: SimpleNamespace,
+) -> None:
+    from omnigent.db.db_models import (
+        SqlConversationLabel,
+        SqlConversationMetadata,
+        SqlHost,
+        SqlPreference,
+        SqlScheduledTask,
+    )
+    from omnigent.server.scheduled.schedule import continued_sandbox_host_id
+    from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
+
+    env.archive.initialize()
+    root, _child = _make_tree(
+        env,
+        title="Scheduled sandbox tree",
+        activity_ts=_utc(2026, 9, 10),
+        archived_ts=_utc(2026, 9, 11),
+    )
+    task_id = "ab" * 16
+    host_id = continued_sandbox_host_id(task_id, 0)
+    with env.engine.begin() as conn:
+        conn.execute(
+            insert(SqlScheduledTask).values(
+                workspace_id=0,
+                id=task_id,
+                name="nightly",
+                prompt="check status",
+                rrule="FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+                agent_id="cd" * 16,
+                execution_target=2,
+                timezone="UTC",
+                state=1,
+                session_mode=2,
+                kind=1,
+                created_at=_utc(2026, 9, 10),
+            )
+        )
+        conn.execute(
+            insert(SqlHost).values(
+                workspace_id=0,
+                host_id=host_id,
+                user_id="owner@example.com",
+                name="sandbox-retained",
+                status=2,
+                token_hash="0" * 64,
+                created_at=_utc(2026, 9, 10),
+                updated_at=_utc(2026, 9, 10),
+                sandbox_provider="modal",
+                sandbox_id="sb-retained-1",
+            )
+        )
+        conn.execute(
+            update(SqlConversationMetadata)
+            .where(
+                SqlConversationMetadata.workspace_id == 0,
+                SqlConversationMetadata.id == root,
+            )
+            .values(host_id=host_id, workspace="/opt/work/omnigent/fork/wt")
+        )
+        conn.execute(
+            insert(SqlConversationLabel).values(
+                workspace_id=0,
+                conversation_id=root,
+                key=SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+                value=task_id,
+                updated_at=_utc(2026, 9, 10),
+            )
+        )
+
+    summary = await env.job.sweep_once(now=_utc(2026, 12, 7))
+    assert summary.trees_deleted == 1
+    assert env.store.get_conversation(root) is None
+    with env.engine.connect() as conn:
+        pref = conn.execute(
+            select(SqlPreference).where(
+                SqlPreference.workspace_id == 0,
+                SqlPreference.user_id == "__host_lifecycle__",
+                SqlPreference.key == "retained_sandbox:" + host_id,
+            )
+        ).first()
+        assert pref is not None and pref.value == task_id
+        host_row = conn.execute(select(SqlHost).where(SqlHost.host_id == host_id)).first()
+        assert host_row is not None
