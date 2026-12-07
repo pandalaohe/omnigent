@@ -310,7 +310,10 @@ export function CustomAgentConfigForm({
               {error || validation}
             </p>
           )}
-          <div className="sticky bottom-0 z-10 flex flex-wrap items-center justify-end gap-2 border-t border-border bg-background py-4">
+          <div
+            data-layout-overlay=""
+            className="sticky bottom-0 z-10 flex flex-wrap items-center justify-end gap-2 border-t border-border bg-background py-4"
+          >
             <p className="mr-auto w-full text-xs text-muted-foreground @lg:w-auto">
               Changes apply to sessions on their next turn.
             </p>

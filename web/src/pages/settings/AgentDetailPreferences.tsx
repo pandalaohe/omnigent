@@ -1,9 +1,10 @@
 import { interfaceText } from "@/lib/interfaceText";
-import { useRef, useState } from "react";
+import { useId, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AgentDefaultsTable, type AgentField } from "@/components/AgentDefaultsTable";
 import { AgentContextLimits } from "@/components/ContextUsageSettings";
 import { KeepWarmTable } from "@/components/KeepWarmTable";
+import { SettingsFormGrid, SettingsFormRow } from "@/components/SettingsFields";
 import { Switch } from "@/components/ui/switch";
 import { useAgentCatalog, useAvailableAgents } from "@/hooks/useAvailableAgents";
 import { useAgentRegistry } from "@/hooks/useAgentRegistry";
@@ -48,12 +49,17 @@ function AgentCallingDefaults({ harness, readOnly }: { harness: string; readOnly
           {interfaceText("agentDetailModelsUnavailable")}
         </p>
       )}
-      {applicable.map((host) => (
-        <div key={host.host_id} className="space-y-2">
-          <h4 className="text-sm font-medium wrap-anywhere">{host.name || host.host_id}</h4>
-          {DEFAULT_FIELDS.map((field) => (
+      <SettingsFormGrid>
+        {applicable.flatMap((host) => [
+          <h4
+            key={`heading:${host.host_id}`}
+            className="col-span-full mt-2 min-w-0 text-sm font-medium wrap-anywhere first:mt-0"
+          >
+            {host.name || host.host_id}
+          </h4>,
+          ...DEFAULT_FIELDS.map((field) => (
             <AgentDefaultsTable
-              key={field}
+              key={`${host.host_id}:${field}`}
               field={field}
               detail={{ harness, host: host.host_id, readOnly }}
               hosts={hosts}
@@ -80,14 +86,23 @@ function AgentCallingDefaults({ harness, readOnly }: { harness: string; readOnly
                   .finally(() => syncing.current.delete(hostId));
               }}
             />
-          ))}
-        </div>
-      ))}
+          )),
+        ])}
+      </SettingsFormGrid>
     </section>
   );
 }
 
-function AgentPickerVisibility({ id, name }: { id: string; name: string }) {
+export function AgentPickerVisibility({
+  id,
+  name,
+  inline = false,
+}: {
+  id: string;
+  name: string;
+  inline?: boolean;
+}) {
+  const switchId = useId();
   const { storedIds } = useAgentPins();
   const projectAgents = useProjectHostAgents();
   const configured = Object.values(projectAgents).filter(
@@ -110,40 +125,78 @@ function AgentPickerVisibility({ id, name }: { id: string; name: string }) {
     (candidate) => candidate.id !== id && candidate.name === entry.name,
   );
   const readOnly = shared || !catalog.complete || agents.sessionDiscoveryError || library.isError;
-  return (
-    <label className="flex min-w-0 flex-wrap items-center gap-3 text-sm">
-      <span>{interfaceText("agentDetailPickerVisibility")}</span>
-      {readOnly ? (
-        <span className="text-muted-foreground">
-          {interfaceText(
-            hidden.has(entry.name) ? "agentDetailPickerHidden" : "agentDetailPickerShown",
-          )}
-        </span>
-      ) : (
-        <Switch
-          checked={!hidden.has(entry.name)}
-          onCheckedChange={(shown) => setPickerAgentHidden(entry.name, !shown)}
-        />
-      )}
-    </label>
+  const control = readOnly ? (
+    <span className="text-muted-foreground">
+      {interfaceText(hidden.has(entry.name) ? "agentDetailPickerHidden" : "agentDetailPickerShown")}
+    </span>
+  ) : (
+    <Switch
+      id={switchId}
+      checked={!hidden.has(entry.name)}
+      onCheckedChange={(shown) => setPickerAgentHidden(entry.name, !shown)}
+    />
   );
+  if (inline) {
+    return (
+      <div className="inline-flex min-w-0 items-center gap-2 text-ui">
+        {readOnly ? (
+          <span>{interfaceText("agentDetailPickerVisibility")}</span>
+        ) : (
+          <label htmlFor={switchId} className="cursor-pointer">
+            {interfaceText("agentDetailPickerVisibility")}
+          </label>
+        )}
+        {control}
+      </div>
+    );
+  }
+  return (
+    <SettingsFormRow
+      label={interfaceText("agentDetailPickerVisibility")}
+      htmlFor={readOnly ? undefined : switchId}
+      kind="inline"
+    >
+      {control}
+    </SettingsFormRow>
+  );
+}
+
+export function HarnessPickerVisibility({
+  agentId,
+  name,
+  inline = false,
+}: {
+  agentId?: string;
+  name: string;
+  inline?: boolean;
+}) {
+  const registry = useAgentRegistry();
+  if (!agentId) return null;
+  const product = registry.legacyProducts[agentId];
+  return <AgentPickerVisibility id={agentId} name={product?.name ?? name} inline={inline} />;
 }
 
 export function HarnessAgentPreferences({
   harness,
   agentId,
   name,
+  omitPickerVisibility = false,
 }: {
   harness: string;
   agentId?: string;
   name: string;
+  omitPickerVisibility?: boolean;
 }) {
   const registry = useAgentRegistry();
   const product = agentId ? registry.legacyProducts[agentId] : undefined;
   const key = `harness:${harness}`;
   return (
     <>
-      {agentId && <AgentPickerVisibility id={agentId} name={product?.name ?? name} />}
+      {!omitPickerVisibility && agentId && (
+        <SettingsFormGrid>
+          <AgentPickerVisibility id={agentId} name={product?.name ?? name} />
+        </SettingsFormGrid>
+      )}
       <AgentCallingDefaults harness={harness} />
       <AgentContextLimits agentName={product?.name ?? name} harness={harness} />
       <KeepWarmTable detail={{ row: key }} />
@@ -155,10 +208,12 @@ export function InstalledAgentPreferences({
   agentId,
   name,
   harness,
+  omitPickerVisibility = false,
 }: {
   agentId: string;
   name?: string;
   harness: string | null;
+  omitPickerVisibility?: boolean;
 }) {
   const registry = useAgentRegistry();
   const product = registry.items.find((item) => item.key === `harness:${harness}`);
@@ -177,7 +232,11 @@ export function InstalledAgentPreferences({
       : null;
   return (
     <>
-      {name && <AgentPickerVisibility id={agentId} name={name} />}
+      {!omitPickerVisibility && name && (
+        <SettingsFormGrid>
+          <AgentPickerVisibility id={agentId} name={name} />
+        </SettingsFormGrid>
+      )}
       {harness && (
         <>
           {product && (

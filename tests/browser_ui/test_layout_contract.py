@@ -1524,3 +1524,714 @@ def test_compact_desktop_preserves_wide_rail_minimum_with_a_500px_sidebar(
     chat_box = page.locator("[data-chat-surface]").bounding_box()
     assert chat_box is not None and 458 <= chat_box["width"] <= 462
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
+
+
+_CODEX_COMPACT_MODELS = [
+    "provider-a/gpt-5.6-luna",
+    "provider-a/gpt-6-astra",
+    "provider-a/gpt-6.1-sol",
+    "gpt-5.6-sol",
+    "gpt-6-astra",
+    "gpt-6-sol",
+    "gpt-6.1-sol",
+    "gpt-6.2-sol",
+]
+_CLAUDE_COMPACT_MODELS = ["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"]
+
+
+def _seed_compact_agents_fixtures(
+    browser_contract: BrowserContract,
+    *,
+    extra_hosts: int = 0,
+) -> None:
+    hosts: list[dict[str, Any]] = [
+        {
+            "host_id": "host-a",
+            "name": "host-a.local",
+            "owner": "example",
+            "platform": "darwin",
+            "status": "online",
+            "harness_login_supported": True,
+            "harness_accounts_supported": True,
+            "gateway_inference": {},
+            "harness_accounts": {
+                "codex": {"kind": "chatgpt", "email": "user@example.test", "plan": "Pro"},
+                "claude": {"kind": "subscription", "email": "user@example.test", "plan": "Max"},
+            },
+            "configured_harnesses": {
+                "codex-native": True,
+                "codex": True,
+                "claude-native": True,
+                "claude-sdk": True,
+                "pi-native": True,
+            },
+        },
+        {
+            "host_id": "host-b",
+            "name": "host-b.local",
+            "owner": "example",
+            "platform": "linux",
+            "status": "online",
+            "harness_login_supported": False,
+            "harness_accounts_supported": False,
+            "gateway_inference": {},
+            "harness_accounts": {},
+            "configured_harnesses": {
+                "codex-native": True,
+                "claude-native": True,
+                "pi-native": True,
+            },
+        },
+    ]
+    for index in range(extra_hosts):
+        letter = chr(ord("c") + index)
+        hosts.append(
+            {
+                "host_id": f"host-{letter}",
+                "name": f"host-{letter}.local",
+                "owner": "example",
+                "platform": "linux",
+                "status": "online",
+                "harness_login_supported": False,
+                "harness_accounts_supported": False,
+                "gateway_inference": {},
+                "harness_accounts": {},
+                "configured_harnesses": {"codex-native": True, "claude-native": True},
+            }
+        )
+
+    capabilities_by_harness = {
+        "codex-native": {
+            "label": "Codex",
+            "effort": "openai",
+            "integration_mode": "native-tui",
+            "keep_warm_family": "codex",
+            "native_agent_key": "codex-native-ui",
+            "calling_defaults": {"model_options": True, "inherits_from": None},
+        },
+        "codex": {
+            "label": "Codex SDK",
+            "effort": "openai",
+            "integration_mode": "sdk-in-process",
+            "keep_warm_family": "codex",
+            "calling_defaults": {"model_options": True, "inherits_from": "codex-native"},
+        },
+        "claude-native": {
+            "label": "Claude Code",
+            "effort": "anthropic",
+            "integration_mode": "native-tui",
+            "keep_warm_family": "claude",
+            "native_agent_key": "claude-native",
+            "calling_defaults": {"model_options": True, "inherits_from": None},
+        },
+        "claude-sdk": {
+            "label": "Claude SDK",
+            "effort": "anthropic",
+            "integration_mode": "sdk-in-process",
+            "keep_warm_family": "claude",
+            "calling_defaults": {"model_options": True, "inherits_from": "claude-native"},
+        },
+        "pi-native": {
+            "label": "Pi",
+            "effort": "pi",
+            "integration_mode": "rpc",
+            "keep_warm_family": "pi",
+            "calling_defaults": {"model_options": True, "inherits_from": None},
+        },
+    }
+
+    context_entries = [
+        {"agentName": "codex-native-ui", "harness": "codex-native", "model": ""},
+        {"agentName": "claude-native", "harness": "claude-native", "model": ""},
+        *(
+            {"agentName": "codex-native-ui", "harness": "codex-native", "model": model}
+            for model in _CODEX_COMPACT_MODELS
+        ),
+        *(
+            {"agentName": "claude-native", "harness": "claude-native", "model": model}
+            for model in _CLAUDE_COMPACT_MODELS
+        ),
+    ]
+    context_overrides: dict[str, Any] = {
+        json.dumps(["", "codex-native-ui", "codex-native", "", "column"]): {
+            "contextWindowTokens": 500_000,
+            "autoCompactBufferTokens": None,
+            "autoCompactBufferPercent": 10,
+            "compactBufferMode": "percent",
+        },
+        json.dumps(["host-a", "codex-native-ui", "codex-native", "", "cell"]): {
+            "contextWindowTokens": 500_000,
+            "autoCompactBufferTokens": None,
+            "autoCompactBufferPercent": 10,
+            "compactBufferMode": "percent",
+        },
+    }
+    reported_context = {
+        json.dumps(["host-a", "codex-native-ui", "codex-native", model]): {
+            "contextWindow": 500_000,
+            "autoCompactTokenLimit": 450_000,
+            "capturedAt": 1_796_600_000,
+        }
+        for model in _CODEX_COMPACT_MODELS
+    }
+    keep_warm_layers = {
+        "corner": {
+            "main": True,
+            "child": True,
+            "intervalSeconds": 1500,
+            "maxSeconds": 14400,
+            "coldAfterSeconds": 0,
+        },
+        "hosts": {"host-a": {"main": True, "child": True}},
+        "agents": {
+            "harness:codex-native": {
+                "main": True,
+                "child": True,
+                "intervalSeconds": 1680,
+                "maxSeconds": 14400,
+                "coldAfterSeconds": 0,
+            },
+            "harness:claude-native": {
+                "main": True,
+                "child": False,
+                "intervalSeconds": 3300,
+                "maxSeconds": 14400,
+            },
+        },
+        "cells": {
+            "": {
+                "harness:codex-native": {
+                    "main": True,
+                    "child": True,
+                    "intervalSeconds": 1680,
+                    "maxSeconds": 14400,
+                    "coldAfterSeconds": 0,
+                }
+            },
+            "host-a": {
+                "harness:codex-native": {
+                    "main": True,
+                    "child": True,
+                    "intervalSeconds": 1680,
+                    "maxSeconds": 14400,
+                    "coldAfterSeconds": 0,
+                }
+            },
+        },
+        "hostWins": {},
+    }
+    calling_defaults = {
+        "*": {
+            "codex-native": {"model": "gpt-6.2-sol", "effort": "high", "permission": "auto"},
+            "claude-native": {
+                "model": "claude-opus-4-6",
+                "effort": "high",
+                "permission": "accept-edits",
+            },
+        },
+        "host-a": {
+            "codex-native": {"model": "gpt-6.2-sol", "effort": "high", "permission": "auto"}
+        },
+    }
+    preferences = {
+        "user_id": "example",
+        "is_admin": True,
+        "email": "user@example.test",
+        "preferences": {
+            "version": 1,
+            "settings": {
+                "usage_context": {
+                    "version": 6,
+                    "showProviderUsageLimits": True,
+                    "overrides": context_overrides,
+                    "lastProviderUsageLimits": {},
+                    "contextList": {"entries": context_entries, "severalOpen": False},
+                    "reportedContext": reported_context,
+                },
+                "keep_warm": {
+                    "default": {"main": True, "child": True, "maxSeconds": 14400},
+                    "agents": {},
+                    "hostOfflineArchiveSeconds": 0,
+                    "layers": keep_warm_layers,
+                },
+                "calling_defaults": calling_defaults,
+                "agent_terminal_access": {
+                    "codex-native": True,
+                    "codex": True,
+                    "claude-native": True,
+                },
+            },
+        },
+    }
+
+    custom_reviewer = {
+        "id": "custom-reviewer",
+        "name": "Reviewer Bot",
+        "display_name": "Reviewer Bot",
+        "description": "Read-only code reviewer running on Codex SDK.",
+        "harness": "codex",
+        "model": "gpt-6.2-sol",
+        "user_owned": True,
+        "builtin": False,
+        "mine": True,
+        "mcp_servers": [
+            {"name": "github", "transport": "stdio", "description": "Pull request metadata"},
+            {"name": "docs-search", "transport": "http", "description": "Documentation lookup"},
+        ],
+        "skills": [
+            {"name": "review-code", "description": "Run scoped diff review"},
+        ],
+    }
+    agents = [
+        {
+            "id": "codex-native-ui",
+            "name": "codex-native-ui",
+            "display_name": "Codex",
+            "harness": "codex-native",
+            "product_of": "codex-native",
+            "builtin": True,
+            "mine": False,
+        },
+        {
+            "id": "agent-codex-sdk",
+            "name": "codex-sdk",
+            "display_name": "Codex SDK",
+            "harness": "codex",
+            "product_of": "codex",
+            "builtin": True,
+            "mine": False,
+        },
+        {
+            "id": "claude-native",
+            "name": "claude-native",
+            "display_name": "Claude Code",
+            "harness": "claude-native",
+            "product_of": "claude-native",
+            "builtin": True,
+            "mine": False,
+        },
+        custom_reviewer,
+    ]
+
+    browser_contract.json(
+        "/v1/info",
+        {
+            "accounts_enabled": True,
+            "single_user": False,
+            "login_url": "/login",
+            "enabled_connections": ["mcp", "github"],
+            "api_keys_available": True,
+            "sibling_sessions": True,
+            "harness_install_enabled": True,
+            "installable_harnesses": ["codex-native", "claude-native"],
+            "agent_detail": True,
+            "agent_config_edit": True,
+            "telemetry": {"enabled": False, "locked": False, "source": "default"},
+            "features": {"custom_agents_settings_ui": True, "agent_install": True},
+        },
+    )
+    browser_contract.json("/v1/me", preferences)
+    browser_contract.json("/v1/me/preferences", preferences)
+    browser_contract.json("/v1/hosts", {"hosts": hosts})
+    browser_contract.json(
+        "/v1/harnesses",
+        {
+            "object": "list",
+            "data": [
+                {
+                    "id": "claude-sdk",
+                    "label": "Claude SDK",
+                    "capabilities": {"effort": "anthropic"},
+                },
+                {"id": "codex", "label": "Codex", "capabilities": {"effort": "openai"}},
+                {"id": "pi", "label": "Pi", "capabilities": {"effort": "pi"}},
+            ],
+            "capabilities_by_harness": capabilities_by_harness,
+            "setup_steps": {},
+        },
+    )
+    browser_contract.json("/v1/agents", list_payload(agents))
+    browser_contract.json("/v1/agents/custom-reviewer", custom_reviewer)
+    browser_contract.json(
+        "/v1/agents/custom-reviewer/config",
+        {
+            "id": "custom-reviewer",
+            "name": "Reviewer Bot",
+            "version": 1,
+            "description": custom_reviewer["description"],
+            "harness": "codex",
+            "model": "gpt-6.2-sol",
+            "instructions": "Review diffs carefully and report blocking defects only.",
+            "mcp_servers": {
+                "github": {
+                    "transport": "stdio",
+                    "description": "Pull request metadata",
+                    "command": "gh-mcp",
+                    "args": ["--read-only"],
+                    "editable": True,
+                    "configured_env_names": [],
+                    "configured_header_names": [],
+                }
+            },
+        },
+    )
+    browser_contract.json(
+        re.compile(r"/v1/agents/[^/]+/prompt$"),
+        {
+            "text": "Follow workspace conventions and cite file paths.",
+            "builtin_text": "Follow workspace conventions and cite file paths.",
+            "base_sha256": "deadbeef",
+            "saved_base_sha256": None,
+            "customized": False,
+            "builtin_changed": False,
+        },
+    )
+    browser_contract.json("/v1/custom-agents", list_payload([]))
+    browser_contract.json("/v1/agents/with-sessions", {"agent_ids": ["codex-native-ui"]})
+    browser_contract.json(
+        "/v1/me/preferences/keep_warm/convert",
+        {"layers": keep_warm_layers, "already": True},
+        method="POST",
+    )
+    browser_contract.json(
+        "/v1/calling-defaults/catalogs",
+        {
+            "rows": [
+                {
+                    "host_id": host["host_id"],
+                    "harness": harness,
+                    "fetched_at": 1_796_600_000,
+                    "stale": False,
+                    "error": None,
+                    "models": [
+                        {"id": model, "label": model, "efforts": ["low", "medium", "high"]}
+                        for model in (
+                            _CLAUDE_COMPACT_MODELS
+                            if harness.startswith("claude")
+                            else _CODEX_COMPACT_MODELS
+                        )
+                    ],
+                }
+                for host in hosts
+                for harness in ("codex-native", "codex", "claude-native")
+            ]
+        },
+    )
+    browser_contract.json(
+        "/v1/agent-controls",
+        {
+            "version": 1,
+            "unreadable": False,
+            "warnings": [],
+            "document": {},
+            "tiers": {},
+            "agents": {},
+        },
+    )
+    browser_contract.json(
+        "/v1/instruction-layers",
+        {"data": [], "agents": [], "order": [], "route_sizes": [], "size_reminder_chars": 10_000},
+    )
+    for host in hosts:
+        hid = host["host_id"]
+        browser_contract.json(
+            f"/v1/hosts/{hid}/mcp-servers",
+            {
+                "mcp_servers": [
+                    {
+                        "id": f"codex-mcp-{hid}",
+                        "name": "docs-search",
+                        "harness": "codex",
+                        "detail": "http://localhost:8080/mcp",
+                        "enabled": True,
+                    },
+                    {
+                        "id": f"claude-mcp-{hid}",
+                        "name": "repo-tools",
+                        "harness": "claude",
+                        "detail": "stdio",
+                        "enabled": True,
+                    },
+                ],
+            },
+        )
+        browser_contract.json(
+            f"/v1/hosts/{hid}/plugins",
+            {"plugins": []},
+        )
+        browser_contract.json(
+            f"/v1/hosts/{hid}/harnesses/accounts/refresh",
+            {"harness_accounts": host["harness_accounts"]},
+            method="POST",
+        )
+        for family in ("codex", "claude"):
+            for variant in (family, f"{family}-native"):
+                browser_contract.json(
+                    f"/v1/hosts/{hid}/agent-settings/{variant}",
+                    {
+                        "family": variant,
+                        "root": f"/opt/work/agent-home/{family}",
+                        "choosable": False,
+                        "exists": True,
+                        "read_only_reason": None,
+                        "revision": None,
+                        "fields": [],
+                        "account": None,
+                    },
+                )
+            browser_contract.json(
+                f"/v1/hosts/{hid}/harnesses/{family}/model-options",
+                {"models": []},
+            )
+            browser_contract.json(
+                f"/v1/hosts/{hid}/harnesses/{family}/startup",
+                {
+                    "resolved_path": f"/usr/local/bin/{family}",
+                    "command": family,
+                    "command_source": "default",
+                    "arg_count": 0,
+                    "environment": {"inherit": True, "variables": {}, "unset": []},
+                    "args": [],
+                },
+            )
+            browser_contract.json(
+                f"/v1/hosts/{hid}/harnesses/{family}-native/model-options",
+                {"models": []},
+            )
+            browser_contract.json(
+                f"/v1/hosts/{hid}/harnesses/{family}-native/startup",
+                {
+                    "resolved_path": f"/usr/local/bin/{family}",
+                    "command": family,
+                    "command_source": "default",
+                    "arg_count": 0,
+                    "environment": {"inherit": True, "variables": {}, "unset": []},
+                    "args": [],
+                },
+            )
+    browser_contract.json("/v1/skills", {"skills": [], "warnings": []})
+
+
+def _assert_settings_compact_geometry(
+    page: Page,
+    scope: Any,
+    *,
+    width: int,
+    surface: str,
+    output: Path,
+    min_grids: int = 0,
+) -> dict[str, Any]:
+    assert_layout(scope, surface, output)
+    metrics: dict[str, Any] = scope.evaluate(
+        """(root) => {
+            const tol = 2;
+            const visible = (el) =>
+                el.checkVisibility({ visibilityProperty: true, opacityProperty: true })
+                && !el.closest('[hidden], [inert]');
+            const buttonBleeds = [];
+            const range = document.createRange();
+            for (const button of root.querySelectorAll('button')) {
+                if (!visible(button)) continue;
+                const box = button.getBoundingClientRect();
+                if (box.width <= 0 || box.height <= 0) continue;
+                let bled = false;
+                for (const child of button.querySelectorAll('*')) {
+                    if (!visible(child)) continue;
+                    const cb = child.getBoundingClientRect();
+                    if (cb.width <= 0 || cb.height <= 0) continue;
+                    if (
+                        cb.left < box.left - tol ||
+                        cb.right > box.right + tol ||
+                        cb.top < box.top - tol ||
+                        cb.bottom > box.bottom + tol
+                    ) {
+                        const raw =
+                            button.getAttribute('aria-label') || button.textContent || '';
+                        buttonBleeds.push({
+                            button: raw.trim().slice(0, 80),
+                            box: {
+                                left: box.left, top: box.top,
+                                right: box.right, bottom: box.bottom,
+                            },
+                            child: {
+                                left: cb.left, top: cb.top,
+                                right: cb.right, bottom: cb.bottom,
+                            },
+                        });
+                        bled = true;
+                        break;
+                    }
+                }
+                if (bled) continue;
+                const walker = document.createTreeWalker(button, NodeFilter.SHOW_TEXT);
+                for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                    const text = node.textContent || '';
+                    const trimmed = text.trim();
+                    if (!trimmed || !node.parentElement || !visible(node.parentElement)) continue;
+                    if (getComputedStyle(node.parentElement).clip === 'rect(0px, 0px, 0px, 0px)') {
+                        continue;
+                    }
+                    const start = text.indexOf(trimmed);
+                    range.setStart(node, start);
+                    range.setEnd(node, start + trimmed.length);
+                    for (const rect of range.getClientRects()) {
+                        if (rect.width <= 0 || rect.height <= 0) continue;
+                        if (
+                            rect.left < box.left - tol ||
+                            rect.right > box.right + tol ||
+                            rect.top < box.top - tol ||
+                            rect.bottom > box.bottom + tol
+                        ) {
+                            const raw =
+                                button.getAttribute('aria-label') || button.textContent || '';
+                            buttonBleeds.push({
+                                button: raw.trim().slice(0, 80),
+                                text: trimmed.slice(0, 40),
+                                box: {
+                                    left: box.left, top: box.top,
+                                    right: box.right, bottom: box.bottom,
+                                },
+                                child: {
+                                    left: rect.left, top: rect.top,
+                                    right: rect.right, bottom: rect.bottom,
+                                },
+                            });
+                            bled = true;
+                            break;
+                        }
+                    }
+                    if (bled) break;
+                }
+            }
+            const gridSpreads = [];
+            const rowCtrlSel =
+                ':scope > [data-slot="settings-form-row"] > [data-slot="settings-form-control"]';
+            for (const grid of root.querySelectorAll('[data-slot="settings-form-grid"]')) {
+                if (!visible(grid)) continue;
+                const xs = [...grid.querySelectorAll(rowCtrlSel)]
+                    .filter(visible)
+                    .map((el) => Math.round(el.getBoundingClientRect().left));
+                if (xs.length >= 2) {
+                    gridSpreads.push(Math.max(...xs) - Math.min(...xs));
+                }
+            }
+            const clippedLabels = [];
+            const labelSel =
+                '[data-slot="settings-form-label"] label, ' +
+                '[data-slot="settings-form-label"] span';
+            for (const label of root.querySelectorAll(labelSel)) {
+                if (!visible(label)) continue;
+                if (label.scrollWidth > label.clientWidth + tol) {
+                    clippedLabels.push(label.textContent?.trim() || '');
+                }
+            }
+            const scrollEl = root.querySelector('[class*="overflow-y-auto"]') || root;
+            const paneBox = scrollEl.getBoundingClientRect();
+            const paneOverflows = [];
+            const cardSel = '[class*="rounded-xl"][class*="border"]';
+            for (const card of scrollEl.querySelectorAll(cardSel)) {
+                if (!visible(card) || card.closest('[class*="overflow-x-auto"]')) continue;
+                const cb = card.getBoundingClientRect();
+                if (cb.right > paneBox.right + tol || cb.left < paneBox.left - tol) {
+                    paneOverflows.push({
+                        text: (card.textContent || '').trim().slice(0, 40),
+                        right: Math.round(cb.right),
+                        paneRight: Math.round(paneBox.right),
+                    });
+                }
+            }
+            return {
+                docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+                paneOverflow: scrollEl.scrollWidth - scrollEl.clientWidth,
+                scrollHeight: Math.round(scrollEl.scrollHeight),
+                buttonBleeds,
+                gridSpreads,
+                clippedLabels,
+                paneOverflows,
+            };
+        }"""
+    )
+    assert metrics["docOverflow"] <= 1, f"{surface}: document horizontal overflow {metrics}"
+    assert metrics["paneOverflow"] <= 1, f"{surface}: pane horizontal overflow {metrics}"
+    assert metrics["paneOverflows"] == [], f"{surface}: card exceeds pane {metrics}"
+    assert metrics["buttonBleeds"] == [], f"{surface}: button bleed {metrics['buttonBleeds']}"
+    assert metrics["clippedLabels"] == [], f"{surface}: clipped labels {metrics['clippedLabels']}"
+    if width >= 1280:
+        assert len(metrics["gridSpreads"]) >= min_grids, (
+            f"{surface}: expected >= {min_grids} L1 grids, got {metrics['gridSpreads']}"
+        )
+        assert all(spread <= 2 for spread in metrics["gridSpreads"]), (
+            f"{surface}: L1 grid x-spread > 2px: {metrics['gridSpreads']}"
+        )
+    return metrics
+
+
+@pytest.mark.parametrize("lang", ["en", "zh-CN"])
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+@pytest.mark.parametrize(
+    ("case_id", "path", "ready_role", "ready_name"),
+    [
+        ("agents-overview", "/settings/agents", "heading", "Agents"),
+        ("codex-native", "/settings/agents/codex-native", "heading", "Codex"),
+        ("claude-native", "/settings/agents/claude-native", "heading", "Claude Code"),
+        ("codex-sdk", "/settings/agents/codex", "heading", "Codex SDK"),
+        ("custom-reviewer", "/settings/agents/custom/custom-reviewer", "heading", "Reviewer Bot"),
+    ],
+)
+def test_settings_agents_compact_alignment(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    output_path: str,
+    lang: str,
+    width: int,
+    height: int,
+    case_id: str,
+    path: str,
+    ready_role: str,
+    ready_name: str,
+) -> None:
+    _seed_compact_agents_fixtures(browser_contract)
+    page.add_init_script(f"localStorage.setItem('omnigent:ui-language', {json.dumps(lang)});")
+    page.set_viewport_size({"width": width, "height": height})
+    page.goto(f"{appearance_url}{path}")
+    heading = page.get_by_role(ready_role, name=ready_name, exact=True).first
+    expect(heading).to_be_visible(timeout=5_000)
+    main = page.get_by_role("main").filter(has=heading).last
+    if case_id == "agents-overview":
+        expect(main.get_by_role("textbox")).not_to_have_count(0)
+        expect(main.get_by_role("switch", name="Show Agent badges")).to_be_visible()
+        expect(main.get_by_text("Codex", exact=True).first).to_be_visible()
+    else:
+        expect(
+            main.get_by_role("button", name=re.compile("Edit badge|编辑标识"))
+        ).not_to_have_count(0)
+        expect(
+            main.get_by_role("button", name=re.compile("Edit keep-warm|编辑.*保温"))
+        ).not_to_have_count(0)
+        expect(
+            main.get_by_role("button", name=re.compile("Edit context limit|编辑.*上下文"))
+        ).not_to_have_count(0)
+        if case_id == "codex-native":
+            expect(main.get_by_text("docs-search", exact=True).first).to_be_visible()
+        elif case_id == "claude-native":
+            expect(main.get_by_text("repo-tools", exact=True).first).to_be_visible()
+        elif case_id == "custom-reviewer":
+            expect(main.get_by_role("button", name="Save changes")).to_be_visible()
+    shot_dir = Path(output_path)
+    shot_dir.mkdir(parents=True, exist_ok=True)
+    metrics = _assert_settings_compact_geometry(
+        page,
+        main,
+        width=width,
+        surface=f"lay010-s1-{case_id}-{lang}-{width}",
+        output=shot_dir,
+        min_grids=0 if case_id == "agents-overview" else 2,
+    )
+    (shot_dir / f"lay010-s1-{case_id}-{lang}-{width}.metrics.json").write_text(
+        json.dumps(metrics, indent=2) + "\n"
+    )
+    page.screenshot(
+        path=str(shot_dir / f"lay010-s1-{case_id}-{lang}-{width}.png"),
+        full_page=True,
+    )

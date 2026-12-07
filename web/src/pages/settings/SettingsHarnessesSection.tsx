@@ -52,7 +52,7 @@ import { HarnessFixDialog } from "./HarnessFixDialog";
 import { AgentSettingsFolder } from "./AgentSettingsFolder";
 import { AgentModelList } from "./AgentModelList";
 import { AgentTerminalAccessCard } from "./AgentTerminalAccessCard";
-import { HarnessAgentPreferences } from "./AgentDetailPreferences";
+import { HarnessAgentPreferences, HarnessPickerVisibility } from "./AgentDetailPreferences";
 import {
   applyHarnessFixResult,
   harnessFixMode,
@@ -667,22 +667,26 @@ function HarnessDetail({
       <section className="mt-6 space-y-3" aria-label={interfaceText("agentDetailThis")}>
         <h2 className="text-ui font-medium">{interfaceText("agentDetailThis")}</h2>
         {entry.agentId && (
-          <div className="flex items-center gap-3 text-sm">
-            <span>Badge</span>
-            <Button
-              variant="outline"
-              size="sm"
-              aria-label={`Edit badge for ${entry.name}`}
-              onClick={() => onEditBadge(entry.agentId!, entry.name, entry.harness)}
-            >
-              Edit badge
-            </Button>
+          <div className="flex min-w-0 flex-wrap items-center gap-x-5 gap-y-2 text-ui">
+            <div className="inline-flex min-w-0 items-center gap-2">
+              <span className="text-foreground">Badge</span>
+              <Button
+                variant="outline"
+                size="sm"
+                aria-label={`Edit badge for ${entry.name}`}
+                onClick={() => onEditBadge(entry.agentId!, entry.name, entry.harness)}
+              >
+                Edit badge
+              </Button>
+            </div>
+            <HarnessPickerVisibility agentId={entry.agentId} name={entry.agentName} inline />
           </div>
         )}
         <HarnessAgentPreferences
           harness={entry.harness}
           agentId={entry.agentId}
           name={entry.agentName}
+          omitPickerVisibility
         />
       </section>
     </>

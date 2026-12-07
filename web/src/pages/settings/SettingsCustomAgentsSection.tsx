@@ -55,7 +55,7 @@ import { SettingsItem } from "./search/SettingsItem";
 import { settingsControlProps } from "./search/settingsControl";
 import { SettingsOwner, settingsOverlayProps } from "./search/settingsOwnership";
 import { BackButton } from "./HarnessCatalog";
-import { InstalledAgentPreferences } from "./AgentDetailPreferences";
+import { AgentPickerVisibility, InstalledAgentPreferences } from "./AgentDetailPreferences";
 import { ApiError } from "@/lib/sessionsApi";
 
 export function SettingsCustomAgentsSection() {
@@ -325,13 +325,21 @@ function AgentDetail({
   const preferences = (
     <section className="my-6 space-y-3" aria-label={interfaceText("agentDetailThis")}>
       <h2 className="text-ui font-medium">{interfaceText("agentDetailThis")}</h2>
-      <div className="flex flex-wrap items-center gap-2 text-sm">
-        <span>Badge</span>
-        {badgeAction}
-        <AgentDetailPin id={agent.id} name={agent.name} />
-        {team && <AgentTeamActions agent={team} />}
+      <div className="flex min-w-0 flex-wrap items-center gap-x-5 gap-y-2 text-ui">
+        <div className="inline-flex min-w-0 flex-wrap items-center gap-2">
+          <span className="text-foreground">Badge</span>
+          {badgeAction}
+          <AgentDetailPin id={agent.id} name={agent.name} />
+          {team && <AgentTeamActions agent={team} />}
+        </div>
+        <AgentPickerVisibility id={agent.id} name={agent.name} inline />
       </div>
-      <InstalledAgentPreferences agentId={agent.id} name={agent.name} harness={agent.harness} />
+      <InstalledAgentPreferences
+        agentId={agent.id}
+        name={agent.name}
+        harness={agent.harness}
+        omitPickerVisibility
+      />
     </section>
   );
   async function onRemove() {

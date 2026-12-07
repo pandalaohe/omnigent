@@ -44,7 +44,11 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 import { useLocation, useNavigate } from "@/lib/routing";
 import { AGENT_SETTINGS_TABLE_PATH, customAgentSettingsPath } from "@/lib/agentSettings";
 import { BackButton } from "@/pages/settings/HarnessCatalog";
-import { InstalledAgentPreferences } from "@/pages/settings/AgentDetailPreferences";
+import {
+  AgentPickerVisibility,
+  InstalledAgentPreferences,
+} from "@/pages/settings/AgentDetailPreferences";
+import { SettingsFormRow } from "@/components/SettingsFields";
 
 const PIN_LIMIT_HINT = `Up to ${MAX_PINNED_AGENTS} Agents can be pinned`;
 
@@ -233,42 +237,51 @@ export function LegacyAgentDetail({
       )}
       <section className="space-y-3" aria-label={interfaceText("agentDetailThis")}>
         <h2 className="text-ui font-medium">{interfaceText("agentDetailThis")}</h2>
-        <div className="flex flex-wrap items-center gap-2">
-          <Button variant="outline" onClick={() => setDialog("badge")}>
-            Edit badge
-          </Button>
-          <AgentDetailPin id={id} name={name} />
-          {available?.sessionId && (
-            <Button
-              variant="outline"
-              loading={busy}
-              onClick={() =>
-                void run(async () => openCopy(await importCustomAgent(available.sessionId!)))
-              }
-            >
-              {interfaceText("agentDetailImportFromSession")}
+        <div className="flex min-w-0 flex-wrap items-center gap-x-5 gap-y-2 text-ui">
+          <div className="inline-flex min-w-0 flex-wrap items-center gap-2">
+            <span className="text-foreground">Badge</span>
+            <Button variant="outline" size="sm" onClick={() => setDialog("badge")}>
+              Edit badge
             </Button>
-          )}
-          {available && !saved && <AgentTeamActions agent={available} />}
-          {saved && (
-            <>
-              <Button variant="outline" onClick={() => setDialog("edit")}>
-                {interfaceText("agentDetailEdit")}
-              </Button>
+            <AgentDetailPin id={id} name={name} />
+            {available?.sessionId && (
               <Button
-                variant="ghost"
-                className="text-destructive"
-                onClick={() => setDialog("delete")}
+                variant="outline"
+                size="sm"
+                loading={busy}
+                onClick={() =>
+                  void run(async () => openCopy(await importCustomAgent(available.sessionId!)))
+                }
               >
-                Delete Agent
+                {interfaceText("agentDetailImportFromSession")}
               </Button>
-            </>
+            )}
+            {available && !saved && <AgentTeamActions agent={available} />}
+            {saved && (
+              <>
+                <Button variant="outline" size="sm" onClick={() => setDialog("edit")}>
+                  {interfaceText("agentDetailEdit")}
+                </Button>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  className="text-destructive"
+                  onClick={() => setDialog("delete")}
+                >
+                  Delete Agent
+                </Button>
+              </>
+            )}
+          </div>
+          {(available?.name ?? saved?.name) && (
+            <AgentPickerVisibility id={id} name={(available?.name ?? saved?.name)!} inline />
           )}
         </div>
         <InstalledAgentPreferences
           agentId={id}
           name={available?.name ?? saved?.name}
           harness={harness}
+          omitPickerVisibility
         />
       </section>
       {error && dialog !== "delete" && (
@@ -340,30 +353,46 @@ export function LegacyAgentDetail({
 
 export function AgentBadgeDisplaySetting({
   control,
+  inline = false,
 }: {
   control?: React.ComponentProps<typeof Switch>;
+  inline?: boolean;
 }) {
   const preferences = useAgentBadgePreferences();
-  return (
-    <div className="flex items-center justify-between gap-4">
-      <div className="min-w-0">
-        <label htmlFor="show-agent-badges" className="text-sm">
+  const switchControl = (
+    <Switch
+      {...control}
+      id="show-agent-badges"
+      aria-describedby="show-agent-badges-description"
+      checked={preferences.enabled}
+      onCheckedChange={(enabled) =>
+        writeAgentBadgePreferences({ ...readAgentBadgePreferences(), enabled })
+      }
+    />
+  );
+  if (inline) {
+    return (
+      <div className="inline-flex min-w-0 items-center gap-2 text-ui">
+        <label htmlFor="show-agent-badges" className="cursor-pointer font-medium">
           Show Agent badges
         </label>
-        <p id="show-agent-badges-description" className="text-xs text-muted-foreground">
+        <span id="show-agent-badges-description" className="sr-only">
           Show configured badges next to agent names.
-        </p>
+        </span>
+        {switchControl}
       </div>
-      <Switch
-        {...control}
-        id="show-agent-badges"
-        aria-describedby="show-agent-badges-description"
-        checked={preferences.enabled}
-        onCheckedChange={(enabled) =>
-          writeAgentBadgePreferences({ ...readAgentBadgePreferences(), enabled })
-        }
-      />
-    </div>
+    );
+  }
+  return (
+    <SettingsFormRow
+      label="Show Agent badges"
+      htmlFor="show-agent-badges"
+      description="Show configured badges next to agent names."
+      descriptionId="show-agent-badges-description"
+      kind="inline"
+    >
+      {switchControl}
+    </SettingsFormRow>
   );
 }
 

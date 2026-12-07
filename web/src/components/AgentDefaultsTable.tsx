@@ -10,6 +10,7 @@ import { interfaceText } from "@/lib/interfaceText";
 import { Link } from "@/lib/routing";
 import { LayeredEditor, LayeredEditorAction } from "@/components/LayeredEditor";
 import { LayeredOwn, LayeredTable, type LayeredTableProps } from "@/components/LayeredTable";
+import { SettingsFormRow } from "@/components/SettingsFields";
 import { AGENT_CALLING_DEFAULTS_ENTRY } from "@/pages/settings/search/catalog/harnesses";
 import { settingsControlProps } from "@/pages/settings/search/settingsControl";
 import { Button } from "@/components/ui/button";
@@ -678,8 +679,7 @@ export function AgentDefaultsTable({
     const resolved = resolve(row, col);
     const displayed = displayValue(resolved.value, resolved.parent ?? row, col);
     return (
-      <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-sm">
-        <span className="min-w-24">{fieldLabel}</span>
+      <SettingsFormRow label={fieldLabel} kind="inline">
         {readOnly ? (
           <span className="min-w-0 wrap-anywhere text-muted-foreground">{displayed}</span>
         ) : (
@@ -688,13 +688,13 @@ export function AgentDefaultsTable({
             <Button
               variant="outline"
               size="sm"
-              className="min-w-0 max-w-full"
+              className="h-auto min-h-7 max-w-full py-1 text-left whitespace-normal"
               aria-label={interfaceText("agentDetailEditDefault", {
                 field: fieldLabel ?? field,
                 host: hostLabel(col),
               })}
             >
-              <span className="truncate">{displayed}</span>
+              <span className="min-w-0 wrap-anywhere">{displayed}</span>
             </Button>,
           )
         )}
@@ -703,7 +703,7 @@ export function AgentDefaultsTable({
             {status}
           </span>
         )}
-      </div>
+      </SettingsFormRow>
     );
   }
   return (

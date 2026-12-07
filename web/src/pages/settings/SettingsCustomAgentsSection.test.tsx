@@ -54,6 +54,7 @@ vi.mock("@/components/AgentsSettings", async (original) => ({
   AgentTeamActions: () => null,
 }));
 vi.mock("@/pages/settings/AgentDetailPreferences", () => ({
+  AgentPickerVisibility: () => null,
   InstalledAgentPreferences: () => null,
 }));
 vi.mock("@/hooks/useAvailableAgents", async (original) => ({

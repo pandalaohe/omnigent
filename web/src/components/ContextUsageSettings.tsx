@@ -16,6 +16,7 @@ import { AGENT_MARK_CLASS, AgentIntegrationMark, AgentNameTag } from "@/componen
 import { HelpTip } from "@/components/HelpTip";
 import { LayeredEditor, LayeredEditorAction } from "@/components/LayeredEditor";
 import { LayeredMark } from "@/components/LayeredTable";
+import { SettingsFormGrid, SettingsFormRow } from "@/components/SettingsFields";
 import { Button } from "@/components/ui/button";
 import {
   Command,
@@ -954,10 +955,15 @@ export function AgentContextLimits({
   return (
     <section className="space-y-3" aria-label="Context limits">
       <h3 className="text-ui font-medium">Context limits</h3>
-      {["", ...models].map((model) => (
-        <div key={model} className="space-y-2">
-          <h4 className="text-sm font-medium wrap-anywhere">{model || "All models"}</h4>
-          {columns.map((column) => {
+      <SettingsFormGrid>
+        {["", ...models].flatMap((model) => [
+          <h4
+            key={`heading:${model}`}
+            className="col-span-full mt-2 min-w-0 text-sm font-medium wrap-anywhere first:mt-0"
+          >
+            {model || "All models"}
+          </h4>,
+          ...columns.map((column) => {
             const source = { agentName: storageName, harness, model, hostId: column.hostId };
             const level = model
               ? column.all
@@ -982,11 +988,7 @@ export function AgentContextLimits({
             const title = `${model || "All models"} on ${column.label}`;
             const values = <ValueSlots resolved={resolved} level={level} />;
             return (
-              <div
-                key={key}
-                className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-sm"
-              >
-                <span className="min-w-24">{column.label}</span>
+              <SettingsFormRow key={key} label={column.label} kind="inline">
                 {readOnly ? (
                   values
                 ) : (
@@ -995,6 +997,7 @@ export function AgentContextLimits({
                       <Button
                         variant="outline"
                         size="sm"
+                        className="h-auto min-h-7 max-w-full py-1 text-left"
                         aria-label={interfaceText("agentDetailEditContext", { target: title })}
                       >
                         {values}
@@ -1034,11 +1037,11 @@ export function AgentContextLimits({
                     }}
                   />
                 )}
-              </div>
+              </SettingsFormRow>
             );
-          })}
-        </div>
-      ))}
+          }),
+        ])}
+      </SettingsFormGrid>
     </section>
   );
 }
