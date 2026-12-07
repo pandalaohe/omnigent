@@ -15,6 +15,7 @@ import sqlalchemy as sa
 from alembic import command
 from alembic.script import ScriptDirectory
 
+from omnigent.db.cockroachdb import _crdb_server_version, _prepare_crdb_schema_transaction
 from omnigent.db.utils import (
     _build_alembic_config,
     _initialize_or_verify_schema,
@@ -27,13 +28,20 @@ _PARENT_REVISION = "a53c20261103"
 
 
 def _alembic_command(uri: str, engine: sa.Engine, direction: str, revision: str) -> None:
+    """Migrate the way startup does: one connection, committed once the run finishes.
+
+    Later revisions commit part way on CockroachDB, which ``engine.begin()`` refuses.
+    """
     config = _build_alembic_config(uri)
-    with engine.begin() as conn:
+    with engine.connect() as conn:
+        if engine.dialect.name == "cockroachdb":
+            _prepare_crdb_schema_transaction(conn, _crdb_server_version(engine))
         config.attributes["connection"] = conn
         if direction == "upgrade":
             command.upgrade(config, revision)
         else:
             command.downgrade(config, revision)
+        conn.commit()
 
 
 def test_usage_hours_is_on_the_single_head() -> None:

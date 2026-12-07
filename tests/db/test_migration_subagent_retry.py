@@ -6,15 +6,15 @@ from uuid import uuid4
 
 import pytest
 import sqlalchemy as sa
-from alembic import command
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 
 from omnigent.db.subagent_retry import SqlRetryControl, SqlRetryInput
-from omnigent.db.utils import _build_alembic_config, get_or_create_engine
+from omnigent.db.utils import get_or_create_engine
 from omnigent.entities.subagent_retry import InputExecutionClaim
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.subagent_retry_store.sqlalchemy_store import SqlAlchemySubagentRetryStore
+from tests.db.test_migration_usage_hours import _alembic_command
 
 # Tables the revision creates; only the first two survive at head (a85c20261207).
 _CREATED_TABLES = {
@@ -31,17 +31,16 @@ _MIGRATION = "omnigent.db.migrations.versions.a51c20261029_add_subagent_retry_jo
 
 def test_upgrade_is_additive_and_matches_registered_metadata(db_uri):
     engine = get_or_create_engine(db_uri)
-    config = _build_alembic_config(db_uri)
     try:
-        command.downgrade(config, "f3c914a721ab")
+        _alembic_command(db_uri, engine, "downgrade", "f3c914a721ab")
         before = set(sa.inspect(engine).get_table_names())
         users = sa.Table("users", sa.MetaData(), autoload_with=engine)
         with engine.begin() as connection:
             connection.execute(
                 users.insert().values(workspace_id=0, id="preserved", is_admin=False)
             )
-        command.upgrade(config, "a51c20261029")
-        command.upgrade(config, "a51c20261029")
+        _alembic_command(db_uri, engine, "upgrade", "a51c20261029")
+        _alembic_command(db_uri, engine, "upgrade", "a51c20261029")
         inspector = sa.inspect(engine)
         assert set(inspector.get_table_names()) - before == _CREATED_TABLES
         for model in _MODELS:
@@ -57,13 +56,12 @@ def test_upgrade_is_additive_and_matches_registered_metadata(db_uri):
                 == "preserved"
             )
     finally:
-        command.upgrade(config, "head")
+        _alembic_command(db_uri, engine, "upgrade", "head")
 
 
 @pytest.mark.parametrize("model", _MODELS)
 def test_downgrade_refuses_any_retained_journal_table(db_uri, model):
     engine = get_or_create_engine(db_uri)
-    config = _build_alembic_config(db_uri)
     conversations = SqlAlchemyConversationStore(db_uri)
     parent = conversations.create_conversation()
     child = conversations.create_conversation(parent_conversation_id=parent.id)
@@ -80,14 +78,14 @@ def test_downgrade_refuses_any_retained_journal_table(db_uri, model):
         assert count > 0
     try:
         with pytest.raises(RuntimeError, match="retain its additive schema"):
-            command.downgrade(config, "f3c914a721ab")
+            _alembic_command(db_uri, engine, "downgrade", "f3c914a721ab")
         assert {entry.__tablename__ for entry in _MODELS} <= set(
             sa.inspect(engine).get_table_names()
         )
         with engine.connect() as connection:
             assert connection.scalar(sa.select(sa.func.count()).select_from(model)) == count
     finally:
-        command.upgrade(config, "head")
+        _alembic_command(db_uri, engine, "upgrade", "head")
 
 
 @pytest.mark.parametrize("backend", ["sqlite", "postgresql", "mysql", "cockroachdb"])
