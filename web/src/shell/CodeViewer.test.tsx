@@ -1,5 +1,5 @@
 import { readFileSync } from "node:fs";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { type ReactNode, useMemo } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -1184,6 +1184,7 @@ describe("CodeViewer image rendering", () => {
         searchInputRef={noopRef}
         viewMode="source"
       />,
+      { wrapper: Providers },
     );
   }
 
@@ -1231,6 +1232,7 @@ describe("CodeViewer image rendering", () => {
           viewMode="source"
         />
       </ImageLightboxProvider>,
+      { wrapper: Providers },
     );
 
     const img = (await screen.findByAltText("logo.png")) as HTMLImageElement;
@@ -1243,6 +1245,68 @@ describe("CodeViewer image rendering", () => {
     expect(await screen.findByRole("dialog")).toBeDefined();
     expect(screen.getByLabelText("Zoom in")).toBeDefined();
     expect(screen.getByLabelText("Zoom out")).toBeDefined();
+  });
+
+  it("publishes the annotate toggle once the image loads and suspends the zoom click in the mode", async () => {
+    const onAnnotateControlChange = vi.fn();
+    render(
+      <ImageLightboxProvider>
+        <CodeViewer
+          markdownSourceFallback={false}
+          conversationId="conv_1"
+          path="assets/logo.png"
+          fileQuery={makeImageQuery("image/png")}
+          comments={[]}
+          activeSelection={null}
+          onSetActiveSelection={() => {}}
+          panelOpen={true}
+          searchOpen={false}
+          setSearchOpen={() => {}}
+          searchInputRef={noopRef}
+          viewMode="source"
+          onAnnotateControlChange={onAnnotateControlChange}
+        />
+      </ImageLightboxProvider>,
+      { wrapper: Providers },
+    );
+
+    const img = (await screen.findByAltText("logo.png")) as HTMLImageElement;
+    expect(onAnnotateControlChange).not.toHaveBeenCalledWith(
+      expect.objectContaining({ on: false }),
+    );
+    fireEvent.load(img);
+    await waitFor(() =>
+      expect(onAnnotateControlChange).toHaveBeenLastCalledWith(
+        expect.objectContaining({ on: false }),
+      ),
+    );
+
+    const toggle = onAnnotateControlChange.mock.lastCall![0].toggle as () => void;
+    act(() => toggle());
+    await waitFor(() =>
+      expect(onAnnotateControlChange).toHaveBeenLastCalledWith(
+        expect.objectContaining({ on: true }),
+      ),
+    );
+    expect(screen.getByTestId("region-select-layer").dataset.active).toBe("true");
+    fireEvent.click(img);
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // Escape acts only while the preview is on screen (jsdom has no layout).
+    const rects = vi
+      .spyOn(HTMLElement.prototype, "getClientRects")
+      .mockReturnValue({ length: 1 } as unknown as DOMRectList);
+    const escape = new KeyboardEvent("keydown", { key: "Escape", cancelable: true });
+    act(() => {
+      window.dispatchEvent(escape);
+    });
+    rects.mockRestore();
+    expect(escape.defaultPrevented).toBe(true);
+    await waitFor(() =>
+      expect(onAnnotateControlChange).toHaveBeenLastCalledWith(
+        expect.objectContaining({ on: false }),
+      ),
+    );
   });
 });
 
@@ -1471,6 +1535,7 @@ describe("CodeViewer raw binary preview path", () => {
         searchInputRef={noopRef}
         viewMode="source"
       />,
+      { wrapper: Providers },
     );
   }
 

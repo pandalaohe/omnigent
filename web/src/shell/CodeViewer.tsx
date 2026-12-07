@@ -100,6 +100,16 @@ import { type AnnotateControl, HtmlCommentViewer } from "./HtmlCommentViewer";
 import { PreviewCommentBanner } from "./PreviewCommentBanner";
 import { TruncatedBanner } from "./TruncatedBanner";
 import { useLightbox } from "@/components/ImageLightbox";
+import { AnnotationComposer } from "./AnnotationComposer";
+import { RegionSelectLayer } from "./annotate/RegionSelectLayer";
+import { cropSurfaceRegion, type SurfaceBox } from "./annotate/surfaceCrop";
+import {
+  type SurfaceAnnotationProps,
+  buildSurfaceAnchor,
+  selectSurfaceComment,
+  surfaceAnnotations,
+  useSurfaceAnnotate,
+} from "./annotate/useSurfaceAnnotate";
 import { getEmbedRoot } from "@/lib/host";
 import { hasCommandModifier } from "@/lib/hotkeys";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
@@ -502,21 +512,94 @@ const CHECKERBOARD_STYLE: React.CSSProperties = {
   backgroundPosition: "0 0, 0 8px, 8px -8px, -8px 0",
 };
 
+const IMAGE_SURFACE = { type: "image" } as const;
+
 function ImageViewer({
   blob,
   data,
   path,
   onContentFitWidth,
+  annotation,
 }: {
   blob?: Blob;
   data?: FileContentResponse;
   path: string;
   onContentFitWidth?: (width: number | null) => void;
+  annotation?: SurfaceAnnotationProps;
 }) {
   const [url, setUrl] = useState<string | null>(null);
   const [errored, setErrored] = useState(false);
+  const [loaded, setLoaded] = useState(false);
   const { open } = useLightbox();
   const truncated = data?.truncated ?? false;
+  const previewRef = useRef<HTMLDivElement>(null);
+  const imageRef = useRef<HTMLImageElement>(null);
+  // The layer sits exactly on the rendered image box inside the scrolling body.
+  const [imageBox, setImageBox] = useState<{ x: number; y: number; w: number; h: number } | null>(
+    null,
+  );
+  const comments = annotation?.comments ?? EMPTY_COMMENTS;
+  const annotate = useSurfaceAnnotate({
+    sessionId: annotation?.sessionId ?? "",
+    path,
+    comments,
+    canEdit: annotation?.canEdit ?? false,
+    ready: loaded && !errored,
+    containerRef: previewRef,
+    onAnnotateControlChange: annotation?.onAnnotateControlChange,
+    onAnnotationStacked: annotation?.onAnnotationStacked,
+  });
+  const saved = useMemo(
+    () =>
+      surfaceAnnotations(comments, path)
+        .filter((entry) => entry.surface.type === "image")
+        .map((entry) => ({ ...entry, active: entry.id === annotation?.activeCommentId })),
+    [comments, path, annotation?.activeCommentId],
+  );
+
+  const measureImage = useCallback(() => {
+    const image = imageRef.current;
+    setImageBox(
+      image
+        ? { x: image.offsetLeft, y: image.offsetTop, w: image.offsetWidth, h: image.offsetHeight }
+        : null,
+    );
+  }, []);
+  useEffect(() => {
+    const image = imageRef.current;
+    if (!loaded || !image || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(measureImage);
+    observer.observe(image);
+    return () => observer.disconnect();
+  }, [loaded, measureImage]);
+
+  const handleBox = (box: SurfaceBox, layerRect: DOMRect) => {
+    const image = imageRef.current;
+    const preview = previewRef.current;
+    if (!image || !preview) return;
+    const anchor = buildSurfaceAnchor({
+      surface: IMAGE_SURFACE,
+      box,
+      width: image.naturalWidth,
+      height: image.naturalHeight,
+      text: "",
+    });
+    if (!anchor) return;
+    const previewRect = preview.getBoundingClientRect();
+    annotate.pick({
+      anchor,
+      screenshot: cropSurfaceRegion(image, image.naturalWidth, image.naturalHeight, box),
+      rect: {
+        x: layerRect.left - previewRect.left + box.x * layerRect.width,
+        y: layerRect.top - previewRect.top + box.y * layerRect.height,
+        w: box.w * layerRect.width,
+        h: box.h * layerRect.height,
+      },
+      box,
+      surface: IMAGE_SURFACE,
+      label: anchor.target.label,
+    });
+  };
 
   // Create the object URL in an effect and revoke it on cleanup so the blob is
   // released when the file changes or the viewer unmounts (avoids a leak).
@@ -536,6 +619,7 @@ function ImageViewer({
       return;
     }
     setErrored(false);
+    setLoaded(false);
     const objectUrl = URL.createObjectURL(sourceBlob);
     setUrl(objectUrl);
     return () => URL.revokeObjectURL(objectUrl);
@@ -550,20 +634,53 @@ function ImageViewer({
         : "Unable to render image."}
     </div>
   ) : (
-    <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-4">
-      {url && (
-        <img
-          src={url}
-          alt={filename}
-          onLoad={(e) => {
-            const w = e.currentTarget.naturalWidth;
-            onContentFitWidth?.(w > 0 ? Math.round(w) + 48 : null);
-          }}
-          onError={() => setErrored(true)}
-          onClick={() => open({ src: url, alt: filename })}
-          className="max-h-full max-w-full cursor-zoom-in object-contain"
-          style={CHECKERBOARD_STYLE}
-          title="Click to zoom"
+    <div ref={previewRef} className="relative flex min-h-0 flex-1 flex-col">
+      <div className="relative flex min-h-0 flex-1 items-center justify-center overflow-auto p-4">
+        {url && (
+          <img
+            ref={imageRef}
+            src={url}
+            alt={filename}
+            onLoad={(e) => {
+              const w = e.currentTarget.naturalWidth;
+              onContentFitWidth?.(w > 0 ? Math.round(w) + 48 : null);
+              setLoaded(true);
+              measureImage();
+            }}
+            onError={() => setErrored(true)}
+            onClick={() => {
+              if (!annotate.on) open({ src: url, alt: filename });
+            }}
+            className={cn("max-h-full max-w-full object-contain", !annotate.on && "cursor-zoom-in")}
+            style={CHECKERBOARD_STYLE}
+            title={annotate.on ? undefined : "Click to zoom"}
+          />
+        )}
+        {imageBox && (annotate.on || saved.length > 0) && (
+          <div
+            className="absolute"
+            style={{ left: imageBox.x, top: imageBox.y, width: imageBox.w, height: imageBox.h }}
+          >
+            <RegionSelectLayer
+              active={annotate.on && !annotate.pendingPick}
+              saved={saved}
+              pending={annotate.pendingPick?.box ?? null}
+              onBox={handleBox}
+              onSelectSaved={(id) =>
+                annotation && selectSurfaceComment(comments, id, annotation.onSetActiveSelection)
+              }
+            />
+          </div>
+        )}
+      </div>
+      {annotate.pendingPick && (
+        <AnnotationComposer
+          label={annotate.pendingPick.label}
+          viewportRect={annotate.pendingPick.rect}
+          previewRef={previewRef}
+          iframe={null}
+          onSubmit={annotate.submit}
+          onCancel={annotate.cancel}
         />
       )}
     </div>
@@ -719,6 +836,26 @@ export function CodeViewer({
   const previewComments = useMemo(
     () => [...comments, ...addressedComments.filter((c) => c.id === activeCommentId)],
     [comments, addressedComments, activeCommentId],
+  );
+  const surfaceAnnotation = useMemo<SurfaceAnnotationProps>(
+    () => ({
+      sessionId: conversationId,
+      canEdit,
+      comments: previewComments,
+      activeCommentId,
+      onSetActiveSelection,
+      onAnnotateControlChange,
+      onAnnotationStacked,
+    }),
+    [
+      conversationId,
+      canEdit,
+      previewComments,
+      activeCommentId,
+      onSetActiveSelection,
+      onAnnotateControlChange,
+      onAnnotationStacked,
+    ],
   );
   const sourceComments = useMemo(
     () => comments.filter((c) => !isRenderedTextAnchor(c.anchor_content)),
@@ -1158,6 +1295,7 @@ export function CodeViewer({
             blob={binaryQuery.data.blob}
             path={path}
             onContentFitWidth={onContentFitWidth}
+            annotation={surfaceAnnotation}
           />
         );
       }
@@ -1278,7 +1416,14 @@ export function CodeViewer({
     );
   }
   if (fileQuery.data && isImageFile(path, fileQuery.data.content_type)) {
-    return <ImageViewer data={fileQuery.data} path={path} onContentFitWidth={onContentFitWidth} />;
+    return (
+      <ImageViewer
+        data={fileQuery.data}
+        path={path}
+        onContentFitWidth={onContentFitWidth}
+        annotation={surfaceAnnotation}
+      />
+    );
   }
   if (fileQuery.data && isPdfFile(path, fileQuery.data.content_type)) {
     return (
