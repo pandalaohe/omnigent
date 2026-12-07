@@ -31,8 +31,8 @@ from omnigent.permission_tiers import (
     adapt_tool_call,
     decide_tier,
     load_rules,
-    plan_visible_tool_names,
 )
+from omnigent.permission_tiers.pi_light import plan_visible_tool_names
 from omnigent.runner.tool_dispatch import _execute_schedule, should_dispatch_locally
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app

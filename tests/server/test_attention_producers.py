@@ -27,8 +27,8 @@ from omnigent.permission_tiers import (
     ToolKind,
     TrustedHostContext,
     adapt_tool_call,
-    plan_visible_tool_names,
 )
+from omnigent.permission_tiers.pi_light import plan_visible_tool_names
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.tool_dispatch import _execute_schedule
 from omnigent.runtime import pending_inputs
