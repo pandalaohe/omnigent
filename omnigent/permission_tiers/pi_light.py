@@ -51,6 +51,8 @@ _WRITE_COMMANDS = frozenset(
 )
 # Other tools (bridged MCP servers) are scanned when they carry a command field.
 _COMMAND_KEYS = ("command", "cmd", "CommandLine", "script")
+# Task board tools whose read actions plan allows; their writes stay refused.
+_PLAN_ACTION_TOOLS = ("sys_schedule", "sys_task", "sys_attention", "sys_digest")
 _PLAN_READ_TOOLS = frozenset(
     (
         *_READ_PATH,
@@ -60,6 +62,7 @@ _PLAN_READ_TOOLS = frozenset(
         *_CONTROL_TOOLS,
         "sys_child_cap",
         "sys_child_checkin",
+        *_PLAN_ACTION_TOOLS,
     )
 )
 _PLAN_READERS = frozenset(
@@ -236,12 +239,41 @@ def _plan(
         )
     if name not in _PLAN_READ_TOOLS and not (name == "tool_search" and tool_search):
         return _plan_refusal(name)
+    if name in _PLAN_ACTION_TOOLS and not _plan_action_is_read(name, arguments):
+        return _plan_refusal(name)
     if name == "sys_host_restart" and arguments.get("dry_run", True) is not True:
         return _plan_refusal(name)
     path = _read_target(name, arguments)
     if path is not None and _is_key_material(_resolve(path, facts)):
         return TierDecision(Verdict.DENY, "Plan mode does not read key material")
     return TierDecision(Verdict.ALLOW)
+
+
+def _plan_action_is_read(name: str, arguments: Mapping[str, object]) -> bool:
+    try:
+        if name == "sys_schedule":
+            from omnigent.tools.builtins.schedule import validate_schedule_arguments
+
+            return validate_schedule_arguments(arguments) in {"list", "suggest"}
+        if name == "sys_digest":
+            from omnigent.tools.builtins.digest import (
+                DIGEST_READ_ACTIONS,
+                validate_digest_arguments,
+            )
+
+            return validate_digest_arguments(arguments) in DIGEST_READ_ACTIONS
+        from omnigent.tools.builtins.task_board import (
+            ATTENTION_READ_ACTIONS,
+            TASK_READ_ACTIONS,
+            validate_attention_arguments,
+            validate_task_arguments,
+        )
+
+        if name == "sys_task":
+            return validate_task_arguments(arguments) in TASK_READ_ACTIONS
+        return validate_attention_arguments(arguments) in ATTENTION_READ_ACTIONS
+    except ValueError:
+        return False
 
 
 def _plan_shell_refusal(command: object, facts: PiHostFacts) -> str | None:

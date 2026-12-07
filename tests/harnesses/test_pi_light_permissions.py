@@ -228,6 +228,26 @@ def test_plan_tool_search_needs_the_session_opt_in() -> None:
     assert enabled.action == Verdict.ALLOW
 
 
+@pytest.mark.parametrize(
+    ("name", "arguments", "expected"),
+    [
+        ("sys_task", {"action": "list", "project": "p1"}, Verdict.ALLOW),
+        ("sys_task", {"action": "create", "title": "Ship"}, Verdict.DENY),
+        ("sys_attention", {"action": "settings_get", "project": "p1"}, Verdict.ALLOW),
+        ("sys_attention", {"action": "watch", "ref": "native/n-1", "watch": True}, Verdict.DENY),
+        ("sys_schedule", {"action": "list"}, Verdict.ALLOW),
+        ("sys_schedule", {"action": "cancel", "id": "r1"}, Verdict.DENY),
+        ("sys_digest", {"action": "list"}, Verdict.ALLOW),
+        ("sys_digest", {"action": "delete", "id": "morning"}, Verdict.DENY),
+        ("sys_task", {"action": "get"}, Verdict.DENY),
+    ],
+)
+def test_plan_allows_task_board_reads_only(
+    name: str, arguments: dict[str, object], expected: Verdict
+) -> None:
+    assert evaluate_pi_call("plan", name, arguments, POSIX).action == expected
+
+
 def test_registry_tools_plan_refuses_and_auto_checks_final_arguments() -> None:
     args = {"query": "x"}
     plan = evaluate_pi_call("plan", "notes__search", args, POSIX, registry_tool=True)
