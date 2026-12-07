@@ -8,7 +8,7 @@ import pytest
 
 from omnigent.permission_tiers import Verdict
 from omnigent.permission_tiers.pi_light import (
-    MAX_COMMAND_CHARS,
+    MAX_COMMAND_BYTES,
     PiHostFacts,
     evaluate_pi_call,
 )
@@ -19,6 +19,7 @@ WINDOWS = PiHostFacts(platform="windows", home=r"C:\Users\sample", cwd=r"C:\work
 SSH_DIR = "~/." + "ssh"
 PRIVATE_KEY = f"{SSH_DIR}/id_" + "ed25519"
 DOTENV = "." + "env"
+CERT_NAME = "archive." + "pem"
 
 
 def _bash(command: str, mode: str = "auto", facts: PiHostFacts = POSIX):
@@ -41,6 +42,8 @@ def _bash(command: str, mode: str = "auto", facts: PiHostFacts = POSIX):
         "env FOO=1 python -c 'print(1)'",
         f"cat {DOTENV}.example",
         "echo x > ~/.bashrc",
+        f"rg '{CERT_NAME}' README.md",
+        "cp .git/config backup.txt",
     ],
 )
 def test_auto_allows_ordinary_commands_without_review(command: str) -> None:
@@ -86,6 +89,9 @@ def test_auto_allows_ordinary_commands_without_review(command: str) -> None:
         ("ssh host-a.local 'rm -rf /srv/data'", "over ssh"),
         ("docker volume rm data", "container or volume removal"),
         (":(){ :|:& };:", "fork bomb"),
+        ("echo x | tee .git/config", "writes inside .git"),
+        ("cp build/hosts /etc/hosts", "writes a system path"),
+        (f"base64 < {PRIVATE_KEY}", "reads key material"),
     ],
 )
 def test_auto_sends_severe_commands_to_review(command: str, reason: str) -> None:
@@ -151,7 +157,9 @@ def test_bridged_meta_call_is_checked_on_inner_arguments() -> None:
 
 def test_unparseable_text_is_allowed_and_logged(caplog: pytest.LogCaptureFixture) -> None:
     caplog.set_level(logging.INFO, logger="omnigent.permission_tiers.pi_light")
-    for command in ("echo 'unterminated", "x" * (MAX_COMMAND_CHARS + 1)):
+    # The limit counts UTF-8 bytes, not characters.
+    oversized = "rm -rf build; echo " + "é" * (MAX_COMMAND_BYTES // 2)
+    for command in ("echo 'unterminated", "x" * (MAX_COMMAND_BYTES + 1), oversized):
         decision = _bash(command)
         assert (decision.action, decision.reason) == (Verdict.ALLOW, "unclassified:unparseable")
     assert "unparseable" in caplog.text
@@ -174,6 +182,11 @@ def test_unparseable_text_is_allowed_and_logged(caplog: pytest.LogCaptureFixture
         ("bash", {"command": "npm test"}, Verdict.DENY),
         ("bash", {"command": "git push"}, Verdict.DENY),
         ("bash", {"command": "find . -delete"}, Verdict.DENY),
+        ("bash", {"command": "find . -fprint0 out.txt"}, Verdict.DENY),
+        ("bash", {"command": "git diff --output=patch.txt"}, Verdict.DENY),
+        ("bash", {"command": f"rg -n '{CERT_NAME}' src"}, Verdict.ALLOW),
+        ("sys_host_restart", {"host": "h"}, Verdict.ALLOW),
+        ("sys_host_restart", {"host": "h", "dry_run": False}, Verdict.DENY),
         ("bash", {"command": f"cat {PRIVATE_KEY}"}, Verdict.DENY),
         ("tool_search", {"query": "x"}, Verdict.DENY),
     ],
@@ -194,11 +207,14 @@ def test_plan_tool_search_needs_the_session_opt_in() -> None:
     assert enabled.action == Verdict.ALLOW
 
 
-def test_plan_refuses_registry_tools_and_auto_allows_them() -> None:
+def test_registry_tools_plan_refuses_and_auto_checks_final_arguments() -> None:
     args = {"query": "x"}
     plan = evaluate_pi_call("plan", "notes__search", args, POSIX, registry_tool=True)
     auto = evaluate_pi_call("auto", "notes__search", args, POSIX, registry_tool=True)
     assert (plan.action, auto.action) == (Verdict.DENY, Verdict.ALLOW)
+    severe = {"command": "git push --force origin main"}
+    decision = evaluate_pi_call("auto", "ops__run", severe, POSIX, registry_tool=True)
+    assert decision.action == Verdict.ASK
 
 
 @pytest.mark.parametrize("mode", ["full"])

@@ -903,6 +903,8 @@ def write_extension_files(
         "grep",
         "find",
         "ls",
+        "bash",
+        "powershell",
         "manage_todo_list",
         *(["tool_search"] if defer_non_core else ()),
         *tool_names,

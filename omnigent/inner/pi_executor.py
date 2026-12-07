@@ -1414,6 +1414,8 @@ def _generate_extension_js(
         "grep",
         "find",
         "ls",
+        "bash",
+        "powershell",
         *(["tool_search"] if defer_non_core else ()),
         *(tool["name"] for tool in descriptors),
     ]

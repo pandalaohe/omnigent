@@ -32,10 +32,18 @@ from omnigent.tools.exposure import CALL_TOOL, unwrap_meta_call
 
 _logger = logging.getLogger(__name__)
 
-MAX_COMMAND_CHARS = 16 * 1024
+MAX_COMMAND_BYTES = 16 * 1024
 _MAX_DEPTH = 4
 PI_OPTIONAL_READ_PATH = frozenset(("grep", "find", "ls"))
 _SHELL_TOOLS = frozenset(("bash", "powershell"))
+_SEARCH_COMMANDS = frozenset(("grep", "egrep", "fgrep", "rg", "ag", "ack", "select-string", "sls"))
+_WRITE_COMMANDS = frozenset(
+    (
+        *("tee", "cp", "mv", "install", "ln", "rsync", "touch", "truncate"),
+        *("set-content", "add-content", "out-file", "new-item", "copy-item", "move-item"),
+        *("sc", "ac", "ni", "cpi", "mi"),
+    )
+)
 # Other tools (bridged MCP servers) are scanned when they carry a command field.
 _COMMAND_KEYS = ("command", "cmd", "CommandLine", "script")
 _PLAN_READ_TOOLS = frozenset(
@@ -51,10 +59,10 @@ _PLAN_READ_TOOLS = frozenset(
 )
 _PLAN_READERS = frozenset(
     (
-        *("basename", "bat", "cat", "cut", "date", "diff", "dirname", "du", "echo", "file"),
+        *("basename", "bat", "cat", "cut", "diff", "dirname", "du", "echo", "file"),
         *("grep", "egrep", "fgrep", "rg", "head", "tail", "jq", "less", "more", "ls", "nl"),
         *("od", "printf", "pwd", "readlink", "realpath", "stat", "tree", "type", "uniq", "wc"),
-        *("which", "xxd", "md5sum", "sha256sum", "shasum", "find", "whoami", "uname"),
+        *("which", "md5sum", "sha256sum", "shasum", "find", "whoami", "uname"),
         *("get-content", "gc", "get-childitem", "gci", "dir", "select-string", "sls"),
         *("get-item", "test-path", "resolve-path", "get-location"),
     )
@@ -62,7 +70,7 @@ _PLAN_READERS = frozenset(
 _GIT_READS = frozenset(
     ("status", "log", "diff", "show", "rev-parse", "ls-files", "blame", "grep", "describe")
 )
-_FIND_WRITES = frozenset(("-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fls"))
+_FIND_WRITES = ("-delete", "-exec", "-ok", "-fprint", "-fls")
 _PLAN_METACHARACTERS = frozenset(";&|<>$`(){}\n\r")
 _WRITE_REDIRECTS = frozenset((">", ">>", ">|", "&>", "&>>", "<>"))
 _READ_REDIRECTS = frozenset(("<", "<<", "<<-", "<<<", "<&", ">&"))
@@ -197,8 +205,6 @@ def evaluate_pi_call(
         if registry_tool:
             return _plan_refusal(name)
         return _plan(name, arguments, facts, allow_builtin_tool_search)
-    if registry_tool:
-        return TierDecision(Verdict.ALLOW)
     reason = _auto_reason(name, arguments, facts)
     if reason is None:
         return TierDecision(Verdict.ALLOW)
@@ -225,6 +231,8 @@ def _plan(
         )
     if name not in _PLAN_READ_TOOLS and not (name == "tool_search" and tool_search):
         return _plan_refusal(name)
+    if name == "sys_host_restart" and arguments.get("dry_run", True) is not True:
+        return _plan_refusal(name)
     path = _read_target(name, arguments)
     if path is not None and _is_key_material(_resolve(path, facts)):
         return TierDecision(Verdict.DENY, "Plan mode does not read key material")
@@ -233,7 +241,7 @@ def _plan(
 
 def _plan_shell_refusal(command: object, facts: PiHostFacts) -> str | None:
     refusal = "Plan mode runs one read-only command without shell operators"
-    if not isinstance(command, str) or len(command) > MAX_COMMAND_CHARS:
+    if not isinstance(command, str) or _too_long(command):
         return refusal
     if any(char in _PLAN_METACHARACTERS for char in command):
         return refusal
@@ -249,10 +257,16 @@ def _plan_shell_refusal(command: object, facts: PiHostFacts) -> str | None:
         if _git_subcommand(words[1:])[0] not in _GIT_READS:
             return refusal
     elif command_name not in _PLAN_READERS or (
-        command_name == "find" and any(arg in _FIND_WRITES for arg in args)
+        command_name == "find" and any(arg.startswith(_FIND_WRITES) for arg in args)
     ):
         return refusal
-    if any(_is_key_material(_resolve(word, facts)) for word in _operands(words[1:])):
+    if any(arg.startswith("--output") for arg in args) or (
+        command_name == "tree" and "-o" in args
+    ):
+        return refusal
+    if any(
+        _is_key_material(_resolve(word, facts)) for word in _path_operands(command_name, words[1:])
+    ):
         return "Plan mode does not read key material"
     return None
 
@@ -293,7 +307,7 @@ def _auto_reason(name: str, arguments: Mapping[str, object], facts: PiHostFacts)
 def _command_reason(
     text: str, facts: PiHostFacts, *, windows_shell: bool, depth: int
 ) -> str | None:
-    if len(text) > MAX_COMMAND_CHARS or depth > _MAX_DEPTH:
+    if _too_long(text) or depth > _MAX_DEPTH:
         raise _Unparseable("command too long or nested too deep")
     if _FORK_BOMB.search(text):
         return "fork bomb"
@@ -323,6 +337,8 @@ def _command_reason(
             index += 1
             if token in _WRITE_REDIRECTS and (reason := _write_reason(target, facts)):
                 return reason
+            if token == "<" and _is_key_material(_resolve(target, facts)):
+                return "reads key material"
             continue
         if not token or token.strip("();<>|&"):
             words.append(token)
@@ -398,7 +414,11 @@ def _segment_reason(raw_words: list[str], context: _Context) -> str | None:
     )
     if reason:
         return reason
-    if any(_is_key_material(_resolve(word, facts)) for word in _operands(args)):
+    if command in _WRITE_COMMANDS:
+        for word in _write_operands(command, args):
+            if reason := _write_reason(word, facts):
+                return reason
+    if any(_is_key_material(_resolve(word, facts)) for word in _path_operands(command, args)):
         return "touches key material"
     return None
 
@@ -643,6 +663,26 @@ def _xargs_command(args: list[str]) -> list[str]:
         flag = args[index]
         index += 2 if flag in ("-I", "-n", "-P", "-L", "-d", "-s", "-E", "-a") else 1
     return args[index:]
+
+
+def _too_long(text: str) -> bool:
+    return len(text.encode("utf-8", errors="replace")) > MAX_COMMAND_BYTES
+
+
+def _path_operands(command: str, args: list[str]) -> list[str]:
+    """Operands that may name files; a search command's first operand is its pattern."""
+    operands = _operands(args)
+    if command in _SEARCH_COMMANDS and not any(arg in ("-e", "-f", "--regexp") for arg in args):
+        return operands[1:]
+    return operands
+
+
+def _write_operands(command: str, args: list[str]) -> list[str]:
+    """Targets a write command creates or replaces."""
+    operands = _operands(args)
+    if command in ("cp", "mv", "install", "ln", "rsync", "copy-item", "move-item", "cpi", "mi"):
+        return operands[-1:] if len(operands) > 1 else []
+    return operands
 
 
 def _operands(args: Iterable[str]) -> list[str]:

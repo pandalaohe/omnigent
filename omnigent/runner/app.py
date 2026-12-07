@@ -16962,7 +16962,11 @@ def create_runner_app(
             "permission_tier_commit",
             "permission_tier_rollback",
         }:
-            from omnigent.permission_tiers import NON_FULL_TIERS, PERMISSION_TIERS
+            from omnigent.permission_tiers import (
+                NON_FULL_TIERS,
+                PERMISSION_TIERS,
+                normalize_pi_mode,
+            )
             from omnigent.server.permission_tiers import (
                 LIVE_PERMISSION_SWITCH_PREFIX,
                 read_permission_state,
@@ -16988,6 +16992,10 @@ def create_runner_app(
                 or type(expected_revision) is not int
             ):
                 return JSONResponse(status_code=400, content={"error": "invalid_input"})
+            # Acks echo the wire value; Pi state and comparisons use the canonical mode.
+            wire_target = target
+            if harness in ("pi", "pi-native"):
+                target = normalize_pi_mode(target)
             live_switch = transaction_id.startswith(LIVE_PERMISSION_SWITCH_PREFIX)
             lifecycle_lock = _cli_runtime_lifecycle.lock_for(conversation_id)
             if lifecycle_lock.locked():
@@ -17012,7 +17020,7 @@ def create_runner_app(
                         content={
                             "committed": True,
                             "transaction_id": transaction_id,
-                            "permission_tier": target,
+                            "permission_tier": wire_target,
                             "tier_revision": state.revision,
                             "permission_tiers_capability": PERMISSION_TIERS_CAPABILITY,
                         }
@@ -17153,7 +17161,7 @@ def create_runner_app(
                         content={
                             "prepared": True,
                             "transaction_id": transaction_id,
-                            "permission_tier": target,
+                            "permission_tier": wire_target,
                             "tier_revision": expected_revision,
                             "permission_tiers_capability": PERMISSION_TIERS_CAPABILITY,
                         }
@@ -17283,7 +17291,7 @@ def create_runner_app(
                     content={
                         "committed": True,
                         "transaction_id": transaction_id,
-                        "permission_tier": target,
+                        "permission_tier": wire_target,
                         "tier_revision": new_revision,
                         "permission_tiers_capability": PERMISSION_TIERS_CAPABILITY,
                     }
