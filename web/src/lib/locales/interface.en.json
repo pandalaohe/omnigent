@@ -147,5 +147,14 @@
   "agentControlsModelCatalogEmptyHint": "No synced models for this host yet — type any model name.",
   "agentControlsModelInvalidName": "Enter a valid model id (no spaces, leading dashes, or shell characters).",
   "agentControlsModelDuplicateKey": "A rule for {{value}} already exists.",
-  "agentControlsModelSameTarget": "Target model must differ from the requested model."
+  "agentControlsModelSameTarget": "Target model must differ from the requested model.",
+  "modelProvidersListLabel": "Model providers list",
+  "modelProvidersDetailLabel": "Model provider details",
+  "modelProvidersModelsRegion": "Provider models",
+  "modelProvidersEmptySelection": "Select a provider from the list to view or edit its settings, or add a new provider.",
+  "modelProvidersEmptyPane": "Add a model provider to configure its endpoint, key, and model list.",
+  "modelProvidersDiscardTitle": "Discard unsaved changes?",
+  "modelProvidersDiscardDescription": "You have unsaved changes to this model provider. Discard them and continue?",
+  "modelProvidersDiscardConfirm": "Discard changes",
+  "modelProvidersKeepEditing": "Keep editing"
 }

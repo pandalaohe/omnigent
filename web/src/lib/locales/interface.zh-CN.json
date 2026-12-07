@@ -147,5 +147,14 @@
   "agentControlsModelCatalogEmptyHint": "该主机暂无已同步模型，可直接输入模型名称。",
   "agentControlsModelInvalidName": "请输入有效的模型 ID（不能包含空格、前导 - 或 shell 特殊字符）。",
   "agentControlsModelDuplicateKey": "已存在 {{value}} 的映射规则。",
-  "agentControlsModelSameTarget": "目标模型不能与请求模型相同。"
+  "agentControlsModelSameTarget": "目标模型不能与请求模型相同。",
+  "modelProvidersListLabel": "模型提供商列表",
+  "modelProvidersDetailLabel": "模型提供商详情",
+  "modelProvidersModelsRegion": "提供商模型列表",
+  "modelProvidersEmptySelection": "从左侧选择一个提供商以查看或编辑设置，或添加新的提供商。",
+  "modelProvidersEmptyPane": "添加一个模型提供商以配置端点、密钥和模型列表。",
+  "modelProvidersDiscardTitle": "放弃未保存的修改？",
+  "modelProvidersDiscardDescription": "当前模型提供商有未保存的修改。要放弃修改并切换吗？",
+  "modelProvidersDiscardConfirm": "放弃修改",
+  "modelProvidersKeepEditing": "继续编辑"
 }
