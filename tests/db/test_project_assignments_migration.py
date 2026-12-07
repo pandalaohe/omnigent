@@ -211,3 +211,85 @@ def test_drop_project_assignments_migration_resumes_after_partial_drop(tmp_path:
     finally:
         engine.dispose()
         clear_engine_cache()
+
+
+def test_drop_project_assignments_sqlite_rename_failure_rolls_back_and_retries(
+    tmp_path: Path,
+) -> None:
+    """Interrupted SQLite rename in ``a83c20261207`` upgrade/downgrade leaves no temp table."""
+    import pytest
+
+    previous = "a82c20261207"
+    target = "a83c20261207"
+    uri = f"sqlite:///{tmp_path / 'drop-assignments-rename-retry.db'}"
+    config = _build_alembic_config(uri)
+    engine = sa.create_engine(uri)
+    try:
+        command.upgrade(config, previous)
+
+        triggered_up = False
+
+        def fail_upgrade_rename(_conn, _cursor, statement, _params, _ctx, _execmany) -> None:
+            nonlocal triggered_up
+            upper = statement.upper()
+            if not triggered_up and "RENAME TO" in upper and "PROJECTS" in upper:
+                triggered_up = True
+                raise RuntimeError("injected projects upgrade rename failure")
+
+        sa.event.listen(sa.Engine, "before_cursor_execute", fail_upgrade_rename)
+        try:
+            with pytest.raises(RuntimeError, match="injected projects upgrade rename failure"):
+                command.upgrade(config, target)
+        finally:
+            sa.event.remove(sa.Engine, "before_cursor_execute", fail_upgrade_rename)
+
+        assert triggered_up
+        with engine.connect() as conn:
+            assert conn.scalar(sa.text("SELECT version_num FROM alembic_version")) == previous
+        inspector = sa.inspect(engine)
+        tables = set(inspector.get_table_names())
+        assert not [t for t in tables if t.startswith("_alembic_tmp_")]
+        assert {"assignments", "assignment_attempts", "assignment_messages"} <= tables
+        assert {"collaboration_enabled", "collaboration_revision"} <= {
+            c["name"] for c in inspector.get_columns("projects")
+        }
+
+        command.upgrade(config, target)
+        with engine.connect() as conn:
+            assert conn.scalar(sa.text("SELECT version_num FROM alembic_version")) == target
+
+        triggered_down = False
+
+        def fail_downgrade_rename(_conn, _cursor, statement, _params, _ctx, _execmany) -> None:
+            nonlocal triggered_down
+            upper = statement.upper()
+            if not triggered_down and "RENAME TO" in upper and "PROJECTS" in upper:
+                triggered_down = True
+                raise RuntimeError("injected projects downgrade rename failure")
+
+        sa.event.listen(sa.Engine, "before_cursor_execute", fail_downgrade_rename)
+        try:
+            with pytest.raises(RuntimeError, match="injected projects downgrade rename failure"):
+                command.downgrade(config, previous)
+        finally:
+            sa.event.remove(sa.Engine, "before_cursor_execute", fail_downgrade_rename)
+
+        assert triggered_down
+        with engine.connect() as conn:
+            assert conn.scalar(sa.text("SELECT version_num FROM alembic_version")) == target
+        inspector = sa.inspect(engine)
+        assert not [t for t in inspector.get_table_names() if t.startswith("_alembic_tmp_")]
+
+        command.downgrade(config, previous)
+        with engine.connect() as conn:
+            assert conn.scalar(sa.text("SELECT version_num FROM alembic_version")) == previous
+        inspector = sa.inspect(engine)
+        assert {"assignments", "assignment_attempts", "assignment_messages"} <= set(
+            inspector.get_table_names()
+        )
+        assert {"collaboration_enabled", "collaboration_revision"} <= {
+            c["name"] for c in inspector.get_columns("projects")
+        }
+    finally:
+        engine.dispose()
+        clear_engine_cache()

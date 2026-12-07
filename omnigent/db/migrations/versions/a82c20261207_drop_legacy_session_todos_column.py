@@ -10,7 +10,8 @@ Create Date: 2026-12-07 10:55:00.000000
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import contextlib
+from collections.abc import Iterator, Sequence
 
 import sqlalchemy as sa
 from alembic import op
@@ -19,6 +20,34 @@ revision: str = "a82c20261207"
 down_revision: str | None = "a81c20261204"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
+
+
+@contextlib.contextmanager
+def sqlite_ddl_savepoint(name: str) -> Iterator[None]:
+    """Wrap online SQLite DDL in a savepoint so interrupted rebuilds roll back atomically."""
+    migration_context = op.get_context()
+    if migration_context.as_sql or migration_context.dialect.name != "sqlite":
+        yield
+        return
+    op.execute(sa.text(f"SAVEPOINT {name}"))
+    try:
+        yield
+    except BaseException:
+        op.execute(sa.text(f"ROLLBACK TO SAVEPOINT {name}"))
+        op.execute(sa.text(f"RELEASE SAVEPOINT {name}"))
+        raise
+    else:
+        op.execute(sa.text(f"RELEASE SAVEPOINT {name}"))
+
+
+def flush_cockroachdb_schema_change() -> None:
+    """Publish pending CockroachDB schema changes before reversing them in the same chain."""
+    migration_context = op.get_context()
+    if migration_context.as_sql or migration_context.dialect.name != "cockroachdb":
+        return
+    bind = op.get_bind()
+    bind.commit()
+    bind.execute(sa.text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
 
 
 def preflight_mysql_deep_downgrade() -> None:
@@ -80,9 +109,13 @@ def _metadata_columns() -> set[str] | None:
 
 def upgrade() -> None:
     """Remove the unused standalone ``session_todos`` metadata column."""
+    flush_cockroachdb_schema_change()
     columns = _metadata_columns()
     if columns is None or "session_todos" in columns:
-        with op.batch_alter_table("omnigent_conversation_metadata") as batch_op:
+        with (
+            sqlite_ddl_savepoint("sp_a82c20261207_drop_session_todos"),
+            op.batch_alter_table("omnigent_conversation_metadata") as batch_op,
+        ):
             batch_op.drop_column("session_todos")
 
 
@@ -95,3 +128,4 @@ def downgrade() -> None:
             "omnigent_conversation_metadata",
             sa.Column("session_todos", sa.LargeBinary(), nullable=True),
         )
+    flush_cockroachdb_schema_change()

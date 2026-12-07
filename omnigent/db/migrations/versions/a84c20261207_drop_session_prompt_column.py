@@ -8,7 +8,9 @@ import sqlalchemy as sa
 from alembic import op
 
 from omnigent.db.migrations.versions.a82c20261207_drop_legacy_session_todos_column import (
+    flush_cockroachdb_schema_change,
     preflight_mysql_deep_downgrade,
+    sqlite_ddl_savepoint,
 )
 
 revision: str = "a84c20261207"
@@ -52,15 +54,13 @@ def upgrade() -> None:
             _create_parent_index()
         return
 
+    flush_cockroachdb_schema_change()
     bind = op.get_bind()
     has_col = "session_prompt" in {
         c["name"] for c in sa.inspect(bind).get_columns("conversations")
     }
     if sqlite:
-        # Wrap index drop, table rebuild, and DESC index recreation in one SQLite savepoint
-        # so an interrupted rebuild rolls back atomically instead of dropping the index early.
-        op.execute(sa.text(f"SAVEPOINT {_SQLITE_SAVEPOINT}"))
-        try:
+        with sqlite_ddl_savepoint(_SQLITE_SAVEPOINT):
             if has_col:
                 if _parent_index_sql(bind) is not None:
                     # SQLite reflection loses DESC ordering during the table rebuild.
@@ -72,12 +72,6 @@ def upgrade() -> None:
                 if index_sql is not None:
                     op.drop_index(_PARENT_INDEX, table_name="conversations")
                 _create_parent_index()
-        except BaseException:
-            op.execute(sa.text(f"ROLLBACK TO SAVEPOINT {_SQLITE_SAVEPOINT}"))
-            op.execute(sa.text(f"RELEASE SAVEPOINT {_SQLITE_SAVEPOINT}"))
-            raise
-        else:
-            op.execute(sa.text(f"RELEASE SAVEPOINT {_SQLITE_SAVEPOINT}"))
     elif has_col:
         with op.batch_alter_table("conversations") as batch_op:
             batch_op.drop_column("session_prompt")
@@ -91,3 +85,4 @@ def downgrade() -> None:
     columns = {c["name"] for c in sa.inspect(op.get_bind()).get_columns("conversations")}
     if "session_prompt" not in columns:
         op.add_column("conversations", sa.Column("session_prompt", sa.Text(), nullable=True))
+    flush_cockroachdb_schema_change()
