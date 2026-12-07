@@ -10,8 +10,8 @@ The per-host startup admission store is removed: ``session_startups`` and
 
 Downgrade recreates the dropped tables empty in their final shape; the startup
 store recreated its budget rows on demand.
-A MySQL downgrade below ``a51c20261029`` is refused up front while the retained
-tables hold receipts, because a51 would refuse only after the DDL had committed.
+A MySQL or CockroachDB downgrade below ``a51c20261029`` is refused up front while
+the retained tables hold receipts, because a51 would refuse only after DDL had committed.
 
 Revision ID: a85c20261207
 Revises: a84c20261207
