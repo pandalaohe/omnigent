@@ -2291,7 +2291,12 @@ async def test_safety_blocked_turn_is_dropped_from_codex_history(
         body["data"] for _url, body in client.posts if body["type"] == "external_session_status"
     ]
     assert statuses == [
-        {"status": "failed", "response_id": "codex_turn_123", "output": _SAFETY_BLOCK_MESSAGE}
+        {
+            "status": "failed",
+            "response_id": "codex_turn_123",
+            "output": _SAFETY_BLOCK_MESSAGE,
+            "native_turn_generation": 1,
+        }
     ]
 
 
