@@ -2342,9 +2342,14 @@ def register_hooks_routes(
             finish_permission_call,
             inspect_permission_call,
         )
+        from omnigent.server.permission_reviewer import (
+            DEFAULT_CARD_WAIT_S,
+            PI_NATIVE_PARK_WAIT_S,
+        )
         from omnigent.server.permission_tiers import TIER_HARNESSES, read_permission_state
         from omnigent.server.routes import sessions as _sf
 
+        request_started = time.monotonic()
         user_id = _sf._get_user_id(request, auth_provider)
         access = await _require_access_and_level(
             user_id, session_id, LEVEL_READ, permission_store, conversation_store
@@ -2482,6 +2487,7 @@ def register_hooks_routes(
             conversation_store,
             conv,
         )
+        caller_wait_s = PI_NATIVE_PARK_WAIT_S if harness == "pi-native" else DEFAULT_CARD_WAIT_S
         decision = await authorize_permission_call(
             inspection,
             request=request,
@@ -2490,6 +2496,12 @@ def register_hooks_routes(
             conversation_store=conversation_store,
             runner_router=runner_router,
             can_approve=can_approve,
+            conversation=conv,
+            permission_store=permission_store,
+            user_preferences_store=getattr(request.app.state, "user_preferences_store", None),
+            user_id=user_id,
+            caller_deadline=request_started + caller_wait_s,
+            host_registry=getattr(request.app.state, "host_registry", None),
         )
         if decision.action != Verdict.ALLOW:
             return tier_response(format_tier_denial(decision, tier=session_tier))

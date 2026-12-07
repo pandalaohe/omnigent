@@ -616,7 +616,9 @@ def _harness_elicitation_request_fingerprint(params: ElicitationRequestParams) -
         ``"9f86d081..."``.
     """
     canonical = json.dumps(
-        params.model_dump(mode="json", exclude={"triage", "approval_owner_reason"}),
+        params.model_dump(
+            mode="json", exclude={"triage", "approval_owner_reason", "reviewer_reason"}
+        ),
         sort_keys=True,
         separators=(",", ":"),
     )
@@ -1227,6 +1229,7 @@ async def _publish_and_wait_for_harness_elicitation(
         stopped the turn; ``None`` on terminal-side resolution, native
         timeout, or disconnect.
     """
+    wait_started = time.monotonic()
     if elicitation_id is None:
         elicitation_id = f"elicit_{secrets.token_hex(16)}"
     from omnigent.server.host_restart_approval import restart_card_fields
@@ -1375,6 +1378,8 @@ async def _publish_and_wait_for_harness_elicitation(
                 # ancestor publish above awaited, so the remaining budget is
                 # measured here — a slow publish must not extend the wait.
                 wait_timeout_s = max(0.0, timeout_snapshot.deadline - time.time())
+            else:
+                wait_timeout_s = max(0.0, timeout_s - (time.monotonic() - wait_started))
             waiters: set[asyncio.Future[Any]] = {future, *race_tasks}
             done, _pending = await asyncio.wait(
                 waiters,
@@ -5519,6 +5524,9 @@ async def _resolve_elicitation_locked(
     if isinstance(elicitation_id, str) and await _resolve_native_delivery(
         session_id, elicitation_id, data, conversation_store
     ):
+        from omnigent.server.permission_reviewer import get_default_breaker
+
+        get_default_breaker().card_answered(session_id)
         return "won"
     if conversation_store is not None and pending_entry is not None:
         params = pending_entry.get("params")
@@ -5652,6 +5660,9 @@ async def _resolve_elicitation_locked(
     # resolve when the canonical approval event reaches the runner.
     if not skip_runner_forward:
         await _forward_approval_to_runner(session_id, data, runner_router)
+    from omnigent.server.permission_reviewer import get_default_breaker
+
+    get_default_breaker().card_answered(session_id)
     return "won"
 
 
@@ -16564,6 +16575,11 @@ async def _evaluate_tool_call_policy(
     _runner_router: RunnerRouter | None,
     *,
     actor: dict[str, str] | None = None,
+    permission_store: PermissionStore | None = None,
+    user_preferences_store: Any | None = None,
+    host_registry: Any | None = None,
+    user_id: str | None = None,
+    caller_deadline: float | None = None,
 ) -> dict[str, Any] | None:
     harness = await asyncio.to_thread(_resolve_harness, conv, agent_store=agent_store)
     from omnigent.server.permission_tiers import TIER_HARNESSES
@@ -16578,8 +16594,14 @@ async def _evaluate_tool_call_policy(
             authorize_permission_call,
             inspect_permission_call,
         )
+        from omnigent.server.permission_reviewer import DEFAULT_CARD_WAIT_S
         from omnigent.server.permission_tiers import read_permission_state
 
+        effective_deadline = (
+            caller_deadline
+            if caller_deadline is not None
+            else (time.monotonic() + DEFAULT_CARD_WAIT_S)
+        )
         session_tier = read_permission_state(conv.labels, harness=harness).tier
         name = body.data.get("name")
         arguments = body.data.get("arguments")
@@ -16639,6 +16661,7 @@ async def _evaluate_tool_call_policy(
                     ),
                 }
             return independent
+        raw_turn_id = body.data.get("turn_id")
         decision = await authorize_permission_call(
             inspection,
             request=None,
@@ -16646,6 +16669,13 @@ async def _evaluate_tool_call_policy(
             arguments=arguments,
             conversation_store=conversation_store,
             runner_router=_runner_router,
+            conversation=conv,
+            permission_store=permission_store,
+            user_preferences_store=user_preferences_store,
+            host_registry=host_registry,
+            user_id=user_id,
+            turn_id=raw_turn_id if isinstance(raw_turn_id, str) else "",
+            caller_deadline=effective_deadline,
         )
         if decision.action != Verdict.ALLOW:
             return {"verdict": "deny", "reason": format_tier_denial(decision, tier=session_tier)}
@@ -21055,6 +21085,7 @@ async def _handle_mcp_tools_call(
     pi_continuation = params.get("_omnigent_pi_origin_receipt") is not None
     if pi_continuation and operation_id is None:
         return _mcp_error_response(rpc_id, -32000, "Pi MCP execution operation is missing")
+    mcp_started = time.monotonic()
     is_retry = request_state_str is not None
     permission_execution_binding: dict[str, object] | None = None
 
@@ -21380,6 +21411,8 @@ async def _handle_mcp_tools_call(
             execution_operation_id=operation_id if pi_continuation else None,
             registry_tool=registry_tool,
         )
+    from omnigent.runner.tool_dispatch import MCP_PROXY_FORWARD_TIMEOUT_S
+
     tier_decision = await authorize_permission_call(
         tier_inspection,
         request=request,
@@ -21387,6 +21420,9 @@ async def _handle_mcp_tools_call(
         arguments=arguments,
         conversation_store=conversation_store,
         runner_router=runner_router,
+        conversation=conv,
+        user_id=credential_user,
+        caller_deadline=mcp_started + MCP_PROXY_FORWARD_TIMEOUT_S,
     )
     if tier_decision.action != Verdict.ALLOW:
         return _mcp_error_response(rpc_id, -32000, tier_decision.reason)
@@ -21633,6 +21669,9 @@ async def _handle_mcp_tools_call(
                 arguments=arguments,
                 conversation_store=conversation_store,
                 runner_router=runner_router,
+                conversation=conv,
+                user_id=credential_user,
+                caller_deadline=mcp_started + MCP_PROXY_FORWARD_TIMEOUT_S,
             )
             if retry_permission.action != Verdict.ALLOW:
                 return _mcp_error_response(rpc_id, -32000, retry_permission.reason)

@@ -2392,6 +2392,9 @@ def offer_text(session_id: str, title: str, elicitation_id: str, params: Mapping
         "mode": triage["mode"],
         "truncated": truncated,
     }
+    reviewer_reason = params.get("reviewer_reason")
+    if isinstance(reviewer_reason, str) and reviewer_reason.strip():
+        data["reviewer_reason"] = reviewer_reason.strip()
     instruction = (
         "A session in your tree is waiting on this prompt. Answer it with sys_approval_answer "
         "only if you are already authorized to decide it; otherwise pass it to the user with "
@@ -2663,10 +2666,13 @@ async def prepare_offer(
     old_triage = entry[1].get("params", {}).get("triage") if entry is not None else None
     if entry is not None and isinstance(old_triage, dict):
         old_params = entry[1]["params"]
-        if {k: v for k, v in old_params.items() if k != "triage"} == {
-            k: v for k, v in params.items() if k != "triage"
+        excluded_keys = {"triage", "reviewer_reason"}
+        if {k: v for k, v in old_params.items() if k not in excluded_keys} == {
+            k: v for k, v in params.items() if k not in excluded_keys
         }:
             params["triage"] = old_triage
+            if not params.get("reviewer_reason") and old_params.get("reviewer_reason"):
+                params["reviewer_reason"] = old_params["reviewer_reason"]
         else:
             # A changed operation under a live id cannot inherit the parent's earlier offer.
             # Mark user-owned under lock; publish happens before disarming and persisting.

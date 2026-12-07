@@ -2010,3 +2010,15 @@ def agent_controls_snapshot(
             name: sorted(group) for name, group in sorted(provider_groups.items())
         }
     return payload
+
+
+def effective_permission_concept(
+    harness: str | None,
+    tier: str,
+    document: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Return the effective permission concept (e.g. ``omni-automatic``) for *harness* + *tier*."""
+    if not harness or not tier:
+        return None
+    entry = effective_controls(harness, document).entry_for(tier)
+    return entry.concept if entry is not None else None

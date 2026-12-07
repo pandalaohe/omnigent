@@ -181,6 +181,7 @@ async def test_authorize_prompts_on_ask_and_honors_user_verdict(
         )
         gate._active_approvals.clear()
         gate._consumed_approvals.clear()
+        gate._settled_authorizations.clear()
 
         async def approve(*_, **kwargs):
             cards.append(kwargs)

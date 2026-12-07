@@ -128,6 +128,9 @@ _SETTINGS_KEY_PREFIX = "settings."
 _ENVELOPE_VERSION_KEY = f"{_SETTINGS_KEY_PREFIX}version"
 _DRAIN_LOCKS_KEY = "session_choice.drain_locks"
 _DRAIN_LOCKS_MAX_BYTES = 2 * 1024 * 1024
+# Stored outside the ``settings.`` prefix so older server revisions that
+# allowlist ``settings.*`` namespaces stay rollback-compatible (design §2.7).
+_PERMISSION_REVIEWER_KEY = "permission_reviewer"
 
 PreferencesEnvelope: TypeAlias = dict[str, Any]
 
@@ -2838,6 +2841,61 @@ class SqlAlchemyUserPreferencesStore:
             doc = settings.get(AGENT_CONTROLS_NAMESPACE)
             return (doc if isinstance(doc, dict) else None), False
 
+    def read_permission_reviewer(self, user_id: str) -> tuple[dict[str, Any] | None, bool]:
+        """Return ``(document, unreadable)`` for ``permission_reviewer`` with decode isolation."""
+        with self._session("read_permission_reviewer") as session:
+            raw = session.scalar(
+                select(type_coerce(SqlPreference.value, LargeBinary)).where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.user_id == user_id,
+                    SqlPreference.key == _PERMISSION_REVIEWER_KEY,
+                )
+            )
+        if raw is None:
+            return None, False
+        try:
+            text = decode(raw, max_decoded_bytes=USER_PREFERENCES_MAX_BYTES)
+            value = json.loads(text or "")
+            if not isinstance(value, dict):
+                raise ValueError("permission_reviewer must be a JSON object")
+            return value, False
+        except (TypeError, ValueError, json.JSONDecodeError, zstandard.ZstdError):
+            logger.warning("Ignoring unreadable permission_reviewer row for user %s", user_id)
+            return None, True
+
+    def write_permission_reviewer(
+        self,
+        user_id: str,
+        value: dict[str, Any],
+        *,
+        create_if_missing: bool = True,
+    ) -> dict[str, Any]:
+        """Persist validated ``permission_reviewer`` settings outside ``settings.*``."""
+        from omnigent.server.permission_reviewer import ReviewerSettings
+
+        try:
+            validated = ReviewerSettings.model_validate(value).model_dump(mode="json")
+        except ValueError as exc:
+            raise UserPreferencesValidationError("Invalid permission reviewer settings") from exc
+        _validate_json(validated)
+        encoded = _encode_value(validated)
+        if len(encoded.encode("utf-8")) > USER_PREFERENCES_MAX_BYTES:
+            raise UserPreferencesValidationError(
+                f"permission_reviewer exceeds the {USER_PREFERENCES_MAX_BYTES // 1024} KiB limit"
+            )
+
+        def write(session: Session) -> dict[str, Any]:
+            _require_user_row(session, user_id, create_if_missing)
+            self._upsert_row(
+                session,
+                user_id=user_id,
+                key=_PERMISSION_REVIEWER_KEY,
+                value=encoded,
+            )
+            return validated
+
+        return run_write_transaction(self._write_session, "write_permission_reviewer", write)
+
     def record_agent_control_failure(
         self,
         user_id: str,
@@ -2976,6 +3034,11 @@ class SqlAlchemyUserPreferencesStore:
         Scoped to the current workspace. A row that does not decode is
         skipped, so one corrupt user never hides the others.
         """
+        target_key = (
+            _PERMISSION_REVIEWER_KEY
+            if namespace == "permission_reviewer"
+            else _settings_key(namespace)
+        )
         with self._session("read_namespace_of_all_users") as session:
             rows = session.execute(
                 select(
@@ -2983,7 +3046,7 @@ class SqlAlchemyUserPreferencesStore:
                     type_coerce(SqlPreference.value, LargeBinary),
                 ).where(
                     SqlPreference.workspace_id == current_workspace_id(),
-                    SqlPreference.key == _settings_key(namespace),
+                    SqlPreference.key == target_key,
                 )
             ).all()
         values: list[tuple[str, Any]] = []

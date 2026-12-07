@@ -3497,8 +3497,10 @@ def register_events_routes(
                 else:
                     return _output_verdict
         elif body.type == "function_call" and body.data.get("evaluate_policy"):
+            from omnigent.server.permission_reviewer import DEFAULT_CARD_WAIT_S
             from omnigent.server.session_collab import require_session_tool_allowed
 
+            eval_started = time.monotonic()
             arguments = body.data.get("arguments")
             if isinstance(arguments, str):
                 with contextlib.suppress(ValueError):
@@ -3523,6 +3525,11 @@ def register_events_routes(
                 agent_store,
                 runner_router,
                 actor=_actor,
+                permission_store=permission_store,
+                user_preferences_store=getattr(request.app.state, "user_preferences_store", None),
+                host_registry=getattr(request.app.state, "host_registry", None),
+                user_id=user_id,
+                caller_deadline=eval_started + DEFAULT_CARD_WAIT_S,
             )
             if _tool_verdict is not None:
                 return _tool_verdict

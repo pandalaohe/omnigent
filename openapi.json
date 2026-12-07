@@ -5770,6 +5770,18 @@
             "description": "JSON-Schema dict for form mode (or `None` for url mode). camelCase preserved per MCP spec, e.g. `{\"type\": \"object\", \"properties\": {\"approve\": {\"type\": \"boolean\"}}}`.",
             "title": "Requestedschema"
           },
+          "reviewer_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reviewer Reason"
+          },
           "target_session_id": {
             "anyOf": [
               {
@@ -9673,6 +9685,143 @@
         "title": "PermissionObject",
         "type": "object"
       },
+      "PermissionReviewBinding": {
+        "description": "Call/prompt binding identifiers for a central permission reviewer verdict.",
+        "properties": {
+          "call_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Call Id"
+          },
+          "elicitation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Elicitation Id"
+          },
+          "step_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Step Id"
+          },
+          "tier_revision": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Tier Revision"
+          }
+        },
+        "title": "PermissionReviewBinding",
+        "type": "object"
+      },
+      "PermissionReviewEvent": {
+        "description": "Verdict emitted by the central auto-permission reviewer (never contains arguments).",
+        "properties": {
+          "binding": {
+            "$ref": "#/components/schemas/PermissionReviewBinding"
+          },
+          "conversation_id": {
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "decision": {
+            "enum": [
+              "allow",
+              "block",
+              "ask",
+              "unavailable"
+            ],
+            "title": "Decision",
+            "type": "string"
+          },
+          "latency_ms": {
+            "default": 0,
+            "format": "int64",
+            "title": "Latency Ms",
+            "type": "integer"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Model"
+          },
+          "prompt_digest": {
+            "default": "",
+            "title": "Prompt Digest",
+            "type": "string"
+          },
+          "reason": {
+            "default": "",
+            "title": "Reason",
+            "type": "string"
+          },
+          "sequence_number": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Sequence Number"
+          },
+          "tool": {
+            "title": "Tool",
+            "type": "string"
+          },
+          "type": {
+            "const": "permission.review",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "conversation_id",
+          "binding",
+          "tool",
+          "decision"
+        ],
+        "title": "PermissionReviewEvent",
+        "type": "object"
+      },
       "PiSessionSettingsReadback": {
         "description": "Pi RPC's effective controls, or a selection deferred to startup.",
         "properties": {
@@ -11063,6 +11212,11 @@
             "default": null,
             "title": "Reasoning Effort"
           },
+          "require_work_type": {
+            "default": false,
+            "title": "Require Work Type",
+            "type": "boolean"
+          },
           "sandbox_profile_id": {
             "anyOf": [
               {
@@ -11871,6 +12025,15 @@
         "title": "ReplaceCliRetentionPolicyRequest",
         "type": "object"
       },
+      "ReplyState": {
+        "enum": [
+          "needs_reply",
+          "background_running",
+          "done_for_review",
+          "unknown"
+        ],
+        "type": "string"
+      },
       "ReportModel": {
         "properties": {
           "cache_creation_input_token_cost": {
@@ -12461,6 +12624,361 @@
           "error"
         ],
         "title": "RetryEvent",
+        "type": "object"
+      },
+      "ReviewerSettings": {
+        "description": "Per-user reviewer settings in the `permission_reviewer` namespace.",
+        "properties": {
+          "connection": {
+            "default": "",
+            "maxLength": 48,
+            "title": "Connection",
+            "type": "string"
+          },
+          "effort": {
+            "default": "default",
+            "enum": [
+              "default",
+              "off",
+              "low",
+              "medium",
+              "high"
+            ],
+            "title": "Effort",
+            "type": "string"
+          },
+          "enabled": {
+            "default": false,
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "fallback_model": {
+            "default": "",
+            "maxLength": 200,
+            "title": "Fallback Model",
+            "type": "string"
+          },
+          "fallback_row": {
+            "default": "",
+            "maxLength": 200,
+            "title": "Fallback Row",
+            "type": "string"
+          },
+          "model": {
+            "default": "",
+            "maxLength": 200,
+            "title": "Model",
+            "type": "string"
+          },
+          "policy": {
+            "default": "",
+            "maxLength": 4000,
+            "title": "Policy",
+            "type": "string"
+          },
+          "row": {
+            "default": "",
+            "maxLength": 200,
+            "title": "Row",
+            "type": "string"
+          }
+        },
+        "title": "ReviewerSettings",
+        "type": "object"
+      },
+      "ReviewerSettingsResponse": {
+        "description": "Current user's permission reviewer configuration, status, and selectable providers.",
+        "properties": {
+          "connection": {
+            "title": "Connection",
+            "type": "string"
+          },
+          "default_policy": {
+            "title": "Default Policy",
+            "type": "string"
+          },
+          "default_policy_version": {
+            "title": "Default Policy Version",
+            "type": "string"
+          },
+          "effort": {
+            "enum": [
+              "default",
+              "off",
+              "low",
+              "medium",
+              "high"
+            ],
+            "title": "Effort",
+            "type": "string"
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "fallback_model": {
+            "title": "Fallback Model",
+            "type": "string"
+          },
+          "fallback_row": {
+            "title": "Fallback Row",
+            "type": "string"
+          },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "policy": {
+            "title": "Policy",
+            "type": "string"
+          },
+          "prompt_digest": {
+            "title": "Prompt Digest",
+            "type": "string"
+          },
+          "providers": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Providers",
+            "type": "array"
+          },
+          "resolved_fallback_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved Fallback Model"
+          },
+          "resolved_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved Model"
+          },
+          "row": {
+            "title": "Row",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "not_configured",
+              "provider_unavailable",
+              "key_rejected",
+              "ready"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "status_label": {
+            "title": "Status Label",
+            "type": "string"
+          }
+        },
+        "required": [
+          "enabled",
+          "connection",
+          "row",
+          "model",
+          "fallback_row",
+          "fallback_model",
+          "effort",
+          "policy",
+          "default_policy",
+          "default_policy_version",
+          "prompt_digest",
+          "status",
+          "status_label",
+          "providers"
+        ],
+        "title": "ReviewerSettingsResponse",
+        "type": "object"
+      },
+      "ReviewerTestRequest": {
+        "additionalProperties": false,
+        "description": "Optional unsaved draft overrides to run one sample review against.",
+        "properties": {
+          "connection": {
+            "anyOf": [
+              {
+                "maxLength": 48,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Connection"
+          },
+          "effort": {
+            "anyOf": [
+              {
+                "enum": [
+                  "default",
+                  "off",
+                  "low",
+                  "medium",
+                  "high"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Effort"
+          },
+          "fallback_model": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fallback Model"
+          },
+          "fallback_row": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fallback Row"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "policy": {
+            "anyOf": [
+              {
+                "maxLength": 4000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy"
+          },
+          "row": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Row"
+          }
+        },
+        "title": "ReviewerTestRequest",
+        "type": "object"
+      },
+      "ReviewerTestResponse": {
+        "description": "Sanitized result of one bounded sample review (never contains credentials).",
+        "properties": {
+          "decision": {
+            "enum": [
+              "allow",
+              "block",
+              "ask",
+              "unavailable"
+            ],
+            "title": "Decision",
+            "type": "string"
+          },
+          "error_kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Kind"
+          },
+          "latency_ms": {
+            "format": "int64",
+            "title": "Latency Ms",
+            "type": "integer"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "ok": {
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "prompt_digest": {
+            "title": "Prompt Digest",
+            "type": "string"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "not_configured",
+              "provider_unavailable",
+              "key_rejected",
+              "ready"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "status_label": {
+            "title": "Status Label",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "decision",
+          "reason",
+          "latency_ms",
+          "prompt_digest",
+          "status",
+          "status_label"
+        ],
+        "title": "ReviewerTestResponse",
         "type": "object"
       },
       "RoutingDecisionData": {
@@ -13282,6 +13800,11 @@
             "title": "Session Create Permission Modes",
             "type": "boolean"
           },
+          "session_create_require_work_type": {
+            "default": true,
+            "title": "Session Create Require Work Type",
+            "type": "boolean"
+          },
           "session_create_workflow_id": {
             "default": true,
             "title": "Session Create Workflow Id",
@@ -13470,6 +13993,7 @@
           "mapping": {
             "artifact.open_request": "#/components/schemas/ArtifactOpenRequestEvent",
             "browser.action_request": "#/components/schemas/BrowserActionRequestEvent",
+            "permission.review": "#/components/schemas/PermissionReviewEvent",
             "response.cancelled": "#/components/schemas/CancelledEvent",
             "response.client_task.cancel": "#/components/schemas/ClientTaskCancelEvent",
             "response.compaction.completed": "#/components/schemas/CompactionCompletedEvent",
@@ -13684,6 +14208,9 @@
           },
           {
             "$ref": "#/components/schemas/PolicyDeniedEvent"
+          },
+          {
+            "$ref": "#/components/schemas/PermissionReviewEvent"
           },
           {
             "$ref": "#/components/schemas/CreatedEvent"
@@ -14762,6 +15289,11 @@
             ],
             "default": null,
             "title": "Reasoning Effort"
+          },
+          "require_work_type": {
+            "default": false,
+            "title": "Require Work Type",
+            "type": "boolean"
           },
           "sandbox_profile_id": {
             "anyOf": [
@@ -17040,6 +17572,17 @@
             "description": "Per-session reasoning-effort hint.",
             "title": "Reasoning Effort"
           },
+          "reply_state": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReplyState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Heuristic reply state for the most recently completed turn."
+          },
           "runner_id": {
             "anyOf": [
               {
@@ -18819,6 +19362,22 @@
             ],
             "title": "Blocked On"
           },
+          "choice_source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "session_choice",
+                  "project_default",
+                  "explicit_agent"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Choice Source"
+          },
           "context_window": {
             "anyOf": [
               {
@@ -19201,6 +19760,17 @@
             ],
             "description": "For sub-agent sessions, the parent conversation's id, e.g. `\"conv_parent987\"`. `None` for top-level sessions. Lets clients identify a session as a child and link back to its parent without an extra round-trip \u2014 the same conversation row exposes this via `parent_conversation_id` internally.",
             "title": "Parent Session Id"
+          },
+          "pending_elicitation_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending Elicitation Key"
           },
           "pending_elicitations": {
             "description": "Outstanding approval prompts on this session at the moment the snapshot was built \u2014 the original `response.elicitation_request` event dicts. Lets the UI render the ApprovalCard on cold load, since the live SSE stream has no replay and a prompt emitted before the user opened the chat would otherwise vanish. Empty list when no prompts are outstanding. Sourced from the Omnigent server's in-memory `omnigent.runtime.pending_elicitations` index.",
@@ -26471,6 +27041,7 @@
                 "calling_last",
                 "session_collab",
                 "host_colors",
+                "task_board",
                 "instruction_grid",
                 "keep_warm",
                 "child_idle",
@@ -32626,6 +33197,114 @@
         ]
       }
     },
+    "/v1/me/permission-reviewer": {
+      "get": {
+        "operationId": "get_permission_reviewer_v1_me_permission_reviewer_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReviewerSettingsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Permission Reviewer",
+        "tags": [
+          "permission reviewer"
+        ]
+      },
+      "put": {
+        "operationId": "put_permission_reviewer_v1_me_permission_reviewer_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReviewerSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReviewerSettingsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Permission Reviewer",
+        "tags": [
+          "permission reviewer"
+        ]
+      }
+    },
+    "/v1/me/permission-reviewer/test": {
+      "post": {
+        "operationId": "test_permission_reviewer_v1_me_permission_reviewer_test_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ReviewerTestRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReviewerTestResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Test Permission Reviewer",
+        "tags": [
+          "permission reviewer"
+        ]
+      }
+    },
     "/v1/me/preferences": {
       "put": {
         "description": "Initialize the caller's full preference envelope exactly once.",
@@ -32662,6 +33341,7 @@
                         "session_navigation",
                         "sidebar_layout",
                         "sound_alerts",
+                        "task_board",
                         "usage_context",
                         "voice_input",
                         "worktree_archive",
@@ -32828,6 +33508,7 @@
                 "calling_last",
                 "session_collab",
                 "host_colors",
+                "task_board",
                 "instruction_grid",
                 "keep_warm",
                 "child_idle",
@@ -32854,6 +33535,18 @@
               "schema": {
                 "additionalProperties": false,
                 "properties": {
+                  "task_board_host_aliases": {
+                    "additionalProperties": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "type": "object"
+                  },
+                  "task_board_import": {
+                    "type": "object"
+                  },
                   "terminal_keyboard": {
                     "type": "object"
                   },
@@ -33012,6 +33705,72 @@
     "/v1/me/session-choice": {
       "get": {
         "operationId": "read_v1_me_session_choice_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "target_host",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Target Host"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project"
+            }
+          },
+          {
+            "in": "query",
+            "name": "profile",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Profile"
+            }
+          },
+          {
+            "in": "query",
+            "name": "caller_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Caller Id"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -33024,6 +33783,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
           }
         },
         "summary": "Read",
@@ -33959,6 +34728,24 @@
     "/v1/me/tasks/sources": {
       "get": {
         "operationId": "read_sources_v1_me_tasks_sources_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "source",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Source"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -33967,6 +34754,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
           }
         },
         "summary": "Read Sources"
@@ -44394,6 +45191,64 @@
         ]
       }
     },
+    "/v1/sessions/by-harness-session/{harness_session_id}": {
+      "get": {
+        "description": "Resolve a harness's own conversation id to the Omnigent session.\n\nAn agent CLI records the id ITS vendor conversation carries (Claude's\nsession uuid, a codex thread, an ACP `sessionId`, agy's cascade) so a\nlater resume can find it again. A caller holding only such an id \u2014 an\nold one, recorded before a `/clear` \u2014 needs the Omnigent session it\nbelonged to; this is that read-only join. The caller's own access level\non the matched session decides whether it is named at all.\n\n**Returns:** `{\"data\": [...], \"has_more\": false}` \u2014 the same envelope as the list routes; empty when nothing records the id.",
+        "operationId": "find_session_by_harness_session_v1_sessions_by_harness_session__harness_session_id__get",
+        "parameters": [
+          {
+            "description": "A harness-native session/conversation id.",
+            "in": "path",
+            "name": "harness_session_id",
+            "required": true,
+            "schema": {
+              "title": "Harness Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Find Session By Harness Session",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
     "/v1/sessions/projects": {
       "get": {
         "description": "Return the caller's project summaries in their preferred display order.\n\nDual-reads both project representations and unions them by name:\n- **First-class projects** (`project_store`) \u2014 carry an `id` and\n  appear even when empty (the whole point of the first-class entity).\n- **Legacy label-projects** (implicit `omni_project` label) \u2014 exist\n  while at least one owned session carries the label; `id` is\n  `None` until such a project is promoted to first-class.\n\nA name present in both sources collapses to one entry that keeps the\nfirst-class `id`. Filing is owner-only, so both halves are scoped to\nthe caller (label-projects to their owned sessions, first-class to\ntheir owned rows) \u2014 a project shared to them but owned by another user\ndoes not surface as one of their own folders.\n\n**Returns:** Project summaries in custom order, or alphabetical order by default.",
@@ -44602,6 +45457,26 @@
               "default": false,
               "title": "Include Preview",
               "type": "boolean"
+            }
+          },
+          {
+            "description": "Limit the pending prompt snapshot to these IDs and return its actionable prompt revision.",
+            "in": "query",
+            "name": "pending_prompt_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Pending Prompt Id"
             }
           }
         ],

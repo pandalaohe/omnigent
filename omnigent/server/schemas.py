@@ -6353,6 +6353,7 @@ class ElicitationRequestParams(BaseModel):
     policy_name: str | None = None
     content_preview: str | None = None
     target_session_id: str | None = None
+    reviewer_reason: str | None = None
 
     # MCP's ElicitRequestParams uses ``extra="allow"``; mirror
     # that here so MCP-shaped passthrough (an MCP server's
@@ -6543,6 +6544,29 @@ class PolicyDeniedEvent(_SSEEventBase):
     conversation_id: str
     reason: str = ""
     phase: str = ""
+
+
+class PermissionReviewBinding(BaseModel):
+    """Call/prompt binding identifiers for a central permission reviewer verdict."""
+
+    call_id: str | None = None
+    tier_revision: int | None = None
+    elicitation_id: str | None = None
+    step_id: str | None = None
+
+
+class PermissionReviewEvent(_SSEEventBase):
+    """Verdict emitted by the central auto-permission reviewer (never contains arguments)."""
+
+    type: Literal["permission.review"]
+    conversation_id: str
+    binding: PermissionReviewBinding
+    tool: str
+    decision: Literal["allow", "block", "ask", "unavailable"]
+    reason: str = ""
+    model: str | None = None
+    latency_ms: int = 0
+    prompt_digest: str = ""
 
 
 class CreatedEvent(_SSEEventBase):
@@ -7116,6 +7140,7 @@ ServerStreamEvent = Annotated[
     | UiOpenFileEvent
     # ── Transient (SSE-only) — native policy DENY signal ───────
     | PolicyDeniedEvent
+    | PermissionReviewEvent
     # ── Transient (SSE-only) — Responses-API turn lifecycle ────
     | CreatedEvent
     | QueuedEvent
