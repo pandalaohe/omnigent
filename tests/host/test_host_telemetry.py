@@ -145,14 +145,62 @@ def test_parse_nvidia_smi_csv_picks_busiest_gpu_and_skips_bad_rows() -> None:
 
 
 def test_gpu_rolling_window_and_staleness() -> None:
-    """GPU readings average over the 10 s rolling window and clear once stale."""
+    """GPU readings average over 10 s, survive 15 s idle polls, and clear once stale."""
     sampler = HostTelemetrySampler()
     sampler.record_gpu_sample(100.0, GpuSnapshot(20.0, 2000.0, 24564.0))
     sampler.record_gpu_sample(105.0, GpuSnapshot(60.0, 4000.0, 24564.0))
     snap = sampler.snapshot(now_mono=105.0)
     assert snap.gpu == GpuSnapshot(util_pct=40.0, vram_used_mb=3000.0, vram_total_mb=24564.0)
-    # Past 15 s freshness limit -> clears cleanly to None.
-    assert sampler.snapshot(now_mono=121.0).gpu is None
+    # Survives across a 15 s idle poll + probe timeout without flickering to None.
+    assert sampler.snapshot(now_mono=121.0).gpu is not None
+    # Past 35 s freshness limit -> clears cleanly to None.
+    assert sampler.snapshot(now_mono=141.0).gpu is None
+
+
+def test_gpu_transient_failure_retains_latest_reading_through_freshness_window() -> None:
+    """One transient probe failure at 17 s keeps the last good GPU reading until 35 s."""
+    sampler = HostTelemetrySampler()
+    good = GpuSnapshot(55.0, 6000.0, 24564.0)
+    sampler.record_gpu_sample(100.0, good)
+    # Transient failure 17 s later (> 12.5 s averaging window, < 35 s freshness window).
+    sampler.record_gpu_sample(117.0, None)
+    assert sampler.snapshot(now_mono=117.0).gpu == good
+    # Past 35 s -> pruned cleanly.
+    sampler.record_gpu_sample(136.0, None)
+    assert sampler.snapshot(now_mono=136.0).gpu is None
+    # Permanent missing binary clears immediately.
+    sampler.record_gpu_sample(200.0, good)
+    sampler.record_gpu_sample(201.0, None, clear=True)
+    assert sampler.snapshot(now_mono=201.0).gpu is None
+
+
+def test_120s_cpu_window_averages_alternating_hot_and_cool_minutes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """120 s CPU mean covers the full idle window instead of only the trailing 60 s."""
+    from collections import namedtuple
+
+    times_type = namedtuple("scputimes", "user system idle")
+    busy = 0.0
+    idle = 0.0
+    monkeypatch.setattr(telemetry_mod.psutil, "cpu_times", lambda: times_type(busy, 0.0, idle))
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=500),
+    )
+    sampler = HostTelemetrySampler()
+    sampler.tick_1hz(0.0, 1000.0)
+    # Minute 1 (0..60 s): 30 % CPU; Minute 2 (60..120 s): 95 % CPU.
+    for sec in range(1, 121):
+        pct = 30.0 if sec <= 60 else 95.0
+        busy += pct / 100.0
+        idle += (100.0 - pct) / 100.0
+        sampler.tick_1hz(float(sec), 1000.0 + sec)
+
+    snap = sampler.snapshot(now_mono=120.0)
+    assert snap.cpu_pct_60s == pytest.approx(95.0)
+    assert sampler.cpu_window_mean(120.0, 120.0) == pytest.approx(62.5)
 
 
 def test_probe_nvidia_smi_uses_create_no_window_and_handles_missing(

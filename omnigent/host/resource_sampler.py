@@ -178,6 +178,7 @@ class ResourceSampler:
         # from the PREVIOUS sample, so this sample cannot measure its own
         # full cost.
         self.last_cpu_ms = 0.0
+        self.last_sample_ok = True
         # The classifier averages raw samples once on POSIX; Windows classifies
         # from the 1 Hz telemetry ring instead.
         self.sample_load_per_core: float | None = None
@@ -211,6 +212,7 @@ class ResourceSampler:
         now_wall = time.time()
         sampled_at = datetime.fromtimestamp(now_wall, UTC).isoformat(timespec="seconds")
         self.sample_load_per_core = None
+        self.last_sample_ok = False
         try:
             machine = self._machine_metrics(interval_s=interval_s)
             roots = self._collect_roots(runner_sessions, zygote_pid)
@@ -236,6 +238,7 @@ class ResourceSampler:
             except Exception:
                 _logger.debug("host status hook read failed", exc_info=True)
                 hooks = []
+            self.last_sample_ok = True
             return HostResourceSnapshotFrame(
                 sampled_at=sampled_at,
                 interval_s=interval_s,
@@ -371,8 +374,9 @@ class ResourceSampler:
         return mapping
 
     def _machine_metrics(self, *, interval_s: int = 60) -> ResourceMachine:
+        now_mono = time.monotonic()
         telemetry_snap = (
-            self._telemetry.snapshot(time.monotonic()) if self._telemetry is not None else None
+            self._telemetry.snapshot(now_mono) if self._telemetry is not None else None
         )
         cpu_pct_10s: float | None = None
         cpu_pct_60s: float | None = None
@@ -381,8 +385,14 @@ class ResourceSampler:
         if telemetry_snap is not None:
             cpu_pct_10s = telemetry_snap.cpu_pct_10s
             cpu_pct_60s = telemetry_snap.cpu_pct_60s
-            preferred = cpu_pct_60s if interval_s >= 30 else cpu_pct_10s
-            fallback = cpu_pct_10s if interval_s >= 30 else cpu_pct_60s
+            if interval_s > 60 and self._telemetry is not None:
+                # Idle intervals > 60 s summarize the full observation window so
+                # alternating hot/cool minutes cannot masquerade as sustained load.
+                preferred = self._telemetry.cpu_window_mean(now_mono, float(interval_s))
+                fallback = cpu_pct_60s if cpu_pct_60s is not None else cpu_pct_10s
+            else:
+                preferred = cpu_pct_60s if interval_s >= 30 else cpu_pct_10s
+                fallback = cpu_pct_10s if interval_s >= 30 else cpu_pct_60s
             cpu_pct = preferred if preferred is not None else (fallback or 0.0)
             self._cpu_reading_usable = preferred is not None or fallback is not None
             if telemetry_snap.gpu is not None:

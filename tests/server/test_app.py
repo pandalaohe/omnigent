@@ -2895,6 +2895,58 @@ async def test_host_connect_callback_sends_effective_load_lines(
 
 
 @pytest.mark.asyncio
+async def test_live_system_status_request_wakes_fast_loop_and_sends_sampling_lease(
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    runtime_init: None,
+) -> None:
+    """GET /v1/system/status?live=1 wakes the idle fast-mode loop and sends a lease immediately."""
+    import time
+
+    from omnigent.host.frames import CAP_LOAD_LEVEL_V1, CAP_RESOURCE_SNAPSHOT, HostHelloFrame
+    from tests._helpers.polling import poll_until_async
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "data"))
+    app = _build_api_only_app(db_uri, tmp_path, monkeypatch)
+    host_id = "5" * 32
+    registry = app.state.host_registry
+    hub = app.state.system_status
+    conn = registry.register(
+        host_id,
+        _StubWebSocket(),
+        HostHelloFrame(
+            version="test",
+            frame_protocol_version=1,
+            name="workstation",
+            capabilities=[CAP_RESOURCE_SNAPSHOT, CAP_LOAD_LEVEL_V1],
+        ),
+        "local",
+    )
+    hub.host_changed(
+        host_id=host_id,
+        workspace_id=0,
+        owner="local",
+        name="workstation",
+        conn_capabilities=[CAP_RESOURCE_SNAPSHOT, CAP_LOAD_LEVEL_V1],
+        now=time.time(),
+    )
+    async with app.router.lifespan_context(app):
+        # Idle: fast loop parks on wait_for_viewer() with no frames sent.
+        await poll_until_async(lambda: hub._viewer_event is not None, timeout_s=2.0)
+        assert conn.outbound_queue.empty()
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            resp = await client.get("/v1/system/status?live=1")
+            assert resp.status_code == 200
+
+        raw = await asyncio.wait_for(conn.outbound_queue.get(), timeout=2.0)
+        frame = json.loads(raw.data)
+        assert frame == {"kind": "host.resource_sampling", "interval_s": 10, "lease_s": 40}
+
+
+@pytest.mark.asyncio
 async def test_api_only_root_serves_html_200_to_any_client(
     db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
