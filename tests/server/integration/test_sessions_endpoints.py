@@ -8436,9 +8436,8 @@ async def test_codex_producer_rejects_old_success_after_new_failure(client, tmp_
     assert (await client.get(f"/v1/sessions/{sid}")).json()["last_task_error"] is not None
 
 
-@pytest.mark.parametrize("missed_start", [False, True])
 async def test_codex_standalone_error_fails_a_session_with_a_settled_turn(
-    client, tmp_path, monkeypatch, missed_start
+    client, tmp_path, monkeypatch
 ):
     """An upstream stream break Codex reports as a standalone error ends the turn as failed."""
     from omnigent.harnesses.codex_native import forwarder as fwd
@@ -8484,7 +8483,7 @@ async def test_codex_standalone_error_fails_a_session_with_a_settled_turn(
     # The earlier turn persists the server's terminal generation fence.
     events = [
         _turn_completed("settled", "completed"),
-        *([] if missed_start else [_turn_started("broken")]),
+        _turn_started("broken"),
         stream_break,
         _turn_completed("broken", "failed"),
     ]

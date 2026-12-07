@@ -1419,19 +1419,21 @@ async def test_sp1_side_chat_retains_rejected_turn_id_when_inventory_disappears_
         ("failed", {}, False),
         ("running", {"active_shell_turn_id": "shell_turn"}, False),
         ("running", {"pending_shell_command_id": "shell_submit"}, False),
+        ("running", {"helper_stop_pending": True}, False),
     ],
     ids=[
         "lost-terminal-edge",
         "failed-turn-kept",
         "shell-command-running",
         "shell-submit-pending",
+        "helper-stop-pending",
     ],
 )
 async def test_codex_cancel_without_a_codex_turn_settles_a_lost_running_status(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     pane_status: str,
-    shell_work: dict[str, str],
+    shell_work: dict[str, Any],
     settles: bool,
 ) -> None:
     """A cancel that finds no Codex turn ends a running status no terminal edge will close."""
@@ -1469,3 +1471,48 @@ async def test_codex_cancel_without_a_codex_turn_settles_a_lost_running_status(
     assert published_idle is settles
     if settles:
         assert app.state.native_pane_status["s-codex"] == "idle"
+
+
+@pytest.mark.asyncio
+async def test_codex_cancel_keeps_a_failure_that_lands_during_its_bridge_lookup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A turn failure reported while the cancel reads Codex state is not overwritten by idle."""
+    from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState, write_bridge_state
+
+    server = _RecordingServerClient()
+    app = create_runner_app(
+        process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+        spec_resolver=await _spec_resolver_returning(_harness_spec("codex-native")),
+        server_client=server,  # type: ignore[arg-type]
+    )
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.bridge.bridge_dir_for_bridge_id", lambda _bid: tmp_path
+    )
+    write_bridge_state(
+        tmp_path,
+        CodexNativeBridgeState(
+            session_id="s-codex",
+            socket_path=str(tmp_path / "app-server.sock"),
+            thread_id="thr_main",
+            codex_home=str(tmp_path / "codex-home"),
+        ),
+    )
+    app.state.session_harness_names["s-codex"] = "codex-native"
+    app.state.native_pane_status["s-codex"] = "running"
+    label_reads: list[str] = []
+
+    def failure_lands_on_second_lookup(url: str, _kwargs: Any) -> None:
+        if url.endswith("/labels"):
+            label_reads.append(url)
+            if len(label_reads) == 2:  # the interrupt's lookup, then the settle's own
+                app.state.native_pane_status["s-codex"] = "failed"
+
+    server.on_get = failure_lands_on_second_lookup
+    async with _runner_client(app) as client:
+        resp = await client.post("/v1/sessions/s-codex/events", json={"type": "interrupt"})
+    assert resp.status_code == 200, resp.text
+    assert len(label_reads) == 2
+    events = _drain_session_event_queue(app.state.session_event_queues.get("s-codex"))
+    assert not any(e.get("type") == "session.status" and e.get("status") == "idle" for e in events)
+    assert app.state.native_pane_status["s-codex"] == "failed"

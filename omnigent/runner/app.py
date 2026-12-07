@@ -9020,17 +9020,17 @@ def create_runner_app(
 
         if _session_harness_name(conv_id) != "codex-native":
             return
-        if not turn_ended and _native_pane_status.get(conv_id) == "failed":
-            return
         state, bridge_dir = await _codex_native_bridge_state_and_dir_for_session(
             conv_id, action="stop", missing_state_log_level=logging.DEBUG
         )
         if state is not None and state.active_turn_id is not None:
             return
         if not turn_ended and (
-            state is None
+            _native_pane_status.get(conv_id) == "failed"
+            or state is None
             or state.active_shell_turn_id is not None
             or state.pending_shell_command_id is not None
+            or state.helper_stop_pending
             or read_active_child_turns(bridge_dir)
         ):
             return
