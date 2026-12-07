@@ -37,6 +37,7 @@ from omnigent.server.routes._auth_helpers import (
 from omnigent.server.routes._errors import session_not_found as _session_not_found
 from omnigent.server.routes._sessions.common import (
     _logger,
+    _mcp_policy_refusals,
     _pending_policy_ask_writes,
     get_server_runner_router,
     set_server_runner_router,
@@ -260,7 +261,9 @@ def register_elicitations_routes(
             if conv is None:
                 raise _session_not_found()
 
-        policy = _pending_policy_ask_writes.get(elicitation_id)
+        policy = _pending_policy_ask_writes.get(elicitation_id) or _mcp_policy_refusals.get(
+            elicitation_id
+        )
         if (
             policy is not None
             and policy.mcp_approval is not None

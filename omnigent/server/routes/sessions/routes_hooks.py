@@ -103,6 +103,9 @@ from omnigent.server.routes._sessions.common import (
     _detached_elicitation_tasks,
     _llm_response_denied_turns,
     _logger,
+    _mcp_policy_refusals,
+    _McpPolicyApproval,
+    _pending_policy_ask_writes,
     _runner_relay_tasks,
     _session_active_response_cache,
     get_server_runner_router,
@@ -1601,6 +1604,56 @@ async def _defer_codex_command_approval(
     )
 
 
+def _legacy_pi_mcp_approval(
+    request: Request, conv: Conversation, user_id: str | None, data: dict[str, Any]
+) -> _McpPolicyApproval | None:
+    """Find the original MCP card for an older Pi bridge's policy hook."""
+    call_id = data.get("call_id")
+    if not isinstance(call_id, str) or not call_id:
+        return None
+
+    from omnigent.server.mcp_identity import mcp_policy_actor
+
+    actor = mcp_policy_actor(request, conv, user_id) or {}
+    identity = (conv.id, data.get("name"), actor.get("run_as"), user_id)
+    for pending in (*_pending_policy_ask_writes.values(), *_mcp_policy_refusals.values()):
+        approval = pending.mcp_approval
+        if (
+            approval is None
+            or approval.legacy_pi_wait is None
+            or approval.permission_call_id != call_id
+            or pending.mcp_call_identity != identity
+            or pending.reviewed_arguments != data.get("arguments")
+        ):
+            continue
+        return approval
+    return None
+
+
+async def _wait_for_legacy_pi_mcp_verdict(approval: _McpPolicyApproval) -> Response:
+    assert approval.legacy_pi_wait is not None
+    deadline, ready = approval.legacy_pi_wait
+    remaining = deadline - time.monotonic()
+    if not ready.is_set() and remaining > 0:
+        try:
+            # Bound each HTTP hold so an abandoned hook cannot park for the whole deadline.
+            await asyncio.wait_for(ready.wait(), timeout=min(remaining, 45))
+        except TimeoutError:
+            if time.monotonic() < deadline:
+                return Response(
+                    content=json.dumps({"result": "POLICY_ACTION_ASK"}),
+                    media_type="application/json",
+                    status_code=503,
+                )
+    accepted = approval.verdict is not None and approval.verdict.action == "accept"
+    return Response(
+        content=json.dumps(
+            {"result": "POLICY_ACTION_ALLOW" if accepted else "POLICY_ACTION_DENY"}
+        ),
+        media_type="application/json",
+    )
+
+
 def register_hooks_routes(
     router: APIRouter,
     *,
@@ -2438,7 +2491,30 @@ def register_hooks_routes(
 
         if inspection.decision.action == Verdict.DENY:
             return tier_response(format_tier_denial(inspection.decision, tier=session_tier))
-        independent = await independent_policy()
+        # Old Pi sends an evaluate hook while waiting on an MCP ASK. Only an
+        # editable session and the original reviewed call can share that verdict.
+        legacy_hook_id = payload.get("_omnigent_elicitation_id")
+        can_approve: bool | None = None
+        independent = None
+        legacy_approval = None
+        if isinstance(legacy_hook_id, str) and _EVALUATE_HOOK_ELICITATION_ID_RE.fullmatch(
+            legacy_hook_id
+        ):
+            legacy_approval = _legacy_pi_mcp_approval(request, conv, user_id, data)
+        if legacy_approval is not None:
+            can_approve = permission_store is None or await asyncio.to_thread(
+                check_session_access,
+                user_id,
+                session_id,
+                LEVEL_EDIT,
+                permission_store,
+                conversation_store,
+                conv,
+            )
+            if can_approve:
+                independent = await _wait_for_legacy_pi_mcp_verdict(legacy_approval)
+        if independent is None:
+            independent = await independent_policy()
         try:
             verdict = json.loads(bytes(independent.body))
         except (TypeError, ValueError):
@@ -2473,15 +2549,16 @@ def register_hooks_routes(
                     media_type="application/json",
                 )
             return independent
-        can_approve = permission_store is None or await asyncio.to_thread(
-            check_session_access,
-            user_id,
-            session_id,
-            LEVEL_EDIT,
-            permission_store,
-            conversation_store,
-            conv,
-        )
+        if can_approve is None:
+            can_approve = permission_store is None or await asyncio.to_thread(
+                check_session_access,
+                user_id,
+                session_id,
+                LEVEL_EDIT,
+                permission_store,
+                conversation_store,
+                conv,
+            )
         decision = await authorize_permission_call(
             inspection,
             request=request,

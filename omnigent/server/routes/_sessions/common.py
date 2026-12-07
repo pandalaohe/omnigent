@@ -951,6 +951,7 @@ class _McpPolicyApproval:
 
     operation_id: str | None
     permission_call_id: str | None = None
+    legacy_pi_wait: tuple[float, asyncio.Event] | None = None
     verdict: ElicitationResult | None = None
     execution: asyncio.Task[dict[str, Any]] | None = None
     claimed: bool = False
@@ -995,6 +996,12 @@ class _PendingPolicyAskWrites:
 # deterministic and collide across workspaces for an imported session.
 _pending_policy_ask_writes: WorkspaceScopedCache[str, _PendingPolicyAskWrites] = (
     WorkspaceScopedCache(lambda: cachetools.LRUCache(maxsize=512))
+)
+
+# Refused calls have no writes left to apply. Keep their verdicts available
+# to the original caller without displacing still-pending approvals.
+_mcp_policy_refusals: WorkspaceScopedCache[str, _PendingPolicyAskWrites] = WorkspaceScopedCache(
+    lambda: cachetools.LRUCache(maxsize=512)
 )
 
 

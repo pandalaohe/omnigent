@@ -279,6 +279,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _llm_response_denied_turns,
     _logger,
     _managed_launch_tasks,
+    _mcp_policy_refusals,
     _McpPolicyApproval,
     _MirroredToolCall,
     _model_catalog_scope,
@@ -5522,7 +5523,9 @@ async def _resolve_elicitation_locked(
         session_id, elicitation_id, data, conversation_store
     ):
         return "won"
-    pending_policy = _pending_policy_ask_writes.get(elicitation_id)
+    pending_policy = _pending_policy_ask_writes.get(elicitation_id) or _mcp_policy_refusals.get(
+        elicitation_id
+    )
     if pending_policy is not None and pending_policy.mcp_approval is not None:
         approval = pending_policy.mcp_approval
         identity = pending_policy.mcp_call_identity
@@ -5542,6 +5545,13 @@ async def _resolve_elicitation_locked(
         if verdict.action == "accept":
             _remember_policy_ask_grant(session_id, elicitation_id, pending_policy)
         approval.verdict = verdict
+        if verdict.action != "accept":
+            _mcp_policy_refusals[elicitation_id] = replace(
+                pending_policy, state_updates=None, set_labels=None, transformed_arguments=None
+            )
+            _pending_policy_ask_writes.pop(elicitation_id)
+        if approval.legacy_pi_wait is not None:
+            approval.legacy_pi_wait[1].set()
     if conversation_store is not None and pending_entry is not None:
         params = pending_entry.get("params")
         try:
@@ -16565,12 +16575,16 @@ async def _evaluate_policy_with_fresh_engine(
     conversation_store: ConversationStore,
     conv: Conversation,
     ctx: EvaluationContext,
+    *,
+    read_only: bool = False,
 ) -> tuple[PolicyEngine, PolicyResult]:
     """Build and evaluate atomically against persisted policy state."""
     async with _policy_evaluation_lock(session_id):
         engine = await asyncio.to_thread(
             _build_policy_engine_from_spec, spec, session_id, conversation_store, conv
         )
+        if read_only:
+            return engine, await engine.evaluate(ctx, read_only=True)
         return engine, await engine.evaluate(ctx)
 
 
@@ -21036,7 +21050,9 @@ async def _handle_mcp_tools_call(
         elicitation_id = state.get("elicitation_id")
         if not isinstance(elicitation_id, str):
             return _mcp_error_response(rpc_id, -32000, "Invalid elicitation id")
-        pending = _pending_policy_ask_writes.get(elicitation_id)
+        pending = _pending_policy_ask_writes.get(elicitation_id) or _mcp_policy_refusals.get(
+            elicitation_id
+        )
         if pending is None:
             return _mcp_error_response(rpc_id, -32000, "Elicitation not found or already resolved")
         approval = pending.mcp_approval
@@ -21339,7 +21355,7 @@ async def _run_mcp_tools_call(
             actor=actor,
         )
         engine, retry_result = await _evaluate_policy_with_fresh_engine(
-            session_id, spec, conversation_store, conv, retry_ctx
+            session_id, spec, conversation_store, conv, retry_ctx, read_only=reattaching
         )
 
         _logger.debug(
@@ -21424,6 +21440,15 @@ async def _run_mcp_tools_call(
             # InputRequiredResult per the MCP MRTR spec so the runner can
             # park on the approval Future and retry when the user decides.
             ask_timeout_s = float(resolve_ask_timeout(engine, call_result))
+            legacy_pi_wait = None
+            if (
+                permission_harness in TIER_HARNESSES
+                and operation_id is None
+                and isinstance(params.get("_omnigent_permission_call_id"), str)
+                and params.get("_omnigent_pi_policy_approval") is not True
+            ):
+                # Older Pi bridges call the native evaluate route to await consent.
+                legacy_pi_wait = (time.monotonic() + ask_timeout_s, asyncio.Event())
             try:
                 elicitation_id = await _register_policy_elicitation(
                     session_id,
@@ -21439,6 +21464,7 @@ async def _run_mcp_tools_call(
                         mcp_approval=_McpPolicyApproval(
                             operation_id=operation_id,
                             permission_call_id=params.get("_omnigent_permission_call_id"),
+                            legacy_pi_wait=legacy_pi_wait,
                         ),
                         reviewed_arguments=arguments,
                         transformed_arguments=cast("dict[str, object] | None", call_result.data),
@@ -21726,9 +21752,13 @@ async def _run_mcp_tools_call(
                 actor=actor,
             )
             engine, continuation_policy = await _evaluate_policy_with_fresh_engine(
-                session_id, spec, conversation_store, conv, continuation_ctx
+                session_id, spec, conversation_store, conv, continuation_ctx, read_only=reattaching
             )
-            if continuation_policy.set_labels and continuation_policy.action != PolicyAction.ASK:
+            if (
+                not reattaching
+                and continuation_policy.set_labels
+                and continuation_policy.action != PolicyAction.ASK
+            ):
                 await asyncio.to_thread(engine.apply_label_writes, continuation_policy.set_labels)
             # MCP input approval cannot approve a new server-policy ASK.
             if continuation_policy.action != PolicyAction.ALLOW:

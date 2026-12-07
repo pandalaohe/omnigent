@@ -1119,7 +1119,8 @@ async function postMcpToolsCall(config, toolName, args, rpcId, callId, extraPara
     id: rpcId,
     method: "tools/call",
     params: { name: toolName, arguments: args || {},
-      _omnigent_permission_call_id: callId, ...(extraParams || {}) },
+      _omnigent_permission_call_id: callId, _omnigent_pi_policy_approval: true,
+      ...(extraParams || {}) },
   });
   try {
     const resp = await fetch(url, {
@@ -1169,29 +1170,57 @@ async function postMcpToolsCall(config, toolName, args, rpcId, callId, extraPara
   }
 }
 
-async function waitForMcpPolicyApproval(config, elicitationId, timeoutSeconds) {
+async function waitForMcpPolicyApproval(config, elicitationId, timeoutSeconds, signal) {
   const url = `${config.serverUrl}/v1/sessions/${encodeURIComponent(config.sessionId)}/elicitations/${encodeURIComponent(elicitationId)}`;
   const deadline = Date.now() + timeoutSeconds * 1000;
-  while (Date.now() < deadline) {
-    try {
-      const response = await fetch(url, {
-        headers: freshAuthHeaders(config.authHeaders),
-        signal: AbortSignal.timeout(5000),
-      });
-      if (!response.ok) return null;
-      const status = await response.json();
-      if (status.status === "resolved") return status.approval_action;
-      if (status.status !== "pending") return null;
-    } catch (_err) {
-      return null;
+  let resolved = false;
+  try {
+    while (!signal?.aborted && Date.now() < deadline) {
+      const requestTimeout = AbortSignal.timeout(Math.max(1, Math.min(5000, Math.ceil(deadline - Date.now()))));
+      try {
+        const response = await fetch(url, {
+          headers: freshAuthHeaders(config.authHeaders),
+          signal: signal ? AbortSignal.any([signal, requestTimeout]) : requestTimeout,
+        });
+        if (response.ok) {
+          const status = await response.json();
+          if (signal?.aborted) return null;
+          if (status.status === "resolved") {
+            resolved = true;
+            return status.approval_action;
+          }
+          if (status.status !== "pending") return null;
+        } else if (response.status < 500 && response.status !== 429) {
+          return null;
+        }
+      } catch (_err) {
+        // Retry transport failures for as long as the approval is still awaited.
+      }
+      await sleep(Math.max(0, Math.min(500, deadline - Date.now())), signal);
     }
-    await sleep(500);
+    return null;
+  } finally {
+    if (!resolved) {
+      try {
+        await fetch(`${url}/resolve`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "X-Omnigent-Permission-Tiers": "1",
+            ...freshAuthHeaders(config.authHeaders),
+          },
+          body: JSON.stringify({ action: "cancel" }),
+          signal: AbortSignal.timeout(5000),
+        });
+      } catch (_err) {
+        // Cancellation is best-effort when the server is unreachable.
+      }
+    }
   }
-  return null;
 }
 
 /** Execute a tool through the session MCP proxy, with at most one approval retry. */
-async function callOmnigentTool(config, toolName, args, callId) {
+async function callOmnigentTool(config, toolName, args, callId, signal) {
   if (
     !config ||
     !config.serverUrl ||
@@ -1237,7 +1266,9 @@ async function callOmnigentTool(config, toolName, args, callId) {
 
   let action;
   if (Number.isFinite(initial.approvalTimeout)) {
-    action = await waitForMcpPolicyApproval(config, initial.elicitationId, initial.approvalTimeout);
+    action = await waitForMcpPolicyApproval(
+      config, initial.elicitationId, initial.approvalTimeout, signal,
+    );
     if (!["accept", "decline", "cancel"].includes(action)) {
       return {
         content: [{ type: "text", text: "Omnigent tool approval was not resolved" }],
@@ -1246,11 +1277,14 @@ async function callOmnigentTool(config, toolName, args, callId) {
     }
   } else {
     // Older servers provide the verdict through the separate evaluate call.
-    const verdict = await evalNativePolicyHttp(config, toolName, args || {}, callId);
+    const verdict = await evalNativePolicyHttp(config, toolName, args || {}, callId, signal);
     action = verdict.block ? "decline" : "accept";
   }
 
   const current = readPermissionState(config);
+  if (signal?.aborted) {
+    return { content: [{ type: "text", text: "Omnigent tool call was cancelled" }], isError: true };
+  }
   if (!current || current.status !== "ready" ||
       current.revision !== permissionState.revision || current.tier !== permissionState.tier) {
     return { content: [{ type: "text", text: "Permission state changed; the tool was not executed" }], isError: true };
@@ -2730,8 +2764,8 @@ module.exports = function (pi) {
             : {}),
           ...(deferNonCoreTools ? { exposure: isCore ? "direct" : "deferred" } : {}),
           parameters,
-          async execute(toolCallId, params, _signal, _onUpdate, _ctx) {
-            return callOmnigentTool(config, name, params || {}, toolCallId);
+          async execute(toolCallId, params, signal, _onUpdate, _ctx) {
+            return callOmnigentTool(config, name, params || {}, toolCallId, signal);
           },
         };
         pi.registerTool(toolDef);

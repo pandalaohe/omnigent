@@ -12695,19 +12695,159 @@ async def test_session_choice_mcp_refusal_preserves_other_pending_approval(
     assert refused["error"]["message"] == "Tool call denied by user"
 
 
+async def test_mcp_refusal_receipts_do_not_evict_live_approvals(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cachetools import LRUCache
+
+    from omnigent.db.workspace_cache import WorkspaceScopedCache
+    from omnigent.server.routes._sessions import orchestration
+    from omnigent.server.routes.sessions import routes_elicitations
+
+    live = WorkspaceScopedCache(lambda: LRUCache(maxsize=2))
+    monkeypatch.setattr(orchestration, "_pending_policy_ask_writes", live)
+    monkeypatch.setattr(routes_elicitations, "_pending_policy_ask_writes", live)
+    agent = await create_test_agent(client)
+    session = f"/v1/sessions/{agent['_session_id']}"
+    params = {
+        "name": "sys_session_choice_update",
+        "arguments": {"settings": None, "expected_revision": "revision"},
+    }
+
+    async def ask():
+        response = await client.post(
+            f"{session}/mcp",
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params},
+        )
+        result = response.json()["result"]
+        return next(iter(result["inputRequests"]))
+
+    outstanding = await ask()
+    for action in ("decline", "cancel"):
+        answered = await ask()
+        response = await client.post(
+            f"{session}/elicitations/{answered}/resolve", json={"action": action}
+        )
+        assert response.status_code == 202
+        status = await client.get(f"{session}/elicitations/{answered}")
+        assert status.json()["approval_action"] == action
+    assert outstanding in live
+    assert len(live) == 1
+
+
+async def test_old_pi_extension_can_approve_on_new_mcp_server(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    from omnigent.runtime import pending_elicitations
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+    from tests._helpers.polling import poll_until_async
+
+    owner = "owner@example.test"
+    preferences = SqlAlchemyUserPreferencesStore(db_uri)
+    revision = preferences.session_choice(owner)["revision"]
+    agent = await create_test_agent(client)
+    session_id = agent["_session_id"]
+    SqlAlchemyConversationStore(db_uri).update_conversation(session_id, harness_override="pi")
+    session = f"/v1/sessions/{session_id}"
+    args = {
+        "settings": {"workTypes": [{"id": "verified", "label": "Verified"}]},
+        "expected_revision": revision,
+    }
+    original = {
+        "name": "sys_session_choice_update",
+        "arguments": args,
+        "_omnigent_permission_call_id": "pi-legacy-call",
+    }
+
+    async def rpc(request_id, params):
+        response = await client.post(
+            f"{session}/mcp",
+            json={"jsonrpc": "2.0", "id": request_id, "method": "tools/call", "params": params},
+        )
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    initial = (await rpc(1, original))["result"]
+    assert initial["resultType"] == "input_required"
+    elicitation_id = next(iter(initial["inputRequests"]))
+    # Old Pi ignores the result metadata and asks its native policy hook with
+    # the same permission call id, rather than polling the card status.
+    legacy_hook_id = "elicit_evaluate_" + "1" * 32
+    evaluate = asyncio.create_task(
+        client.post(
+            f"{session}/policies/evaluate",
+            json={
+                "event": {
+                    "type": "PHASE_TOOL_CALL",
+                    "target": "",
+                    "data": {
+                        "name": original["name"],
+                        "arguments": args,
+                        "call_id": original["_omnigent_permission_call_id"],
+                    },
+                    "context": {},
+                },
+                "_omnigent_elicitation_id": legacy_hook_id,
+            },
+        )
+    )
+    try:
+        try:
+            await poll_until_async(
+                lambda: pending_elicitations.lookup(legacy_hook_id, conversation_id=session_id),
+                timeout_s=0.5,
+            )
+        except AssertionError:
+            card_to_answer = elicitation_id
+        else:
+            card_to_answer = legacy_hook_id
+        verdict = await client.post(
+            f"{session}/elicitations/{card_to_answer}/resolve", json={"action": "accept"}
+        )
+        assert verdict.status_code == 202, verdict.text
+        assert (await asyncio.wait_for(evaluate, timeout=5)).json()["result"] == (
+            "POLICY_ACTION_ALLOW"
+        )
+    finally:
+        if not evaluate.done():
+            evaluate.cancel()
+            await asyncio.gather(evaluate, return_exceptions=True)
+
+    async def runner(request):
+        assert request.url.path == f"{session}/mcp/execute"
+        assert json.loads(request.content)["params"]["arguments"] == args
+        saved = preferences.replace_session_choice(owner, args["settings"], revision)
+        return httpx.Response(200, json={"result": {"output": json.dumps(saved)}})
+
+    async with _runtime_runner(runner):
+        result = await rpc(
+            2,
+            {
+                **original,
+                "requestState": initial["requestState"],
+                "inputResponses": {elicitation_id: {"action": "accept"}},
+            },
+        )
+    assert "result" in result, result
+    assert preferences.session_choice(owner)["revision"] != revision
+    assert card_to_answer == elicitation_id
+
+
 async def test_session_choice_mcp_reattaches_accepted_operation_once(
     client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from omnigent.policies.function import FunctionPolicy
     from omnigent.runner.mcp_execution_registry import (
         MCP_OPERATION_ID_PARAM,
         RUNNER_MCP_EXECUTION_DETACHED_CODE,
         McpExecutionRegistry,
         McpExecutionResult,
     )
-    from omnigent.server.routes._sessions import orchestration
+    from omnigent.runtime.policies.engine import PolicyEngine
+    from omnigent.server.routes import sessions as sessions_routes
     from omnigent.server.routes.sessions import routes_agent
     from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
-    from omnigent.spec.types import Phase, StateUpdate, StateUpdateAction
+    from omnigent.spec.types import FunctionPolicySpec, Phase, PhaseSelector
 
     owner = "owner@example.test"
     preferences = SqlAlchemyUserPreferencesStore(db_uri)
@@ -12723,24 +12863,38 @@ async def test_session_choice_mcp_reattaches_accepted_operation_once(
         },
         MCP_OPERATION_ID_PARAM: "mcpop_choice_update",
     }
-    evaluate = orchestration._evaluate_policy_with_fresh_engine
+    store = SqlAlchemyConversationStore(db_uri)
+    decisions = []
 
-    async def with_checkpoint(*args):
-        engine, result = await evaluate(*args)
-        if args[-1].phase == Phase.TOOL_CALL:
-            result = replace(
-                result,
-                state_updates=[
-                    StateUpdate(
-                        key="subagent_cost_ask_approved_usd",
-                        action=StateUpdateAction.INCREMENT,
-                        value=1,
-                    )
-                ],
-            )
-        return engine, result
+    def checkpoint(event):
+        count = event["session_state"].get("approved_calls", 0)
+        action = "ALLOW" if count else "ASK"
+        decisions.append(action)
+        return {
+            "result": action,
+            "state_updates": [{"key": "approved_calls", "action": "increment", "value": 1}],
+        }
 
-    monkeypatch.setattr(orchestration, "_evaluate_policy_with_fresh_engine", with_checkpoint)
+    def build_engine(_spec, sid, _store, _conversation):
+        current = store.get_conversation(sid)
+        return PolicyEngine(
+            policies=[
+                FunctionPolicy(
+                    FunctionPolicySpec(
+                        name="checkpoint", on=[PhaseSelector(phase=Phase.TOOL_CALL)]
+                    ),
+                    checkpoint,
+                )
+            ],
+            label_defs={},
+            ask_timeout=30,
+            conversation_id=sid,
+            initial_labels={},
+            initial_session_state=current.session_state,
+            conversation_store=store,
+        )
+
+    monkeypatch.setattr(sessions_routes, "_build_policy_engine_from_spec", build_engine)
     registry = McpExecutionRegistry()
     execution_started = asyncio.Event()
     reattached = asyncio.Event()
@@ -12843,8 +12997,8 @@ async def test_session_choice_mcp_reattaches_accepted_operation_once(
     assert dispatches == saves == 1
     assert len(runner_requests) == 2
     assert runner_requests[1]["reattach"] is True
-    stored = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
-    assert stored.session_state["subagent_cost_ask_approved_usd"] == 1
+    assert decisions == ["ASK", "ASK", "ALLOW"]
+    assert store.get_conversation(session_id).session_state["approved_calls"] == 1
 
 
 async def test_mcp_policy_rejects_non_object_input_responses(client: httpx.AsyncClient) -> None:

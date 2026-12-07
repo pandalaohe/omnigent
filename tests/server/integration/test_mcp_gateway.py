@@ -79,7 +79,7 @@ def policy(monkeypatch, call_action=PolicyAction.ALLOW, result_action=PolicyActi
     seen = []
     engine = _FixedPolicyEngine(PolicyResult(action=PolicyAction.ALLOW))
 
-    async def evaluate(session_id, spec, store, conv, ctx):
+    async def evaluate(session_id, spec, store, conv, ctx, *, read_only=False):
         seen.append(ctx)
         if ctx.phase == Phase.TOOL_CALL:
             return engine, PolicyResult(

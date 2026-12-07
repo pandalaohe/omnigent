@@ -1210,7 +1210,7 @@ async def test_retry_dispatches_policy_owned_arguments(
         ]
     )
 
-    async def evaluate(session_id, spec, store, conv, ctx):
+    async def evaluate(session_id, spec, store, conv, ctx, *, read_only=False):
         evaluations.append(ctx)
         result = (
             next(call_results)
