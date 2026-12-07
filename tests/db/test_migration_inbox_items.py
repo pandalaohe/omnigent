@@ -128,14 +128,10 @@ def test_attention_downgrade_refuses_system_notices_before_ddl(db_uri: str) -> N
     assert store.get(notice.id, "owner") == notice
     from alembic.script import ScriptDirectory
 
-    script = ScriptDirectory.from_config(_build_alembic_config(db_uri))
-    heads = script.get_heads()
+    heads = ScriptDirectory.from_config(_build_alembic_config(db_uri)).get_heads()
     assert len(heads) == 1
-    # A join revision above the refusing branch may step down without DDL.
-    allowed = {(heads[0],), tuple(sorted(script.get_revision(heads[0]).down_revision or ()))}
     with engine.connect() as connection:
-        versions = connection.scalars(sa.text("SELECT version_num FROM alembic_version")).all()
-    assert tuple(sorted(versions)) in allowed
+        assert connection.scalar(sa.text("SELECT version_num FROM alembic_version")) == heads[0]
 
 
 def test_attention_upgrade_refuses_legacy_native_source_before_ddl(db_uri: str) -> None:
