@@ -8099,6 +8099,108 @@ def test_populate_codex_home_config_minimal_mode_skips_plugins_cache(tmp_path: P
     assert not (target / "plugins" / "cache").exists()
 
 
+def test_minimal_codex_home_uses_omnigent_zone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    route_dir = tmp_path / ".cxrouter"
+    route_dir.mkdir()
+    (route_dir / "routes.toml").write_text("")
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "config.toml").write_text('openai_base_url = "http://127.0.0.1:15731/codex"\n')
+    target = tmp_path / "target"
+    target.mkdir()
+    _populate_codex_home_config(target, source, minimal_config=True)
+    assert tomllib.loads((target / "config.toml").read_text())["openai_base_url"] == (
+        "http://127.0.0.1:15731/codex/omnigent"
+    )
+
+
+def test_reused_minimal_codex_home_upgrades_omnigent_zone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    route_dir = tmp_path / ".cxrouter"
+    route_dir.mkdir()
+    (route_dir / "routes.toml").write_text("")
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "config.toml").write_text('openai_base_url = "http://127.0.0.1:15731/codex"\n')
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "config.toml").write_text('openai_base_url = "http://127.0.0.1:15731/codex"\n')
+    _populate_codex_home_config(target, source, minimal_config=True)
+    assert tomllib.loads((target / "config.toml").read_text())["openai_base_url"] == (
+        "http://127.0.0.1:15731/codex/omnigent"
+    )
+
+
+def test_reused_minimal_codex_home_zones_without_source_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    route_dir = tmp_path / ".cxrouter"
+    route_dir.mkdir()
+    (route_dir / "routes.toml").write_text("")
+    for index, create_source_dir in enumerate((True, False)):
+        source = tmp_path / f"missing-source-{index}"
+        if create_source_dir:
+            source.mkdir()
+        target = tmp_path / f"target-{index}"
+        target.mkdir()
+        (target / "config.toml").write_text('openai_base_url = "http://127.0.0.1:15731/codex"\n')
+        _populate_codex_home_config(target, source, minimal_config=True)
+        assert tomllib.loads((target / "config.toml").read_text())["openai_base_url"] == (
+            "http://127.0.0.1:15731/codex/omnigent"
+        )
+
+
+def test_codex_copy_fallback_uses_omnigent_zone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    route_dir = tmp_path / ".cxrouter"
+    route_dir.mkdir()
+    (route_dir / "routes.toml").write_text("")
+    source = tmp_path / "source"
+    source.mkdir()
+    linked_source = tmp_path / "linked-config.toml"
+    original_bytes = b'openai_base_url = "http://127.0.0.1:15731/codex"'
+    linked_source.write_bytes(original_bytes)
+    (source / "config.toml").symlink_to(linked_source)
+    target = tmp_path / "target"
+    target.mkdir()
+    _populate_codex_home_config(target, source)
+    assert tomllib.loads((target / "config.toml").read_text())["openai_base_url"] == (
+        "http://127.0.0.1:15731/codex/omnigent"
+    )
+    assert linked_source.read_bytes() == original_bytes
+
+
+def test_copy_codex_config_with_zone_stages_single_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.inner import codex_executor
+    from omnigent.util.codex_home_lock import home_lock
+
+    source_file = tmp_path / "source.toml"
+    initial_url = "https://initial.example/codex"
+    source_file.write_text(f'openai_base_url = "{initial_url}"\n')
+    dest_path = tmp_path / "dest.toml"
+
+    def _mutate_source_after_first_read(document: object) -> bool:
+        source_file.write_text('openai_base_url = "http://127.0.0.1:15731/codex"\n')
+        return False
+
+    monkeypatch.setattr(
+        codex_executor, "apply_codex_omnigent_zone", _mutate_source_after_first_read
+    )
+    with home_lock(dest_path):
+        codex_executor._copy_codex_config_with_zone(source_file, dest_path)
+    assert tomllib.loads(dest_path.read_text())["openai_base_url"] == initial_url
+
+
 def test_populate_codex_home_config_minimal_mode_keeps_only_provider_routing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

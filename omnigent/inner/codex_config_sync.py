@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import logging
 import os
@@ -28,6 +29,74 @@ _LEAF = "auto_review.extra_policy"
 _STANCE_KEYS = ("approval_policy", "sandbox_mode", "approvals_reviewer", "default_permissions")
 _BUILTIN_PERMISSION_PROFILES = frozenset({":read-only", ":workspace", ":danger-full-access"})
 SyncResult = Literal["created", "unchanged", "updated", "conflict"]
+
+
+def _read_codex_route_file(filename: str) -> bytes | None:
+    open_flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    for directory in (".cxrouter", ".codex-route"):
+        route_dir = Path.home() / directory
+        try:
+            route_dir.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(route_dir.stat().st_mode):
+            raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(route_dir))
+        path = route_dir / filename
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        fd = os.open(path, open_flags)
+        with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise OSError(errno.EINVAL, "Route config must be a regular file", str(path))
+            return handle.read()
+    return None
+
+
+def read_codex_current_route_bytes() -> bytes | None:
+    return _read_codex_route_file("current.toml")
+
+
+def codex_omnigent_zone_base_url() -> str | None:
+    try:
+        content = _read_codex_route_file("routes.toml")
+        if content is None:
+            return None
+        data = tomllib.loads(content.decode("utf-8"))
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError, ValueError) as exc:
+        _logger.warning("Codex routes config skipped: %s", type(exc).__name__)
+        return None
+    bypass = data.get("bypass", False)
+    if type(bypass) is not bool:
+        _logger.warning("Codex routes config skipped: invalid bypass")
+        return None
+    port = data.get("port", 15731)
+    if type(port) is not int or not 1 <= port <= 65535:
+        _logger.warning("Codex routes config skipped: invalid port")
+        return None
+    if bypass:
+        return None
+    return f"http://127.0.0.1:{port}/codex"
+
+
+def apply_codex_omnigent_zone(document: MutableMapping) -> bool:
+    base_url = codex_omnigent_zone_base_url()
+    if base_url is None:
+        return False
+    layers: list[MutableMapping] = [document]
+    profiles = document.get("profiles")
+    if isinstance(profiles, MutableMapping):
+        layers.extend(
+            profile for profile in profiles.values() if isinstance(profile, MutableMapping)
+        )
+    changed = False
+    for layer in layers:
+        url = layer.get("openai_base_url")
+        if isinstance(url, str) and url.rstrip("/") == base_url:
+            layer["openai_base_url"] = f"{base_url}/omnigent"
+            changed = True
+    return changed
 
 
 def drop_usage_metrics_exporter(document: MutableMapping) -> bool:
@@ -242,6 +311,10 @@ def sync_codex_config(
             text = target_snapshot[1].decode("utf-8") if target_snapshot else ""
         document = tomlkit.parse(text)
         drop_usage_metrics_exporter(document)
+        profile_journal = target.parent / ".omnigent-config-profile.toml"
+        has_profile_journal = profile_journal.exists() or profile_journal.is_symlink()
+        if include_credentials and not has_profile_journal:
+            apply_codex_omnigent_zone(document)
         if target_snapshot is None and include_credentials:
             normalize_codex_catalog_paths(document, source.parent)
         for key in _STANCE_KEYS:

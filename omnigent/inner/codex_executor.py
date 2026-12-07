@@ -139,8 +139,10 @@ from ._subprocess_lifecycle import (
 )
 from .async_utils import run_sync_on_thread
 from .codex_config_sync import (
+    apply_codex_omnigent_zone,
     drop_usage_metrics_exporter,
     normalize_codex_catalog_paths,
+    read_codex_current_route_bytes,
     sync_codex_config,
 )
 from .codex_goal_command import goal_objective_from_content as _goal_objective_from_content
@@ -1485,12 +1487,11 @@ def _apply_codex_current_route(
     import tomlkit
     import tomlkit.exceptions
 
-    route_path = Path.home() / ".codex-route" / "current.toml"
     try:
-        route_content = route_path.read_bytes()
+        route_content = read_codex_current_route_bytes()
+        if route_content is None:
+            return None
         route = tomlkit.parse(route_content.decode("utf-8"))
-    except FileNotFoundError:
-        return None
     except (OSError, UnicodeError, ValueError, tomlkit.exceptions.TOMLKitError) as exc:
         logger.warning("Codex current route skipped: %s", type(exc).__name__)
         return None
@@ -1523,11 +1524,49 @@ def _apply_codex_current_route(
         if source_home is not None:
             normalize_codex_catalog_paths(document, source_home)
         drop_usage_metrics_exporter(document)
+        apply_codex_omnigent_zone(document)
         if _write_codex_config(config_path, tomlkit.dumps(document), expected=original):
             return hashlib.sha256(route_content).hexdigest()
     except (OSError, UnicodeError, ValueError, tomlkit.exceptions.TOMLKitError) as exc:
         logger.warning("Codex current route skipped: %s", type(exc).__name__)
     return None
+
+
+def _apply_omnigent_zone_to_file(config_path: Path) -> None:
+    import tomlkit
+    import tomlkit.exceptions
+
+    try:
+        original = config_path.read_text(encoding="utf-8")
+        document = tomlkit.parse(original)
+        if apply_codex_omnigent_zone(document):
+            _write_codex_config(config_path, tomlkit.dumps(document), expected=original)
+    except (OSError, UnicodeError, ValueError, tomlkit.exceptions.TOMLKitError) as exc:
+        logger.warning("Codex zone config skipped: %s", type(exc).__name__)
+
+
+def _copy_codex_config_with_zone(source_file: Path, dest_path: Path) -> None:
+    import tomlkit
+    import tomlkit.exceptions
+
+    raw_bytes = source_file.read_bytes()
+    payload = raw_bytes
+    try:
+        document = tomlkit.parse(raw_bytes.decode("utf-8"))
+        if apply_codex_omnigent_zone(document):
+            payload = tomlkit.dumps(document).encode("utf-8")
+    except (UnicodeError, ValueError, tomlkit.exceptions.TOMLKitError) as exc:
+        logger.warning("Codex zone config skipped: %s", type(exc).__name__)
+    descriptor, temporary = tempfile.mkstemp(prefix=".config.", dir=dest_path.parent)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        shutil.copymode(source_file, temporary)
+        replace_config(temporary, dest_path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
 
 @config_writer("target_dir", home=True)
@@ -1654,6 +1693,15 @@ def _populate_codex_home_config(
         locked_gateway=require_native_tools_disabled,
         update_only=config_existed,
     )
+    if (
+        minimal_config
+        and include_credentials
+        and not refresh_minimal_config
+        and config_path.is_file()
+        and not config_path.is_symlink()
+        and not (target_dir / ".omnigent-config-profile.toml").exists()
+    ):
+        _apply_omnigent_zone_to_file(config_path)
     if not source_dir.is_dir():
         return
     symlink_files: tuple[str, ...] = _CODEX_HOME_SYMLINK_FILES
@@ -1811,11 +1859,15 @@ def _populate_codex_home_config(
                 if key in source_config:
                     minimal_document[key] = source_config[key]
             drop_usage_metrics_exporter(minimal_document)
+            apply_codex_omnigent_zone(minimal_document)
             write_config(dest_path, tomlkit.dumps(minimal_document))
             _normalize_copied_codex_catalog_paths(dest_path, source_dir)
             continue
         if not synced_copy:
-            copy_config(source_file, dest_path)
+            if filename == "config.toml" and include_credentials:
+                _copy_codex_config_with_zone(source_file, dest_path)
+            else:
+                copy_config(source_file, dest_path)
         if filename == "config.toml":
             _normalize_copied_codex_effort(dest_path, supported_efforts=supported_efforts)
             _normalize_copied_codex_catalog_paths(dest_path, source_dir)
