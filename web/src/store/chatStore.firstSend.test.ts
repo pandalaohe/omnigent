@@ -2653,8 +2653,9 @@ describe("chatStore — a stopped upload keeps its message until the user acts",
       {
         type: "session_input_consumed",
         itemId: stableIdSent,
-        data: { user_authored: true },
-      } as never,
+        itemType: "message",
+        data: { role: "user", user_authored: true },
+      },
       conversationId,
     );
     answerPost(new TypeError("Failed to fetch"));

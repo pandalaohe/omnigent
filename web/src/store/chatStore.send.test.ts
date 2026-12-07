@@ -1864,7 +1864,19 @@ describe("chatStore — delivered-but-unacked send", () => {
     });
   }
 
-  it("retracts a native send's failure card once its transcript mirror commits", async () => {
+  /** Commit a native mirror the server ties to the web send it delivered. */
+  function commitNamedMirror(itemId: string, text: string, webStableId: string): void {
+    handleSessionEvent({
+      type: "session_input_consumed",
+      itemId,
+      itemType: "message",
+      data: { role: "user", content: [{ type: "input_text", text }], web_stable_id: webStableId },
+      createdBy: "user@example.com",
+      webStableId,
+    });
+  }
+
+  it("requires a named receipt before retracting a native send with matching text", async () => {
     useChatStore.setState({
       conversationId: "conv_existing",
       abortController: new AbortController(),
@@ -1875,35 +1887,16 @@ describe("chatStore — delivered-but-unacked send", () => {
     await useChatStore.getState().send("file a single PR", "agent_xyz");
     expect(errorCards()).toEqual([
       expect.objectContaining({
-        message: "Load failed",
-        unansweredSend: { stableId: expect.any(String), text: "file a single PR" },
+        level: "info",
+        unansweredSend: expect.objectContaining({ stableId: expect.any(String) }),
       }),
     ]);
 
-    // Only the send's own mirror counts: not other text, not text that merely
-    // ends the same way, and not a late copy of the earlier message.
-    commitMirror("1".repeat(32), "something else");
-    commitMirror("2".repeat(32), "please file a single PR");
+    const stableId = errorCards()[0]!.unansweredSend!.stableId;
     commitMirror("0".repeat(32), "file a single PR");
+    commitMirror("1".repeat(32), "file a single PR");
     expect(errorCards()).toHaveLength(1);
-    commitMirror("3".repeat(32), "[Attached: /tmp/notes.md]\n\nfile a single PR");
-    expect(errorCards()).toEqual([]);
-  });
-
-  it("lets one native mirror retract only one of two identical failure cards", async () => {
-    useChatStore.setState({
-      conversationId: "conv_existing",
-      abortController: new AbortController(),
-      isNativeTerminalSession: true,
-    });
-    dropEventPosts();
-    await useChatStore.getState().send("ship it", "agent_xyz");
-    await useChatStore.getState().send("ship it", "agent_xyz");
-    expect(errorCards()).toHaveLength(2);
-
-    commitMirror("1".repeat(32), "ship it");
-    expect(errorCards()).toHaveLength(1);
-    commitMirror("2".repeat(32), "ship it");
+    commitNamedMirror("2".repeat(32), "file a single PR", stableId);
     expect(errorCards()).toEqual([]);
   });
 
