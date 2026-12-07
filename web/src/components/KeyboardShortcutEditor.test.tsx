@@ -223,6 +223,26 @@ describe("KeyboardShortcutEditor", () => {
     expect(screen.getByRole("tab", { name: "Native terminal", selected: true })).toBeVisible();
   });
 
+  it("closes a recording sheet on Back even when restored filters keep Mobile controls visible", async () => {
+    renderEditor("/settings/shortcuts#shortcut.view.mode");
+    const search = screen.getByRole("searchbox", { name: "Search shortcuts" });
+    fireEvent.change(search, { target: { value: "terminal" } });
+    expect(screen.getByRole("heading", { name: "Mobile controls" })).toBeVisible();
+    act(() => navigate("/settings/shortcuts#shortcut.session.new"));
+    await userEvent.click(screen.getByRole("tab", { name: /^Mobile controls \d+$/ }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Add key" }).at(-1)!);
+    const dialog = screen.getByRole("dialog", { name: "Add terminal key" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Record" }));
+    expect(isShortcutRecordingActive()).toBe(true);
+
+    act(() => navigate(-1));
+    expect(search).toHaveValue("terminal");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(isShortcutRecordingActive()).toBe(false);
+    expect(screen.getByRole("heading", { name: "Mobile controls" })).toBeVisible();
+    expect(screen.getByTestId("shortcut-editor-row-toggleViewMode")).toHaveFocus();
+  });
+
   it("finds a saved mobile key by its label, decoded chord, or displayed sequence", () => {
     const preferences = readMobileAssistantPreferences();
     const { keys } = resolveTerminalKeys({ ...preferences });
@@ -270,6 +290,28 @@ describe("KeyboardShortcutEditor", () => {
       writeMobileAssistantPreferences({ ...preferences, terminalKeys: keys });
     });
     expect(screen.getByRole("heading", { name: "Mobile controls" })).toBeVisible();
+  });
+
+  it.each([
+    ["\\eb", "Alt+B"],
+    ["\\x02", "^B"],
+  ])("finds mobile sequence %s using %s even after its key is renamed", (send, query) => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+    const preferences = readMobileAssistantPreferences();
+    const { keys } = resolveTerminalKeys({ ...preferences });
+    keys.shell.bottom.keys.push({
+      id: "custom-check",
+      label: "Custom Check",
+      width: 2,
+      display: "text",
+      action: { type: "send", send },
+    });
+    writeMobileAssistantPreferences({ ...preferences, terminalKeys: keys });
+    renderEditor();
+    fireEvent.change(screen.getByRole("searchbox", { name: "Search shortcuts" }), {
+      target: { value: query },
+    });
+    expect(screen.getByRole("button", { name: /^Edit Custom Check, / })).toBeVisible();
   });
 
   it.each(["click", "Enter", "Space"])(

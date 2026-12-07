@@ -216,18 +216,23 @@ function PinnedCopy({ barKey }: { barKey: StoredKey }) {
 export interface TerminalBarEditorProps {
   preferences: ResolvedMobileAssistantPreferences;
   visible?: boolean;
+  navigationKey?: string;
   matchingSurfaces?: readonly KeySurface[];
 }
 
 export function TerminalBarEditor({
   preferences,
   visible = true,
+  navigationKey,
   matchingSurfaces,
 }: TerminalBarEditorProps) {
   const resolved = useMemo(() => resolveTerminalKeys({ ...preferences }), [preferences]);
   const [selectedSurface, setSelectedSurface] = useState<KeySurface>("shell");
   const surfaces = matchingSurfaces?.length ? matchingSurfaces : SURFACES;
   const activeSurface = surfaces.includes(selectedSurface) ? selectedSurface : surfaces[0];
+  // Keep the selected tab, but dispose of transient editors (including their key capture)
+  // whenever the category hides or the browser changes history entries.
+  const editorKey = visible ? `visible:${navigationKey ?? ""}` : "hidden";
   return (
     <Tabs
       value={activeSurface}
@@ -244,11 +249,11 @@ export function TerminalBarEditor({
       {surfaces.map((surface) => (
         <TabsContent value={surface} key={surface}>
           <SurfaceEditor
+            key={editorKey}
             surface={surface}
             layout={resolved.keys[surface]}
             preset={resolved.preset[surface]}
             fallback={resolved.source === "fallback"}
-            visible={visible}
           />
         </TabsContent>
       ))}
@@ -261,13 +266,11 @@ function SurfaceEditor({
   layout,
   preset,
   fallback,
-  visible,
 }: {
   surface: KeySurface;
   layout: SurfaceKeys;
   preset?: SurfaceKeys | "invalid";
   fallback: boolean;
-  visible: boolean;
 }) {
   const [bar, setBar] = useState(layout);
   const otherSurface = surface === "shell" ? "native" : "shell";
@@ -279,9 +282,6 @@ function SurfaceEditor({
     index: number;
     error: string | null;
   } | null>(null);
-  // The parent category can be hidden while this editor stays mounted.
-  // Unmount the portalled sheet on that same render to end its key capture.
-  if (!visible && sheet) setSheet(null);
   const [rejection, setRejection] = useState(false);
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const dragStartedRef = useRef(false);

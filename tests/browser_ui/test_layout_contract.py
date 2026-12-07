@@ -2328,11 +2328,13 @@ def test_settings_shortcuts_compact_categories(
         expect(search).to_have_value("session")
         expect(changed).to_be_checked()
 
-        # Returning from a portalled mobile-key editor releases key capture
-        # and allows the shortcut reveal to focus its row.
+        # The restored filter keeps Mobile controls visible when Back closes
+        # the key editor and restores focus to the View shortcut.
         settings_search.fill("Toggle Chat / Terminal view")
         page.get_by_role("option", name="Toggle Chat / Terminal view").first.click()
         expect(target).to_be_focused()
+        search.fill("terminal")
+        expect(main.get_by_role("heading", name="Mobile controls")).to_be_visible()
         settings_search.fill("Start a new session")
         page.get_by_role("option", name="Start a new session").first.click()
         tab_list.get_by_role("tab", name=re.compile(r"^Mobile controls \d+$")).click()
@@ -2341,5 +2343,7 @@ def test_settings_shortcuts_compact_categories(
         dialog.get_by_role("button", name="Record", exact=True).click()
         expect(dialog.get_by_role("button", name="Stop", exact=True)).to_be_visible()
         page.go_back()
+        expect(search).to_have_value("terminal")
         expect(dialog).to_have_count(0)
+        expect(main.get_by_role("heading", name="Mobile controls")).to_be_visible()
         expect(target).to_be_focused()

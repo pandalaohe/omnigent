@@ -21,7 +21,7 @@ import { SettingRow } from "@/components/SettingsFields";
 import { SessionNavigationSettings } from "@/components/SessionNavigationSettings";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { interfaceText } from "@/lib/interfaceText";
-import { unescapeFromDisplay } from "@/lib/keySequence";
+import { escapeForDisplay, unescapeFromDisplay } from "@/lib/keySequence";
 import { useMobileAssistantPreferences } from "@/lib/mobileAssistantPreferences";
 import { useLocation, useNavigate, useNavigationType } from "@/lib/routing";
 import { currentShortcutEnvironment } from "@/lib/shortcuts/registry";
@@ -141,8 +141,14 @@ function mobileKeySearchTerms(
   ];
   switch (action?.type) {
     case "send": {
-      const chord = chordForSequence(unescapeFromDisplay(action.send));
-      return [key.label, action.send, ...(chord ? bindingNames(chord) : [])];
+      const sequence = unescapeFromDisplay(action.send);
+      const terms = [key.label, action.send, escapeForDisplay(sequence)];
+      const chord = chordForSequence(sequence);
+      if (chord) return [...terms, ...bindingNames(chord)];
+      // Terminal recording stores a printable Alt chord as Escape plus the character.
+      const altKey = sequence.startsWith("\x1b") ? sequence.slice(1) : "";
+      if (/^\P{C}$/u.test(altKey)) terms.push(`Alt+${altKey === " " ? "Space" : altKey}`);
+      return terms;
     }
     case "combo":
       return [key.label, ...bindingNames(action.chord)];
@@ -1295,6 +1301,7 @@ export function KeyboardShortcutEditor() {
                     <TerminalBarEditor
                       preferences={mobilePreferences}
                       visible={visible}
+                      navigationKey={location.key}
                       matchingSurfaces={matchingMobileSurfaces}
                     />
                   </div>
