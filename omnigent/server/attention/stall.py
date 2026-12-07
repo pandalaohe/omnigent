@@ -166,10 +166,18 @@ def evaluate_done_unticked_for_items(
         try:
             dedupe_key = bounded_dedupe_key("done_unticked", ref)
             durable = hub.list_durable_events(owner, ref, kind="done_unticked")
-            if (
-                "done_unticked:once" in durable
-                or hub.get_by_dedupe_key(owner, dedupe_key) is not None
-            ):
+            if "done_unticked:once" in durable:
+                continue
+            existing_deliv = hub.get_by_dedupe_key(owner, dedupe_key)
+            if existing_deliv is not None:
+                hub.ensure_durable_event(
+                    owner,
+                    ref,
+                    event_id="done_unticked:once",
+                    event_kind="done_unticked",
+                    event_time=existing_deliv.created_at,
+                    event_payload={"delivery_id": existing_deliv.id},
+                )
                 continue
             att = att_store.get(owner, ref)
             if att.get("star") == -1:
@@ -311,6 +319,14 @@ def evaluate_stalls_for_owner(
                 if existing is None:
                     next_nudge = n
                     break
+                hub.ensure_durable_event(
+                    owner,
+                    ref,
+                    event_id=f"stall:{n}",
+                    event_kind="stall_nudge",
+                    event_time=existing.created_at,
+                    event_payload={"nudge": n, "delivery_id": existing.id},
+                )
                 prev_created_at = existing.created_at
             if next_nudge is None:
                 continue
@@ -432,14 +448,21 @@ async def evaluate_stalls_and_done_unticked_tick(
                 for item in open_items:
                     raw_owner = item.get("omnigent.ai:owner")
                     if isinstance(raw_owner, str) and raw_owner.startswith("session:"):
-                        live = follow_successor(
-                            conversation_store,
-                            raw_owner.removeprefix("session:"),
-                            owner=own,
-                            permission_store=permission_store,
-                        )
-                        if live is not None:
-                            keys[live] = target_host_key(ws, f"session:{live}")
+                        try:
+                            live = follow_successor(
+                                conversation_store,
+                                raw_owner.removeprefix("session:"),
+                                owner=own,
+                                permission_store=permission_store,
+                            )
+                            if live is not None:
+                                keys[live] = target_host_key(ws, f"session:{live}")
+                        except Exception:
+                            _logger.warning(
+                                "Skipping malformed stall candidate owner %r",
+                                raw_owner,
+                                exc_info=True,
+                            )
                 unticked_refs = _completed_unticked_refs(task_board_store, own)
                 completed_items: list[dict[str, Any]] = []
                 if unticked_refs:
@@ -447,15 +470,22 @@ async def evaluate_stalls_and_done_unticked_tick(
                         own, refs=set(unticked_refs), progress={"completed"}
                     )
                     for item in loaded:
-                        live = _resolve_owner_or_worker_session(
-                            own,
-                            item,
-                            conversation_store=conversation_store,
-                            permission_store=permission_store,
-                        )
-                        if live is not None:
-                            keys[live] = target_host_key(ws, f"session:{live}")
-                            completed_items.append(item)
+                        try:
+                            live = _resolve_owner_or_worker_session(
+                                own,
+                                item,
+                                conversation_store=conversation_store,
+                                permission_store=permission_store,
+                            )
+                            if live is not None:
+                                keys[live] = target_host_key(ws, f"session:{live}")
+                                completed_items.append(item)
+                        except Exception:
+                            _logger.warning(
+                                "Skipping malformed done_unticked candidate %r",
+                                item.get("uid"),
+                                exc_info=True,
+                            )
                 return keys, completed_items
 
         session_keys, completed_candidates = await asyncio.to_thread(_candidate_sessions)

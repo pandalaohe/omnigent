@@ -12751,7 +12751,7 @@ async def _forward_event_to_runner(
                     attention_ride_along.claim_for_session, resolved_attention_hub, session_id
                 )
             )
-            claimed_ride_along = await ride_along_claim_task
+            claimed_ride_along = await asyncio.shield(ride_along_claim_task)
             if claimed_ride_along is not None:
                 runner_body["content"] = attention_ride_along.append_block(
                     runner_body["content"], claimed_ride_along.block
@@ -13960,6 +13960,7 @@ async def _dispatch_session_event_to_runner_impl(
         forwarded = False
         keep_pending_input = False
         ride_along_forwarded = False
+        native_forward_started = False
         native_receipt_pending = False
         try:
             # Native initialization or model routing may outlast the run shown by the UI.
@@ -13972,7 +13973,7 @@ async def _dispatch_session_event_to_runner_impl(
                         attention_ride_along.claim_for_session, resolved_attention_hub, session_id
                     )
                 )
-                claimed_ride_along = await ride_along_claim_task
+                claimed_ride_along = await asyncio.shield(ride_along_claim_task)
             combined_prefix = (taken_notes.prefix if taken_notes is not None else "") + (
                 claimed_ride_along.prefix if claimed_ride_along is not None else ""
             )
@@ -14010,6 +14011,7 @@ async def _dispatch_session_event_to_runner_impl(
                     )
             if pending_id is not None:
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_requested")
+            native_forward_started = True
             native_delivery_outcomes: list[str] = []
             supports_claim = await _forward_native_terminal_message(
                 runner_client,
@@ -14069,9 +14071,12 @@ async def _dispatch_session_event_to_runner_impl(
             # enrolled so late mirror echoes still restore the original bubble cleanly.
             confirmed_delivery = claimed or buffered_notice or isinstance(exc, _NativePeerBuffered)
             lost_prefix_reply = (
-                isinstance(exc, _NativeForwardReplyLost)
-                and pending_id is not None
+                pending_id is not None
                 and bool(combined_prefix)
+                and (
+                    isinstance(exc, _NativeForwardReplyLost)
+                    or (isinstance(exc, asyncio.CancelledError) and native_forward_started)
+                )
             )
             forwarded = (
                 forwarded
@@ -14084,7 +14089,10 @@ async def _dispatch_session_event_to_runner_impl(
             if (
                 pending_id is not None
                 and keep_pending_input
-                and isinstance(exc, (_NativeForwardReplyLost, _NativeDeliveryUncertain))
+                and (
+                    isinstance(exc, (_NativeForwardReplyLost, _NativeDeliveryUncertain))
+                    or (isinstance(exc, asyncio.CancelledError) and native_forward_started)
+                )
             ):
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_ambiguous")
                 _enroll_ambiguous_input_for_reconcile(session_id, pending_id)
@@ -15074,12 +15082,18 @@ async def _finalize_ride_along_safe(
             claimed = await asyncio.shield(claim_task)
         except asyncio.CancelledError:
             if not claim_task.done() and hub is not None:
+                loop = asyncio.get_running_loop()
 
                 def _release_late(done_task: asyncio.Task[Any]) -> None:
                     if not done_task.cancelled() and done_task.exception() is None:
                         late = done_task.result()
                         if late is not None:
-                            attention_ride_along.finalize_claim(hub, late, forwarded=False)
+                            loop.run_in_executor(
+                                None,
+                                lambda: attention_ride_along.finalize_claim(
+                                    hub, late, forwarded=False
+                                ),
+                            )
 
                 claim_task.add_done_callback(_release_late)
             return

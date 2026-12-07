@@ -384,6 +384,46 @@ class AttentionHub:
             )
             return {row.event_id: (float(row.time), dict(row.payload or {})) for row in rows}
 
+    def ensure_durable_event(
+        self,
+        owner: str,
+        ref: str,
+        *,
+        event_id: str,
+        event_kind: str,
+        event_time: float,
+        event_payload: dict[str, Any] | None = None,
+        created_actor: str = "system",
+    ) -> bool:
+        """Idempotently backfill a durable event ledger marker for an existing delivery."""
+        workspace_id = current_workspace_id()
+
+        def write(session: Session) -> bool:
+            existing = session.get(
+                SqlTaskBoardAttentionEvent, (workspace_id, owner, ref, event_id)
+            )
+            if existing is not None:
+                return False
+            session.add(
+                SqlTaskBoardAttentionEvent(
+                    workspace_id=workspace_id,
+                    owner_id=owner,
+                    ref=ref,
+                    event_id=event_id,
+                    time=float(event_time),
+                    actor=created_actor,
+                    kind=event_kind,
+                    payload=dict(event_payload or {}),
+                )
+            )
+            session.flush()
+            return True
+
+        try:
+            return run_write_transaction(self._writes, "attention_ensure_durable_event", write)
+        except IntegrityError:
+            return False
+
     def enqueue_with_durable_event(
         self,
         owner: str,
@@ -497,11 +537,13 @@ class AttentionHub:
         workspace_id = current_workspace_id()
         if dedupe_key is not None:
             existing = session.scalar(
-                select(SqlAttentionDelivery).where(
+                select(SqlAttentionDelivery)
+                .where(
                     SqlAttentionDelivery.workspace_id == workspace_id,
                     SqlAttentionDelivery.owner_id == owner,
                     SqlAttentionDelivery.dedupe_key == dedupe_key,
                 )
+                .with_for_update()
             )
             if existing is not None:
                 if kind == "star_list":
@@ -1399,58 +1441,91 @@ class AttentionHub:
 
             rows = list(
                 session.scalars(
-                    select(SqlAttentionDelivery).where(
+                    select(SqlAttentionDelivery)
+                    .where(
                         SqlAttentionDelivery.workspace_id == workspace_id,
                         SqlAttentionDelivery.id.in_(list(ids)),
                         SqlAttentionDelivery.state == "leased",
                         SqlAttentionDelivery.lease_token == token,
                     )
+                    .with_for_update()
                 )
             )
             updated = 0
+            superseded_star_list = and_(
+                SqlAttentionDelivery.kind == "star_list",
+                SqlAttentionDelivery.dedupe_key.is_(None),
+            )
+            ride_along_ids = [row.id for row in rows if row.mode == "ride_along"]
+            if ride_along_ids:
+                res_cancel = cast(
+                    CursorResult[Any],
+                    session.execute(
+                        update(SqlAttentionDelivery)
+                        .where(
+                            SqlAttentionDelivery.workspace_id == workspace_id,
+                            SqlAttentionDelivery.id.in_(ride_along_ids),
+                            SqlAttentionDelivery.state == "leased",
+                            SqlAttentionDelivery.lease_token == token,
+                            superseded_star_list,
+                        )
+                        .values(
+                            state="cancelled",
+                            lease_owner=None,
+                            lease_token=None,
+                            lease_until=None,
+                            updated_at=ts,
+                        )
+                    ),
+                )
+                res_pending = cast(
+                    CursorResult[Any],
+                    session.execute(
+                        update(SqlAttentionDelivery)
+                        .where(
+                            SqlAttentionDelivery.workspace_id == workspace_id,
+                            SqlAttentionDelivery.id.in_(ride_along_ids),
+                            SqlAttentionDelivery.state == "leased",
+                            SqlAttentionDelivery.lease_token == token,
+                            not_(superseded_star_list),
+                        )
+                        .values(
+                            state="pending",
+                            next_attempt_at=ts,
+                            lease_owner=None,
+                            lease_token=None,
+                            lease_until=None,
+                            updated_at=ts,
+                        )
+                    ),
+                )
+                updated += int(res_cancel.rowcount or 0) + int(res_pending.rowcount or 0)
             for row in rows:
                 if row.mode == "ride_along":
-                    if row.kind == "star_list" and row.dedupe_key is None:
-                        values: dict[str, Any] = {
-                            "state": "cancelled",
-                            "lease_owner": None,
-                            "lease_token": None,
-                            "lease_until": None,
-                            "updated_at": ts,
-                        }
-                    else:
-                        values = {
-                            "state": "pending",
-                            "next_attempt_at": ts,
-                            "lease_owner": None,
-                            "lease_token": None,
-                            "lease_until": None,
-                            "updated_at": ts,
-                        }
+                    continue
+                next_attempts = row.attempts + 1
+                if next_attempts >= MAX_DELIVERY_ATTEMPTS:
+                    values: dict[str, Any] = {
+                        "state": "failed",
+                        "attempts": next_attempts,
+                        "lease_owner": None,
+                        "lease_token": None,
+                        "lease_until": None,
+                        "updated_at": ts,
+                    }
                 else:
-                    next_attempts = row.attempts + 1
-                    if next_attempts >= MAX_DELIVERY_ATTEMPTS:
-                        values = {
-                            "state": "failed",
-                            "attempts": next_attempts,
-                            "lease_owner": None,
-                            "lease_token": None,
-                            "lease_until": None,
-                            "updated_at": ts,
-                        }
-                    else:
-                        backoff = RETRY_BACKOFF_SECONDS[next_attempts - 1]
-                        values = {
-                            "state": "pending",
-                            "attempts": next_attempts,
-                            "next_attempt_at": ts + backoff,
-                            "lease_owner": None,
-                            "lease_token": None,
-                            "lease_until": None,
-                            "updated_at": ts,
-                        }
-                    if not preserve_batch_id:
-                        values["batch_id"] = None
+                    backoff = RETRY_BACKOFF_SECONDS[next_attempts - 1]
+                    values = {
+                        "state": "pending",
+                        "attempts": next_attempts,
+                        "next_attempt_at": ts + backoff,
+                        "lease_owner": None,
+                        "lease_token": None,
+                        "lease_until": None,
+                        "updated_at": ts,
+                    }
+                if not preserve_batch_id:
+                    values["batch_id"] = None
                 res = cast(
                     CursorResult[Any],
                     session.execute(

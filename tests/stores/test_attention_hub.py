@@ -296,19 +296,20 @@ def test_reminders_five_when_forms_cap_and_cas_advance(db_uri: str) -> None:
     assert r_cond.next_due_at is None
 
     # 5. Condition + interval {condition, every_minutes}
+    idle_sid = "11111111111111111111111111111111"
     r_ci = store.create(
         "alice",
         "user:alice",
         target="user",
         text="idle check",
         when={
-            "condition": {"kind": "session_idle", "session": "s1", "minutes": 15},
+            "condition": {"kind": "session_idle", "session": idle_sid, "minutes": 15},
             "every_minutes": 30,
         },
         now=now,
     )
     assert r_ci.condition_kind == "session_idle"
-    assert r_ci.condition_ref == "session:s1"
+    assert r_ci.condition_ref == f"session:{idle_sid}"
     assert r_ci.next_due_at == now + 1800
 
     # Plain due-reminder listing skips condition-bearing reminders (evaluated by slice C2).

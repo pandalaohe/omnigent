@@ -1178,6 +1178,11 @@ def resolve_oldest_for_mirrored_text(
                 and not entry.dismissed
                 and entry.auto_retry is None
                 and entry.last_runner_renewal is None
+                and not (
+                    entry.injected_prefix
+                    and entry.last_delivery_stage == "forward_ambiguous"
+                    and not matches_injected_prefix_text(entry.injected_prefix, mirrored_text)
+                )
             ),
             None,
         )

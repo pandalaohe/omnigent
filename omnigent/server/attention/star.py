@@ -6,6 +6,8 @@ import logging
 from collections.abc import Callable, Iterable, Sequence
 from typing import Any
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from omnigent.entities import Conversation
 from omnigent.server.attention.hub import (
     MAX_DELIVERY_TEXT_LEN,
@@ -28,6 +30,7 @@ from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.task_board_attention_store import AttentionStore
 from omnigent.stores.task_board_store import TaskBoardStore
 from omnigent.util.session_lifecycle import is_session_closed
+from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 _logger = logging.getLogger(__name__)
 
@@ -68,8 +71,12 @@ def follow_successor(
     permission_store: PermissionStore | None = None,
 ) -> str | None:
     """Follow ``omnigent.succeeded_by`` links and return the final owned live session id."""
-    resolved = resolve_succeeded_by(conversation_store, session_id)
-    conv = conversation_store.get_conversation(resolved)
+    try:
+        normalized = uuid_to_bytes(session_id).hex()
+        resolved = resolve_succeeded_by(conversation_store, normalized)
+        conv = conversation_store.get_conversation(uuid_to_bytes(resolved).hex())
+    except (InvalidUuidError, ValueError, SQLAlchemyError):
+        return None
     if conv is None or not _is_live_session(conv):
         return None
     if owner is not None and not _is_owned_live_session(
@@ -359,19 +366,25 @@ def _coordinator_chain_archived_by_batch(
     visited: list[str] = []
     visited_set: set[str] = set()
     end_conv: Conversation | None = None
+    reached_terminal = False
     while cur_id and cur_id not in visited_set and len(visited) < 32:
         visited.append(cur_id)
         visited_set.add(cur_id)
-        conv = conversation_store.get_conversation(cur_id)
+        try:
+            conv = conversation_store.get_conversation(uuid_to_bytes(cur_id).hex())
+        except (InvalidUuidError, ValueError, SQLAlchemyError):
+            return False
         if conv is None:
             return False
         end_conv = conv
         nxt = (conv.labels or {}).get(SUCCEEDED_BY_LABEL_KEY)
-        if isinstance(nxt, str) and nxt and nxt not in visited_set:
-            cur_id = nxt
-            continue
-        break
-    if end_conv is None or not (visited_set & archived_ids):
+        if not isinstance(nxt, str) or not nxt:
+            reached_terminal = True
+            break
+        if nxt in visited_set:
+            return False
+        cur_id = nxt
+    if not reached_terminal or end_conv is None or not (visited_set & archived_ids):
         return False
     if permission_store is not None:
         actual = effective_owner_id(end_conv, conversation_store, permission_store)

@@ -43,7 +43,7 @@ from omnigent.server.scheduled.rrule import (
     validate_rrule,
 )
 from omnigent.server.task_board.models import ReportError
-from omnigent.server.task_board.references import parse_ref
+from omnigent.server.task_board.references import SessionRef, parse_ref
 from omnigent.stores.inbox_item_store import InboxItemStore
 from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
 
@@ -197,9 +197,10 @@ def _validate_condition(raw: Any) -> tuple[dict[str, Any], str, str]:
         if not isinstance(session_id, str) or not session_id or len(session_id) > 128:
             raise ReportError("bad_value", "when.condition.session", "Invalid session id")
         cond_ref = session_id if session_id.startswith("session:") else f"session:{session_id}"
-        bare_id = cond_ref.removeprefix("session:")
-        parse_ref(cond_ref)
-        return {"kind": kind, "session": bare_id}, kind, cond_ref
+        parsed = parse_ref(cond_ref)
+        if not isinstance(parsed, SessionRef):
+            raise ReportError("bad_value", "when.condition.session", "Invalid session id")
+        return {"kind": kind, "session": parsed.session_id}, kind, f"session:{parsed.session_id}"
 
     # session_idle
     if set(raw.keys()) != {"kind", "session", "minutes"}:
@@ -220,9 +221,14 @@ def _validate_condition(raw: Any) -> tuple[dict[str, Any], str, str]:
             f"minutes must be an integer >= {MIN_SESSION_IDLE_MINUTES}",
         )
     cond_ref = session_id if session_id.startswith("session:") else f"session:{session_id}"
-    bare_id = cond_ref.removeprefix("session:")
-    parse_ref(cond_ref)
-    return {"kind": kind, "session": bare_id, "minutes": minutes}, kind, cond_ref
+    parsed = parse_ref(cond_ref)
+    if not isinstance(parsed, SessionRef):
+        raise ReportError("bad_value", "when.condition.session", "Invalid session id")
+    return (
+        {"kind": kind, "session": parsed.session_id, "minutes": minutes},
+        kind,
+        f"session:{parsed.session_id}",
+    )
 
 
 def validate_when(

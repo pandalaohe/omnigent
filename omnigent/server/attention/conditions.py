@@ -8,6 +8,8 @@ import time
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from typing import Any
 
+from sqlalchemy.exc import SQLAlchemyError
+
 from omnigent.db.db_models import workspace_scope
 from omnigent.server.attention.reminders import Reminder, ReminderStore
 from omnigent.server.attention.star import _is_owned_live_session, follow_successor
@@ -25,6 +27,7 @@ from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.task_board_attention_store import AttentionStore
 from omnigent.stores.task_board_store import TaskBoardStore
 from omnigent.util.session_lifecycle import is_session_closed
+from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 _logger = logging.getLogger(__name__)
 
@@ -94,7 +97,10 @@ def evaluate_condition(
         session_id = condition.get("session")
         if not isinstance(session_id, str) or not session_id:
             return False, None
-        conv = conversation_store.get_conversation(session_id)
+        try:
+            conv = conversation_store.get_conversation(uuid_to_bytes(session_id).hex())
+        except (InvalidUuidError, ValueError, SQLAlchemyError):
+            return False, None
         if conv is None:
             return False, None
         if permission_store is not None:
@@ -117,7 +123,10 @@ def evaluate_condition(
         minutes = condition.get("minutes")
         if not isinstance(session_id, str) or not session_id or not isinstance(minutes, int):
             return False, None
-        conv = conversation_store.get_conversation(session_id)
+        try:
+            conv = conversation_store.get_conversation(uuid_to_bytes(session_id).hex())
+        except (InvalidUuidError, ValueError, SQLAlchemyError):
+            return False, None
         if not _is_owned_live_session(owner, conv, conversation_store, permission_store):
             return False, None
         assert conv is not None
@@ -418,8 +427,11 @@ async def evaluate_tick_conditions(
                     )
                     return created is not None
 
-            if await asyncio.to_thread(_eval_interval):
-                fired += 1
+            try:
+                if await asyncio.to_thread(_eval_interval):
+                    fired += 1
+            except Exception:
+                _logger.warning("Interval condition %s evaluation failed", rem.id, exc_info=True)
             owned_processed += 1
             if owned_processed >= _MAX_OWNED_PER_TICK:
                 break
@@ -497,8 +509,13 @@ async def evaluate_tick_conditions(
                         is not None
                     )
 
-            if await asyncio.to_thread(_eval_idle):
-                fired += 1
+            try:
+                if await asyncio.to_thread(_eval_idle):
+                    fired += 1
+            except Exception:
+                _logger.warning(
+                    "session_idle condition %s evaluation failed", rem.id, exc_info=True
+                )
             owned_idle += 1
             if owned_idle >= _MAX_OWNED_PER_TICK:
                 next_idle_cursor = rem.id

@@ -56,7 +56,8 @@ def _convert_task_when(
         aligned = window_slot(float(task.next_run_at), window_minutes)
         return {"at": max(aligned, window_slot(now, window_minutes))}, None, None
 
-    # Repeating timer: require whole minutes >= 30 and preserve the upcoming occurrence anchor.
+    # Repeating timer: require whole minutes >= 30 and preserve the unrounded recurrence anchor
+    # so each occurrence aligns independently to its delivery window without phase shift.
     if task.kind == "timer":
         try:
             interval_s = timer_interval(task.rrule)
@@ -69,8 +70,11 @@ def _convert_task_when(
         minutes = interval_s // 60
         initial_next_due: float | None = None
         if task.next_run_at is not None:
-            aligned = window_slot(float(task.next_run_at), window_minutes)
-            initial_next_due = max(aligned, window_slot(now, window_minutes))
+            anchor = float(task.next_run_at)
+            if anchor < now:
+                jumps = int((now - anchor) // interval_s) + 1
+                anchor += jumps * interval_s
+            initial_next_due = anchor
         return {"every_minutes": minutes}, initial_next_due, None
 
     return None, None, "not_mergeable"
@@ -286,140 +290,80 @@ def merge_scheduled_tasks(
             skipped.append({"id": task_id, "reason": "not_found_or_followup"})
             continue
 
-        if same_engine_store is not None:
-            workspace_id = current_workspace_id()
-
-            def _atomic_merge(
-                session: Session,
-                *,
-                ws_id: int = workspace_id,
-                tid: str = normalized_id,
-                raw: str = task_id,
-            ) -> tuple[tuple[str, str, Reminder] | None, dict[str, Any] | None]:
-                # Match ScheduledTaskStore.delete() host-before-task lock order.
-                host_id = continued_sandbox_host_id(tid, ws_id)
-                host = session.get(SqlHost, (ws_id, host_id), with_for_update=True)
-                retained = (
-                    session.get(
-                        SqlPreference,
-                        (ws_id, "__host_lifecycle__", "retained_sandbox:" + host_id),
-                        with_for_update=True,
-                    )
-                    if host is not None
-                    else None
-                )
-                row = session.get(SqlScheduledTask, (ws_id, tid), with_for_update=True)
-                snapshot = (
-                    _to_entity(row)
-                    if row is not None and row.state != encode_scheduled_task_state("deleted")
-                    else None
-                )
-                valid, skip_entry = _validate_merge_candidate(
-                    snapshot,
-                    raw,
-                    owner=owner,
-                    session_lookup=session_lookup,
-                    check_task_owner=check_task_owner,
-                    window_minutes=window_minutes,
-                    now=ts,
-                )
-                if valid is None:
-                    return None, skip_entry
-                assert row is not None
-                task_snap, conv, when, initial_next_due, text = valid
-                created = reminders.create_in_session(
-                    session,
-                    owner,
-                    actor_id,
-                    target=f"session:{conv.id}",
-                    text=text,
-                    when=when,
-                    initial_next_due_at=initial_next_due,
-                    now=ts,
-                )
-                row.state = encode_scheduled_task_state("deleted")
-                row.next_run_at = None
-                row.updated_at = now_epoch()
-                if host is not None and retained is not None and retained.value == tid:
-                    delete_unused_host_in_session(session, host)
-                return (task_snap.id, task_snap.kind, created), None
-
-            outcome, skip_entry = run_write_transaction(
-                reminders._writes, "attention_merge_scheduled_task", _atomic_merge
-            )
-            if outcome is None:
-                if skip_entry is not None:
-                    skipped.append(skip_entry)
-                continue
-            merged_id, merged_kind, created = outcome
-            _purge_deleted_task_history(same_engine_store, merged_id)
-            merged.append(
-                {
-                    "scheduled_task_id": merged_id,
-                    "kind": merged_kind,
-                    "reminder": created.to_dict(),
-                }
-            )
+        if same_engine_store is None:
+            skipped.append({"id": task_id, "reason": "atomic_merge_unavailable"})
             continue
 
-        assert scheduled_task_store is not None
-        task = scheduled_task_store.get(normalized_id)
-        valid, skip_entry = _validate_merge_candidate(
-            task,
-            task_id,
-            owner=owner,
-            session_lookup=session_lookup,
-            check_task_owner=check_task_owner,
-            window_minutes=window_minutes,
-            now=ts,
+        workspace_id = current_workspace_id()
+
+        def _atomic_merge(
+            session: Session,
+            *,
+            ws_id: int = workspace_id,
+            tid: str = normalized_id,
+            raw: str = task_id,
+        ) -> tuple[tuple[str, str, Reminder] | None, dict[str, Any] | None]:
+            # Match ScheduledTaskStore.delete() host-before-task lock order.
+            host_id = continued_sandbox_host_id(tid, ws_id)
+            host = session.get(SqlHost, (ws_id, host_id), with_for_update=True)
+            retained = (
+                session.get(
+                    SqlPreference,
+                    (ws_id, "__host_lifecycle__", "retained_sandbox:" + host_id),
+                    with_for_update=True,
+                )
+                if host is not None
+                else None
+            )
+            row = session.get(SqlScheduledTask, (ws_id, tid), with_for_update=True)
+            snapshot = (
+                _to_entity(row)
+                if row is not None and row.state != encode_scheduled_task_state("deleted")
+                else None
+            )
+            valid, skip_entry = _validate_merge_candidate(
+                snapshot,
+                raw,
+                owner=owner,
+                session_lookup=session_lookup,
+                check_task_owner=check_task_owner,
+                window_minutes=window_minutes,
+                now=ts,
+            )
+            if valid is None:
+                return None, skip_entry
+            assert row is not None
+            task_snap, conv, when, initial_next_due, text = valid
+            created = reminders.create_in_session(
+                session,
+                owner,
+                actor_id,
+                target=f"session:{conv.id}",
+                text=text,
+                when=when,
+                initial_next_due_at=initial_next_due,
+                now=ts,
+            )
+            row.state = encode_scheduled_task_state("deleted")
+            row.next_run_at = None
+            row.updated_at = now_epoch()
+            if host is not None and retained is not None and retained.value == tid:
+                delete_unused_host_in_session(session, host)
+            return (task_snap.id, task_snap.kind, created), None
+
+        outcome, skip_entry = run_write_transaction(
+            reminders._writes, "attention_merge_scheduled_task", _atomic_merge
         )
-        if valid is None:
+        if outcome is None:
             if skip_entry is not None:
                 skipped.append(skip_entry)
             continue
-        task_snap, conv, when, initial_next_due, text = valid
-        created = reminders.create(
-            owner,
-            actor_id,
-            target=f"session:{conv.id}",
-            text=text,
-            when=when,
-            initial_next_due_at=initial_next_due,
-            now=ts,
-        )
-        deleted = False
-        try:
-            deleted = bool(scheduled_task_store.delete(task_snap.id))
-        except Exception:
-            _logger.warning(
-                "Failed deleting original scheduled task %s after creating reminder %s",
-                task_snap.id,
-                created.id,
-                exc_info=True,
-            )
-            deleted = False
-        if not deleted:
-            try:
-                reminders.cancel(owner, created.id, now=ts)
-            except Exception:
-                _logger.warning(
-                    "Could not roll back merged reminder %s after delete failure",
-                    created.id,
-                    exc_info=True,
-                )
-            skipped.append(
-                {
-                    "id": task_snap.id,
-                    "kind": task_snap.kind,
-                    "reason": "delete_original_failed",
-                }
-            )
-            continue
-
+        merged_id, merged_kind, created = outcome
+        _purge_deleted_task_history(same_engine_store, merged_id)
         merged.append(
             {
-                "scheduled_task_id": task_snap.id,
-                "kind": task_snap.kind,
+                "scheduled_task_id": merged_id,
+                "kind": merged_kind,
                 "reminder": created.to_dict(),
             }
         )
