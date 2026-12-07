@@ -48,6 +48,13 @@ describe("resolveWorkspaceActiveView", () => {
     ["Tasks", { rightRailTab: "tasks" }, {}, "tasks"],
     ["Tasks where they're hidden", { rightRailTab: "tasks" }, { showTasksTab: false }, "files"],
     ["Agents", { rightRailTab: "subagents" }, {}, "subagents"],
+    ["the Archive Library tab", { rightRailTab: "archive" }, {}, "archive"],
+    [
+      "the Archive Library tab on a phone, which shows it in a drawer",
+      { rightRailTab: "archive" },
+      { mobile: true },
+      "archive",
+    ],
     [
       "Agents without an agent tree",
       { rightRailTab: "subagents" },
@@ -115,6 +122,14 @@ describe("resolveWorkspaceActiveView", () => {
     );
     expect(browser).toMatchObject({ browserSelected: false, scope: "files" });
     expect(sideChat).toMatchObject({ sideChatSelected: false, scope: "files" });
+  });
+
+  it.each([
+    ["an open file", { selectedFilePath: "a.ts" }],
+    ["a selected shell, even with its terminal missing", { selectedTerminalKey: "terminal:zsh" }],
+  ])("keeps the Archive Library as the page behind %s", (_name, inFront) => {
+    const view = resolve({ rightRailTab: "archive", ...inFront }, { terminalPresent: () => false });
+    expect(view.scope).toBe("archive");
   });
 
   it("keeps a side chat selected on a phone though the rail doesn't show it", () => {

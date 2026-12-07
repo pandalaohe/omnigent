@@ -958,6 +958,35 @@ describe("WorkspacePanel surface presentation", () => {
     expect(screen.getByTestId("archive-library-rail-stub")).toBeInTheDocument();
   });
 
+  it("gives the Archive Library the whole panel, with no Files panel above it", () => {
+    const { rerender } = renderWorkspace({ rightRailTab: "files" });
+    expect(screen.getByTestId("files-panel-stub")).toBeInTheDocument();
+
+    rerender({ rightRailTab: "archive" });
+    expect(screen.getByTestId("archive-library-rail-stub")).toBeInTheDocument();
+    // Only one scope view owns the content slot; the Files tree would
+    // otherwise stack above the archive and halve the column.
+    expect(screen.queryByTestId("files-panel-stub")).toBeNull();
+
+    rerender({ rightRailTab: "files" });
+    expect(screen.getByTestId("files-panel-stub")).toBeInTheDocument();
+    expect(screen.queryByTestId("archive-library-rail-stub")).toBeNull();
+  });
+
+  it("returns to the Archive Library after closing a file opened from it", () => {
+    const { rerender } = renderWorkspace({ rightRailTab: "archive", openFiles: ["notes.md"] });
+    expect(screen.getByTestId("archive-library-rail-stub")).toBeInTheDocument();
+
+    rerender({ rightRailTab: "archive", openFiles: ["notes.md"], selectedFilePath: "notes.md" });
+    expect(screen.getByTestId("file-viewer-stub")).toHaveTextContent("notes.md");
+    expect(screen.queryByTestId("files-panel-stub")).toBeNull();
+    expect(screen.queryByTestId("archive-library-rail-stub")).toBeNull();
+
+    rerender({ rightRailTab: "archive", openFiles: ["notes.md"], selectedFilePath: null });
+    expect(screen.getByTestId("archive-library-rail-stub")).toBeInTheDocument();
+    expect(screen.queryByTestId("files-panel-stub")).toBeNull();
+  });
+
   it("presents the fixed pane tabs as compact icon controls with accessible labels", () => {
     renderWorkspace();
 

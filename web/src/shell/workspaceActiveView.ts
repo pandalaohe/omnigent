@@ -6,7 +6,15 @@ import type { RightRailTab } from "./railTabs";
 
 /** The page beneath any open shell or file. */
 export type WorkspaceScopeView =
-  "sidechat" | "browser" | "github" | "tasks" | "subagents" | "empty" | "content-search" | "files";
+  | "sidechat"
+  | "browser"
+  | "github"
+  | "tasks"
+  | "subagents"
+  | "archive"
+  | "empty"
+  | "content-search"
+  | "files";
 
 export interface WorkspaceSelection {
   rightRailTab: RightRailTab | null;
@@ -67,11 +75,13 @@ export function resolveWorkspaceActiveView(
             ? "tasks"
             : rightRailTab === "subagents" && availability.hasAgentTree
               ? "subagents"
-              : rightRailTab === null
-                ? "empty"
-                : rightRailTab === "content-search" && availability.showContentSearch
-                  ? "content-search"
-                  : "files";
+              : rightRailTab === "archive"
+                ? "archive"
+                : rightRailTab === null
+                  ? "empty"
+                  : rightRailTab === "content-search" && availability.showContentSearch
+                    ? "content-search"
+                    : "files";
   return {
     terminalKey,
     filePath: terminalKey === null ? selectedFilePath : null,

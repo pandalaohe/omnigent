@@ -1409,7 +1409,6 @@ function WorkspacePanelImpl({
   const activePanelKind = classifyWorkspacePanelKind({
     pending,
     previousKind: previousKindRef.current,
-    rightRailTab,
     activeView,
     fileContentType: activeFilePresentation?.contentType,
     htmlPreview: activeFilePresentation?.htmlPreview,
@@ -2876,7 +2875,7 @@ function WorkspacePanelImpl({
                     sort={filesPanelSort}
                   />
                 </ResponsiveViewerSlot>
-              ) : rightRailTab === "archive" ? (
+              ) : scopeView === "archive" ? (
                 <ArchiveLibraryRail
                   activeConversationId={conversationId}
                   initialProject={archiveInitialProject}
