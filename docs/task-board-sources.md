@@ -1,6 +1,6 @@
 # Task board sources
 
-Native Omnigent work — sessions, child sessions, plans, scheduled tasks, system findings, and quota readings — appears on the Task board automatically and needs no feeder.
+Native Omnigent work — sessions, child sessions, plans, scheduled tasks, system findings, quota readings, and native tasks (`native/<uid>`) — appears on the Task board automatically and needs no feeder. For native tasks, the cross-source attention overlay (stars, watches, checklists, close gates), reminders, digests, and agent tools (`sys_task`, `sys_attention`, `sys_schedule`, `sys_digest`), see [Native tasks, attention, and the schedule hub](task-board-native.md).
 
 External task sources (issue trackers, project boards, CI pipelines, or custom scripts) push standard IETF [RFC 8984](https://www.rfc-editor.org/rfc/rfc8984) JSCalendar `Task` or `Group` objects over HTTP. Every vendor extension property uses the `omnigent.ai:` prefix (RFC 8984 §3.3) and is marked **Omnigent-defined** in the tables below. Offline reports can be validated against [`docs/schemas/task-board-report.schema.json`](schemas/task-board-report.schema.json).
 
@@ -8,7 +8,7 @@ External task sources (issue trackers, project boards, CI pipelines, or custom s
 
 ## Contract summary
 
-The Task board is **read-only** with respect to external sources: Omnigent never writes back to an issue tracker or board file. When a reported task includes an `http:` or `https:` link with `rel: "alternate"` (`links.page`), the detail drawer renders an **Open source** link; when no safe link is present, the drawer states that the source provides no page.
+The Task board is **read-only** with respect to external sources: Omnigent never writes back to an issue tracker or board file. Omnigent's attention overlay (stars, watch state, expected-by dates, snoozes, pinned notes, checklists, and reminders) attaches to external tasks by `<source_id>/<uid>` inside Omnigent's own store without mutating the external source. The source ID `native` is reserved for Omnigent-native tasks (`PUT` and `DELETE /v1/me/tasks/sources/native` return `409 reserved_source`). When a reported task includes an `http:` or `https:` link with `rel: "alternate"` (`links.page`), the detail drawer renders an **Open source** link; when no safe link is present, the drawer states that the source provides no page.
 
 | Route | Purpose |
 |---|---|
@@ -20,7 +20,7 @@ The Task board is **read-only** with respect to external sources: Omnigent never
 | `GET /v1/me/tasks/sources` | List the owner's task sources with `id`, `name`, `source`, `created`, `last_write`, `counts` (`open`, `closed`, `gone`), and the latest 20 validation `issues`. Pass `source={source_id}` to inspect a single source including shadow sources. |
 | `DELETE /v1/me/tasks/sources/{source_id}` | Atomically delete a source, its tasks, and its history (`204 No Content`; login session required). |
 
-Deployment operators can disable the routes and UI by setting `task_board.enabled: false` in `config.yaml`, or tune caps under `task_board.limits` (`max_body_bytes`, `max_entries`, `max_history_per_task`, `max_source_fields`, `max_sources`). Individual users toggle the sidebar entry in **Settings → General → Task board**.
+Deployment operators can disable the routes and UI by setting `task_board.enabled: false` in `config.yaml`, disable native tasks and attention via `task_board.native_attention: false`, disable the schedule hub via `attention_hub.enabled: false`, or tune caps under `task_board.limits` (`max_body_bytes`, `max_entries`, `max_history_per_task`, `max_source_fields`, `max_sources`). Individual users toggle the sidebar entry in **Settings → General → Task board**.
 
 ---
 
@@ -28,7 +28,7 @@ Deployment operators can disable the routes and UI by setting `task_board.enable
 
 Every task-board route accepts `Authorization: Bearer <credential>`. How you obtain that credential depends on the server's authentication mode (`GET /v1/info` reports `auth_provider` and `auth_enabled`):
 
-- **Accounts mode (`auth_provider: "accounts"`)**: create a personal key in **Settings → API keys** with Task board permission (All permissions also includes usage). Copy the value when shown; it cannot be shown again. Regenerate replaces it immediately. Expiration is optional and uses UTC. For headless deployments, use a user-owned API key declared under `api_keys` in the server's `config.yaml` with `scopes: ["tasks"]` or `scopes: ["usage", "tasks"]`, or use a normal account login/session token. A `tasks`-scoped API key reaches `GET /v1/me/tasks`, `GET /v1/me/tasks/item`, `GET /v1/me/tasks/history`, `GET /v1/me/tasks/closed-counts`, `GET /v1/me/tasks/sources` and `PUT /v1/me/tasks/sources/{id}`. `DELETE /v1/me/tasks/sources/{id}` requires a login session. A single key with `scopes: ["usage", "tasks"]` serves both usage reporting and task sources. The deprecated `OMNIGENT_USAGE_READ_TOKEN` environment variable is `usage`-only and is refused (`403`) on `/v1/me/tasks*`.
+- **Accounts mode (`auth_provider: "accounts"`)**: create a personal key in **Settings → API keys** with Task board permission (All permissions also includes usage). Copy the value when shown; it cannot be shown again. Regenerate replaces it immediately. Expiration is optional and uses UTC. For headless deployments, use a user-owned API key declared under `api_keys` in the server's `config.yaml` with `scopes: ["tasks"]` or `scopes: ["usage", "tasks"]`, or use a normal account login/session token. A `tasks`-scoped API key reaches task-board reads (`GET /v1/me/tasks`, `GET /v1/me/tasks/item`, `GET /v1/me/tasks/history`, `GET /v1/me/tasks/closed-counts`, `GET /v1/me/tasks/sources`, `GET /v1/me/tasks/attention`, `GET /v1/me/tasks/attention/item`, `GET /v1/me/schedule`), external source writes (`PUT /v1/me/tasks/sources/{id}`), and native task/attention/checklist mutations (`POST`/`PATCH` `/v1/me/tasks/native*`, `PATCH /v1/me/tasks/attention/item`, `POST`/`PATCH`/`DELETE /v1/me/tasks/attention/checklist`). `DELETE /v1/me/tasks/sources/{id}`, attention settings, coordinator updates, schedule reminders/merges, and digest previews require a login session (or authenticated agent origin). A single key with `scopes: ["usage", "tasks"]` serves both usage reporting and task sources. The deprecated `OMNIGENT_USAGE_READ_TOKEN` environment variable is `usage`-only and is refused (`403`) on `/v1/me/tasks*`.
 - **Other authenticated modes (`oidc`, `header`)**: `api_keys` in `config.yaml` are ignored with a startup warning. Authenticate with a login/session bearer token (or the proxy's identity header in `header` mode).
 - **Authentication off (`OMNIGENT_AUTH_ENABLED=0` / single-user local server)**: no `Authorization` header is needed.
 
