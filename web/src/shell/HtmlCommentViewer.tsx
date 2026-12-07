@@ -91,6 +91,8 @@ interface HtmlCommentViewerProps {
   /** Lifts the annotate toggle for the panel toolbar; null when annotation is
    * unavailable or the user cannot edit. */
   onAnnotateControlChange?: (control: AnnotateControl | null) => void;
+  /** Called after an annotation is stacked while this preview still shows it. */
+  onAnnotationStacked?: () => void;
   /** Reports the frame's measured preferred content width once on initial ready. */
   onContentFitWidth?: (width: number | null) => void;
 }
@@ -360,6 +362,7 @@ export function HtmlCommentViewer({
   onFrameChange,
   onAnnotationOrphansChange,
   onAnnotateControlChange,
+  onAnnotationStacked,
   onContentFitWidth,
 }: HtmlCommentViewerProps) {
   const canEdit = useCanEdit(conversationId);
@@ -911,6 +914,7 @@ export function HtmlCommentViewer({
     sessionId: conversationId,
     comments,
     onSelectComment: handleSelectAnnotationComment,
+    onAnnotationStacked,
   });
 
   // Lift the orphan set so the comments panel can label those cards; the ref

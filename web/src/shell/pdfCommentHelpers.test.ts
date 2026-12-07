@@ -8,6 +8,7 @@ import {
   encodePdfAnchor,
   highlightRectsForPage,
   isPdfAnchor,
+  pdfTextInBox,
 } from "./pdfCommentHelpers";
 import type { Comment } from "@/hooks/useComments";
 import { encodeRenderedTextAnchor } from "./renderedTextAnchor";
@@ -165,5 +166,36 @@ describe("commentsMatchOffsets", () => {
     expect(
       commentsMatchOffsets({ start_index: 1, end_index: 5 }, { start_index: 2, end_index: 5 }),
     ).toBe(false);
+  });
+});
+
+describe("pdfTextInBox", () => {
+  function rect(left: number, top: number, width: number, height: number): DOMRect {
+    return {
+      left,
+      top,
+      width,
+      height,
+      x: left,
+      y: top,
+      right: left + width,
+      bottom: top + height,
+      toJSON: () => ({}),
+    } as DOMRect;
+  }
+
+  it("joins the text of the text-layer spans the box touches", () => {
+    const page = document.createElement("div");
+    page.innerHTML =
+      '<div class="textLayer"><span>Revenue</span><span>grew</span><span>Footer</span></div>';
+    const spans = page.querySelectorAll("span");
+    spans[0]!.getBoundingClientRect = () => rect(20, 20, 40, 10);
+    spans[1]!.getBoundingClientRect = () => rect(70, 20, 30, 10);
+    spans[2]!.getBoundingClientRect = () => rect(20, 180, 40, 10);
+    const layer = rect(0, 0, 200, 200);
+    expect(pdfTextInBox(page, layer, { x: 0, y: 0, w: 0.6, h: 0.5 })).toBe("Revenue grew");
+    expect(pdfTextInBox(page, layer, { x: 0.5, y: 0.5, w: 0.1, h: 0.1 })).toBe("");
+    // A box over only the start of a span still carries that span.
+    expect(pdfTextInBox(page, layer, { x: 0, y: 0, w: 0.15, h: 0.2 })).toBe("Revenue");
   });
 });

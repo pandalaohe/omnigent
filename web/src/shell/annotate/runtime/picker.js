@@ -243,6 +243,16 @@ function onPointerUp(event) {
   if (element) pick(element);
 }
 
+/** A touch the browser took over (scroll, system gesture) drops the drag. */
+function onPointerCancel(event) {
+  if (overlayPath(event)) return;
+  downPoint = null;
+  if (dragging) {
+    dragging = false;
+    hideRegion();
+  }
+}
+
 function onConsume(event) {
   if (overlayPath(event)) return;
   consume(event);
@@ -377,7 +387,7 @@ function pickRegion(start, end) {
   );
   var rect = pageRect(target);
   var anchor = buildAnchor(target, rect, "region", region, collectSelectedText(clientBox));
-  openPickerCapture(anchor, region, region, {
+  openPickerCapture(anchor, region, marginRect(region), {
     x: clientBox.left,
     y: clientBox.top,
     w: clientBox.right - clientBox.left,
@@ -396,7 +406,7 @@ function openPickerCapture(anchor, outlineRect, captureRect, viewportRect) {
   var generation = modeGeneration;
   Promise.resolve()
     .then(function () {
-      return ns.capture(captureRect);
+      return ns.capture(captureRect, outlineRect);
     })
     .then(
       function (screenshot) {
@@ -504,6 +514,7 @@ function enterMode() {
   addListener("pointermove", onPointerMove);
   addListener("pointerdown", onPointerDown);
   addListener("pointerup", onPointerUp);
+  addListener("pointercancel", onPointerCancel);
   addListener("click", onConsume);
   addListener("mousedown", onConsume);
   addListener("mouseup", onConsume);

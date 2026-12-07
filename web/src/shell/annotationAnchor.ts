@@ -76,6 +76,10 @@ interface ElementAnchorNetworkEntry {
   ts: number;
 }
 
+/** A non-HTML surface a region was drawn on; absent for HTML pages. */
+export type ElementAnchorSurface = { type: "image" } | { type: "pdf"; page: number };
+const MAX_PDF_PAGE = 100_000;
+
 /** The v1 element-anchor payload; one line per field in design §2.6. */
 export interface ElementAnchorV1 {
   v: 1;
@@ -88,6 +92,8 @@ export interface ElementAnchorV1 {
   console: ElementAnchorConsoleEntry[];
   network: ElementAnchorNetworkEntry[];
   screenshot: ElementAnchorScreenshot | null;
+  /** Image or PDF page; `rect` and `region` are then fractions (0–1) of that surface. */
+  surface?: ElementAnchorSurface;
 }
 
 export function isElementAnchor(anchor: string | null | undefined): boolean {
@@ -282,6 +288,29 @@ function anchorByteLength(anchor: ElementAnchorV1): number {
  * Returns a fresh object with only the known v1 fields, or `null` when
  * `v`/`kind`/`rect` are missing or malformed.
  */
+function clampSurface(value: unknown): ElementAnchorSurface | null {
+  const o = asRecord(value);
+  if (!o) return null;
+  if (o.type === "image") return { type: "image" };
+  if (o.type !== "pdf") return null;
+  const page = boundedInteger(o.page, 1, MAX_PDF_PAGE);
+  return page === null ? null : { type: "pdf", page };
+}
+
+/** One complete, positive box inside the unit square (a surface region). */
+function isFractionalBox(box: ElementAnchorRect | null): boolean {
+  if (!box) return false;
+  const slack = 1e-6;
+  return (
+    box.x >= 0 &&
+    box.y >= 0 &&
+    box.w > 0 &&
+    box.h > 0 &&
+    box.x + box.w <= 1 + slack &&
+    box.y + box.h <= 1 + slack
+  );
+}
+
 function clampAnchorFields(raw: unknown): ElementAnchorV1 | null {
   const o = asRecord(raw);
   if (!o) return null;
@@ -290,17 +319,20 @@ function clampAnchorFields(raw: unknown): ElementAnchorV1 | null {
   if (kind !== "element" && kind !== "region") return null;
   const rect = clampRect(o.rect);
   if (!rect) return null;
+  const region = kind === "region" ? clampRect(o.region) : null;
+  const surface = kind === "region" && isFractionalBox(region) ? clampSurface(o.surface) : null;
   return {
     v: 1,
     kind,
     page: clampPage(o.page),
     target: clampTarget(o.target),
     rect,
-    region: kind === "region" ? clampRect(o.region) : null,
+    region,
     selectedText: kind === "region" ? clampString(o.selectedText, 500) : "",
     console: clampConsole(o.console),
     network: clampNetwork(o.network),
     screenshot: clampScreenshot(o.screenshot),
+    ...(surface ? { surface } : {}),
   };
 }
 
@@ -355,6 +387,14 @@ export function elementAnchorRange(anchor: ElementAnchorV1): {
   start_index: number;
   end_index: number;
 } {
+  if (anchor.surface) {
+    // Fractional boxes sort page, then top-to-bottom, then left-to-right.
+    const page = anchor.surface.type === "pdf" ? Math.min(9_999, anchor.surface.page) : 0;
+    const fy = Math.round(Math.min(1, Math.max(0, anchor.rect.y)) * 999);
+    const fx = Math.round(Math.min(1, Math.max(0, anchor.rect.x)) * 99);
+    const index = page * 100_000 + fy * 100 + fx;
+    return { start_index: index, end_index: index };
+  }
   const y = Math.min(99_999, Math.max(0, Math.round(anchor.rect.y)));
   const x = Math.min(9_999, Math.max(0, Math.round(anchor.rect.x)));
   const index = y * 10_000 + x;

@@ -35,6 +35,7 @@
     "pointermove",
     "pointerdown",
     "pointerup",
+    "pointercancel",
     "click",
     "mousedown",
     "mouseup",

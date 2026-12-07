@@ -45,6 +45,31 @@ ns.snapdom = {
   },
 };
 `;
+// A canvas that records strokes, for the drawn-box check.
+const SNAPDOM_STROKES = `
+ns.snapdom = {
+  toCanvas: function (root, options) {
+    ns.__lastCapture = { root: root, options: options };
+    ns.__strokes = [];
+    return Promise.resolve({
+      width: options.clip.width,
+      height: options.clip.height,
+      getContext: function () {
+        return {
+          save: function () {},
+          restore: function () {},
+          strokeRect: function (x, y, w, h) {
+            ns.__strokes.push([x, y, w, h]);
+          },
+        };
+      },
+      toDataURL: function () {
+        return "data:image/jpeg;base64,/9j/4AAQSkZJRg==";
+      },
+    });
+  },
+};
+`;
 const SNAPDOM_THROWS = `
 ns.snapdom = {
   toCanvas: function () {
@@ -934,6 +959,66 @@ describe("picker", () => {
     expect(ns.overlayRoot().querySelectorAll("[data-omni-pick]")).toHaveLength(0);
   });
 
+  it("strokes the drawn box onto the region crop", async () => {
+    const win = startFrame('<p id="para">Box me</p>');
+    const frame = await loadPick(win, [freezeSource, pickerSource, SNAPDOM_STROKES, cropSource]);
+    const ns = win.__omniAnnotate as typeof win.__omniAnnotate & { __strokes?: number[][] };
+    const para = win.document.getElementById("para")!;
+    stubRect(para, 10, 20, 200, 40);
+    stubElementFromPoint(win, para);
+    await setMode(frame, true);
+    const drop = (type: string, clientX: number, clientY: number) => {
+      const event = new win.MouseEvent(type, { bubbles: true, cancelable: true, clientX, clientY });
+      trustEvent(event);
+      para.dispatchEvent(event);
+    };
+    drop("pointerdown", 20, 30);
+    drop("pointermove", 100, 60);
+    drop("pointerup", 100, 60);
+    await settle();
+
+    expect(lastOf(frame.messages, "annotate:picked")).toBeDefined();
+    // Box (20,30 80x30) inside the clip (4,14): offset 16 px, inset by half the 2 px line.
+    expect(ns.__strokes).toEqual([[17, 17, 78, 28]]);
+  });
+
+  it("drops a drag the browser cancels and leaves no region", async () => {
+    const win = startFrame('<p id="para">Cancel me</p>');
+    const frame = await loadPick(win);
+    const ns = win.__omniAnnotate;
+    const para = win.document.getElementById("para")!;
+    stubRect(para, 10, 20, 200, 40);
+    stubElementFromPoint(win, para);
+    await setMode(frame, true);
+    const fire = (type: string, clientX: number, clientY: number) => {
+      const event = new win.MouseEvent(type, { bubbles: true, cancelable: true, clientX, clientY });
+      trustEvent(event);
+      para.dispatchEvent(event);
+    };
+    fire("pointerdown", 20, 30);
+    fire("pointermove", 100, 60);
+    fire("pointercancel", 100, 60);
+    fire("pointerup", 100, 60);
+    await settle();
+
+    expect(lastOf(frame.messages, "annotate:picked")).toBeUndefined();
+    const region = ns
+      .overlayRoot()
+      .querySelector('[data-omni-pick="region"]') as HTMLElement | null;
+    expect(region?.style.display ?? "none").toBe("none");
+  });
+
+  it("makes the hit-test shield take touch drags instead of scrolling", async () => {
+    const win = startFrame("<p>Touch</p>");
+    const frame = await loadPick(win);
+    await setMode(frame, true);
+    const shield = win.document.getElementById("__omni-annotate-shield")!;
+    const panel = shield.firstElementChild as HTMLElement;
+    // The frame window's style object does not expose touchAction; the attribute does.
+    expect(panel.getAttribute("style")).toContain("touch-action: none");
+    expect(panel.getAttribute("style")).toContain("user-select: none");
+  });
+
   it("picks a region on a drag and captures the drawn box", async () => {
     const win = startFrame('<p id="para">The quick brown fox jumps over the lazy dog</p>');
     const frame = await loadPick(win);
@@ -978,7 +1063,8 @@ describe("picker", () => {
     expect(anchor.region).toEqual({ x: 20, y: 30, w: 80, h: 30 });
     expect(anchor.rect).toEqual({ x: 10, y: 20, w: 200, h: 40 });
     expect(anchor.selectedText).toBe("The quick brown fox jumps over the lazy dog");
-    expect(ns.__lastCapture?.options.clip).toMatchObject({ x: 20, y: 30, width: 80, height: 30 });
+    // The crop keeps a 16 px margin around the drawn box so its stroke is visible.
+    expect(ns.__lastCapture?.options.clip).toMatchObject({ x: 4, y: 14, width: 112, height: 62 });
 
     // The selected outline is the drawn region box, not the covering element.
     const selected = ns.overlayRoot().querySelector('[data-omni-pick="selected"]') as HTMLElement;
