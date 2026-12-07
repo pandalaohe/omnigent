@@ -249,7 +249,6 @@ import { KeepWarmSettings } from "@/components/KeepWarmSettings";
 import { SettingRow } from "@/components/SettingsFields";
 import { ChildSessionsPanel } from "@/pages/instructions/ChildSessionsPanel";
 import { SessionChoiceSettings } from "@/pages/settings/sessionChoice/SessionChoiceSettings";
-import { MobileAssistantSettings } from "@/components/MobileAssistantSettings";
 import { HostColorsSettings, SessionCollabSettings } from "@/components/SessionCollabSettings";
 import { SoundAlertSettings } from "@/components/SoundAlertSettings";
 import {
@@ -3581,18 +3580,7 @@ function StepperButton({
 function ShortcutsSection() {
   return (
     <Section title="Keyboard shortcuts">
-      <div className="flex flex-col gap-8">
-        <KeyboardShortcutEditor />
-        <div className="border-t border-border pt-6">
-          <h2 className="text-ui font-medium">Mobile controls</h2>
-          <p className="mt-1 text-sm text-muted-foreground">
-            Customize the terminal key bar in the phone layout.
-          </p>
-          <div className="mt-5">
-            <MobileAssistantSettings />
-          </div>
-        </div>
-      </div>
+      <KeyboardShortcutEditor />
     </Section>
   );
 }

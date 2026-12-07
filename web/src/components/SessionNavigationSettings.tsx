@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 
 import { useSessionNavigationPreferences } from "@/hooks/useSessionNavigationPreferences";
 import {
@@ -7,10 +7,12 @@ import {
 } from "@/lib/sessionNavigationPreferences";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
-import { SettingRow } from "@/components/SettingsFields";
+import { SettingRow, SettingsFormGrid, SettingsFormRow } from "@/components/SettingsFields";
 
 export function SessionNavigationSettings() {
   const preferences = useSessionNavigationPreferences();
+  const pollingDescriptionId = useId();
+  const backgroundDescriptionId = useId();
   const [hoursDraft, setHoursDraft] = useState(
     preferences.pollingActiveWindowHours?.toString() ?? "",
   );
@@ -39,45 +41,52 @@ export function SessionNavigationSettings() {
   };
 
   return (
-    <section className="mt-3 space-y-3" data-testid="session-navigation-settings">
-      <SettingRow
-        label="Polling window"
-        indent={1}
-        hint="Limits polling by recent session activity. Leave blank to include all sessions."
-      >
-        <Input
-          id="session-polling-active-window"
-          aria-label="Polling window"
-          type="number"
-          inputMode="numeric"
-          min={1}
-          max={MAX_SESSION_POLLING_WINDOW_HOURS}
-          step={1}
-          placeholder="All"
-          value={hoursDraft}
-          onChange={(event) => updateHours(event.target.value)}
-          onBlur={restoreHoursDraft}
-          className="h-9 w-20"
-        />
-        <span className="text-sm text-muted-foreground">h</span>
-      </SettingRow>
-      <SettingRow
-        label="Background and Goal sessions"
-        indent={1}
-        hint="Keep unread sessions with background work or a Goal in polling order. Sessions waiting for your answer still come first."
-      >
-        <Switch
-          aria-label="Deprioritize background and Goal sessions while polling"
-          checked={preferences.deprioritizeBackgroundSessions}
-          onCheckedChange={(enabled) =>
-            writeSessionNavigationPreferences({
-              ...preferences,
-              deprioritizeBackgroundSessions: enabled,
-            })
-          }
-          className="shrink-0"
-        />
-      </SettingRow>
+    <section
+      className="mt-3 border-l border-border/60 pl-3"
+      data-testid="session-navigation-settings"
+    >
+      <SettingsFormGrid>
+        <SettingsFormRow
+          label="Polling window"
+          htmlFor="session-polling-active-window"
+          description="Limits polling by recent session activity. Leave blank to include all sessions."
+          descriptionId={pollingDescriptionId}
+        >
+          <Input
+            id="session-polling-active-window"
+            aria-describedby={pollingDescriptionId}
+            type="number"
+            inputMode="numeric"
+            min={1}
+            max={MAX_SESSION_POLLING_WINDOW_HOURS}
+            step={1}
+            placeholder="All"
+            value={hoursDraft}
+            onChange={(event) => updateHours(event.target.value)}
+            onBlur={restoreHoursDraft}
+            className="h-9 w-20"
+          />
+          <span className="text-sm text-muted-foreground">h</span>
+        </SettingsFormRow>
+        <SettingsFormRow
+          label="Background and Goal sessions"
+          description="Keep unread sessions with background work or a Goal in polling order. Sessions waiting for your answer still come first."
+          descriptionId={backgroundDescriptionId}
+        >
+          <Switch
+            aria-label="Deprioritize background and Goal sessions while polling"
+            aria-describedby={backgroundDescriptionId}
+            checked={preferences.deprioritizeBackgroundSessions}
+            onCheckedChange={(enabled) =>
+              writeSessionNavigationPreferences({
+                ...preferences,
+                deprioritizeBackgroundSessions: enabled,
+              })
+            }
+            className="shrink-0"
+          />
+        </SettingsFormRow>
+      </SettingsFormGrid>
     </section>
   );
 }
