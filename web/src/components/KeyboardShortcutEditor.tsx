@@ -3,6 +3,7 @@ import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState 
 import { PlusIcon, RotateCcwIcon, SearchIcon, Trash2Icon } from "lucide-react";
 
 import { Kbd, useKeyboardShortcutsVersion } from "@/components/KeyboardShortcut";
+import { TerminalBarEditor } from "@/components/settings/TerminalBarEditor";
 import {
   useShortcutPageContext,
   useShortcutPageGroups,
@@ -15,12 +16,15 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Switch } from "@/components/ui/switch";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { SettingRow } from "@/components/SettingsFields";
 import { SessionNavigationSettings } from "@/components/SessionNavigationSettings";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
+import { interfaceText } from "@/lib/interfaceText";
 import { useMobileAssistantPreferences } from "@/lib/mobileAssistantPreferences";
-import { useLocation } from "@/lib/routing";
+import { useLocation, useNavigate, useNavigationType } from "@/lib/routing";
 import { currentShortcutEnvironment } from "@/lib/shortcuts/registry";
+import { resolveTerminalKeys } from "@/lib/terminalKeys";
 import {
   DEFAULT_TERMINAL_PASTE_BOX_MODE,
   defaultTerminalModifierMap,
@@ -72,7 +76,11 @@ import {
   isShortcutActionChanged,
   toEditableKeyEvent,
 } from "@/pages/settings/mergedShortcuts";
-import { SHORTCUTS_SEARCH_ENTRY } from "@/pages/settings/search/catalog/shortcuts";
+import {
+  SHORTCUT_CATEGORIES,
+  SHORTCUT_CATEGORIES_ENTRY,
+  SHORTCUTS_SEARCH_ENTRY,
+} from "@/pages/settings/search/catalog/shortcuts";
 import { parseChordQuery } from "@/pages/settings/search/chordQuery";
 import { SettingsItem } from "@/pages/settings/search/SettingsItem";
 import { parseSettingsHash, settingsControlProps } from "@/pages/settings/search/settingsControl";
@@ -104,6 +112,16 @@ const TERMINAL_PASTE_BOX_LABELS = {
   whenBlocked: "When clipboard is blocked",
   never: "Never",
 } satisfies Record<TerminalPasteBoxMode, string>;
+
+type ShortcutCategory = (typeof SHORTCUT_CATEGORIES)[number]["id"];
+
+function shortcutCategoryForGroup(groupId: string): ShortcutCategory {
+  return SHORTCUT_CATEGORIES.find(({ id }) => id === groupId)?.id ?? "menus";
+}
+
+const EMPTY_FILTERS = { search: "", changedOnly: false };
+const MOBILE_KEY_SURFACES = ["shell", "native"] as const;
+const DEFAULT_MOBILE_KEYS = resolveTerminalKeys({}).keys;
 
 function remappedTerminalBindingLabels(
   binding: ShortcutChord,
@@ -220,15 +238,13 @@ function platformLabel(platform: ShortcutPlatform): string {
 
 export function KeyboardShortcutEditor() {
   useKeyboardShortcutsVersion();
-  useMobileAssistantPreferences();
+  const mobilePreferences = useMobileAssistantPreferences();
   const terminalPreferences = readTerminalKeyboardPreferences();
   const [terminalPlatform, setTerminalPlatform] = useState(currentShortcutPlatform);
   const pasteBoxDescriptionId = useId();
   const [editingCustomMap, setEditingCustomMap] = useState(false);
   const [recording, setRecording] = useState<RecordingTarget | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [search, setSearch] = useState("");
-  const [changedOnly, setChangedOnly] = useState(false);
 
   const pageContext = useShortcutPageContext();
   const pageGroups = useShortcutPageGroups();
@@ -238,42 +254,59 @@ export function KeyboardShortcutEditor() {
   const [searchFoldedGroups, setSearchFoldedGroups] =
     useState<ReadonlySet<string>>(EMPTY_FOLDED_GROUPS);
 
-  const updateSearch = (value: string) => {
-    setSearch(value);
-    setSearchFoldedGroups(EMPTY_FOLDED_GROUPS);
-  };
-
-  const updateChangedOnly = (value: boolean) => {
-    setChangedOnly(value);
-    setSearchFoldedGroups(EMPTY_FOLDED_GROUPS);
-  };
-
-  // A link to one shortcut, such as a Settings search result, clears filters on navigation and opens its group.
   const location = useLocation();
-  const revealedLocationRef = useRef<{ location: typeof location; opened: boolean } | null>(null);
-  useLayoutEffect(() => {
-    const target = parseSettingsHash(location.hash);
-    if (!target) {
-      revealedLocationRef.current = null;
-      return;
-    }
-    const isNewNavigation = revealedLocationRef.current?.location !== location;
-    if (isNewNavigation) {
-      setSearch("");
-      setChangedOnly(false);
+  const navigate = useNavigate();
+  const navigationType = useNavigationType();
+  const hashTarget = parseSettingsHash(location.hash);
+  const targetGroup = hashTarget ? findGroupIdForSettingsItem(mergedGroups, hashTarget.id) : null;
+  const requested = new URLSearchParams(location.search).get("tab");
+  const legacy = location.pathname.split("/").filter(Boolean).at(-1);
+  const defaultCategory =
+    legacy === "navigation" ? "navigation" : legacy === "mobile-controls" ? "mobile" : "general";
+  const category = targetGroup
+    ? shortcutCategoryForGroup(targetGroup)
+    : (SHORTCUT_CATEGORIES.find(({ id }) => id === requested)?.id ?? defaultCategory);
+  const tabListRef = useRef<HTMLDivElement>(null);
+  const selectedTabRef = useRef<HTMLButtonElement>(null);
+  const [filtersByLocation, setFiltersByLocation] = useState<
+    ReadonlyMap<string, typeof EMPTY_FILTERS>
+  >(() => new Map());
+  const { search, changedOnly } = filtersByLocation.get(location.key) ?? EMPTY_FILTERS;
+  const updateFilters = (next: typeof EMPTY_FILTERS) => {
+    setFiltersByLocation((previous) => {
+      const filters = new Map(previous);
+      if (next.search || next.changedOnly) filters.set(location.key, next);
+      else filters.delete(location.key);
+      return filters;
+    });
+    setSearchFoldedGroups(EMPTY_FOLDED_GROUPS);
+  };
+
+  // A Settings search result owns the category and row on arrival. Local filters
+  // belong to the history entry they were entered on, so Back can restore them.
+  const [revealed, setRevealed] = useState<{ key: string; group: string | null }>({
+    key: location.key,
+    group: null,
+  });
+  if (revealed.key !== location.key || (targetGroup && revealed.group !== targetGroup)) {
+    const moved = revealed.key !== location.key;
+    setRevealed({ key: location.key, group: targetGroup });
+    if (moved) {
       setSearchFoldedGroups(EMPTY_FOLDED_GROUPS);
-      revealedLocationRef.current = { location, opened: false };
-    }
-    if (revealedLocationRef.current && !revealedLocationRef.current.opened) {
-      const groupId = findGroupIdForSettingsItem(mergedGroups, target.id);
-      if (groupId) {
-        revealedLocationRef.current.opened = true;
-        setUserOpenGroups((previous) =>
-          previous[groupId] === true ? previous : { ...previous, [groupId]: true },
-        );
+      setRecording(null);
+      if ((hashTarget || navigationType === "REPLACE") && filtersByLocation.size > 0) {
+        const filters = new Map(filtersByLocation);
+        if (hashTarget) filters.delete(location.key);
+        if (navigationType === "REPLACE") filters.delete(revealed.key);
+        setFiltersByLocation(filters);
       }
     }
-  }, [location, mergedGroups]);
+    if (targetGroup) {
+      setUserOpenGroups((previous) =>
+        previous[targetGroup] === true ? previous : { ...previous, [targetGroup]: true },
+      );
+    }
+  }
 
   useEffect(() => {
     const onRejected = (event: Event) => {
@@ -307,6 +340,17 @@ export function KeyboardShortcutEditor() {
 
   const trimmedSearch = search.trim();
   const forceOpen = trimmedSearch !== "" || changedOnly;
+
+  useLayoutEffect(() => {
+    const list = tabListRef.current;
+    const tab = selectedTabRef.current;
+    if (forceOpen || !list || !tab || !list.clientWidth) return;
+    const bounds = list.getBoundingClientRect();
+    const selected = tab.getBoundingClientRect();
+    if (selected.left < bounds.left + 4) list.scrollLeft += selected.left - bounds.left - 4;
+    else if (selected.right > bounds.right - 4)
+      list.scrollLeft += selected.right - bounds.right + 4;
+  }, [category, forceOpen]);
 
   const isGroupOpen = (groupId: string) =>
     forceOpen
@@ -445,6 +489,25 @@ export function KeyboardShortcutEditor() {
     ]);
   });
   const showTerminalGroup = matchesTerminalMap || matchesPasteBox || terminalRows.length > 0;
+  const mobileControlsLabel = interfaceText("shortcutsMobileControls");
+  const mobileControlsDescription = interfaceText("shortcutsMobileControlsDescription");
+  const mobileKeys = useMemo(
+    () => resolveTerminalKeys({ ...mobilePreferences }).keys,
+    [mobilePreferences],
+  );
+  const mobileControlsMatch =
+    !forceOpen ||
+    (matchesText([mobileControlsLabel, mobileControlsDescription]) &&
+      (!changedOnly ||
+        MOBILE_KEY_SURFACES.some(
+          (surface) =>
+            JSON.stringify(mobileKeys[surface]) !== JSON.stringify(DEFAULT_MOBILE_KEYS[surface]),
+        )));
+  const showMacKeyPositions =
+    currentShortcutPlatform() === "macos" &&
+    (!forceOpen ||
+      ((!changedOnly || readMacWindowsKeyPositions()) &&
+        matchesText(["General", "Use Windows key positions"])));
 
   const saveTerminalChange = (change: TerminalKeyboardChange) => {
     setError(terminalSaveError(writeTerminalKeyboardChange(change)));
@@ -620,7 +683,7 @@ export function KeyboardShortcutEditor() {
     writeShortcutPreference(actionId, enabled ? rest : { ...rest, enabled: false });
   };
 
-  return (
+  const toolbar = (
     <div>
       <div className="mb-3 flex flex-wrap items-center gap-3">
         <SettingsItem entry={SHORTCUTS_SEARCH_ENTRY} className="min-w-44 flex-1">
@@ -633,18 +696,18 @@ export function KeyboardShortcutEditor() {
               onFocus={stopRecording}
               onChange={(event) => {
                 stopRecording();
-                updateSearch(event.target.value);
+                updateFilters({ search: event.target.value, changedOnly });
               }}
               onKeyDown={(event) => {
                 // An IME's Escape cancels its composition, not the committed query.
                 if (event.key === "Escape" && search !== "" && !isImeCompositionKeyEvent(event)) {
                   event.preventDefault();
                   stopRecording();
-                  updateSearch("");
+                  updateFilters({ search: "", changedOnly });
                 }
               }}
               {...settingsControlProps(SHORTCUTS_SEARCH_ENTRY, "search")}
-              placeholder="Search shortcuts by name or keys"
+              placeholder={interfaceText("shortcutsSearchPlaceholder")}
               data-testid="shortcuts-search"
               className="min-w-0 flex-1 bg-transparent text-ui outline-none placeholder:text-muted-foreground/50"
             />
@@ -656,7 +719,7 @@ export function KeyboardShortcutEditor() {
             checked={changedOnly}
             onCheckedChange={(value) => {
               stopRecording();
-              updateChangedOnly(value);
+              updateFilters({ search, changedOnly: value });
             }}
           />
           Changed only
@@ -671,7 +734,12 @@ export function KeyboardShortcutEditor() {
           {error}
         </p>
       ) : null}
-      {currentShortcutPlatform() === "macos" ? (
+    </div>
+  );
+
+  const renderCategory = (categoryId: ShortcutCategory, groups: typeof visibleGroups) => (
+    <>
+      {categoryId === "general" && showMacKeyPositions && (
         <div className="mb-4 rounded-xl border border-border bg-card px-3 py-2">
           <SettingRow
             label="Use Windows key positions"
@@ -684,8 +752,8 @@ export function KeyboardShortcutEditor() {
             />
           </SettingRow>
         </div>
-      ) : null}
-      {visibleGroups.map((group) => (
+      )}
+      {groups.map((group) => (
         <details
           key={group.id}
           open={isGroupOpen(group.id)}
@@ -711,7 +779,7 @@ export function KeyboardShortcutEditor() {
                     key={item.key}
                     row={item.row}
                     group={{ title: group.label }}
-                    className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 py-2 last:border-b-0 last:pb-0"
+                    className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 py-2 last:border-b-0 last:pb-0 @[40rem]/settings:py-1.5 @[40rem]/settings:last:pb-0"
                   >
                     <span className="min-w-32 flex-1 text-ui text-foreground">
                       {item.row.label}
@@ -742,7 +810,8 @@ export function KeyboardShortcutEditor() {
                 (platform) => platformOverrides[platform.id] === undefined,
               );
               const enabled = isShortcutActionEnabled(definition.id);
-              const rowClassName = "border-b border-border/60 py-1.5 last:border-b-0 last:pb-0";
+              const rowClassName =
+                "border-b border-border/60 py-1.5 last:border-b-0 last:pb-0 @[40rem]/settings:py-1 @[40rem]/settings:last:pb-0";
               const rowContent = (
                 <>
                   <div className="flex flex-wrap items-center gap-2 phone:min-h-11 phone:gap-5">
@@ -903,7 +972,7 @@ export function KeyboardShortcutEditor() {
           </ul>
         </details>
       ))}
-      {showTerminalGroup && (
+      {categoryId === "menus" && showTerminalGroup && (
         <details
           open={isGroupOpen("terminal")}
           className="mb-2 rounded-xl border border-border bg-card px-3 py-2 last:mb-0"
@@ -1083,11 +1152,97 @@ export function KeyboardShortcutEditor() {
           )}
         </details>
       )}
-      {visibleGroups.length === 0 && !showTerminalGroup && (
-        <p role="status" className="py-6 text-center text-ui text-muted-foreground">
-          {trimmedSearch ? `No shortcuts match “${trimmedSearch}”` : "No matching shortcuts."}
-        </p>
-      )}
+    </>
+  );
+
+  const selectCategory = (id: string) => {
+    stopRecording();
+    const params = new URLSearchParams(location.search);
+    params.set("tab", id);
+    navigate({ search: params.toString(), hash: "" }, { replace: true, state: location.state });
+  };
+  const hasMatches =
+    visibleGroups.length > 0 || showTerminalGroup || mobileControlsMatch || showMacKeyPositions;
+  return (
+    <div className="min-w-0">
+      {toolbar}
+      <Tabs value={category} onValueChange={selectCategory} className="min-w-0">
+        <SettingsItem entry={SHORTCUT_CATEGORIES_ENTRY} hidden={forceOpen}>
+          <span className="sr-only">{SHORTCUT_CATEGORIES_ENTRY.label}</span>
+          <TabsList
+            ref={tabListRef}
+            {...settingsControlProps(SHORTCUT_CATEGORIES_ENTRY, "category")}
+            tabIndex={0}
+            className="h-auto! min-h-9 w-full min-w-0 max-w-full justify-start overflow-x-auto"
+          >
+            {SHORTCUT_CATEGORIES.map(({ id, label }) => {
+              const count =
+                id === "mobile"
+                  ? MOBILE_KEY_SURFACES.reduce(
+                      (total, surface) =>
+                        total +
+                        mobileKeys[surface].top.keys.length +
+                        mobileKeys[surface].bottom.keys.length,
+                      0,
+                    )
+                  : mergedGroups
+                      .filter((group) => shortcutCategoryForGroup(group.id) === id)
+                      .reduce((total, group) => total + group.items.length, 0) +
+                    (id === "menus" ? TERMINAL_BINDING_IDS.length : 0);
+              return (
+                <TabsTrigger
+                  key={id}
+                  ref={category === id ? selectedTabRef : undefined}
+                  value={id}
+                  className="h-auto min-h-8 flex-none px-2.5 phone:min-h-11"
+                >
+                  {label}{" "}
+                  <span className="font-normal tabular-nums text-muted-foreground">{count}</span>
+                </TabsTrigger>
+              );
+            })}
+          </TabsList>
+        </SettingsItem>
+        {forceOpen && (
+          <h2 className="text-ui font-medium">{interfaceText("shortcutsAllResults")}</h2>
+        )}
+        {SHORTCUT_CATEGORIES.map(({ id }) => {
+          const groups = visibleGroups.filter((group) => shortcutCategoryForGroup(group.id) === id);
+          const hasContent =
+            groups.length > 0 ||
+            (id === "general" && showMacKeyPositions) ||
+            (id === "menus" && showTerminalGroup) ||
+            (id === "mobile" && mobileControlsMatch);
+          return (
+            <TabsContent
+              key={id}
+              value={id}
+              forceMount
+              hidden={forceOpen ? !hasContent : category !== id}
+              tabIndex={-1}
+              {...(forceOpen && {
+                role: undefined,
+                "aria-labelledby": undefined,
+              })}
+              className="min-w-0"
+            >
+              {renderCategory(id, groups)}
+              {id === "mobile" && (
+                <div className="rounded-xl border border-border bg-card px-3 py-2">
+                  <h2 className="text-ui font-medium">{mobileControlsLabel}</h2>
+                  <p className="mt-1 text-sm text-muted-foreground">{mobileControlsDescription}</p>
+                  <TerminalBarEditor preferences={mobilePreferences} />
+                </div>
+              )}
+            </TabsContent>
+          );
+        })}
+        {forceOpen && !hasMatches && (
+          <p role="status" className="py-6 text-center text-ui text-muted-foreground">
+            {trimmedSearch ? `No shortcuts match “${trimmedSearch}”` : "No matching shortcuts."}
+          </p>
+        )}
+      </Tabs>
       <span className="sr-only">
         Current platform: {platformLabel(currentShortcutPlatform())}. Effective shortcuts update
         immediately.

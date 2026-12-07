@@ -49,7 +49,7 @@ _SETTINGS = {
         "No global policies configured. Add one to apply it to all sessions.",
     ),
     "sharing": ("Session sharing", "Sharing mode"),
-    "shortcuts": ("Keyboard shortcuts", "Show key bar on this page"),
+    "shortcuts": ("Keyboard shortcuts", "Start a new session"),
     "system": ("System", "Usage telemetry"),
     "updates": ("Updates", "Update settings are unavailable."),
 }
@@ -2235,3 +2235,95 @@ def test_settings_agents_compact_alignment(
         path=str(shot_dir / f"lay010-s1-{case_id}-{lang}-{width}.png"),
         full_page=True,
     )
+
+
+@pytest.mark.parametrize("lang", ["en", "zh-CN"])
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_settings_shortcuts_compact_categories(
+    page: Page, appearance_url: str, output_path: str, lang: str, width: int, height: int
+) -> None:
+    categories = [
+        ("general", "General", "常规", 1200),
+        ("chats", "In chats", "聊天", None),
+        ("navigation", "Navigation", "导航", None),
+        ("view", "View", "视图", 2350),
+        ("menus", "Menus & terminal", "菜单与终端", None),
+        ("mobile", "Mobile controls", "移动端控件", None),
+    ]
+    page.add_init_script(f"localStorage.setItem('omnigent:ui-language', {json.dumps(lang)});")
+    page.set_viewport_size({"width": width, "height": height})
+    page.goto(f"{appearance_url}/settings/shortcuts")
+    heading = page.get_by_role("heading", name="Keyboard shortcuts", exact=True).first
+    expect(heading).to_be_visible(timeout=5_000)
+    main = page.get_by_role("main").filter(has=heading).last
+    tab_list = main.get_by_role(
+        "tablist", name="快捷键分类" if lang == "zh-CN" else "Shortcut categories"
+    )
+    expect(tab_list.get_by_role("tab")).to_have_count(len(categories))
+    expect(tab_list).to_have_attribute("tabindex", "0")
+    first_tab, last_tab = tab_list.get_by_role("tab").first, tab_list.get_by_role("tab").last
+    first_tab.press("End")
+    expect(last_tab).to_be_focused()
+    expect(last_tab).to_have_attribute("aria-selected", "true")
+    last_tab.press("Home")
+    expect(first_tab).to_be_focused()
+    expect(first_tab).to_have_attribute("aria-selected", "true")
+    shot_dir = Path(output_path)
+    shot_dir.mkdir(parents=True, exist_ok=True)
+
+    def capture(case: str, *, min_grids: int = 0, height_limit: int | None = None) -> None:
+        surface = f"shortcuts-{case}-{lang}-{width}"
+        metrics = _assert_settings_compact_geometry(
+            page, main, width=width, surface=surface, output=shot_dir, min_grids=min_grids
+        )
+        (shot_dir / f"{surface}.metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
+        page.screenshot(path=str(shot_dir / f"{surface}.png"))
+        if height_limit is not None:
+            assert metrics["scrollHeight"] <= height_limit, (surface, height_limit, metrics)
+
+    for key, en, zh, phone_limit in categories:
+        label = zh if lang == "zh-CN" else en
+        tab = tab_list.get_by_role("tab", name=re.compile(rf"^{re.escape(label)} \d+$"))
+        tab.click()
+        expect(tab).to_have_attribute("aria-selected", "true")
+        # The active tab stays inside the list's own scrollport, including on the phone.
+        assert tab.evaluate(
+            """tab => {
+                const parent = tab.closest('[role=tablist]').getBoundingClientRect();
+                const rect = tab.getBoundingClientRect();
+                return rect.left >= parent.left - 1 && rect.right <= parent.right + 1;
+            }"""
+        )
+        capture(
+            key,
+            min_grids=1 if key == "navigation" else 0,
+            height_limit=1050 if width == 1280 else phone_limit,
+        )
+
+    search = main.get_by_role("searchbox", name="Search shortcuts")
+    search.fill("session")
+    expect(
+        main.get_by_role("heading", name="全部结果" if lang == "zh-CN" else "All results")
+    ).to_be_visible()
+    expect(tab_list).to_be_hidden()
+    expect(main.get_by_test_id("shortcut-editor-row-newSession")).to_be_visible()
+    expect(main.get_by_test_id("shortcut-editor-row-pollSessions")).to_be_visible()
+    capture("all-results", min_grids=1)
+
+    if width == 1280 and lang == "en":
+        changed = main.get_by_role("switch", name="Changed only")
+        changed.check()
+        settings_search = page.get_by_role("combobox", name="Search settings")
+        settings_search.fill("Toggle Chat / Terminal view")
+        page.get_by_role("option", name="Toggle Chat / Terminal view").first.click()
+        expect(search).to_have_value("")
+        expect(changed).not_to_be_checked()
+        expect(tab_list.get_by_role("tab", name=re.compile(r"^View \d+$"))).to_have_attribute(
+            "aria-selected", "true"
+        )
+        target = main.get_by_test_id("shortcut-editor-row-toggleViewMode")
+        expect(target).to_be_visible()
+        expect(target).to_be_focused()
+        page.go_back()
+        expect(search).to_have_value("session")
+        expect(changed).to_be_checked()

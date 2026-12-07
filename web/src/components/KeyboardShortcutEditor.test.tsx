@@ -15,17 +15,19 @@ import {
   writeShortcutPreference,
 } from "@/lib/keyboardShortcutPreferences";
 import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
-import { useNavigate } from "@/lib/routing";
+import { useLocation, useNavigate } from "@/lib/routing";
 import { readTerminalKeyboardPreferences } from "@/lib/terminalKeyboardPreferences";
+import { SHORTCUT_CATEGORIES_ENTRY } from "@/pages/settings/search/catalog/shortcuts";
 import {
   initializeUserPreferencesSync,
   resetUserPreferencesSyncForTests,
 } from "@/lib/userPreferencesSync";
 
-let navigate: (to: string) => void = () => {};
+let navigate: ReturnType<typeof useNavigate> = () => {};
+let location: ReturnType<typeof useLocation>;
 function Navigator() {
-  const go = useNavigate();
-  navigate = (to) => void go(to);
+  navigate = useNavigate();
+  location = useLocation();
   return null;
 }
 
@@ -44,10 +46,10 @@ function renderEditor(initialEntry = "/settings/shortcuts") {
   );
 }
 
-function renderExpandedEditor() {
-  const view = renderEditor();
+function renderExpandedEditor(category = "general") {
+  const view = renderEditor(`/settings/shortcuts?tab=${category}`);
   view.container
-    .querySelectorAll<HTMLElement>("details:not([open]) > summary")
+    .querySelectorAll<HTMLElement>('[role="tabpanel"]:not([hidden]) details:not([open]) > summary')
     .forEach((summary) => fireEvent.click(summary));
   return view;
 }
@@ -68,6 +70,15 @@ describe("KeyboardShortcutEditor", () => {
   it("opens common groups by default, keeps specialized groups folded, and opens search matches", () => {
     const { container } = renderEditor();
     const groups = [...container.querySelectorAll("details")];
+    const tabList = screen.getByRole("tablist", { name: "Shortcut categories" });
+    expect(tabList.closest("[data-settings-item]")).toHaveTextContent(
+      SHORTCUT_CATEGORIES_ENTRY.label,
+    );
+    const tabs = within(tabList);
+    expect(tabs.getAllByRole("tab")).toHaveLength(6);
+    expect(tabs.getByRole("tab", { name: /^General \d+$/, selected: true })).toBeVisible();
+    expect(screen.getByRole("tabpanel")).toHaveTextContent("Start a new session");
+    expect(screen.getByTestId("shortcut-editor-row-pollSessions")).not.toBeVisible();
     expect(groups).toHaveLength(7);
     const openSummaries = groups
       .filter((group) => group.open)
@@ -90,11 +101,13 @@ describe("KeyboardShortcutEditor", () => {
       expect(summary?.className).not.toContain("min-h-8");
     });
     const search = screen.getByRole("searchbox", { name: "Search shortcuts" });
-    expect(search).toHaveAttribute("placeholder", "Search shortcuts by name or keys");
+    expect(search).toHaveAttribute("placeholder", "Name or keys");
     fireEvent.change(search, {
       target: { value: "poll sessions" },
     });
     const pollRow = screen.getByTestId("shortcut-editor-row-pollSessions");
+    expect(screen.getByRole("heading", { name: "All results" })).toBeVisible();
+    expect(screen.queryByRole("tablist", { name: "Shortcut categories" })).toBeNull();
     expect(pollRow.className).toContain("py-1.5");
     expect(pollRow.className).toContain("last:pb-0");
     expect(pollRow.firstElementChild?.className).not.toContain("min-h-9");
@@ -111,6 +124,54 @@ describe("KeyboardShortcutEditor", () => {
     expect(
       screen.queryByRole("switch", { name: "Scroll to the bottom when opening a session" }),
     ).toBeNull();
+  });
+
+  it("searches across categories, then returns to the selected tab when both filters are off", () => {
+    renderEditor("/settings/shortcuts?tab=chats");
+    const search = screen.getByRole("searchbox", { name: "Search shortcuts" });
+    fireEvent.change(search, { target: { value: "session" } });
+    expect(screen.getByTestId("shortcut-editor-row-newSession")).toBeVisible();
+    expect(screen.getByTestId("shortcut-editor-row-pollSessions")).toBeVisible();
+    fireEvent.click(screen.getByRole("switch", { name: "Changed only" }));
+    fireEvent.change(search, { target: { value: "" } });
+    expect(screen.getByRole("heading", { name: "All results" })).toBeVisible();
+    fireEvent.click(screen.getByRole("switch", { name: "Changed only" }));
+    expect(screen.getByRole("tab", { name: /^In chats \d+$/, selected: true })).toBeVisible();
+  });
+
+  it("clears both filters, opens and focuses a View shortcut, and restores filters on Back", async () => {
+    renderEditor("/settings/shortcuts?host=example-host&tab=chats");
+    const search = screen.getByRole("searchbox", { name: "Search shortcuts" });
+    const changed = screen.getByRole("switch", { name: "Changed only" });
+    fireEvent.change(search, { target: { value: "model" } });
+    fireEvent.click(changed);
+    const hash = "#shortcut.view.mode";
+    const path = `/settings/shortcuts?host=example-host&tab=chats${hash}`;
+    act(() => navigate(path));
+    expect(search).toHaveValue("");
+    expect(changed).not.toBeChecked();
+    expect(screen.getByRole("tab", { name: /^View \d+$/, selected: true })).toBeVisible();
+    const row = screen.getByTestId("shortcut-editor-row-toggleViewMode");
+    expect(row.closest("details")).toHaveAttribute("open");
+    expect(row).toContainElement(document.activeElement as HTMLElement);
+
+    act(() => navigate(-1));
+    expect(search).toHaveValue("model");
+    expect(changed).toBeChecked();
+    act(() => navigate(1));
+    expect(screen.getByRole("tab", { name: /^View \d+$/, selected: true })).toBeVisible();
+    expect(screen.getByTestId("shortcut-editor-row-toggleViewMode")).toContainElement(
+      document.activeElement as HTMLElement,
+    );
+
+    await userEvent.click(screen.getByRole("tab", { name: /^General \d+$/ }));
+    expect(location.search).toBe("?host=example-host&tab=general");
+    expect(location.hash).toBe("");
+    act(() => navigate(path));
+    expect(screen.getByRole("tab", { name: /^View \d+$/, selected: true })).toBeVisible();
+    expect(screen.getByTestId("shortcut-editor-row-toggleViewMode")).toContainElement(
+      document.activeElement as HTMLElement,
+    );
   });
 
   it("matches by name, group or typed chord, keeps IME Escape safe, and reveals Settings search targets", async () => {
@@ -156,7 +217,7 @@ describe("KeyboardShortcutEditor", () => {
 
   it("shows the physical line-start keys for the active terminal modifier map", () => {
     vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
-    renderEditor();
+    renderEditor("/settings/shortcuts?tab=menus");
     const summary = screen.getByText("Terminal", { selector: "summary" });
     fireEvent.click(summary);
     const terminal = within(summary.parentElement!);
@@ -201,7 +262,7 @@ describe("KeyboardShortcutEditor", () => {
     expect(pasteBox).toHaveValue("whenBlocked");
     unmount();
 
-    renderExpandedEditor();
+    renderExpandedEditor("menus");
     const reopened = screen.getByRole("combobox", { name: "Paste box" });
     expect(reopened).toHaveValue("always");
     fireEvent.change(screen.getByRole("combobox", { name: "Client platform" }), {
@@ -216,16 +277,18 @@ describe("KeyboardShortcutEditor", () => {
 
   it("sets a custom modifier map and records and restores a Windows-only terminal binding", () => {
     vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
-    renderEditor();
-    fireEvent.click(screen.getByText("Terminal", { selector: "summary" }));
-    const preset = screen.getByRole("combobox", { name: "Hardware modifier mapping" });
+    renderEditor("/settings/shortcuts?tab=menus");
+    const summary = screen.getByText("Terminal", { selector: "summary" });
+    fireEvent.click(summary);
+    const terminal = within(summary.parentElement!);
+    const preset = terminal.getByRole("combobox", { name: "Hardware modifier mapping" });
     expect(preset).toHaveValue("altAsCmd");
     fireEvent.change(preset, { target: { value: "custom" } });
-    fireEvent.change(screen.getByRole("combobox", { name: "Physical Alt / Option" }), {
+    fireEvent.change(terminal.getByRole("combobox", { name: "Physical Alt / Option" }), {
       target: { value: "ctrl" },
     });
     fireEvent.click(
-      screen.getByRole("button", { name: "Record Windows shortcut for Move to start of line" }),
+      terminal.getByRole("button", { name: "Record Windows shortcut for Move to start of line" }),
     );
     fireEvent.keyDown(window, { key: "@", code: "KeyQ", ctrlKey: true, altKey: true });
     expect(screen.getByRole("alert")).toHaveTextContent("AltGr");
@@ -239,21 +302,21 @@ describe("KeyboardShortcutEditor", () => {
         },
       },
     });
-    expect(screen.getByText("Press Alt+Shift+A")).toBeVisible();
+    expect(terminal.getByText("Press Alt+Shift+A")).toBeVisible();
     expect(readKeyboardShortcutPreferences().actions).toEqual({});
-    fireEvent.change(screen.getByRole("combobox", { name: "Client platform" }), {
+    fireEvent.change(terminal.getByRole("combobox", { name: "Client platform" }), {
       target: { value: "linux" },
     });
     expect(preset).toHaveValue("byName");
-    const restoreLinux = screen.getByRole("button", {
+    const restoreLinux = terminal.getByRole("button", {
       name: "Restore Linux shortcut for Move to start of line",
     });
     expect(restoreLinux).toBeDisabled();
-    fireEvent.change(screen.getByRole("combobox", { name: "Client platform" }), {
+    fireEvent.change(terminal.getByRole("combobox", { name: "Client platform" }), {
       target: { value: "windows" },
     });
     fireEvent.click(
-      screen.getByRole("button", { name: "Restore Windows shortcut for Move to start of line" }),
+      terminal.getByRole("button", { name: "Restore Windows shortcut for Move to start of line" }),
     );
     expect(readTerminalKeyboardPreferences().bindings?.lineStart?.platformOverrides).toEqual({});
   });
@@ -293,7 +356,7 @@ describe("KeyboardShortcutEditor", () => {
       fetcher,
       "alice",
     );
-    renderEditor();
+    renderEditor("/settings/shortcuts?tab=menus");
     fireEvent.click(screen.getByText("Terminal", { selector: "summary" }));
     fireEvent.click(
       screen.getByRole("button", { name: /Record .* shortcut for Move to start of line/ }),
@@ -358,7 +421,7 @@ describe("KeyboardShortcutEditor", () => {
   });
 
   it("lists the question-card group and records its actions", () => {
-    renderExpandedEditor();
+    renderExpandedEditor("menus");
 
     expect(actionRow("Focus question card")).toBeTruthy();
     expect(within(actionRow("Previous option")).getByText("↑")).toBeTruthy();
@@ -375,7 +438,7 @@ describe("KeyboardShortcutEditor", () => {
   });
 
   it("rejects a card chord already used by another card action", () => {
-    renderExpandedEditor();
+    renderExpandedEditor("menus");
 
     fireEvent.click(screen.getByRole("button", { name: "Record common shortcut for Next option" }));
     fireEvent.keyDown(window, { key: "ArrowUp", code: "ArrowUp" });
@@ -457,7 +520,7 @@ describe("KeyboardShortcutEditor", () => {
 
   it("shows the legacy composer preference as the effective reset target", () => {
     localStorage.setItem(COMPOSER_SEND_SHORTCUT_STORAGE_KEY, "true");
-    renderExpandedEditor();
+    renderExpandedEditor("chats");
 
     const row = actionRow("Send message");
     expect(within(row).getByText("Ctrl")).toBeTruthy();
@@ -465,7 +528,7 @@ describe("KeyboardShortcutEditor", () => {
   });
 
   it("rejects global chords that would collide with composer actions", () => {
-    renderExpandedEditor();
+    renderExpandedEditor("navigation");
 
     fireEvent.click(
       screen.getByRole("button", { name: "Record common shortcut for Archive current session" }),
@@ -476,7 +539,7 @@ describe("KeyboardShortcutEditor", () => {
   });
 
   it("rejects a non-number pinned-session recording and clears recording mode", () => {
-    renderExpandedEditor();
+    renderExpandedEditor("navigation");
 
     fireEvent.click(
       screen.getByRole("button", {
@@ -491,7 +554,7 @@ describe("KeyboardShortcutEditor", () => {
   });
 
   it("renders Not set and the note for an action with no default binding", () => {
-    renderExpandedEditor();
+    renderExpandedEditor("view");
 
     const row = actionRow("Select workspace tab 1");
     expect(within(row).getByText("Not set")).toBeTruthy();
@@ -499,7 +562,7 @@ describe("KeyboardShortcutEditor", () => {
   });
 
   it("renders the secondary description on the Poll sessions row", () => {
-    renderExpandedEditor();
+    renderExpandedEditor("navigation");
 
     const row = actionRow("Poll sessions");
     expect(
@@ -508,7 +571,7 @@ describe("KeyboardShortcutEditor", () => {
   });
 
   it("refuses a Shift chord for the recent-sessions switcher", () => {
-    renderExpandedEditor();
+    renderExpandedEditor("navigation");
 
     fireEvent.click(
       screen.getByRole("button", { name: "Record common shortcut for Switch recent sessions" }),
@@ -523,7 +586,7 @@ describe("KeyboardShortcutEditor", () => {
   });
 
   it("refuses a modifier-less chord for the recent-sessions switcher", () => {
-    renderExpandedEditor();
+    renderExpandedEditor("navigation");
 
     fireEvent.click(
       screen.getByRole("button", { name: "Record common shortcut for Switch recent sessions" }),
@@ -557,7 +620,7 @@ describe("KeyboardShortcutEditor", () => {
   });
 
   it("re-opens a group folded during search when the query is refined, and keeps Terminal open after a filter round-trip", () => {
-    renderEditor();
+    renderEditor("/settings/shortcuts?tab=menus");
     const search = screen.getByRole("searchbox", { name: "Search shortcuts" });
     const summaryFor = (text: string) =>
       screen.getByText(text, { selector: "summary" }).closest("details") as HTMLDetailsElement;
