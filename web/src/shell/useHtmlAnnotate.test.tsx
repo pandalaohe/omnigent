@@ -1225,6 +1225,65 @@ describe("useHtmlAnnotate save and send", () => {
   });
 });
 
+describe("useHtmlAnnotate stacked callback", () => {
+  async function pickInMode(initial: Partial<UseHtmlAnnotateArgs> = {}) {
+    const onAnnotationStacked = vi.fn();
+    const view = setup({ onAnnotationStacked, ...initial });
+    await loadFrame(view.frame);
+    await sendFromFrame(view.frame, { type: "annotate:ready" });
+    await enterMode(view.frame, view.result.current.toggle);
+    await sendFromFrame(view.frame, pickedMessage());
+    return { ...view, onAnnotationStacked };
+  }
+
+  it("calls onAnnotationStacked once after a successful stack save", async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse(makeElementComment("c-new", PATH, 300)));
+    const { result, onAnnotationStacked } = await pickInMode();
+    await submitPick(result, "stack me", "stack");
+    await waitFor(() => expect(onAnnotationStacked).toHaveBeenCalledTimes(1));
+  });
+
+  it("does not call it for a send or a failed save", async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse(makeElementComment("c-new", PATH, 300)));
+    const sent = await pickInMode();
+    await submitPick(sent.result, "send me", "send");
+    await waitFor(() => expect(mocks.sender.mutateAsync).toHaveBeenCalledTimes(1));
+    expect(sent.onAnnotationStacked).not.toHaveBeenCalled();
+    sent.unmount();
+
+    fetchMock.mockRejectedValueOnce(new Error("offline"));
+    const failed = await pickInMode();
+    await submitPick(failed.result, "stack me", "stack");
+    await waitFor(() => expect(toastMock).toHaveBeenCalledWith("Couldn't save annotation"));
+    expect(failed.onAnnotationStacked).not.toHaveBeenCalled();
+  });
+
+  it("does not call it when the view moved to another path before the save landed", async () => {
+    const pendingSave = deferred<Response>();
+    fetchMock.mockReturnValueOnce(pendingSave.promise);
+    const { frame, result, rerender, onAnnotationStacked } = await pickInMode();
+    await submitPick(result, "stack me", "stack");
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+
+    await act(async () => {
+      rerender({
+        iframe: frame.iframe,
+        nonce: NONCE,
+        path: "reports/other.html",
+        sessionId: "conv_1",
+        comments: [],
+        onSelectComment: vi.fn(),
+        onAnnotationStacked,
+      });
+    });
+    await act(async () => {
+      pendingSave.resolve(mockResponse(makeElementComment("c-new", PATH, 300)));
+      await flush();
+    });
+    expect(onAnnotationStacked).not.toHaveBeenCalled();
+  });
+});
+
 describe("useHtmlAnnotate screenshot upload", () => {
   it("uploads a valid screenshot and stores its file id in the anchor", async () => {
     mocks.uploadFile.mockResolvedValue({

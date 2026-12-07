@@ -664,6 +664,8 @@ export interface CodeViewerProps {
   onAnnotationOrphansChange?: (ids: ReadonlySet<string>) => void;
   /** Lifts the HTML preview's annotate toggle for the panel toolbar. */
   onAnnotateControlChange?: (control: AnnotateControl | null) => void;
+  /** Called after a preview annotation is stacked while the preview still shows it. */
+  onAnnotationStacked?: () => void;
   /**
    * Remounts the HTML preview when bumped, so it mints a fresh artifact link
    * (e.g. after the user revokes links).
@@ -707,6 +709,7 @@ export function CodeViewer({
   onFrameChange,
   onAnnotationOrphansChange,
   onAnnotateControlChange,
+  onAnnotationStacked,
   previewKey,
   attachToAgent = false,
   onContentFitWidth,
@@ -1425,6 +1428,7 @@ export function CodeViewer({
         onFrameChange={onFrameChange}
         onAnnotationOrphansChange={onAnnotationOrphansChange}
         onAnnotateControlChange={onAnnotateControlChange}
+        onAnnotationStacked={onAnnotationStacked}
         onContentFitWidth={onContentFitWidth}
       />
     );

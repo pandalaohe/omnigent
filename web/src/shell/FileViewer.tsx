@@ -785,6 +785,11 @@ function FileViewerBody({
   const updateComment = useUpdateComment(conversationId);
   const deleteComment = useDeleteComment(conversationId);
   const commentsInitializedRef = useRef(false);
+  // A stacked annotation opens the comments list so the user sees the pile.
+  const handleAnnotationStacked = useCallback(() => {
+    commentsInitializedRef.current = true;
+    if (!commentsOpenRef.current) changeCommentsOpen(true);
+  }, [changeCommentsOpen]);
   const linkedCommentAppliedRef = useRef(false);
   // Last (path, viewMode) the mode-change effect saw, so it can tell an explicit
   // mode switch from a mode that only changed because the viewed file did.
@@ -2718,6 +2723,7 @@ function FileViewerBody({
                 onFrameChange={setFrame}
                 onAnnotationOrphansChange={setOrphanIds}
                 onAnnotateControlChange={setAnnotateControl}
+                onAnnotationStacked={handleAnnotationStacked}
                 onContentFitWidth={onContentFitWidth}
                 previewKey={previewKey}
                 attachToAgent={attachToAgent}
