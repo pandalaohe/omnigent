@@ -398,8 +398,25 @@ class UsageHoursStore:
                 ):
                     outcome.held.append(EntryOutcome(**entry_key, reason="lower_reread"))
                     continue
+            hour_key = {
+                "workspace_id": current_workspace_id(),
+                "owner_id": owner,
+                "account_id": account_id,
+                "hour_utc": hours_of(row.hour),
+                "model": row.model,
+                "host_id": row.host,
+                "basis": row.cost_basis,
+                "priced": int(row.cost_usd is not None),
+            }
+            # SQL equality can ignore differences in key spelling on MySQL.
+            replacement = None
             for old in previous:
-                session.delete(old)
+                if not row.removed and all(
+                    getattr(old, field) == value for field, value in hour_key.items()
+                ):
+                    replacement = old
+                else:
+                    session.delete(old)
             session.execute(
                 delete(SqlUsageHourAgent).where(
                     SqlUsageHourAgent.workspace_id == current_workspace_id(),
@@ -413,35 +430,30 @@ class UsageHoursStore:
                     else SqlUsageHourAgent.basis != "billed",
                 )
             )
-            # A replacement may have the same primary key as the old row.
             session.flush()
             outcome.applied += 1
             if row.removed:
                 continue
-            session.add(
-                SqlUsageHour(
-                    workspace_id=current_workspace_id(),
-                    owner_id=owner,
-                    account_id=account_id,
-                    hour_utc=hours_of(row.hour),
-                    model=row.model,
-                    host_id=row.host,
-                    basis=row.cost_basis,
-                    priced=int(row.cost_usd is not None),
-                    input_tokens=row.uncached_input_tokens,
-                    cached_tokens=row.cache_read_input_tokens,
-                    cache_write_tokens=row.cache_creation_input_tokens,
-                    output_tokens=row.output_tokens,
-                    total_tokens=row.total(),
-                    reasoning_tokens=row.reasoning_tokens,
-                    coverage=row.coverage,
-                    requests=row.requests,
-                    failed=row.failed,
-                    reasons=json.dumps(row.reasons, sort_keys=True) if row.reasons else None,
-                    cost_usd=float(row.cost_usd or 0),
-                    updated_at=now,
-                )
-            )
+            hour_values = {
+                "input_tokens": row.uncached_input_tokens,
+                "cached_tokens": row.cache_read_input_tokens,
+                "cache_write_tokens": row.cache_creation_input_tokens,
+                "output_tokens": row.output_tokens,
+                "total_tokens": row.total(),
+                "reasoning_tokens": row.reasoning_tokens,
+                "coverage": row.coverage,
+                "price_ref": None,
+                "requests": row.requests,
+                "failed": row.failed,
+                "reasons": json.dumps(row.reasons, sort_keys=True) if row.reasons else None,
+                "cost_usd": float(row.cost_usd or 0),
+                "updated_at": now,
+            }
+            if replacement is None:
+                session.add(SqlUsageHour(**hour_key, **hour_values))
+            else:
+                for field, value in hour_values.items():
+                    setattr(replacement, field, value)
             if row.agents:
                 parts = [part_values(part) for part in row.agents]
                 if not valid_parts(part_values(row), parts):
@@ -450,16 +462,9 @@ class UsageHoursStore:
                     for part, values in zip(row.agents, parts, strict=True):
                         session.add(
                             SqlUsageHourAgent(
-                                workspace_id=current_workspace_id(),
-                                owner_id=owner,
-                                account_id=account_id,
-                                hour_utc=hours_of(row.hour),
-                                model=row.model,
-                                host_id=row.host,
-                                basis=row.cost_basis,
-                                priced=int(row.cost_usd is not None),
                                 agent=part.agent,
                                 updated_at=now,
+                                **hour_key,
                                 **values,
                             )
                         )
