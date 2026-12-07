@@ -420,6 +420,7 @@ export interface ServerInfo {
   usage_board_enabled?: boolean;
   task_board_enabled?: boolean;
   task_board_native_attention_enabled?: boolean;
+  attention_hub_enabled?: boolean;
   /** Latest sessionless automation failures can be listed for Inbox. */
   scheduled_task_inbox?: boolean;
   /**
@@ -892,6 +893,7 @@ async function fetchServerInfo(): Promise<ServerInfo | null> {
       usage_board_enabled: data.usage_board_enabled === true,
       task_board_enabled: data.task_board_enabled === true,
       task_board_native_attention_enabled: data.task_board_native_attention_enabled === true,
+      attention_hub_enabled: data.attention_hub_enabled === true,
       session_mute: data.session_mute === true,
       project_mute: data.project_mute === true,
       scheduled_task_session_modes: data.scheduled_task_session_modes === true,
@@ -1052,8 +1054,16 @@ export function taskBoardAvailable(info: ServerInfo | "loading"): boolean {
   return info !== "loading" && info.task_board_enabled === true;
 }
 
-export function taskBoardNativeAttentionAvailable(info: ServerInfo | "loading"): boolean {
-  return info !== "loading" && info.task_board_native_attention_enabled === true;
+export function taskBoardNativeAttentionAvailable(
+  info: ServerInfo | "loading" | undefined,
+): boolean {
+  return (
+    typeof info === "object" && info !== null && info.task_board_native_attention_enabled === true
+  );
+}
+
+export function attentionHubAvailable(info: ServerInfo | "loading" | undefined): boolean {
+  return typeof info === "object" && info !== null && info.attention_hub_enabled === true;
 }
 
 /** Why Share controls are disabled while the server turns sharing off. */

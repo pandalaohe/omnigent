@@ -30,6 +30,8 @@ import {
 } from "./TaskBoardActivityParts";
 import { BoardAgentLogo, BoardIdentityMark } from "./BoardIdentityMark";
 import { TaskBoardDetail, taskTitle } from "./TaskBoardDetail";
+import { taskRef, type AttentionRowRecord } from "./taskAttentionApi";
+import { HistoryUntickedBadge } from "./TaskAttentionGlyphs";
 import { t, formatDate } from "./taskBoardText";
 import { boardExitProps } from "@/lib/boardFrame";
 import { Link } from "@/lib/routing";
@@ -187,6 +189,7 @@ export function TaskBoardHistory({
   detailSelection,
   now,
   sourceLabels,
+  attentionByRef,
 }: {
   tasks: BoardTask[];
   sessions: BoardSession[];
@@ -196,6 +199,7 @@ export function TaskBoardHistory({
   detailSelection?: HistoryDetailSelection;
   now: number;
   sourceLabels?: Record<string, string>;
+  attentionByRef?: Map<string, AttentionRowRecord>;
 }) {
   const names = {
     ...Object.fromEntries(
@@ -833,6 +837,11 @@ export function TaskBoardHistory({
                                       />
                                       <span className="h-ttl">
                                         <b>{c.task.title || taskTitle(c.task)}</b>
+                                        {attentionByRef && (
+                                          <HistoryUntickedBadge
+                                            attention={attentionByRef.get(taskRef(c.task))}
+                                          />
+                                        )}
                                         <small>
                                           {" · "}
                                           {t("g6.outcome." + (c.outcome || "unknown"))}

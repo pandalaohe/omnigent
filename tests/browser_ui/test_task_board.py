@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 import pytest
 from playwright.sync_api import Page, Request, expect
 
+from tests.browser_ui._layout_helpers import assert_layout
 from tests.browser_ui._task_board_scroll import scroll_to_history_row, wait_for_history_list
 from tests.browser_ui.conftest import BrowserContract
 from tests.browser_ui.test_sessions_appearance import appearance_features as appearance_features
@@ -992,4 +993,258 @@ def test_task_board_history_source_names_and_scroll(
             flush=True,
         )
         page.screenshot(path=str(output / f"history-source-scroll-{width}-{theme}.png"))
+    assert not errors
+
+
+@pytest.mark.parametrize(("width", "height"), [(1280, 800), (390, 844)])
+def test_task_board_attention_ui_layout(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    now = datetime(2026, 12, 7, 10, tzinfo=UTC)
+    now_sec = int(now.timestamp())
+    page.clock.set_fixed_time(now)
+    browser_contract.json(
+        "/v1/info",
+        {
+            "single_user": True,
+            "accounts_enabled": False,
+            "features": {},
+            "task_board_enabled": True,
+            "task_board_native_attention_enabled": True,
+            "attention_hub_enabled": True,
+        },
+    )
+    preferences = {
+        "user_id": "local",
+        "is_admin": True,
+        "preferences": {
+            "version": 1,
+            "settings": {
+                "session_navigation": {"showTaskBoard": True},
+                "task_board": {"defaultView": "routes", "refresh": 0},
+            },
+        },
+    }
+    browser_contract.json("/v1/me", preferences)
+    browser_contract.json("/v1/me/preferences", preferences)
+    browser_contract.json(
+        "/v1/agents/with-sessions", {"agent_ids": [], "template_by_agent_id": {}}
+    )
+    browser_contract.json(
+        "/v1/me/preferences/keep_warm/convert", {"layers": {}, "already": True}, method="POST"
+    )
+    browser_contract.json(
+        "/v1/system/settings",
+        {"health_check": {"project_id": None, "host_id": None, "prompt": None}},
+    )
+    browser_contract.json("/v1/system/status", {"hosts": [], "findings": [], "level": "ok"})
+    browser_contract.json("/v1/me/usage", {"accounts": []})
+    browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
+    browser_contract.json(
+        "/v1/sessions/projects",
+        {"projects": [{"id": "proj-core", "name": "Example Core"}]},
+    )
+    browser_contract.json(
+        "/v1/sessions",
+        {
+            "data": [
+                {
+                    "id": "sess-worker",
+                    "title": "Worker session",
+                    "status": "idle",
+                    "project_id": "proj-core",
+                    "host_id": "workstation",
+                    "updated_at": now_sec - 60,
+                }
+            ],
+            "has_more": False,
+            "last_id": None,
+            "first_id": None,
+        },
+    )
+    browser_contract.json(
+        "/v1/sessions/sess-worker",
+        {
+            "id": "sess-worker",
+            "title": "Worker session",
+            "status": "idle",
+            "project_id": "proj-core",
+            "host_id": "workstation",
+            "updated_at": now_sec - 60,
+            "pending_elicitations": [],
+        },
+    )
+    browser_contract.json(
+        "/v1/me/tasks/sources",
+        {
+            "sources": [
+                {
+                    "id": "native",
+                    "name": "Omnigent",
+                    "source": None,
+                    "created": now.isoformat(),
+                    "last_write": now.isoformat(),
+                    "counts": {"open": 1, "closed": 0, "gone": 0},
+                    "issues": [],
+                }
+            ]
+        },
+    )
+    native_task = {
+        "uid": "n-ui-1",
+        "title": "Verify attention side panel layout",
+        "progress": "in-process",
+        "created": (now - timedelta(hours=30)).isoformat(),
+        "updated": (now - timedelta(hours=1)).isoformat(),
+        "omnigent.ai:source": "native",
+        "omnigent.ai:group": {"id": "proj-core", "name": "Example Core"},
+        "omnigent.ai:owner": "session:sess-worker",
+        "omnigent.ai:workedBy": [
+            {"session": "sess-worker", "from": (now - timedelta(hours=30)).isoformat()}
+        ],
+    }
+    browser_contract.json("/v1/me/tasks", {"entries": [native_task], "updated": now.isoformat()})
+    browser_contract.json("/v1/me/tasks/item", native_task)
+    browser_contract.json("/v1/me/tasks/history", {"entries": []})
+    browser_contract.json("/v1/me/tasks/closed-counts", {"days": []})
+    attention_row = {
+        "ref": "native/n-ui-1",
+        "star": 1,
+        "star_actor": "user:local",
+        "star_at": now_sec - 3600,
+        "watch": True,
+        "watch_reason": "manual",
+        "expected_by": now_sec - 3600,
+        "effective_expected_by": now_sec - 3600,
+        "snooze_until": None,
+        "snooze_on_activity": False,
+        "pinned_note": "Check zero horizontal overflow on desktop and phone.",
+        "pinned_actor": "user:local",
+        "checklist": [
+            {
+                "id": "ck-1",
+                "text": "Desktop layout verified",
+                "done": True,
+                "actor": "session:sess-worker",
+                "at": now_sec - 1800,
+                "evidence": "contract ok",
+            },
+            {
+                "id": "ck-2",
+                "text": "Phone layout verified",
+                "done": False,
+                "actor": "user:local",
+                "at": now_sec - 900,
+                "evidence": None,
+            },
+        ],
+        "updated_at": now_sec - 900,
+        "item": native_task,
+        "session": None,
+        "gone": False,
+        "starred": True,
+        "watched": True,
+        "overdue": True,
+        "waiting_on_me": False,
+        "stalled": False,
+        "stuck": False,
+        "closed_unticked": False,
+        "events": [
+            {
+                "id": "ev-1",
+                "time": now_sec - 3600,
+                "actor": "user:local",
+                "kind": "star",
+                "payload": {"star": 1},
+            }
+        ],
+    }
+    browser_contract.json("/v1/me/tasks/attention", {"items": [attention_row]})
+    browser_contract.json("/v1/me/tasks/attention/item", attention_row)
+    browser_contract.json(
+        "/v1/me/attention/settings",
+        {
+            "personal": {
+                "timezone": "UTC",
+                "auto_watch": {"created": True, "dispatched": True, "replied": True},
+                "window_minutes": 30,
+                "wake_cap_hour": 2,
+                "wake_cap_day": 20,
+                "quiet_hours": {"enabled": False, "start": "22:00", "end": "08:00"},
+                "digests": [],
+            },
+            "project": {
+                "coordinator_session_id": "sess-worker",
+                "expected_default_hours": 24,
+                "stall_after_minutes": 120,
+                "max_nudges": 2,
+                "close_gate": "remind",
+                "done_unticked_nudge": True,
+            },
+        },
+    )
+    browser_contract.json(
+        "/v1/me/schedule",
+        {
+            "target": None,
+            "reminders": [
+                {
+                    "id": "rem-1",
+                    "target": "session:sess-worker",
+                    "ref": "native/n-ui-1",
+                    "text": "Follow up on phone layout check",
+                    "when": {"every_minutes": 60},
+                    "condition_kind": None,
+                    "condition_ref": None,
+                    "next_due_at": now_sec + 1800,
+                    "active": True,
+                    "created_actor": "user:local",
+                    "created_at": now_sec - 600,
+                }
+            ],
+            "deliveries": [],
+            "items": [
+                {
+                    "id": "rem-1",
+                    "origin": "reminder",
+                    "kind": "reminder",
+                    "target": "session:sess-worker",
+                    "ref": "native/n-ui-1",
+                    "text": "Follow up on phone layout check",
+                    "next_fire_at": now_sec + 1800,
+                    "state": "active",
+                    "can_merge": True,
+                }
+            ],
+            "excluded_sources": ["flows"],
+            "notes": "",
+        },
+    )
+    errors: list[str] = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.set_viewport_size({"width": width, "height": height})
+    page.goto(appearance_url + "/frame/task-board")
+
+    band = page.get_by_role("region", name="Status", exact=True)
+    expect(band.get_by_text("+1 watched stalled or overdue")).to_be_visible()
+    assert_layout(band, f"task-board-attention-band-{width}", Path(output_path))
+
+    if width < 640:
+        page.get_by_role("button", name="Board filters").click()
+    expect(page.get_by_role("button", name=re.compile("^Watching"))).to_be_visible()
+    expect(page.get_by_placeholder("Quick add task, press Enter to create")).to_be_visible()
+    page.get_by_role("button", name="Verify attention side panel layout").first.click()
+
+    side = page.get_by_role("complementary", name="Selected item details")
+    detail = side.get_by_role("region", name="Details: Verify attention side panel layout")
+    expect(
+        detail.get_by_text("Check zero horizontal overflow on desktop and phone.")
+    ).to_be_visible()
+    expect(detail.get_by_text("contract ok")).to_be_visible()
+    assert_layout(detail, f"task-board-attention-detail-{width}", Path(output_path))
     assert not errors

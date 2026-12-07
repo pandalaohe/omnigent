@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ChevronRightIcon } from "lucide-react";
+import { CheckIcon, ChevronRightIcon } from "lucide-react";
 import { useProjects } from "@/hooks/useConversations";
 import type { SystemStatusView } from "@/hooks/useSystemStatus";
 import { Link } from "@/lib/routing";
@@ -11,6 +11,8 @@ import { taskIdentity } from "./taskBoardData";
 import type { AttentionRow } from "./boardAttentionData";
 import { BOARD_SIDE_PANEL_ID, type useBoardSidePanel } from "./SidePanel";
 import { BoardStateGlyph, hostLabel, Tag } from "./boardTags";
+import { ageChipState, taskStartMs } from "./taskAttentionApi";
+import { TaskAgeChip } from "./TaskAttentionGlyphs";
 import { taskTitle } from "./TaskBoardDetail";
 import { useBoardPreferences } from "./taskBoardPreferences";
 import { t } from "./taskBoardText";
@@ -22,10 +24,12 @@ export function TaskBoardAttention({
   rows,
   sidePanel,
   orderable = false,
+  clearedCount,
 }: {
   rows: AttentionRow[];
   sidePanel: ReturnType<typeof useBoardSidePanel>;
   orderable?: boolean;
+  clearedCount?: number;
 }) {
   const [order, setOrder] = useState<AttentionOrder>("byGroup");
   const [{ hostAliases, maxUnits }] = useBoardPreferences();
@@ -112,6 +116,24 @@ export function TaskBoardAttention({
                       {row.from && (
                         <Tag kind="from" text={t("tag.provenanceYou", { from: row.from })} />
                       )}
+                      {row.watchedKind && (
+                        <span
+                          className={`tb-tier-badge ${row.watchedKind === "overdue" ? "overdue" : "stall"}`}
+                        >
+                          {t(`attn.tier.${row.watchedKind}`)}
+                        </span>
+                      )}
+                      {row.watchedKind &&
+                        row.task &&
+                        (() => {
+                          const age = ageChipState(
+                            taskStartMs(row.task),
+                            row.effectiveExpectedBy ?? null,
+                          );
+                          return age ? (
+                            <TaskAgeChip info={age} expectedBySec={row.effectiveExpectedBy} />
+                          ) : null;
+                        })()}
                     </span>
                   </span>
                   {minutes !== undefined && (
@@ -174,6 +196,12 @@ export function TaskBoardAttention({
             })}
           </ul>
         </FixedPane>
+      )}
+      {orderable && clearedCount != null && clearedCount > 0 && (
+        <p className="tb-cleared-summary">
+          <CheckIcon size={13} aria-hidden="true" />
+          {t("attn.band.cleared", { count: clearedCount })}
+        </p>
       )}
     </>
   );

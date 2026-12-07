@@ -20,6 +20,7 @@ import {
   seedOrchestrationDraft,
   type ProjectOrchestrationDraft,
 } from "@/components/ProjectOrchestrationView";
+import { ProjectAttentionSettingsSection } from "@/pages/taskBoard/TaskAttentionSettings";
 import { PickerShell } from "@/components/PickerShell";
 import { SelectionList, type PickerItem } from "@/components/SelectionList";
 import { resolveMulti, summarizeMulti, type MultiValue } from "@/lib/multiSelection";
@@ -2888,11 +2889,14 @@ export function ProjectSettingsDialog({
 
           {!isRealProject && worktreeFields}
           {isRealProject && !isLoading && !loadFailed && (
-            <ProjectOrchestrationView
-              value={orchestrationDraft}
-              onChange={setOrchestrationDraft}
-              disabled={isLoading || saving}
-            />
+            <>
+              <ProjectOrchestrationView
+                value={orchestrationDraft}
+                onChange={setOrchestrationDraft}
+                disabled={isLoading || saving}
+              />
+              {projectId && <ProjectAttentionSettingsSection projectId={projectId} />}
+            </>
           )}
         </form>
         {projectId !== null && (

@@ -18,6 +18,7 @@ import { formatDate, t } from "./taskBoardText";
 import { BoardIdentityMark, BoardProjectBullet } from "./BoardIdentityMark";
 import { quotaAccounts } from "./TaskBoardQuota";
 import { hostLabel } from "./boardTags";
+import { PersonalAttentionSettingsSection } from "./TaskAttentionSettings";
 
 type Update = (change: BoardPreferenceChange) => boolean | void;
 const EMPTY_HOSTS: SystemStatusHost[] = [];
@@ -302,6 +303,7 @@ export function TaskBoardDisplaySettings({
             />
           </Row>
         </section>
+        <PersonalAttentionSettingsSection />
         <section>
           <h2>{t("band.quota")}</h2>
           <Row label={t("display.pins")} hint={t("display.pinsHint")}>

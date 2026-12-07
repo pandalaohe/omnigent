@@ -2,7 +2,7 @@ import { Segmented } from "@/components/ui/segmented";
 import { boardAttention } from "./boardAttentionData";
 import { TaskBoardAttention } from "./TaskBoardAttention";
 import { boardExitProps } from "@/lib/boardFrame";
-import { useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIcon,
   CircleAlertIcon,
@@ -51,6 +51,14 @@ import { TaskBoardActivity } from "./TaskBoardActivity";
 import { useBoardFilters } from "./BoardFilterBar";
 import { SidePanel, useBoardSidePanel } from "./SidePanel";
 import { BoardLegend } from "./boardTags";
+import {
+  publishTaskBoardWaitingCount,
+  useAttentionList,
+  useUnifiedSchedule,
+  type AttentionRowRecord,
+} from "./taskAttentionApi";
+
+const EMPTY_ATTENTION_ITEMS: AttentionRowRecord[] = [];
 
 function ReadFailure({ label, retry }: { label: string; retry: () => void }) {
   return (
@@ -111,17 +119,36 @@ function TaskBoardContent({
   const silentSessions = useBoardSilentSessions(sessions);
   const silentIds = new Set(silentSessions.map((session) => session.id));
   const prompts = useBoardPromptSessions(sessions);
+  const attentionList = useAttentionList();
+  const hubSchedule = useUnifiedSchedule();
+  const attentionItems = attentionList.data?.items ?? EMPTY_ATTENTION_ITEMS;
+  const attentionByRef = useMemo(
+    () => new Map<string, AttentionRowRecord>(attentionItems.map((row) => [row.ref, row])),
+    [attentionItems],
+  );
+  const reminderCountsByRef = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const rem of hubSchedule.data?.reminders ?? []) {
+      if (rem.active && rem.ref) counts.set(rem.ref, (counts.get(rem.ref) ?? 0) + 1);
+    }
+    return counts;
+  }, [hubSchedule.data?.reminders]);
   const attention = boardAttention(
     tasks,
     prompts.sessions,
     silentIds,
     undefined,
     preferences.replyTier,
+    attentionItems,
   );
   const waiting = attention.waiting.filter(
       (row) => !row.placeholder && row.state !== "forReview",
     ).length,
     exceptions = attention.anomalies.length;
+  useEffect(() => {
+    publishTaskBoardWaitingCount(waiting);
+    return () => publishTaskBoardWaitingCount(null);
+  }, [waiting]);
   const running = attention.running;
   const selectedRows =
     panel === "waiting"
@@ -249,6 +276,11 @@ function TaskBoardContent({
                     })}
                   </strong>
                   <small title={preview}>{preview}</small>
+                  {id === "waiting" && attention.watchedCount > 0 && (
+                    <small className="tb-watched-sub">
+                      {t("attn.band.watchedSummary", { count: attention.watchedCount })}
+                    </small>
+                  )}
                 </button>
               );
             })}
@@ -306,6 +338,7 @@ function TaskBoardContent({
             rows={selectedRows}
             sidePanel={sidePanel}
             orderable={panel === "waiting"}
+            clearedCount={panel === "waiting" ? attention.clearedSinceYesterday : undefined}
           />
         </section>
       )}
@@ -351,6 +384,7 @@ function TaskBoardContent({
             tasks={tasks}
             sessions={sessions}
             onSelect={select}
+            attentionByRef={attentionByRef}
           />
         ) : null,
       )}
@@ -402,6 +436,9 @@ function TaskBoardContent({
             onFocus={(focus) => updatePreferences({ focus })}
             onSelect={select}
             scheduled={schedule.data?.scheduled_tasks ?? []}
+            attentionByRef={attentionByRef}
+            reminderCountsByRef={reminderCountsByRef}
+            silentIds={silentIds}
           />
         ))}
       {preferences.view === "routes" &&
