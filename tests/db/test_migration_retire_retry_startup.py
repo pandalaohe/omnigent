@@ -119,10 +119,10 @@ def test_migration_resumes_after_partial_runs(tmp_path: Path) -> None:
         clear_engine_cache()
 
 
-def _downgrade_as_mysql(
-    uri: str, engine: sa.Engine, destination: str, monkeypatch: pytest.MonkeyPatch
+def _downgrade_as(
+    dialect: str, uri: str, engine: sa.Engine, destination: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Run a85's downgrade under a MySQL-named dialect; the DDL itself stays SQLite's."""
+    """Run a85's downgrade under another dialect's name; the DDL itself stays SQLite's."""
     script = ScriptDirectory.from_config(_build_alembic_config(uri))
     # a82's shared preflight has its own MySQL-only checks; isolate a85's own.
     monkeypatch.setattr(_MIGRATION, "preflight_mysql_deep_downgrade", lambda: None)
@@ -131,20 +131,22 @@ def _downgrade_as_mysql(
             conn,
             opts={"script": script, "starting_heads": (_TARGET,), "destination_rev": destination},
         )
-        monkeypatch.setattr(context.dialect, "name", "mysql")
+        monkeypatch.setattr(context.dialect, "name", dialect)
         with Operations.context(context):
             _MIGRATION.downgrade()
 
 
+@pytest.mark.parametrize("dialect", ["mysql", "cockroachdb"])
 @pytest.mark.parametrize("table", sorted(_RECEIPT_ROWS))
 @pytest.mark.parametrize(
     ("destination", "refused"),
     [(_BEFORE_JOURNAL, True), (_JOURNAL, False)],
     ids=["through-journal", "stops-above-journal"],
 )
-def test_mysql_downgrade_refuses_retained_receipts_before_any_ddl(
+def test_downgrade_refuses_retained_receipts_before_any_ddl(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    dialect: str,
     table: str,
     destination: str,
     refused: bool,
@@ -158,24 +160,25 @@ def test_mysql_downgrade_refuses_retained_receipts_before_any_ddl(
 
         if refused:
             with pytest.raises(RuntimeError, match="Retry journal contains receipts"):
-                _downgrade_as_mysql(uri, engine, destination, monkeypatch)
+                _downgrade_as(dialect, uri, engine, destination, monkeypatch)
             assert not _RETIRED & set(sa.inspect(engine).get_table_names())
         else:
-            _downgrade_as_mysql(uri, engine, destination, monkeypatch)
+            _downgrade_as(dialect, uri, engine, destination, monkeypatch)
             _assert_restored(engine)
     finally:
         engine.dispose()
         clear_engine_cache()
 
 
-def test_mysql_downgrade_through_journal_proceeds_without_receipts(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("dialect", ["mysql", "cockroachdb"])
+def test_downgrade_through_journal_proceeds_without_receipts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dialect: str
 ) -> None:
     uri = f"sqlite:///{tmp_path / 'retire-mysql-empty.db'}"
     engine = sa.create_engine(uri)
     try:
         _migrate(uri, engine, _TARGET)
-        _downgrade_as_mysql(uri, engine, _BEFORE_JOURNAL, monkeypatch)
+        _downgrade_as(dialect, uri, engine, _BEFORE_JOURNAL, monkeypatch)
         _assert_restored(engine)
     finally:
         engine.dispose()

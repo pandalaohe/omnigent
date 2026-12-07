@@ -86,6 +86,9 @@ def test_downgrade_refuses_any_retained_journal_table(db_uri, model):
             assert connection.scalar(sa.select(sa.func.count()).select_from(model)) == count
     finally:
         _alembic_command(db_uri, engine, "upgrade", "head")
+    # Back at head, the refused downgrade left no revision's DDL behind.
+    columns = sa.inspect(engine).get_columns("omnigent_conversation_metadata")
+    assert "session_todos" not in {column["name"] for column in columns}
 
 
 @pytest.mark.parametrize("backend", ["sqlite", "postgresql", "mysql", "cockroachdb"])

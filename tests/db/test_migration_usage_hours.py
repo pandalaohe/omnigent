@@ -33,9 +33,11 @@ def _alembic_command(uri: str, engine: sa.Engine, direction: str, revision: str)
     Later revisions commit part way on CockroachDB, which ``engine.begin()`` refuses.
     """
     config = _build_alembic_config(uri)
+    # Read the version first: it checks out a connection of its own.
+    crdb_version = _crdb_server_version(engine) if engine.dialect.name == "cockroachdb" else None
     with engine.connect() as conn:
-        if engine.dialect.name == "cockroachdb":
-            _prepare_crdb_schema_transaction(conn, _crdb_server_version(engine))
+        if crdb_version is not None:
+            _prepare_crdb_schema_transaction(conn, crdb_version)
         config.attributes["connection"] = conn
         if direction == "upgrade":
             command.upgrade(config, revision)
