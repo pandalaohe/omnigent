@@ -1321,6 +1321,9 @@ export function CodeViewer({
               onSearchOpenChange={setSearchOpen}
               ownsFindShortcut={ownsFindShortcut}
               onContentFitWidth={onContentFitWidth}
+              path={path}
+              onAnnotateControlChange={onAnnotateControlChange}
+              onAnnotationStacked={onAnnotationStacked}
             />
           </Suspense>
         );
@@ -1445,6 +1448,9 @@ export function CodeViewer({
           onSearchOpenChange={setSearchOpen}
           ownsFindShortcut={ownsFindShortcut}
           onContentFitWidth={onContentFitWidth}
+          path={path}
+          onAnnotateControlChange={onAnnotateControlChange}
+          onAnnotationStacked={onAnnotationStacked}
         />
       </Suspense>
     );

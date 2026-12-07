@@ -2,8 +2,8 @@
 // upload the crop, save the draft comment, and on "send" deliver this path's
 // undelivered element drafts as one batch. Picks run one at a time per hook.
 
-import { useQueryClient } from "@tanstack/react-query";
-import { useCallback, useEffect, useRef } from "react";
+import { QueryClientContext } from "@tanstack/react-query";
+import { useCallback, useContext, useEffect, useRef } from "react";
 import { showToast } from "@/components/ui/toast";
 import { useOptionalCommentSender } from "@/hooks/CommentSenderContext";
 import { commentsQueryKey, type Comment } from "@/hooks/useComments";
@@ -157,7 +157,8 @@ export function useAnnotationSubmit({
   onStacked,
 }: UseAnnotationSubmitArgs): SubmitAnnotation {
   const sender = useOptionalCommentSender();
-  const queryClient = useQueryClient();
+  // Optional so a standalone viewer (no comment list to refresh) still mounts.
+  const queryClient = useContext(QueryClientContext);
 
   // Latest args for work that resolves after a render.
   const pathRef = useRef(path);
@@ -221,8 +222,8 @@ export function useAnnotationSubmit({
           showToast("Couldn't save annotation");
           return;
         }
-        void queryClient.invalidateQueries({ queryKey: commentsQueryKey(pickedSessionId) });
-        void queryClient.invalidateQueries({
+        void queryClient?.invalidateQueries({ queryKey: commentsQueryKey(pickedSessionId) });
+        void queryClient?.invalidateQueries({
           queryKey: commentsQueryKey(pickedSessionId, pickedPath),
         });
         savedRowsRef.current.set(saved.id, {

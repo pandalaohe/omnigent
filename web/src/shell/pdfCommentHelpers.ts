@@ -105,6 +105,29 @@ export function findPageElement(node: Node, container: HTMLElement): HTMLElement
   return null;
 }
 
+/** Text-layer text whose span centre lies inside `box` (fractions of `layerRect`), ≤ 500 chars. */
+export function pdfTextInBox(
+  pageEl: HTMLElement,
+  layerRect: DOMRect,
+  box: { x: number; y: number; w: number; h: number },
+): string {
+  const left = layerRect.left + box.x * layerRect.width;
+  const top = layerRect.top + box.y * layerRect.height;
+  const right = left + box.w * layerRect.width;
+  const bottom = top + box.h * layerRect.height;
+  const parts: string[] = [];
+  for (const span of pageEl.querySelectorAll<HTMLElement>(".textLayer span")) {
+    if (span.querySelector("span")) continue;
+    const r = span.getBoundingClientRect();
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    if (cx >= left && cx <= right && cy >= top && cy <= bottom && span.textContent) {
+      parts.push(span.textContent);
+    }
+  }
+  return parts.join(" ").replace(/\s+/g, " ").trim().slice(0, 500);
+}
+
 export function getPageNumber(pageEl: HTMLElement): number {
   return parseInt(pageEl.getAttribute("data-page-number") ?? "1", 10);
 }

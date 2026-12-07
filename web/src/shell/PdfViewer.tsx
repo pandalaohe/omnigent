@@ -32,7 +32,17 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { getEmbedRoot } from "@/lib/host";
 import { isFocusInDialogOrMenu, isKeyOwningOverlayOpen, isMacPlatform } from "@/lib/hotkeys";
 import { cn } from "@/lib/utils";
+import { AnnotationComposer } from "./AnnotationComposer";
+import { decodeElementAnchor } from "./annotationAnchor";
+import { RegionSelectLayer, type SavedSurfaceBox } from "./annotate/RegionSelectLayer";
+import { cropSurfaceRegion, type SurfaceBox } from "./annotate/surfaceCrop";
+import {
+  buildSurfaceAnchor,
+  surfaceAnnotations,
+  useSurfaceAnnotate,
+} from "./annotate/useSurfaceAnnotate";
 import type { ActiveSelection } from "./codeViewerHelpers";
+import type { AnnotateControl } from "./HtmlCommentViewer";
 import {
   commentsMatchOffsets,
   decodePdfAnchor,
@@ -41,6 +51,7 @@ import {
   getPageNumber,
   getSelectionNormalizedRects,
   highlightRectsForPage,
+  pdfTextInBox,
 } from "./pdfCommentHelpers";
 import {
   compilePdfFindQuery,
@@ -166,7 +177,15 @@ export interface PdfViewerProps {
   ownsFindShortcut?: () => boolean;
   /** Reports page-1 natural width (points * 96/72 + 48) for right-panel auto-fit. */
   onContentFitWidth?: (width: number | null) => void;
+  /** The file's workspace path; box annotations need it. */
+  path?: string;
+  /** Lifts the box-annotation toggle for the panel toolbar. */
+  onAnnotateControlChange?: (control: AnnotateControl | null) => void;
+  /** Called after a box annotation is stacked while this PDF still shows it. */
+  onAnnotationStacked?: () => void;
 }
+
+const EMPTY_SAVED_BOXES: SavedSurfaceBox[] = [];
 
 function centered(message: string, tone: "muted" | "error" = "muted") {
   return (
@@ -276,6 +295,11 @@ const PdfVirtualPageRow = memo(function PdfVirtualPageRow({
   onPageTextSuccess,
   onTextLayerRenderSuccess,
   onCommentClick,
+  annotateActive,
+  savedBoxes,
+  pendingBox,
+  onRegionBox,
+  onSelectRegion,
 }: {
   pageIndex: number;
   pageNumber: number;
@@ -290,7 +314,23 @@ const PdfVirtualPageRow = memo(function PdfVirtualPageRow({
   onPageTextSuccess: (pageNumber: number, textContent: unknown) => void;
   onTextLayerRenderSuccess: (pageNumber: number) => void;
   onCommentClick: (comment: Comment) => void;
+  annotateActive: boolean;
+  savedBoxes: SavedSurfaceBox[];
+  pendingBox: SurfaceBox | null;
+  onRegionBox: (
+    pageNumber: number,
+    box: SurfaceBox,
+    layerRect: DOMRect,
+    pageEl: HTMLElement | null,
+  ) => void;
+  onSelectRegion: (commentId: string) => void;
 }) {
+  const pageBoxRef = useRef<HTMLDivElement>(null);
+  const handleRegionBox = useCallback(
+    (box: SurfaceBox, layerRect: DOMRect) =>
+      onRegionBox(pageNumber, box, layerRect, pageBoxRef.current),
+    [onRegionBox, pageNumber],
+  );
   // Stable per-page callbacks so react-pdf's TextLayer effect never tears down
   // and re-renders the text layer when unrelated find/UI state updates.
   const handleLoadSuccess = useCallback(
@@ -316,6 +356,7 @@ const PdfVirtualPageRow = memo(function PdfVirtualPageRow({
       }}
     >
       <div
+        ref={pageBoxRef}
         className="bg-background shadow-md"
         style={{
           width: pageWidth ? `${pageWidth}px` : undefined,
@@ -341,6 +382,17 @@ const PdfVirtualPageRow = memo(function PdfVirtualPageRow({
             activeSelection={activeSelection}
             onCommentClick={onCommentClick}
           />
+          {(annotateActive || savedBoxes.length > 0 || pendingBox) && (
+            <div className="absolute inset-0 z-[4]">
+              <RegionSelectLayer
+                active={annotateActive}
+                saved={savedBoxes}
+                pending={pendingBox}
+                onBox={handleRegionBox}
+                onSelectSaved={onSelectRegion}
+              />
+            </div>
+          )}
         </Page>
       </div>
     </div>
@@ -361,8 +413,12 @@ export function PdfViewer({
   onSearchOpenChange,
   ownsFindShortcut,
   onContentFitWidth,
+  path,
+  onAnnotateControlChange,
+  onAnnotationStacked,
 }: PdfViewerProps) {
   const canEdit = useCanEdit(conversationId);
+  const annotatePreviewRef = useRef<HTMLDivElement>(null);
   const truncated = data?.truncated ?? false;
   const sourceIdentity: unknown = truncated ? null : (pdfRange ?? blob ?? data ?? null);
   const [loadState, setLoadState] = useState<DocumentLoadState>({
@@ -882,6 +938,64 @@ export function PdfViewer({
   const zoomIn = () => applyScale((s) => Math.min(MAX_SCALE, s + SCALE_STEP));
   const resetZoom = () => applyScale(() => 1);
 
+  const annotate = useSurfaceAnnotate({
+    sessionId: conversationId,
+    path: path ?? "",
+    comments,
+    canEdit: canEdit && !!path && !!onSetActiveSelection,
+    ready: numPages > 0,
+    containerRef: annotatePreviewRef,
+    onAnnotateControlChange,
+    onAnnotationStacked,
+  });
+  const annotateActive = annotate.on && !annotate.pendingPick;
+  const pickRegion = annotate.pick;
+  const activeCommentId = activeSelection?.comment_id;
+  const savedBoxesByPage = useMemo(() => {
+    const byPage: Record<number, SavedSurfaceBox[]> = {};
+    if (!path) return byPage;
+    for (const entry of surfaceAnnotations(comments, path)) {
+      if (entry.surface.type !== "pdf") continue;
+      (byPage[entry.surface.page] ??= []).push({
+        ...entry,
+        active: entry.id === activeCommentId,
+      });
+    }
+    return byPage;
+  }, [comments, path, activeCommentId]);
+
+  const handleRegionBox = useCallback(
+    (pageNumber: number, box: SurfaceBox, layerRect: DOMRect, pageEl: HTMLElement | null) => {
+      const preview = annotatePreviewRef.current;
+      if (!preview || !pageEl) return;
+      const surface = { type: "pdf" as const, page: pageNumber };
+      const anchor = buildSurfaceAnchor({
+        surface,
+        box,
+        width: layerRect.width,
+        height: layerRect.height,
+        text: pdfTextInBox(pageEl, layerRect, box),
+      });
+      if (!anchor) return;
+      const canvas = pageEl.querySelector("canvas");
+      const previewRect = preview.getBoundingClientRect();
+      pickRegion({
+        anchor,
+        screenshot: canvas ? cropSurfaceRegion(canvas, canvas.width, canvas.height, box) : null,
+        rect: {
+          x: layerRect.left - previewRect.left + box.x * layerRect.width,
+          y: layerRect.top - previewRect.top + box.y * layerRect.height,
+          w: box.w * layerRect.width,
+          h: box.h * layerRect.height,
+        },
+        box,
+        surface,
+        label: anchor.target.label,
+      });
+    },
+    [pickRegion],
+  );
+
   const handleCommentClick = useCallback((comment: Comment) => {
     onSetActiveSelectionRef.current?.({
       start_index: comment.start_index,
@@ -891,6 +1005,15 @@ export function PdfViewer({
     });
     setFloating(null);
   }, []);
+  const commentsForSelectRef = useRef(comments);
+  commentsForSelectRef.current = comments;
+  const handleSelectRegion = useCallback(
+    (commentId: string) => {
+      const comment = commentsForSelectRef.current.find((c) => c.id === commentId);
+      if (comment) handleCommentClick(comment);
+    },
+    [handleCommentClick],
+  );
 
   // Scroll the virtualized page (and target highlight rect) into the viewport.
   // Keyed to selection + document only so zoom does not snap back to a prior comment.
@@ -899,7 +1022,9 @@ export function PdfViewer({
       pendingSelectionRef.current = null;
       return;
     }
-    const anchor = decodePdfAnchor(activeSelection.anchor_content);
+    const anchor =
+      decodePdfAnchor(activeSelection.anchor_content) ??
+      surfacePdfTarget(activeSelection.anchor_content);
     if (!anchor || anchor.page < 1 || anchor.page > numPages) {
       pendingSelectionRef.current = null;
       return;
@@ -1500,7 +1625,8 @@ export function PdfViewer({
 
   return (
     <div
-      className="flex h-full flex-col"
+      ref={annotatePreviewRef}
+      className="relative flex h-full flex-col"
       data-escape-owner={!isSearchControlled && effectiveSearchOpen ? "" : undefined}
     >
       {/* Toolbar: page count + find + zoom controls. */}
@@ -1624,6 +1750,16 @@ export function PdfViewer({
                         onPageTextSuccess={handlePageTextSuccess}
                         onTextLayerRenderSuccess={handleTextLayerRenderSuccess}
                         onCommentClick={handleCommentClick}
+                        annotateActive={annotateActive}
+                        savedBoxes={savedBoxesByPage[pageNumber] ?? EMPTY_SAVED_BOXES}
+                        pendingBox={
+                          annotate.pendingPick?.surface.type === "pdf" &&
+                          annotate.pendingPick.surface.page === pageNumber
+                            ? annotate.pendingPick.box
+                            : null
+                        }
+                        onRegionBox={handleRegionBox}
+                        onSelectRegion={handleSelectRegion}
                       />
                     );
                   })}
@@ -1654,6 +1790,25 @@ export function PdfViewer({
           </button>,
           getEmbedRoot() ?? document.body,
         )}
+      {annotate.pendingPick && (
+        <AnnotationComposer
+          label={annotate.pendingPick.label}
+          viewportRect={annotate.pendingPick.rect}
+          previewRef={annotatePreviewRef}
+          iframe={null}
+          onSubmit={annotate.submit}
+          onCancel={annotate.cancel}
+        />
+      )}
     </div>
   );
+}
+
+/** The page and box of a PDF box annotation, in the shape the scroll jump takes. */
+function surfacePdfTarget(
+  anchorContent: string,
+): { page: number; rects: { x: number; y: number; w: number; h: number }[] } | null {
+  const anchor = decodeElementAnchor(anchorContent);
+  if (anchor?.surface?.type !== "pdf" || !anchor.region) return null;
+  return { page: anchor.surface.page, rects: [anchor.region] };
 }
