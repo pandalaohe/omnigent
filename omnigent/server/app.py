@@ -6253,10 +6253,8 @@ def create_app(
             prefix="/v1",
             tags=["calling_defaults"],
         )
-    # Cross-host collaboration configuration (registered repositories,
-    # per-host bindings). Mounted only when the project store and both
-    # config stores are wired; the surface is always on (the former
-    # project_assignments flag is a deprecated no-op).
+    # Project code locations (registered repositories, per-host bindings).
+    # Mounted whenever the project store and both config stores are wired.
     if (
         project_store is not None
         and project_repository_store is not None

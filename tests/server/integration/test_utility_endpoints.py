@@ -94,9 +94,6 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
         "usage_page": False,
         "harness_install": False,
         "canvas": False,
-        # A deprecated no-op that always reports true: old web builds gate
-        # their collaboration tab on it.
-        "project_assignments": True,
         "session_peer_messaging": False,
         "import_review": False,
         "sidebar_grouping_ui": True,

@@ -61,7 +61,6 @@ export type FeatureKey =
   | "usage_page"
   | "harness_install"
   | "canvas"
-  | "project_assignments"
   | "session_peer_messaging"
   | "import_review"
   | "sidebar_grouping_ui"

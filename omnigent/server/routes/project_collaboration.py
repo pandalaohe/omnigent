@@ -2,8 +2,7 @@
 
 Covers the registered repositories and the per-host directory bindings
 that supply project roots and worktree sources. Every route requires the
-caller to own the project; the surface is always on (the former
-``project_assignments`` flag is a deprecated no-op).
+caller to own the project; the surface is always on.
 """
 
 from __future__ import annotations

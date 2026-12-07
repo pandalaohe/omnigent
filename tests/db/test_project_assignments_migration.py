@@ -48,7 +48,7 @@ def test_downgrade_drops_assignment_tables_and_columns(tmp_path: Path) -> None:
     uri = f"sqlite:///{tmp_path / 'assignments-migration.db'}"
     engine = sa.create_engine(uri)
 
-    _upgrade(uri, engine, "head")
+    _upgrade(uri, engine, "a12c20260913")
     inspector = sa.inspect(engine)
     tables = set(inspector.get_table_names())
     assert set(_ASSIGNMENT_TABLES) <= tables
@@ -124,6 +124,48 @@ def test_downgrade_drops_assignment_tables_and_columns(tmp_path: Path) -> None:
         # branch landed rather than that it is the only row.
         stamped = set(conn.scalars(sa.text("SELECT version_num FROM alembic_version")))
         assert "a11c20260912" in stamped, stamped
+
+    engine.dispose()
+    clear_engine_cache()
+
+
+def test_drop_project_assignments_tables_upgrade_and_downgrade(tmp_path: Path) -> None:
+    """Migration ``a83c20261207`` drops assignment tables while keeping code locations."""
+    previous = "a82c20261207"
+    target = "a83c20261207"
+    retired_tables = {"assignments", "assignment_attempts", "assignment_messages"}
+    kept_tables = {"project_repositories", "project_host_bindings"}
+    uri = f"sqlite:///{tmp_path / 'drop-assignments.db'}"
+    engine = sa.create_engine(uri)
+
+    _upgrade(uri, engine, previous)
+    inspector = sa.inspect(engine)
+    assert retired_tables <= set(inspector.get_table_names())
+    assert kept_tables <= set(inspector.get_table_names())
+    assert {"collaboration_enabled", "collaboration_revision"} <= {
+        c["name"] for c in inspector.get_columns("projects")
+    }
+
+    _upgrade(uri, engine, target)
+    inspector = sa.inspect(engine)
+    tables_after = set(inspector.get_table_names())
+    assert not (retired_tables & tables_after)
+    assert kept_tables <= tables_after
+    project_cols_after = {c["name"] for c in inspector.get_columns("projects")}
+    assert not ({"collaboration_enabled", "collaboration_revision"} & project_cols_after)
+
+    _downgrade(uri, engine, previous)
+    inspector = sa.inspect(engine)
+    tables_restored = set(inspector.get_table_names())
+    assert retired_tables <= tables_restored
+    assert kept_tables <= tables_restored
+    assert {"collaboration_enabled", "collaboration_revision"} <= {
+        c["name"] for c in inspector.get_columns("projects")
+    }
+    assignment_cols = {c["name"]: c for c in inspector.get_columns("assignments")}
+    assert assignment_cols["target_agent_id"]["nullable"] is True
+    assert "reasoning_effort" in assignment_cols
+    assert "explicit_null_fields" in assignment_cols
 
     engine.dispose()
     clear_engine_cache()
