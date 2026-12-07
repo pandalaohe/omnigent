@@ -242,6 +242,43 @@ def test_replace_activity_is_last_write_wins(db_uri):
     assert row.priced is True
 
 
+def test_hourly_report_replay_uses_one_row_mutation_and_refreshes_readback(db_uri, monkeypatch):
+    from sqlalchemy import event
+    from sqlalchemy.sql.dml import UpdateBase
+
+    from omnigent.db.utils import get_or_create_engine
+
+    owner = "owner@example.test"
+    store = UsageHoursStore(db_uri)
+    entry = ActivityEntryV2(hour=HOUR, model="m", tokens=100, requests=10, cost_usd=0.5)
+    monkeypatch.setattr("omnigent.stores.usage_hours_store.now_epoch", lambda: OTHER_HOUR)
+    assert store.replace_rows(owner, "plan", [entry]).applied == 1
+
+    mutations = []
+
+    def capture(_connection, _cursor, _sql, _parameters, context, _executemany):
+        statement = context.compiled.statement if context.compiled is not None else None
+        if isinstance(statement, UpdateBase) and statement.table.name == "usage_hours":
+            mutations.append(statement)
+
+    monkeypatch.setattr("omnigent.stores.usage_hours_store.now_epoch", lambda: OTHER_HOUR + 60)
+    engine = get_or_create_engine(db_uri)
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        assert store.replace_rows(owner, "plan", [entry]).applied == 1
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+
+    assert len(mutations) == 1
+    [row] = store.read(owner, HOUR, OTHER_HOUR)
+    assert (row.total_tokens, row.requests, row.cost_usd, row.updated_at) == (
+        100,
+        10,
+        0.5,
+        OTHER_HOUR + 60,
+    )
+
+
 def test_replace_activity_keeps_distinct_models_apart(db_uri):
     store = UsageHoursStore(db_uri)
     store.replace_activity(
@@ -636,6 +673,28 @@ def test_agent_parts_replace_replay_remove_and_invalid_sum(db_uri):
 
     with store._read_session()("test_deleted_parts") as session:
         assert list(session.scalars(select(SqlUsageHourAgent))) == []
+
+
+def test_mysql_report_replacement_preserves_model_spelling_and_agent_parts(db_uri):
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.usage.contract import AgentPart
+
+    if get_or_create_engine(db_uri).dialect.name != "mysql":
+        pytest.skip("Requires a case-insensitive MySQL primary key")
+    store = UsageHoursStore(db_uri)
+    owner = "owner@example.test"
+    report = ActivityEntryV2(
+        hour=HOUR, model="Model-A", tokens=100, agents=[AgentPart(agent="codex", tokens=30)]
+    )
+    assert store.replace_rows(owner, "plan", [report]).applied == 1
+    assert (
+        store.replace_rows(owner, "plan", [report.model_copy(update={"model": "model-a"})]).applied
+        == 1
+    )
+
+    [row] = next(store.read_chunks(owner, HOUR, OTHER_HOUR))
+    assert row.model == "model-a"
+    assert [(part["agent"], part["total_tokens"]) for part in row.agent_parts] == [("codex", 30)]
 
 
 def test_otlp_agent_parts_increment_in_same_key(db_uri):
