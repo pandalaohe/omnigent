@@ -6760,7 +6760,7 @@ async def test_codex_command_grant_replays_remembered_amendment(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    A grant stored with an execpolicy amendment re-issues the structured
+    A remembered grant re-issues the offered execpolicy amendment as the structured
     ``acceptWithExecpolicyAmendment`` decision instead of a bare accept.
     """
     await _enable_async_approvals(monkeypatch)
@@ -6791,7 +6791,7 @@ async def test_codex_command_grant_replays_remembered_amendment(
             session_id,
             event["elicitation_id"],
             "accept",
-            content={"execpolicy_amendment": amendment},
+            content=_displayed_command_fingerprint(event, remember=True),
         )
         assert accept.status_code == 202, accept.text
         await _wait_until(lambda: any("granted" in text for _, text in delivered.calls))
