@@ -62,6 +62,7 @@ from omnigent.server.sharing_settings import (
 from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.conversation_store import ARCHIVE_REMOVED_WORKTREE_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -1485,6 +1486,114 @@ async def test_worktree_status_reads_owners_and_preferences_once_off_the_loop(
     assert counts["get_conversation"] <= 2
     # The sharer check excludes each row itself, so it stays one query per row.
     assert counts["has_other_live_session_in_workspace"] == len(rows)
+
+
+def _status_tree(db_uri: str, tmp_path: Path) -> tuple[FastAPI, SqlAlchemyConversationStore, list]:
+    """A shared parent with one dirty sub-agent; the grantee may read only the parent."""
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    host_id = "0123456789abcdef0123456789abcdef"
+    parent = conversations.create_conversation(
+        title="parent", host_id=host_id, workspace="/opt/work/sample-app/parent"
+    )
+    child = conversations.create_conversation(
+        kind="sub_agent",
+        title="child",
+        parent_conversation_id=parent.id,
+        host_id=host_id,
+        workspace="/opt/work/sample-app/child",
+        git_branch="feature/child",
+    )
+    other = conversations.create_conversation(title="successor")
+    permissions.ensure_user(_OWNER)
+    permissions.ensure_user(_GRANTEE)
+    for row in (parent, child, other):
+        permissions.grant(_OWNER, row.id, LEVEL_OWNER)
+    permissions.grant(_GRANTEE, parent.id, LEVEL_READ)
+    app = _build_app(
+        db_uri,
+        tmp_path,
+        permission_store=permissions,
+        auth_provider=UnifiedAuthProvider(source="header"),
+    )
+    app.state.user_preferences_store = SqlAlchemyUserPreferencesStore(db_uri)
+    conn = SimpleNamespace(
+        hello=SimpleNamespace(
+            capabilities=["worktree_safe_archive_v1", "worktree_archive_content_v1"]
+        )
+    )
+    app.state.host_registry = SimpleNamespace(get=lambda _host_id: conn)
+    return app, conversations, [parent, child, other]
+
+
+async def _dirty_tree(**kwargs):
+    return [
+        {
+            "path": kwargs["repo_path"],
+            "branch": "feature/child",
+            "is_main": False,
+            "detached": False,
+            "files": [{"path": "draft.txt", "status": "??"}],
+        }
+    ]
+
+
+async def test_worktree_status_checks_a_child_moved_between_reads_on_its_own(
+    db_uri: str, tmp_path: Path
+) -> None:
+    """A sub-agent moved to a successor after the tree walk loses the old root's access."""
+    app, conversations, (parent, child, other) = _status_tree(db_uri, tmp_path)
+    original = SqlAlchemyConversationStore.get_conversations
+
+    def moved_first(self, conversation_ids):
+        if child.id in conversation_ids:
+            conversations.reassign_live_children(parent.id, other.id, uuid.uuid4().hex)
+        return original(self, conversation_ids)
+
+    with (
+        patch("omnigent.server.routes._host_worktree.list_worktrees_on_host", _dirty_tree),
+        patch.object(SqlAlchemyConversationStore, "get_conversations", moved_first),
+    ):
+        async with _client(app, _GRANTEE) as viewer:
+            response = await viewer.get(f"/v1/sessions/{parent.id}/worktree-status")
+    assert response.status_code == 200, response.text
+    blockers = {blocker["session_id"]: blocker for blocker in response.json()["blockers"]}
+    assert blockers[child.id] == {
+        "session_id": child.id,
+        "title": "Restricted session",
+        "state": "unknown",
+        "reason": "descendant access unavailable",
+    }
+
+
+async def test_worktree_status_owner_lookup_failure_stays_on_rows_that_need_it(
+    db_uri: str, tmp_path: Path
+) -> None:
+    """A failed owner read marks only rows that classify files; the poll still answers."""
+    app, conversations, (parent, child, _other) = _status_tree(db_uri, tmp_path)
+    conversations.update_conversation(child.id, archived=True)
+    conversations.set_labels(child.id, {ARCHIVE_REMOVED_WORKTREE_LABEL_KEY: "1"})
+    conversations.set_host_id(
+        parent.id,
+        "0123456789abcdef0123456789abcdef",
+        workspace="/opt/work/sample-app/parent",
+        git_branch="feature/child",
+    )
+
+    def unavailable(self, conversation_ids, *, user_id=None):
+        raise RuntimeError("grant store unavailable")
+
+    with (
+        patch("omnigent.server.routes._host_worktree.list_worktrees_on_host", _dirty_tree),
+        patch.object(SqlAlchemyPermissionStore, "list_for_sessions", unavailable),
+    ):
+        async with _client(app, _OWNER) as owner:
+            response = await owner.get(f"/v1/sessions/{parent.id}/worktree-status")
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["own"]["reason"] == "worktree state unavailable"
+    assert payload["session_count"] == 2
+    assert all(blocker["session_id"] != child.id for blocker in payload["blockers"])
 
 
 @pytest.mark.parametrize("value", [None, "", "typo", 7])

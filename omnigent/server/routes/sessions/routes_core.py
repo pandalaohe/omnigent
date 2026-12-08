@@ -2265,37 +2265,50 @@ def register_core_routes(
         descendants = await _collect_descendant_conversation_ids(conversation_store, session_id)
         children = await asyncio.to_thread(conversation_store.get_conversations, descendants)
         rows = [root, *(children[child_id] for child_id in descendants if child_id in children)]
+        # Sub-agent access delegates to the parent, so a row whose parent chain in
+        # this same read reaches the root shares the root's access; a row moved
+        # meanwhile (succession) is checked on its own.
+        anchored = {session_id}
+        for row in rows[1:]:
+            if row.parent_conversation_id in anchored:
+                anchored.add(row.id)
+        preferences_store = getattr(request.app.state, "user_preferences_store", None)
+        shared_reads: dict[tuple[object, ...], asyncio.Future[Any]] = {}
 
-        def tree_access() -> tuple[bool, bool, bool]:
-            # Sub-agent access delegates to the parent, so every descendant
-            # resolves to the root's access; check the root once, not per row.
+        async def shared_read(
+            key: tuple[object, ...], func: Callable[..., Any], *args: Any
+        ) -> Any:
+            # One worker-thread read per key per request, awaited by every row needing it.
+            if key not in shared_reads:
+                future = asyncio.ensure_future(asyncio.to_thread(func, *args))
+                # Each waiter gets a failure; this keeps one nobody awaits any more quiet.
+                future.add_done_callback(lambda done: done.cancelled() or done.exception())
+                shared_reads[key] = future
+            return await asyncio.shield(shared_reads[key])
+
+        async def has_access(conv: Conversation, level: int) -> bool:
             if permission_store is None:
-                return True, True, True
-            read, owner, edit = (
-                check_session_access(
-                    user_id, session_id, level, permission_store, conversation_store, root
-                )
-                for level in (LEVEL_READ, LEVEL_OWNER, LEVEL_EDIT)
+                return True
+            target = session_id if conv.id in anchored else conv.id
+            return await shared_read(
+                ("access", target, level),
+                check_session_access,
+                user_id,
+                target,
+                level,
+                permission_store,
+                conversation_store,
+                root if target == session_id else None,
             )
-            return read, owner, edit
 
-        (can_read, owns_tree, can_edit), owners = await asyncio.gather(
-            asyncio.to_thread(tree_access),
-            asyncio.to_thread(_get_session_owner_ids, [row.id for row in rows], permission_store),
-        )
-        preference_reads: dict[str, asyncio.Future[dict[str, Any]]] = {}
-
-        async def archive_preference(owner: str) -> dict[str, Any]:
-            # One read per owner per request, shared by every row it owns.
-            if owner not in preference_reads:
-                preference_reads[owner] = asyncio.ensure_future(
-                    asyncio.to_thread(
-                        read_worktree_archive_preference,
-                        getattr(request.app.state, "user_preferences_store", None),
-                        owner,
-                    )
-                )
-            return await asyncio.shield(preference_reads[owner])
+        async def archive_preference(conv: Conversation) -> dict[str, Any]:
+            owners = await shared_read(
+                ("owners",), _get_session_owner_ids, [row.id for row in rows], permission_store
+            )
+            owner = owners[conv.id] or RESERVED_USER_LOCAL
+            return await shared_read(
+                ("preference", owner), read_worktree_archive_preference, preferences_store, owner
+            )
 
         registry = getattr(request.app.state, "host_registry", None)
         bindings = getattr(request.app.state, "project_host_binding_store", None)
@@ -2303,7 +2316,7 @@ def register_core_routes(
         row_semaphore = asyncio.Semaphore(8)
 
         async def one(conv: Conversation) -> dict[str, Any]:
-            if conv.id != session_id and not can_read:
+            if conv.id != session_id and not await has_access(conv, LEVEL_READ):
                 return {
                     "state": "unknown",
                     "reason": "descendant access unavailable",
@@ -2314,8 +2327,10 @@ def register_core_routes(
                     "files": [],
                 }
             path = conv.worktree or conv.workspace
-            owns_workspace = owns_tree
-            can_read_files = owns_workspace or conv.share_workspace_files or can_edit
+            owns_workspace = await has_access(conv, LEVEL_OWNER)
+            can_read_files = (
+                owns_workspace or conv.share_workspace_files or await has_access(conv, LEVEL_EDIT)
+            )
             result: dict[str, Any] = {
                 "state": "none",
                 "reason": "no bound worktree",
@@ -2403,7 +2418,7 @@ def register_core_routes(
             elif match.get("status_error") or not isinstance(match.get("files"), list):
                 result.update(state="unknown", reason="Git status unavailable")
             else:
-                preference = await archive_preference(owners[conv.id] or RESERVED_USER_LOCAL)
+                preference = await archive_preference(conv)
                 files = [
                     {
                         **file,
