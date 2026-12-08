@@ -9,9 +9,8 @@ import { TaskBoardSources } from "./TaskBoardSources";
 import type { SourceCache } from "./taskBoardSnapshotData";
 import { TaskBoardLog } from "./TaskBoardLog";
 import { TaskSourceDetails } from "./TaskSourceDetails";
-import { boardMoment } from "./TaskBoardActivityParts";
 import type { BoardTask } from "./taskBoardData";
-import { activityTaskName } from "./taskBoardPresentation";
+import { activityTaskName, boardMoment } from "./taskBoardPresentation";
 import { TaskBoardToday } from "./TaskBoardToday";
 import {
   eventMother,

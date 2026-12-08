@@ -12,9 +12,9 @@ import {
   activityTaskName,
   activityTaskKey,
   activityAgentName,
-  boardMoment,
   activityMoney,
 } from "./TaskBoardActivityParts";
+import { boardMoment } from "./taskBoardPresentation";
 import type { UsageActivity } from "@/pages/usageBoard/usageActivityData";
 import {
   Coins,

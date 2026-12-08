@@ -27,7 +27,7 @@ import { eventMother, localDay, type BoardEvent } from "./taskBoardActivityData"
 import { boardSourceColors } from "./taskBoardVisual";
 import { BoardIdentityMark } from "./BoardIdentityMark";
 import { TaskBoardFoldText } from "./TaskBoardFoldText";
-import { activityHistoryValue, activityName } from "./taskBoardPresentation";
+import { activityHistoryValue, activityName, boardMoment } from "./taskBoardPresentation";
 import type { TaskDisplay } from "./taskBoardDisplay";
 import { t } from "./taskBoardText";
 import {
@@ -41,7 +41,6 @@ import {
   ActivityPages,
   ActivitySegments,
   activityDuration,
-  boardMoment,
 } from "./TaskBoardActivityParts";
 
 const kinds: Record<string, string> = {

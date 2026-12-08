@@ -128,5 +128,4 @@ export {
   activitySourceName,
   activityFieldName,
   activityEventLabel,
-  boardMoment,
 } from "./taskBoardPresentation";

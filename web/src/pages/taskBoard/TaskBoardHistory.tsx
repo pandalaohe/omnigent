@@ -26,8 +26,8 @@ import {
   activityNumber,
   activitySourceName,
   activityAgentName,
-  boardMoment,
 } from "./TaskBoardActivityParts";
+import { boardMoment } from "./taskBoardPresentation";
 import { BoardAgentLogo, BoardIdentityMark } from "./BoardIdentityMark";
 import { TaskBoardDetail, taskTitle } from "./TaskBoardDetail";
 import { taskRef, type AttentionRowRecord } from "./taskAttentionApi";
