@@ -3432,3 +3432,108 @@ async def test_r1_review_snapshot_retry_worker_handoff_locked_timestamp_and_tick
     assert len(stall_refs) == 19
     # Session lookups were cached per unique session (well below 20 items).
     assert conv_lookups <= 6
+
+    # 5. Persistent failure merged with a newer pending batch preserves retry budget (bounded).
+    from omnigent.server.attention.stall import SourceReportAttentionEvaluator
+
+    eval2 = SourceReportAttentionEvaluator()
+    fail_passes = 0
+
+    def _always_fail_and_queue(batch: Any, **kwargs: Any) -> None:
+        nonlocal fail_passes
+        fail_passes += 1
+        if fail_passes == 1:
+            # Queue a second report while pass 1 is active so failure merges into pending.
+            eval2.record_report_outcome(
+                workspace_id=0,
+                owner=RESERVED_USER_LOCAL,
+                source_id="retry-cap-src",
+                report=parse_report(
+                    json.dumps(
+                        {
+                            "@type": "Group",
+                            "uid": "rc-g",
+                            "updated": "2026-06-10T09:11:00Z",
+                            "entries": [
+                                {
+                                    "@type": "Task",
+                                    "uid": "rc-2",
+                                    "title": "RC 2",
+                                    "progress": "completed",
+                                    "updated": "2026-06-10T09:11:00Z",
+                                }
+                            ],
+                        }
+                    ).encode(),
+                    "application/json",
+                    board.limits,
+                ),
+                outcome=board.write(
+                    RESERVED_USER_LOCAL,
+                    "retry-cap-src",
+                    parse_report(
+                        json.dumps(
+                            {
+                                "@type": "Group",
+                                "uid": "rc-g",
+                                "updated": "2026-06-10T09:11:00Z",
+                                "entries": [
+                                    {
+                                        "@type": "Task",
+                                        "uid": "rc-2",
+                                        "title": "RC 2",
+                                        "progress": "completed",
+                                        "updated": "2026-06-10T09:11:00Z",
+                                    }
+                                ],
+                            }
+                        ).encode(),
+                        "application/json",
+                        board.limits,
+                    ),
+                ),
+                write_timestamp=time.time(),
+                task_board_store=board,
+                hub=hub,
+                reminders=app.state.attention_reminders,
+                conversation_store=conv_store,
+            )
+        raise RuntimeError("persistent error")
+
+    monkeypatch.setattr(eval2, "_evaluate_batch", _always_fail_and_queue)
+    first_report = parse_report(
+        json.dumps(
+            {
+                "@type": "Group",
+                "uid": "rc-g",
+                "updated": "2026-06-10T09:10:00Z",
+                "entries": [
+                    {
+                        "@type": "Task",
+                        "uid": "rc-1",
+                        "title": "RC 1",
+                        "progress": "completed",
+                        "updated": "2026-06-10T09:10:00Z",
+                    }
+                ],
+            }
+        ).encode(),
+        "application/json",
+        board.limits,
+    )
+    eval2.record_report_outcome(
+        workspace_id=0,
+        owner=RESERVED_USER_LOCAL,
+        source_id="retry-cap-src",
+        report=first_report,
+        outcome=board.write(RESERVED_USER_LOCAL, "retry-cap-src", first_report),
+        write_timestamp=time.time(),
+        task_board_store=board,
+        hub=hub,
+        reminders=app.state.attention_reminders,
+        conversation_store=conv_store,
+    )
+    assert eval2.wait_idle(timeout=5.0)
+    eval2.shutdown(wait=True)
+    # Pass 1 fails (retries=0 -> merges with retries=1); pass 2 fails (retries=1 -> stops).
+    assert fail_passes == 2

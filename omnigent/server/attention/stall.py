@@ -261,6 +261,8 @@ def evaluate_done_unticked_for_items(
     permission_store: PermissionStore | None = None,
     window_minutes: int = 30,
     now: float | None = None,
+    successor_cache: dict[str, str | None] | None = None,
+    conv_cache: dict[str, Any] | None = None,
 ) -> int:
     """Enqueue at most one windowed ``done_unticked`` wake per completed unticked item."""
     ts = time.time() if now is None else float(now)
@@ -312,8 +314,8 @@ def evaluate_done_unticked_for_items(
 
     existing_by_key = hub.get_by_dedupe_keys(owner, [key for _, _, _, key in need_dedupe])
     settings_cache: dict[str | None, ProjectAttentionSettings] = {}
-    successor_cache: dict[str, str | None] = {}
-    conv_cache: dict[str, Any] = {}
+    succ_cache = successor_cache if successor_cache is not None else {}
+    conversation_cache = conv_cache if conv_cache is not None else {}
     enqueued = 0
     for ref, item, unticked, dedupe_key in need_dedupe:
         try:
@@ -333,8 +335,8 @@ def evaluate_done_unticked_for_items(
                 item,
                 conversation_store=conversation_store,
                 permission_store=permission_store,
-                successor_cache=successor_cache,
-                conv_cache=conv_cache,
+                successor_cache=succ_cache,
+                conv_cache=conversation_cache,
             )
             if project_id not in settings_cache:
                 settings_cache[project_id] = _project_attention_settings(
@@ -347,7 +349,7 @@ def evaluate_done_unticked_for_items(
                 item,
                 conversation_store=conversation_store,
                 permission_store=permission_store,
-                successor_cache=successor_cache,
+                successor_cache=succ_cache,
             )
             if target_sid is None:
                 continue
@@ -393,14 +395,17 @@ def _load_open_owned_items(
         return []
 
     def read(session: Any) -> list[dict[str, Any]]:
+        source_stmt = select(SqlTaskBoardSource).where(
+            *task_board_store._scope(SqlTaskBoardSource, owner),
+            SqlTaskBoardSource.source_id != "",
+        )
+        if refs is not None:
+            source_stmt = source_stmt.where(
+                SqlTaskBoardSource.source_id.in_(sorted({source_id for source_id, _ in refs}))
+            )
         visible = [
             source.source_id
-            for source in session.scalars(
-                select(SqlTaskBoardSource).where(
-                    *task_board_store._scope(SqlTaskBoardSource, owner),
-                    SqlTaskBoardSource.source_id != "",
-                )
-            )
+            for source in session.scalars(source_stmt)
             if not is_shadow(source) and source_pin(source)["phase"] != "staging"
         ]
         if not visible:
@@ -463,14 +468,17 @@ def _load_completed_items_by_refs(
         return []
 
     def read(session: Any) -> list[dict[str, Any]]:
+        source_stmt = select(SqlTaskBoardSource).where(
+            *task_board_store._scope(SqlTaskBoardSource, owner),
+            SqlTaskBoardSource.source_id != "",
+        )
+        if refs is not None:
+            source_stmt = source_stmt.where(
+                SqlTaskBoardSource.source_id.in_(sorted({source_id for source_id, _ in refs}))
+            )
         visible = [
             source.source_id
-            for source in session.scalars(
-                select(SqlTaskBoardSource).where(
-                    *task_board_store._scope(SqlTaskBoardSource, owner),
-                    SqlTaskBoardSource.source_id != "",
-                )
-            )
+            for source in session.scalars(source_stmt)
             if not is_shadow(source) and source_pin(source)["phase"] != "staging"
         ]
         if not visible:
@@ -559,6 +567,8 @@ def evaluate_stalls_for_owner(
     allowed_session_ids: Collection[str] | None = None,
     open_items: Sequence[Mapping[str, Any]] | None = None,
     now: float | None = None,
+    successor_cache: dict[str, str | None] | None = None,
+    conv_cache: dict[str, Any] | None = None,
 ) -> int:
     """Evaluate open owned items for stalls and enqueue bounded windowed nudges."""
     ts = time.time() if now is None else float(now)
@@ -573,8 +583,8 @@ def evaluate_stalls_for_owner(
 
     candidates: list[tuple[str, Mapping[str, Any], str, Any]] = []
     seen_refs: set[str] = set()
-    successor_cache: dict[str, str | None] = {}
-    conv_cache: dict[str, Any] = {}
+    succ_cache = successor_cache if successor_cache is not None else {}
+    conversation_cache = conv_cache if conv_cache is not None else {}
     for item in items:
         if item.get("omnigent.ai:gone") or item.get("progress") not in OPEN_PROGRESS:
             continue
@@ -589,13 +599,15 @@ def evaluate_stalls_for_owner(
             raw_sid,
             owner=owner,
             permission_store=permission_store,
-            successor_cache=successor_cache,
+            successor_cache=succ_cache,
         )
         if live_sid is None:
             continue
         if allowed_session_ids is not None and live_sid not in allowed_session_ids:
             continue
-        conv = _get_cached_conversation(conversation_store, live_sid, conv_cache=conv_cache)
+        conv = _get_cached_conversation(
+            conversation_store, live_sid, conv_cache=conversation_cache
+        )
         if conv is None:
             continue
         if (
@@ -637,8 +649,8 @@ def evaluate_stalls_for_owner(
                 item,
                 conversation_store=conversation_store,
                 permission_store=permission_store,
-                successor_cache=successor_cache,
-                conv_cache=conv_cache,
+                successor_cache=succ_cache,
+                conv_cache=conversation_cache,
             )
             if project_id not in settings_cache:
                 settings_cache[project_id] = _project_attention_settings(
@@ -914,6 +926,8 @@ async def evaluate_stalls_and_done_unticked_tick(
             with workspace_scope(ws):
                 # Revalidate narrowed candidates after awaiting owned_hosts so items closed
                 # or reassigned during host resolution are not nudged from stale state.
+                post_succ_cache: dict[str, str | None] = {}
+                post_conv_cache: dict[str, Any] = {}
                 fresh_open = (
                     _load_open_owned_items(task_board_store, own, refs=open_refs)
                     if open_refs
@@ -932,6 +946,8 @@ async def evaluate_stalls_and_done_unticked_tick(
                         allowed_session_ids=allowed,
                         open_items=fresh_open,
                         now=now,
+                        successor_cache=post_succ_cache,
+                        conv_cache=post_conv_cache,
                     )
                     if fresh_open
                     else 0
@@ -941,7 +957,6 @@ async def evaluate_stalls_and_done_unticked_tick(
                     fresh_completed = _load_completed_items_by_refs(
                         task_board_store, own, completed_refs
                     )
-                    successor_cache: dict[str, str | None] = {}
                     owned_completed = [
                         item
                         for item in fresh_completed
@@ -950,7 +965,7 @@ async def evaluate_stalls_and_done_unticked_tick(
                             item,
                             conversation_store=conversation_store,
                             permission_store=permission_store,
-                            successor_cache=successor_cache,
+                            successor_cache=post_succ_cache,
                         )
                         in allowed
                     ]
@@ -967,6 +982,8 @@ async def evaluate_stalls_and_done_unticked_tick(
                             permission_store=permission_store,
                             window_minutes=window_minutes,
                             now=now,
+                            successor_cache=post_succ_cache,
+                            conv_cache=post_conv_cache,
                         )
                 return stalled, done_u
 
@@ -1364,6 +1381,7 @@ class SourceReportAttentionEvaluator:
                                     batch.retries += 1
                                     self._pending[key] = batch
                                 else:
+                                    existing.retries = max(existing.retries, batch.retries + 1)
                                     existing.merge_delta(
                                         min_changed_at=batch.min_changed_at,
                                         explicit_uids=batch.explicit_uids,
