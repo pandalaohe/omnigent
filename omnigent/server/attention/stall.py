@@ -101,12 +101,8 @@ def _linked_session_ids(item: Mapping[str, Any]) -> list[str]:
     owner = item.get("omnigent.ai:owner")
     if isinstance(owner, str) and owner.startswith("session:") and owner != "session:":
         linked.append(owner.removeprefix("session:"))
-    for _, sid in sorted(
-        ((_span_moment(span), _span_session_id(span)) for span in _work_spans(item)),
-        key=lambda pair: pair[0],
-        reverse=True,
-    ):
-        if sid and sid not in linked:
+    for sid in _span_sessions_newest_first(item):
+        if sid not in linked:
             linked.append(sid)
     return linked
 
@@ -124,8 +120,27 @@ def _span_moment(span: Mapping[str, Any]) -> float:
 
 
 def _span_activity(item: Mapping[str, Any]) -> float:
-    """Latest time over the item's work spans; 0 when none parse."""
-    return max((_span_moment(span) for span in _work_spans(item)), default=0.0)
+    """Latest start or end time over the item's work spans; 0 when none parse."""
+    latest = 0.0
+    for span in _work_spans(item):
+        for key in ("to", "from"):
+            value = span.get(key)
+            if isinstance(value, str) and value:
+                try:
+                    latest = max(latest, utc_timestamp(value))
+                except (TypeError, ValueError):
+                    continue
+    return latest
+
+
+def _span_sessions_newest_first(item: Mapping[str, Any]) -> list[str]:
+    """Work-span session ids ordered by span time (end, else start), newest first."""
+    ordered = sorted(
+        ((_span_moment(span), _span_session_id(span)) for span in _work_spans(item)),
+        key=lambda pair: pair[0],
+        reverse=True,
+    )
+    return [sid for _, sid in ordered if sid]
 
 
 def _stall_eligible(item: Mapping[str, Any]) -> bool:
@@ -206,16 +221,7 @@ def _item_project_id(
     group = item.get("omnigent.ai:group")
     if isinstance(group, Mapping) and isinstance(group.get("id"), str) and group["id"]:
         return group["id"]
-    worked_by = item.get("omnigent.ai:workedBy")
-    spans = (
-        [entry for entry in worked_by if isinstance(entry, Mapping)]
-        if isinstance(worked_by, list)
-        else []
-    )
-    for span in reversed(spans):
-        sid = _span_session_id(span)
-        if not sid:
-            continue
+    for sid in _span_sessions_newest_first(item):
         live = _resolve_live_session(
             conversation_store,
             sid,

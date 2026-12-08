@@ -54,6 +54,16 @@ describe("task state: explicit lifecycle, activity from every linked session", (
       "running",
       "running",
     ],
+    [
+      "the source reports running while the task waits on the user",
+      open("reported-wait", {
+        "omnigent.ai:sourceDisplay": { version: 1, state: "held" },
+        "omnigent.ai:workedBy": [{ session: "s1", from }],
+        "omnigent.ai:waiting": { on: "user" },
+      }),
+      "user",
+      "waiting",
+    ],
     ["explicitly shelved", open("shelf", { keywords: { shelved: true } }), "shelved", "shelved"],
     [
       "shelved with a live span stays shelved",
@@ -97,6 +107,14 @@ describe("task state: explicit lifecycle, activity from every linked session", (
     const task = open("updated", {
       updated: "2026-12-08T09:00:00Z",
       "omnigent.ai:workedBy": [{ session: "s1", from, to }],
+    });
+    expect(routeActivityMoment(task)).toBe(Date.parse("2026-12-08T09:00:00Z"));
+  });
+
+  it("keeps a native task's newer edit over its older progress change", () => {
+    const task = open("native", {
+      progressUpdated: "2026-12-08T02:00:00Z",
+      updated: "2026-12-08T09:00:00Z",
     });
     expect(routeActivityMoment(task)).toBe(Date.parse("2026-12-08T09:00:00Z"));
   });

@@ -36,14 +36,14 @@ export function routeState(task: BoardTask): RouteState {
   if (progress === "completed" || progress === "cancelled") return "done";
   if (progress === "failed") return "failed";
   if (task.keywords?.shelved) return "shelved";
+  if (task["omnigent.ai:waiting"])
+    return task["omnigent.ai:waiting"].on === "user" ? "user" : "blocked";
   const supplied = task["omnigent.ai:sourceDisplay"]?.state;
   // A source may call a card running; without live work behind it the card is open and idle.
   // Live work behind the card decides running versus idle, whatever the source last said.
   if (supplied === "running" || (supplied === "held" && progress === "in-process"))
     return routeLive(task) ? "running" : "held";
   if (supplied) return supplied;
-  if (task["omnigent.ai:waiting"])
-    return task["omnigent.ai:waiting"].on === "user" ? "user" : "blocked";
   if (progress === "in-process") return routeLive(task) ? "running" : "held";
   return "queued";
 }
@@ -66,21 +66,25 @@ export function routeMoment(task: BoardTask, now: number): number | undefined {
 
 export function routeActivityMoment(task: BoardTask): number | undefined {
   const display = task["omnigent.ai:sourceDisplay"];
-  const supplied = [
-    display?.historyState?.end ?? display?.historyState?.last,
-    display?.lastActivity,
-    task.progressUpdated,
-    task["omnigent.ai:closedSeen"],
-  ];
-  // Every linked session's work counts, not only one bound session.
-  const spans = (task["omnigent.ai:workedBy"] ?? []).map((span) => span.to ?? span.from);
   const moments = (values: (string | null | undefined)[]) =>
     values.flatMap((value) =>
       value && Number.isFinite(Date.parse(value)) ? [Date.parse(value)] : [],
     );
-  const known = moments(supplied);
-  const found = moments([...(known.length ? [] : [task.updated ?? task.created]), ...spans]);
-  return known.length || found.length ? Math.max(...known, ...found) : undefined;
+  // The source's own activity time wins over the task's edit time; every linked
+  // session's work span and the progress change count either way.
+  const reported = moments([
+    display?.historyState?.end ?? display?.historyState?.last,
+    display?.lastActivity,
+  ]);
+  const found = [
+    ...(reported.length ? reported : moments([task.updated ?? task.created])),
+    ...moments([
+      task.progressUpdated,
+      task["omnigent.ai:closedSeen"],
+      ...(task["omnigent.ai:workedBy"] ?? []).map((span) => span.to ?? span.from),
+    ]),
+  ];
+  return found.length ? Math.max(...found) : undefined;
 }
 export interface MapGroup {
   id: string;

@@ -3858,3 +3858,15 @@ def test_stall_skips_only_the_item_with_an_unreadable_time(db_uri: str, tmp_path
         == 1
     )
     assert _stall_targets(app, "direct-src/good") == [f"session:{sid}"]
+
+
+def test_stall_activity_counts_both_ends_of_a_work_span() -> None:
+    from omnigent.server.attention.stall import _span_activity
+
+    # A source may send an end earlier than the start; the later of the two still counts.
+    item = {
+        "omnigent.ai:workedBy": [
+            {"session": "s1", "from": "2026-06-10T09:00:00Z", "to": "2026-06-10T08:00:00Z"}
+        ]
+    }
+    assert _span_activity(item) == datetime(2026, 6, 10, 9, tzinfo=UTC).timestamp()
