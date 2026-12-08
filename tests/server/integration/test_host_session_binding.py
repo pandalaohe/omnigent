@@ -8,6 +8,7 @@ import logging
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -1737,6 +1738,10 @@ async def test_relaunch_that_reads_a_move_claim_is_refused(
         async def admit_launch(self, conn: object, conversation_id: str, **_: object) -> None:
             raise AssertionError("a refused relaunch must not reach admission")
 
+        @asynccontextmanager
+        async def startup_launch(self, session_id: str, **_: object) -> AsyncIterator[bool]:
+            yield True
+
     attempt = await _launch_runner_on_host_locked(
         seen,
         env.conv_store,
@@ -1859,6 +1864,10 @@ async def test_move_launch_queued_behind_a_refused_relaunch_still_starts(
     class _Registry:
         async def admit_launch(self, conn: object, conversation_id: str, **_: object) -> None:
             admissions.append(conversation_id)
+
+        @asynccontextmanager
+        async def startup_launch(self, session_id: str, **_: object) -> AsyncIterator[bool]:
+            yield True
 
         def mcp_disabled_servers_active_harnesses(self) -> tuple[str, ...]:
             return ()
