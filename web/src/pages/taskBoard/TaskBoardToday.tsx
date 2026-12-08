@@ -12,7 +12,7 @@ import {
   activityTaskName,
   activityTaskKey,
   activityAgentName,
-  activityStamp,
+  boardMoment,
   activityMoney,
 } from "./TaskBoardActivityParts";
 import type { UsageActivity } from "@/pages/usageBoard/usageActivityData";
@@ -176,7 +176,7 @@ export function TaskBoardToday({
                 <b>{release?.name ?? "—"}</b>
                 <span>
                   {t("g6.latestRelease")}
-                  {release ? `, ${activityStamp(Date.parse(release.publishedAt))}` : ""}
+                  {release ? `, ${boardMoment(Date.parse(release.publishedAt))}` : ""}
                 </span>
               </div>
             </div>
@@ -205,7 +205,7 @@ export function TaskBoardToday({
             {closed.slice(0, 6).map((task) => (
               <li key={JSON.stringify([task["omnigent.ai:source"], task.uid])}>
                 <span className="td-t">
-                  {activityStamp(
+                  {boardMoment(
                     Date.parse(
                       task["omnigent.ai:sourceDisplay"]?.historyState?.end ?? task.progressUpdated!,
                     ),
@@ -284,7 +284,7 @@ export function TaskBoardToday({
                       );
                     })}
                     <td className="td-t">
-                      {activityStamp(
+                      {boardMoment(
                         Math.max(
                           ...checks.flatMap((check) => (check ? [Date.parse(check.at)] : [])),
                         ),

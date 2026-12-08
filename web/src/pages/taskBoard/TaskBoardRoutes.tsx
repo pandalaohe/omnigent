@@ -125,6 +125,7 @@ import { routeModes, useBoardPreferences, type BoardViewControls } from "./taskB
 export { BoardPager } from "./BoardPane";
 import { BoardIdentityMark } from "./BoardIdentityMark";
 import { formatDate, formatNumber, t } from "./taskBoardText";
+import { boardMoment } from "./taskBoardPresentation";
 import "./taskBoardRoutes.css";
 
 const emptyCaches: Record<string, SourceCache> = {};
@@ -158,25 +159,6 @@ const badgeStyle = (color: string) => ({ "--rt-color": color }) as CSSProperties
 const dayKey = (time: number) => {
   const date = new Date(time);
   return `${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
-};
-const momentWord = (time: number) => {
-  const current = Date.now(),
-    date = new Date(time),
-    today = new Date(current),
-    yesterday = new Date(current);
-  yesterday.setDate(yesterday.getDate() - 1);
-  const sameDay = (a: Date, b: Date) =>
-    a.getFullYear() === b.getFullYear() &&
-    a.getMonth() === b.getMonth() &&
-    a.getDate() === b.getDate();
-  const day = sameDay(date, today)
-    ? ""
-    : sameDay(date, yesterday)
-      ? t("routes.yesterday")
-      : sameDay(date, new Date(current + DAY))
-        ? t("routes.tomorrow")
-        : (current - time > 300 * DAY ? date.getFullYear() + "-" : "") + dayKey(time);
-  return `${day ? day + " " : ""}${formatDate(time, { hour: "2-digit", minute: "2-digit", hour12: false })}`;
 };
 const stateWord = (task: BoardTask) => t(`sessions.taskState.${routeState(task)}`);
 const nodeLabel = (node: MapNode) =>
@@ -1668,7 +1650,7 @@ function RouteMap({
                 : !routeQueued(task) &&
                     !["running", "user"].includes(routeState(task)) &&
                     moment(task)
-                  ? momentWord(moment(task)!)
+                  ? boardMoment(moment(task)!)
                   : ""
               : "",
         };
@@ -1789,7 +1771,7 @@ function RouteMap({
     sub:
       items.length > 1
         ? `${formatDate(items[0].at, { hour: "2-digit", minute: "2-digit", hour12: false })}–${formatDate(items.at(-1)!.at, { hour: "2-digit", minute: "2-digit", hour12: false })}`
-        : momentWord(items[0].at),
+        : boardMoment(items[0].at),
   }));
   if (scheduleLabels.length)
     placeMapLabels(
@@ -2756,7 +2738,7 @@ function RouteMap({
                                           {!routeQueued(task) &&
                                           !["running", "user"].includes(routeState(task)) &&
                                           moment(task)
-                                            ? ` · ${momentWord(moment(task)!)}`
+                                            ? ` · ${boardMoment(moment(task)!)}`
                                             : ""}
                                           {!!relationCounts.get(taskIdentity(task))?.outgoing &&
                                             ` · ${t("routes.connectedTo", { count: relationCounts.get(taskIdentity(task))!.outgoing })}`}
@@ -3130,8 +3112,8 @@ function RouteMap({
                       }}
                       aria-label={t("routes.densityCount", {
                         count: node.density.count,
-                        from: momentWord(node.density.from),
-                        to: momentWord(node.density.to),
+                        from: boardMoment(node.density.from),
+                        to: boardMoment(node.density.to),
                       })}
                       onMouseEnter={(event) =>
                         showHover({ node: nodeKey(node) }, event.currentTarget)
@@ -3290,7 +3272,7 @@ function RouteMap({
                                 <b>{item.label}</b>
                               )}
                               <small>
-                                {momentWord(item.at)}
+                                {boardMoment(item.at)}
                                 {" · "}
                                 {item.sourceLabel}
                               </small>
@@ -3517,9 +3499,9 @@ function RouteTooltip({
         <>
           <b>{t("routes.stops", { count: node.density.count })}</b>
           <p>
-            {momentWord(node.density.from)}
+            {boardMoment(node.density.from)}
             {" — "}
-            {momentWord(node.density.to)}
+            {boardMoment(node.density.to)}
           </p>
         </>
       ) : node?.tasks.length === 1 ? (

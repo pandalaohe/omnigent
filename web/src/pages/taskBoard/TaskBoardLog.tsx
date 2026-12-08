@@ -41,7 +41,7 @@ import {
   ActivityPages,
   ActivitySegments,
   activityDuration,
-  activityStamp,
+  boardMoment,
 } from "./TaskBoardActivityParts";
 
 const kinds: Record<string, string> = {
@@ -135,8 +135,8 @@ function RichEventDetail({
       )}
       {event?.from && (
         <div className="dc-tiles">
-          <div>{activityStamp(Date.parse(event.from))}</div>
-          <div>{activityStamp(Date.parse(time))}</div>
+          <div>{boardMoment(Date.parse(event.from))}</div>
+          <div>{boardMoment(Date.parse(time))}</div>
           <div>
             {activityNumber(commits.length)} {t("g6.commits")}
           </div>
@@ -146,7 +146,7 @@ function RichEventDetail({
         {commits.slice(0, 4).map((commit) => (
           <li key={commit.id}>
             <code>{commit.sha}</code>
-            <em>{activityStamp(Date.parse(commit.at), true)}</em>
+            <em>{boardMoment(Date.parse(commit.at), true)}</em>
             <span>{commit.subject}</span>
           </li>
         ))}
@@ -608,7 +608,7 @@ export function TaskBoardLog({
                           }
                         }}
                       >
-                        <span className="lr-t">{activityStamp(Date.parse(row.time), true)}</span>
+                        <span className="lr-t">{boardMoment(Date.parse(row.time), true)}</span>
                         <span className="lr-who">
                           <BoardIdentityMark
                             id={actor ?? r?.host ?? row.source}
@@ -690,7 +690,7 @@ export function TaskBoardLog({
                                     const original = event.rich;
                                     return (
                                       <li key={event.id}>
-                                        <time>{activityStamp(Date.parse(event.time), true)}</time>
+                                        <time>{boardMoment(Date.parse(event.time), true)}</time>
                                         {" · "}
                                         <b>{activityFieldName(event.field ?? event.kind, task)}</b>
                                         {event.label && (
@@ -756,13 +756,13 @@ export function TaskBoardLog({
                                   <small>
                                     {activityNumber(other.count)}
                                     {"·"}
-                                    {activityStamp(Date.parse(other.at))}
+                                    {boardMoment(Date.parse(other.at))}
                                   </small>
                                 )}
                               </div>
                               <div>
                                 <small>{t("g6.finishedAt")}</small>
-                                <b>{activityStamp(Date.parse(row.time))}</b>
+                                <b>{boardMoment(Date.parse(row.time))}</b>
                               </div>
                             </div>
                           ) : (

@@ -26,7 +26,7 @@ import {
   activityNumber,
   activitySourceName,
   activityAgentName,
-  activityStamp,
+  boardMoment,
 } from "./TaskBoardActivityParts";
 import { BoardAgentLogo, BoardIdentityMark } from "./BoardIdentityMark";
 import { TaskBoardDetail, taskTitle } from "./TaskBoardDetail";
@@ -846,7 +846,7 @@ export function TaskBoardHistory({
                                           {" · "}
                                           {t("g6.outcome." + (c.outcome || "unknown"))}
                                           {" · "}
-                                          {activityStamp(c.end)}
+                                          {boardMoment(c.end)}
                                           {c.task["omnigent.ai:sourceDisplay"]?.historyState
                                             ?.commitCount
                                             ? ` · ${activityNumber(c.task["omnigent.ai:sourceDisplay"]!.historyState!.commitCount!)} ${t("g6.commits")}`
@@ -885,8 +885,8 @@ export function TaskBoardHistory({
                                                 size={22}
                                               />
                                               <span className="n-t">
-                                                {activityStamp(n.from)} {t("g6.to")}{" "}
-                                                {activityStamp(n.to)}
+                                                {boardMoment(n.from)} {t("g6.to")}{" "}
+                                                {boardMoment(n.to)}
                                               </span>
                                               <span className="n-d">
                                                 {activityDuration(
