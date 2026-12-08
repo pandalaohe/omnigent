@@ -84,13 +84,6 @@ _WINDOW_SLACK_S = 90.0
 
 _CPU_SUSTAIN_MIN_RANGE = (1, 1440)
 
-# Responsiveness verdict over the 60 s event-loop delay window. The tail (p95)
-# drives it so one sub-second outlier does not flip it; one pause of 1 s reads
-# slow and one as long as the watchdog's stall report (5 s) reads stalled.
-SERVER_SLOW_DELAY_MS = 250.0
-SERVER_SLOW_MAX_DELAY_MS = 1000.0
-SERVER_STALLED_DELAY_MS = 1000.0
-SERVER_STALLED_MAX_DELAY_MS = 5000.0
 # A process at this share of one core is at its single-thread (GIL) ceiling.
 PROCESS_SATURATED_PCT = 90.0
 
@@ -1588,34 +1581,22 @@ class SystemStatusHub:
 
 
 def server_responsiveness(snapshot: ServerMetricsSnapshot | None) -> dict[str, Any]:
-    """Verdict on how promptly the server's event loop runs, with its numbers.
+    """The server's event-loop delay and process CPU from the latest metrics snapshot.
 
     ``cpu_one_core_pct`` is process CPU where 100 equals one core; it is shown,
     not judged, because helper threads can pass 100 % while the loop stays prompt.
     """
     if snapshot is None:
         return {
-            "verdict": "unknown",
             "loop_delay_p95_ms": None,
             "loop_delay_max_ms": None,
             "cpu_one_core_pct": None,
             "cpu_saturated": False,
         }
-    p95 = snapshot.loop_delay_p95_ms
-    peak = snapshot.loop_delay_max_ms
-    if p95 is None or peak is None:
-        verdict = "unknown"
-    elif p95 >= SERVER_STALLED_DELAY_MS or peak >= SERVER_STALLED_MAX_DELAY_MS:
-        verdict = "stalled"
-    elif p95 >= SERVER_SLOW_DELAY_MS or peak >= SERVER_SLOW_MAX_DELAY_MS:
-        verdict = "slow"
-    else:
-        verdict = "normal"
     cpu = float(snapshot.process_cpu_percent)
     return {
-        "verdict": verdict,
-        "loop_delay_p95_ms": p95,
-        "loop_delay_max_ms": peak,
+        "loop_delay_p95_ms": snapshot.loop_delay_p95_ms,
+        "loop_delay_max_ms": snapshot.loop_delay_max_ms,
         "cpu_one_core_pct": cpu,
         "cpu_saturated": cpu >= PROCESS_SATURATED_PCT,
     }

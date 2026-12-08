@@ -47,7 +47,6 @@ import {
   type SystemLoadLinePair,
   type SystemProcessRow,
   type SystemServerStatus,
-  type SystemServerVerdict,
   type SystemStatusSettings,
   type SystemStatusSettingsUpdate,
   type SystemStatusFinding,
@@ -62,37 +61,8 @@ function formatPct(value: number, digits = 1): string {
   return `${value.toFixed(digits)}%`;
 }
 
-function formatMs(value: number | null): string {
-  if (value === null) return "No reading";
-  return value >= 1000 ? `${(value / 1000).toFixed(1)} s` : `${Math.round(value)} ms`;
-}
-
 // A process at this share of one core is at its single-thread ceiling (as the server's flag).
 const ONE_CORE_LIMIT_PCT = 90;
-
-// How promptly the server's event loop runs: the p95 delay of its 1 s heartbeat.
-const SERVER_VERDICTS: Record<
-  Exclude<SystemServerVerdict, "unknown">,
-  { label: string; className: string; title: string }
-> = {
-  normal: {
-    label: "Responsive",
-    className: "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400",
-    title: "Event-loop delay p95 under 250 ms over the last minute.",
-  },
-  slow: {
-    label: "Slow",
-    className: "bg-amber-500/10 text-amber-700 dark:text-amber-400",
-    title:
-      "Event-loop delay p95 of 250 ms or more, or one pause of 1 s, over the last minute: pages and replies lag.",
-  },
-  stalled: {
-    label: "Stalled",
-    className: "bg-red-500/10 text-red-700 dark:text-red-400",
-    title:
-      "Event-loop delay p95 of 1 s or more, or one stall of 5 s, over the last minute: the server barely responds.",
-  },
-};
 
 function formatLoad(load1: number | null): string {
   return load1 === null ? "No reading" : load1.toFixed(1);
@@ -575,28 +545,13 @@ function ServerCard({
   const firstEntry = entries[0];
   const failureRate = point !== null && point.req > 0 ? (point.err / point.req) * 100 : null;
   const stale = point !== null && isStale(point.t * 1000, SERVER_STALE_AFTER_S, nowMs);
-  const responsiveness = server.responsiveness;
-  const verdict =
-    responsiveness !== undefined && responsiveness.verdict !== "unknown"
-      ? SERVER_VERDICTS[responsiveness.verdict]
-      : null;
   return (
     <section className="rounded-lg border bg-card p-4" data-testid="system-status-server-card">
-      <div className="mb-3 flex flex-wrap items-center gap-2">
+      <div className="mb-3 flex items-center gap-2">
         <h2 className="text-ui font-semibold">Server</h2>
         <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-xs font-medium text-emerald-700 dark:text-emerald-400">
           Online
         </span>
-        {verdict !== null && responsiveness !== undefined && point !== null && (
-          <span
-            className={cn("rounded-full px-2 py-0.5 text-xs font-medium", verdict.className)}
-            title={verdict.title}
-            data-testid="system-status-server-verdict"
-            data-verdict={responsiveness.verdict}
-          >
-            {verdict.label}
-          </span>
-        )}
         {point !== null && (
           <Freshness
             sampledAtMs={point.t * 1000}
@@ -661,13 +616,6 @@ function ServerCard({
               value={formatLoad(point.load1)}
               detail={point.load1 !== null ? coreLabel : undefined}
             />
-            {responsiveness !== undefined && (
-              <Metric
-                label="Event-loop delay"
-                value={`p95 ${formatMs(responsiveness.loop_delay_p95_ms)}`}
-                detail={`max ${formatMs(responsiveness.loop_delay_max_ms)}, last minute`}
-              />
-            )}
             <Metric label="In-flight requests" value={String(point.in_flight)} />
             <Metric label="Open connections" value={String(point.websockets)} />
           </dl>
