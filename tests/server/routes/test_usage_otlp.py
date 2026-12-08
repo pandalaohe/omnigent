@@ -22,6 +22,7 @@ from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTrace
 from omnigent.server.agent_quota import AgentQuotaService
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.routes.agent_quota import create_agent_quota_router
+from omnigent.server.server_config import usage_otlp_body_limit
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.usage_hours_store import UsageHoursStore
 from omnigent.stores.usage_snapshot_store import UsageSnapshotStore
@@ -278,11 +279,19 @@ async def test_product_account_rejected_and_logs_body_unread(receiver):
     assert hours.read(OWNER, HOUR, HOUR + 3600) == []
 
 
-async def test_malformed_and_compression_limits(receiver, monkeypatch):
-    app, service, hours = receiver
-    monkeypatch.setattr(
-        "omnigent.server.routes.agent_quota.load_server_config",
-        lambda: {"usage": {"ingest": {"max_body_bytes": {"otlp": 1024}}}},
+async def test_malformed_and_compression_limits(receiver):
+    _app, service, hours = receiver
+    app = FastAPI()
+    app.include_router(
+        create_agent_quota_router(
+            service,
+            auth_provider=None,
+            host_store=None,
+            otlp_max_body_bytes=usage_otlp_body_limit(
+                {"usage": {"ingest": {"max_body_bytes": {"otlp": 1024}}}}
+            ),
+        ),
+        prefix="/v1",
     )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"

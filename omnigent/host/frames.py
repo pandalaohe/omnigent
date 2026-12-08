@@ -23,6 +23,7 @@ import base64
 import importlib.util
 import json
 import math
+import re
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field, fields, replace
 from enum import Enum
@@ -3575,7 +3576,11 @@ def decode_host_frame(text: str) -> HostFrame:
     :raises ValueError: On malformed JSON, missing ``kind``, unknown
         kind, or missing required fields.
     """
-    lexical_kind, evidence_span, evidence_over_budget = _scan_context_inventory_v2_wire(text)
+    lexical_kind, evidence_span, evidence_over_budget = (
+        _scan_context_inventory_v2_wire(text)
+        if _may_name_context_inventory_v2(text)
+        else (None, None, False)
+    )
     if lexical_kind in _CONTEXT_INVENTORY_V2_VALUES and evidence_over_budget:
         # Every evidence copy is bounded before parsing; v1 keeps last-kind semantics.
         raise ValueError("context inventory evidence exceeds its wire byte budget")
@@ -3614,18 +3619,25 @@ _CONTEXT_INVENTORY_V2_KINDS = frozenset(
 _CONTEXT_INVENTORY_V2_VALUES = frozenset(kind.value for kind in _CONTEXT_INVENTORY_V2_KINDS)
 
 
+# Both v2 kind values contain this; a kind can only hide its letters, digits and
+# underscore behind ``\\u00XX`` escapes, so text with neither cannot name one.
+_CONTEXT_INVENTORY_V2_MARKER = "context_inventory_v2"
+_ESCAPED_ASCII_WORD_CHAR = re.compile(r"\\u00[3-7][0-9a-fA-F]")
+# Rest of a JSON string after its opening quote, through the closing quote.
+_JSON_STRING_REST = re.compile(r'[^"\\]*+(?:\\.[^"\\]*+)*+"', re.DOTALL)
+_JSON_STRUCTURE = re.compile(r'["\[\]{}]')
+_JSON_SCALAR_END = re.compile(r"[,}\] \t\r\n]")
+
+
+def _may_name_context_inventory_v2(text: str) -> bool:
+    """Whether *text* could carry a v2 kind; the lexical scan runs only then."""
+    return _CONTEXT_INVENTORY_V2_MARKER in text or bool(_ESCAPED_ASCII_WORD_CHAR.search(text))
+
+
 def _skip_json_string(text: str, start: int) -> int:
     """Return the index just past the string that opens at *start*, or -1."""
-    index = start + 1
-    while index < len(text):
-        char = text[index]
-        if char == "\\":
-            index += 2
-            continue
-        if char == '"':
-            return index + 1
-        index += 1
-    return -1
+    match = _JSON_STRING_REST.match(text, start + 1)
+    return match.end() if match is not None else -1
 
 
 def _lexical_string_value(text: str, start: int) -> tuple[str | None, int]:
@@ -3649,7 +3661,8 @@ def _lexical_value_end(text: str, start: int) -> int | None:
     if text[start] in "[{":
         depth = 0
         index = start
-        while index < len(text):
+        while (match := _JSON_STRUCTURE.search(text, index)) is not None:
+            index = match.start()
             char = text[index]
             if char == '"':
                 index = _skip_json_string(text, index)
@@ -3658,16 +3671,14 @@ def _lexical_value_end(text: str, start: int) -> int | None:
                 continue
             if char in "[{":
                 depth += 1
-            elif char in "]}":
+            else:
                 depth -= 1
                 if depth == 0:
                     return index + 1
             index += 1
         return None
-    index = start
-    while index < len(text) and text[index] not in ",}] \t\r\n":
-        index += 1
-    return index
+    match = _JSON_SCALAR_END.search(text, start)
+    return match.start() if match is not None else len(text)
 
 
 def _scan_context_inventory_v2_wire(
@@ -3683,7 +3694,8 @@ def _scan_context_inventory_v2_wire(
     kind: str | None = None
     evidence_span: tuple[int, int] | None = None
     evidence_over_budget = False
-    while index < len(text):
+    while (match := _JSON_STRUCTURE.search(text, index)) is not None:
+        index = match.start()
         char = text[index]
         if char == '"':
             end = _skip_json_string(text, index)
@@ -3724,15 +3736,14 @@ def _scan_context_inventory_v2_wire(
 
 
 def _utf8_size_exceeds(text: str, span: tuple[int, int], limit: int) -> bool:
-    """Whether the span's UTF-8 size passes *limit*, without copying it."""
+    """Whether the span's UTF-8 size passes *limit*; copies at most *limit* characters."""
     start, end = span
-    total = 0
-    for index in range(start, end):
-        code = ord(text[index])
-        total += 1 if code < 0x80 else 2 if code < 0x800 else 3 if code < 0x10000 else 4
-        if total > limit:
-            return True
-    return False
+    # Every character takes one to four bytes; only the middle band is encoded.
+    if end - start > limit:
+        return True
+    if 4 * (end - start) <= limit:
+        return False
+    return len(text[start:end].encode("utf-8", "surrogatepass")) > limit
 
 
 def _has_repeated_json_fields(text: str) -> bool:

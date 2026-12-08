@@ -39,7 +39,7 @@ from omnigent.server.auth import (
     effective_admin,
 )
 from omnigent.server.routes._auth_helpers import require_access, require_user
-from omnigent.server.server_config import UsageRequestSource, load_server_config
+from omnigent.server.server_config import UsageRequestSource
 from omnigent.server.usage_evidence import UsageEvidenceService
 from omnigent.server.usage_price_source import PriceSourceSelection, UsagePriceSource
 from omnigent.server.usage_requests import (
@@ -246,6 +246,7 @@ def create_agent_quota_router(
     requests_retention_days: int = 90,
     requests_max_rows: int = 5000,
     requests_body_limit: int = 4 * 1024 * 1024,
+    otlp_max_body_bytes: int = 4 * 1024 * 1024,
 ) -> APIRouter:
     router = APIRouter()
     from omnigent.server.routes.usage_pricing import create_usage_pricing_router
@@ -354,15 +355,7 @@ def create_agent_quota_router(
         encoding = request.headers.get("content-encoding", "identity").strip().lower()
         if encoding not in {"identity", "gzip"}:
             raise HTTPException(415, "Expected identity or gzip encoding")
-        limit = (
-            load_server_config()
-            .get("usage", {})
-            .get("ingest", {})
-            .get("max_body_bytes", {})
-            .get("otlp", 4 * 1024 * 1024)
-        )
-        if not isinstance(limit, int) or isinstance(limit, bool) or limit <= 0:
-            limit = 4 * 1024 * 1024
+        limit = otlp_max_body_bytes
         body = bytearray()
         decoder = zlib.decompressobj(16 + zlib.MAX_WBITS) if encoding == "gzip" else None
         try:

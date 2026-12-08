@@ -21,7 +21,10 @@ lifespan) since none of these paths need the runtime.
 
 from __future__ import annotations
 
+import collections
+import contextlib
 import errno
+import threading
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -56,8 +59,10 @@ from omnigent.server.sharing_settings import (
     write_sharing_mode_override,
     write_sibling_session_destinations_override,
 )
+from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.conversation_store import ARCHIVE_REMOVED_WORKTREE_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -1384,6 +1389,263 @@ async def test_worktree_status_hides_paths_and_files_until_workspace_sharing(
             assert owned["own"]["files"] == [
                 {"path": "private.txt", "status": "??", "kind": "source"}
             ]
+
+
+async def test_worktree_status_reads_owners_and_preferences_once_off_the_loop(
+    db_uri: str, tmp_path: Path
+) -> None:
+    """Per-request store work stays constant in the tree size and off the event loop."""
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    host_id = "0123456789abcdef0123456789abcdef"
+    parent = conversations.create_conversation(
+        title="parent",
+        host_id=host_id,
+        workspace="/opt/work/sample-app/parent",
+        git_branch="feature/parent",
+    )
+    rows = [parent]
+    for index in range(4):
+        rows.append(
+            conversations.create_conversation(
+                kind="sub_agent",
+                title=f"child {index}",
+                parent_conversation_id=parent.id,
+                host_id=host_id,
+                workspace=f"/opt/work/sample-app/child-{index}",
+                git_branch=f"feature/child-{index}",
+            )
+        )
+    permissions.ensure_user(_OWNER)
+    for row in rows:
+        permissions.grant(_OWNER, row.id, LEVEL_OWNER)
+    app = _build_app(
+        db_uri,
+        tmp_path,
+        permission_store=permissions,
+        auth_provider=UnifiedAuthProvider(source="header"),
+    )
+    app.state.user_preferences_store = SqlAlchemyUserPreferencesStore(db_uri)
+    conn = SimpleNamespace(
+        hello=SimpleNamespace(
+            capabilities=["worktree_safe_archive_v1", "worktree_archive_content_v1"]
+        )
+    )
+    app.state.host_registry = SimpleNamespace(get=lambda _host_id: conn)
+
+    async def _list(**kwargs):
+        path = kwargs["repo_path"]
+        return [
+            {
+                "path": path,
+                "branch": f"feature/{path.rsplit('/', 1)[-1]}",
+                "is_main": False,
+                "detached": False,
+                "files": [{"path": "draft.txt", "status": "??"}],
+            }
+        ]
+
+    loop_thread = threading.get_ident()
+    calls: list[tuple[str, bool]] = []
+
+    def record(owner: type, name: str):
+        original = getattr(owner, name)
+
+        def wrapper(self, *args, **kwargs):
+            calls.append((name, threading.get_ident() == loop_thread))
+            return original(self, *args, **kwargs)
+
+        return patch.object(owner, name, wrapper)
+
+    watched = [
+        (SqlAlchemyPermissionStore, "list_for_session"),
+        (SqlAlchemyPermissionStore, "list_for_sessions"),
+        (SqlAlchemyPermissionStore, "check_access"),
+        (SqlAlchemyUserPreferencesStore, "get"),
+        (SqlAlchemyConversationStore, "get_conversation"),
+        (SqlAlchemyConversationStore, "has_other_live_session_in_workspace"),
+    ]
+    with patch("omnigent.server.routes._host_worktree.list_worktrees_on_host", _list):
+        async with _client(app, _OWNER) as owner:
+            with contextlib.ExitStack() as stack:
+                for cls, name in watched:
+                    stack.enter_context(record(cls, name))
+                response = await owner.get(f"/v1/sessions/{parent.id}/worktree-status")
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["session_count"] == 5
+    assert {blocker["state"] for blocker in payload["blockers"]} == {"dirty"}
+    assert [name for name, on_loop in calls if on_loop] == []
+    counts = collections.Counter(name for name, _ in calls)
+    # Owners: one batched lookup; preference: one read for the single owner.
+    assert counts["list_for_session"] == 0
+    assert counts["list_for_sessions"] == 1
+    assert counts["get"] == 1
+    # Access resolves through the root once per level, not once per row.
+    assert counts["check_access"] <= 4
+    assert counts["get_conversation"] <= 2
+    # The sharer check excludes each row itself, so it stays one query per row.
+    assert counts["has_other_live_session_in_workspace"] == len(rows)
+
+
+def _status_tree(db_uri: str, tmp_path: Path) -> tuple[FastAPI, SqlAlchemyConversationStore, list]:
+    """A shared parent with one dirty sub-agent; the grantee may read only the parent."""
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    host_id = "0123456789abcdef0123456789abcdef"
+    parent = conversations.create_conversation(
+        title="parent", host_id=host_id, workspace="/opt/work/sample-app/parent"
+    )
+    child = conversations.create_conversation(
+        kind="sub_agent",
+        title="child",
+        parent_conversation_id=parent.id,
+        host_id=host_id,
+        workspace="/opt/work/sample-app/child",
+        git_branch="feature/child",
+    )
+    other = conversations.create_conversation(title="successor")
+    permissions.ensure_user(_OWNER)
+    permissions.ensure_user(_GRANTEE)
+    for row in (parent, child, other):
+        permissions.grant(_OWNER, row.id, LEVEL_OWNER)
+    permissions.grant(_GRANTEE, parent.id, LEVEL_READ)
+    app = _build_app(
+        db_uri,
+        tmp_path,
+        permission_store=permissions,
+        auth_provider=UnifiedAuthProvider(source="header"),
+    )
+    app.state.user_preferences_store = SqlAlchemyUserPreferencesStore(db_uri)
+    conn = SimpleNamespace(
+        hello=SimpleNamespace(
+            capabilities=["worktree_safe_archive_v1", "worktree_archive_content_v1"]
+        )
+    )
+    app.state.host_registry = SimpleNamespace(get=lambda _host_id: conn)
+    return app, conversations, [parent, child, other]
+
+
+async def _dirty_tree(**kwargs):
+    return [
+        {
+            "path": kwargs["repo_path"],
+            "branch": "feature/child",
+            "is_main": False,
+            "detached": False,
+            "files": [{"path": "draft.txt", "status": "??"}],
+        }
+    ]
+
+
+async def test_worktree_status_checks_a_child_moved_between_reads_on_its_own(
+    db_uri: str, tmp_path: Path
+) -> None:
+    """A sub-agent moved to a successor after the tree walk loses the old root's access."""
+    app, conversations, (parent, child, other) = _status_tree(db_uri, tmp_path)
+    original = SqlAlchemyConversationStore.get_conversations
+
+    def moved_first(self, conversation_ids):
+        if child.id in conversation_ids:
+            conversations.reassign_live_children(parent.id, other.id, uuid.uuid4().hex)
+        return original(self, conversation_ids)
+
+    with (
+        patch("omnigent.server.routes._host_worktree.list_worktrees_on_host", _dirty_tree),
+        patch.object(SqlAlchemyConversationStore, "get_conversations", moved_first),
+    ):
+        async with _client(app, _GRANTEE) as viewer:
+            response = await viewer.get(f"/v1/sessions/{parent.id}/worktree-status")
+    assert response.status_code == 200, response.text
+    blockers = {blocker["session_id"]: blocker for blocker in response.json()["blockers"]}
+    assert blockers[child.id] == {
+        "session_id": child.id,
+        "title": "Restricted session",
+        "state": "unknown",
+        "reason": "descendant access unavailable",
+    }
+
+
+async def test_worktree_status_owner_lookup_failure_stays_on_rows_that_need_it(
+    db_uri: str, tmp_path: Path
+) -> None:
+    """A failed owner read marks only rows that classify files; the poll still answers."""
+    app, conversations, (parent, child, _other) = _status_tree(db_uri, tmp_path)
+    conversations.update_conversation(child.id, archived=True)
+    conversations.set_labels(child.id, {ARCHIVE_REMOVED_WORKTREE_LABEL_KEY: "1"})
+    conversations.set_host_id(
+        parent.id,
+        "0123456789abcdef0123456789abcdef",
+        workspace="/opt/work/sample-app/parent",
+        git_branch="feature/child",
+    )
+
+    def unavailable(self, conversation_ids, *, user_id=None):
+        raise RuntimeError("grant store unavailable")
+
+    with (
+        patch("omnigent.server.routes._host_worktree.list_worktrees_on_host", _dirty_tree),
+        patch.object(SqlAlchemyPermissionStore, "list_for_sessions", unavailable),
+    ):
+        async with _client(app, _OWNER) as owner:
+            response = await owner.get(f"/v1/sessions/{parent.id}/worktree-status")
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["own"]["reason"] == "worktree state unavailable"
+    assert payload["session_count"] == 2
+    assert all(blocker["session_id"] != child.id for blocker in payload["blockers"])
+
+
+async def test_worktree_status_reloads_a_polled_sub_agent_moved_before_the_batch(
+    db_uri: str, tmp_path: Path
+) -> None:
+    """Polling a sub-agent that succession moves away judges its tree by the new parent."""
+    app, conversations, (parent, child, other) = _status_tree(db_uri, tmp_path)
+    leaf = conversations.create_conversation(
+        kind="sub_agent",
+        title="leaf",
+        parent_conversation_id=child.id,
+        host_id="0123456789abcdef0123456789abcdef",
+        workspace="/opt/work/sample-app/leaf",
+        git_branch="feature/child",
+    )
+    original = SqlAlchemyConversationStore.get_conversations
+
+    def moved_first(self, conversation_ids):
+        if leaf.id in conversation_ids:
+            conversations.reassign_live_children(parent.id, other.id, uuid.uuid4().hex)
+        return original(self, conversation_ids)
+
+    with (
+        patch("omnigent.server.routes._host_worktree.list_worktrees_on_host", _dirty_tree),
+        patch.object(SqlAlchemyConversationStore, "get_conversations", moved_first),
+    ):
+        async with _client(app, _GRANTEE) as viewer:
+            response = await viewer.get(f"/v1/sessions/{child.id}/worktree-status")
+    assert response.status_code == 200, response.text
+    blockers = {blocker["session_id"]: blocker for blocker in response.json()["blockers"]}
+    assert blockers[leaf.id]["title"] == "Restricted session"
+    assert blockers[leaf.id]["reason"] == "descendant access unavailable"
+
+
+def test_batched_owner_lookup_matches_the_single_lookup_past_its_page() -> None:
+    """Both lookups pick the first owner grant among a session's first 1,000 grantees."""
+    from omnigent.server.routes._auth_helpers import get_session_owner_id, get_session_owner_ids
+
+    grants = [
+        SimpleNamespace(user_id=f"user-{index:04d}@sharing.test", level=LEVEL_READ)
+        for index in range(1000)
+    ]
+    grants.append(SimpleNamespace(user_id="user-9999@sharing.test", level=LEVEL_OWNER))
+    store = SimpleNamespace(
+        list_for_session=lambda _id, limit: (
+            sorted(grants, key=lambda grant: grant.user_id)[:limit],
+            None,
+        ),
+        list_for_sessions=lambda ids: {conversation_id: list(grants) for conversation_id in ids},
+    )
+    assert get_session_owner_id("conv-one", store) is None
+    assert get_session_owner_ids(["conv-one"], store) == {"conv-one": None}
 
 
 @pytest.mark.parametrize("value", [None, "", "typo", 7])
