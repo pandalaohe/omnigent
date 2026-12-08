@@ -3357,7 +3357,7 @@ def create_app(
 
         session_pull_requests.install_refresher(pull_request_refresher)
         try:
-            with monitor_event_loop():
+            with monitor_event_loop(on_delay=server_metrics.record_loop_delay):
                 yield
         finally:
             configure_relay_auto_rotation(conversation_store, None)
