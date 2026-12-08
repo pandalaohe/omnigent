@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -15,7 +16,7 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from sqlalchemy import event
 
-from omnigent.db.db_models import SqlTaskBoardItem, SqlTaskBoardScopeCount
+from omnigent.db.db_models import SqlTaskBoardItem, SqlTaskBoardScopeCount, SqlTaskBoardSource
 from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import OmnigentError
 from omnigent.server.auth import UnifiedAuthProvider
@@ -32,6 +33,7 @@ from omnigent.server.task_board.models import (
 )
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.task_board_store import TaskBoardStore
+from omnigent.tools.builtins.task_board import validate_task_arguments
 
 STAMP = "2026-12-08T06:30:00Z"
 NOW = datetime(2026, 12, 8, 7, 0, 0, tzinfo=UTC)
@@ -444,6 +446,152 @@ async def test_native_key_series_and_rename_api(
     )
     assert evil_origin_ren.status_code == 403
 
+    # Creating a task in a series with NO project selected succeeds (new and existing).
+    no_proj_new = await api_client.post(
+        "/v1/me/tasks/native",
+        json={"title": "Unassigned series task", "series": "无项目系列"},
+    )
+    assert no_proj_new.status_code == 200, no_proj_new.text
+    no_proj_sid = no_proj_new.json()["omnigent.ai:group"]["id"]
+    no_proj_existing = await api_client.post(
+        "/v1/me/tasks/native",
+        json={
+            "title": "Unassigned existing series task",
+            "project": None,
+            "group": {"id": no_proj_sid},
+        },
+    )
+    assert no_proj_existing.status_code == 200, no_proj_existing.text
+    assert no_proj_existing.json()["omnigent.ai:group"] == {
+        "id": no_proj_sid,
+        "name": "无项目系列",
+    }
+
+    # Moving a task via project-only PATCH adopts destination project's renamed series name.
+    pa_design = await api_client.post(
+        "/v1/me/tasks/native",
+        json={"title": "Alpha design", "project": proj_a.id, "series": "Design"},
+    )
+    pb_design = await api_client.post(
+        "/v1/me/tasks/native",
+        json={"title": "Beta design", "project": proj_b.id, "series": "Design"},
+    )
+    assert pa_design.status_code == 200 and pb_design.status_code == 200
+    pb_ren = await api_client.patch(
+        "/v1/me/tasks/native/series",
+        json={"project": proj_b.id, "series_id": "design", "name": "Delivery"},
+    )
+    assert pb_ren.status_code == 200
+    moved = await api_client.patch(
+        "/v1/me/tasks/native",
+        params={"uid": pa_design.json()["uid"]},
+        json={"project": proj_b.id},
+    )
+    assert moved.status_code == 200, moved.text
+    assert moved.json()["omnigent.ai:group"] == {"id": "design", "name": "Delivery"}
+
+    # Code-point cap (64 chars) is aligned across route, rename, and sys_task tool.
+    combining_65 = "A" + "\u0301" * 64
+    assert display_width(combining_65) == 1
+    bad_cp_create = await api_client.post(
+        "/v1/me/tasks/native",
+        json={"title": "Combining key", "project": proj_a.id, "key": combining_65},
+    )
+    assert bad_cp_create.status_code == 422
+    bad_cp_ren = await api_client.patch(
+        "/v1/me/tasks/native/series",
+        json={"project": proj_a.id, "series_id": series_id, "name": combining_65},
+    )
+    assert bad_cp_ren.status_code == 422
+    with pytest.raises(ValueError, match="within 64"):
+        validate_task_arguments({"action": "create", "title": "x", "key": combining_65})
+
+
+def test_legacy_custom_id_backfill_and_session_fence_on_rename(db_uri: str) -> None:
+    owner = "fence-owner@example.test"
+    proj_id = "55555555555555555555555555555555"
+    now_ts = NOW.timestamp()
+    engine = get_or_create_engine(db_uri)
+
+    # Seed a legacy pre-S4 native source lacking series_aliases and an uncatalogued custom ID.
+    with engine.begin() as conn:
+        conn.execute(
+            sa.insert(SqlTaskBoardSource),
+            [
+                {
+                    "workspace_id": 0,
+                    "owner_id": owner,
+                    "source_id": "native",
+                    "created_at": now_ts,
+                    "issues": [],
+                    "snapshot_state": {"native": True},
+                }
+            ],
+        )
+        conn.execute(
+            sa.insert(SqlTaskBoardItem),
+            [
+                {
+                    "workspace_id": 0,
+                    "owner_id": owner,
+                    "source_id": "native",
+                    "uid": "legacy-custom-1",
+                    "body": {
+                        "@type": "Task",
+                        "uid": "legacy-custom-1",
+                        "created": STAMP,
+                        "updated": STAMP,
+                        "title": "Legacy custom series",
+                        "progress": "needs-action",
+                        "sequence": 0,
+                        "omnigent.ai:project": proj_id,
+                        "omnigent.ai:group": {"id": "legacy-42", "name": "Design"},
+                    },
+                    "progress": "needs-action",
+                    "group_id": "legacy-42",
+                    "project_key": proj_id,
+                    "source_updated": now_ts,
+                    "sequence": 0,
+                    "closed_at": None,
+                    "closed_seen_at": None,
+                    "closed_key": None,
+                    "planned_key": None,
+                    "key_text": "",
+                    "changed_at": now_ts,
+                    "gone_at": None,
+                }
+            ],
+        )
+
+    store = TaskBoardStore(db_uri)
+    created = store.native_create(
+        owner,
+        f"user:{owner}",
+        {"title": "Follow-up design", "project": proj_id, "series": "Design"},
+    )
+    assert created["omnigent.ai:group"] == {"id": "legacy-42", "name": "Design"}
+
+    # A rejecting session fence must block native_rename_series at commit just like native_update.
+    @contextmanager
+    def _rejecting_fence(_session: Any, _session_id: str):
+        raise ReportError("session_archived", "actor", "Session archived", status=409)
+        yield False
+
+    fenced_store = TaskBoardStore(db_uri)
+    fenced_store.session_fence = _rejecting_fence
+    with pytest.raises(ReportError) as fence_exc:
+        fenced_store.native_rename_series(
+            owner,
+            "session:dead-session",
+            "legacy-42",
+            "Blocked Rename",
+            project=proj_id,
+        )
+    assert fence_exc.value.code == "session_archived"
+    item = store.get_item(owner, "native", "legacy-custom-1")
+    assert item is not None
+    assert item["omnigent.ai:group"] == {"id": "legacy-42", "name": "Design"}
+
 
 async def test_native_update_repairs_legacy_wide_fields_independently(
     db_uri: str,
@@ -654,6 +802,99 @@ def test_native_create_and_series_rename_cost_bounded(
     assert not any(
         "count(" in s.lower() and "task_board_items" in s.lower() for s in create_sql_2200
     ), f"Unexpected COUNT(*) scan on native_create: {create_sql_2200}"
+
+    # Verify default-ID series in another project do not bloat rename snapshot_state payload.
+    other_proj = "66666666666666666666666666666666"
+
+    def _snapshot_state_bytes() -> int:
+        with engine.connect() as conn:
+            val = conn.execute(
+                sa.select(SqlTaskBoardSource.snapshot_state).where(
+                    SqlTaskBoardSource.workspace_id == 0,
+                    SqlTaskBoardSource.owner_id == owner,
+                    SqlTaskBoardSource.source_id == "native",
+                )
+            ).scalar()
+        return len(json.dumps(val))
+
+    for i in range(5):
+        store.native_create(
+            owner,
+            f"user:{owner}",
+            {"title": f"Cat {i}", "project": other_proj, "series": f"Other Series {i}"},
+        )
+    bytes_small = _snapshot_state_bytes()
+    for i in range(5, 35):
+        store.native_create(
+            owner,
+            f"user:{owner}",
+            {"title": f"Cat {i}", "project": other_proj, "series": f"Other Series {i}"},
+        )
+    bytes_grown = _snapshot_state_bytes()
+    assert bytes_grown == bytes_small
+
+    # Legacy owner already at quota: first rejection backfills item_count; second avoids COUNT(*).
+    quota_owner = "quota-legacy@example.test"
+    with engine.begin() as conn:
+        conn.execute(
+            sa.insert(SqlTaskBoardSource),
+            [
+                {
+                    "workspace_id": 0,
+                    "owner_id": quota_owner,
+                    "source_id": "native",
+                    "created_at": now_ts,
+                    "issues": [],
+                    "snapshot_state": {"native": True},
+                }
+            ],
+        )
+        conn.execute(
+            sa.insert(SqlTaskBoardItem),
+            [
+                {
+                    "workspace_id": 0,
+                    "owner_id": quota_owner,
+                    "source_id": "native",
+                    "uid": f"q-{i}",
+                    "body": {
+                        "@type": "Task",
+                        "uid": f"q-{i}",
+                        "updated": STAMP,
+                        "title": f"Q {i}",
+                        "progress": "needs-action",
+                        "sequence": 0,
+                    },
+                    "progress": "needs-action",
+                    "group_id": "",
+                    "project_key": "",
+                    "source_updated": now_ts,
+                    "sequence": 0,
+                    "closed_at": None,
+                    "closed_seen_at": None,
+                    "closed_key": None,
+                    "planned_key": None,
+                    "key_text": "",
+                    "changed_at": now_ts,
+                    "gone_at": None,
+                }
+                for i in range(2)
+            ],
+        )
+    capped_store = TaskBoardStore(db_uri, limits=TaskBoardLimits(max_entries=2))
+    with pytest.raises(ReportError) as q1:
+        capped_store.native_create(quota_owner, f"user:{quota_owner}", {"title": "Over 1"})
+    assert q1.value.code == "item_limit"
+
+    def _reject_again() -> None:
+        with pytest.raises(ReportError) as q2:
+            capped_store.native_create(quota_owner, f"user:{quota_owner}", {"title": "Over 2"})
+        assert q2.value.code == "item_limit"
+
+    _, quota_sqls = _measure_sql(_reject_again)
+    assert not any(
+        "count(" in s.lower() and "task_board_items" in s.lower() for s in quota_sqls
+    ), f"Repeated COUNT(*) scan on rejected create: {quota_sqls}"
 
     # On PostgreSQL, EXPLAIN ANALYZE the exact rename SELECT ... FOR UPDATE query.
     if engine.dialect.name == "postgresql":

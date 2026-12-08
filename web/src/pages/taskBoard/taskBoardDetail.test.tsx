@@ -652,3 +652,22 @@ it("clips wide key and series in header while visibly showing full text and desc
   expect(screen.getByText(longSeries)).toBeVisible();
   expect(screen.getByText("Full series description text")).toBeVisible();
 });
+
+it("preserves explicit hex-like user key and series labels in the card", () => {
+  const hexLabel = "0123456789abcdef";
+  const hexTask = {
+    ...task,
+    "omnigent.ai:key": hexLabel,
+    "omnigent.ai:group": { id: "ser-hex", name: hexLabel },
+    "omnigent.ai:sourceDisplay": {
+      ...task["omnigent.ai:sourceDisplay"]!,
+      identity: {
+        ...task["omnigent.ai:sourceDisplay"]!.identity!,
+        key: hexLabel,
+        groupLabel: hexLabel,
+      },
+    },
+  };
+  mount(hexTask, undefined, [], [hexTask], true);
+  expect(screen.getAllByText(hexLabel).length).toBeGreaterThanOrEqual(2);
+});

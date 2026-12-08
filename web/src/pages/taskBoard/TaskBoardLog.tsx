@@ -254,7 +254,16 @@ export function TaskBoardLog({
         task?.["omnigent.ai:sourceDisplay"]?.identity?.groupId ?? task?.["omnigent.ai:group"]?.id;
     return groupId ?? "";
   };
-  const eventGroup = (event: LogEvent) => JSON.stringify([event.source, groupIdOf(event)]);
+  const eventGroup = (event: LogEvent) => {
+    const groupId = groupIdOf(event);
+    if (event.source === "native") {
+      const eventProject = taskOf(event)?.["omnigent.ai:project"] ?? "";
+      if (groupId && groupId !== eventProject) {
+        return JSON.stringify([event.source, eventProject, groupId]);
+      }
+    }
+    return JSON.stringify([event.source, groupId]);
+  };
   /**
    * Routes and older saved filters may carry a bare group id, which matches that
    * group in any source; a qualified value matches its own source and id.
@@ -381,15 +390,14 @@ export function TaskBoardLog({
     if (kind !== "all" && item.category !== kind) continue;
     const task = taskOf(event),
       mother = eventMother(event, task, sessions),
-      identity = task?.["omnigent.ai:sourceDisplay"]?.identity,
-      groupId = identity?.groupId ?? task?.["omnigent.ai:group"]?.id;
+      identity = task?.["omnigent.ai:sourceDisplay"]?.identity;
     const root = richOf(event)?.rootSessionId;
     const key =
       by === "time"
         ? localDay(event.time)
         : by === "mother"
           ? (root ?? mother?.id ?? "none")
-          : JSON.stringify([event.source, groupId]);
+          : eventGroup(event);
     const rootSession = root ? roots.get(root) : mother ? roots.get(mother.id) : undefined;
     const day = localDay(event.time);
     const label =

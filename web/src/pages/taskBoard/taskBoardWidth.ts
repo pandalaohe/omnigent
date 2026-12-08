@@ -1,6 +1,7 @@
 // Versioned Unicode display-column width helpers kept in lockstep with server display_width.py.
 
 export const MAX_DISPLAY_COLUMNS = 20;
+export const MAX_DISPLAY_CODE_POINTS = 64;
 export const DISPLAY_WIDTH_UNICODE_VERSION = "15.0.0";
 
 export const ZERO_WIDTH_RANGES: readonly (readonly [number, number])[] = [
@@ -547,4 +548,9 @@ export function clipDisplayWidth(value: string, limit = MAX_DISPLAY_COLUMNS): st
 
 export function isClippedDisplayWidth(value: string, limit = MAX_DISPLAY_COLUMNS): boolean {
   return displayWidth(value) > limit;
+}
+
+/** Count Unicode scalar values (matches Python len(str) across surrogate pairs). */
+export function codePointLength(value: string): number {
+  return Array.from(value).length;
 }

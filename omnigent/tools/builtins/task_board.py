@@ -93,11 +93,11 @@ def _check_native_fields(arguments: Mapping[str, object], *, allow_null: bool) -
     if "key" in arguments:
         key = arguments["key"]
         if not (key is None and allow_null):
-            _require_nonblank_str(key, "key", 128)
+            _require_nonblank_str(key, "key", 64)
     if "series" in arguments:
         series = arguments["series"]
         if not (series is None and allow_null):
-            _require_nonblank_str(series, "series", 128)
+            _require_nonblank_str(series, "series", 64)
     if "description" in arguments:
         _check_optional_str(arguments["description"], "description", 20000, allow_null=allow_null)
     if "progress" in arguments:
@@ -132,7 +132,7 @@ def _check_native_fields(arguments: Mapping[str, object], *, allow_null: bool) -
         else:
             _require_nonblank_str(group["id"], "group.id", 64)
             if "name" in group and group["name"] is not None:
-                _require_nonblank_str(group["name"], "group.name", 128)
+                _require_nonblank_str(group["name"], "group.name", 64)
     if "owner" in arguments:
         _check_owner(arguments["owner"], allow_null=allow_null)
 
@@ -425,23 +425,24 @@ class SysTaskTool(Tool):
                         "project": {"type": ["string", "null"], "maxLength": 64},
                         "key": {
                             "type": ["string", "null"],
-                            "maxLength": 128,
+                            "maxLength": 64,
                             "description": (
                                 "Optional short key shown as the task's badge. Any format, "
-                                "at most 20 display columns: CJK, full-width, and emoji "
-                                "characters count 2, others 1 (about 10 CJK characters or "
-                                "20 ASCII). If the user has no key in mind, ask them to pick "
-                                "one within this limit, or leave it empty."
+                                "at most 20 display columns (and at most 64 characters): "
+                                "CJK, full-width, and emoji characters count 2, others 1 "
+                                "(about 10 CJK characters or 20 ASCII). If the user has no "
+                                "key in mind, ask them to pick one within this limit, or "
+                                "leave it empty."
                             ),
                         },
                         "series": {
                             "type": ["string", "null"],
-                            "maxLength": 128,
+                            "maxLength": 64,
                             "description": (
                                 "Optional series name inside the project (or null on update to "
-                                "clear). Any format, at most 20 display columns: CJK, full-width, "
-                                "and emoji characters count 2, others 1 (about 10 CJK characters "
-                                "or 20 ASCII)."
+                                "clear). Any format, at most 20 display columns (and at most "
+                                "64 characters): CJK, full-width, and emoji characters count 2, "
+                                "others 1 (about 10 CJK characters or 20 ASCII)."
                             ),
                         },
                         "group": {

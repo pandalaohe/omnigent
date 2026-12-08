@@ -578,11 +578,12 @@ export function TaskBoardDetail({
       )}
     </div>
   );
-  const fullTaskKey = activityTaskKey(current);
-  const fullGroupName = activityName(
-    display?.identity?.groupLabel,
-    current["omnigent.ai:group"]?.name,
-  );
+  const fullTaskKey =
+    display?.identity?.key?.trim() || current["omnigent.ai:key"]?.trim() || undefined;
+  const fullGroupName =
+    display?.identity?.groupLabel?.trim() ||
+    current["omnigent.ai:group"]?.name?.trim() ||
+    undefined;
   const groupDescription = current["omnigent.ai:group"]?.description?.trim() || undefined;
   const showFullIdentity =
     (Boolean(fullTaskKey) && isClippedDisplayWidth(fullTaskKey!)) ||

@@ -1692,4 +1692,102 @@ describe("TaskBoardNavBadge, route star ordering, and real project-lane create",
     });
     expect((submitted?.group as Record<string, unknown> | undefined)?.name).toBeUndefined();
   });
+
+  it("blocks keys exceeding 64 code points even within 20 display columns and sends project:null for no-project series", async () => {
+    let postBody: Record<string, unknown> | null = null;
+    mocks.fetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === "/v1/me/tasks/native" && init?.method === "POST") {
+        postBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return Response.json({
+          uid: "n-noproj-1",
+          title: postBody.title,
+          progress: "needs-action",
+          "omnigent.ai:source": "native",
+          "omnigent.ai:group": { id: "s-1", name: "无项目" },
+        });
+      }
+      return Response.json({});
+    });
+    const onCreated = vi.fn();
+    renderWithQuery(<TaskNativeCreate sessions={[]} tasks={[]} onCreated={onCreated} />);
+    fireEvent.click(screen.getByRole("button", { name: "New task" }));
+    fireEvent.change(screen.getByLabelText("Quick add task"), {
+      target: { value: "No project task" },
+    });
+    const keyInput = screen.getByLabelText(/Key \(optional\)/);
+    fireEvent.change(keyInput, { target: { value: `A${"\u0301".repeat(64)}` } });
+    expect(screen.getByRole("button", { name: "Create task" })).toBeDisabled();
+    fireEvent.change(keyInput, { target: { value: "OK-1" } });
+    fireEvent.change(screen.getByLabelText(/Series/), { target: { value: "__new" } });
+    fireEvent.change(screen.getByLabelText(/New series name/), { target: { value: "无项目" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create task" }));
+    await waitFor(() => expect(onCreated).toHaveBeenCalled());
+    expect(postBody).toMatchObject({
+      title: "No project task",
+      project: null,
+      key: "OK-1",
+      series: "无项目",
+    });
+  });
+
+  it("ignores late rename responses after switching to another lane's draft", async () => {
+    let resolveFirst!: (resp: Response) => void;
+    mocks.fetch.mockImplementation((url: string, init?: RequestInit) => {
+      if (url === "/v1/me/tasks/native/series" && init?.method === "PATCH") {
+        return new Promise<Response>((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      return Promise.resolve(Response.json({}));
+    });
+    const taskA: BoardTask = {
+      uid: "n-late-a",
+      title: "Alpha task",
+      progress: "in-process",
+      updated: "2026-12-08T08:00:00Z",
+      "omnigent.ai:source": "native",
+      "omnigent.ai:project": "proj-a",
+      "omnigent.ai:group": { id: "design", name: "Alpha Series" },
+    };
+    const taskB: BoardTask = {
+      uid: "n-late-b",
+      title: "Beta task",
+      progress: "in-process",
+      updated: "2026-12-08T09:00:00Z",
+      "omnigent.ai:source": "native",
+      "omnigent.ai:project": "proj-b",
+      "omnigent.ai:group": { id: "design", name: "Beta Series" },
+    };
+    renderWithQuery(
+      <MemoryRouter>
+        <TaskBoardRoutes
+          tasks={[taskA, taskB]}
+          sources={[{ id: "native", name: "Omnigent", source: null }]}
+          sessions={[]}
+          aliases={{}}
+          mode="group"
+          onMode={() => {}}
+          focus={[]}
+          onFocus={() => {}}
+          onSelect={() => {}}
+          scheduled={[]}
+        />
+      </MemoryRouter>,
+    );
+    const renameButtons = screen.getAllByRole("button", { name: "Rename series" });
+    fireEvent.click(renameButtons[0]);
+    fireEvent.change(screen.getByLabelText("Series name"), { target: { value: "Renamed A" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    // Switch to lane B while lane A's PATCH is still in flight.
+    fireEvent.click(renameButtons[1]);
+    const laneBInput = screen.getByLabelText("Series name") as HTMLInputElement;
+    fireEvent.change(laneBInput, { target: { value: "Draft B" } });
+    // Now resolve lane A's late response -> lane B's draft must remain intact.
+    resolveFirst(
+      Response.json({ project: "proj-a", series_id: "design", name: "Renamed A", updated: 1 }),
+    );
+    await waitFor(() =>
+      expect((screen.getByLabelText("Series name") as HTMLInputElement).value).toBe("Draft B"),
+    );
+  });
 });

@@ -45,6 +45,7 @@ def validate_display_width(
     path: str,
     field_label: str,
     limit: int = MAX_DISPLAY_COLUMNS,
+    max_chars: int = 64,
     require_nonblank: bool = False,
     enforce_width: bool = True,
     trim: bool = True,
@@ -77,6 +78,14 @@ def validate_display_width(
             ),
             status=422,
             params={"path": path, "width": width, "limit": limit},
+        )
+    if enforce_width and len(measured) > max_chars:
+        raise ReportError(
+            "too_long",
+            path,
+            f"{field_label} exceeds {max_chars} characters",
+            status=422,
+            params={"path": path, "max_chars": max_chars},
         )
     return measured
 

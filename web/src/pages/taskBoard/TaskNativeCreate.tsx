@@ -17,8 +17,10 @@ import type { BoardTask } from "./taskBoardData";
 import type { BoardSession } from "./taskBoardNative";
 import { t } from "./taskBoardText";
 import {
+  MAX_DISPLAY_CODE_POINTS,
   MAX_DISPLAY_COLUMNS,
   clipDisplayWidth,
+  codePointLength,
   displayWidth,
   hasInvalidDisplayChars,
 } from "./taskBoardWidth";
@@ -135,22 +137,28 @@ function TaskNativeCreateBody({
   const keyWidth = displayWidth(trimmedKey);
   const keyInvalid = hasInvalidDisplayChars(keyText);
   const keyOver = keyWidth > MAX_DISPLAY_COLUMNS;
+  const keyTooLong = codePointLength(trimmedKey) > MAX_DISPLAY_CODE_POINTS;
   const isNewSeries = seriesChoice === NEW_SERIES_VALUE;
   const trimmedSeries = newSeriesName.trim();
   const seriesWidth = displayWidth(trimmedSeries);
   const seriesInvalid = isNewSeries && hasInvalidDisplayChars(newSeriesName);
   const seriesOver = isNewSeries && seriesWidth > MAX_DISPLAY_COLUMNS;
+  const seriesTooLong = isNewSeries && codePointLength(trimmedSeries) > MAX_DISPLAY_CODE_POINTS;
   const seriesBlank = isNewSeries && !trimmedSeries;
   const keyFieldError = keyInvalid
     ? t("attn.create.invalidDisplayChars")
     : keyOver
       ? t("attn.create.keyTooWide", { used: keyWidth, limit: MAX_DISPLAY_COLUMNS })
-      : null;
+      : keyTooLong
+        ? t("attn.create.keyTooLong", { max: MAX_DISPLAY_CODE_POINTS })
+        : null;
   const seriesFieldError = seriesInvalid
     ? t("attn.create.invalidDisplayChars")
     : seriesOver
       ? t("attn.create.seriesTooWide", { used: seriesWidth, limit: MAX_DISPLAY_COLUMNS })
-      : null;
+      : seriesTooLong
+        ? t("attn.create.seriesTooLong", { max: MAX_DISPLAY_CODE_POINTS })
+        : null;
   const formBlocked = Boolean(keyFieldError || seriesFieldError || seriesBlank);
 
   const resetForm = () => {
@@ -244,9 +252,14 @@ function TaskNativeCreateBody({
           full && seriesChoice && seriesChoice !== NEW_SERIES_VALUE
             ? availableSeries.find((item) => item.id === seriesChoice)
             : undefined;
+        const hasSeriesPayload = Boolean((full && isNewSeries && trimmedSeries) || pickedSeries);
         const created = await createNativeTask({
           title,
-          ...(selectedProjectId ? { project: selectedProjectId } : {}),
+          ...(selectedProjectId
+            ? { project: selectedProjectId }
+            : hasSeriesPayload
+              ? { project: null }
+              : {}),
           ...(full && trimmedKey ? { key: trimmedKey } : {}),
           ...(full && isNewSeries && trimmedSeries
             ? { series: trimmedSeries }

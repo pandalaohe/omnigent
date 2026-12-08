@@ -48,8 +48,8 @@ class NativeFields(_Body):
     due: str | None = None
     timeZone: str | None = None
     project: str | None = Field(default=None, max_length=64)
-    key: str | None = Field(default=None, max_length=128)
-    series: str | None = Field(default=None, max_length=128)
+    key: str | None = Field(default=None, max_length=64)
+    series: str | None = Field(default=None, max_length=64)
     group: dict[str, Any] | None = None
     owner: str | None = None
 
@@ -61,7 +61,7 @@ class NativePatch(NativeFields):
 class NativeSeriesRename(_Body):
     project: str | None = Field(default=None, max_length=64)
     series_id: str = Field(min_length=1, max_length=64)
-    name: str = Field(min_length=1, max_length=128)
+    name: str = Field(min_length=1, max_length=64)
 
 
 class CommentBody(_Body):

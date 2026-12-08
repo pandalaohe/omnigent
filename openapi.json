@@ -9403,7 +9403,7 @@
           "key": {
             "anyOf": [
               {
-                "maxLength": 128,
+                "maxLength": 64,
                 "type": "string"
               },
               {
@@ -9491,7 +9491,7 @@
           "series": {
             "anyOf": [
               {
-                "maxLength": 128,
+                "maxLength": 64,
                 "type": "string"
               },
               {
@@ -9658,7 +9658,7 @@
           "key": {
             "anyOf": [
               {
-                "maxLength": 128,
+                "maxLength": 64,
                 "type": "string"
               },
               {
@@ -9746,7 +9746,7 @@
           "series": {
             "anyOf": [
               {
-                "maxLength": 128,
+                "maxLength": 64,
                 "type": "string"
               },
               {
@@ -9823,7 +9823,7 @@
         "additionalProperties": false,
         "properties": {
           "name": {
-            "maxLength": 128,
+            "maxLength": 64,
             "minLength": 1,
             "title": "Name",
             "type": "string"

@@ -51,8 +51,10 @@ import {
   type AttentionRowRecord,
 } from "./taskAttentionApi";
 import {
+  MAX_DISPLAY_CODE_POINTS,
   MAX_DISPLAY_COLUMNS,
   clipDisplayWidth,
+  codePointLength,
   displayWidth,
   hasInvalidDisplayChars,
 } from "./taskBoardWidth";
@@ -227,6 +229,11 @@ const taskKey = (task: BoardTask) =>
   clipDisplayWidth(
     task["omnigent.ai:sourceDisplay"]?.identity?.key ?? task["omnigent.ai:key"] ?? task.uid,
   );
+const optionalTaskKey = (task: BoardTask): string | undefined => {
+  const raw = task["omnigent.ai:sourceDisplay"]?.identity?.key ?? task["omnigent.ai:key"];
+  const trimmed = raw?.trim();
+  return trimmed ? trimmed : undefined;
+};
 function RouteAgentMark(props: Parameters<typeof BoardIdentityMark>[0]) {
   return props.product === "claude" ? (
     <span className="tb-identity-mark tb-brand-claude" aria-hidden="true">
@@ -498,6 +505,7 @@ function RouteLanes(props: TaskBoardRoutesProps) {
   const [watchedOnly, setWatchedOnly] = useState(false);
   const [starredOnly, setStarredOnly] = useState(false);
   const [renamingSeries, setRenamingSeries] = useState<{
+    reqId: number;
     laneId: string;
     seriesId: string;
     projectId: string | null;
@@ -505,6 +513,7 @@ function RouteLanes(props: TaskBoardRoutesProps) {
     busy: boolean;
     error: string | null;
   } | null>(null);
+  const renameReqSeqRef = useRef(0);
   const invalidateAttention = useInvalidateAttention();
   const [createRequest, setCreateRequest] = useState<{
     projectId: string;
@@ -826,11 +835,15 @@ function RouteLanes(props: TaskBoardRoutesProps) {
     const renameWidth = isRenamingThis ? displayWidth(renameTrimmed) : 0;
     const renameInvalid = isRenamingThis && hasInvalidDisplayChars(renamingSeries.draft);
     const renameOver = isRenamingThis && renameWidth > MAX_DISPLAY_COLUMNS;
+    const renameTooLong =
+      isRenamingThis && codePointLength(renameTrimmed) > MAX_DISPLAY_CODE_POINTS;
     const renameFieldError = renameInvalid
       ? t("attn.create.invalidDisplayChars")
       : renameOver
         ? t("attn.create.seriesTooWide", { used: renameWidth, limit: MAX_DISPLAY_COLUMNS })
-        : null;
+        : renameTooLong
+          ? t("attn.create.seriesTooLong", { max: MAX_DISPLAY_CODE_POINTS })
+          : null;
     const submitSeriesRename = async () => {
       if (!isRenamingThis || !renamingSeries) return;
       if (!renameTrimmed) {
@@ -841,6 +854,8 @@ function RouteLanes(props: TaskBoardRoutesProps) {
         setRenamingSeries({ ...renamingSeries, error: renameFieldError });
         return;
       }
+      const submittedReqId = renamingSeries.reqId;
+      const submittedLaneId = renamingSeries.laneId;
       setRenamingSeries({ ...renamingSeries, busy: true, error: null });
       try {
         await renameNativeSeries({
@@ -848,11 +863,15 @@ function RouteLanes(props: TaskBoardRoutesProps) {
           series_id: renamingSeries.seriesId,
           name: renameTrimmed,
         });
-        setRenamingSeries(null);
+        setRenamingSeries((curr) =>
+          curr && curr.laneId === submittedLaneId && curr.reqId === submittedReqId ? null : curr,
+        );
         invalidateAttention();
       } catch (err) {
         setRenamingSeries((curr) =>
-          curr ? { ...curr, busy: false, error: formatAttentionError(err) } : null,
+          curr && curr.laneId === submittedLaneId && curr.reqId === submittedReqId
+            ? { ...curr, busy: false, error: formatAttentionError(err) }
+            : curr,
         );
       }
     };
@@ -904,6 +923,7 @@ function RouteLanes(props: TaskBoardRoutesProps) {
                         isRenamingThis
                           ? null
                           : {
+                              reqId: ++renameReqSeqRef.current,
                               laneId: lane.id,
                               seriesId: nativeSeriesInfo.seriesId,
                               projectId: nativeSeriesInfo.projectId,
@@ -2360,16 +2380,19 @@ function RouteMap({
                               })}
                             </div>
                             <ul>
-                              {children.slice(0, 5).map((task) => (
-                                <li key={taskIdentity(task)}>
-                                  <button type="button" onClick={() => selectPanelTask(task)}>
-                                    <code>
-                                      {task["omnigent.ai:sourceDisplay"]?.identity?.key ?? task.uid}
-                                    </code>
-                                    <span>{taskTitle(task)}</span>
-                                  </button>
-                                </li>
-                              ))}
+                              {children.slice(0, 5).map((task) => {
+                                const badgeKey = optionalTaskKey(task);
+                                return (
+                                  <li key={taskIdentity(task)}>
+                                    <button type="button" onClick={() => selectPanelTask(task)}>
+                                      {badgeKey && (
+                                        <code title={badgeKey}>{clipDisplayWidth(badgeKey)}</code>
+                                      )}
+                                      <span>{taskTitle(task)}</span>
+                                    </button>
+                                  </li>
+                                );
+                              })}
                             </ul>
                             {children.length > 5 && (
                               <small>
@@ -2392,16 +2415,19 @@ function RouteMap({
                             1) *
                             12,
                         )
-                        .map((task) => (
-                          <li key={taskIdentity(task)}>
-                            <button type="button" onClick={() => selectPanelTask(task)}>
-                              <code>
-                                {task["omnigent.ai:sourceDisplay"]?.identity?.key ?? task.uid}
-                              </code>
-                              <span>{taskTitle(task)}</span>
-                            </button>
-                          </li>
-                        ))}
+                        .map((task) => {
+                          const badgeKey = optionalTaskKey(task);
+                          return (
+                            <li key={taskIdentity(task)}>
+                              <button type="button" onClick={() => selectPanelTask(task)}>
+                                {badgeKey && (
+                                  <code title={badgeKey}>{clipDisplayWidth(badgeKey)}</code>
+                                )}
+                                <span>{taskTitle(task)}</span>
+                              </button>
+                            </li>
+                          );
+                        })}
                     </ul>
                     <BoardPager
                       page={Math.min(panelPage, Math.max(0, Math.ceil(panelTasks.length / 12) - 1))}
