@@ -2657,6 +2657,9 @@ class AcpExecutor(Executor):
         self._argv: list[str] = split_command_argv(config.command, is_windows=IS_WINDOWS)
         if not self._argv:
             raise ValueError("AcpAgentConfig.command is empty")
+        # Model the next spawn starts on; Antigravity's launch argv names it so a
+        # wrapper in front of ``agy`` can account the launch to that model.
+        self._launch_model: str | None = None
         # Short per-instance TEMP/TMP dir created on Windows for Antigravity
         # to keep unpacked runtime archive paths under Windows' 260-char MAX_PATH.
         self._agy_runtime_temp_dir: Path | None = None
@@ -2854,10 +2857,11 @@ class AcpExecutor(Executor):
         self._model_options = []
         env = self._build_spawn_env()
         try:
-            resolved_argv: list[str] | None = None
+            launch_argv = self._launch_argv()
+            resolved_argv: list[str] | None = None if launch_argv == self._argv else launch_argv
             if IS_WINDOWS:
                 resolved_argv, shim_env = resolve_windows_command_argv(
-                    self._argv, env=env, is_windows=True
+                    launch_argv, env=env, is_windows=True
                 )
                 if shim_env:
                     merged_env = merge_shim_env(
@@ -3519,6 +3523,18 @@ class AcpExecutor(Executor):
     # ------------------------------------------------------------------
     # ACP handshake
     # ------------------------------------------------------------------
+
+    def _launch_argv(self) -> list[str]:
+        """Return the spawn argv, naming the launch model for ``agy acp``.
+
+        ``agy acp`` rejects ``--model``; agy's global flag goes before the
+        subcommand. agy keeps ACP sessions on their own default (the model is
+        still selected over ACP), while a launcher in front of it can read it.
+        """
+        model = self._launch_model
+        if not model or model == "__default__" or not self._is_agy_acp:
+            return list(self._argv)
+        return [self._argv[0], f"--model={model}", *self._argv[1:]]
 
     def _is_agy_command(self) -> bool:
         config = getattr(self, "_config", None)
@@ -7915,6 +7931,11 @@ class AcpExecutor(Executor):
         self._capture_omnigent_session_id(config)
         try:
             if self._proc is None or self._proc.returncode is not None:
+                # The model this turn selects, computed before the spawn resets
+                # the session state the fallback default reads.
+                self._launch_model = self._model_override_target(
+                    config.model if config is not None else None
+                )
                 await self._start_process()
             self._start_effort = config.extra.get("reasoning_effort") if config else None
             self._initialization_deadline = (
