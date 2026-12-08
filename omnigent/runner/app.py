@@ -9269,6 +9269,8 @@ def create_runner_app(
         response = await _native_interrupt_runner.interrupt(
             _session_harness_name(session_id), session_id, prompt_pending=prompt_pending
         )
+        # Read before any await, so it is this interrupt's own MCP startup stop.
+        codex_startup_stopped = _native_interrupt_runner.take_codex_startup_stop(session_id)
         if response is not None:
             return response
         if await _cancel_inprocess_turn(
@@ -9278,6 +9280,9 @@ def create_runner_app(
             return Response(status_code=204)
         await _settle_codex_native_stop(session_id, turn_ended=False)
         _settle_stop_without_turn(session_id)
+        if codex_startup_stopped:
+            # No turn to cancel, but the Stop did cancel Codex's MCP startup: not a no-op.
+            return Response(status_code=204)
         return JSONResponse(status_code=200, content={"interrupted": False, "reason": "idle"})
 
     async def _resync_turn_state(
