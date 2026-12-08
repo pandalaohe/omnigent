@@ -330,6 +330,38 @@ def test_snapshot_reports_rolling_request_windows_and_process_metrics() -> None:
     assert snapshot.rss_mib == 128.0
 
 
+@pytest.mark.parametrize(
+    ("delays_s", "verdict"),
+    [
+        # One outlier in a minute of prompt heartbeats does not flip the verdict.
+        ([0.002] * 59 + [0.46], "normal"),
+        ([0.002] * 50 + [0.3] * 10, "slow"),
+        # One pause of a second or more is felt even when the tail stays prompt.
+        ([0.002] * 59 + [1.5], "slow"),
+        ([0.002] * 50 + [1.2] * 10, "stalled"),
+        # A single heartbeat as late as the watchdog's stall report is a stall on its own.
+        ([0.002] * 59 + [6.0], "stalled"),
+    ],
+)
+def test_loop_delay_window_drives_responsiveness_verdict(
+    delays_s: list[float], verdict: str
+) -> None:
+    """p95 and max come from the last 60 s of heartbeat delays; older ones drop out."""
+    from omnigent.server.system_status import server_responsiveness
+
+    inputs = _FakeMetricInputs()
+    metrics = _fake_metrics(inputs)
+    assert server_responsiveness(metrics.snapshot())["verdict"] == "unknown"
+    metrics.record_loop_delay(9.0)  # falls out of the window below
+    inputs.wall = 30.0
+    for delay in delays_s:
+        inputs.wall += 1.0
+        metrics.record_loop_delay(delay)
+    snapshot = metrics.snapshot()
+    assert snapshot.loop_delay_max_ms == pytest.approx(max(delays_s) * 1000.0)
+    assert server_responsiveness(snapshot)["verdict"] == verdict
+
+
 def test_snapshot_tracks_active_websocket_connections() -> None:
     """
     Active WebSocket counters increment, decrement, and never underflow.

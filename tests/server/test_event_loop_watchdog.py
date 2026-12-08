@@ -18,6 +18,7 @@ import pytest
 from omnigent.debug_logging import PRIMARY_SESSION_ID_ENV_VAR, record_to_row
 from omnigent.runner.identity import RUNNER_ID_ENV_VAR
 from omnigent.util import event_loop_watchdog as watchdog
+from tests._helpers.polling import poll_until_async
 from tests.budgets import budget
 
 
@@ -255,3 +256,55 @@ def test_invalid_process_role_is_rejected() -> None:
     with pytest.raises(ValueError, match="process role"):
         with watchdog.monitor_event_loop(process_role="worker"):
             pytest.fail("Unknown watchdog role was accepted")
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_delay_flips_server_verdict_when_loop_is_blocked() -> None:
+    """A loop blocked by synchronous work reads slow from the heartbeat it already runs."""
+    import time
+
+    from omnigent.server.performance_metrics import ServerPerformanceMetrics
+    from omnigent.server.system_status import server_responsiveness
+
+    metrics = ServerPerformanceMetrics(rss_bytes_fn=lambda: 1, load_avg_fn=lambda: None)
+    failing = Mock(side_effect=RuntimeError("callback bug"))
+    with watchdog.monitor_event_loop(
+        stall_threshold_s=60.0, sample_interval_s=0.05, on_delay=failing
+    ):
+        # A failing callback never stops the heartbeat.
+        await poll_until_async(lambda: failing.call_count >= 2, timeout_s=budget(5))
+
+    with watchdog.monitor_event_loop(
+        stall_threshold_s=60.0, sample_interval_s=0.05, on_delay=metrics.record_loop_delay
+    ):
+        await poll_until_async(
+            lambda: server_responsiveness(metrics.snapshot())["verdict"] == "normal",
+            timeout_s=budget(5),
+        )
+        for _ in range(10):
+            # Each synchronous burst holds the loop like a CPU-bound handler would.
+            time.sleep(0.4)
+            await asyncio.sleep(0.06)
+        snapshot = metrics.snapshot()
+    assert snapshot.loop_delay_p95_ms is not None and snapshot.loop_delay_p95_ms >= 250.0
+    assert server_responsiveness(snapshot)["verdict"] == "slow"
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_delay_is_measured_from_the_timer_deadline() -> None:
+    """Time spent in the delay callback itself never reads as loop delay."""
+    import time
+
+    delays: list[float] = []
+
+    def slow_callback(delay: float) -> None:
+        delays.append(delay)
+        time.sleep(0.2)
+
+    with watchdog.monitor_event_loop(
+        stall_threshold_s=60.0, sample_interval_s=0.3, on_delay=slow_callback
+    ):
+        await poll_until_async(lambda: len(delays) >= 3, timeout_s=budget(10))
+    # Counting the callback would make every delay at least 0.2 s; the minimum
+    # keeps one scheduling hiccup on a shared runner from failing the test.
+    assert min(delays) < 0.1

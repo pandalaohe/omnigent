@@ -1988,3 +1988,108 @@ def test_urgent_pushes_across_minute_boundary_do_not_inflate_duration(tmp_path: 
         assert (0, "host_edge:cpu") not in hub._findings
     finally:
         hub.close()
+
+
+def test_host_load_names_a_pegged_process_the_machine_average_hides(tmp_path: Path) -> None:
+    """One process at a full core on a 32-core host reads ~3 % machine-wide but is flagged."""
+    now = 1_796_210_000.0
+    hub = SystemStatusHub(tmp_path, None)
+
+    def rows(harness_cpu: float) -> list[ResourceProcessRow]:
+        return [
+            ResourceProcessRow(
+                pid=10, ppid=1, name="omnigent", role="daemon", session_id=None, cpu_pct=2.0, rss=1
+            ),
+            ResourceProcessRow(
+                pid=20,
+                ppid=10,
+                name="node",
+                role="harness",
+                session_id="conv_a",
+                cpu_pct=harness_cpu,
+                rss=1,
+            ),
+            # A folded row sums many processes; it is never "one process".
+            ResourceProcessRow(
+                pid=0,
+                ppid=20,
+                name="12 more",
+                role="folded",
+                session_id="conv_a",
+                cpu_pct=400.0,
+                rss=1,
+            ),
+        ]
+
+    try:
+        _connect(hub, host_id="host_big", now=now)
+        stamp = datetime.fromtimestamp(now, UTC).isoformat()
+        hub.ingest(
+            host_id="host_big",
+            workspace_id=0,
+            frame=replace(_frame(cpu_pct=3.4, processes=rows(99.0)), sampled_at=stamp),
+            now=now,
+        )
+        load = hub.host_load(0, "host_big", now=now + 1)
+        assert load["cpu_pct"]["10s"] == 3.4
+        assert load["busiest_process"] == {
+            "pid": 20,
+            "name": "node",
+            "role": "harness",
+            "session_id": "conv_a",
+            "cpu_pct": 99.0,
+            "saturated": True,
+        }
+
+        hub.ingest(
+            host_id="host_big",
+            workspace_id=0,
+            frame=replace(_frame(cpu_pct=3.4, processes=rows(30.0)), sampled_at=stamp),
+            now=now + 2,
+        )
+        quiet = hub.host_load(0, "host_big", now=now + 3)["busiest_process"]
+        assert quiet is not None and quiet["saturated"] is False and quiet["cpu_pct"] == 30.0
+
+        assert hub.host_load(0, "host_big", now=now + 400)["busiest_process"] is None
+    finally:
+        hub.close()
+
+
+def test_server_view_reports_responsiveness_verdict(tmp_path: Path) -> None:
+    """The server card carries the event-loop verdict from the latest metrics snapshot."""
+    from omnigent.server.performance_metrics import ServerPerformanceMetrics
+
+    clock = [100.0]
+    cpu = [0.0]
+    metrics = ServerPerformanceMetrics(
+        clock=lambda: clock[0],
+        process_time_fn=lambda: cpu[0],
+        rss_bytes_fn=lambda: 1,
+        load_avg_fn=lambda: None,
+    )
+    hub = SystemStatusHub(tmp_path, metrics)
+
+    def view_server() -> dict:
+        view = hub.view(
+            user_id="alice",
+            is_admin=True,
+            own_host_ids=set(),
+            own_offline_hosts=[],
+            workspace_id=0,
+            summary=False,
+        )
+        return view["server"]["responsiveness"]
+
+    try:
+        assert view_server()["verdict"] == "unknown"
+        for _ in range(30):
+            clock[0] += 1.0
+            metrics.record_loop_delay(0.003)
+        cpu[0] += 28.5  # 95 % of one core over the 30 s since the baseline
+        metrics.last_snapshot = metrics.snapshot()
+        normal = view_server()
+        assert normal["verdict"] == "normal"
+        assert normal["cpu_saturated"] is True
+        assert normal["loop_delay_max_ms"] == pytest.approx(3.0)
+    finally:
+        hub.close()

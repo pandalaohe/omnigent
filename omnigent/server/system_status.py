@@ -84,6 +84,16 @@ _WINDOW_SLACK_S = 90.0
 
 _CPU_SUSTAIN_MIN_RANGE = (1, 1440)
 
+# Responsiveness verdict over the 60 s event-loop delay window. The tail (p95)
+# drives it so one sub-second outlier does not flip it; one pause of 1 s reads
+# slow and one as long as the watchdog's stall report (5 s) reads stalled.
+SERVER_SLOW_DELAY_MS = 250.0
+SERVER_SLOW_MAX_DELAY_MS = 1000.0
+SERVER_STALLED_DELAY_MS = 1000.0
+SERVER_STALLED_MAX_DELAY_MS = 5000.0
+# A process at this share of one core is at its single-thread (GIL) ceiling.
+PROCESS_SATURATED_PCT = 90.0
+
 _DEFAULT_SETTINGS: dict[str, float] = {
     "cpu_pct": 85.0,
     "cpu_sustain_min": 10,
@@ -204,6 +214,8 @@ class _HostEntry:
     status_entries: list[dict[str, Any]] = field(default_factory=list)
     presence: dict[str, Any] | None = None
     active_cpu_share: float | None = None
+    # Picked once per snapshot so host_load reads stay constant-time.
+    busiest_process: dict[str, Any] | None = None
     last_runner_count: int = 0
     points: list[dict[str, Any]] = field(default_factory=list)
     minute_buffer: list[dict[str, Any]] = field(default_factory=list)
@@ -374,6 +386,7 @@ class SystemStatusHub:
             raw_share = snapshot.pop("active_cpu_share", None)
             entry.active_cpu_share = valid_active_cpu_share(raw_share)
             entry.last_snapshot = snapshot
+            entry.busiest_process = busiest_process(snapshot)
             entry.last_received_at = now
             try:
                 sampled_at = datetime.fromisoformat(frame.sampled_at)
@@ -471,6 +484,8 @@ class SystemStatusHub:
                 "err": err,
                 "load1": snapshot.load_average_1m,
                 "disk_pct": disk_pct,
+                "loop_p95_ms": snapshot.loop_delay_p95_ms,
+                "loop_max_ms": snapshot.loop_delay_max_ms,
             }
         )
 
@@ -836,6 +851,9 @@ class SystemStatusHub:
                     "since": self._started_at,
                     "cpu_count": self._server_cpu_count,
                     "last_point": self._server_points[-1] if self._server_points else None,
+                    "responsiveness": server_responsiveness(
+                        self._metrics.last_snapshot if self._metrics is not None else None
+                    ),
                 }
             return {
                 "revision": self._revision,
@@ -1328,6 +1346,9 @@ class SystemStatusHub:
             "active_cpu_share": (
                 entry.active_cpu_share if fresh_snapshot and entry is not None else None
             ),
+            "busiest_process": (
+                entry.busiest_process if fresh_snapshot and entry is not None else None
+            ),
             "sampled_at": snapshot.get("sampled_at"),
         }
         if include_decision and load["level"] != "unknown":
@@ -1546,6 +1567,7 @@ class SystemStatusHub:
 
     def _reset_telemetry(self, entry: _HostEntry) -> None:
         entry.last_snapshot = None
+        entry.busiest_process = None
         entry.status_entries = []
         entry.presence = None
         entry.active_cpu_share = None
@@ -1563,6 +1585,65 @@ class SystemStatusHub:
             for change in self._level_changes
             if (change.workspace_id, change.host_id) != (entry.workspace_id, entry.host_id)
         ]
+
+
+def server_responsiveness(snapshot: ServerMetricsSnapshot | None) -> dict[str, Any]:
+    """Verdict on how promptly the server's event loop runs, with its numbers.
+
+    ``cpu_one_core_pct`` is process CPU where 100 equals one core; it is shown,
+    not judged, because helper threads can pass 100 % while the loop stays prompt.
+    """
+    if snapshot is None:
+        return {
+            "verdict": "unknown",
+            "loop_delay_p95_ms": None,
+            "loop_delay_max_ms": None,
+            "cpu_one_core_pct": None,
+            "cpu_saturated": False,
+        }
+    p95 = snapshot.loop_delay_p95_ms
+    peak = snapshot.loop_delay_max_ms
+    if p95 is None or peak is None:
+        verdict = "unknown"
+    elif p95 >= SERVER_STALLED_DELAY_MS or peak >= SERVER_STALLED_MAX_DELAY_MS:
+        verdict = "stalled"
+    elif p95 >= SERVER_SLOW_DELAY_MS or peak >= SERVER_SLOW_MAX_DELAY_MS:
+        verdict = "slow"
+    else:
+        verdict = "normal"
+    cpu = float(snapshot.process_cpu_percent)
+    return {
+        "verdict": verdict,
+        "loop_delay_p95_ms": p95,
+        "loop_delay_max_ms": peak,
+        "cpu_one_core_pct": cpu,
+        "cpu_saturated": cpu >= PROCESS_SATURATED_PCT,
+    }
+
+
+def busiest_process(snapshot: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The snapshot's busiest real process; its ``cpu_pct`` is 100 per core."""
+    rows = snapshot.get("processes")
+    best: dict[str, Any] | None = None
+    best_cpu = -1.0
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict) or row.get("role") == "folded" or not row.get("pid"):
+            continue
+        cpu = row.get("cpu_pct")
+        if isinstance(cpu, bool) or not isinstance(cpu, (int, float)) or not math.isfinite(cpu):
+            continue
+        if cpu > best_cpu:
+            best, best_cpu = row, float(cpu)
+    if best is None:
+        return None
+    return {
+        "pid": best.get("pid"),
+        "name": best.get("name"),
+        "role": best.get("role"),
+        "session_id": best.get("session_id"),
+        "cpu_pct": best_cpu,
+        "saturated": best_cpu >= PROCESS_SATURATED_PCT,
+    }
 
 
 def write_history(path: Path, payload: dict[str, Any]) -> None:
@@ -1763,13 +1844,16 @@ def _server_brief_lines(points: list[dict[str, Any]]) -> list[str]:
         f"rss {_format_mb(latest.get('rss', 0))} MB | "
         f"in-flight {int(latest.get('in_flight', 0))} | "
         f"websockets {int(latest.get('websockets', 0))} | "
-        f"disk {float(latest.get('disk_pct', 0.0)):.1f}%",
+        f"disk {float(latest.get('disk_pct', 0.0)):.1f}% | "
+        f"loop delay p95 {_format_ms(latest.get('loop_p95_ms'))} "
+        f"max {_format_ms(latest.get('loop_max_ms'))}",
     ]
     first_t = float(points[0].get("t", 0.0))
     max_cpu = (float(points[0].get("cpu", 0.0)), first_t)
     max_rss = (float(points[0].get("rss", 0.0)), first_t)
     max_in_flight = (float(points[0].get("in_flight", 0.0)), first_t)
     max_disk = (float(points[0].get("disk_pct", 0.0)), first_t)
+    max_loop: tuple[float, float] | None = None
     requests = 0
     errors = 0
     minutes: set[int] = set()
@@ -1780,6 +1864,9 @@ def _server_brief_lines(points: list[dict[str, Any]]) -> list[str]:
         max_rss = _keep_max(max_rss, float(point.get("rss", 0.0)), t)
         max_in_flight = _keep_max(max_in_flight, float(point.get("in_flight", 0.0)), t)
         max_disk = _keep_max(max_disk, float(point.get("disk_pct", 0.0)), t)
+        loop_max = point.get("loop_max_ms")
+        if isinstance(loop_max, (int, float)) and not isinstance(loop_max, bool):
+            max_loop = _keep_max(max_loop, float(loop_max), t)
         requests += int(point.get("req", 0))
         errors += int(point.get("err", 0))
     error_pct = errors / requests * 100.0 if requests else 0.0
@@ -1788,7 +1875,12 @@ def _server_brief_lines(points: list[dict[str, Any]]) -> list[str]:
         f"max rss {_format_mb(max_rss[0])} MB at {_format_utc(max_rss[1])} | "
         f"max in-flight {max_in_flight[0]:.0f} at {_format_utc(max_in_flight[1])} | "
         f"max disk {max_disk[0]:.1f}% at {_format_utc(max_disk[1])} | "
-        f"requests {requests} | 5xx {errors} ({error_pct:.1f}%) | "
+        + (
+            f"max loop delay {_format_ms(max_loop[0])} at {_format_utc(max_loop[1])} | "
+            if max_loop is not None
+            else ""
+        )
+        + f"requests {requests} | 5xx {errors} ({error_pct:.1f}%) | "
         f"coverage {len(minutes)}/1440 min"
     )
     lines.append("")
@@ -1971,6 +2063,12 @@ def _format_age(seconds: float) -> str:
     if minutes:
         return f"{minutes}m"
     return f"{secs}s"
+
+
+def _format_ms(value: Any) -> str:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "n/a"
+    return f"{float(value):.0f} ms"
 
 
 def _format_mb(value: Any) -> str:
