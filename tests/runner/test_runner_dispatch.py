@@ -4229,7 +4229,10 @@ async def test_runner_os_env_cold_shell_preserves_file_helper(
 
         assert len(environments) == (1 if start_in_scratch else 2)
         shell_environment = environments[0 if start_in_scratch else 1]
-        shell_environment.shell.assert_awaited_once_with(command="example-command", timeout=7)
+        # Only a Pi turn binds PI_SESSION_ID into the shell; others pass no overrides.
+        shell_environment.shell.assert_awaited_once_with(
+            command="example-command", timeout=7, env_overrides=None
+        )
         shell_environment.close.assert_called_once_with()
         if start_in_scratch:
             assert create.call_count == 1
