@@ -3531,10 +3531,10 @@ class AcpExecutor(Executor):
         subcommand. agy keeps ACP sessions on their own default (the model is
         still selected over ACP), while a launcher in front of it can read it.
         """
-        from omnigent.models.model_override import validate_model_override
-
         if not model or model == "__default__" or not self._is_agy_acp:
             return list(self._argv)
+        from omnigent.models.model_override import validate_model_override
+
         try:
             model = validate_model_override(model)
         except ValueError:

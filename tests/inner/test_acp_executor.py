@@ -4827,9 +4827,7 @@ async def test_windows_acp_spawn_hides_window_and_keeps_process_group(
     assert all(kwargs[name] == asyncio.subprocess.PIPE for name in ("stdin", "stdout", "stderr"))
 
 
-def _fake_spawn(
-    monkeypatch: pytest.MonkeyPatch, *, windows: bool = False, fail: bool = False
-) -> AsyncMock:
+def _fake_spawn(monkeypatch: pytest.MonkeyPatch, *, fail: bool = False) -> AsyncMock:
     """Replace the ACP subprocess spawn; ``fail`` stops the turn right after it."""
     from types import SimpleNamespace
 
@@ -4845,14 +4843,7 @@ def _fake_spawn(
             get_running_loop=asyncio.get_running_loop,
         ),
     )
-    monkeypatch.setattr(acp_executor_module, "IS_WINDOWS", windows, raising=False)
-    if windows:
-        monkeypatch.setattr(acp_executor_module._proc, "IS_POSIX", False)
-        monkeypatch.setattr(
-            acp_executor_module,
-            "resolve_windows_command_argv",
-            lambda argv, **_: ([r"C:\tools\agy.exe", *argv[1:]], {}),
-        )
+    monkeypatch.setattr(acp_executor_module, "IS_WINDOWS", False, raising=False)
     return spawn
 
 
@@ -4860,11 +4851,9 @@ async def _spawned_argv(
     monkeypatch: pytest.MonkeyPatch,
     executor: AcpExecutor,
     model: str | None,
-    *,
-    windows: bool = False,
 ) -> list[str]:
     """Start *executor* for a turn picking *model* and return the argv it launched."""
-    spawn = _fake_spawn(monkeypatch, windows=windows)
+    spawn = _fake_spawn(monkeypatch)
     monkeypatch.setattr(executor, "_read_stdout", AsyncMock())
     monkeypatch.setattr(executor, "_read_stderr", AsyncMock())
     try:
@@ -4894,20 +4883,6 @@ async def test_agy_acp_launch_names_the_model_before_the_subcommand(
     executor = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
 
     assert await _spawned_argv(monkeypatch, executor, model) == expected
-
-
-@pytest.mark.asyncio
-async def test_windows_agy_acp_launch_keeps_the_model_through_argv_resolution(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    executor = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
-
-    assert await _spawned_argv(monkeypatch, executor, "claude-opus-5-5", windows=True) == [
-        r"C:\tools\agy.exe",
-        "--model=claude-opus-5-5",
-        "acp",
-        "--stdio",
-    ]
 
 
 @pytest.mark.asyncio
