@@ -2,6 +2,22 @@ import { isBlankDetailValue } from "./taskBoardPresentation";
 import type { BoardTask } from "./taskBoardData";
 import type { TaskDisplay } from "./taskBoardDisplay";
 
+/** Twelve board colours for hashed group, session and identity marks. */
+export const boardColors = [
+  "#ee352e",
+  "#0091c8",
+  "#00933c",
+  "#b933ad",
+  "#ff6319",
+  "#2f7fd4",
+  "#d4972a",
+  "#00a1a7",
+  "#7c5cdb",
+  "#df3c85",
+  "#6cbe45",
+  "#996633",
+];
+/** The same colours in source order: largest sources take the first slots. */
 export const sourcePalette = [
   "#ee352e",
   "#0091c8",

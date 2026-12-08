@@ -23,21 +23,8 @@ import {
   type TimeWindow,
 } from "./taskBoardRouteData";
 import type { SourceCache } from "./taskBoardSnapshotData";
+import { boardColors } from "./taskBoardVisual";
 
-export const routeColors = [
-  "#ee352e",
-  "#0091c8",
-  "#00933c",
-  "#b933ad",
-  "#ff6319",
-  "#2f7fd4",
-  "#d4972a",
-  "#00a1a7",
-  "#7c5cdb",
-  "#df3c85",
-  "#6cbe45",
-  "#996633",
-];
 export type RouteState = NonNullable<TaskDisplay["state"]>;
 /** A card runs only while a session works on it: a running source session or an open work span. */
 export const routeLive = (task: BoardTask) =>
@@ -388,15 +375,15 @@ export function mapGroups(
     let hash = 0;
     for (let i = 0; i < seed.length; i++) hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
     const taken = used.get(group.source) ?? new Set<number>();
-    let index = hash % routeColors.length;
-    for (let step = 0; step < routeColors.length; step++) {
-      const candidate = (hash + step) % routeColors.length;
+    let index = hash % boardColors.length;
+    for (let step = 0; step < boardColors.length; step++) {
+      const candidate = (hash + step) % boardColors.length;
       if (!taken.has(candidate)) {
         index = candidate;
         break;
       }
     }
-    group.color = routeColors[index];
+    group.color = boardColors[index];
     taken.add(index);
     used.set(group.source, taken);
     group.tasks.sort(

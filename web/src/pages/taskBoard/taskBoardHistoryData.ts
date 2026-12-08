@@ -148,18 +148,3 @@ export function accountTotals(caches: Record<string, SourceCache>, from: string,
   }
   return totals;
 }
-
-export const activityColors = [
-  "#ee352e",
-  "#0091c8",
-  "#00933c",
-  "#b933ad",
-  "#ff6319",
-  "#2f7fd4",
-  "#d4972a",
-  "#00a1a7",
-  "#7c5cdb",
-  "#df3c85",
-  "#6cbe45",
-  "#996633",
-];
