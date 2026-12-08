@@ -12862,7 +12862,7 @@ def create_runner_app(
 
             async def _finish_harness_stream() -> _JsonObject | None:
                 """Settle the owned outcome after stream close and pending dispatches."""
-                nonlocal _held_refusal
+                nonlocal _held_refusal, _input_delivery_failed
                 if _dispatch_tasks:
                     await _asyncio.gather(*_dispatch_tasks, return_exceptions=True)
                 if not _owns_live_turn():
@@ -12932,6 +12932,33 @@ def create_runner_app(
                     _publish_event(conv_id, lifecycle_event)
                 # Only this turn's opening input counts, never another turn's or a steer's.
                 admission_refused = _opening_admission_refused()
+                if (
+                    _server_accepts_input_only_failures
+                    and harness_name == "claude-native"
+                    and body.get("delivery_mode") == "queue"
+                    and "pending_id" in turn_input_identity
+                    and _terminal_response_type is None
+                    and _stream_failed_error is None
+                    and lifecycle_event is None
+                    and not admission_refused
+                    and not cancelled
+                    and conv_id not in _interrupted_sessions
+                ):
+                    # A closed stream proves neither a paste nor a refusal.
+                    # Settle this input separately from Claude's own turn status.
+                    report = _input_only_failure(
+                        body,
+                        {
+                            "code": "native_input_delivery_uncertain",
+                            "message": "Claude closed the delivery stream without confirming "
+                            "receipt of this message.",
+                        },
+                        source="runner",
+                    )
+                    _undelivered_input_reports.setdefault(conv_id, []).append(report)
+                    if queue := _session_event_queues.get(conv_id):
+                        queue.put_nowait(_INPUT_REPORTS_READY)
+                    _input_delivery_failed = True
                 _on_proxy_stream_end(
                     conv_id,
                     error=lifecycle_error
@@ -15417,6 +15444,7 @@ def create_runner_app(
                         status_code=202,
                         content={
                             "status": "buffered",
+                            **({"delivery_outcome": "queued"} if not _can_forward else {}),
                             "detail": ("Message buffered; active turn will process it."),
                         },
                     )
@@ -15501,6 +15529,7 @@ def create_runner_app(
                             status_code=202,
                             content={
                                 "status": "buffered",
+                                "delivery_outcome": "queued",
                                 "detail": (
                                     "Message buffered until the Databricks sign-in completes."
                                     if _message_held_for_sign_in(conversation_id)
@@ -15675,7 +15704,7 @@ def create_runner_app(
                     content={
                         "status": "accepted",
                         "detail": "Turn started.",
-                        **({"delivery_outcome": "started"} if _delivery_mode == "queue" else {}),
+                        "delivery_outcome": "started",
                     },
                 )
             finally:

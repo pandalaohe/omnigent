@@ -166,6 +166,22 @@ async def test_post_event_strict_steer_and_queue_with_connected_runner(
         assert forwarded[-1]["delivery_mode"] == "queue"
         items_after_queue = await client.get(f"/v1/sessions/{session_id}/items")
         assert len(items_after_queue.json()["data"]) == 2
+
+        for status, expected in (("queued", "queued"), ("buffered", None)):
+            runner_reply["next"] = (202, {"status": status})
+            ordinary = await client.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    "type": "message",
+                    "data": {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": f"{status} follow-up"}],
+                    },
+                },
+            )
+            assert ordinary.status_code == 202
+            # A legacy "buffered" reply could also be a mid-turn injection.
+            assert ordinary.json().get("delivery_outcome") == expected
     finally:
         await fake_runner.aclose()
 

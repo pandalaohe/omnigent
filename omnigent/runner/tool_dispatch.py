@@ -2503,7 +2503,7 @@ async def _send_to_in_flight_child(
     placement_label: str | None = None,
     delivery: Literal["queue", "steer"] | None = None,
 ) -> str:
-    """Steer a message into a sub-agent whose turn is already in flight.
+    """Send a message to a child believed to be in flight.
 
     The message is **posted first**; work tracking is decided only *after* the
     post succeeds, from the child's post-settled work state, under a per-child
@@ -2514,9 +2514,8 @@ async def _send_to_in_flight_child(
     * post fails — nothing was registered or stamped, so the still-running
       turn's tracking is untouched and there is nothing to roll back (the child
       is never torn down);
-    * post succeeds and the child's tracked turn is **still active** — the
-      message was buffered into it, so its single existing work entry is reused
-      verbatim (no re-stamp) and that one completion delivers under it;
+    * post succeeds and the child's tracked turn is **still active** — reuse
+      its existing work entry so its completion still arrives through it;
     * post succeeds and no tracked turn is active — the old turn already ended
       and the server started a new one, or the child was in-flight but untracked
       locally (e.g. after a runner restart). Either way a fresh entry is
@@ -2530,13 +2529,8 @@ async def _send_to_in_flight_child(
     event loop the runner shares with its sub-agent turns, that makes those two
     inseparable, so a turn that had ended by the time we classify is already
     terminal in the registry — we register fresh for the new turn and never
-    reuse a drained entry. The one residual is benign: if a *buffered* turn
-    completes during the post's response round-trip, we register a fresh
-    ``running`` entry that no turn will complete — a harmless phantom (the real
-    result already delivered under the original entry) that is cleaned up with
-    the rest of the child's work on teardown. Eliminating even that would take
-    the server surfacing its own buffered-vs-accepted disposition back through
-    the message response; delivery is already loss-safe without it.
+    reuse a drained entry. The tool's reply follows the runner's delivery
+    outcome independently of the work entry used to track completion.
 
     Concurrent sends to one child are serialized by the per-child lock so they
     can't install divergent entries; the lock is cleaned up with the child's
@@ -2659,26 +2653,29 @@ async def _send_to_in_flight_child(
                     stamp_error,
                 )
 
-    if delivery == "queue":
-        resolved_outcome = delivery_outcome or "queued"
-        return json.dumps(
-            {
-                "task_id": child_session_id,
-                "handle_id": child_session_id,
-                "conversation_id": child_session_id,
-                "kind": "sub_agent",
-                "agent": agent,
-                "title": title,
-                "delivery": "queue",
-                "delivery_outcome": resolved_outcome,
-                "status": "queued" if resolved_outcome == "queued" else "running",
-                "message": (
-                    f"Queued for the next turn of sub-agent {agent!r} title {title!r}: the "
-                    "message will wait for the running turn to finish and will not be injected "
-                    "mid-turn. The result arrives via sys_read_inbox — don't resend to await it."
-                ),
-            }
+    if delivery == "steer" and delivery_outcome != "steered":
+        return _steer_ambiguous_json(
+            "steer_unconfirmed",
+            "Server did not positively confirm mid-turn steering.",
+            conversation_id=child_session_id,
         )
+    resolved_outcome = delivery_outcome or ("queued" if delivery == "queue" else "unconfirmed")
+    child = f"sub-agent {agent!r} title {title!r}"
+    status = "running"
+    if resolved_outcome == "queued":
+        status = "queued"
+        result = (
+            f"Queued for the next turn of {child}."
+            if delivery == "queue"
+            else f"The runner queued the message for {child}."
+        )
+    elif resolved_outcome == "steered":
+        result = f"Steered the in-flight turn of {child}."
+    elif resolved_outcome == "started":
+        result = f"The runner accepted the message to start a new turn of {child}."
+    else:
+        status = "unconfirmed"
+        result = f"The runner accepted the message for {child}. Turn delivery is unconfirmed."
     handle_payload: _JsonObject = {
         "task_id": child_session_id,
         "handle_id": child_session_id,
@@ -2686,23 +2683,12 @@ async def _send_to_in_flight_child(
         "kind": "sub_agent",
         "agent": agent,
         "title": title,
-        "status": "running",
-        "message": (
-            f"Steered the in-flight turn of sub-agent {agent!r} title {title!r}: the "
-            "message was injected into the running turn, which picks it up as it yields. "
-            "The turn's single result still arrives via sys_read_inbox — don't resend to "
-            "await it."
-        ),
+        "status": status,
+        "delivery_outcome": resolved_outcome,
+        "message": f"{result} Use sys_read_inbox for the result.",
     }
-    if delivery == "steer":
-        if delivery_outcome != "steered":
-            return _steer_ambiguous_json(
-                "steer_unconfirmed",
-                "Server did not positively confirm mid-turn steering.",
-                conversation_id=child_session_id,
-            )
-        handle_payload["delivery"] = "steer"
-        handle_payload["delivery_outcome"] = "steered"
+    if delivery is not None:
+        handle_payload["delivery"] = delivery
     return json.dumps(handle_payload)
 
 

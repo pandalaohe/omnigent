@@ -10596,6 +10596,47 @@ async def test_relay_records_each_contentless_input_only_failure(
 
 
 @pytest.mark.asyncio
+async def test_input_only_uncertain_delivery_retains_original_message() -> None:
+    from omnigent.entities import ErrorData, MessageData
+    from omnigent.runner.app import _input_only_failure
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.routes.sessions import _relay_runner_stream
+
+    pending_inputs.reset_for_tests()
+    session_id = "conv_uncertain_queued_input"
+    stable_id = "a" * 32
+    content = [{"type": "input_text", "text": "continue after the previous turn"}]
+    pending_id = pending_inputs.record(session_id, content, stable_id=stable_id)
+    attempt_id = pending_inputs.delivery_attributes_for(session_id, pending_id)[
+        "delivery_attempt_id"
+    ]
+    failure = _input_only_failure(
+        {
+            "pending_id": pending_id,
+            "input_stable_id": stable_id,
+            "delivery_attempt_id": attempt_id,
+        },
+        {"code": "native_input_delivery_uncertain", "message": "Delivery was not confirmed."},
+    )
+    store = _ConversationStore()
+    store.list_pending_inputs = lambda _conversation_id: []  # type: ignore[attr-defined]
+    runner = _ScriptedStreamingRunnerClient(
+        [_sse_frame(failure), _sse_frame(failure), "data: [DONE]\n\n"]
+    )
+    try:
+        await _relay_runner_stream(session_id, runner, store)  # type: ignore[arg-type]
+        assert [item.type for item in store.appended_items] == ["message", "error"]
+        message, error = store.appended_items
+        assert isinstance(message.data, MessageData)
+        assert message.data.content == content
+        assert isinstance(error.data, ErrorData)
+        assert error.data.code == "native_input_delivery_uncertain"
+        assert not pending_inputs.has_pending(session_id)
+    finally:
+        pending_inputs.reset_for_tests()
+
+
+@pytest.mark.asyncio
 async def test_turnless_setup_failure_settles_by_stable_id_without_a_second_card(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
