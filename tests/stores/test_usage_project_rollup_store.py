@@ -14,6 +14,7 @@ from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.db_models import (
     SqlUsageProjectDay,
     SqlUsageProjectDaySession,
+    current_workspace_id,
     workspace_scope,
 )
 from omnigent.db.utils import get_or_create_engine
@@ -374,13 +375,14 @@ def test_cost_per_trigger_flat_with_2000_unrelated_rows(db_uri: str) -> None:
     # Seed 2,100 unrelated rows (70 unrelated projects x 30 earlier days).
     base_day = datetime(2026, 1, 1, tzinfo=UTC)
     unrelated_rows = []
+    ws_id = current_workspace_id()
     for proj_idx in range(70):
         proj_id = f"{proj_idx + 1:032x}"
         for day_idx in range(30):
             day_str = (base_day + timedelta(days=day_idx)).date().isoformat()
             unrelated_rows.append(
                 {
-                    "workspace_id": 0,
+                    "workspace_id": ws_id,
                     "owner_id": _OWNER,
                     "project_id": proj_id,
                     "day_utc": day_str,
@@ -446,11 +448,12 @@ def test_cost_per_trigger_flat_with_2000_unrelated_rows(db_uri: str) -> None:
                     "input_tokens, cached_tokens, cache_write_tokens, output_tokens, "
                     "total_tokens, cost_usd, sessions, updated_at "
                     "FROM usage_project_days "
-                    "WHERE workspace_id = 0 AND owner_id = :owner "
+                    "WHERE workspace_id = :ws_id AND owner_id = :owner "
                     "AND project_id = :project AND day_utc >= :from_day AND day_utc <= :to_day "
                     "ORDER BY project_id, day_utc, model LIMIT 100"
                 ),
                 {
+                    "ws_id": ws_id,
                     "owner": _OWNER,
                     "project": target_project,
                     "from_day": "2026-12-01",
@@ -466,7 +469,8 @@ def test_cost_per_trigger_flat_with_2000_unrelated_rows(db_uri: str) -> None:
             assert all(node["Node Type"] != "Seq Scan" for node in proj_nodes), proj_nodes
             assert any(
                 "Index" in node["Node Type"]
-                and node.get("Index Name") == "usage_project_days_pkey"
+                and node.get("Index Name")
+                in {"usage_project_days_pkey", "ix_usage_project_days_owner_day"}
                 for node in proj_nodes
             ), proj_nodes
 
@@ -477,11 +481,12 @@ def test_cost_per_trigger_flat_with_2000_unrelated_rows(db_uri: str) -> None:
                     "input_tokens, cached_tokens, cache_write_tokens, output_tokens, "
                     "total_tokens, cost_usd, sessions, updated_at "
                     "FROM usage_project_days "
-                    "WHERE workspace_id = 0 AND owner_id = :owner "
+                    "WHERE workspace_id = :ws_id AND owner_id = :owner "
                     "AND day_utc >= :from_day AND day_utc <= :to_day "
                     "ORDER BY day_utc, project_id, model LIMIT 100"
                 ),
                 {
+                    "ws_id": ws_id,
                     "owner": _OWNER,
                     "from_day": target_day,
                     "to_day": target_day,

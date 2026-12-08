@@ -535,6 +535,55 @@ def test_project_usage_route_reads_rollup_without_scanning_conversations(db_uri:
     assert bad.status_code == 422
 
 
+def test_project_usage_route_denies_unauthenticated_cross_owner_and_tasks_key(
+    db_uri: str,
+) -> None:
+    from omnigent.server.auth import UnifiedAuthProvider, scope_allows
+
+    rollup_store = UsageProjectRollupStore(db_uri)
+    task_store = TaskBoardStore(db_uri)
+    proj = _create_project(db_uri, owner=_OWNER, name="private-proj")
+    rollup_store.add_turn(
+        _OWNER,
+        proj,
+        _today(),
+        "claude-sonnet-4-5",
+        "s1",
+        input_tokens=100,
+        cached_tokens=0,
+        cache_write_tokens=0,
+        output_tokens=50,
+        total_tokens=150,
+        cost_usd=0.05,
+    )
+    app = FastAPI()
+    app.include_router(
+        create_task_board_router(
+            task_store,
+            auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+            native_attention=False,
+            project_usage_store=rollup_store,
+        ),
+        prefix="/v1",
+    )
+    client = TestClient(app)
+
+    # Unauthenticated caller is denied.
+    from omnigent.errors import ErrorCode, OmnigentError
+
+    with pytest.raises(OmnigentError, match="Authentication required") as exc_info:
+        client.get("/v1/me/tasks/project-usage")
+    assert exc_info.value.code == ErrorCode.UNAUTHORIZED
+    # Different authenticated user never sees another owner's project rollup.
+    other_resp = client.get(
+        "/v1/me/tasks/project-usage", headers={"X-Forwarded-Email": "bob@example.test"}
+    )
+    assert other_resp.status_code == 200
+    assert other_resp.json() == {"projects": [], "truncated": False}
+    # Task-source API keys must not read LLM cost rollups.
+    assert scope_allows("tasks", "GET", "/v1/me/tasks/project-usage") is False
+
+
 def test_create_app_wires_project_usage_rollup_and_route(db_uri: str, tmp_path) -> None:
     from omnigent.runtime.agent_cache import AgentCache
     from omnigent.server import app as server_app

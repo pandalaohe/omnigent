@@ -16,12 +16,13 @@ import logging
 import math
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
-from sqlalchemy import CursorResult, delete, select
+from sqlalchemy import delete, select
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 from sqlalchemy.sql.dml import Insert
 
@@ -274,6 +275,14 @@ class UsageProjectRollupStore:
         }
         key = ["workspace_id", "owner_id", "project_id", "day_utc", "model", "session_id"]
         dialect = session.get_bind().dialect.name
+        if is_postgresql_family(dialect):
+            pg_stmt = (
+                pg_insert(SqlUsageProjectDaySession)
+                .values(**values)
+                .on_conflict_do_nothing(index_elements=key)
+                .returning(SqlUsageProjectDaySession.session_id)
+            )
+            return 1 if session.execute(pg_stmt).first() is not None else 0
         if dialect == "mysql":
             stmt: Insert = (
                 mysql_insert(SqlUsageProjectDaySession).prefix_with("IGNORE").values(**values)
@@ -284,18 +293,10 @@ class UsageProjectRollupStore:
                 .values(**values)
                 .on_conflict_do_nothing(index_elements=key)
             )
-        elif is_postgresql_family(dialect):
-            stmt = (
-                pg_insert(SqlUsageProjectDaySession)
-                .values(**values)
-                .on_conflict_do_nothing(index_elements=key)
-            )
         else:
             raise RuntimeError(f"usage_project_day_sessions has no insert for dialect {dialect!r}")
-        result = session.execute(stmt)
-        if isinstance(result, CursorResult):
-            return 1 if (result.rowcount or 0) > 0 else 0
-        return 0
+        result = cast(CursorResult[Any], session.execute(stmt))
+        return 1 if (result.rowcount or 0) > 0 else 0
 
     @staticmethod
     def _upsert_day_row(
