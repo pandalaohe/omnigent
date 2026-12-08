@@ -281,6 +281,51 @@ describe("AgentPermissionEditorSheet", () => {
   });
 });
 
+describe("AgentPermissionEditorSheet official rules", () => {
+  it("shows the pass-through fields only for agents that have them, keeping saved text", () => {
+    const claude = {
+      ...SAMPLE_SNAPSHOT.agents["claude-native"]!,
+      official_rules: "claude_auto_mode" as const,
+    };
+    const { unmount } = render(
+      <AgentPermissionEditorSheet
+        open
+        onOpenChange={() => {}}
+        harness="claude-native"
+        agentName="Claude Code"
+        agent={claude}
+        document={{
+          version: 1,
+          agents: {
+            "claude-native": {
+              official: { auto_mode: { soft_deny: ["Never run migrations on prod-db"] } },
+            },
+          },
+        }}
+        onSaveDocument={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+    expect(screen.getByTestId("agent-official-rules")).toBeInTheDocument();
+    expect(screen.getByLabelText("Block unless asked")).toHaveValue(
+      "Never run migrations on prod-db",
+    );
+    unmount();
+
+    render(
+      <AgentPermissionEditorSheet
+        open
+        onOpenChange={() => {}}
+        harness="antigravity-native"
+        agentName="Antigravity"
+        agent={{ ...SAMPLE_SNAPSHOT.agents["antigravity-native"]!, official_rules: null }}
+        document={{ version: 1 }}
+        onSaveDocument={vi.fn().mockResolvedValue(undefined)}
+      />,
+    );
+    expect(screen.queryByTestId("agent-official-rules")).toBeNull();
+  });
+});
+
 describe("CompositeTiersEditorSheet", () => {
   it("renders built-in Omni auto and adds a custom composite tier", async () => {
     const user = userEvent.setup();

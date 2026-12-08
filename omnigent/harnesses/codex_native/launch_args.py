@@ -261,6 +261,45 @@ def without_codex_config_profile(args: Sequence[str]) -> list[str]:
     return canonical
 
 
+def with_codex_config_override(args: Sequence[str], assignment: str) -> list[str]:
+    """Add ``-c <assignment>`` after the options, ahead of a literal ``--`` prompt tail.
+
+    :param args: Codex launch args, e.g. ``["-m", "gpt-test", "--", "-c", "prompt text"]``.
+    :param assignment: ``key=value`` override, e.g. ``'auto_review.policy="..."'``.
+    :returns: The args with the override as the last option.
+    """
+    launch_args = list(args)
+    cut = launch_args.index("--") if "--" in launch_args else len(launch_args)
+    return [*launch_args[:cut], "-c", assignment, *launch_args[cut:]]
+
+
+def without_codex_auto_review_args(args: Sequence[str]) -> list[str]:
+    """Drop ``-c auto_review.policy`` assignments; the app-server, not the TUI, runs reviews.
+
+    :param args: Codex launch args, e.g. ``["-c", 'auto_review.policy="..."']``.
+    :returns: The canonical args without those assignments.
+    """
+    canonical = canonical_codex_launch_args(args)
+    kept: list[str] = []
+    index = 0
+    while index < len(canonical):
+        arg = canonical[index]
+        if arg == "--":
+            kept.extend(canonical[index:])
+            break
+        if arg in {"--config", "-c"} and index + 1 < len(canonical):
+            if canonical[index + 1].split("=", 1)[0].strip() == "auto_review.policy":
+                index += 2
+                continue
+        elif arg.startswith(("--config=", "-c=")):
+            if arg.split("=", 2)[1].strip() == "auto_review.policy":
+                index += 1
+                continue
+        kept.append(arg)
+        index += 1
+    return kept
+
+
 def codex_config_string(raw_value: str) -> str:
     """Read a ``-c key=value`` value as a string, tolerating Codex's unquoted form."""
     try:
@@ -477,7 +516,12 @@ def _set_codex_resume_config_param(params: dict[str, Any], key: str, raw_value: 
             return False
         params[field] = value
         return True
-    if key.split(".", 1)[0] not in {"sandbox_workspace_write", "network", "permissions"}:
+    if key.split(".", 1)[0] not in {
+        "sandbox_workspace_write",
+        "network",
+        "permissions",
+        "auto_review",
+    }:
         return False
     try:
         config_value = tomlkit.parse(f"value = {raw_value}").unwrap()["value"]

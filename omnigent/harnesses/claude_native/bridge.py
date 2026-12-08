@@ -3610,6 +3610,7 @@ def augment_claude_args(
     turn_routing: bool = False,
     configured_args: tuple[str, ...] = (),
     active_harnesses: Collection[str] | None = None,
+    auto_mode: Mapping[str, list[str]] | None = None,
 ) -> list[str]:
     """
     Return Claude CLI args with Omnigent MCP/hook/skill injection.
@@ -3669,6 +3670,8 @@ def augment_claude_args(
         ``False`` keeps every prompt off the routing round trip.
     :param configured_args: Configured harness args the launcher prepends to the
         result; only checked for a caller prompt flag, never returned.
+    :param auto_mode: The owner's Claude ``autoMode`` lists, merged into the
+        invocation settings; ``None`` leaves Claude's own configuration alone.
     :returns: Augmented argument list for the terminal resource.
     """
     hook_settings = build_hook_settings(
@@ -3691,6 +3694,9 @@ def augment_claude_args(
     hook_settings = apply_claude_settings(
         hook_settings, executor="claude-native", active_harnesses=active_harnesses
     )
+    from omnigent.official_permission_rules import merge_claude_auto_mode
+
+    merge_claude_auto_mode(hook_settings, auto_mode)
     args = _merge_disallowed_tools(
         list(claude_args), (*_OMNIGENT_DISALLOWED_TOOLS, *disallowed_tools)
     )

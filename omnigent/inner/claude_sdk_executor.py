@@ -2849,6 +2849,7 @@ class ClaudeSDKExecutor(Executor):
         api_key_helper: str | None = None,
         system_prompt_preset: str | None = None,
         context_window: int | None = None,
+        auto_mode: Mapping[str, list[str]] | None = None,
     ) -> None:
         """Create a ClaudeSDKExecutor.
 
@@ -2902,6 +2903,8 @@ class ClaudeSDKExecutor(Executor):
                 ``<plugin>/skills/<dir>/``). ``None`` for agents
                 without a bundled-skill directory — the harness skips
                 the plugin-dir wiring.
+            auto_mode: The owner's Claude ``autoMode`` lists, merged into the
+                launch settings; ``None`` leaves Claude's own configuration alone.
             agent_name: Optional agent display name. When *bundle_dir*
                 is set, used to write a one-line ``.claude-plugin/
                 plugin.json`` manifest so bundled skills get clean
@@ -2956,6 +2959,7 @@ class ClaudeSDKExecutor(Executor):
         self._bundle_dir = bundle_dir
         self._agent_name = agent_name
         self._skills_filter = skills_filter
+        self._auto_mode = auto_mode
         # Write the bundle's plugin manifest now (idempotent) so that
         # ``--plugin-dir <bundle>`` produces clean
         # ``<agent-name>:<skill-name>`` labels in Claude's skill
@@ -3245,7 +3249,10 @@ class ClaudeSDKExecutor(Executor):
                     if helper is None:
                         raise RuntimeError("Claude SDK helper interpreter is unavailable")
                     settings["apiKeyHelper"] = helper
-                    options.settings = json.dumps(settings, separators=(",", ":"))
+                    # Unescaped text keeps the inline --settings within Windows' command line.
+                    options.settings = json.dumps(
+                        settings, separators=(",", ":"), ensure_ascii=False
+                    )
                 client = sdk.ClaudeSDKClient(options)
             except BaseException:
                 options.stderr = original_stderr
@@ -5418,6 +5425,10 @@ class ClaudeSDKExecutor(Executor):
             executor="claude-sdk",
             active_harnesses=self._mcp_active_harnesses,
         )
+        if settings_payload is not None:
+            from omnigent.official_permission_rules import merge_claude_auto_mode_json
+
+            settings_payload = merge_claude_auto_mode_json(settings_payload, self._auto_mode)
         if hermetic:
             # Claude Code builds older than that setting honor only this knob.
             env[_CLAUDE_CODE_ENABLE_CLAUDEAI_MCP_ENV] = "false"

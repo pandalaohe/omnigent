@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ChevronDownIcon, ChevronRightIcon, RotateCcwIcon } from "lucide-react";
 
+import { AgentOfficialRulesSection } from "@/components/AgentOfficialRulesSection";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Combobox, COMBOBOX_OPTION_THRESHOLD } from "@/components/ui/combobox";
@@ -590,6 +591,14 @@ export function AgentPermissionEditorSheet({
               onUpdateDocument={enqueueDocumentUpdate}
             />
           ))}
+          {agent?.official_rules && (
+            <AgentOfficialRulesSection
+              harness={harness}
+              kind={agent.official_rules}
+              official={document.agents?.[harness]?.official}
+              onUpdateDocument={enqueueDocumentUpdate}
+            />
+          )}
         </div>
 
         {sheetError && (

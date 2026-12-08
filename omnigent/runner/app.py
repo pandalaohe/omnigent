@@ -5503,6 +5503,9 @@ def create_runner_app(
                 **(spawn_env or {}),
                 "HARNESS_ACP_HOST_PERMISSION_TIER": "0",
             }
+        spawn_env = await _with_claude_sdk_auto_mode(
+            spawn_env, harness_name, session_id, server_client
+        )
         try:
             await process_manager.get_client(
                 session_id,
@@ -12508,6 +12511,11 @@ def create_runner_app(
                 "HARNESS_ACP_HOST_PERMISSION_TIER": "0",
             }
         _clean_terminal_exit_responses.pop(conv_id, None)
+        if harness_name is not None:
+            # Any call may (re)spawn the worker, e.g. after a crash or a policy change.
+            spawn_env = await _with_claude_sdk_auto_mode(
+                spawn_env, harness_name, conv_id, server_client
+            )
         try:
             client = await manager.get_client(conv_id, harness_name, env=spawn_env)
         except RuntimeError as exc:
@@ -19753,6 +19761,38 @@ async def _ensure_session_subagent_router(
         harness=harness,
         routing_class=resolved,
     )
+
+
+async def _with_claude_sdk_auto_mode(
+    spawn_env: dict[str, str] | None,
+    harness: str,
+    session_id: str,
+    server_client: httpx.AsyncClient | None,
+) -> dict[str, str] | None:
+    """Stamp the owner's Claude ``autoMode`` lists on a claude-sdk worker's spawn env.
+
+    Read on every worker request, so whichever spawn happens next carries the saved lists.
+
+    :param spawn_env: Spawn environment overrides, or ``None``.
+    :param harness: Harness the worker runs, e.g. ``"claude-sdk"``.
+    :param session_id: Session the worker serves.
+    :param server_client: The runner's server client.
+    :returns: *spawn_env* with ``HARNESS_CLAUDE_SDK_AUTO_MODE`` set when lists are saved.
+    """
+    if canonicalize_harness(harness) != "claude-sdk":
+        return spawn_env
+    from omnigent.official_permission_rules import (
+        CLAUDE_SDK_AUTO_MODE_ENV,
+        claude_auto_mode_settings,
+        fetch_official_rules,
+    )
+
+    block = claude_auto_mode_settings(
+        await fetch_official_rules(server_client, session_id, "claude-sdk")
+    )
+    if block is None:
+        return spawn_env
+    return {**(spawn_env or {}), CLAUDE_SDK_AUTO_MODE_ENV: json.dumps(block, ensure_ascii=False)}
 
 
 def _build_spawn_env_from_spec(

@@ -6844,6 +6844,7 @@ async def _auto_create_codex_terminal(
         write_bridge_startup_timeout,
         write_bridge_state,
     )
+    from omnigent.harnesses.codex_native.launch_args import with_codex_config_override
     from omnigent.inner.codex_executor import codex_extended_catalog_env
 
     launch_config = await _codex_native_launch_config(
@@ -6851,6 +6852,22 @@ async def _auto_create_codex_terminal(
         server_client=server_client,
         session_init=session_init,
     )
+    from omnigent.official_permission_rules import (
+        codex_auto_review_override,
+        fetch_official_rules,
+    )
+
+    # Read at every launch and resume, so a saved policy applies from the next one.
+    auto_review_override = codex_auto_review_override(
+        await fetch_official_rules(server_client, session_id, "codex-native")
+    )
+    if auto_review_override is not None:
+        launch_config = dataclasses.replace(
+            launch_config,
+            terminal_launch_args=with_codex_config_override(
+                launch_config.terminal_launch_args or (), auto_review_override
+            ),
+        )
     original_external_session_id = launch_config.external_session_id
     workspace = str(launch_config.workspace)
     bridge_dir = codex_native_bridge_dir(session_id, bridge_id=launch_config.bridge_id)
@@ -12167,9 +12184,18 @@ async def _auto_create_claude_terminal(
         if offer_claim is not None:
             release_claude_memory_import_offer(*offer_claim)
 
+    from omnigent.official_permission_rules import (
+        claude_auto_mode_settings,
+        fetch_official_rules,
+    )
+
+    claude_auto_mode = claude_auto_mode_settings(
+        await fetch_official_rules(server_client, session_id, "claude-native")
+    )
     claude_args = augment_claude_args(
         base_claude_args,
         active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
+        auto_mode=claude_auto_mode,
         bridge_dir=bridge_dir,
         workspace=Path(workspace),
         ap_server_url=server_url,
