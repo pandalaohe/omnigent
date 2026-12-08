@@ -568,7 +568,11 @@ async def test_bundle_subagent_harness_selects_its_product(instructions, monkeyp
         executor=ExecutorSpec(type="omnigent", config={"harness": "claude-sdk"}),
         sub_agents=[head],
     )
-    cache = SimpleNamespace(load=lambda *args, **kwargs: SimpleNamespace(spec=spec))
+    # The harness resolver reads metadata through ``load_spec``.
+    cache = SimpleNamespace(
+        load=lambda *args, **kwargs: SimpleNamespace(spec=spec),
+        load_spec=lambda *args, **kwargs: spec,
+    )
     agents = SimpleNamespace(
         get=lambda agent_id: SimpleNamespace(
             id=agent_id, bundle_location="bundle", operator_authored=False
