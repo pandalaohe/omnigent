@@ -430,6 +430,7 @@ from omnigent.server.routes._sessions.helpers import (
     _read_state_entry,
     _record_daily_cost,
     _record_native_hours,
+    _record_project_usage,
     _record_usage_hours,
     _recorded_token_total,
     _reject_model_resolution_label_seed,
@@ -4090,20 +4091,29 @@ def _accumulate_session_usage(
     # Per-user daily rollup (policy-gated; this is the per-turn delta).
     _record_daily_cost(conv, cost_delta, conversation_store)
     # Hourly usage rows: the board's amounts, one row per model and hour.
+    turn_growth = TokenGrowth(
+        input_tokens=input_tokens,
+        cached_tokens=cache_read_input_tokens,
+        cache_write_tokens=cache_creation_input_tokens,
+        output_tokens=output_tokens,
+        total_tokens=total_tokens,
+    )
     _record_usage_hours(
         conv,
         conversation_store,
         model=llm_model,
-        growth=TokenGrowth(
-            input_tokens=input_tokens,
-            cached_tokens=cache_read_input_tokens,
-            cache_write_tokens=cache_creation_input_tokens,
-            output_tokens=output_tokens,
-            total_tokens=total_tokens,
-        ),
+        growth=turn_growth,
         cost_usd=cost_delta,
         priced=priced,
         price_ref=price_ref,
+    )
+    _record_project_usage(
+        conv,
+        conversation_store,
+        model=llm_model,
+        growth=turn_growth,
+        cost_usd=cost_delta,
+        priced=priced,
     )
     return _priced_cost_for_display(new_current)
 

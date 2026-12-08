@@ -2667,6 +2667,11 @@ def create_app(
     )
     from omnigent.stores.usage_pool_store import UsagePoolStore
     from omnigent.stores.usage_pricing_store import UsagePricingStore
+    from omnigent.stores.usage_project_rollup_store import (
+        UsageProjectRollupRecorder,
+        UsageProjectRollupStore,
+        configure_usage_project_rollup,
+    )
     from omnigent.stores.usage_quota_closings import UsageQuotaClosingStore
     from omnigent.stores.usage_requests_store import UsageRequestsStore
     from omnigent.stores.usage_snapshot_store import UsageSnapshotStore
@@ -2683,6 +2688,7 @@ def create_app(
     usage_requests_limit = usage_requests_max_rows(resolved_server_config)
     usage_requests_bytes = usage_requests_body_limit(resolved_server_config)
     usage_hours_store = UsageHoursStore(conversation_store.storage_location)
+    usage_project_rollup_store = UsageProjectRollupStore(conversation_store.storage_location)
     usage_requests_store = UsageRequestsStore(conversation_store.storage_location)
     usage_evidence_service = UsageEvidenceService(
         UsageEvidenceStore(conversation_store.storage_location),
@@ -2753,6 +2759,7 @@ def create_app(
             login_kind=_host_login_kind,
         )
     )
+    configure_usage_project_rollup(UsageProjectRollupRecorder(usage_project_rollup_store))
     from omnigent.server.standing_approval import StandingApprovalService
 
     standing_approval_service = StandingApprovalService(
@@ -3664,6 +3671,7 @@ def create_app(
                 task_board_store,
                 auth_provider=auth_provider,
                 native_attention=native_enabled,
+                project_usage_store=usage_project_rollup_store,
             ),
             prefix="/v1",
         )

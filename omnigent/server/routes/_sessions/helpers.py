@@ -406,6 +406,10 @@ from omnigent.stores.usage_hours_store import (
     record_turn_usage,
     usage_hours_recorder,
 )
+from omnigent.stores.usage_project_rollup_store import (
+    record_project_turn_usage,
+    usage_project_rollup_recorder,
+)
 from omnigent.util.cost_plan import (
     COST_CONTROL_LABEL_NAMESPACE,
     reserved_cost_control_keys,
@@ -3400,6 +3404,72 @@ def _record_usage_hours(
         _logger.warning("usage_hours attribution failed; continuing the turn", exc_info=True)
 
 
+def _resolve_session_project_id(
+    conv: Conversation,
+    conversation_store: ConversationStore,
+) -> str:
+    """Resolve the project id at write time, falling back to the spawn-tree root."""
+    if conv.project_id:
+        return conv.project_id
+    if conv.root_conversation_id and conv.root_conversation_id != conv.id:
+        root = conversation_store.get_conversation(conv.root_conversation_id)
+        if root is not None and root.project_id:
+            return root.project_id
+    return ""
+
+
+def _record_project_usage(
+    conv: Conversation | None,
+    conversation_store: ConversationStore,
+    *,
+    model: str | None,
+    growth: TokenGrowth,
+    cost_usd: float,
+    priced: bool,
+) -> None:
+    """Add one turn's usage delta to the per-project daily rollup table.
+
+    Never raises into the turn: recording usage is bookkeeping, and a store
+    failure must not fail the request that produced the usage.
+    """
+    if conv is None:
+        return
+    if not (growth.any() or growth.total_tokens) and (not priced or cost_usd <= 0):
+        return
+    try:
+        recorder = usage_project_rollup_recorder()
+        if recorder is None or not recorder.enabled:
+            return
+        owner = _session_owner_authority(conv, conversation_store)
+        if owner is not None:
+            owner_id = owner.user_id
+            generation = owner.generation
+        else:
+            from omnigent.server.auth import RESERVED_USER_LOCAL, local_single_user_enabled
+
+            if not local_single_user_enabled():
+                return
+            owner_id = RESERVED_USER_LOCAL
+            generation = None
+        from omnigent.db.account_authority import target_account_scope
+
+        project_id = _resolve_session_project_id(conv, conversation_store)
+        with target_account_scope(owner_id, generation):
+            record_project_turn_usage(
+                owner=owner_id,
+                project_id=project_id,
+                model=model or "",
+                session_id=conv.id,
+                growth=growth,
+                cost_usd=cost_usd,
+                priced=priced,
+            )
+    except Exception:  # noqa: BLE001 — bookkeeping must never fail the turn
+        _logger.warning(
+            "usage_project_days attribution failed; continuing the turn", exc_info=True
+        )
+
+
 def _record_native_hours(
     conv: Conversation | None,
     conversation_store: ConversationStore,
@@ -3465,6 +3535,14 @@ def _record_native_hours(
                 priced=True,
                 price_ref=price_ref,
             )
+            _record_project_usage(
+                conv,
+                conversation_store,
+                model=token_model,
+                growth=growth,
+                cost_usd=cost_growth if carries_cost else 0.0,
+                priced=True,
+            )
         if priced and cost_growth > 0 and not attributed:
             # The active model has no token growth of its own this report, so
             # the cost needs a row: a model switch mid-run, or a statusLine
@@ -3477,6 +3555,14 @@ def _record_native_hours(
                 cost_usd=cost_growth,
                 priced=True,
                 price_ref=price_ref,
+            )
+            _record_project_usage(
+                conv,
+                conversation_store,
+                model=active or None,
+                growth=TokenGrowth(),
+                cost_usd=cost_growth,
+                priced=True,
             )
         return
     growth = TokenGrowth(
@@ -3508,6 +3594,14 @@ def _record_native_hours(
         cost_usd=cost_growth,
         priced=priced,
         price_ref=price_ref,
+    )
+    _record_project_usage(
+        conv,
+        conversation_store,
+        model=model,
+        growth=growth,
+        cost_usd=cost_growth,
+        priced=priced,
     )
 
 
@@ -17458,6 +17552,7 @@ __all__ = [
     "_read_upload_capped",
     "_record_daily_cost",
     "_record_native_hours",
+    "_record_project_usage",
     "_record_usage_hours",
     "_recorded_token_total",
     "_registered_runner_id",
