@@ -6,7 +6,11 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import type { ServerInfo } from "@/lib/capabilities";
 import { getOmnigentHostGeneration, getOmnigentServerIdentity } from "@/lib/host";
 import { authenticatedFetch } from "@/lib/identity";
-import { fetchSessionWorktreeStatus, useWorktreeStatus } from "./useWorktreeStatus";
+import {
+  fetchSessionWorktreeStatus,
+  useWorktreeStatus,
+  WORKTREE_LIST_POLL_MS,
+} from "./useWorktreeStatus";
 
 vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
 vi.mock("@/lib/host", () => ({
@@ -183,6 +187,31 @@ describe("useWorktreeStatus", () => {
     const second = renderHook(() => useWorktreeStatus("one"), { wrapper });
     expect(second.result.current.data?.aggregate.state).toBe("clean");
     expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("polls list rows on the slow interval while an open session keeps the 25 s poll", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      const { wrapper } = setup();
+      const calls = (id: string) =>
+        fetchMock.mock.calls.filter(([url]) => String(url).includes(`/${id}/`)).length;
+      renderHook(() => useWorktreeStatus("row", { pollMs: WORKTREE_LIST_POLL_MS }), { wrapper });
+      renderHook(() => useWorktreeStatus("open"), { wrapper });
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(26_000);
+      });
+      expect(calls("open")).toBe(2);
+      expect(calls("row")).toBe(1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(WORKTREE_LIST_POLL_MS);
+      });
+      expect(calls("row")).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("keeps the shared queryFn intact when a disabled observer shares a key with an enabled observer", async () => {

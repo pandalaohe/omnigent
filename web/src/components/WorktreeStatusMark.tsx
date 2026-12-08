@@ -60,12 +60,17 @@ export function WorktreeStatusMark({
   sessionId,
   className,
   enabled = true,
+  pollMs,
 }: {
   sessionId: string | null | undefined;
   className?: string;
   enabled?: boolean;
+  pollMs?: number;
 }) {
-  const { data, supported, isError, isFetching } = useWorktreeStatus(sessionId, { enabled });
+  const { data, supported, isError, isFetching } = useWorktreeStatus(sessionId, {
+    enabled,
+    pollMs,
+  });
   if (!sessionId || !supported || !enabled) return null;
   const state: WorktreeState = isError || isFetching || !data ? "unknown" : data.own.state;
   const label = WORKTREE_LABELS[state];

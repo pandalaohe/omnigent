@@ -1,6 +1,7 @@
 import { AgentBadge } from "@/components/AgentBadge";
 import { t as usageText } from "@/pages/usageBoard/usageText";
 import { WorktreeStatusMark } from "@/components/WorktreeStatusMark";
+import { WORKTREE_LIST_POLL_MS } from "@/hooks/useWorktreeStatus";
 import { copyText } from "@/lib/clipboard";
 import { AGENT_TEMPLATE_LABEL } from "@/lib/customAgentsApi";
 import {
@@ -9284,7 +9285,11 @@ function ConversationRowImpl({
             null
           }
         />
-        <WorktreeStatusMark sessionId={conversation.id} enabled={worktreeStatusEnabled} />
+        <WorktreeStatusMark
+          sessionId={conversation.id}
+          enabled={worktreeStatusEnabled}
+          pollMs={WORKTREE_LIST_POLL_MS}
+        />
         <span
           className={cn(
             "relative min-w-0 truncate",
