@@ -384,6 +384,33 @@ class AttentionHub:
             )
             return {row.event_id: (float(row.time), dict(row.payload or {})) for row in rows}
 
+    def list_durable_events_for_refs(
+        self, owner: str, refs: Sequence[str], *, kind: str
+    ) -> dict[str, dict[str, tuple[float, dict[str, Any]]]]:
+        """Batch-load durable internal event rows ``ref -> {event_id: (time, payload)}``."""
+        unique_refs = list(dict.fromkeys(ref for ref in refs if ref))
+        if not unique_refs:
+            return {}
+        workspace_id = current_workspace_id()
+        result: dict[str, dict[str, tuple[float, dict[str, Any]]]] = {}
+        with self._reads("attention_durable_events_batch") as session:
+            for offset in range(0, len(unique_refs), 250):
+                chunk = unique_refs[offset : offset + 250]
+                rows = session.scalars(
+                    select(SqlTaskBoardAttentionEvent).where(
+                        SqlTaskBoardAttentionEvent.workspace_id == workspace_id,
+                        SqlTaskBoardAttentionEvent.owner_id == owner,
+                        SqlTaskBoardAttentionEvent.ref.in_(chunk),
+                        SqlTaskBoardAttentionEvent.kind == kind,
+                    )
+                )
+                for row in rows:
+                    result.setdefault(row.ref, {})[row.event_id] = (
+                        float(row.time),
+                        dict(row.payload or {}),
+                    )
+        return result
+
     def ensure_durable_event(
         self,
         owner: str,
@@ -664,6 +691,28 @@ class AttentionHub:
                 )
             )
             return _to_delivery(row) if row is not None else None
+
+    def get_by_dedupe_keys(self, owner: str, dedupe_keys: Sequence[str]) -> dict[str, Delivery]:
+        """Batch-load deliveries matching ``dedupe_keys`` for ``owner``."""
+        unique_keys = list(dict.fromkeys(key for key in dedupe_keys if key))
+        if not unique_keys:
+            return {}
+        workspace_id = current_workspace_id()
+        result: dict[str, Delivery] = {}
+        with self._reads("attention_delivery_get_dedupes") as session:
+            for offset in range(0, len(unique_keys), 250):
+                chunk = unique_keys[offset : offset + 250]
+                rows = session.scalars(
+                    select(SqlAttentionDelivery).where(
+                        SqlAttentionDelivery.workspace_id == workspace_id,
+                        SqlAttentionDelivery.owner_id == owner,
+                        SqlAttentionDelivery.dedupe_key.in_(chunk),
+                    )
+                )
+                for row in rows:
+                    if row.dedupe_key is not None:
+                        result[row.dedupe_key] = _to_delivery(row)
+        return result
 
     def list_deliveries(
         self,

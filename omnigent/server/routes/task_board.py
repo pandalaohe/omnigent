@@ -109,6 +109,7 @@ def create_task_board_router(
             report = parse_report(
                 bytes(body), request.headers.get("content-type", ""), store.limits
             )
+            before_write_ts = datetime.now(UTC).timestamp()
             outcome = await asyncio.to_thread(store.write, owner, source_id, report)
         except ReportError as error:
             if error.status in {413, 422}:
@@ -127,49 +128,29 @@ def create_task_board_router(
             and getattr(request.app.state, "attention_reminders", None) is not None
             and getattr(request.app.state, "conversation_store", None) is not None
         ):
+            from omnigent.db.db_models import current_workspace_id
+            from omnigent.server.attention.stall import SourceReportAttentionEvaluator
 
-            def _evaluate_source_report() -> None:
-                from omnigent.server.attention.conditions import evaluate_item_conditions
-                from omnigent.server.attention.stall import evaluate_done_unticked_for_items
-                from omnigent.server.routes.task_attention import personal_settings
-                from omnigent.stores.task_board_attention_store import AttentionStore
-
-                committed, _ = store.read_committed(owner, {source_id})
-                if not committed:
-                    return
-                refs = [f"{source_id}/{item['uid']}" for item in committed]
-                att_store = AttentionStore("", board=store)
-                conv_store = request.app.state.conversation_store
-                perm_store = getattr(request.app.state, "permission_store", None)
-                evaluate_item_conditions(
-                    owner,
-                    refs,
-                    reminders=request.app.state.attention_reminders,
-                    task_board_store=store,
-                    attention_store=att_store,
-                    conversation_store=conv_store,
-                    permission_store=perm_store,
-                    inbox_item_store=getattr(request.app.state, "inbox_item_store", None),
-                    user_preferences_store=getattr(
-                        request.app.state, "user_preferences_store", None
-                    ),
-                    kinds=("item_closed", "item_progress"),
-                )
-                completed = [item for item in committed if item.get("progress") == "completed"]
-                if completed:
-                    evaluate_done_unticked_for_items(
-                        owner,
-                        completed,
-                        hub=request.app.state.attention_hub,
-                        task_board_store=store,
-                        attention_store=att_store,
-                        project_store=getattr(request.app.state, "project_store", None),
-                        conversation_store=conv_store,
-                        permission_store=perm_store,
-                        window_minutes=personal_settings(request, owner).window_minutes,
-                    )
-
-            await asyncio.to_thread(_evaluate_source_report)
+            evaluator = getattr(request.app.state, "task_board_report_evaluator", None)
+            if evaluator is None:
+                evaluator = SourceReportAttentionEvaluator()
+                request.app.state.task_board_report_evaluator = evaluator
+            evaluator.record_report_outcome(
+                workspace_id=current_workspace_id(),
+                owner=owner,
+                source_id=source_id,
+                report=report,
+                outcome=outcome,
+                write_timestamp=before_write_ts,
+                task_board_store=store,
+                hub=request.app.state.attention_hub,
+                reminders=request.app.state.attention_reminders,
+                conversation_store=request.app.state.conversation_store,
+                permission_store=getattr(request.app.state, "permission_store", None),
+                project_store=getattr(request.app.state, "project_store", None),
+                inbox_item_store=getattr(request.app.state, "inbox_item_store", None),
+                user_preferences_store=getattr(request.app.state, "user_preferences_store", None),
+            )
         return JSONResponse(asdict(outcome), headers={"Cache-Control": "no-store"})
 
     @router.get("")
@@ -342,6 +323,11 @@ def create_task_board_router(
         reject_reserved_source(source_id)
         if not await asyncio.to_thread(store.delete_source, owner, source_id):
             raise ReportError("not_found", "source_id", "Source not found", status=404)
+        evaluator = getattr(request.app.state, "task_board_report_evaluator", None)
+        if evaluator is not None:
+            from omnigent.db.db_models import current_workspace_id
+
+            evaluator.clear_source(current_workspace_id(), owner, source_id)
         return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
     @router.get("/sources")
