@@ -8532,7 +8532,9 @@ async def test_failed_codex_login_start_closes_app_server(
 
     sessions: list[_FailingLoginSession] = []
     monkeypatch.setattr(connect, "CodexLoginSession", _FailingLoginSession)
-    monkeypatch.setattr(connect, "HARNESS_LOGIN_START_TIMEOUT_S", 0.01)
+    # Long enough for the child to spawn on a loaded host; a shorter budget can
+    # cancel the start before ``self.child`` is set, which this test cannot judge.
+    monkeypatch.setattr(connect, "HARNESS_LOGIN_START_TIMEOUT_S", 1.0)
     host = _make_host_process()
 
     result = await host._handle_harness_login(  # type: ignore[arg-type]
