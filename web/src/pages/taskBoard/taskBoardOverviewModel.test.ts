@@ -264,9 +264,102 @@ describe("overview timeline bucketing and session merge", () => {
     ]);
     expect(merged.waitCount).toBe(3);
     expect(merged.stalledCount).toBe(1);
+    // Revived stalled task must also reconcile tiles, now, and project stats.
+    expect(merged.overview.tiles.stalled).toBe(1);
+    expect(merged.overview.tiles.runningTasks).toBe(2);
+    expect(merged.overview.tiles.now).toBe(5);
+    expect(merged.overview.projects.find((p) => p.key === "p1")?.stalled).toBe(1);
     expect(merged.timeline.future12h.items.some((i) => i.uid === "schedule:sch-1")).toBe(true);
     expect(merged.activeProjects.map((p) => p.key)).toEqual(["p1"]);
     expect(merged.quietProjects.map((p) => p.key)).toEqual(["p2"]);
+  });
+
+  it("counts actionable prompts per event, excludes offered-only sessions, and aligns schedules to API window", () => {
+    const ov = sampleOverview();
+    const sessions: BoardSession[] = [
+      {
+        id: "sess-multi",
+        title: "Two questions",
+        status: "waiting",
+        pending_approval_ids: ["e1", "e2"],
+        pending_elicitations_count: 2,
+        pending_elicitations: [
+          { type: "elicitation_request", elicitation_id: "e1", params: { message: "First?" } },
+          { type: "elicitation_request", elicitation_id: "e2", params: { message: "Second?" } },
+        ],
+        updated_at: Math.floor(NOW / 1000) - 60,
+      },
+      {
+        id: "sess-offered-only",
+        title: "Offered elsewhere",
+        status: "waiting",
+        pending_approval_ids: ["e3"],
+        pending_elicitations_count: 1,
+        pending_elicitations: [
+          {
+            type: "elicitation_request",
+            elicitation_id: "e3",
+            params: {
+              message: "Offered",
+              triage: {
+                offer_id: "o-1",
+                root_session_id: "root-1",
+                mode: "answer",
+                state: "offered",
+              },
+            },
+          },
+        ],
+        updated_at: Math.floor(NOW / 1000) - 30,
+      },
+    ];
+    // Pass a skewed browser clock (+2h) while API now/futureTo remain anchored at NOW.
+    const schedules: BoardSchedule[] = [
+      {
+        id: "sch-edge",
+        name: "At +12h30m from API now",
+        state: "active",
+        next_run_at: new Date(NOW + 12.5 * 3600_000).toISOString(),
+      },
+    ];
+    const merged = mergeOverviewWithSessions(ov, sessions, schedules, NOW + 2 * 3600_000);
+    const cards = merged.waitKinds.find((k) => k.id === "card")!.items;
+    expect(cards.map((c) => c.text)).toEqual(["First?", "Second?"]);
+    expect(merged.waitCount).toBe(3); // 2 actionable prompts + 1 decide task; offered-only excluded
+    // Schedule at API now + 12.5h must land in later (not future12h) despite skewed browser clock!
+    expect(merged.timeline.future12h.items.some((i) => i.uid === "schedule:sch-edge")).toBe(false);
+    expect(merged.timeline.later.items.some((i) => i.uid === "schedule:sch-edge")).toBe(true);
+  });
+
+  it("clusters equal-time planned nodes so dense desktop timeline buttons never collide", () => {
+    const ov = sampleOverview();
+    const sameTime = new Date(NOW + 4 * 3600_000).toISOString();
+    ov.timeline.future12h = {
+      count: 4,
+      items: [1, 2, 3, 4].map((idx) => ({
+        source: "src",
+        uid: `eq-${idx}`,
+        projectKey: "p1",
+        groupId: "g1",
+        key: `EQ-${idx}`,
+        title: `Same-time plan ${idx}`,
+        progress: "needs-action",
+        state: "todo",
+        scheduled: true,
+        plannedAt: sameTime,
+        liveSessions: [],
+        workedSessions: [],
+      })),
+    };
+    const narrow = buildNarrowTimelineModel(ov.timeline, NOW);
+    expect(narrow.futureShown).toHaveLength(1);
+    expect(narrow.futureShown[0]!.items).toHaveLength(4);
+    expect(narrow.futureMoreCount).toBe(0);
+
+    const wide = buildWideTimelineModel(ov.timeline, NOW);
+    expect(wide.futureShown).toHaveLength(1);
+    expect(wide.futureShown[0]!.items).toHaveLength(4);
+    expect(wide.futureMoreCount).toBe(0);
   });
 
   it("parses and formats #tab=tl hash with optional scope", () => {

@@ -350,14 +350,45 @@ export function TaskBoardTimeline({
             <>
               {futureShown.map((node) => {
                 const top = narrow ? 34 + node.row * 48 : 34 + node.row * 42;
-                const label = `${shortClock(node.at)} ${itemLabel(node.item)}`;
+                const isCluster = node.items.length > 1;
+                const label = isCluster
+                  ? t("overview.timeline.clusterCount", {
+                      time: shortClock(node.at),
+                      count: node.items.length,
+                    })
+                  : `${shortClock(node.at)} ${itemLabel(node.item)}`;
                 return (
                   <div
                     key={`${node.item.source}:${node.item.uid}`}
                     className={`tb-tl-node tb-tl-plan ${node.anchor}`}
                     style={{ left: `${node.xPct}%`, top: `${top}px` }}
                   >
-                    {renderFutureItemTrigger(node.item, label)}
+                    {isCluster ? (
+                      <Popover>
+                        <PopoverTrigger asChild>
+                          <button
+                            type="button"
+                            className="tb-tl-pill tb-tl-pill-plan"
+                            title={label}
+                          >
+                            <CalendarClockIcon className="size-3" aria-hidden="true" />
+                            <span>{label}</span>
+                          </button>
+                        </PopoverTrigger>
+                        <PopoverContent
+                          align="center"
+                          className="max-h-[60dvh] w-80 overflow-auto p-2"
+                        >
+                          <BucketPopoverList
+                            startedHeading={t("overview.timeline.next12")}
+                            startedItems={node.items}
+                            onSelectTask={onSelectTask}
+                          />
+                        </PopoverContent>
+                      </Popover>
+                    ) : (
+                      renderFutureItemTrigger(node.item, label)
+                    )}
                   </div>
                 );
               })}
@@ -381,13 +412,6 @@ export function TaskBoardTimeline({
           ) : (
             <div className="tb-tl-collapsed tb-tl-empty-future">
               <span>{t("overview.timeline.futureEmpty")}</span>
-              {sourcesWithoutPlanned.length > 0 && (
-                <small>
-                  {t("overview.timeline.sourcesNoPlanned", {
-                    sources: sourcesWithoutPlanned.join(", "),
-                  })}
-                </small>
-              )}
             </div>
           )}
           <div className="tb-tl-ticks">
@@ -398,6 +422,13 @@ export function TaskBoardTimeline({
             ))}
             <span className="tb-tl-tick-end">{t("overview.timeline.plus12h")}</span>
           </div>
+          {sourcesWithoutPlanned.length > 0 && (
+            <p className="tb-tl-no-planned-note">
+              {t("overview.timeline.sourcesNoPlanned", {
+                sources: sourcesWithoutPlanned.join(", "),
+              })}
+            </p>
+          )}
         </div>
 
         {hasLater && (
@@ -604,6 +635,13 @@ export function TaskBoardTimeline({
               <li className="tb-ov-empty">{t("overview.timeline.futureEmpty")}</li>
             )}
           </ul>
+          {sourcesWithoutPlanned.length > 0 && (
+            <p className="tb-tl-no-planned-note tb-tl-list-pad">
+              {t("overview.timeline.sourcesNoPlanned", {
+                sources: sourcesWithoutPlanned.join(", "),
+              })}
+            </p>
+          )}
         </div>
 
         {hasLater && (
@@ -664,11 +702,17 @@ export function TaskBoardTimeline({
 export function TaskBoardTimelinePage({
   timeline,
   scopeTitle,
+  loading,
+  error,
+  onRetry,
   onClose,
   onSelectTask,
 }: {
-  timeline: OverviewTimeline;
+  timeline: OverviewTimeline | null;
   scopeTitle?: string | null;
+  loading?: boolean;
+  error?: boolean;
+  onRetry?: () => void;
   onClose: () => void;
   onSelectTask: (target: TimelineTarget) => void;
 }) {
@@ -695,7 +739,22 @@ export function TaskBoardTimelinePage({
       </div>
       <div className="tb-ov-sect">
         <div className="tb-ov-sect-body">
-          <TaskBoardTimeline timeline={timeline} mode="wide" onSelectTask={onSelectTask} />
+          {timeline ? (
+            <TaskBoardTimeline timeline={timeline} mode="wide" onSelectTask={onSelectTask} />
+          ) : loading ? (
+            <div className="py-10 text-center">
+              <span className="tb-ov-muted">{t("board.loading")}</span>
+            </div>
+          ) : error ? (
+            <div role="alert" className="tb-read-error">
+              <span>{t("overview.loadFailed")}</span>
+              {onRetry && (
+                <button type="button" className="tb-ov-btn" onClick={onRetry}>
+                  {t("board.retry")}
+                </button>
+              )}
+            </div>
+          ) : null}
         </div>
       </div>
     </section>

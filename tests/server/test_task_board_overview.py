@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -11,7 +12,9 @@ import pytest
 from fastapi import FastAPI
 from sqlalchemy import event
 
+from omnigent.db.db_models import SqlTaskBoardItem, workspace_scope
 from omnigent.db.utils import get_or_create_engine
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import UnifiedAuthProvider
 from omnigent.server.routes.task_board import create_task_board_router
 from omnigent.server.task_board.models import TaskBoardLimits, parse_report, utc_text
@@ -64,7 +67,7 @@ def project_store(db_uri: str) -> SqlAlchemyProjectStore:
 @pytest.fixture
 async def overview_client(
     store: TaskBoardStore, project_store: SqlAlchemyProjectStore
-) -> httpx.AsyncClient:
+) -> AsyncIterator[httpx.AsyncClient]:
     app = FastAPI()
     app.state.project_store = project_store
     app.include_router(
@@ -457,16 +460,28 @@ def test_overview_cost_per_trigger_and_pg_explain(db_uri: str, store: TaskBoardS
         assert small["tiles"]["done24"] == 1
         assert small["tiles"]["now"] == 2
 
-        # Grow noise by 2,000 rows (1,000 old closed + 1,000 old open).
+        # Grow noise by 2,000 rows (1,000 old closed + 500 old closed + 500 old open)
+        # using a distinct later backdated timestamp and verifying the added open rows appear.
+        old_write_2 = old_base + timedelta(days=2)
         store.write(
-            owner, "noise-closed", _parse(_group(*_noise(200, 1000, closed_only=True))), old_base
+            owner,
+            "noise-closed",
+            _parse(_group(*_noise(200, 1000, closed_only=True))),
+            old_write_2,
         )
         store.write(
-            owner, "noise-mixed", _parse(_group(*_noise(10200, 1000, closed_only=False))), old_base
+            owner,
+            "noise-mixed",
+            _parse(_group(*_noise(10200, 1000, closed_only=False))),
+            old_write_2,
         )
 
-        # One sync absorbs the bulk write; subsequent warm refreshes must stay flat!
-        read_task_board_overview(store, owner, now=NOW.timestamp())
+        # First post-write refresh MUST absorb the backdated bulk write (including +500 open rows).
+        captured.clear()
+        post_write = read_task_board_overview(store, owner, now=NOW.timestamp())
+        assert post_write["tiles"]["otherOpen"] == small["tiles"]["otherOpen"] + 500
+
+        # Subsequent warm refresh stays flat at the exact same statement count.
         captured.clear()
         large = read_task_board_overview(store, owner, now=NOW.timestamp())
         large_stmts = len(captured)
@@ -474,18 +489,32 @@ def test_overview_cost_per_trigger_and_pg_explain(db_uri: str, store: TaskBoardS
         assert large_stmts <= 6
         assert large["tiles"]["done24"] == 1
         assert large["tiles"]["now"] == 2
+        assert large["tiles"]["otherOpen"] == small["tiles"]["otherOpen"] + 500
+        assert any("planned_key" in sql for sql, _ in captured)
 
         # Cold overview on a fresh store with 1,200 closed noise rows must touch ZERO closed rows.
         fresh = TaskBoardStore(db_uri)
         captured.clear()
         cold = read_task_board_overview(fresh, owner, now=NOW.timestamp())
         assert cold["tiles"]["done24"] == 1
+        assert cold["tiles"]["otherOpen"] == large["tiles"]["otherOpen"]
         cold_sqls = list(captured)
+
+        # Cold single-project read uses ix_task_board_items_project_closed.
+        fresh_proj = TaskBoardStore(db_uri)
+        captured.clear()
+        proj_cold = read_task_board_overview(
+            fresh_proj, owner, project="src:active-src", now=NOW.timestamp()
+        )
+        assert proj_cold["tiles"]["done24"] == 1
+        assert proj_cold["tiles"]["otherOpen"] == 0
+        proj_cold_sqls = list(captured)
 
         if engine.dialect.name == "postgresql":
             with engine.begin() as conn:
                 conn.exec_driver_sql("ANALYZE task_board_items")
                 conn.exec_driver_sql("ANALYZE task_board_close_hours")
+                conn.exec_driver_sql("ANALYZE task_board_scope_counts")
                 conn.exec_driver_sql("ANALYZE task_board_sources")
 
             captured.clear()
@@ -494,7 +523,11 @@ def test_overview_cost_per_trigger_and_pg_explain(db_uri: str, store: TaskBoardS
 
             with engine.begin() as conn:
                 conn.exec_driver_sql("SET LOCAL random_page_cost = 1.1")
-                for label, queries in (("warm", warm_sqls), ("cold", cold_sqls)):
+                for label, queries in (
+                    ("warm", warm_sqls),
+                    ("cold", cold_sqls),
+                    ("proj_cold", proj_cold_sqls),
+                ):
                     for idx, (sql, params) in enumerate(queries):
                         if "task_board_items" not in sql and "task_board_close_hours" not in sql:
                             continue
@@ -508,7 +541,7 @@ def test_overview_cost_per_trigger_and_pg_explain(db_uri: str, store: TaskBoardS
                         assert any("Index" in n for n in nodes), (
                             f"{label}[{idx}] lacked index: {nodes}"
                         )
-                        if label == "warm":
+                        if label in {"warm", "proj_cold"}:
                             scan_work: list[tuple[str, int]] = []
                             _collect_scan_work(root, scan_work)
                             for scan_type, touched in scan_work:
@@ -517,3 +550,258 @@ def test_overview_cost_per_trigger_and_pg_explain(db_uri: str, store: TaskBoardS
                                 )
     finally:
         event.remove(engine, "before_cursor_execute", _record)
+
+
+def test_overview_done24_exact_above_200_closes_and_partial_hours(
+    db_uri: str, store: TaskBoardStore
+) -> None:
+    """Above 200 closes/24h, totals and 2h/6h buckets stay exact across partial UTC hours."""
+    owner = "overview-200plus@example.test"
+    # Non-hour-aligned as_of so both lower and upper UTC hours are partial.
+    as_of = datetime(2026, 12, 9, 12, 35, 0, tzinfo=UTC)
+    past_from = as_of - timedelta(hours=24)  # 2026-12-08 12:35:00Z
+    tasks: list[dict[str, Any]] = []
+
+    # 10 closures in the SAME lower UTC hour (12:00..12:34Z) BEFORE past_from: MUST be excluded!
+    for i in range(10):
+        closed_at = datetime(2026, 12, 8, 12, 10 + i, 0, tzinfo=UTC)
+        tasks.append(
+            _task(
+                f"outside-before-{i}",
+                updated=closed_at,
+                progress="completed",
+                progressUpdated=utc_text(closed_at.timestamp()),
+            )
+        )
+
+    # 15 closures in the partial lower boundary (12:36..12:50Z -> bucket 0).
+    for i in range(15):
+        closed_at = past_from + timedelta(minutes=1 + i)
+        tasks.append(
+            _task(
+                f"in-lower-{i}",
+                updated=closed_at,
+                progress="completed",
+                progressUpdated=utc_text(closed_at.timestamp()),
+            )
+        )
+
+    # 200 closures in the interior (15:00..23:20Z -> buckets 1..5).
+    for i in range(200):
+        closed_at = past_from + timedelta(hours=2, minutes=30 + i * 2)
+        tasks.append(
+            _task(
+                f"in-mid-{i}",
+                updated=closed_at,
+                progress="completed",
+                progressUpdated=utc_text(closed_at.timestamp()),
+            )
+        )
+
+    # 15 closures in the partial upper boundary (12:05..12:19Z -> bucket 11).
+    for i in range(15):
+        closed_at = datetime(2026, 12, 9, 12, 5 + i, 0, tzinfo=UTC)
+        tasks.append(
+            _task(
+                f"in-upper-{i}",
+                updated=closed_at,
+                progress="completed",
+                progressUpdated=utc_text(closed_at.timestamp()),
+            )
+        )
+
+    store.write(owner, "busy-src", _parse(_group(*tasks)), as_of)
+    # Seed 1,500 old historical closed rows across 1,500 distinct hours so both
+    # task_board_items and task_board_close_hours have realistic multi-page size for PG EXPLAIN.
+    old_ts = as_of - timedelta(days=5)
+    old_history = [
+        _task(
+            f"hist-{i}",
+            updated=old_ts - timedelta(hours=i),
+            progress="completed",
+            progressUpdated=utc_text((old_ts - timedelta(hours=i)).timestamp()),
+        )
+        for i in range(1500)
+    ]
+    store.write(owner, "hist-src", _parse(_group(*old_history)), old_ts)
+    data = read_task_board_overview(store, owner, now=as_of.timestamp())
+
+    expected_total = 15 + 200 + 15
+    assert data["tiles"]["done24"] == expected_total
+    assert data["timeline"]["done24Total"] == expected_total
+    assert sum(b["count"] for b in data["timeline"]["done2h"]) == expected_total
+    assert sum(b["count"] for b in data["timeline"]["done6h"]) == expected_total
+    # Lower boundary bucket (bucket 0) must keep its 15 count even though detail items cap at 200.
+    assert data["timeline"]["done2h"][0]["count"] == 15
+    assert data["timeline"]["done2h"][11]["count"] == 15
+    assert data["projects"][0]["done24"] == expected_total
+
+    engine = get_or_create_engine(db_uri)
+    if engine.dialect.name == "postgresql":
+        captured: list[tuple[str, Any]] = []
+
+        def _rec(_c: Any, _cur: Any, sql: str, params: Any, _ctx: Any, _em: Any) -> None:
+            if sql.lstrip().upper().startswith("SELECT"):
+                captured.append((sql, params))
+
+        with engine.begin() as conn:
+            conn.exec_driver_sql("ANALYZE task_board_items")
+            conn.exec_driver_sql("ANALYZE task_board_close_hours")
+        event.listen(engine, "before_cursor_execute", _rec)
+        try:
+            read_task_board_overview(store, owner, now=as_of.timestamp())
+        finally:
+            event.remove(engine, "before_cursor_execute", _rec)
+        with engine.begin() as conn:
+            conn.exec_driver_sql("SET LOCAL random_page_cost = 1.1")
+            for idx, (sql, params) in enumerate(captured):
+                if "task_board_items" not in sql and "task_board_close_hours" not in sql:
+                    continue
+                plan = conn.exec_driver_sql(
+                    f"EXPLAIN (ANALYZE, FORMAT JSON) {sql}", params
+                ).scalar_one()
+                nodes: list[str] = []
+                _collect_plan_nodes(plan[0]["Plan"], nodes)
+                assert "Seq Scan" not in nodes, f"gt200[{idx}] used Seq Scan: {nodes}"
+
+
+def test_overview_archived_native_span_and_changed_at_now(store: TaskBoardStore) -> None:
+    """Archived native sessions close unended spans; recent changed_at qualifies for now."""
+    owner = "overview-native-span@example.test"
+    archived_sid = "11111111111111111111111111111111"
+    live_sid = "22222222222222222222222222222222"
+    archived_at = int((NOW - timedelta(hours=80)).timestamp())
+    store.session_lookup = lambda _s, _o, ids: {
+        sid: (archived_at if sid == archived_sid else None) for sid in ids
+    }
+
+    # Native task with unended workedBy for an archived session >72h ago -> stalled, not running.
+    created_old = NOW - timedelta(hours=90)
+    archived_item = store.native_create(
+        owner,
+        f"session:{archived_sid}",
+        {"title": "Archived span task", "progress": "in-process"},
+    )
+    live_item = store.native_create(
+        owner,
+        f"session:{live_sid}",
+        {"title": "Live span task", "progress": "in-process"},
+    )
+
+    with store._writes("test_backdate_native_spans") as session:
+        row = session.get(SqlTaskBoardItem, (0, owner, "native", archived_item["uid"]))
+        assert row is not None
+        old_iso = utc_text(created_old.timestamp())
+        row.body = {
+            **row.body,
+            "created": old_iso,
+            "updated": old_iso,
+            "progressUpdated": old_iso,
+            "omnigent.ai:workedBy": [{"session": archived_sid, "from": old_iso}],
+        }
+        row.changed_at = created_old.timestamp()
+        row.source_updated = created_old.timestamp()
+        live_row = session.get(SqlTaskBoardItem, (0, owner, "native", live_item["uid"]))
+        assert live_row is not None
+        recent_iso = utc_text((NOW - timedelta(hours=2)).timestamp())
+        live_row.body = {
+            **live_row.body,
+            "created": recent_iso,
+            "updated": recent_iso,
+            "omnigent.ai:workedBy": [{"session": live_sid, "from": recent_iso}],
+        }
+        live_row.changed_at = (NOW - timedelta(hours=2)).timestamp()
+    # Task with old body.updated (5d ago) but recent changed_at (1h ago) -> in now!
+    store.write(
+        owner,
+        "restored-src",
+        _parse(
+            _group(
+                _task(
+                    "restored-1",
+                    updated=NOW - timedelta(days=5),
+                    created=utc_text((NOW - timedelta(days=5)).timestamp()),
+                    progress="needs-action",
+                )
+            )
+        ),
+        NOW - timedelta(hours=1),
+    )
+
+    data = read_task_board_overview(store, owner, now=NOW.timestamp())
+    assert data["tiles"]["runningTasks"] == 1
+    assert data["tiles"]["stalled"] == 1
+    assert [item["title"] for item in data["waiting"]["stalled"]] == ["Archived span task"]
+    now_uids = {item["uid"] for item in data["now"]["items"]}
+    assert "restored-1" in now_uids
+
+
+@pytest.mark.asyncio
+async def test_overview_http_auth_owner_workspace_and_project_cost(
+    db_uri: str, store: TaskBoardStore, project_store: SqlAlchemyProjectStore
+) -> None:
+    """Enforce auth, owner/workspace isolation, and HTTP project-scoped cost."""
+    owner_a = "alice@example.test"
+    owner_b = "bob@example.test"
+    proj_a = project_store.create(
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "Alice Secret Project", owner_a
+    )
+    proj_b = project_store.create("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "Bob Project", owner_b)
+
+    store.write(
+        owner_a,
+        "alice-src",
+        _parse(_group(_task("a-1", updated=NOW - timedelta(hours=1), progress="in-process"))),
+        NOW,
+    )
+    assert store.assign_source_project(owner_a, "alice-src", proj_a.id) is not None
+    # Put an item in owner_b referencing proj_a.id to prove cross-owner project name cannot leak.
+    store.write(
+        owner_b,
+        "bob-src",
+        _parse(_group(_task("b-1", updated=NOW - timedelta(hours=1), progress="in-process"))),
+        NOW,
+    )
+    assert store.assign_source_project(owner_b, "bob-src", proj_a.id) is not None
+
+    # Warm owner_a in workspace 0, then verify workspace 2 does NOT reuse cached items.
+    ws0_data = read_task_board_overview(store, owner_a, project_owner=owner_a, now=NOW.timestamp())
+    assert ws0_data["tiles"]["now"] == 1
+    with workspace_scope(2):
+        ws2_data = read_task_board_overview(
+            store, owner_a, project_owner=owner_a, now=NOW.timestamp()
+        )
+        assert ws2_data["tiles"]["now"] == 0
+        assert ws2_data["projects"] == []
+
+    # Auth enforcement via header auth requiring X-Forwarded-User.
+    auth = UnifiedAuthProvider(source="header", local_single_user=False)
+    app = FastAPI()
+    app.state.project_store = project_store
+    app.include_router(create_task_board_router(store, auth_provider=auth), prefix="/v1")
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        with pytest.raises(OmnigentError) as exc_info:
+            await client.get("/v1/me/tasks/overview")
+        assert exc_info.value.code == ErrorCode.UNAUTHORIZED
+
+        resp_a = await client.get(
+            "/v1/me/tasks/overview",
+            params={"project": proj_a.id},
+            headers={"X-Forwarded-Email": owner_a},
+        )
+        assert resp_a.status_code == 200
+        body_a = resp_a.json()
+        assert body_a["projects"][0]["name"] == "Alice Secret Project"
+        assert [i["uid"] for i in body_a["now"]["items"]] == ["a-1"]
+
+        resp_b = await client.get(
+            "/v1/me/tasks/overview",
+            headers={"X-Forwarded-Email": owner_b},
+        )
+        assert resp_b.status_code == 200
+        body_b = resp_b.json()
+        assert [i["uid"] for i in body_b["now"]["items"]] == ["b-1"]
+        # Owner B must NOT receive Alice's project name!
+        assert body_b["projects"][0]["name"] != "Alice Secret Project"
+        assert proj_b.name not in [p["name"] for p in body_b["projects"]]

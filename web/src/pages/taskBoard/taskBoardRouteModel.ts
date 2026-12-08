@@ -130,19 +130,6 @@ export function isTaskStalled(task: BoardTask, now: number): boolean {
   return activity !== undefined && now - activity > STALLED_THRESHOLD_MS;
 }
 
-/** "Now" rule: live session, waiting on user, planned within 12h, or active within 24h. */
-export function isTaskNow(task: BoardTask, now: number): boolean {
-  if (!isOpenTask(task) || task.keywords?.shelved) return false;
-  const state = routeState(task);
-  if (state === "user" || state === "running") return true;
-  const planned = taskPlannedMoment(task, now);
-  if (planned !== undefined && planned <= now + FUTURE_PLANNED_WINDOW_MS) return true;
-  const activity = routeActivityMoment(task);
-  const updated = task.updated ? Date.parse(task.updated) : NaN;
-  const recent = Math.max(activity ?? -Infinity, Number.isFinite(updated) ? updated : -Infinity);
-  return Number.isFinite(recent) && now - recent <= DAY;
-}
-
 export const routeStates = [
   "waiting",
   "failed",
@@ -244,8 +231,9 @@ export function routeEntries(
         .sort((a, b) => b.at - a.at);
       const latest = links[0];
       const project =
-        (task["omnigent.ai:source"] === "native" ? task["omnigent.ai:group"]?.id : undefined) ??
-        latest?.session?.project_id ??
+        task["omnigent.ai:project"] ||
+        (task["omnigent.ai:source"] === "native" ? task["omnigent.ai:group"]?.id : undefined) ||
+        latest?.session?.project_id ||
         links.find((link) => link.session?.project_id)?.session?.project_id;
       const reportedHost = latest?.host ?? "";
       const host = latest?.session?.host_id || hostIds.get(reportedHost) || reportedHost;
@@ -286,7 +274,7 @@ export function matchesRouteFilters(
     (!filters.group || entry.group.id === filters.group) &&
     (!filters.host || (entry.host || unassignedRouteValue) === filters.host) &&
     (!filters.agent || entry.agent === filters.agent) &&
-    (!filters.state || boardRouteState(entry.task) === filters.state) &&
+    (!filters.state || boardRouteState(entry.task, now) === filters.state) &&
     (!window || (entry.at !== undefined && entry.at >= now - window.duration && entry.at <= now))
   );
 }
@@ -312,6 +300,7 @@ export function routeLanes(
   pins: RoutePins,
   sort: string | undefined,
   starByRef?: ReadonlyMap<string, number>,
+  now?: number,
 ): RouteLane[] {
   const lanes = new Map<string, RouteLane>();
   for (const entry of entries) {
@@ -346,7 +335,7 @@ export function routeLanes(
     }
     lane.entries.push(entry);
   }
-  const rank = ({ task }: RouteEntry) => routeStates.indexOf(boardRouteState(task));
+  const rank = ({ task }: RouteEntry) => routeStates.indexOf(boardRouteState(task, now));
   const starRank = ({ task }: RouteEntry) => {
     if (!starByRef) return 1;
     const star = starByRef.get(`${task["omnigent.ai:source"]}/${task.uid}`) ?? 0;

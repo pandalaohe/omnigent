@@ -43,6 +43,7 @@ export interface BoardTask {
     agent?: string;
     host?: string;
   }[];
+  "omnigent.ai:project"?: string;
   "omnigent.ai:sourceFields"?: Record<string, { label: string; value: string }>;
   "omnigent.ai:history"?: TaskHistory[];
   relatedTo?: Record<string, { relation: Record<string, boolean> }>;

@@ -320,36 +320,10 @@ def create_task_board_router(
             store,
             owner,
             project=project,
+            project_owner=project_owner,
+            include_unowned_projects=(owner == RESERVED_USER_LOCAL),
             now_limit=now_limit,
         )
-        source_names: dict[str, str] = payload.pop("_sourceNames", {})
-        project_store = getattr(request.app.state, "project_store", None)
-        project_entries = payload.get("projects", [])
-        project_names: dict[str, str] = {}
-        needs_project_lookup = any(
-            (key := entry.get("key") or "") and not key.startswith("src:")
-            for entry in project_entries
-        )
-        if needs_project_lookup and project_store is not None:
-            listed = await asyncio.to_thread(
-                project_store.list, user_id=project_owner, include_archived=True
-            )
-            project_names = {proj.id: proj.name for proj in listed}
-            if owner == RESERVED_USER_LOCAL and project_owner is not None:
-                local_listed = await asyncio.to_thread(
-                    project_store.list, user_id=None, include_archived=True
-                )
-                for proj in local_listed:
-                    project_names.setdefault(proj.id, proj.name)
-        for entry in project_entries:
-            key = entry.get("key") or ""
-            if not key:
-                entry["name"] = None
-            elif key.startswith("src:"):
-                src_id = key.removeprefix("src:")
-                entry["name"] = source_names.get(src_id) or src_id
-            else:
-                entry["name"] = project_names.get(key, key)
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
     @router.get("/closed-counts")

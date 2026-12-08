@@ -1,10 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
-import { parseEvent } from "@/lib/sse";
 import { readBoardJson, type BoardTask, type TaskProgress } from "./taskBoardData";
 import type { BoardSchedule, BoardSession } from "./taskBoardNative";
 import { useBoardCadence } from "./taskBoardPreferences";
 import { DAY, HOUR } from "./taskBoardRouteData";
-import { sessionReplyTier } from "./boardAttentionData";
+import { collectActionableSessionPrompts, sessionReplyTier } from "./boardAttentionData";
 
 export type OverviewTaskState = "waiting" | "running" | "doing" | "stalled" | "todo" | "shelved";
 
@@ -161,21 +160,6 @@ export function formatTimelineHash(scope: string | null): string {
   return `#tab=tl&scope=${encodeURIComponent(`project:${scope}`)}`;
 }
 
-function sessionPromptMessage(session: BoardSession): string | undefined {
-  const pendingIds = new Set(session.pending_approval_ids ?? []);
-  for (const raw of session.pending_elicitations ?? []) {
-    const event = parseEvent("response.elicitation_request", raw);
-    if (
-      event?.type === "elicitation_request" &&
-      (!pendingIds.size || pendingIds.has(event.elicitationId)) &&
-      event.triage?.state !== "offered"
-    ) {
-      return event.message || undefined;
-    }
-  }
-  return undefined;
-}
-
 export function mergeOverviewWithSessions(
   overview: OverviewResponse,
   sessions: BoardSession[],
@@ -190,23 +174,20 @@ export function mergeOverviewWithSessions(
   );
   const runningSessionCount = activeSessions.filter((s) => s.status === "running").length;
 
-  const cardItems: OverviewWaitItem[] = [];
+  // Reuse Attention's exact prompt deduplication, offered-triage exclusion, origin checks,
+  // and placeholder counting so Overview counts actionable questions (not raw session counts).
+  const actionablePrompts = collectActionableSessionPrompts(activeSessions);
+  const promptSessionIds = new Set(actionablePrompts.map((prompt) => prompt.session.id));
+  const cardItems: OverviewWaitItem[] = actionablePrompts.map((prompt) => ({
+    id: `card:${prompt.id}`,
+    kind: "card",
+    text: prompt.text,
+    at: prompt.session.updated_at ? prompt.session.updated_at * 1000 : undefined,
+    session: prompt.session,
+  }));
   const replyItems: OverviewWaitItem[] = [];
   for (const session of activeSessions) {
-    const hasCard =
-      !session.parent_session_id &&
-      ((session.pending_approval_ids?.length ?? 0) > 0 ||
-        (session.pending_elicitations_count ?? 0) > 0);
-    if (hasCard) {
-      cardItems.push({
-        id: `card:${session.id}`,
-        kind: "card",
-        text: sessionPromptMessage(session) || session.title || session.id,
-        at: session.updated_at ? session.updated_at * 1000 : undefined,
-        session,
-      });
-      continue;
-    }
+    if (promptSessionIds.has(session.id)) continue;
     if (sessionReplyTier(session) === "needsReply") {
       replyItems.push({
         id: `reply:${session.id}`,
@@ -227,10 +208,97 @@ export function mergeOverviewWithSessions(
     task,
   }));
 
-  // Exclude stalled tasks whose linked session is currently live.
-  const filteredStalled = overview.waiting.stalled.filter(
-    (task) => !task.workedSessions.some((sid) => liveSessionIds.has(sid)),
-  );
+  // Reconcile stalled tasks whose linked session is currently live across ALL projections
+  // (waiting.stalled, tiles, now.items, projects, and timeline).
+  const revivedTaskKeys = new Set<string>();
+  const revivedTasks: OverviewTaskItem[] = [];
+  const filteredStalled: OverviewTaskItem[] = [];
+  for (const task of overview.waiting.stalled) {
+    if (task.workedSessions.some((sid) => liveSessionIds.has(sid))) {
+      revivedTaskKeys.add(`${task.source}:${task.uid}`);
+      revivedTasks.push(task);
+    } else {
+      filteredStalled.push(task);
+    }
+  }
+
+  const promoteIfRevived = (task: OverviewTaskItem): OverviewTaskItem => {
+    const key = `${task.source}:${task.uid}`;
+    if (!revivedTaskKeys.has(key)) return task;
+    const live = task.workedSessions.filter((sid) => liveSessionIds.has(sid));
+    return {
+      ...task,
+      state: "running",
+      liveSessions: live.length ? live : task.liveSessions,
+    };
+  };
+
+  let reconciledOverview = overview;
+  if (revivedTasks.length > 0) {
+    const nowKeySet = new Set(overview.now.items.map((t) => `${t.source}:${t.uid}`));
+    let newlyNowCount = 0;
+    const newlyNowByProject = new Map<string, number>();
+    const revivedByProject = new Map<string, number>();
+    for (const task of revivedTasks) {
+      revivedByProject.set(task.projectKey, (revivedByProject.get(task.projectKey) ?? 0) + 1);
+      const key = `${task.source}:${task.uid}`;
+      if (!nowKeySet.has(key)) {
+        newlyNowCount += 1;
+        newlyNowByProject.set(task.projectKey, (newlyNowByProject.get(task.projectKey) ?? 0) + 1);
+      }
+    }
+    const nextNowItems = [
+      ...overview.now.items.map(promoteIfRevived),
+      ...revivedTasks.filter((t) => !nowKeySet.has(`${t.source}:${t.uid}`)).map(promoteIfRevived),
+    ];
+    const nextProjects = overview.projects.map((proj) => {
+      const revived = revivedByProject.get(proj.key) ?? 0;
+      if (!revived) return proj;
+      const addedNow = newlyNowByProject.get(proj.key) ?? 0;
+      return {
+        ...proj,
+        stalled: Math.max(0, proj.stalled - revived),
+        run: proj.run + revived,
+        now: proj.now + addedNow,
+        rest: Math.max(0, proj.rest - addedNow),
+      };
+    });
+    reconciledOverview = {
+      ...overview,
+      tiles: {
+        ...overview.tiles,
+        stalled: Math.max(0, overview.tiles.stalled - revivedTasks.length),
+        runningTasks: overview.tiles.runningTasks + revivedTasks.length,
+        now: overview.tiles.now + newlyNowCount,
+        otherOpen: Math.max(0, overview.tiles.otherOpen - newlyNowCount),
+      },
+      waiting: {
+        ...overview.waiting,
+        stalled: filteredStalled,
+      },
+      now: {
+        total: overview.now.total + newlyNowCount,
+        items: nextNowItems,
+      },
+      timeline: {
+        ...overview.timeline,
+        earlier: {
+          ...overview.timeline.earlier,
+          items: overview.timeline.earlier.items.map(promoteIfRevived),
+        },
+        future12h: {
+          ...overview.timeline.future12h,
+          items: overview.timeline.future12h.items.map(promoteIfRevived),
+        },
+        later: {
+          ...overview.timeline.later,
+          items: overview.timeline.later.items.map(promoteIfRevived),
+        },
+      },
+      projects: nextProjects,
+    };
+  }
+
   const stallItems: OverviewWaitItem[] = filteredStalled.map((task) => ({
     id: `stall:${task.source}:${task.uid}`,
     kind: "stall",
@@ -247,17 +315,20 @@ export function mergeOverviewWithSessions(
   ];
   const waitCount = cardItems.length + replyItems.length + decideItems.length;
 
-  // Merge active Omnigent scheduled tasks into timeline future12h / later.
-  const futureTo = now + 12 * HOUR;
-  const futureItems = [...overview.timeline.future12h.items];
-  const laterItems = [...overview.timeline.later.items];
+  // Merge active Omnigent scheduled tasks into timeline future12h / later using the API's
+  // exact now and futureTo boundaries so tasks and schedules align on the same 12h window.
+  const apiNow =
+    Date.parse(reconciledOverview.timeline.now) || Date.parse(reconciledOverview.asOf) || now;
+  const futureTo = Date.parse(reconciledOverview.timeline.futureTo) || apiNow + 12 * HOUR;
+  const futureItems = [...reconciledOverview.timeline.future12h.items];
+  const laterItems = [...reconciledOverview.timeline.later.items];
   let extraFuture = 0;
   let extraLater = 0;
-  if (!overview.project) {
+  if (!reconciledOverview.project) {
     for (const sch of schedules) {
       if (sch.state !== "active" || !sch.next_run_at) continue;
       const runAt = Date.parse(sch.next_run_at);
-      if (!Number.isFinite(runAt) || runAt <= now) continue;
+      if (!Number.isFinite(runAt) || runAt <= apiNow) continue;
       const synthetic: OverviewTaskItem = {
         source: "schedule",
         uid: `schedule:${sch.id}`,
@@ -291,24 +362,24 @@ export function mergeOverviewWithSessions(
   });
 
   const timeline: OverviewTimeline = {
-    ...overview.timeline,
+    ...reconciledOverview.timeline,
     future12h: {
-      count: overview.timeline.future12h.count + extraFuture,
+      count: reconciledOverview.timeline.future12h.count + extraFuture,
       items: futureItems,
     },
     later: {
-      count: overview.timeline.later.count + extraLater,
+      count: reconciledOverview.timeline.later.count + extraLater,
       items: laterItems,
     },
   };
 
-  const activeProjects = overview.projects.filter((p) => p.now > 0);
-  const quietProjects = overview.projects.filter(
+  const activeProjects = reconciledOverview.projects.filter((p) => p.now > 0);
+  const quietProjects = reconciledOverview.projects.filter(
     (p) => p.now === 0 && (p.open > 0 || p.done24 > 0),
   );
 
   return {
-    overview,
+    overview: reconciledOverview,
     liveSessionCount: activeSessions.length,
     runningSessionCount,
     waitKinds,
@@ -335,6 +406,7 @@ export interface NarrowPastNode {
 
 export interface TimelineFutureNode {
   item: OverviewTaskItem;
+  items: OverviewTaskItem[];
   at: number;
   xPct: number;
   anchor: "" | "al" | "ar";
@@ -385,6 +457,41 @@ function anchorClass(xPct: number): "" | "al" | "ar" {
   return xPct < 18 ? "al" : xPct > 82 ? "ar" : "";
 }
 
+function buildFutureNodes(
+  allItems: OverviewTaskItem[],
+  totalCount: number,
+  now: number,
+  futureSpan: number,
+  cap: number,
+  maxRows: number,
+  clusterDeltaPct: number,
+): { shown: TimelineFutureNode[]; more: OverviewTaskItem[]; moreCount: number } {
+  const clusters: { items: OverviewTaskItem[]; at: number; xPct: number }[] = [];
+  for (const item of allItems) {
+    const at = item.plannedAt ? Date.parse(item.plannedAt) : now;
+    const xPct = clampPct(((at - now) / futureSpan) * 100);
+    const prev = clusters[clusters.length - 1];
+    if (prev && Math.abs(xPct - prev.xPct) < clusterDeltaPct) {
+      prev.items.push(item);
+    } else {
+      clusters.push({ items: [item], at, xPct });
+    }
+  }
+  const shownClusters = clusters.slice(0, cap);
+  const shown: TimelineFutureNode[] = shownClusters.map((cluster, idx) => ({
+    item: cluster.items[0]!,
+    items: cluster.items,
+    at: cluster.at,
+    xPct: cluster.xPct,
+    anchor: anchorClass(cluster.xPct),
+    row: idx % maxRows,
+  }));
+  const shownItemCount = shown.reduce((sum, node) => sum + node.items.length, 0);
+  const more = clusters.slice(cap).flatMap((cluster) => cluster.items);
+  const moreCount = Math.max(0, totalCount - shownItemCount);
+  return { shown, more, moreCount };
+}
+
 export function buildNarrowTimelineModel(
   timeline: OverviewTimeline,
   fallbackNow = Date.now(),
@@ -420,22 +527,19 @@ export function buildNarrowTimelineModel(
     });
   }
 
-  const cap = 4;
-  const futureShown: TimelineFutureNode[] = timeline.future12h.items
-    .slice(0, cap)
-    .map((item, idx) => {
-      const at = item.plannedAt ? Date.parse(item.plannedAt) : now;
-      const xPct = clampPct(((at - now) / futureSpan) * 100);
-      return {
-        item,
-        at,
-        xPct,
-        anchor: anchorClass(xPct),
-        row: idx % 2,
-      };
-    });
-  const futureMore = timeline.future12h.items.slice(cap);
-  const futureMoreCount = Math.max(0, timeline.future12h.count - futureShown.length);
+  const {
+    shown: futureShown,
+    more: futureMore,
+    moreCount: futureMoreCount,
+  } = buildFutureNodes(
+    timeline.future12h.items,
+    timeline.future12h.count,
+    now,
+    futureSpan,
+    4,
+    2,
+    4,
+  );
 
   const laterShown = timeline.later.items.slice(0, 4);
   const laterMoreCount = Math.max(0, timeline.later.count - laterShown.length);
@@ -499,22 +603,19 @@ export function buildWideTimelineModel(
     });
   }
 
-  const cap = 6;
-  const futureShown: TimelineFutureNode[] = timeline.future12h.items
-    .slice(0, cap)
-    .map((item, idx) => {
-      const at = item.plannedAt ? Date.parse(item.plannedAt) : now;
-      const xPct = clampPct(((at - now) / futureSpan) * 100);
-      return {
-        item,
-        at,
-        xPct,
-        anchor: anchorClass(xPct),
-        row: idx % 3,
-      };
-    });
-  const futureMore = timeline.future12h.items.slice(cap);
-  const futureMoreCount = Math.max(0, timeline.future12h.count - futureShown.length);
+  const {
+    shown: futureShown,
+    more: futureMore,
+    moreCount: futureMoreCount,
+  } = buildFutureNodes(
+    timeline.future12h.items,
+    timeline.future12h.count,
+    now,
+    futureSpan,
+    6,
+    3,
+    3,
+  );
 
   const laterShown = timeline.later.items.slice(0, 12);
   const laterMoreCount = Math.max(0, timeline.later.count - laterShown.length);

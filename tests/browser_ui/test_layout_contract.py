@@ -329,6 +329,42 @@ def test_task_board_status_and_detail_layout(
         lambda req: task_api_paths.append(req.url) if "/v1/me/tasks" in req.url else None,
     )
     browser_contract.json("/v1/me/tasks/overview", overview_payload)
+    browser_contract.json("/v1/me/tasks/attention", {"items": []})
+    browser_contract.json(
+        "/v1/me/tasks/attention/item",
+        {
+            "ref": "example/retry",
+            "star": 0,
+            "watch": False,
+            "checklist": [],
+            "events": [],
+            "updated_at": int(now_epoch),
+        },
+    )
+    browser_contract.json(
+        "/v1/me/attention/settings",
+        {
+            "personal": {
+                "timezone": "UTC",
+                "auto_watch": {"created": True, "dispatched": True, "replied": True},
+                "window_minutes": 30,
+                "wake_cap_hour": 2,
+                "wake_cap_day": 20,
+                "quiet_hours": {"enabled": False, "start": "22:00", "end": "08:00"},
+                "digests": [],
+            },
+            "project": {"coordinator_session_id": None, "close_gate": "off"},
+        },
+    )
+    browser_contract.json(
+        "/v1/info",
+        {
+            "task_board_enabled": True,
+            "task_board_native_attention_enabled": True,
+            "single_user": True,
+            "features": {},
+        },
+    )
     browser_contract.json(
         "/v1/me/tasks/sources", {"sources": [{"id": "example", "name": "Example"}]}
     )
@@ -383,12 +419,8 @@ def test_task_board_status_and_detail_layout(
     page.goto(appearance_url + "/frame/task-board")
     overview_region = page.get_by_role("region", name="Overview", exact=True)
     expect(overview_region).to_be_visible()
-    assert [url for url in task_api_paths if "/v1/me/tasks/overview" in url]
-    assert not [
-        url
-        for url in task_api_paths
-        if re.search(r"/v1/me/tasks(?:\?|$)|/v1/me/tasks/sources", url)
-    ]
+    assert len(task_api_paths) == 1, f"Expected strictly 1 task API request, got: {task_api_paths}"
+    assert "/v1/me/tasks/overview" in task_api_paths[0]
     assert_layout(overview_region, f"task-board-overview-{width}", Path(output_path))
     page.screenshot(
         path=str(Path(output_path) / f"task-board-overview-{width}.png"), full_page=True
@@ -405,7 +437,7 @@ def test_task_board_status_and_detail_layout(
         quiet_summary.click()
         expect(overview_region.get_by_text("Legacy Docs")).not_to_be_visible()
 
-    # Expand to dedicated Timeline page (#tab=tl), check layout, then close back to Overview.
+    # Expand to dedicated Timeline page (#tab=tl), open detail without losing #tab=tl, then close.
     overview_region.get_by_role("button", name="Expand", exact=True).click()
     tl_page = page.get_by_role("region", name="Timeline · All projects", exact=True)
     expect(tl_page).to_be_visible()
@@ -414,6 +446,12 @@ def test_task_board_status_and_detail_layout(
     page.screenshot(
         path=str(Path(output_path) / f"task-board-timeline-{width}.png"), full_page=True
     )
+    tl_page.get_by_role("button", name=re.compile("ENG-20|Deploy staging batch")).first.click()
+    side_tl = page.get_by_role("complementary", name="Selected item details")
+    expect(side_tl).to_be_visible()
+    assert "#tab=tl" in page.url
+    side_tl.get_by_role("button", name="Close details panel", exact=True).click()
+    assert "#tab=tl" in page.url
     tl_page.get_by_role("button", name="Close timeline and return", exact=True).click()
     expect(overview_region).to_be_visible()
 

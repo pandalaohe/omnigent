@@ -17,7 +17,7 @@ import {
 import { attentionHubAvailable, taskBoardNativeAttentionAvailable } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { Button } from "@/components/ui/button";
-import { Link } from "@/lib/routing";
+import { Link, useLocation, useNavigate } from "@/lib/routing";
 import { Spinner } from "@/components/ui/spinner";
 import { taskIdentity, useTaskBoardData, type BoardTask, type TaskSource } from "./taskBoardData";
 import {
@@ -66,7 +66,6 @@ import {
   parseTimelineHash,
   useTaskBoardItem,
   useTaskBoardOverview,
-  type TimelineHashState,
   type WaitKindId,
 } from "./taskBoardOverviewData";
 import { TaskBoardOverview, TaskBoardOverviewWaitDrawer } from "./TaskBoardOverview";
@@ -129,35 +128,24 @@ function TaskBoardContent({
   updatePreferences: ReturnType<typeof useBoardPreferences>[1];
   storage: string;
 }) {
-  const [timelineRoute, setTimelineRoute] = useState<TimelineHashState>(() =>
-    parseTimelineHash(typeof window === "undefined" ? "" : window.location.hash),
-  );
+  const location = useLocation();
+  const navigate = useNavigate();
+  const timelineRoute = useMemo(() => parseTimelineHash(location.hash), [location.hash]);
   const timelineReturnRef = useRef<{
     view: ReturnType<typeof useBoardPreferences>[0]["view"];
     scrollY: number;
     pushed: boolean;
   }>({ view: "overview", scrollY: 0, pushed: false });
+  const prevTimelineActiveRef = useRef(timelineRoute.active);
 
   useEffect(() => {
-    const syncFromHash = () => {
-      const next = parseTimelineHash(window.location.hash);
-      setTimelineRoute((prev) => {
-        if (prev.active && !next.active) {
-          const saved = timelineReturnRef.current;
-          timelineReturnRef.current = { view: "overview", scrollY: 0, pushed: false };
-          requestAnimationFrame(() => window.scrollTo(0, saved.scrollY));
-        }
-        if (prev.active === next.active && prev.scope === next.scope) return prev;
-        return next;
-      });
-    };
-    window.addEventListener("popstate", syncFromHash);
-    window.addEventListener("hashchange", syncFromHash);
-    return () => {
-      window.removeEventListener("popstate", syncFromHash);
-      window.removeEventListener("hashchange", syncFromHash);
-    };
-  }, []);
+    if (prevTimelineActiveRef.current && !timelineRoute.active) {
+      const saved = timelineReturnRef.current;
+      timelineReturnRef.current = { view: "overview", scrollY: 0, pushed: false };
+      requestAnimationFrame(() => window.scrollTo(0, saved.scrollY));
+    }
+    prevTimelineActiveRef.current = timelineRoute.active;
+  }, [timelineRoute.active]);
 
   const isOverviewSurface = timelineRoute.active || preferences.view === "overview";
   const overviewScope = timelineRoute.active ? timelineRoute.scope : null;
@@ -223,7 +211,11 @@ function TaskBoardContent({
   const info = useServerInfo();
   const nativeAttentionOn = taskBoardNativeAttentionAvailable(info);
   const hubEnabled = attentionHubAvailable(info);
-  const attentionList = useAttentionList(undefined, undefined, nativeAttentionOn);
+  const attentionList = useAttentionList(
+    undefined,
+    undefined,
+    nativeAttentionOn && (!isOverviewSurface || panel !== null),
+  );
   const hubSchedule = useUnifiedSchedule(undefined, hubEnabled);
   const attentionItems = nativeAttentionOn
     ? (attentionList.data?.items ?? EMPTY_ATTENTION_ITEMS)
@@ -314,41 +306,52 @@ function TaskBoardContent({
       };
       setOverviewWaitKind(null);
       setPanel(null);
-      window.history.pushState({ taskBoardTimeline: true }, "", formatTimelineHash(scope));
-      setTimelineRoute({ active: true, scope });
+      navigate({
+        pathname: location.pathname,
+        search: location.search,
+        hash: formatTimelineHash(scope),
+      });
       window.scrollTo(0, 0);
     },
-    [preferences.view],
+    [location.pathname, location.search, navigate, preferences.view],
   );
 
   const closeTimelinePage = useCallback(() => {
     const saved = timelineReturnRef.current;
     if (saved.pushed) {
-      window.history.back();
+      navigate(-1);
       return;
     }
-    window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
-    setTimelineRoute({ active: false, scope: null });
+    navigate(
+      {
+        pathname: location.pathname,
+        search: location.search,
+        hash: "",
+      },
+      { replace: true },
+    );
     updatePreferences({ view: saved.view === "settings" ? "overview" : saved.view });
     requestAnimationFrame(() => window.scrollTo(0, saved.scrollY));
-  }, [updatePreferences]);
+  }, [location.pathname, location.search, navigate, updatePreferences]);
 
   const switchTab = useCallback(
     (view: BoardView | "settings") => {
       if (timelineRoute.active) {
-        window.history.replaceState(
-          null,
-          "",
-          `${window.location.pathname}${window.location.search}`,
-        );
         timelineReturnRef.current = { view: "overview", scrollY: 0, pushed: false };
-        setTimelineRoute({ active: false, scope: null });
+        navigate(
+          {
+            pathname: location.pathname,
+            search: location.search,
+            hash: "",
+          },
+          { replace: true },
+        );
       }
       setOverviewWaitKind(null);
       setPanel(null);
       updatePreferences({ view });
     },
-    [timelineRoute.active, updatePreferences],
+    [location.pathname, location.search, navigate, timelineRoute.active, updatePreferences],
   );
 
   const handleSelectProject = useCallback(
@@ -374,9 +377,10 @@ function TaskBoardContent({
     />
   );
 
-  const navValue: BoardView = (boardViews as readonly string[]).includes(preferences.view)
-    ? (preferences.view as BoardView)
-    : "overview";
+  const navValue: BoardView | "" =
+    !timelineRoute.active && (boardViews as readonly string[]).includes(preferences.view)
+      ? (preferences.view as BoardView)
+      : "";
 
   const scopeTitle = useMemo(() => {
     if (!overviewScope || !overviewQuery.data) return null;
@@ -395,7 +399,7 @@ function TaskBoardContent({
           <Segmented
             label={t("board.views")}
             className="flex-wrap"
-            value={navValue}
+            value={navValue as BoardView}
             onChange={(view) => switchTab(view)}
             options={(
               [
@@ -563,7 +567,7 @@ function TaskBoardContent({
         </section>
       )}
 
-      {isOverviewSurface && overviewQuery.isError && (
+      {isOverviewSurface && !timelineRoute.active && overviewQuery.isError && (
         <ReadFailure label={t("overview.loadFailed")} retry={() => void overviewQuery.refetch()} />
       )}
       {!isOverviewSurface && tasksQuery.isError && (
@@ -574,16 +578,15 @@ function TaskBoardContent({
       )}
 
       {timelineRoute.active ? (
-        overviewQuery.isPending && !mergedOverview ? (
-          <Spinner aria-label={t("board.loading")} className="mx-auto my-12 size-5" />
-        ) : mergedOverview ? (
-          <TaskBoardTimelinePage
-            timeline={mergedOverview.timeline}
-            scopeTitle={scopeTitle}
-            onClose={closeTimelinePage}
-            onSelectTask={openTaskRefInPanel}
-          />
-        ) : null
+        <TaskBoardTimelinePage
+          timeline={mergedOverview?.timeline ?? null}
+          scopeTitle={scopeTitle}
+          loading={overviewQuery.isPending && !mergedOverview}
+          error={overviewQuery.isError && !mergedOverview}
+          onRetry={() => void overviewQuery.refetch()}
+          onClose={closeTimelinePage}
+          onSelectTask={openTaskRefInPanel}
+        />
       ) : preferences.view === "overview" ? (
         overviewQuery.isPending && !mergedOverview ? (
           <Spinner aria-label={t("board.loading")} className="mx-auto my-12 size-5" />
@@ -793,7 +796,10 @@ function TaskBoardContent({
             onSelect={(task) => sidePanel.open(taskIdentity(task))}
             onClose={sidePanel.close}
           />
-        ) : tasksQuery.isPending || singleItemQuery.isPending ? (
+        ) : singleItemQuery.isError ? (
+          <ReadFailure label={t("board.loadFailed")} retry={() => void singleItemQuery.refetch()} />
+        ) : (!isOverviewSurface && tasksQuery.isPending) ||
+          (singleItemQuery.isPending && singleItemQuery.fetchStatus !== "idle") ? (
           <Spinner aria-label={t("board.loading")} />
         ) : (
           <p>{t("sidePanel.missing")}</p>

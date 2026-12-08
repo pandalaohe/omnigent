@@ -4,7 +4,9 @@ import {
   boardRouteState,
   isTaskScheduled,
   isTaskStalled,
+  matchesRouteFilters,
   routeActivityMoment,
+  routeEntries,
   routeState,
   taskPlannedMoment,
 } from "./taskBoardRouteModel";
@@ -203,5 +205,39 @@ describe("task state: explicit lifecycle, activity from every linked session", (
     expect(isTaskScheduled(pastOnly, now)).toBe(false);
     expect(taskPlannedMoment(pastOnly, now)).toBeUndefined();
     expect(isTaskScheduled(closedFuture, now)).toBe(false);
+  });
+
+  it("wires stalled filter and persisted project key in Tasks view model", () => {
+    const now = Date.parse("2026-12-09T12:00:00Z");
+    const stalled = open("stalled-filter", {
+      updated: "2026-12-05T10:00:00Z",
+      "omnigent.ai:project": "proj-assigned",
+    });
+    const recent = open("recent-filter", {
+      updated: "2026-12-09T10:00:00Z",
+      "omnigent.ai:project": "src:reported",
+    });
+    const entries = routeEntries(
+      [
+        {
+          id: "g1",
+          source: "example",
+          name: "Group 1",
+          badge: "G1",
+          color: "#2563eb",
+          tasks: [stalled, recent],
+        },
+      ],
+      new Map(),
+    );
+    expect(entries.map((e) => e.project)).toEqual(["proj-assigned", "src:reported"]);
+    const stalledOnly = entries.filter((e) =>
+      matchesRouteFilters(e, { state: "stalled" }, new Set(), now),
+    );
+    expect(stalledOnly.map((e) => e.task.uid)).toEqual(["stalled-filter"]);
+    const byProject = entries.filter((e) =>
+      matchesRouteFilters(e, { project: "src:reported" }, new Set(), now),
+    );
+    expect(byProject.map((e) => e.task.uid)).toEqual(["recent-filter"]);
   });
 });

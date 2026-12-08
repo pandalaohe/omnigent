@@ -1307,7 +1307,6 @@ it("steps through the visible session rows with j and k", async () => {
 
 it("defaults to Overview with one task request and opens/closes Timeline #tab=tl", async () => {
   localStorage.setItem(SESSION_NAVIGATION_STORAGE_KEY, JSON.stringify({ showTaskBoard: true }));
-  window.history.replaceState(null, "", "/task-board");
   renderBoard();
   const overview = await screen.findByRole("region", { name: "Overview" });
   expect(overview).toBeVisible();
@@ -1317,13 +1316,30 @@ it("defaults to Overview with one task request and opens/closes Timeline #tab=tl
   fireEvent.click(within(overview).getByRole("button", { name: "Expand" }));
   const tlPage = await screen.findByRole("region", { name: "Timeline · All projects" });
   expect(tlPage).toBeVisible();
-  expect(window.location.hash).toBe("#tab=tl");
 
-  // Browser back / close returns to Overview.
+  // Close button uses React Router back navigation and returns cleanly to Overview.
   fireEvent.click(within(tlPage).getByRole("button", { name: "Close timeline and return" }));
-  window.history.replaceState(null, "", "/task-board");
-  act(() => {
-    window.dispatchEvent(new PopStateEvent("popstate"));
-  });
   expect(await screen.findByRole("region", { name: "Overview" })).toBeVisible();
+});
+
+it("keeps Timeline close button visible on direct-link failure and avoids infinite detail spinner", async () => {
+  localStorage.setItem(SESSION_NAVIGATION_STORAGE_KEY, JSON.stringify({ showTaskBoard: true }));
+  mocks.tasks.mockImplementation((path: string) => {
+    if (path.startsWith("/v1/me/tasks/overview")) return Promise.reject(new Error("boom"));
+    if (path.startsWith("/v1/me/tasks/item")) return Promise.reject(new Error("missing"));
+    return Promise.resolve({ entries: [], updated: "2026-12-09T12:00:00Z" });
+  });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  clients.push(client);
+  render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={["/task-board?detail=%5B%22src%22%2C%22t1%22%5D#tab=tl"]}>
+        <TaskBoardRoute />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  const tlPage = await screen.findByRole("region", { name: "Timeline · All projects" });
+  expect(within(tlPage).getByRole("button", { name: "Close timeline and return" })).toBeVisible();
+  const panel = screen.getByRole("complementary", { name: "Selected item details" });
+  expect(await within(panel).findByRole("alert")).toBeVisible();
 });

@@ -1047,6 +1047,7 @@
   "overview.timeline.bucketDone": "Completed in this window ({{count}})",
   "overview.timeline.bucketStarted": "Started in this window ({{count}})",
   "overview.timeline.futureEmpty": "Nothing scheduled in the next 12h",
+  "overview.timeline.clusterCount": "{{time}} · {{count}} planned",
   "overview.timeline.sourcesNoPlanned": "Sources without planned times: {{sources}}",
   "overview.timeline.futureMore": "+{{count}} later",
   "overview.timeline.laterMore": "+{{count}}",
