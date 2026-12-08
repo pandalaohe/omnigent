@@ -103,6 +103,8 @@ function TaskNativeCreateBody({
     }
     setProjectId(createRequest.projectId);
     setRequestedProjectName(createRequest.projectName);
+    setSeriesChoice("");
+    setNewSeriesName("");
     setError(null);
     setExpanded(true);
     titleInputRef.current?.focus();
@@ -249,7 +251,7 @@ function TaskNativeCreateBody({
           ...(full && isNewSeries && trimmedSeries
             ? { series: trimmedSeries }
             : pickedSeries
-              ? { group: { id: pickedSeries.id, name: pickedSeries.name } }
+              ? { group: { id: pickedSeries.id } }
               : {}),
           ...(full && owner ? { owner } : {}),
           ...(keywords && Object.keys(keywords).length > 0 ? { keywords } : {}),

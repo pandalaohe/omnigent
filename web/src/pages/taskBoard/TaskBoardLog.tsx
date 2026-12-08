@@ -263,7 +263,13 @@ export function TaskBoardLog({
     const source = event.source,
       groupId = groupIdOf(event);
     if (selected.startsWith("[")) {
-      const [selectedSource, selectedId] = JSON.parse(selected) as [string, string];
+      const parsed = JSON.parse(selected) as string[];
+      if (parsed.length === 3 && parsed[0] === "native") {
+        const task = taskOf(event);
+        const eventProject = task?.["omnigent.ai:project"] ?? "";
+        return source === "native" && eventProject === parsed[1] && groupId === parsed[2];
+      }
+      const [selectedSource, selectedId] = parsed;
       return selectedSource === source && selectedId === groupId;
     }
     return selected === groupId;

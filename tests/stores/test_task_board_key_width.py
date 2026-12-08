@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -13,11 +15,12 @@ from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from sqlalchemy import event
 
-from omnigent.db.db_models import SqlTaskBoardItem
+from omnigent.db.db_models import SqlTaskBoardItem, SqlTaskBoardScopeCount
 from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import OmnigentError
 from omnigent.server.auth import UnifiedAuthProvider
 from omnigent.server.routes.task_board import create_task_board_router
+from omnigent.server.task_board import display_width as tb_width
 from omnigent.server.task_board import models as tb_models
 from omnigent.server.task_board.models import (
     MAX_DISPLAY_COLUMNS,
@@ -125,6 +128,7 @@ def _collect_plan_nodes(node: dict[str, Any], out: list[str]) -> None:
         ("🚀", 2),
         ("🚀" * 10, 20),
         ("🚀" * 11, 22),
+        ("a" * 19 + "🟠", 21),
         ("😀abc", 5),
         ("e\u0301", 1),
     ],
@@ -132,6 +136,26 @@ def _collect_plan_nodes(node: dict[str, Any], out: list[str]) -> None:
 def test_display_width_table(text: str, expected: int) -> None:
     assert MAX_DISPLAY_COLUMNS == 20
     assert display_width(text) == expected
+
+
+def test_display_width_table_matches_web_ts() -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    ts_text = (repo_root / "web/src/pages/taskBoard/taskBoardWidth.ts").read_text(encoding="utf-8")
+    ver_match = re.search(r'DISPLAY_WIDTH_UNICODE_VERSION\s*=\s*"([^"]+)"', ts_text)
+    assert ver_match is not None
+    assert ver_match.group(1) == tb_width.DISPLAY_WIDTH_UNICODE_VERSION
+
+    def _extract_ranges(name: str) -> tuple[tuple[int, int], ...]:
+        block = re.search(rf"export const {name}[^=]*=\s*\[(.*?)\];", ts_text, re.DOTALL)
+        assert block is not None, f"Missing {name} in taskBoardWidth.ts"
+        pairs = re.findall(
+            r"\[\s*(0x[0-9a-fA-F]+|\d+)\s*,\s*(0x[0-9a-fA-F]+|\d+)\s*\]",
+            block.group(1),
+        )
+        return tuple((int(lo, 0), int(hi, 0)) for lo, hi in pairs)
+
+    assert _extract_ranges("ZERO_WIDTH_RANGES") == tb_width.ZERO_WIDTH_RANGES
+    assert _extract_ranges("WIDE_RANGES") == tb_width.WIDE_RANGES
 
 
 @pytest.mark.parametrize(
@@ -206,6 +230,26 @@ def test_parse_report_key_and_group_name_strict_and_switch(
     assert grp_exc.value.path == "entries[0].omnigent.ai:group.name"
     assert "22 display columns" in grp_exc.value.reason
 
+    # Report parsing measures the retained value (untrimmed whitespace counts toward 20 cols).
+    with pytest.raises(ReportError) as ws_key_exc:
+        _parse(_group(_task("ws-key", **{"omnigent.ai:key": "A" + " " * 21})))
+    assert ws_key_exc.value.code == "too_wide"
+    assert ws_key_exc.value.status == 422
+    assert ws_key_exc.value.path == "entries[0].omnigent.ai:key"
+
+    with pytest.raises(ReportError) as ws_grp_exc:
+        _parse(
+            _group(
+                _task(
+                    "ws-grp",
+                    **{"omnigent.ai:group": {"id": "ws", "name": "A" + " " * 21}},
+                )
+            )
+        )
+    assert ws_grp_exc.value.code == "too_wide"
+    assert ws_grp_exc.value.status == 422
+    assert ws_grp_exc.value.path == "entries[0].omnigent.ai:group.name"
+
     # One-line switch turned off: reported group.name > 20 columns is accepted,
     # while reported key > 20 columns remains rejected.
     monkeypatch.setattr(tb_models, "STRICT_REPORT_GROUP_NAME_WIDTH", False)
@@ -228,11 +272,15 @@ def test_parse_report_key_and_group_name_strict_and_switch(
         _parse(_group(_task("wide-key-2", **{"omnigent.ai:key": "🚀" * 11})))
     assert key_still_strict.value.code == "too_wide"
 
-    # Line breaks in key or group.name are rejected.
+    # Line breaks and C1 control chars in key or group.name are rejected.
     with pytest.raises(ReportError) as nl_exc:
         _parse(_group(_task("nl-key", **{"omnigent.ai:key": "WEB\n12"})))
     assert nl_exc.value.code == "bad_value"
     assert nl_exc.value.status == 422
+    with pytest.raises(ReportError) as c1_exc:
+        _parse(_group(_task("c1-key", **{"omnigent.ai:key": "WEB\u008512"})))
+    assert c1_exc.value.code == "bad_value"
+    assert c1_exc.value.status == 422
 
 
 async def test_native_key_series_and_rename_api(
@@ -332,7 +380,27 @@ async def test_native_key_series_and_rename_api(
     assert got_2["omnigent.ai:group"] == {"id": series_id, "name": "首页改版"}
     assert got_other["omnigent.ai:group"]["name"] == "网站改版"
 
-    # New task using renamed series name reuses the same series_id.
+    # Stale create payload carrying the old cached name cannot undo the rename.
+    r_stale = await api_client.post(
+        "/v1/me/tasks/native",
+        json={
+            "title": "Stale picker task",
+            "project": proj_a.id,
+            "group": {"id": series_id, "name": "网站改版"},
+        },
+    )
+    assert r_stale.status_code == 200, r_stale.text
+    assert r_stale.json()["omnigent.ai:group"] == {"id": series_id, "name": "首页改版"}
+
+    # Picking existing series by id alone resolves the canonical renamed name.
+    r_by_id = await api_client.post(
+        "/v1/me/tasks/native",
+        json={"title": "Id-only picker task", "project": proj_a.id, "group": {"id": series_id}},
+    )
+    assert r_by_id.status_code == 200, r_by_id.text
+    assert r_by_id.json()["omnigent.ai:group"] == {"id": series_id, "name": "首页改版"}
+
+    # New task using renamed series name still reuses the same series_id.
     r3 = await api_client.post(
         "/v1/me/tasks/native",
         json={"title": "Third task", "project": proj_a.id, "series": "首页改版"},
@@ -356,8 +424,113 @@ async def test_native_key_series_and_rename_api(
     )
     assert missing_ren.status_code == 404
 
+    # Cross-owner rename is denied (404) and leaves owner's items untouched.
+    other_owner_ren = await api_client.patch(
+        "/v1/me/tasks/native/series",
+        headers={"X-Forwarded-Email": "other@example.test"},
+        json={"project": proj_a.id, "series_id": series_id, "name": "Hijacked"},
+    )
+    assert other_owner_ren.status_code == 404
+    still_ok = (
+        await api_client.get("/v1/me/tasks/item", params={"source": "native", "uid": t1["uid"]})
+    ).json()
+    assert still_ok["omnigent.ai:group"] == {"id": series_id, "name": "首页改版"}
 
-def test_native_series_rename_cost_bounded_by_series(
+    # Cross-origin rename is rejected with 403.
+    evil_origin_ren = await api_client.patch(
+        "/v1/me/tasks/native/series",
+        headers={"Origin": "https://evil.example"},
+        json={"project": proj_a.id, "series_id": series_id, "name": "Cross Origin"},
+    )
+    assert evil_origin_ren.status_code == 403
+
+
+async def test_native_update_repairs_legacy_wide_fields_independently(
+    db_uri: str,
+    api_client: httpx.AsyncClient,
+    project_store: SqlAlchemyProjectStore,
+) -> None:
+    owner = "owner@example.test"
+    proj = project_store.create("44444444444444444444444444444444", "Legacy", owner)
+    # Seed a valid native item first so the native source exists, then write legacy wide fields.
+    seed = await api_client.post("/v1/me/tasks/native", json={"title": "Seed", "project": proj.id})
+    assert seed.status_code == 200
+    engine = get_or_create_engine(db_uri)
+    now_ts = NOW.timestamp()
+    wide_key = "a" * 21
+    wide_series = "任务看板重设计第四步骤"
+
+    def _insert_legacy(uid: str) -> None:
+        with engine.begin() as conn:
+            conn.execute(
+                sa.insert(SqlTaskBoardItem),
+                [
+                    {
+                        "workspace_id": 0,
+                        "owner_id": owner,
+                        "source_id": "native",
+                        "uid": uid,
+                        "body": {
+                            "@type": "Task",
+                            "uid": uid,
+                            "created": STAMP,
+                            "updated": STAMP,
+                            "title": "Legacy wide item",
+                            "progress": "needs-action",
+                            "sequence": 0,
+                            "omnigent.ai:project": proj.id,
+                            "omnigent.ai:key": wide_key,
+                            "omnigent.ai:group": {"id": "legacy-ser", "name": wide_series},
+                        },
+                        "progress": "needs-action",
+                        "group_id": "legacy-ser",
+                        "project_key": proj.id,
+                        "source_updated": now_ts,
+                        "sequence": 0,
+                        "closed_at": None,
+                        "closed_seen_at": None,
+                        "closed_key": None,
+                        "planned_key": None,
+                        "key_text": wide_key,
+                        "changed_at": now_ts,
+                        "gone_at": None,
+                    }
+                ],
+            )
+
+    _insert_legacy("legacy-1")
+    _insert_legacy("legacy-2")
+
+    # Repairing series alone succeeds even though the untouched key is 21 cols.
+    fix_series = await api_client.patch(
+        "/v1/me/tasks/native",
+        params={"uid": "legacy-1"},
+        json={"series": "短系列"},
+    )
+    assert fix_series.status_code == 200, fix_series.text
+    assert fix_series.json()["omnigent.ai:group"]["name"] == "短系列"
+    assert fix_series.json()["omnigent.ai:key"] == wide_key
+
+    # Repairing key alone succeeds even though the untouched series name is 22 cols.
+    fix_key = await api_client.patch(
+        "/v1/me/tasks/native",
+        params={"uid": "legacy-2"},
+        json={"key": "FIX-2"},
+    )
+    assert fix_key.status_code == 200, fix_key.text
+    assert fix_key.json()["omnigent.ai:key"] == "FIX-2"
+    assert fix_key.json()["omnigent.ai:group"]["name"] == wide_series
+
+    # Editing title alone succeeds on an item with a legacy wide field.
+    fix_title = await api_client.patch(
+        "/v1/me/tasks/native",
+        params={"uid": "legacy-2"},
+        json={"title": "Updated legacy title"},
+    )
+    assert fix_title.status_code == 200, fix_title.text
+
+
+def test_native_create_and_series_rename_cost_bounded(
     db_uri: str,
     store: TaskBoardStore,
 ) -> None:
@@ -378,10 +551,12 @@ def test_native_series_rename_cost_bounded_by_series(
             },
         )
 
-    def _seed_unrelated(start_idx: int, count: int) -> None:
+    def _seed_unrelated(start_idx: int, count: int, group_start: int, group_count: int) -> None:
         batch = []
+        scope_counts: dict[str, int] = {}
         for idx in range(start_idx, start_idx + count):
-            gid = f"other-{idx % 40}"
+            gid = f"other-{group_start + (idx % group_count)}"
+            scope_counts[gid] = scope_counts.get(gid, 0) + 1
             batch.append(
                 {
                     "workspace_id": 0,
@@ -396,7 +571,7 @@ def test_native_series_rename_cost_bounded_by_series(
                         "progress": "needs-action",
                         "sequence": 0,
                         "omnigent.ai:project": proj_id,
-                        "omnigent.ai:group": {"id": gid, "name": f"Other {idx % 40}"},
+                        "omnigent.ai:group": {"id": gid, "name": f"Other {gid}"},
                     },
                     "progress": "needs-action",
                     "group_id": gid,
@@ -412,52 +587,99 @@ def test_native_series_rename_cost_bounded_by_series(
                     "gone_at": None,
                 }
             )
+        scope_rows = [
+            {
+                "workspace_id": 0,
+                "owner_id": owner,
+                "project_key": proj_id,
+                "group_id": gid,
+                "open_n": cnt,
+            }
+            for gid, cnt in scope_counts.items()
+        ]
         with engine.begin() as conn:
             conn.execute(sa.insert(SqlTaskBoardItem), batch)
+            conn.execute(sa.insert(SqlTaskBoardScopeCount), scope_rows)
 
-    def _count_rename_statements(new_name: str) -> int:
-        stmts = 0
+    def _measure_sql(fn) -> tuple[int, list[str]]:
+        sqls: list[str] = []
 
-        def _before(_conn, _cursor, _stmt, _params, _ctx, _many):
-            nonlocal stmts
-            stmts += 1
+        def _before(_conn, _cursor, stmt, _params, _ctx, _many):
+            sqls.append(stmt)
 
         event.listen(engine, "before_cursor_execute", _before)
         try:
-            outcome = store.native_rename_series(
-                owner,
-                f"user:{owner}",
-                "target-ser",
-                new_name,
-                project=proj_id,
-            )
-            assert outcome["updated"] == 3
+            fn()
         finally:
             event.remove(engine, "before_cursor_execute", _before)
-        return stmts
+        return len(sqls), sqls
 
-    _seed_unrelated(0, 200)
-    stmts_200 = _count_rename_statements("Target Renamed A")
+    def _run_rename(new_name: str) -> None:
+        outcome = store.native_rename_series(
+            owner,
+            f"user:{owner}",
+            "target-ser",
+            new_name,
+            project=proj_id,
+        )
+        assert outcome["updated"] == 3
 
-    _seed_unrelated(200, 2000)
-    stmts_2200 = _count_rename_statements("Target Renamed B")
-    assert stmts_2200 == stmts_200
+    def _run_create(tag: str) -> None:
+        created = store.native_create(
+            owner,
+            f"user:{owner}",
+            {
+                "title": f"Fresh {tag}",
+                "project": proj_id,
+                "series": f"Fresh Series {tag}",
+            },
+        )
+        assert created["omnigent.ai:group"]["name"] == f"Fresh Series {tag}"
 
-    # On PostgreSQL, confirm the series rename SELECT uses the composite index (no Seq Scan).
+    _seed_unrelated(0, 200, group_start=0, group_count=40)
+    create_200, create_sql_200 = _measure_sql(lambda: _run_create("A"))
+    rename_200, _ = _measure_sql(lambda: _run_rename("Target Renamed A"))
+
+    # Grow unrelated rows 11x (200 -> 2,200) and uncatalogued groups in the project (40 -> 200).
+    _seed_unrelated(200, 2000, group_start=40, group_count=160)
+    create_2200, create_sql_2200 = _measure_sql(lambda: _run_create("B"))
+    rename_2200, _ = _measure_sql(lambda: _run_rename("Target Renamed B"))
+
+    assert create_2200 == create_200
+    assert rename_2200 == rename_200
+    # Native create must not issue an owner-wide COUNT(*) scan over task_board_items.
+    assert not any(
+        "count(" in s.lower() and "task_board_items" in s.lower() for s in create_sql_200
+    ), f"Unexpected COUNT(*) scan on native_create: {create_sql_200}"
+    assert not any(
+        "count(" in s.lower() and "task_board_items" in s.lower() for s in create_sql_2200
+    ), f"Unexpected COUNT(*) scan on native_create: {create_sql_2200}"
+
+    # On PostgreSQL, EXPLAIN ANALYZE the exact rename SELECT ... FOR UPDATE query.
     if engine.dialect.name == "postgresql":
+        rename_stmt = (
+            sa.select(SqlTaskBoardItem)
+            .where(
+                SqlTaskBoardItem.workspace_id == 0,
+                SqlTaskBoardItem.owner_id == owner,
+                SqlTaskBoardItem.source_id == "native",
+                SqlTaskBoardItem.project_key == proj_id,
+                SqlTaskBoardItem.group_id == "target-ser",
+            )
+            .with_for_update()
+        )
+        compiled = rename_stmt.compile(
+            dialect=engine.dialect, compile_kwargs={"literal_binds": True}
+        )
         with engine.connect() as conn:
             conn.execute(sa.text("ANALYZE task_board_items"))
             plan_json = conn.execute(
-                sa.text(
-                    "EXPLAIN (ANALYZE, FORMAT JSON) "
-                    "SELECT uid FROM task_board_items "
-                    "WHERE workspace_id = 0 AND owner_id = :owner "
-                    "AND source_id = 'native' AND project_key = :proj AND group_id = :gid"
-                ),
-                {"owner": owner, "proj": proj_id, "gid": "target-ser"},
+                sa.text(f"EXPLAIN (ANALYZE, FORMAT JSON) {compiled}")
             ).scalar()
         plan_list = json.loads(plan_json) if isinstance(plan_json, str) else plan_json
+        root_plan = plan_list[0]["Plan"]
         nodes: list[str] = []
-        _collect_plan_nodes(plan_list[0]["Plan"], nodes)
+        _collect_plan_nodes(root_plan, nodes)
         assert "Seq Scan" not in nodes, f"Unexpected Seq Scan in plan: {nodes}"
         assert any("Index" in n for n in nodes), f"Expected index scan in plan: {nodes}"
+        assert root_plan["Actual Rows"] == 3, f"Expected 3 rows read, got: {root_plan}"

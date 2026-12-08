@@ -55,7 +55,6 @@ import {
   clipDisplayWidth,
   displayWidth,
   hasInvalidDisplayChars,
-  isClippedDisplayWidth,
 } from "./taskBoardWidth";
 import { TaskRowAttentionMarks } from "./TaskAttentionGlyphs";
 import { TaskNativeCreate } from "./TaskNativeCreate";
@@ -434,6 +433,7 @@ function compactRouteLane(entries: RouteEntry[], foldShelved: boolean) {
 
 function RouteLaneRow({
   label,
+  fullLabel,
   description,
   actions,
   headerExtra,
@@ -442,6 +442,7 @@ function RouteLaneRow({
   compact,
 }: {
   label: string;
+  fullLabel?: string;
   description?: string;
   actions?: ReactNode;
   headerExtra?: ReactNode;
@@ -450,16 +451,17 @@ function RouteLaneRow({
   compact: boolean;
 }) {
   const clippedLabel = clipDisplayWidth(label);
-  const labelClipped = isClippedDisplayWidth(label);
+  const fullText = fullLabel ?? label;
+  const showFullName = fullText !== clippedLabel;
   return (
     <>
       <div className="rt-route-resting" data-compact={compact || undefined}>
         <div className="rt-route-label">
           <div className="rt-route-label-head">
-            <h3 title={label}>{clippedLabel}</h3>
+            <h3 title={fullText}>{clippedLabel}</h3>
             {actions}
           </div>
-          {labelClipped && <p className="rt-route-full-name">{label}</p>}
+          {showFullName && <p className="rt-route-full-name">{fullText}</p>}
           {description && <p className="rt-route-desc">{description}</p>}
           {headerExtra}
         </div>
@@ -813,24 +815,8 @@ function RouteLanes(props: TaskBoardRoutesProps) {
       } catch {
         laneProjectId = "";
       }
-    } else if (mode === "group") {
-      try {
-        const parsed = JSON.parse(lane.id) as unknown;
-        if (
-          Array.isArray(parsed) &&
-          parsed[0] === "native" &&
-          typeof parsed[1] === "string" &&
-          parsed[1].length > 0
-        ) {
-          const sampleNative = entries.find((e) => e.task["omnigent.ai:source"] === "native")?.task;
-          const sampleProj = sampleNative?.["omnigent.ai:project"] ?? null;
-          if (sampleNative && parsed[1] !== (sampleProj ?? "")) {
-            nativeSeriesInfo = { seriesId: parsed[1], projectId: sampleProj };
-          }
-        }
-      } catch {
-        nativeSeriesInfo = null;
-      }
+    } else if (mode === "group" && lane.nativeSeries) {
+      nativeSeriesInfo = lane.nativeSeries;
     }
     const laneDescription = entries
       .map((entry) => entry.task["omnigent.ai:group"]?.description?.trim())
@@ -881,6 +867,7 @@ function RouteLanes(props: TaskBoardRoutesProps) {
         {(actions) => (
           <RouteLaneRow
             label={lane.label}
+            fullLabel={lane.fullLabel}
             description={mode === "group" ? laneDescription : undefined}
             actions={
               nativeAttentionOn &&
@@ -920,7 +907,7 @@ function RouteLanes(props: TaskBoardRoutesProps) {
                               laneId: lane.id,
                               seriesId: nativeSeriesInfo.seriesId,
                               projectId: nativeSeriesInfo.projectId,
-                              draft: lane.label,
+                              draft: lane.fullLabel ?? lane.label,
                               busy: false,
                               error: null,
                             },

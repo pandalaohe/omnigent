@@ -23,6 +23,7 @@ describe("taskBoardWidth", () => {
     expect(displayWidth("🚀")).toBe(2);
     expect(displayWidth("🚀".repeat(10))).toBe(20);
     expect(displayWidth("🚀".repeat(11))).toBe(22);
+    expect(displayWidth(`${"a".repeat(19)}🟠`)).toBe(21);
     expect(displayWidth("😀abc")).toBe(5);
     expect(displayWidth("e\u0301")).toBe(1);
   });
@@ -43,6 +44,7 @@ describe("taskBoardWidth", () => {
     expect(hasInvalidDisplayChars("WEB-12")).toBe(false);
     expect(hasInvalidDisplayChars("WEB\n12")).toBe(true);
     expect(hasInvalidDisplayChars("WEB\r12")).toBe(true);
+    expect(hasInvalidDisplayChars("WEB\u008512")).toBe(true);
     expect(hasInvalidDisplayChars("WEB\u202812")).toBe(true);
   });
 });
