@@ -56,6 +56,7 @@ def evaluate_condition(
     attention_store: AttentionStore | None,
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None = None,
+    item: Mapping[str, Any] | None = None,
     now: float | None = None,
 ) -> tuple[bool, str | None]:
     """Evaluate one closed-grammar condition against persisted store state."""
@@ -64,20 +65,24 @@ def evaluate_condition(
 
     if kind in {"item_closed", "item_progress"}:
         ref = condition.get("ref")
-        if not isinstance(ref, str) or task_board_store is None:
+        if not isinstance(ref, str):
             return False, None
-        parsed = parse_ref(ref)
-        if not isinstance(parsed, ItemRef):
-            return False, None
-        items, _ = task_board_store.read_committed(
-            owner, {parsed.source_id}, refs={(parsed.source_id, parsed.uid)}
-        )
-        if not items:
-            return False, None
-        item = items[0]
-        gone = bool(item.get("omnigent.ai:gone"))
-        progress = str(item.get("progress") or "")
-        updated = str(item.get("updated") or "")
+        resolved_item: Mapping[str, Any] | None = item
+        if resolved_item is None:
+            if task_board_store is None:
+                return False, None
+            parsed = parse_ref(ref)
+            if not isinstance(parsed, ItemRef):
+                return False, None
+            items, _ = task_board_store.read_committed(
+                owner, {parsed.source_id}, refs={(parsed.source_id, parsed.uid)}
+            )
+            if not items:
+                return False, None
+            resolved_item = items[0]
+        gone = bool(resolved_item.get("omnigent.ai:gone"))
+        progress = str(resolved_item.get("progress") or "")
+        updated = str(resolved_item.get("updated") or "")
         if kind == "item_closed":
             return (progress not in OPEN_PROGRESS or gone), (updated or "closed")
         target_state = condition.get("state")
@@ -216,22 +221,34 @@ def evaluate_item_conditions(
     inbox_item_store: InboxItemStore | None = None,
     user_preferences_store: Any | None = None,
     kinds: Collection[str] | None = None,
+    items_by_ref: Mapping[str, Mapping[str, Any]] | None = None,
     now: float | None = None,
 ) -> int:
     """Evaluate active event-driven item/checklist conditions for the given refs."""
-    ts = time.time() if now is None else float(now)
-    att_store = attention_store or AttentionStore("", board=task_board_store)
+    unique_refs = list(dict.fromkeys(ref for ref in refs if ref))
+    if not unique_refs:
+        return 0
     allowed_kinds = (
         kinds if kinds is not None else ("item_closed", "item_progress", "checklist_complete")
     )
+    matched_reminders = reminders.list_active_event_conditions_for_refs(
+        owner, unique_refs, kinds=allowed_kinds
+    )
+    if not matched_reminders:
+        return 0
+    ts = time.time() if now is None else float(now)
+    att_store = attention_store or AttentionStore("", board=task_board_store)
     window_minutes = _personal_window_minutes(user_preferences_store, owner)
+    by_ref: dict[str, list[Reminder]] = {}
+    for rem in matched_reminders:
+        if rem.condition_ref is not None:
+            by_ref.setdefault(rem.condition_ref, []).append(rem)
     fired = 0
-    seen_refs: set[str] = set()
-    for ref in refs:
-        if not ref or ref in seen_refs:
+    for ref in unique_refs:
+        candidates = by_ref.get(ref)
+        if not candidates:
             continue
-        seen_refs.add(ref)
-        candidates = reminders.list_active_event_conditions(owner, ref, kinds=allowed_kinds)
+        prefetched_item = items_by_ref.get(ref) if items_by_ref is not None else None
         for rem in candidates:
             cond = rem.when.get("condition")
             if not isinstance(cond, Mapping):
@@ -243,6 +260,7 @@ def evaluate_item_conditions(
                 attention_store=att_store,
                 conversation_store=conversation_store,
                 permission_store=permission_store,
+                item=prefetched_item,
                 now=ts,
             )
             if not matched:

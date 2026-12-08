@@ -4,15 +4,20 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from typing import Any
 
 from sqlalchemy import select
 
 from omnigent.db.db_models import (
     SqlTaskBoardAttention,
+    SqlTaskBoardAttentionEvent,
     SqlTaskBoardItem,
+    SqlTaskBoardSource,
     current_workspace_id,
     workspace_scope,
 )
@@ -23,7 +28,14 @@ from omnigent.server.attention.hub import (
 )
 from omnigent.server.attention.star import follow_successor
 from omnigent.server.auth import RESERVED_USER_LOCAL
-from omnigent.server.task_board.models import OPEN_PROGRESS, utc_timestamp
+from omnigent.server.task_board.models import (
+    OPEN_PROGRESS,
+    Report,
+    ReportError,
+    WriteOutcome,
+    utc_text,
+    utc_timestamp,
+)
 from omnigent.server.task_board.references import ItemRef, parse_ref
 from omnigent.server.task_board.settings import (
     PersonalAttentionSettings,
@@ -34,6 +46,7 @@ from omnigent.stores import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.task_board_attention_store import AttentionStore
+from omnigent.stores.task_board_snapshots import source_pin
 from omnigent.stores.task_board_store import TaskBoardStore
 
 _logger = logging.getLogger(__name__)
@@ -138,6 +151,53 @@ def _item_project_id(
     return None
 
 
+def _load_done_unticked_attention_and_close_reasons(
+    task_board_store: TaskBoardStore,
+    owner: str,
+    refs: Sequence[str],
+) -> tuple[dict[str, list[dict[str, Any]]], set[str]]:
+    """Batch-load unticked checklists and close_reason markers without read_committed."""
+    if not refs:
+        return {}, set()
+    ref_list = list(refs)
+
+    def read(session: Any) -> tuple[dict[str, list[dict[str, Any]]], set[str]]:
+        unticked_by_ref: dict[str, list[dict[str, Any]]] = {}
+        unticked_refs: list[str] = []
+        for offset in range(0, len(ref_list), 250):
+            chunk = ref_list[offset : offset + 250]
+            rows = session.scalars(
+                select(SqlTaskBoardAttention).where(
+                    *task_board_store._scope(SqlTaskBoardAttention, owner),
+                    SqlTaskBoardAttention.ref.in_(chunk),
+                )
+            )
+            for row in rows:
+                if row.star == -1 or not row.checklist:
+                    continue
+                unticked = [line for line in row.checklist if not line.get("done")]
+                if unticked:
+                    unticked_by_ref[row.ref] = unticked
+                    unticked_refs.append(row.ref)
+        close_reason_refs: set[str] = set()
+        for offset in range(0, len(unticked_refs), 250):
+            chunk = unticked_refs[offset : offset + 250]
+            close_reason_refs.update(
+                session.scalars(
+                    select(SqlTaskBoardAttentionEvent.ref)
+                    .where(
+                        *task_board_store._scope(SqlTaskBoardAttentionEvent, owner),
+                        SqlTaskBoardAttentionEvent.ref.in_(chunk),
+                        SqlTaskBoardAttentionEvent.kind == "close_reason",
+                    )
+                    .distinct()
+                )
+            )
+        return unticked_by_ref, close_reason_refs
+
+    return task_board_store._read("attention_done_unticked_batch", read)
+
+
 def evaluate_done_unticked_for_items(
     owner: str,
     items: Iterable[Mapping[str, Any]],
@@ -153,22 +213,58 @@ def evaluate_done_unticked_for_items(
 ) -> int:
     """Enqueue at most one windowed ``done_unticked`` wake per completed unticked item."""
     ts = time.time() if now is None else float(now)
-    att_store = attention_store or AttentionStore("", board=task_board_store)
-    enqueued = 0
+    board = attention_store.board if attention_store is not None else task_board_store
+    candidates: list[tuple[str, Mapping[str, Any]]] = []
+    seen_refs: set[str] = set()
     for item in items:
         if item.get("progress") != "completed" or item.get("omnigent.ai:gone"):
             continue
         source = item.get("omnigent.ai:source")
         uid = item.get("uid")
-        if not isinstance(source, str) or not isinstance(uid, str):
+        if not isinstance(source, str) or not source or not isinstance(uid, str) or not uid:
             continue
         ref = f"{source}/{uid}"
+        if ref in seen_refs:
+            continue
         try:
-            dedupe_key = bounded_dedupe_key("done_unticked", ref)
-            durable = hub.list_durable_events(owner, ref, kind="done_unticked")
-            if "done_unticked:once" in durable:
+            if not isinstance(parse_ref(ref), ItemRef):
                 continue
-            existing_deliv = hub.get_by_dedupe_key(owner, dedupe_key)
+        except ReportError:
+            _logger.warning("Could not evaluate done_unticked for %s", ref, exc_info=True)
+            continue
+        seen_refs.add(ref)
+        candidates.append((ref, item))
+    if not candidates:
+        return 0
+
+    unticked_by_ref, close_reason_refs = _load_done_unticked_attention_and_close_reasons(
+        board, owner, [ref for ref, _ in candidates]
+    )
+    with_unticked = [
+        (ref, item, unticked_by_ref[ref])
+        for ref, item in candidates
+        if ref in unticked_by_ref and ref not in close_reason_refs
+    ]
+    if not with_unticked:
+        return 0
+
+    durable_by_ref = hub.list_durable_events_for_refs(
+        owner, [ref for ref, _, _ in with_unticked], kind="done_unticked"
+    )
+    need_dedupe = [
+        (ref, item, unticked, bounded_dedupe_key("done_unticked", ref))
+        for ref, item, unticked in with_unticked
+        if "done_unticked:once" not in durable_by_ref.get(ref, {})
+    ]
+    if not need_dedupe:
+        return 0
+
+    existing_by_key = hub.get_by_dedupe_keys(owner, [key for _, _, _, key in need_dedupe])
+    settings_cache: dict[str | None, ProjectAttentionSettings] = {}
+    enqueued = 0
+    for ref, item, unticked, dedupe_key in need_dedupe:
+        try:
+            existing_deliv = existing_by_key.get(dedupe_key)
             if existing_deliv is not None:
                 hub.ensure_durable_event(
                     owner,
@@ -179,23 +275,17 @@ def evaluate_done_unticked_for_items(
                     event_payload={"delivery_id": existing_deliv.id},
                 )
                 continue
-            att = att_store.get(owner, ref)
-            if att.get("star") == -1:
-                continue
-            unticked = [line for line in (att.get("checklist") or []) if not line.get("done")]
-            if not unticked:
-                continue
-            events = att_store.events(owner, ref)
-            if any(ev.get("kind") == "close_reason" for ev in events):
-                continue
             project_id = _item_project_id(
                 owner,
                 item,
                 conversation_store=conversation_store,
                 permission_store=permission_store,
             )
-            settings = _project_attention_settings(project_store, owner, project_id)
-            if not settings.done_unticked_nudge:
+            if project_id not in settings_cache:
+                settings_cache[project_id] = _project_attention_settings(
+                    project_store, owner, project_id
+                )
+            if not settings_cache[project_id].done_unticked_nudge:
                 continue
             target_sid = _resolve_owner_or_worker_session(
                 owner,
@@ -549,3 +639,475 @@ async def evaluate_stalls_and_done_unticked_tick(
         "stalls_enqueued": stalls_total,
         "done_unticked_enqueued": done_unticked_total,
     }
+
+
+@dataclass
+class _StagedSnapshotDelta:
+    min_changed_at: float | None = None
+    explicit_uids: set[str] = field(default_factory=set)
+    fallback_snapshot_uids: bool = False
+
+
+@dataclass
+class _PendingSourceEval:
+    workspace_id: int
+    owner: str
+    source_id: str
+    task_board_store: TaskBoardStore
+    hub: AttentionHub
+    reminders: Any
+    conversation_store: ConversationStore
+    permission_store: PermissionStore | None = None
+    project_store: ProjectStore | None = None
+    inbox_item_store: Any | None = None
+    user_preferences_store: Any | None = None
+    min_changed_at: float | None = None
+    explicit_uids: set[str] = field(default_factory=set)
+    fallback_snapshot_uids: bool = False
+
+    def merge_delta(
+        self,
+        *,
+        min_changed_at: float | None,
+        explicit_uids: Collection[str],
+        fallback_snapshot_uids: bool,
+    ) -> None:
+        if min_changed_at is not None:
+            self.min_changed_at = (
+                min_changed_at
+                if self.min_changed_at is None
+                else min(self.min_changed_at, min_changed_at)
+            )
+        if explicit_uids:
+            self.explicit_uids.update(explicit_uids)
+        if fallback_snapshot_uids:
+            self.fallback_snapshot_uids = True
+
+
+def _load_changed_source_items(
+    task_board_store: TaskBoardStore,
+    owner: str,
+    source_id: str,
+    *,
+    min_changed_at: float | None,
+    explicit_uids: Collection[str],
+    fallback_snapshot_uids: bool = False,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Load only changed rows for one published source without calling ``read_committed``."""
+
+    def read(session: Any) -> tuple[list[dict[str, Any]], bool]:
+        source = session.scalar(
+            select(SqlTaskBoardSource).where(
+                *task_board_store._scope(SqlTaskBoardSource, owner),
+                SqlTaskBoardSource.source_id == source_id,
+            )
+        )
+        if source is None:
+            return [], False
+        if source_pin(source)["phase"] == "staging":
+            return [], True
+
+        rows_by_uid: dict[str, SqlTaskBoardItem] = {}
+        if min_changed_at is not None:
+            for row in session.scalars(
+                select(SqlTaskBoardItem).where(
+                    *task_board_store._scope(SqlTaskBoardItem, owner),
+                    SqlTaskBoardItem.source_id == source_id,
+                    SqlTaskBoardItem.changed_at >= min_changed_at,
+                )
+            ):
+                rows_by_uid[row.uid] = row
+
+        uids_to_fetch = set(explicit_uids)
+        if fallback_snapshot_uids:
+            snap_uids = (source.snapshot_state or {}).get("uids")
+            if isinstance(snap_uids, list):
+                uids_to_fetch.update(uid for uid in snap_uids if isinstance(uid, str))
+
+        missing_uids = sorted(uids_to_fetch - set(rows_by_uid))
+        for offset in range(0, len(missing_uids), 250):
+            chunk = missing_uids[offset : offset + 250]
+            for row in session.scalars(
+                select(SqlTaskBoardItem).where(
+                    *task_board_store._scope(SqlTaskBoardItem, owner),
+                    SqlTaskBoardItem.source_id == source_id,
+                    SqlTaskBoardItem.uid.in_(chunk),
+                )
+            ):
+                rows_by_uid[row.uid] = row
+
+        items: list[dict[str, Any]] = []
+        for row in rows_by_uid.values():
+            item: dict[str, Any] = {
+                **row.body,
+                "uid": row.uid,
+                "progress": row.progress,
+                "omnigent.ai:source": row.source_id,
+            }
+            if row.gone_at is not None:
+                item["omnigent.ai:gone"] = {"at": utc_text(row.gone_at)}
+            else:
+                item.pop("omnigent.ai:gone", None)
+            items.append(item)
+        return items, False
+
+    return task_board_store._read("attention_report_changed_items", read)
+
+
+class SourceReportAttentionEvaluator:
+    """Coalesced per-(owner, source) background attention evaluator off the request path."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._idle = threading.Condition(self._lock)
+        self._pending: dict[tuple[int, str, str], _PendingSourceEval] = {}
+        self._scheduled: set[tuple[int, str, str]] = set()
+        self._staged: dict[tuple[int, str, str, str], _StagedSnapshotDelta] = {}
+        self._deferred_while_staging: dict[tuple[int, str, str], _StagedSnapshotDelta] = {}
+        self._published_seq: dict[tuple[int, str, str], int] = {}
+        self._executor: ThreadPoolExecutor | None = None
+        self._closed = False
+
+    def record_report_outcome(
+        self,
+        *,
+        workspace_id: int,
+        owner: str,
+        source_id: str,
+        report: Report,
+        outcome: WriteOutcome,
+        write_timestamp: float,
+        task_board_store: TaskBoardStore,
+        hub: AttentionHub,
+        reminders: Any,
+        conversation_store: ConversationStore,
+        permission_store: PermissionStore | None = None,
+        project_store: ProjectStore | None = None,
+        inbox_item_store: Any | None = None,
+        user_preferences_store: Any | None = None,
+    ) -> bool:
+        """Record a committed or staged report delta; schedule one coalesced job when published."""
+        display = (report.group or {}).get("omnigent.ai:sourceDisplay")
+        header = display.get("snapshot") if isinstance(display, Mapping) else None
+        key = (workspace_id, owner, source_id)
+        min_changed_at: float | None = None
+        explicit_uids: set[str] = set()
+        fallback_snapshot_uids = False
+
+        if isinstance(header, Mapping):
+            operation = header.get("operation")
+            snap_id = str(header.get("id") or "")
+            stage_key = (workspace_id, owner, source_id, snap_id)
+            with self._lock:
+                if self._closed:
+                    return False
+                if operation == "begin":
+                    for existing in [k for k in self._staged if k[:3] == key]:
+                        self._staged.pop(existing, None)
+                    self._staged[stage_key] = _StagedSnapshotDelta()
+                    return False
+                if operation == "append":
+                    staged = self._staged.get(stage_key)
+                    if staged is None:
+                        staged = _StagedSnapshotDelta(fallback_snapshot_uids=True)
+                        self._staged[stage_key] = staged
+                    removed = header.get("removedUids")
+                    if isinstance(removed, list):
+                        staged.explicit_uids.update(uid for uid in removed if isinstance(uid, str))
+                    if outcome.applied > 0 or outcome.returned > 0:
+                        if (
+                            outcome.unchanged == 0
+                            and not outcome.held
+                            and len(report.tasks) <= 250
+                        ):
+                            staged.explicit_uids.update(
+                                task["uid"]
+                                for task in report.tasks
+                                if isinstance(task.get("uid"), str)
+                            )
+                        else:
+                            ts = write_timestamp - 1e-6
+                            staged.min_changed_at = (
+                                ts
+                                if staged.min_changed_at is None
+                                else min(staged.min_changed_at, ts)
+                            )
+                    return False
+                if operation != "publish":
+                    return False
+                self._published_seq[key] = self._published_seq.get(key, 0) + 1
+                staged = self._staged.pop(stage_key, None)
+                if staged is None:
+                    fallback_snapshot_uids = True
+                else:
+                    min_changed_at = staged.min_changed_at
+                    explicit_uids = set(staged.explicit_uids)
+                    fallback_snapshot_uids = staged.fallback_snapshot_uids
+                deferred = self._deferred_while_staging.pop(key, None)
+                if deferred is not None:
+                    if deferred.min_changed_at is not None:
+                        min_changed_at = (
+                            deferred.min_changed_at
+                            if min_changed_at is None
+                            else min(min_changed_at, deferred.min_changed_at)
+                        )
+                    explicit_uids.update(deferred.explicit_uids)
+                    fallback_snapshot_uids = (
+                        fallback_snapshot_uids or deferred.fallback_snapshot_uids
+                    )
+                if min_changed_at is None and not explicit_uids and not fallback_snapshot_uids:
+                    return False
+                return self._enqueue_locked(
+                    key,
+                    task_board_store=task_board_store,
+                    hub=hub,
+                    reminders=reminders,
+                    conversation_store=conversation_store,
+                    permission_store=permission_store,
+                    project_store=project_store,
+                    inbox_item_store=inbox_item_store,
+                    user_preferences_store=user_preferences_store,
+                    min_changed_at=min_changed_at,
+                    explicit_uids=explicit_uids,
+                    fallback_snapshot_uids=fallback_snapshot_uids,
+                )
+
+        if outcome.applied == 0 and outcome.returned == 0 and outcome.gone == 0:
+            return False
+        if (
+            outcome.gone == 0
+            and outcome.unchanged == 0
+            and not outcome.held
+            and len(report.tasks) <= 250
+        ):
+            explicit_uids = {
+                task["uid"] for task in report.tasks if isinstance(task.get("uid"), str)
+            }
+        else:
+            min_changed_at = write_timestamp - 1e-6
+
+        with self._lock:
+            if self._closed:
+                return False
+            deferred = self._deferred_while_staging.pop(key, None)
+            if deferred is not None:
+                if deferred.min_changed_at is not None:
+                    min_changed_at = (
+                        deferred.min_changed_at
+                        if min_changed_at is None
+                        else min(min_changed_at, deferred.min_changed_at)
+                    )
+                explicit_uids.update(deferred.explicit_uids)
+                fallback_snapshot_uids = deferred.fallback_snapshot_uids
+            return self._enqueue_locked(
+                key,
+                task_board_store=task_board_store,
+                hub=hub,
+                reminders=reminders,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+                project_store=project_store,
+                inbox_item_store=inbox_item_store,
+                user_preferences_store=user_preferences_store,
+                min_changed_at=min_changed_at,
+                explicit_uids=explicit_uids,
+                fallback_snapshot_uids=fallback_snapshot_uids,
+            )
+
+    def _enqueue_locked(
+        self,
+        key: tuple[int, str, str],
+        *,
+        task_board_store: TaskBoardStore,
+        hub: AttentionHub,
+        reminders: Any,
+        conversation_store: ConversationStore,
+        permission_store: PermissionStore | None,
+        project_store: ProjectStore | None,
+        inbox_item_store: Any | None,
+        user_preferences_store: Any | None,
+        min_changed_at: float | None,
+        explicit_uids: Collection[str],
+        fallback_snapshot_uids: bool,
+    ) -> bool:
+        ws_id, owner, source_id = key
+        existing = self._pending.get(key)
+        if existing is None:
+            self._pending[key] = _PendingSourceEval(
+                workspace_id=ws_id,
+                owner=owner,
+                source_id=source_id,
+                task_board_store=task_board_store,
+                hub=hub,
+                reminders=reminders,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+                project_store=project_store,
+                inbox_item_store=inbox_item_store,
+                user_preferences_store=user_preferences_store,
+                min_changed_at=min_changed_at,
+                explicit_uids=set(explicit_uids),
+                fallback_snapshot_uids=fallback_snapshot_uids,
+            )
+        else:
+            existing.task_board_store = task_board_store
+            existing.hub = hub
+            existing.reminders = reminders
+            existing.conversation_store = conversation_store
+            existing.permission_store = permission_store
+            existing.project_store = project_store
+            existing.inbox_item_store = inbox_item_store
+            existing.user_preferences_store = user_preferences_store
+            existing.merge_delta(
+                min_changed_at=min_changed_at,
+                explicit_uids=explicit_uids,
+                fallback_snapshot_uids=fallback_snapshot_uids,
+            )
+        if key not in self._scheduled:
+            if self._executor is None:
+                self._executor = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="attention-report"
+                )
+            self._scheduled.add(key)
+            self._executor.submit(self._run_key, key)
+        return True
+
+    def clear_source(self, workspace_id: int, owner: str, source_id: str) -> None:
+        """Drop staged and deferred deltas when a source is deleted."""
+        key = (workspace_id, owner, source_id)
+        with self._lock:
+            for existing in [k for k in self._staged if k[:3] == key]:
+                self._staged.pop(existing, None)
+            self._deferred_while_staging.pop(key, None)
+            self._pending.pop(key, None)
+
+    def _run_key(self, key: tuple[int, str, str]) -> None:
+        try:
+            while True:
+                with self._lock:
+                    if self._closed:
+                        self._pending.pop(key, None)
+                        return
+                    batch = self._pending.pop(key, None)
+                    if batch is None:
+                        return
+                    pub_seq = self._published_seq.get(key, 0)
+                try:
+                    self._evaluate_batch(batch, pub_seq=pub_seq)
+                except Exception:
+                    _logger.warning(
+                        "Background report attention evaluation failed for %s/%s",
+                        batch.owner,
+                        batch.source_id,
+                        exc_info=True,
+                    )
+        finally:
+            with self._lock:
+                self._scheduled.discard(key)
+                if not self._scheduled and not self._pending:
+                    self._idle.notify_all()
+
+    def _evaluate_batch(self, batch: _PendingSourceEval, *, pub_seq: int = 0) -> None:
+        from omnigent.server.attention.conditions import evaluate_item_conditions
+
+        with workspace_scope(batch.workspace_id):
+            changed, staging = _load_changed_source_items(
+                batch.task_board_store,
+                batch.owner,
+                batch.source_id,
+                min_changed_at=batch.min_changed_at,
+                explicit_uids=batch.explicit_uids,
+                fallback_snapshot_uids=batch.fallback_snapshot_uids,
+            )
+            if staging:
+                key = (batch.workspace_id, batch.owner, batch.source_id)
+                with self._lock:
+                    if not self._closed:
+                        if self._published_seq.get(key, 0) != pub_seq:
+                            existing = self._pending.get(key)
+                            if existing is None:
+                                self._pending[key] = batch
+                            else:
+                                existing.merge_delta(
+                                    min_changed_at=batch.min_changed_at,
+                                    explicit_uids=batch.explicit_uids,
+                                    fallback_snapshot_uids=batch.fallback_snapshot_uids,
+                                )
+                        else:
+                            deferred = self._deferred_while_staging.setdefault(
+                                key, _StagedSnapshotDelta()
+                            )
+                            if batch.min_changed_at is not None:
+                                deferred.min_changed_at = (
+                                    batch.min_changed_at
+                                    if deferred.min_changed_at is None
+                                    else min(deferred.min_changed_at, batch.min_changed_at)
+                                )
+                            deferred.explicit_uids.update(batch.explicit_uids)
+                            deferred.fallback_snapshot_uids = (
+                                deferred.fallback_snapshot_uids or batch.fallback_snapshot_uids
+                            )
+                return
+            if not changed:
+                return
+            items_by_ref = {f"{batch.source_id}/{item['uid']}": item for item in changed}
+            att_store = AttentionStore("", board=batch.task_board_store)
+            evaluate_item_conditions(
+                batch.owner,
+                list(items_by_ref),
+                reminders=batch.reminders,
+                task_board_store=batch.task_board_store,
+                attention_store=att_store,
+                conversation_store=batch.conversation_store,
+                permission_store=batch.permission_store,
+                inbox_item_store=batch.inbox_item_store,
+                user_preferences_store=batch.user_preferences_store,
+                kinds=("item_closed", "item_progress"),
+                items_by_ref=items_by_ref,
+            )
+            completed = [
+                item
+                for item in changed
+                if item.get("progress") == "completed" and not item.get("omnigent.ai:gone")
+            ]
+            if completed:
+                evaluate_done_unticked_for_items(
+                    batch.owner,
+                    completed,
+                    hub=batch.hub,
+                    task_board_store=batch.task_board_store,
+                    attention_store=att_store,
+                    project_store=batch.project_store,
+                    conversation_store=batch.conversation_store,
+                    permission_store=batch.permission_store,
+                    window_minutes=_personal_window_minutes(
+                        batch.user_preferences_store, batch.owner
+                    ),
+                )
+
+    def wait_idle(self, timeout: float | None = None) -> bool:
+        """Wait until all queued and running report evaluations finish."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with self._lock:
+            while self._scheduled or self._pending:
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return False
+                    self._idle.wait(timeout=remaining)
+                else:
+                    self._idle.wait()
+            return True
+
+    def shutdown(self, *, wait: bool = True) -> None:
+        """Stop accepting new work and shut down the dedicated worker thread."""
+        with self._lock:
+            self._closed = True
+            self._pending.clear()
+            self._staged.clear()
+            self._deferred_while_staging.clear()
+            executor = self._executor
+            self._executor = None
+            self._idle.notify_all()
+        if executor is not None:
+            executor.shutdown(wait=wait, cancel_futures=True)

@@ -744,6 +744,42 @@ class ReminderStore:
             stmt = stmt.order_by(SqlAttentionReminder.created_at, SqlAttentionReminder.id)
             return [_to_reminder(row) for row in session.scalars(stmt)]
 
+    def list_active_event_conditions_for_refs(
+        self,
+        owner: str,
+        condition_refs: Collection[str],
+        *,
+        kinds: Collection[str] | None = None,
+    ) -> builtins.list[Reminder]:
+        """Batch-list active event-driven condition reminders matching ``condition_refs``."""
+        ref_set = {ref for ref in condition_refs if ref}
+        if not ref_set:
+            return []
+        workspace_id = current_workspace_id()
+        with self._reads("attention_condition_list_by_refs") as session:
+            stmt = select(SqlAttentionReminder).where(
+                SqlAttentionReminder.workspace_id == workspace_id,
+                SqlAttentionReminder.owner_id == owner,
+                SqlAttentionReminder.active.is_(True),
+                SqlAttentionReminder.next_due_at.is_(None),
+            )
+            if kinds is not None:
+                stmt = stmt.where(SqlAttentionReminder.condition_kind.in_(sorted(kinds)))
+            else:
+                stmt = stmt.where(SqlAttentionReminder.condition_kind.is_not(None))
+            # Active reminders per owner are capped at MAX_ACTIVE_REMINDERS_PER_OWNER, so
+            # larger ref sets stay within one bounded query by filtering in Python.
+            if len(ref_set) <= MAX_ACTIVE_REMINDERS_PER_OWNER:
+                stmt = stmt.where(SqlAttentionReminder.condition_ref.in_(sorted(ref_set)))
+                stmt = stmt.order_by(SqlAttentionReminder.created_at, SqlAttentionReminder.id)
+                return [_to_reminder(row) for row in session.scalars(stmt)]
+            stmt = stmt.where(SqlAttentionReminder.condition_ref.is_not(None)).order_by(
+                SqlAttentionReminder.created_at, SqlAttentionReminder.id
+            )
+            return [
+                _to_reminder(row) for row in session.scalars(stmt) if row.condition_ref in ref_set
+            ]
+
     def list_due_interval_conditions(
         self,
         now: float,

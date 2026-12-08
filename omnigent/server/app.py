@@ -3366,6 +3366,9 @@ def create_app(
                 await quota_line_task
             if attention_dispatcher is not None:
                 await attention_dispatcher.shutdown()
+            report_evaluator = getattr(app_inst.state, "task_board_report_evaluator", None)
+            if report_evaluator is not None:
+                await asyncio.to_thread(report_evaluator.shutdown)
             if auto_rotation_notices is not None:
                 await auto_rotation_notices.shutdown()
             if usage_price_task is not None:
@@ -3671,6 +3674,7 @@ def create_app(
             if attention_hub_enabled(resolved_server_config):
                 from omnigent.server.attention.hub import AttentionHub
                 from omnigent.server.attention.reminders import ReminderStore
+                from omnigent.server.attention.stall import SourceReportAttentionEvaluator
                 from omnigent.server.routes.attention_schedule import (
                     add_attention_digest_routes,
                     add_attention_schedule_routes,
@@ -3682,6 +3686,7 @@ def create_app(
                 )
                 app.state.attention_hub = attention_hub
                 app.state.attention_reminders = attention_reminders
+                app.state.task_board_report_evaluator = SourceReportAttentionEvaluator()
                 add_attention_schedule_routes(
                     attention_router, attention_hub, attention_reminders, auth_provider
                 )
