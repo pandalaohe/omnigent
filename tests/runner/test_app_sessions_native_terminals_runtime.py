@@ -6697,7 +6697,10 @@ async def test_codex_forwarder_survives_old_owner_cleanup_after_pane_transfer(
 
     close = AsyncMock()
     backend = SimpleNamespace(
-        resident_incarnation_id="incarnation", close=close, exit_confirmed=True
+        resident_incarnation_id="incarnation",
+        close=close,
+        exit_confirmed=True,
+        listen_url=state.socket_path,
     )
     monkeypatch.setattr(codex_forwarder, "supervise_forwarder", supervise)
     monkeypatch.setitem(orchestration._AUTO_CODEX_APP_SERVERS, old_id, backend)

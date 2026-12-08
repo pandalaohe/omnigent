@@ -796,22 +796,33 @@ def codex_native_bridge_dir(session_id: str, *, bridge_id: str | None = None) ->
 
 
 def _codex_backend_key_for_session(
-    session_id: str, bridge_state: CodexNativeBridgeState | None
+    session_id: str, bridge_state: CodexNativeBridgeState | None, bridge_dir: Path
 ) -> str:
     """Return the registry key of the Codex backend a session's bridge points at.
 
     A forwarder rotation moves the bridge onto a new session while its app-server and
-    forwarder stay registered under the session that launched them.
+    forwarder stay registered under the session that launched them. A pane transfer
+    is the opposite: the runtime moved to the pane's new owner, so it is not this
+    session's backend even though the bridge state still names this session.
 
     :param session_id: Session/conversation id, e.g. ``"conv_new"``.
     :param bridge_state: The session's current bridge state, if any.
+    :param bridge_dir: The session's bridge directory, read for its pane owner.
     :returns: The launching session's id for a rotated session, else *session_id*.
     """
+    from omnigent.harnesses.codex_native.bridge import read_bridge_resource_owner
+
     if (
         session_id in _AUTO_CODEX_APP_SERVERS
         or bridge_state is None
         or bridge_state.session_id != session_id
     ):
+        return session_id
+    try:
+        owner = read_bridge_resource_owner(bridge_dir)
+    except (OSError, ValueError, RecursionError):
+        owner = None
+    if owner is not None and owner != session_id:
         return session_id
     return next(
         (
@@ -6843,7 +6854,7 @@ async def _auto_create_codex_terminal(
     workspace = str(launch_config.workspace)
     bridge_dir = codex_native_bridge_dir(session_id, bridge_id=launch_config.bridge_id)
     bridge_state = read_bridge_state(bridge_dir)
-    backend_key = _codex_backend_key_for_session(session_id, bridge_state)
+    backend_key = _codex_backend_key_for_session(session_id, bridge_state, bridge_dir)
     app_server = _AUTO_CODEX_APP_SERVERS.get(backend_key)
     forwarder = _AUTO_FORWARDER_TASKS.get(backend_key)
     process = getattr(app_server, "proc", None)
