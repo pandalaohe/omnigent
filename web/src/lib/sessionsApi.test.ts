@@ -247,6 +247,7 @@ describe("createSession", () => {
     expect(session).toEqual({
       id: "conv_abc",
       permissionTier: null,
+      permissionEntry: null,
       permissionTierRevision: null,
       permissionTierState: null,
       permissionTiersCapability: false,

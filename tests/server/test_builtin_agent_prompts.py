@@ -44,7 +44,7 @@ async def test_runner_rebind_carries_current_owner_prompt(db_uri, tmp_path, monk
         return httpx.Response(409, json={"error": "stop after init snapshot"})
 
     monkeypatch.setattr(sessions, "_registered_runner_id", lambda _router, raw, **_: raw)
-    monkeypatch.setattr(app.state.runner_router, "require_mcp_registry_support", lambda _: None)
+    monkeypatch.setattr(app.state.runner_router, "require_runtime_support", lambda _: None)
     async with (
         httpx.AsyncClient(
             transport=httpx.MockTransport(receive), base_url="http://runner"

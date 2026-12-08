@@ -381,16 +381,11 @@ def test_session_peer_messaging_flag_resolves() -> None:
 
     assert flags.enabled(Feature.SESSION_PEER_MESSAGING)
     assert flags.frontend_dict()["session_peer_messaging"] is True
-    assert flags.enabled_names() == (
-        "claude_osc_status",
-        "codex_plan_at_launch",
-        "custom_agents_settings_ui",
-        "peer_session_messaging",
-        "session_orchestration",
-        "session_peer_messaging",
-        "sibling_sessions",
-        "sidebar_grouping_ui",
-    )
+    # Naming the flag adds it to the defaults; the defaults themselves are
+    # pinned by test_unset_or_empty_uses_feature_defaults.
+    defaults = resolve_feature_flags({}).enabled_names()
+    assert "session_peer_messaging" not in defaults
+    assert flags.enabled_names() == tuple(sorted({*defaults, "session_peer_messaging"}))
 
 
 def test_harness_install_callable_failure_fails_closed(caplog: pytest.LogCaptureFixture) -> None:

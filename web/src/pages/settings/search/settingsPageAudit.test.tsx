@@ -1488,6 +1488,11 @@ const LEFT_OUT_SECTIONS: Partial<Record<SettingsSectionId, string>> = {
   cli: "Its row needs the desktop shell's CLI bridge.",
   updates: "Its rows need the desktop shell's update bridge.",
   "cold-archive": "Dedicated cold-archive browser reached from Admin settings.",
+  system: "Its usage-telemetry setting has no catalog row yet.",
+  "api-keys": "Its key list has no catalog rows yet.",
+  instructions: "The startup prompts page has no catalog rows yet.",
+  "model-providers": "The model providers split view has no catalog rows yet.",
+  browser: "Its only row, Open links in app, needs the desktop shell's browser bridge.",
 };
 /**
  * The fix dialog's parts, and the buttons that open it on the harness rows, aren't checked for

@@ -254,7 +254,11 @@ class ExecutorAdapter(HarnessApp):
         # Lazily-constructed inner executor, reused across turns for the conversation lifetime.
         self._executor: Executor | None = None
         # Stable callbacks and tool-call correlation state belong to one admitted turn.
-        self._turn_active = False
+        # It blocks an overlapping turn until an unconfirmed interrupt detaches its
+        # executor; the next turn then runs on a fresh executor while the detached one
+        # unwinds and is reaped.
+        self._admitted_turn: object | None = None
+        self._admitted_turn_executor: Executor | None = None
         # Per-turn turn context. The stable tool/elicitation/policy bridges read this at call
         # time so MCP handlers that closure-captured the bridge on turn 1 dispatch into the
         # current turn's ctx, not turn 1's dead ctx.
@@ -300,16 +304,24 @@ class ExecutorAdapter(HarnessApp):
         Lazily constructs the executor on the first call; subsequent calls reuse the cached
         instance. Installs stable tool/elicitation/policy bridges once on first use.
         """
-        if self._turn_active:
+        if self._admitted_turn is not None and (
+            self._admitted_turn_executor is None or self._admitted_turn_executor is self._executor
+        ):
             raise RuntimeError(f"{self._harness_label} query already active")
-        self._turn_active = True
+        turn = object()
+        self._admitted_turn = turn
+        self._admitted_turn_executor = None
         try:
             await self._run_admitted_turn(request, ctx)
         finally:
-            self._turn_active = False
+            # A detached turn that unwinds late must not release the turn admitted after it.
+            if self._admitted_turn is turn:
+                self._admitted_turn = None
+                self._admitted_turn_executor = None
 
     async def _run_admitted_turn(self, request: CreateResponseRequest, ctx: TurnContext) -> None:
         executor = await self._ensure_executor_for_turn()
+        self._admitted_turn_executor = executor
         messages = _translate_input_to_messages(
             request.input,
             include_tool_history=executor.replays_tool_history(),

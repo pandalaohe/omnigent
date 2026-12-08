@@ -3612,8 +3612,10 @@ async def test_events_interrupt_on_codex_native_before_its_thread_cancels_the_he
     bridge_id = "0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f" if accepted_in_flight else conv_id
     if accepted_in_flight:
 
-        async def _labels(*, server_client: Any, session_id: str) -> dict[str, str]:
-            del server_client, session_id
+        async def _labels(
+            *, server_client: Any, session_id: str, required: bool = False
+        ) -> dict[str, str]:
+            del server_client, session_id, required
             return {codex_native_bridge.CODEX_NATIVE_BRIDGE_ID_LABEL_KEY: bridge_id}
 
         monkeypatch.setattr(runner_app_module, "_session_labels_for_runner_spawn", _labels)

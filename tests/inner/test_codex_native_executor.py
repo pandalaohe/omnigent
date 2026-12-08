@@ -4832,8 +4832,12 @@ def test_first_input_waits_through_pending_native_startup(
             _collect_turn_events(executor, "original first message")
     else:
         events = _collect_turn_events(executor, "original first message")
+        # The hold says once why the message waits, then keeps the turn alive.
+        notice, *waits, last = events
+        assert isinstance(notice, TextChunk)
+        assert waits and all(isinstance(event, ExecutorWait) for event in waits)
         if outcome == "ready":
-            assert [type(event) for event in events] == [TurnComplete]
+            assert isinstance(last, TurnComplete)
             assert _FakeCodexNativeClient.requests == [
                 (
                     "turn/start",
@@ -4845,9 +4849,9 @@ def test_first_input_waits_through_pending_native_startup(
                 ),
             ]
         else:
-            assert len(events) == 1 and isinstance(events[0], ExecutorError)
-            assert events[0].code == "terminal_exited"
-            assert events[0].undelivered is True
+            assert isinstance(last, ExecutorError)
+            assert last.code == "terminal_exited"
+            assert last.undelivered is True
             assert _FakeCodexNativeClient.requests == []
     assert waited >= 121
 

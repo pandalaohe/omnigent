@@ -5311,6 +5311,7 @@ class _ScriptedCodexPane:
     """A live Codex pane whose screen text the test changes as the launcher moves on."""
 
     diagnostic_id = "terminal-1"
+    elevated = False
 
     def __init__(self, screen: str) -> None:
         self.screen = screen
@@ -5325,6 +5326,8 @@ class _ScriptedCodexPane:
 
 class _ClosableStub:
     """The discovery wait's event client and app-server, closed on teardown."""
+
+    workspace_profile = None
 
     async def close(self) -> None:
         return None
@@ -6697,7 +6700,10 @@ async def test_codex_forwarder_survives_old_owner_cleanup_after_pane_transfer(
 
     close = AsyncMock()
     backend = SimpleNamespace(
-        resident_incarnation_id="incarnation", close=close, exit_confirmed=True
+        resident_incarnation_id="incarnation",
+        close=close,
+        exit_confirmed=True,
+        listen_url=state.socket_path,
     )
     monkeypatch.setattr(codex_forwarder, "supervise_forwarder", supervise)
     monkeypatch.setitem(orchestration._AUTO_CODEX_APP_SERVERS, old_id, backend)

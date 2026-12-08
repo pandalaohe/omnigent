@@ -4229,7 +4229,10 @@ async def test_runner_os_env_cold_shell_preserves_file_helper(
 
         assert len(environments) == (1 if start_in_scratch else 2)
         shell_environment = environments[0 if start_in_scratch else 1]
-        shell_environment.shell.assert_awaited_once_with(command="example-command", timeout=7)
+        # Only a Pi turn binds PI_SESSION_ID into the shell; others pass no overrides.
+        shell_environment.shell.assert_awaited_once_with(
+            command="example-command", timeout=7, env_overrides=None
+        )
         shell_environment.close.assert_called_once_with()
         if start_in_scratch:
             assert create.call_count == 1
@@ -15264,6 +15267,17 @@ async def _stop_session_without_a_turn(
     return response, [event["status"] for event in events]
 
 
+def _assert_stop_without_a_turn_answer(stop_type: str, response: httpx.Response) -> None:
+    """Interrupt answers an idle no-op with a body; stop_session answers 204."""
+    if stop_type == "interrupt":
+        # Idle interrupt is a reported no-op, so the server neither marks
+        # pending inputs interrupted nor publishes a cancellation.
+        assert response.status_code == 200, response.text
+        assert response.json() == {"interrupted": False, "reason": "idle"}
+    else:
+        assert response.status_code == 204, response.text
+
+
 @pytest.mark.parametrize("stop_type", ["interrupt", "stop_session"])
 @pytest.mark.parametrize(
     "setup", ["no_turn_slot", "finished_task_slot", "subagent_running", "cache_only_session"]
@@ -15272,7 +15286,7 @@ async def _stop_session_without_a_turn(
 async def test_stop_without_a_turn_settles_idle(stop_type: str, setup: str) -> None:
     """Stop with no turn publishes ``idle``, like stopping a live turn does."""
     response, statuses = await _stop_session_without_a_turn(stop_type, setup)
-    assert response.status_code == 204, response.text
+    _assert_stop_without_a_turn_answer(stop_type, response)
     assert statuses == ["idle"]
 
 
@@ -15286,7 +15300,7 @@ async def test_stop_without_a_turn_leaves_remaining_work_to_report(
 ) -> None:
     """Stop publishes nothing while work remains, after failed setup, or for unknown sessions."""
     response, statuses = await _stop_session_without_a_turn(stop_type, setup)
-    assert response.status_code == 204, response.text
+    _assert_stop_without_a_turn_answer(stop_type, response)
     assert statuses == []
 
 
@@ -17246,8 +17260,10 @@ async def test_named_send_adopts_busy_child_as_running_not_launching(
 ) -> None:
     """A busy child is adopted as running while retaining its native turn evidence.
 
-    A reported start keeps it exempt. A silent, unresolved turn keeps its original
-    acceptance time after provisional failure and replacement.
+    A reported start keeps it exempt. The launch reaper keeps an unproven dispatch
+    tracked as ``launch_unconfirmed`` instead of failing it: a late running edge
+    resumes that same dispatch, and a silent turn keeps its original acceptance
+    time, refuses the send as still starting and is reported once, never replaced.
     """
     from omnigent.runner import app as runner_app
 
@@ -17293,10 +17309,15 @@ async def test_named_send_adopts_busy_child_as_running_not_launching(
                 now=time.time() + 7200.0 if reported_start else 1181.0, timeout_s=180.0
             )
             assert [entry.child_session_id for entry in provisional] == [child_id]
-            assert dispatch.status == "failed"
-        # The late report outlives any provisional failure and precedes adoption.
+            # The dispatch stays tracked: its launch is unconfirmed, not failed.
+            assert dispatch.status == "launch_unconfirmed"
+            assert dispatch.launch_timed_out
+        # The late report outlives the unconfirmed launch and precedes the send.
         if reported_start:
             subagent_work.note_subagent_child_start_reported(child_id, response_id="codex_busy")
+            # The same running edge promotes a tracked dispatch, as the child
+            # status fan-out does; an untracked child is left alone.
+            subagent_work.mark_subagent_work_started(child_id)
         elif acceptance_before_adoption:
             accept_subagent_turn(
                 child_id, thread_id="thread_busy", response_id="codex_busy", now=1300.0
@@ -17304,11 +17325,10 @@ async def test_named_send_adopts_busy_child_as_running_not_launching(
         output = await _run_named_continuation(parent_id, handler)
         work = subagent_work.get_subagent_work(child_id)
         assert work is not None
-        assert work.status == "running"
-        if reported_start:
-            assert work.child_start_reported is True
-        else:
-            assert work.child_start_reported is False
+        if dispatch is not None:
+            assert work is dispatch
+        assert work.status == ("running" if reported_start else "launch_unconfirmed")
+        assert work.child_start_reported is reported_start
         # A real start keeps the bound disarmed; a silent turn retains its acceptance age.
         accept_subagent_turn(
             child_id,
@@ -17323,42 +17343,44 @@ async def test_named_send_adopts_busy_child_as_running_not_launching(
         else:
             assert work.awaiting_child_start_since == 1000.0
             assert subagent_work._children_accepted_turns[child_id].accepted_at == 1000.0
+            # The unconfirmed launch was already reported once; it is not reported again.
             reaped = subagent_work.reap_stalled_subagent_launches(now=1301.0, timeout_s=180.0)
-            assert reaped == [work]
-            assert work.status == "failed"
+            assert work.status == "launch_unconfirmed"
             assert work.launch_timed_out
-            assert subagent_work.reap_stalled_subagent_launches(now=1302.0, timeout_s=180.0) == []
     finally:
         subagent_work.unregister_subagent_work_for_session(child_id)
         subagent_work._session_inboxes_ref.pop(parent_id, None)
 
     assert "already has a launching or running turn" not in output
     assert "is already running" not in output
-    payload = json.loads(output)
-    assert payload["status"] == "running"
-    assert payload["conversation_id"] == child_id
+    assert reaped == []
     assert create_posts == []
-    assert len(stamped) == 1, "an untracked server-busy turn must be adopted with one stamp"
-    # Adopted directly as running (not launching) so it is safe from the reaper,
-    # and the entry carries the freshly stamped id so its completion delivers.
-    assert work.work_id == stamped[0]
     if reported_start:
-        assert reaped == []
+        payload = json.loads(output)
+        assert payload["status"] == "running"
+        assert payload["conversation_id"] == child_id
         assert work.status == "running"
-    assert len(event_posts) == 1
-    if not reported_start:
-        assert dispatch is not None
-        assert inbox.qsize() == 2
-        notices = [inbox.get_nowait(), inbox.get_nowait()]
-        assert [notice["work_id"] for notice in notices] == [dispatch.work_id, work.work_id]
-        assert all(notice["status"] == "failed" for notice in notices)
-        assert all("no turn start" in notice["output"] for notice in notices)
-        assert inbox.empty()
-    elif provisional_failure:
-        assert inbox.qsize() == 1
-        assert inbox.get_nowait()["status"] == "failed"
+        assert len(event_posts) == 1
+        if dispatch is not None:
+            # Steered into the resumed dispatch, never re-stamped or replaced.
+            assert stamped == []
+            assert work.work_id == dispatch.work_id
+        else:
+            assert len(stamped) == 1, "an untracked busy turn must be adopted with one stamp"
+            # Adopted directly as running (not launching) so it is safe from the reaper,
+            # and the entry carries the freshly stamped id so its completion delivers.
+            assert work.work_id == stamped[0]
     else:
-        assert inbox.empty()
+        # A silent unconfirmed launch is still starting: nothing is posted or stamped.
+        assert "still starting its turn" in output
+        assert event_posts == []
+        assert stamped == []
+    if dispatch is not None:
+        notice = inbox.get_nowait()
+        assert notice["work_id"] == dispatch.work_id
+        assert notice["status"] == "launch_unconfirmed"
+        assert "no turn start" in notice["output"]
+    assert inbox.empty()
 
 
 @pytest.mark.parametrize(
@@ -17563,9 +17585,10 @@ async def test_named_send_registers_fresh_when_tracked_turn_already_ended(
                 assert work.work_id != stale_work_id
                 assert len(event_posts) == 1
                 assert [entry.child_session_id for entry in reaped] == [child_id]
-                assert work.status == "failed"
+                # The reaper reports the silent turn without declaring it dead.
+                assert work.status == "launch_unconfirmed"
                 notice = inbox.get_nowait()
-                assert notice["status"] == "failed"
+                assert notice["status"] == "launch_unconfirmed"
                 assert "no turn start" in notice["output"]
                 assert work.launch_timed_out
                 assert inbox.empty()
@@ -17575,7 +17598,7 @@ async def test_named_send_registers_fresh_when_tracked_turn_already_ended(
                 await poll_until_async(
                     lambda: len(parent_wakes) == wakes_before_timeout + 1, timeout_s=5.0
                 )
-                assert "finished (failed)" in parent_wakes[-1]
+                assert "launch unconfirmed" in parent_wakes[-1]
                 response = await client.post(
                     f"/v1/sessions/{parent_id}/events",
                     json={

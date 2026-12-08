@@ -22,6 +22,7 @@ from omnigent.project_agent_blocks import (
     validate_blocked_agents,
 )
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.server.standing_approval import STANDING_APPROVAL_MAX_EXCEPTIONS
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import FORK_SOURCE_LABEL_KEY
 from omnigent.stores.host_store import HostStore
@@ -247,7 +248,7 @@ async def test_patch_project_validation_d5_d1_and_agent_tool_guard(rework_app: F
         )
         assert r11.status_code == 400
 
-        # Scenario 14: bad child_cap, 6 exceptions → 400; child_cap=150 → 200 stored
+        # Scenario 14: bad child_cap, one exception over the cap → 400; child_cap=150 → 200 stored
         assert (
             await client.patch(
                 f"/v1/projects/{project_id}",
@@ -260,7 +261,11 @@ async def test_patch_project_validation_d5_d1_and_agent_tool_guard(rework_app: F
                 json={
                     "config": {
                         "orchestration": {
-                            "standing_approval": {"exceptions": [f"ex-{i}" for i in range(6)]}
+                            "standing_approval": {
+                                "exceptions": [
+                                    f"ex-{i}" for i in range(STANDING_APPROVAL_MAX_EXCEPTIONS + 1)
+                                ]
+                            }
                         }
                     }
                 },
