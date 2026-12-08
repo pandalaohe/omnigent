@@ -103,6 +103,7 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import {
   downloadWorkspaceFile,
   fetchFileContent,
+  isFileGoneError,
   useBinaryFilePreview,
   useFileContent,
   useLargeTextPreview,
@@ -2569,16 +2570,28 @@ function FileViewerBody({
       {activeFileQuery.isRefetchError && !isDeletedFile && (
         <div
           role="status"
-          className="flex shrink-0 items-center gap-2 border-b border-border bg-warning/10 px-4 py-1.5 text-sm text-foreground"
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-warning/10 px-4 py-1.5 text-sm text-foreground"
         >
-          <AlertTriangleIcon className="size-3.5 shrink-0 text-warning" />
-          <span>
-            Couldn&apos;t refresh this file (
-            {activeFileQuery.error instanceof Error
-              ? activeFileQuery.error.message
-              : String(activeFileQuery.error)}
-            ). Showing the last loaded version.
-          </span>
+          <div className="flex items-center gap-2">
+            <AlertTriangleIcon className="size-3.5 shrink-0 text-warning" />
+            <span>
+              Couldn&apos;t refresh this file (
+              {activeFileQuery.error instanceof Error
+                ? activeFileQuery.error.message
+                : String(activeFileQuery.error)}
+              ). Showing the last loaded version.
+            </span>
+          </div>
+          {isFileGoneError(activeFileQuery.error) && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => void activeFileQuery.refetch?.()}
+            >
+              Retry
+            </Button>
+          )}
         </div>
       )}
       <div className="min-h-0 flex-1 flex flex-col md:flex-row overflow-hidden">

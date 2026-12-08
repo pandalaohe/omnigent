@@ -391,3 +391,66 @@ export function boardAttention(
     };
   }
 }
+
+/** Earliest epoch-ms timestamp strictly after `now` where time-based attention output can change. */
+export function nextAttentionDeadlineMs(
+  tasks: BoardTask[],
+  native: BoardSession[],
+  watchedAttention: AttentionRowRecord[],
+  now: number,
+): number | null {
+  let next: number | null = null;
+  const consider = (at: number) => {
+    if (Number.isFinite(at) && at > now && (next === null || at < next)) next = at;
+  };
+  for (const record of watchedAttention) {
+    if (record.snooze_until) consider(record.snooze_until * 1000);
+  }
+  for (const session of native) {
+    if (session.archived) continue;
+    if (session.current_tool?.limitSeconds != null) {
+      consider(
+        Date.parse(session.current_tool.startedAt) + session.current_tool.limitSeconds * 1000,
+      );
+    }
+    if (session.updated_at != null) {
+      const updatedMs = session.updated_at * 1000;
+      if (session.status === "running") consider(updatedMs + HOUR / 3);
+      consider(updatedMs + DAY + 1);
+      consider(updatedMs + HOUR / 3 + DAY + 1);
+    }
+    const ended = session.labels?.["omnigent.last_task_error_at"];
+    if (ended) consider(Number(ended) * 1000 + DAY + 1);
+    else if (session.ended_at != null) consider(session.ended_at * 1000 + DAY + 1);
+  }
+  for (const task of tasks) {
+    const display = task["omnigent.ai:sourceDisplay"];
+    for (const session of display?.sessions ?? []) {
+      if (session.status === "archived") continue;
+      if (session.tool?.limitSeconds != null) {
+        consider(Date.parse(session.tool.startedAt) + session.tool.limitSeconds * 1000);
+      }
+      const lastAct = Date.parse(session.lastActivityAt);
+      consider(lastAct + DAY + 1);
+      consider(lastAct + HOUR / 3 + DAY + 1);
+      if (session.endedAt) consider(Date.parse(session.endedAt) + DAY + 1);
+    }
+    if (isOpenTask(task)) {
+      if (display?.state === "failed") {
+        const failureTime = Math.max(
+          Date.parse(task.progressUpdated ?? "") || 0,
+          ...(display.events ?? [])
+            .filter((event) => event.kind === "outcome" && event.outcome === "failed")
+            .map((event) => Date.parse(event.at) || 0),
+        );
+        if (failureTime > 0) consider(failureTime + DAY + 1);
+      }
+    } else {
+      const closedAt = Date.parse(
+        task.progressUpdated ?? task["omnigent.ai:closedSeen"] ?? task.updated ?? "",
+      );
+      consider(closedAt + DAY + 1);
+    }
+  }
+  return next;
+}

@@ -62,6 +62,7 @@ import {
   type FileContentResponse,
   FilePreviewTooLargeError,
   fileContentToBlob,
+  isFileGoneError,
   type LargeTextFirstScreen,
   type useBinaryFilePreview,
   type useFileContent,
@@ -1279,11 +1280,23 @@ export function CodeViewer({
         );
       }
       return (
-        <div className="p-8 text-destructive text-ui">
-          Error loading file:{" "}
-          {binaryQuery.error instanceof Error
-            ? binaryQuery.error.message
-            : String(binaryQuery.error)}
+        <div className="flex flex-col items-start gap-2 p-8 text-destructive text-ui">
+          <div>
+            Error loading file:{" "}
+            {binaryQuery.error instanceof Error
+              ? binaryQuery.error.message
+              : String(binaryQuery.error)}
+          </div>
+          {isFileGoneError(binaryQuery.error) && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={() => void binaryQuery.refetch?.()}
+            >
+              Retry
+            </Button>
+          )}
         </div>
       );
     }
@@ -1412,9 +1425,21 @@ export function CodeViewer({
   // A failed refresh keeps the loaded content (and any unsaved edits) on screen.
   if (fileQuery.isLoadingError) {
     return (
-      <div className="p-8 text-destructive text-ui">
-        Error loading file:{" "}
-        {fileQuery.error instanceof Error ? fileQuery.error.message : String(fileQuery.error)}
+      <div className="flex flex-col items-start gap-2 p-8 text-destructive text-ui">
+        <div>
+          Error loading file:{" "}
+          {fileQuery.error instanceof Error ? fileQuery.error.message : String(fileQuery.error)}
+        </div>
+        {isFileGoneError(fileQuery.error) && (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => void fileQuery.refetch?.()}
+          >
+            Retry
+          </Button>
+        )}
       </div>
     );
   }

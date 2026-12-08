@@ -1,8 +1,8 @@
 import { Segmented } from "@/components/ui/segmented";
-import { boardAttention, countWaitingRows } from "./boardAttentionData";
+import { boardAttention, countWaitingRows, nextAttentionDeadlineMs } from "./boardAttentionData";
 import { TaskBoardAttention } from "./TaskBoardAttention";
 import { boardExitProps } from "@/lib/boardFrame";
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIcon,
   CheckIcon,
@@ -20,7 +20,7 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { Button } from "@/components/ui/button";
 import { Link } from "@/lib/routing";
 import { Spinner } from "@/components/ui/spinner";
-import { taskIdentity, useTaskBoardData, type BoardTask } from "./taskBoardData";
+import { taskIdentity, useTaskBoardData, type BoardTask, type TaskSource } from "./taskBoardData";
 import {
   useBoardQuota,
   useBoardQuotaCosts,
@@ -29,6 +29,7 @@ import {
   useBoardPromptSessions,
   useBoardSilentSessions,
   useBoardSystem,
+  type BoardSession,
 } from "./taskBoardNative";
 import { BoardRefreshContext, useBoardPreferences } from "./taskBoardPreferences";
 import {
@@ -57,6 +58,9 @@ import { BoardLegend } from "./boardTags";
 import { useAttentionList, useUnifiedSchedule, type AttentionRowRecord } from "./taskAttentionApi";
 
 const EMPTY_ATTENTION_ITEMS: AttentionRowRecord[] = [];
+const EMPTY_TASKS: BoardTask[] = [];
+const EMPTY_SOURCES: TaskSource[] = [];
+const EMPTY_SESSIONS: BoardSession[] = [];
 
 function ReadFailure({ label, retry }: { label: string; retry: () => void }) {
   return (
@@ -107,9 +111,9 @@ function TaskBoardContent({
   >(null);
   const quotaCosts = useBoardQuotaCosts(panel === "quota");
   const liveTasks = tasksQuery.data?.tasks;
-  const tasks = liveTasks ?? [],
-    sources = tasksQuery.data?.sources ?? [],
-    sessions = sessionsQuery.data ?? [];
+  const tasks = liveTasks ?? EMPTY_TASKS,
+    sources = tasksQuery.data?.sources ?? EMPTY_SOURCES,
+    sessions = sessionsQuery.data ?? EMPTY_SESSIONS;
   const sidePanelTasks = useMemo(() => {
     const base = liveTasks ?? [];
     if (!sidePanelContextTasks.length) return base;
@@ -129,7 +133,8 @@ function TaskBoardContent({
   const linkedTask = sidePanelTasks[linkedIndex];
   const panelSessionId = sessionIdForPanel(sidePanel.item);
   const silentSessions = useBoardSilentSessions(sessions);
-  const silentIds = new Set(silentSessions.map((session) => session.id));
+  const silentKey = silentSessions.map((session) => session.id).join("\0");
+  const silentIds = useMemo(() => new Set(silentKey ? silentKey.split("\0") : []), [silentKey]);
   const prompts = useBoardPromptSessions(sessions);
   const info = useServerInfo();
   const nativeAttentionOn = taskBoardNativeAttentionAvailable(info);
@@ -151,14 +156,35 @@ function TaskBoardContent({
     }
     return counts;
   }, [hubEnabled, hubSchedule.data?.reminders]);
-  const attention = boardAttention(
+  const [attentionClockTick, setAttentionClockTick] = useState(0);
+  const { attention, nextAttentionDeadline } = useMemo(() => {
+    void attentionClockTick;
+    const now = Date.now();
+    return {
+      attention: boardAttention(
+        tasks,
+        prompts.sessions,
+        silentIds,
+        now,
+        preferences.replyTier,
+        attentionItems,
+      ),
+      nextAttentionDeadline: nextAttentionDeadlineMs(tasks, prompts.sessions, attentionItems, now),
+    };
+  }, [
     tasks,
     prompts.sessions,
     silentIds,
-    undefined,
     preferences.replyTier,
     attentionItems,
-  );
+    attentionClockTick,
+  ]);
+  useEffect(() => {
+    if (nextAttentionDeadline === null) return;
+    const delay = Math.max(1, Math.min(nextAttentionDeadline - Date.now(), 2_147_483_647));
+    const timer = setTimeout(() => setAttentionClockTick((tick) => tick + 1), delay);
+    return () => clearTimeout(timer);
+  }, [nextAttentionDeadline, attentionClockTick]);
   const waiting = countWaitingRows(attention.waiting),
     exceptions = attention.anomalies.length;
   const running = attention.running;
