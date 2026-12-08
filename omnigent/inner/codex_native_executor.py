@@ -213,27 +213,19 @@ async def _wait_for_bridge_state(
     max_wait_seconds: float,
     startup_timeout_observed: bool,
 ) -> tuple[CodexNativeBridgeState | None, float, float, bool]:
-    """Poll until ready; a live pending startup is not a delivery failure."""
+    """Poll startup files quickly at first, then back off to a modest cadence."""
     state = read_bridge_state(bridge_dir)
-    pending_observed = False
-    while state is None:
-        failure = read_bridge_startup_failure(bridge_dir)
-        if failure is not None:
-            if failure.code != "agent_startup_pending":
-                break
-            pending_observed = True
-        if not pending_observed and waited_seconds >= max_wait_seconds:
+    while state is None and waited_seconds < max_wait_seconds:
+        # Any record ends this bounded wait; a still-starting one hands the message
+        # to the caller's announced hold (``_wait_out_codex_startup``).
+        if read_bridge_startup_error(bridge_dir) is not None:
             break
         poll_interval = (
             _BRIDGE_STATE_FAST_POLL_SECONDS
             if waited_seconds < _BRIDGE_STATE_FAST_POLL_WINDOW_SECONDS
             else _BRIDGE_STATE_SLOW_POLL_SECONDS
         )
-        sleep_seconds = (
-            poll_interval
-            if pending_observed
-            else min(poll_interval, max_wait_seconds - waited_seconds)
-        )
+        sleep_seconds = min(poll_interval, max_wait_seconds - waited_seconds)
         await asyncio.sleep(sleep_seconds)
         waited_seconds += sleep_seconds
         state = read_bridge_state(bridge_dir)
