@@ -20,12 +20,18 @@ from omnigent.server.routes._origin import require_trusted_origin
 from omnigent.server.task_board.models import (
     SOURCE_ID_RE,
     ReportError,
+    normalize_worked_by_session,
     parse_report,
     reject_reserved_source,
     utc_text,
     utc_timestamp,
 )
-from omnigent.stores.task_board_store import HistoryQuery, ItemQuery, TaskBoardStore
+from omnigent.stores.task_board_store import (
+    HistoryQuery,
+    ItemQuery,
+    SessionTaskQuery,
+    TaskBoardStore,
+)
 from omnigent.stores.usage_project_rollup_store import UsageProjectRollupStore
 
 
@@ -250,6 +256,33 @@ def create_task_board_router(
         if item is None:
             raise ReportError("not_found", "uid", "Task not found", status=404)
         return JSONResponse(item, headers={"Cache-Control": "no-store"})
+
+    @router.get("/by-session")
+    async def read_tasks_by_session(
+        request: Request,
+        session: str = Query(min_length=1, max_length=128),
+        include_gone: Literal["0", "1"] = "0",
+        cursor: str | None = Query(default=None, max_length=4096),
+        limit: int = Query(default=20, ge=1, le=100),
+    ) -> JSONResponse:
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        normalized = normalize_worked_by_session(session)
+        if not normalized:
+            raise ReportError("bad_value", "session", "Invalid session id")
+        entries, next_cursor = await asyncio.to_thread(
+            store.list_tasks_by_session,
+            owner,
+            SessionTaskQuery(
+                session=normalized,
+                include_gone=include_gone == "1",
+                cursor=cursor,
+                limit=limit,
+            ),
+        )
+        payload: dict[str, Any] = {"session": normalized, "entries": entries}
+        if next_cursor is not None:
+            payload["cursor"] = next_cursor
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
     @router.get("/history")
     async def read_history(

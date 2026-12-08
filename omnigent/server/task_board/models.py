@@ -22,10 +22,98 @@ from pydantic import (
     field_validator,
 )
 
+from omnigent.util.uuid import normalize_uuid
+
 SOURCE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 NATIVE_SOURCE = "native"
 OPEN_PROGRESS = frozenset({"needs-action", "in-process"})
 Progress = Literal["needs-action", "in-process", "completed", "failed", "cancelled"]
+MAX_WORKED_BY_SPANS = 200
+WORKED_BY_HEAD_KEEP = 10
+
+
+def normalize_worked_by_session(raw: str) -> str:
+    """Normalize a workedBy session identifier for index storage and queries."""
+    value = raw.strip()
+    if value.startswith("session:"):
+        value = value[8:].strip()
+    if not value:
+        return ""
+    return (normalize_uuid(value) or value)[:128]
+
+
+def extract_worked_by_sessions(spans: Any) -> dict[str, tuple[float, float]]:
+    """Aggregate normalized session_id -> (first_at, last_at) across workedBy spans."""
+    if not isinstance(spans, list):
+        return {}
+    result: dict[str, tuple[float, float]] = {}
+    for span in spans:
+        if not isinstance(span, Mapping):
+            continue
+        raw_session = span.get("session")
+        raw_from = span.get("from")
+        if not isinstance(raw_session, str) or not isinstance(raw_from, str):
+            continue
+        sid = normalize_worked_by_session(raw_session)
+        if not sid:
+            continue
+        try:
+            start_ts = utc_timestamp(raw_from)
+        except ValueError:
+            continue
+        end_ts = start_ts
+        raw_to = span.get("to")
+        if isinstance(raw_to, str) and raw_to:
+            try:
+                end_ts = max(start_ts, utc_timestamp(raw_to))
+            except ValueError:
+                end_ts = start_ts
+        existing = result.get(sid)
+        if existing is None:
+            result[sid] = (start_ts, end_ts)
+        else:
+            result[sid] = (min(existing[0], start_ts), max(existing[1], end_ts))
+    return result
+
+
+def compact_worked_by(
+    spans: list[dict[str, Any]],
+    *,
+    existing_compacted: int = 0,
+    max_spans: int = MAX_WORKED_BY_SPANS,
+    head_keep: int = WORKED_BY_HEAD_KEEP,
+) -> tuple[list[dict[str, Any]], int]:
+    """Keep earliest and latest work spans within cap, preserving open spans."""
+    total = len(spans)
+    if total <= max_spans:
+        return spans, existing_compacted
+    head_limit = min(head_keep, max_spans)
+    kept_indices: set[int] = set(range(head_limit))
+    tail_budget = max_spans - len(kept_indices)
+    open_tail = [i for i in range(head_limit, total) if "to" not in spans[i]]
+    chosen_open = open_tail[-tail_budget:] if tail_budget > 0 else []
+    kept_indices.update(chosen_open)
+    remaining = max_spans - len(kept_indices)
+    if remaining > 0:
+        closed_tail = [i for i in range(head_limit, total) if i not in kept_indices]
+        kept_indices.update(closed_tail[-remaining:])
+    compacted = [spans[i] for i in sorted(kept_indices)]
+    folded = existing_compacted + (total - len(compacted))
+    return compacted, folded
+
+
+def normalize_task_body(task: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip history and compact >MAX_WORKED_BY_SPANS workedBy arrays consistently."""
+    body = {key: value for key, value in task.items() if key != "omnigent.ai:history"}
+    raw_spans = body.get("omnigent.ai:workedBy")
+    if isinstance(raw_spans, list) and len(raw_spans) > MAX_WORKED_BY_SPANS:
+        existing = body.get("omnigent.ai:workedByCompacted")
+        existing_count = existing if type(existing) is int and existing > 0 else 0
+        compacted, folded = compact_worked_by(raw_spans, existing_compacted=existing_count)
+        body["omnigent.ai:workedBy"] = compacted
+        if folded > 0:
+            body["omnigent.ai:workedByCompacted"] = folded
+    return body
 
 
 def utc_timestamp(value: str) -> float:
@@ -272,8 +360,9 @@ class _Task(_CalendarObject):
     actions: list[_TaskAction] = Field(
         default_factory=list, max_length=8, alias="omnigent.ai:actions"
     )
-    worked_by: list[_WorkSpan] = Field(
-        default_factory=list, max_length=200, alias="omnigent.ai:workedBy"
+    worked_by: list[_WorkSpan] = Field(default_factory=list, alias="omnigent.ai:workedBy")
+    worked_by_compacted: int | None = Field(
+        default=None, ge=0, le=9_007_199_254_740_991, alias="omnigent.ai:workedByCompacted"
     )
     owner: str | None = Field(default=None, max_length=136, alias="omnigent.ai:owner")
     source_fields: dict[str, _SourceField] = Field(
@@ -427,6 +516,7 @@ def parse_report(body: bytes, content_type: str, limits: TaskBoardLimits) -> Rep
             "relatedTargets",
             "relatedSessions",
             "project",
+            "sessionWork",
         ):
             key = "omnigent.ai:" + read_only
             if key in task:

@@ -22,6 +22,7 @@ from omnigent.server.task_board.models import (
     Report,
     ReportError,
     WriteOutcome,
+    normalize_task_body,
     task_progress,
     utc_sort_key,
     utc_text,
@@ -358,7 +359,7 @@ def _append(
             continue
         incoming = (utc_sort_key(task["updated"]), task.get("sequence", 0))
         stored = (utc_sort_key(row.body["updated"]), row.sequence)
-        body = {key: value for key, value in task.items() if key != "omnigent.ai:history"}
+        body = normalize_task_body(task)
         if incoming < stored or (incoming == stored and body != row.body):
             conflict("held_chunk", f"entries.{task['uid']}")
     if any(uid not in rows for uid in removals):
