@@ -124,6 +124,89 @@ def _backfill_upgrade(conn: sa.Connection) -> None:
         )
 
 
+def _preflight_lossless_downgrade(conn: sa.Connection) -> None:
+    """Refuse downgrade before dropping the index if compacted session links would be lost."""
+    meta = sa.MetaData()
+    items = sa.Table(
+        "task_board_items",
+        meta,
+        sa.Column("workspace_id", sa.BigInteger),
+        sa.Column("owner_id", _key(128)),
+        sa.Column("source_id", _key(64)),
+        sa.Column("uid", _key(255)),
+        sa.Column("body", sa.JSON),
+    )
+    session_tasks = sa.Table(
+        "task_board_session_tasks",
+        meta,
+        sa.Column("workspace_id", sa.BigInteger),
+        sa.Column("owner_id", _key(128)),
+        sa.Column("session_id", _key(128)),
+        sa.Column("source_id", _key(64)),
+        sa.Column("uid", _key(255)),
+        sa.Column("first_at", sa.Double),
+        sa.Column("last_at", sa.Double),
+    )
+
+    last_pk: tuple[int, str, str, str] | None = None
+    while True:
+        stmt = (
+            sa.select(
+                items.c.workspace_id,
+                items.c.owner_id,
+                items.c.source_id,
+                items.c.uid,
+                items.c.body,
+            )
+            .order_by(items.c.workspace_id, items.c.owner_id, items.c.source_id, items.c.uid)
+            .limit(_BATCH_SIZE)
+        )
+        if last_pk is not None:
+            stmt = stmt.where(_pk_after(items, last_pk))
+        batch = conn.execute(stmt).all()
+        if not batch:
+            break
+
+        for row in batch:
+            body = _decode_json(row.body)
+            compacted = body.get("omnigent.ai:workedByCompacted")
+            if not (type(compacted) is int and compacted > 0):
+                continue
+            recoverable = extract_worked_by_sessions(body.get("omnigent.ai:workedBy"))
+            indexed = conn.execute(
+                sa.select(
+                    session_tasks.c.session_id,
+                    session_tasks.c.first_at,
+                    session_tasks.c.last_at,
+                ).where(
+                    session_tasks.c.workspace_id == int(row.workspace_id),
+                    session_tasks.c.owner_id == str(row.owner_id),
+                    session_tasks.c.source_id == str(row.source_id),
+                    session_tasks.c.uid == str(row.uid),
+                )
+            ).all()
+            for st_row in indexed:
+                sid = str(st_row.session_id)
+                bounds = recoverable.get(sid)
+                if (
+                    bounds is None
+                    or float(st_row.first_at) < bounds[0]
+                    or float(st_row.last_at) > bounds[1]
+                ):
+                    raise RuntimeError(
+                        "Compacted workedBy session links exist only in "
+                        "task_board_session_tasks; downgrade would lose them."
+                    )
+
+        last_row = batch[-1]
+        last_pk = (
+            int(last_row.workspace_id),
+            str(last_row.owner_id),
+            str(last_row.source_id),
+            str(last_row.uid),
+        )
+
+
 def _preflight_parent_downgrade() -> None:
     """Run parent refusals before dropping this table on multi-step downgrades."""
     from omnigent.db.migrations.versions import (
@@ -135,6 +218,11 @@ def _preflight_parent_downgrade() -> None:
 
     parent_join.downgrade()
     context = op.get_context()
+    if context.as_sql:
+        raise RuntimeError(
+            "Offline SQL downgrade of a89c20261209 is unsupported; run online so preflight "
+            "can verify no compacted session links would be lost."
+        )
     if context.script is None or not {"destination_rev", "starting_heads"} <= context.opts.keys():
         return
     steps = {
@@ -145,14 +233,8 @@ def _preflight_parent_downgrade() -> None:
             select_for_downgrade=True,
         )
     }
-    if "a88c20261209" not in steps:
-        return
-    if context.as_sql:
-        raise RuntimeError(
-            "Offline SQL downgrade of a88c20261209 is unsupported; run online so preflight "
-            "and native group restoration can execute."
-        )
-    store_keys._preflight_lossless_downgrade(op.get_bind())
+    if "a88c20261209" in steps:
+        store_keys._preflight_lossless_downgrade(op.get_bind())
 
 
 def upgrade() -> None:
@@ -186,8 +268,9 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    """Preflight parent downgrade refusals, then drop task_board_session_tasks."""
+    """Preflight parent and lossless downgrade refusals, then drop task_board_session_tasks."""
     _preflight_parent_downgrade()
+    _preflight_lossless_downgrade(op.get_bind())
     op.drop_index("ix_task_board_session_tasks_item", table_name="task_board_session_tasks")
     op.drop_index(
         "ix_task_board_session_tasks_session_last", table_name="task_board_session_tasks"

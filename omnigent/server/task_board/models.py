@@ -30,6 +30,11 @@ OPEN_PROGRESS = frozenset({"needs-action", "in-process"})
 Progress = Literal["needs-action", "in-process", "completed", "failed", "cancelled"]
 MAX_WORKED_BY_SPANS = 200
 WORKED_BY_HEAD_KEEP = 10
+MAX_WORKED_BY_COMPACTED = 9_007_199_254_740_991
+_MIN_UTC_TIMESTAMP = datetime(1, 1, 1, 0, 0, 0, tzinfo=UTC).timestamp()
+_MAX_UTC_TIMESTAMP = math.nextafter(
+    datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=UTC).timestamp(), 0.0
+)
 
 
 def normalize_worked_by_session(raw: str) -> str:
@@ -76,6 +81,14 @@ def extract_worked_by_sessions(spans: Any) -> dict[str, tuple[float, float]]:
     return result
 
 
+def _span_chrono_key(span: Mapping[str, Any], index: int) -> tuple[str, str, int]:
+    start = span.get("from")
+    start_key = utc_sort_key(start) if isinstance(start, str) else ""
+    end = span.get("to")
+    end_key = utc_sort_key(end) if isinstance(end, str) else start_key
+    return (start_key, end_key, index)
+
+
 def compact_worked_by(
     spans: list[dict[str, Any]],
     *,
@@ -85,20 +98,31 @@ def compact_worked_by(
 ) -> tuple[list[dict[str, Any]], int]:
     """Keep earliest and latest work spans within cap, preserving open spans."""
     total = len(spans)
+    safe_existing = min(max(0, existing_compacted), MAX_WORKED_BY_COMPACTED)
     if total <= max_spans:
-        return spans, existing_compacted
+        return spans, safe_existing
+    chrono = sorted(range(total), key=lambda i: _span_chrono_key(spans[i], i))
+    open_chrono = [i for i in chrono if "to" not in spans[i]]
+    closed_chrono = [i for i in chrono if "to" in spans[i]]
     head_limit = min(head_keep, max_spans)
-    kept_indices: set[int] = set(range(head_limit))
-    tail_budget = max_spans - len(kept_indices)
-    open_tail = [i for i in range(head_limit, total) if "to" not in spans[i]]
-    chosen_open = open_tail[-tail_budget:] if tail_budget > 0 else []
-    kept_indices.update(chosen_open)
-    remaining = max_spans - len(kept_indices)
-    if remaining > 0:
-        closed_tail = [i for i in range(head_limit, total) if i not in kept_indices]
-        kept_indices.update(closed_tail[-remaining:])
+    kept_indices: set[int] = set()
+    if len(open_chrono) >= max_spans:
+        kept_indices.update(open_chrono[:head_limit])
+        tail_need = max_spans - len(kept_indices)
+        if tail_need > 0:
+            kept_indices.update(open_chrono[-tail_need:])
+    else:
+        kept_indices.update(open_chrono)
+        for idx in chrono[:head_limit]:
+            if len(kept_indices) >= max_spans:
+                break
+            kept_indices.add(idx)
+        for idx in reversed(closed_chrono):
+            if len(kept_indices) >= max_spans:
+                break
+            kept_indices.add(idx)
     compacted = [spans[i] for i in sorted(kept_indices)]
-    folded = existing_compacted + (total - len(compacted))
+    folded = min(safe_existing + (total - len(compacted)), MAX_WORKED_BY_COMPACTED)
     return compacted, folded
 
 
@@ -123,7 +147,8 @@ def utc_timestamp(value: str) -> float:
 
 
 def utc_text(value: float) -> str:
-    text = datetime.fromtimestamp(value, UTC).isoformat().removesuffix("+00:00")
+    clamped = min(max(value, _MIN_UTC_TIMESTAMP), _MAX_UTC_TIMESTAMP)
+    text = datetime.fromtimestamp(clamped, UTC).isoformat().removesuffix("+00:00")
     return (text.rstrip("0").rstrip(".") if "." in text else text) + "Z"
 
 

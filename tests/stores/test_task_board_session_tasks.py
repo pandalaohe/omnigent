@@ -23,6 +23,7 @@ from omnigent.errors import OmnigentError
 from omnigent.server.auth import UnifiedAuthProvider
 from omnigent.server.routes.task_board import create_task_board_router
 from omnigent.server.task_board.models import (
+    MAX_WORKED_BY_COMPACTED,
     MAX_WORKED_BY_SPANS,
     ReportError,
     TaskBoardLimits,
@@ -372,6 +373,70 @@ def test_worked_by_compaction_over_200_spans_reported_and_native(
         sid for (sid, src, u) in _index_rows(db_uri, owner) if src == "native" and u == nuid
     }
     assert {"nat-000", "nat-010", "nat-200", "nat-201"} <= native_rows
+
+    # Reverse-ordered spans still keep true earliest 10 and true latest 190 (drop middle).
+    reversed_spans = [
+        {
+            "session": f"rev-{i:03d}",
+            "from": utc_text((base + timedelta(minutes=i)).timestamp()),
+            "to": utc_text((base + timedelta(minutes=i, seconds=30)).timestamp()),
+        }
+        for i in range(201, 0, -1)
+    ]
+    rev_kept, rev_folded = compact_worked_by(reversed_spans)
+    rev_sessions = {s["session"] for s in rev_kept}
+    assert len(rev_kept) == MAX_WORKED_BY_SPANS and rev_folded == 1
+    assert "rev-001" in rev_sessions and "rev-010" in rev_sessions
+    assert "rev-191" in rev_sessions and "rev-201" in rev_sessions
+    assert "rev-011" not in rev_sessions
+
+    # >190 open spans preserves all open spans up to MAX_WORKED_BY_SPANS.
+    many_open = [
+        {
+            "session": f"mo-{i:03d}",
+            "from": utc_text((base + timedelta(minutes=i)).timestamp()),
+            **(
+                {"to": utc_text((base + timedelta(minutes=i, seconds=10)).timestamp())}
+                if i < 15
+                else {}
+            ),
+        }
+        for i in range(210)
+    ]
+    mo_kept, mo_folded = compact_worked_by(many_open)
+    assert len(mo_kept) == MAX_WORKED_BY_SPANS and mo_folded == 10
+    assert {f"mo-{i:03d}" for i in range(15, 210)} <= {s["session"] for s in mo_kept}
+
+    # workedByCompacted saturates at schema max instead of overflowing.
+    cap_task = _task(
+        "cap-task",
+        updated="2026-12-08T10:00:00Z",
+        **{
+            "omnigent.ai:workedBy": reversed_spans,
+            "omnigent.ai:workedByCompacted": MAX_WORKED_BY_COMPACTED,
+        },
+    )
+    assert store.write(owner, "compact-feed", _parse(cap_task), NOW).applied == 1
+    cap_stored = store.get_item(owner, "compact-feed", "cap-task")
+    assert cap_stored is not None
+    assert cap_stored["omnigent.ai:workedByCompacted"] == MAX_WORKED_BY_COMPACTED
+
+    # Extreme UTCDateTime boundary round-trips through list_tasks_by_session without error.
+    boundary_task = _task(
+        "boundary-task",
+        updated="2026-12-08T10:05:00Z",
+        **{
+            "omnigent.ai:workedBy": [
+                {"session": "boundary-sess", "from": "9999-12-31T23:59:59.999999Z"}
+            ]
+        },
+    )
+    assert store.write(owner, "compact-feed", _parse(boundary_task), NOW).applied == 1
+    b_entries, b_cursor = store.list_tasks_by_session(
+        owner, SessionTaskQuery(session="boundary-sess")
+    )
+    assert len(b_entries) == 1 and b_cursor is None
+    assert b_entries[0]["omnigent.ai:sessionWork"]["firstAt"].startswith("9999-12-31T23:59:59")
 
 
 async def test_by_session_api_pagination_visibility_normalization_and_isolation(

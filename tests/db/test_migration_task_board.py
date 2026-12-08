@@ -812,6 +812,8 @@ def test_task_board_session_tasks_is_single_head() -> None:
 
 def test_task_board_session_tasks_migration_upgrade_backfill_downgrade(db_uri: str) -> None:
     """Upgrade creates task_board_session_tasks, backfills workedBy in batches, and downgrades."""
+    import pytest
+
     engine = get_or_create_engine(db_uri)
     _alembic_command(db_uri, engine, "downgrade", _SESSION_TASKS_PARENT)
     owner = "s9-mig-owner@example.test"
@@ -959,7 +961,63 @@ def test_task_board_session_tasks_migration_upgrade_backfill_downgrade(db_uri: s
             ).scalar_one()
             assert batch_count == 520
 
-        # Downgrade to a88c20261209 cleanly drops task_board_session_tasks.
+        # Downgrade refuses lossy compacted links and offline SQL mode before dropping the table.
+        with engine.begin() as conn:
+            conn.execute(
+                sa.text(
+                    "UPDATE task_board_items SET body = :body "
+                    "WHERE owner_id = :owner AND source_id = 'native' AND uid = 'nat-1'"
+                ),
+                {
+                    "owner": owner,
+                    "body": json.dumps(
+                        {
+                            "@type": "Task",
+                            "uid": "nat-1",
+                            "updated": "2026-12-08T05:45:00Z",
+                            "title": "Compacted native",
+                            "omnigent.ai:workedByCompacted": 1,
+                            "omnigent.ai:workedBy": [
+                                {
+                                    "session": uuid_hex,
+                                    "from": "2026-12-08T01:00:00Z",
+                                    "to": "2026-12-08T04:15:00Z",
+                                }
+                            ],
+                        }
+                    ),
+                },
+            )
+        with pytest.raises(RuntimeError, match="Compacted workedBy"):
+            _alembic_command(db_uri, engine, "downgrade", _SESSION_TASKS_PARENT)
+        with engine.connect() as conn:
+            assert "task_board_session_tasks" in sa.inspect(conn).get_table_names()
+
+        config = _build_alembic_config(db_uri)
+        with pytest.raises(RuntimeError, match="Offline SQL downgrade"):
+            command.downgrade(
+                config, f"{_SESSION_TASKS_REVISION}:{_SESSION_TASKS_PARENT}", sql=True
+            )
+
+        # Clear compacted flag -> lossless downgrade to a88c20261209 cleanly drops the table.
+        with engine.begin() as conn:
+            conn.execute(
+                sa.text(
+                    "UPDATE task_board_items SET body = :body "
+                    "WHERE owner_id = :owner AND source_id = 'native' AND uid = 'nat-1'"
+                ),
+                {
+                    "owner": owner,
+                    "body": json.dumps(
+                        {
+                            "@type": "Task",
+                            "uid": "nat-1",
+                            "updated": "2026-12-08T05:45:00Z",
+                            "title": "Native uncompacted",
+                        }
+                    ),
+                },
+            )
         _alembic_command(db_uri, engine, "downgrade", _SESSION_TASKS_PARENT)
         assert "task_board_session_tasks" not in sa.inspect(engine).get_table_names()
     finally:
