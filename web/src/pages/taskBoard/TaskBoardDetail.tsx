@@ -12,6 +12,7 @@ import {
   BanIcon,
   ClockIcon,
   CircleDotIcon,
+  ArchiveIcon,
   SquareTerminalIcon,
 } from "lucide-react";
 import { Link } from "@/lib/routing";
@@ -107,6 +108,7 @@ const detailStateIcons = {
   blocked: BanIcon,
   queued: ClockIcon,
   held: CircleDotIcon,
+  shelved: ArchiveIcon,
 };
 const toolDuration = (seconds: number) => {
   const rounded = Math.round(seconds);

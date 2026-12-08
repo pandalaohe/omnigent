@@ -36,6 +36,7 @@ const taskGlyphs = {
   forReview: "◇",
   failed: "×",
   running: "▶",
+  idle: "◌",
   blocked: "▮",
   ready: "◉",
   queued: "○",

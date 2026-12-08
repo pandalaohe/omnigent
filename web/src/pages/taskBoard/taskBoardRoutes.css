@@ -492,6 +492,13 @@
 .rt-blocked {
   border-style: dashed;
 }
+.rt-shelved {
+  width: 19px;
+  height: 19px;
+  border-width: 3.5px;
+  border-style: dotted;
+  border-color: var(--muted-foreground);
+}
 .rt-capsule {
   display: grid;
   place-items: center;
