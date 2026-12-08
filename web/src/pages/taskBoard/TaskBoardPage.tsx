@@ -53,6 +53,7 @@ import { formatNumber, t } from "./taskBoardText";
 import { TaskBoardActivity } from "./TaskBoardActivity";
 import { useBoardFilters } from "./BoardFilterBar";
 import { SidePanel, useBoardSidePanel } from "./SidePanel";
+import { isLookupSummary } from "./taskBoardCardData";
 import { BoardLegend } from "./boardTags";
 import { useAttentionList, useUnifiedSchedule, type AttentionRowRecord } from "./taskAttentionApi";
 
@@ -121,7 +122,9 @@ function TaskBoardContent({
     return [...byId.values()];
   }, [liveTasks, sidePanelContextTasks]);
   const selected =
-    selectedTask && tasks.find((task) => taskIdentity(task) === taskIdentity(selectedTask));
+    selectedTask &&
+    (tasks.find((task) => taskIdentity(task) === taskIdentity(selectedTask)) ??
+      (isLookupSummary(selectedTask) ? selectedTask : undefined));
   const linkedIndex =
     sidePanel.item === null
       ? -1
@@ -565,7 +568,15 @@ function TaskBoardContent({
             sourceCache={tasksQuery.data?.sourceCaches?.[linkedTask["omnigent.ai:source"]]}
             tasks={sidePanelTasks}
             sessions={prompts.sessions}
-            onSelect={(task) => sidePanel.open(taskIdentity(task))}
+            onSelect={(task) => {
+              // A related task the board has not loaded joins the panel's context to open.
+              if (isLookupSummary(task))
+                setSidePanelContextTasks((context) => [
+                  ...context.filter((item) => taskIdentity(item) !== taskIdentity(task)),
+                  task,
+                ]);
+              sidePanel.open(taskIdentity(task));
+            }}
             onClose={sidePanel.close}
           />
         ) : tasksQuery.isPending ? (

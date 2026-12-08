@@ -33,6 +33,11 @@ export interface BoardTask {
   "omnigent.ai:resolution"?: string;
   "omnigent.ai:relatedTargets"?: Record<string, { source: string; uid: string }>;
   "omnigent.ai:unresolved"?: string[];
+  /** Item read only: progress and close time of each resolved relation. */
+  "omnigent.ai:relationStates"?: Record<string, { progress: string; closed?: string }>;
+  /** Reported checklist; on a closed task, the list as it stood at close. */
+  "omnigent.ai:checklist"?: { state: string; text: string }[];
+  "omnigent.ai:project"?: string;
   "omnigent.ai:closedSeen"?: string;
   "omnigent.ai:gone"?: string | boolean | { at: string };
   "omnigent.ai:waiting"?: { on: string; note?: string; since?: string };

@@ -1,9 +1,8 @@
 import { routeState } from "./taskBoardRouteModel";
-import { useState, type ReactNode } from "react";
+import { useMemo, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   XIcon,
-  ArrowUpRightIcon,
   HandIcon,
   ActivityIcon,
   CircleCheckIcon,
@@ -24,12 +23,11 @@ import {
   readBoardJson,
   safeSourceLink,
   taskIdentity,
-  taskProgress,
   type BoardTask,
 } from "./taskBoardData";
 import { sessionHostId, useBoardSessionDetails, type BoardSession } from "./taskBoardNative";
-import { taskLocalTime, taskRelations } from "./taskBoardRouteData";
-import { displayCost, sessionObservation, type TaskDisplay } from "./taskBoardDisplay";
+import { taskLocalTime } from "./taskBoardRouteData";
+import { displayCost, sessionObservation } from "./taskBoardDisplay";
 import {
   boardSessionRows,
   boardGroupColors,
@@ -42,10 +40,9 @@ import {
   activityAgentName,
   activityName,
   activityTaskName,
-  activityTaskKey,
   boardDuration,
 } from "./taskBoardPresentation";
-import { BoardIdentityMark, BoardAgentLogo } from "./BoardIdentityMark";
+import { BoardAgentLogo } from "./BoardIdentityMark";
 import { TaskSourceDetails } from "./TaskSourceDetails";
 import { TaskBoardFoldText } from "./TaskBoardFoldText";
 import {
@@ -58,6 +55,16 @@ import { boardExitProps } from "@/lib/boardFrame";
 import type { SystemStatusView } from "@/hooks/useSystemStatus";
 import { hostLabel, Tag } from "./boardTags";
 import { TaskAttentionBlocks } from "./TaskAttentionBlocks";
+import { TaskBoardFold } from "./TaskBoardFold";
+import {
+  TaskChecklistBlock,
+  TaskNextSteps,
+  TaskRelationsBlock,
+  TaskSessionsBlock,
+  TaskStateBlock,
+  type CardSession,
+} from "./TaskBoardCardBlocks";
+import { cardBadge, cardRelations } from "./taskBoardCardData";
 import "./taskBoardDetail.css";
 
 export const taskTitle = (task: BoardTask) => activityTaskName(task);
@@ -123,9 +130,6 @@ const toolDuration = (seconds: number) => {
         minutes: minutes ? ` ${t("detail.toolMinutes", { count: minutes })}` : "",
       });
 };
-const Mark = ({ id, label = id }: { id: string; label?: string }) => (
-  <BoardIdentityMark id={id} product={id} label={label} neutral size={18} />
-);
 
 export function TaskBoardDetail({
   task,
@@ -269,60 +273,9 @@ export function TaskBoardDetail({
   const end = Date.parse(asOf),
     span = Math.max(1, end - start);
   const id = taskIdentity(current);
-  type DetailRelation = Omit<NonNullable<TaskDisplay["relations"]>[number], "kind"> & {
-    kind: "parent" | "dependency" | "include" | "next";
-  };
-  const relationMap = new Map<string, DetailRelation>(
-    tasks.flatMap((item) =>
-      (item["omnigent.ai:sourceDisplay"]?.relations ?? []).map(
-        (edge) =>
-          [
-            JSON.stringify([
-              edge.from.source,
-              edge.from.uid,
-              edge.to.source,
-              edge.to.uid,
-              edge.kind,
-            ]),
-            edge,
-          ] as const,
-      ),
-    ),
-  );
-  for (const edge of taskRelations(tasks)) {
-    const from = { source: edge.from["omnigent.ai:source"], uid: edge.from.uid };
-    const to = edge.to
-      ? { source: edge.to["omnigent.ai:source"], uid: edge.to.uid }
-      : (edge.target ?? { source: edge.from["omnigent.ai:source"], uid: edge.uid });
-    const key = JSON.stringify([from, to, edge.kind]);
-    if (
-      ![...relationMap.values()].some(
-        (item) =>
-          JSON.stringify(item.from) === JSON.stringify(from) &&
-          JSON.stringify(item.to) === JSON.stringify(to) &&
-          item.kind === edge.kind,
-      )
-    )
-      relationMap.set(key, {
-        id: key,
-        from,
-        to,
-        kind: edge.kind,
-        origin: "observed",
-        provenance: t("detail.observedEdge"),
-      });
-  }
-  const relations = [...relationMap.values()].filter(
-    (e) =>
-      JSON.stringify([e.from.source, e.from.uid]) === id ||
-      JSON.stringify([e.to.source, e.to.uid]) === id,
-  );
-  const [page, setPage] = useState(0);
-  const currentPage = Math.min(page, Math.max(0, Math.ceil(relations.length / 4) - 1));
+  const relationSides = useMemo(() => cardRelations(current, tasks), [current, tasks]);
+  const hasParent = relationSides.up.kinds.some((kind) => kind.kind === "parent");
   const quote = display?.quotes?.filter((q) => q.text.length > 8) ?? [];
-  const others = inSidePanel
-    ? []
-    : linked.filter((session) => session.id !== selectedSessionId).slice(0, 3);
   const namedSessions = linked.map((session) => {
     const native = byId.get(session.id);
     const liveness = native && boardSessionLiveness(native, byId);
@@ -495,7 +448,67 @@ export function TaskBoardDetail({
       </div>
     </section>
   );
-  const footer = (quote.length > 0 || commits.length > 0 || others.length > 0) && (
+  const nowIso = new Date(Date.now()).toISOString();
+  const spansBySession = new Map<string, BoardTask[]>();
+  for (const item of tasks)
+    for (const work of item["omnigent.ai:workedBy"] ?? [])
+      if (taskIdentity(item) !== id)
+        spansBySession.set(work.session, [...(spansBySession.get(work.session) ?? []), item]);
+  const latestSpan = (sessionId: string) =>
+    current["omnigent.ai:workedBy"]
+      ?.filter((work) => work.session === sessionId)
+      .sort((a, b) => b.from.localeCompare(a.from))[0];
+  const alsoWorked = (sessionId: string) => [
+    ...new Map(
+      (spansBySession.get(sessionId) ?? []).map((item) => [taskIdentity(item), item]),
+    ).values(),
+  ];
+  const cardSessions: CardSession[] = namedSessions.map(({ session, native, host, available }) => {
+    const observation = sessionObservation(session, native ? nowIso : asOf);
+    const work = latestSpan(session.id);
+    return {
+      id: session.id,
+      title: session.title,
+      live: available && ["running", "waiting", "idle"].includes(observation.state),
+      from: work?.from ?? session.createdAt,
+      to: work?.to,
+      agent: activityAgentName(session.agentId),
+      host,
+      status: t(`sessions.state.${observation.state}`),
+      link: !!native,
+      cost: session.cost?.amount ?? undefined,
+      alsoWorked: alsoWorked(session.id),
+    };
+  });
+  // Sessions this board no longer lists still worked on the task: list them from their spans.
+  for (const work of current["omnigent.ai:workedBy"] ?? []) {
+    if (cardSessions.some((entry) => entry.id === work.session)) continue;
+    const latest = latestSpan(work.session) ?? work;
+    cardSessions.push({
+      id: work.session,
+      title: t("card.sessionUnlisted", { id: work.session.slice(0, 8) }),
+      live: false,
+      from: latest.from,
+      to: latest.to,
+      agent: work.agent ? activityAgentName(work.agent) : undefined,
+      host: work.host,
+      status: t(latest.to ? "card.sessionEnded" : "card.sessionUnknown"),
+      link: false,
+      alsoWorked: alsoWorked(work.session),
+    });
+  }
+  const liveSessions = cardSessions.filter((entry) => entry.live).length;
+  const stateBlock = <TaskStateBlock task={current} live={liveSessions} now={end} />;
+  const sessionsBlock = (
+    <TaskSessionsBlock taskId={id} sessions={cardSessions} onSelect={onSelect} />
+  );
+  const relationsBlock = (
+    <TaskRelationsBlock task={current} board={tasks} base={relationSides} onSelect={onSelect} />
+  );
+  const checklistBlock = current["omnigent.ai:source"] !== "native" && (
+    <TaskChecklistBlock task={current} />
+  );
+  const footer = (quote.length > 0 || commits.length > 0) && (
     <footer className="tb-dc-footer">
       {quote.length > 0 && (
         <section>
@@ -539,39 +552,15 @@ export function TaskBoardDetail({
           </ul>
         </section>
       )}
-      {others.length > 0 && (
-        <section>
-          <h5>{t("detail.linkedSessions")}</h5>
-          <ul className="tb-dc-sessions">
-            {others.map((s) => (
-              <li key={s.id}>
-                <Mark id={s.agentId} />
-                <span>{s.title}</span>
-                <small>
-                  {t(
-                    `sessions.state.${sessionObservation(s, byId.has(s.id) ? new Date(Date.now()).toISOString() : asOf).state}`,
-                  )}
-                </small>
-                {byId.has(s.id) && (
-                  <Link
-                    to={`/c/${encodeURIComponent(s.id)}`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    aria-label={t("sessions.open", { title: s.title })}
-                  >
-                    <ArrowUpRightIcon size={14} />
-                  </Link>
-                )}
-              </li>
-            ))}
-          </ul>
-        </section>
-      )}
     </footer>
   );
-  const actions = (sourceLink || taskActions(current["omnigent.ai:actions"]).length > 0) && (
+  // Continuing in a new session is a standard action on every card.
+  const actions = (
     <div className="tb-dc-actions">
-      <TaskBoardActions actions={taskActions(current["omnigent.ai:actions"])} />
+      <TaskBoardActions
+        actions={taskActions(current["omnigent.ai:actions"])}
+        fallbackPrompt={taskTitle(current)}
+      />
       {sourceLink && (
         <a href={sourceLink} target="_blank" rel="noopener noreferrer">
           {t("source.open")}
@@ -599,7 +588,7 @@ export function TaskBoardDetail({
         >
           {taskTitle(current)}
         </button>
-        {activityTaskKey(current) && <code>{activityTaskKey(current)}</code>}
+        {cardBadge(current) && <code>{cardBadge(current)}</code>}
         <span className="tb-dc-group">
           {display?.identity?.groupBadge && (
             <span
@@ -615,6 +604,7 @@ export function TaskBoardDetail({
           <XIcon size={15} />
         </button>
       </header>
+      {!inSidePanel && actions}
       {inSidePanel && (
         <>
           <div className="tb-session-tags tb-dc-tags">
@@ -733,147 +723,24 @@ export function TaskBoardDetail({
           {next && (
             <div className="tb-dc-next">
               <em>{t(inSidePanel ? "detail.nextStep" : "detail.next")}</em>
-              <p>
-                <TaskBoardFoldText key={next} value={next} />
-              </p>
+              <div>
+                <TaskNextSteps text={next} />
+              </div>
             </div>
           )}
           {!inSidePanel && facts}
         </div>
-        {((!inSidePanel && validIntervals.length > 0) || relations.length > 0) && (
+        {!inSidePanel && (
           <div className="tb-dc-side">
-            {!inSidePanel && timeline}
-            {relations.length > 0 && (
-              <section>
-                <h5>{t("detail.upstreamDownstream")}</h5>
-                {relations.slice(currentPage * 4, currentPage * 4 + 4).map((edge) => {
-                  const fromHere = JSON.stringify([edge.from.source, edge.from.uid]) === id;
-                  const ref = fromHere ? edge.to : edge.from;
-                  const target = tasks.find(
-                    (item) => taskIdentity(item) === JSON.stringify([ref.source, ref.uid]),
-                  );
-                  const kind =
-                    edge.kind === "parent"
-                      ? fromHere
-                        ? "childTask"
-                        : "parentTask"
-                      : edge.kind === "next"
-                        ? fromHere
-                          ? "successor"
-                          : "predecessor"
-                        : edge.kind === "include"
-                          ? fromHere
-                            ? "includes"
-                            : "includedBy"
-                          : fromHere
-                            ? "blocking"
-                            : "dependsOn";
-                  const targetState =
-                    target?.["omnigent.ai:sourceDisplay"]?.state ??
-                    (target && ["completed", "cancelled"].includes(taskProgress(target))
-                      ? "done"
-                      : "queued");
-                  const TargetIcon = detailStateIcons[targetState];
-                  return (
-                    <div className="tb-dc-relation" key={edge.id}>
-                      <em>{t(`relation.${kind}`)}</em>
-                      {target ? (
-                        <button type="button" onClick={() => onSelect(target)}>
-                          <TargetIcon size={12} />
-                          {activityTaskKey(target) && <b>{activityTaskKey(target)}</b>}
-                          {inSidePanel ? (
-                            <Tag kind="dim" text={taskTitle(target)} />
-                          ) : (
-                            <span>{taskTitle(target)}</span>
-                          )}
-                        </button>
-                      ) : (
-                        <span>{t("g6.untitledTask")}</span>
-                      )}
-                      {edge.kind === "parent" && edge.since ? (
-                        <small className="tb-dc-parent-since" title={edge.provenance}>
-                          {t("detail.attachedAt", { date: edge.since.slice(0, 10) })}
-                        </small>
-                      ) : (
-                        <small className={edge.origin} title={edge.provenance}>
-                          {t(edge.origin === "manual" ? "detail.manual" : "detail.observedEdge")}
-                          {edge.origin === "observed" && ` · ${edge.provenance}`}
-                        </small>
-                      )}
-                    </div>
-                  );
-                })}
-                {relations.length > 4 && (
-                  <div className="tb-dc-pages">
-                    <button
-                      type="button"
-                      disabled={currentPage === 0}
-                      onClick={() => setPage(currentPage - 1)}
-                    >
-                      {t("pager.previous")}
-                    </button>
-                    <span>
-                      {currentPage + 1}
-                      {"/"}
-                      {Math.ceil(relations.length / 4)}
-                    </span>
-                    <button
-                      type="button"
-                      disabled={(currentPage + 1) * 4 >= relations.length}
-                      onClick={() => setPage(currentPage + 1)}
-                    >
-                      {t("pager.next")}
-                    </button>
-                  </div>
-                )}
-              </section>
-            )}
+            {timeline}
+            {relationsBlock}
           </div>
         )}
       </div>
-      {inSidePanel && linked.length > 0 && (
-        <section className="tb-dc-linked">
-          <h4>{t("detail.sessionSection")}</h4>
-          <ul>
-            {namedSessions.map(({ session, native }) => {
-              const observation = sessionObservation(
-                session,
-                native ? new Date().toISOString() : asOf,
-              );
-              return (
-                <li key={session.id}>
-                  <div>
-                    {native ? (
-                      <Link {...boardExitProps()} to={boardSessionLink(session.id)}>
-                        {session.title}
-                      </Link>
-                    ) : (
-                      <span>{session.title}</span>
-                    )}
-                    <small>{t(`sessions.state.${observation.state}`)}</small>
-                  </div>
-                  <span>
-                    {observation.runningSeconds != null ? (
-                      boardDuration(observation.runningSeconds)
-                    ) : (
-                      <BoardDate value={session.createdAt} />
-                    )}
-                  </span>
-                  {session.cost?.amount != null && (
-                    <span>
-                      {"$"}
-                      {formatNumber(session.cost.amount, {
-                        minimumFractionDigits: 2,
-                        maximumFractionDigits: 2,
-                      })}
-                    </span>
-                  )}
-                </li>
-              );
-            })}
-          </ul>
-        </section>
-      )}
+      {stateBlock}
+      {inSidePanel && relationsBlock}
+      {sessionsBlock}
+      {checklistBlock}
       <TaskSourceDetails
         display={display}
         part={inSidePanel ? "files" : undefined}
@@ -881,20 +748,15 @@ export function TaskBoardDetail({
         openSessions={openSessions}
         hosts={hosts}
         aliases={hostAliases}
-        hasParent={relations.some((edge) => edge.kind === "parent")}
+        hasParent={hasParent}
       />
       {inSidePanel ? (
-        <details className="tb-dc-more">
-          <summary>{t("detail.more")}</summary>
+        <TaskBoardFold id={`more:${id}`} className="tb-dc-more" summary={t("detail.more")}>
           {facts}
           {timeline}
           {footer}
-          <TaskSourceDetails
-            display={display}
-            part="details"
-            hasParent={relations.some((edge) => edge.kind === "parent")}
-          />
-        </details>
+          <TaskSourceDetails display={display} part="details" hasParent={hasParent} />
+        </TaskBoardFold>
       ) : (
         <>
           <TaskAttentionBlocks
@@ -907,7 +769,6 @@ export function TaskBoardDetail({
             )}
           />
           {footer}
-          {actions}
         </>
       )}
       {query.isError && (
