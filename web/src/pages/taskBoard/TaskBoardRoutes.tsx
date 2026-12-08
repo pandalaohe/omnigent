@@ -31,6 +31,7 @@ import {
   CircleCheckIcon,
   CircleXIcon,
   CircleDotIcon,
+  ArchiveIcon,
   BanIcon,
   PackageCheckIcon,
   ActivityIcon,
@@ -237,6 +238,7 @@ function PhoneStation({ task }: { task: BoardTask }) {
       failed: CircleXIcon,
       ready: PackageCheckIcon,
       held: CircleDotIcon,
+      shelved: ArchiveIcon,
       queued: ClockIcon,
       blocked: BanIcon,
     }[state],
@@ -2179,6 +2181,7 @@ function RouteMap({
                                 "queued",
                                 "blocked",
                                 "held",
+                                "shelved",
                                 "done",
                                 "ready",
                               ].map((state) => {
