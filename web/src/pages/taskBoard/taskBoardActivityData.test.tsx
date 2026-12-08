@@ -9,9 +9,8 @@ import { TaskBoardSources } from "./TaskBoardSources";
 import type { SourceCache } from "./taskBoardSnapshotData";
 import { TaskBoardLog } from "./TaskBoardLog";
 import { TaskSourceDetails } from "./TaskSourceDetails";
-import { activityStamp } from "./TaskBoardActivityParts";
 import type { BoardTask } from "./taskBoardData";
-import { activityTaskName } from "./taskBoardPresentation";
+import { activityTaskName, boardMoment } from "./taskBoardPresentation";
 import { TaskBoardToday } from "./TaskBoardToday";
 import {
   eventMother,
@@ -178,8 +177,8 @@ it("retains rich work details inside a folded other event without treating its w
   expect(detail.textContent).toContain("Codex");
   expect(detail.textContent).toContain("workstation");
   expect(detail.textContent).toContain("1h");
-  expect(detail.textContent).toContain(activityStamp(Date.parse("2026-11-13T11:00:00Z")));
-  expect(detail.textContent).toContain(activityStamp(Date.parse("2026-11-13T12:00:00Z")));
+  expect(detail.textContent).toContain(boardMoment(Date.parse("2026-11-13T11:00:00Z")));
+  expect(detail.textContent).toContain(boardMoment(Date.parse("2026-11-13T12:00:00Z")));
   expect(detail.textContent).toContain("abcdef1");
   expect(detail.textContent).toContain("Preserve review details");
   expect(within(detail as HTMLElement).queryByText("From")).toBeNull();
@@ -232,7 +231,7 @@ it("retains canonical change values and actor alongside matching rich work detai
   expect(member.getByText(/Claude/)).toBeTruthy();
   expect(member.getByText(/Status changed/)).toBeTruthy();
   expect(member.getByText(/Codex.*workstation.*1h/)).toBeTruthy();
-  expect(member.getByText(activityStamp(Date.parse("2026-11-13T11:00:00Z")))).toBeTruthy();
+  expect(member.getByText(boardMoment(Date.parse("2026-11-13T11:00:00Z")))).toBeTruthy();
 });
 it.each([false, true])(
   "retains canonical events with rich events present=%s and deduplicates only matching event identities",

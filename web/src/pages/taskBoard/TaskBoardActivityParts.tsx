@@ -1,29 +1,9 @@
 import { Segmented } from "@/components/ui/segmented";
 import type { ReactNode } from "react";
 import { ChevronDown } from "lucide-react";
-import { t, formatDate, formatNumber } from "./taskBoardText";
+import { t, formatNumber } from "./taskBoardText";
 import { BoardPager } from "./TaskBoardRoutes";
 
-export const activityStamp = (at: number, timeOnly = false) => {
-  const now = Date.now(),
-    date = new Date(at),
-    day = (value: number) => {
-      const d = new Date(value);
-      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-    },
-    key = day(at);
-  const time = formatDate(date, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
-  if (timeOnly || key === day(now)) return time;
-  const prefix =
-    now - at > 300 * 86400000
-      ? key
-      : key === day(now - 86400000)
-        ? t("routes.yesterday")
-        : at > now && at - now < 2 * 86400000
-          ? t("routes.tomorrow")
-          : key.slice(5);
-  return prefix + " " + time;
-};
 export const activityDuration = (value: number) => {
   const seconds = Math.round(value);
   if (seconds === 0) return "0m";

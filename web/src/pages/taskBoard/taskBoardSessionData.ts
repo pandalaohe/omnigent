@@ -3,6 +3,7 @@ import { mergeDisplaySession, sessionObservation, type DisplaySession } from "./
 import { sessionHostId, sessionTree, type BoardSession } from "./taskBoardNative";
 import { DAY } from "./taskBoardRouteData";
 import type { SourceCache } from "./taskBoardSnapshotData";
+import { boardColors } from "./taskBoardVisual";
 
 /** The session stream and prompt snapshots own liveness and indexed approvals. */
 export function mergeBoardSessionDetail(list: BoardSession, detail?: BoardSession): BoardSession {
@@ -35,20 +36,6 @@ export function boardSessionLiveness(
     : "unknown";
 }
 
-const colors = [
-  "#ee352e",
-  "#0091c8",
-  "#00933c",
-  "#b933ad",
-  "#ff6319",
-  "#2f7fd4",
-  "#d4972a",
-  "#00a1a7",
-  "#7c5cdb",
-  "#df3c85",
-  "#6cbe45",
-  "#996633",
-];
 export interface SessionRow {
   session: DisplaySession;
   native?: BoardSession;
@@ -72,9 +59,9 @@ export function boardGroupColors(tasks: BoardTask[]): Map<string, string> {
     for (const letter of `${source}/${group}`) hash = (hash * 31 + letter.charCodeAt(0)) >>> 0;
     const taken = used.get(source) ?? new Set<string>();
     // Probe from the hashed slot, preserving distinct groups within a source.
-    let result = colors[hash % colors.length];
-    for (let offset = 0; offset < colors.length; offset++) {
-      const candidate = colors[(hash + offset) % colors.length];
+    let result = boardColors[hash % boardColors.length];
+    for (let offset = 0; offset < boardColors.length; offset++) {
+      const candidate = boardColors[(hash + offset) % boardColors.length];
       if (!taken.has(candidate)) {
         result = candidate;
         break;
