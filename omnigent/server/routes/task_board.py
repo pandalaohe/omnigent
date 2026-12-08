@@ -25,6 +25,7 @@ from omnigent.server.task_board.models import (
     utc_text,
     utc_timestamp,
 )
+from omnigent.server.task_board.overview import read_task_board_overview
 from omnigent.stores.task_board_store import HistoryQuery, ItemQuery, TaskBoardStore
 from omnigent.stores.usage_project_rollup_store import UsageProjectRollupStore
 
@@ -304,6 +305,51 @@ def create_task_board_router(
             after=_query_time(from_, "from"),
             before=_query_time(to, "to"),
         )
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @router.get("/overview")
+    async def read_overview(
+        request: Request,
+        project: str | None = Query(default=None, max_length=72),
+        now_limit: int = Query(default=50, ge=1, le=200),
+    ) -> JSONResponse:
+        project_owner = require_user(request, auth_provider)
+        owner = project_owner or RESERVED_USER_LOCAL
+        payload = await asyncio.to_thread(
+            read_task_board_overview,
+            store,
+            owner,
+            project=project,
+            now_limit=now_limit,
+        )
+        source_names: dict[str, str] = payload.pop("_sourceNames", {})
+        project_store = getattr(request.app.state, "project_store", None)
+        project_entries = payload.get("projects", [])
+        project_names: dict[str, str] = {}
+        needs_project_lookup = any(
+            (key := entry.get("key") or "") and not key.startswith("src:")
+            for entry in project_entries
+        )
+        if needs_project_lookup and project_store is not None:
+            listed = await asyncio.to_thread(
+                project_store.list, user_id=project_owner, include_archived=True
+            )
+            project_names = {proj.id: proj.name for proj in listed}
+            if owner == RESERVED_USER_LOCAL and project_owner is not None:
+                local_listed = await asyncio.to_thread(
+                    project_store.list, user_id=None, include_archived=True
+                )
+                for proj in local_listed:
+                    project_names.setdefault(proj.id, proj.name)
+        for entry in project_entries:
+            key = entry.get("key") or ""
+            if not key:
+                entry["name"] = None
+            elif key.startswith("src:"):
+                src_id = key.removeprefix("src:")
+                entry["name"] = source_names.get(src_id) or src_id
+            else:
+                entry["name"] = project_names.get(key, key)
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
     @router.get("/closed-counts")

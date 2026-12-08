@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
 import type { BoardTask } from "./taskBoardData";
-import { boardRouteState, routeActivityMoment, routeState } from "./taskBoardRouteModel";
+import {
+  boardRouteState,
+  isTaskScheduled,
+  isTaskStalled,
+  routeActivityMoment,
+  routeState,
+  taskPlannedMoment,
+} from "./taskBoardRouteModel";
 import snapshot from "./__fixtures__/boardStates20261208.json";
 
 const from = "2026-12-08T01:00:00Z";
@@ -129,5 +136,72 @@ describe("task state: explicit lifecycle, activity from every linked session", (
     expect(idle.every((task) => task.progress === "in-process" && !task.keywords?.shelved)).toBe(
       true,
     );
+  });
+
+  it("marks idle in-progress tasks as stalled after 72h without activity", () => {
+    const now = Date.parse("2026-12-09T12:00:00Z");
+    const recentIdle = open("idle-71h", {
+      updated: "2026-12-06T13:00:00Z", // 71h ago
+    });
+    const stalledTask = open("stalled-73h", {
+      updated: "2026-12-06T11:00:00Z", // 73h ago
+    });
+    const spanSaved = open("span-saved", {
+      updated: "2026-12-05T00:00:00Z",
+      "omnigent.ai:workedBy": [
+        { session: "s1", from: "2026-12-08T10:00:00Z", to: "2026-12-08T12:00:00Z" },
+      ],
+    });
+    const liveTask = open("live-old", {
+      updated: "2026-12-01T00:00:00Z",
+      "omnigent.ai:workedBy": [{ session: "s1", from: "2026-12-01T00:00:00Z" }],
+    });
+    const shelvedOld = open("shelved-old", {
+      updated: "2026-12-01T00:00:00Z",
+      keywords: { shelved: true },
+    });
+
+    expect(isTaskStalled(recentIdle, now)).toBe(false);
+    expect(boardRouteState(recentIdle, now)).toBe("idle");
+    expect(isTaskStalled(stalledTask, now)).toBe(true);
+    expect(boardRouteState(stalledTask, now)).toBe("stalled");
+    expect(isTaskStalled(spanSaved, now)).toBe(false);
+    expect(boardRouteState(spanSaved, now)).toBe("idle");
+    expect(isTaskStalled(liveTask, now)).toBe(false);
+    expect(boardRouteState(liveTask, now)).toBe("running");
+    expect(isTaskStalled(shelvedOld, now)).toBe(false);
+    expect(boardRouteState(shelvedOld, now)).toBe("shelved");
+  });
+
+  it("detects scheduled tasks from K3/native start and due in timeZone", () => {
+    const now = Date.parse("2026-12-09T12:00:00Z");
+    const shanghaiFuture = open("planned-sh", {
+      progress: "needs-action",
+      start: "2026-12-09T23:00:00",
+      timeZone: "Asia/Shanghai", // 15:00Z = +3h
+    });
+    const startedWithFutureDue = open("due-future", {
+      start: "2026-12-08T08:00:00",
+      due: "2026-12-09T18:00:00",
+      timeZone: "UTC",
+    });
+    const pastOnly = open("past-only", {
+      start: "2026-12-08T08:00:00",
+      due: "2026-12-09T10:00:00",
+      timeZone: "UTC",
+    });
+    const closedFuture = open("closed-future", {
+      progress: "completed",
+      due: "2026-12-10T10:00:00",
+      timeZone: "UTC",
+    });
+
+    expect(isTaskScheduled(shanghaiFuture, now)).toBe(true);
+    expect(taskPlannedMoment(shanghaiFuture, now)).toBe(Date.parse("2026-12-09T15:00:00Z"));
+    expect(isTaskScheduled(startedWithFutureDue, now)).toBe(true);
+    expect(taskPlannedMoment(startedWithFutureDue, now)).toBe(Date.parse("2026-12-09T18:00:00Z"));
+    expect(isTaskScheduled(pastOnly, now)).toBe(false);
+    expect(taskPlannedMoment(pastOnly, now)).toBeUndefined();
+    expect(isTaskScheduled(closedFuture, now)).toBe(false);
   });
 });

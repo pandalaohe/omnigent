@@ -11,6 +11,7 @@ import {
   boardViews,
   type BoardPreferenceChange,
   type BoardPreferences,
+  type BoardView,
 } from "./taskBoardPreferences";
 import type { TaskSource } from "./taskBoardData";
 import type { UsageAccountView } from "@/pages/usageBoard/usageBoardData";
@@ -208,7 +209,11 @@ export function TaskBoardDisplaySettings({
           <Row label={t("display.defaultView")} hint={t("display.nextOpen")}>
             <Segmented
               label={t("display.defaultView")}
-              value={preferences.defaultView}
+              value={
+                (boardViews as readonly string[]).includes(preferences.defaultView)
+                  ? (preferences.defaultView as BoardView)
+                  : "overview"
+              }
               onChange={(defaultView) => update({ defaultView })}
               options={boardViews.map((value) => ({ value, label: t(`view.${value}`) }))}
               className="flex-wrap"

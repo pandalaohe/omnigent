@@ -95,11 +95,60 @@ export interface MapGroup {
   tasks: BoardTask[];
 }
 
+export const STALLED_THRESHOLD_MS = 72 * HOUR;
+export const FUTURE_PLANNED_WINDOW_MS = 12 * HOUR;
+
+function safeTaskLocalTime(value: string, zone?: string): number {
+  try {
+    return taskLocalTime(value, zone);
+  } catch {
+    return Date.parse(value);
+  }
+}
+
+/** Earliest future start/due timestamp (in the task's timeZone) for an open non-shelved task. */
+export function taskPlannedMoment(task: BoardTask, now: number): number | undefined {
+  if (!isOpenTask(task) || task.keywords?.shelved) return undefined;
+  const candidates: number[] = [];
+  for (const raw of [task.start, task.due]) {
+    if (!raw) continue;
+    const moment = safeTaskLocalTime(raw, task.timeZone);
+    if (Number.isFinite(moment) && moment > now) candidates.push(moment);
+  }
+  return candidates.length ? Math.min(...candidates) : undefined;
+}
+
+/** Overlay marker: true when an open non-shelved task has a future start or due time. */
+export function isTaskScheduled(task: BoardTask, now: number): boolean {
+  return taskPlannedMoment(task, now) !== undefined;
+}
+
+/** In-progress with no live session and no activity for more than 72 hours. */
+export function isTaskStalled(task: BoardTask, now: number): boolean {
+  if (routeState(task) !== "held") return false;
+  const activity = routeActivityMoment(task);
+  return activity !== undefined && now - activity > STALLED_THRESHOLD_MS;
+}
+
+/** "Now" rule: live session, waiting on user, planned within 12h, or active within 24h. */
+export function isTaskNow(task: BoardTask, now: number): boolean {
+  if (!isOpenTask(task) || task.keywords?.shelved) return false;
+  const state = routeState(task);
+  if (state === "user" || state === "running") return true;
+  const planned = taskPlannedMoment(task, now);
+  if (planned !== undefined && planned <= now + FUTURE_PLANNED_WINDOW_MS) return true;
+  const activity = routeActivityMoment(task);
+  const updated = task.updated ? Date.parse(task.updated) : NaN;
+  const recent = Math.max(activity ?? -Infinity, Number.isFinite(updated) ? updated : -Infinity);
+  return Number.isFinite(recent) && now - recent <= DAY;
+}
+
 export const routeStates = [
   "waiting",
   "failed",
   "running",
   "idle",
+  "stalled",
   "blocked",
   "ready",
   "queued",
@@ -115,10 +164,12 @@ export const routeWindows = [
 ] as const;
 export const unassignedRouteValue = "-";
 
-export function boardRouteState(task: BoardTask): (typeof routeStates)[number] {
+export function boardRouteState(task: BoardTask, now?: number): (typeof routeStates)[number] {
   const state = routeState(task);
-  // In progress with nobody working is still in progress: idle, never shelved.
-  return state === "user" ? "waiting" : state === "held" ? "idle" : state;
+  // In progress with nobody working is still in progress: idle (or stalled after 72h), never shelved.
+  if (state === "user") return "waiting";
+  if (state === "held") return now !== undefined && isTaskStalled(task, now) ? "stalled" : "idle";
+  return state;
 }
 
 export function doneVisible(tasks: BoardTask[], now: number, doneDays: number, doneMin: number) {

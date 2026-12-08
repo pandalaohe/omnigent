@@ -1,0 +1,283 @@
+import { describe, expect, it } from "vitest";
+import type { BoardSchedule, BoardSession } from "./taskBoardNative";
+import {
+  buildNarrowTimelineModel,
+  buildWideTimelineModel,
+  formatTimelineHash,
+  mergeOverviewWithSessions,
+  parseTimelineHash,
+  type OverviewClosedItem,
+  type OverviewResponse,
+  type OverviewTaskItem,
+  type OverviewTimelineBucket,
+} from "./taskBoardOverviewData";
+
+const NOW = Date.parse("2026-12-09T12:00:00Z");
+
+function sampleOverview(): OverviewResponse {
+  const pastFrom = new Date(NOW - 24 * 3600_000).toISOString();
+  const futureTo = new Date(NOW + 12 * 3600_000).toISOString();
+  const makeBuckets = <T>(n: number, h: number): OverviewTimelineBucket<T>[] =>
+    Array.from({ length: n }, (_, index) => ({
+      index,
+      from: new Date(NOW - 24 * 3600_000 + index * h * 3600_000).toISOString(),
+      to: new Date(NOW - 24 * 3600_000 + (index + 1) * h * 3600_000).toISOString(),
+      count: 0,
+      items: [],
+    }));
+  const done6h = makeBuckets<OverviewClosedItem>(4, 6);
+  done6h[1].count = 2;
+  done6h[1].items = [
+    {
+      source: "src",
+      uid: "d1",
+      projectKey: "p1",
+      groupId: "g1",
+      key: "P-1",
+      title: "Done 1",
+      progress: "completed",
+      closedAt: new Date(NOW - 15 * 3600_000).toISOString(),
+    },
+  ];
+  done6h[3].count = 3;
+  const started6h = makeBuckets<OverviewTaskItem>(4, 6);
+  started6h[3].count = 1;
+
+  const done2h = makeBuckets<OverviewClosedItem>(12, 2);
+  done2h[4].count = 2;
+  done2h[10].count = 3;
+  const started3h = makeBuckets<OverviewTaskItem>(8, 3);
+  started3h[7].count = 1;
+
+  const future12hItems = Array.from({ length: 7 }, (_, i) => ({
+    source: "src",
+    uid: `f-${i}`,
+    projectKey: "p1",
+    groupId: "g1",
+    key: `F-${i}`,
+    title: `Future ${i}`,
+    progress: "needs-action" as const,
+    state: "todo" as const,
+    scheduled: true,
+    plannedAt: new Date(NOW + (i + 1) * 3600_000).toISOString(),
+    liveSessions: [],
+    workedSessions: [],
+  }));
+  const laterItems = Array.from({ length: 14 }, (_, i) => ({
+    source: "src",
+    uid: `l-${i}`,
+    projectKey: "p1",
+    groupId: "g1",
+    key: `L-${i}`,
+    title: `Later ${i}`,
+    progress: "needs-action" as const,
+    state: "todo" as const,
+    scheduled: true,
+    plannedAt: new Date(NOW + (24 + i) * 3600_000).toISOString(),
+    laterKind: "planned" as const,
+    liveSessions: [],
+    workedSessions: [],
+  }));
+
+  return {
+    asOf: new Date(NOW).toISOString(),
+    project: null,
+    tiles: {
+      done24: 5,
+      done24Projects: 2,
+      now: 4,
+      otherOpen: 9,
+      shelved: 2,
+      stalled: 2,
+      waitingTasks: 1,
+      runningTasks: 1,
+    },
+    waiting: {
+      decide: [
+        {
+          source: "src",
+          uid: "w1",
+          projectKey: "p1",
+          groupId: "g1",
+          key: "W-1",
+          title: "Pick strategy",
+          progress: "in-process",
+          state: "waiting",
+          scheduled: false,
+          plannedAt: null,
+          waitingNote: "Choose A or B",
+          at: new Date(NOW - 30 * 3600_000).toISOString(),
+          stale: true,
+          liveSessions: [],
+          workedSessions: ["sess-ended"],
+        },
+      ],
+      stalled: [
+        {
+          source: "src",
+          uid: "st-real",
+          projectKey: "p1",
+          groupId: "g1",
+          key: "S-1",
+          title: "Truly stalled",
+          progress: "in-process",
+          state: "stalled",
+          scheduled: false,
+          plannedAt: null,
+          at: new Date(NOW - 80 * 3600_000).toISOString(),
+          liveSessions: [],
+          workedSessions: ["sess-ended"],
+        },
+        {
+          source: "src",
+          uid: "st-live-session",
+          projectKey: "p1",
+          groupId: "g1",
+          key: "S-2",
+          title: "Actually has live session",
+          progress: "in-process",
+          state: "stalled",
+          scheduled: false,
+          plannedAt: null,
+          at: new Date(NOW - 80 * 3600_000).toISOString(),
+          liveSessions: [],
+          workedSessions: ["sess-running"],
+        },
+      ],
+    },
+    now: { total: 4, items: [] },
+    timeline: {
+      pastFrom,
+      now: new Date(NOW).toISOString(),
+      futureTo,
+      done24Total: 5,
+      started24Total: 1,
+      done6h,
+      done2h,
+      started6h,
+      started3h,
+      earlier: { count: 3, items: [] },
+      future12h: { count: future12hItems.length, items: future12hItems },
+      later: { count: laterItems.length, items: laterItems },
+      unplannedTodo: { count: 4, items: [] },
+      sourcesWithoutPlanned: [],
+    },
+    projects: [
+      {
+        key: "p1",
+        name: "Alpha",
+        now: 4,
+        wait: 1,
+        run: 1,
+        rest: 5,
+        open: 9,
+        shelved: 1,
+        done24: 5,
+        stalled: 2,
+      },
+      {
+        key: "p2",
+        name: "Quiet Project",
+        now: 0,
+        wait: 0,
+        run: 0,
+        rest: 4,
+        open: 4,
+        shelved: 1,
+        done24: 0,
+        stalled: 0,
+      },
+    ],
+  };
+}
+
+describe("overview timeline bucketing and session merge", () => {
+  it("caps narrow timeline segments to at most 4 nodes and wide timeline to 6 future / 12 later", () => {
+    const ov = sampleOverview();
+    const narrow = buildNarrowTimelineModel(ov.timeline, NOW);
+    expect(narrow.pastNodes).toHaveLength(2);
+    expect(narrow.pastNodes.length).toBeLessThanOrEqual(4);
+    expect(narrow.pastNodes[1]).toMatchObject({ doneCount: 3, startedCount: 1 });
+    expect(narrow.futureShown).toHaveLength(4);
+    expect(narrow.futureMore).toHaveLength(3);
+    expect(narrow.laterShown).toHaveLength(4);
+    expect(narrow.laterMoreCount).toBe(10);
+
+    const wide = buildWideTimelineModel(ov.timeline, NOW);
+    expect(wide.doneNodes).toHaveLength(2);
+    expect(wide.startedNodes).toHaveLength(1);
+    expect(wide.futureShown).toHaveLength(6);
+    expect(wide.futureMore).toHaveLength(1);
+    expect(wide.laterShown).toHaveLength(12);
+    expect(wide.laterMoreCount).toBe(2);
+  });
+
+  it("merges live sessions, splits waiting by kind, excludes stalled from wait count, and merges scheduled runs", () => {
+    const ov = sampleOverview();
+    const sessions: BoardSession[] = [
+      {
+        id: "sess-running",
+        title: "Working session",
+        status: "running",
+        updated_at: Math.floor(NOW / 1000) - 60,
+      },
+      {
+        id: "sess-card",
+        title: "Needs card answer",
+        status: "waiting",
+        pending_approval_ids: ["e1"],
+        pending_elicitations_count: 1,
+        pending_elicitations: [
+          {
+            type: "elicitation_request",
+            elicitation_id: "e1",
+            params: { message: "Approve deploy?" },
+          },
+        ],
+        updated_at: Math.floor(NOW / 1000) - 120,
+      },
+      {
+        id: "sess-reply",
+        title: "Needs reply",
+        status: "idle",
+        reply_state: "needs_reply",
+        last_message_preview: "Should I proceed?",
+        updated_at: Math.floor(NOW / 1000) - 180,
+      },
+    ];
+    const schedules: BoardSchedule[] = [
+      {
+        id: "sch-1",
+        name: "Nightly check",
+        state: "active",
+        next_run_at: new Date(NOW + 2 * 3600_000).toISOString(),
+      },
+    ];
+    const merged = mergeOverviewWithSessions(ov, sessions, schedules, NOW);
+    expect(merged.liveSessionCount).toBe(3);
+    expect(merged.runningSessionCount).toBe(1);
+    expect(merged.waitKinds.map((k) => [k.id, k.items.length, !!k.soft])).toEqual([
+      ["card", 1, false],
+      ["reply", 1, false],
+      ["decide", 1, false],
+      ["stall", 1, true], // st-live-session filtered out because sess-running is live!
+    ]);
+    expect(merged.waitCount).toBe(3);
+    expect(merged.stalledCount).toBe(1);
+    expect(merged.timeline.future12h.items.some((i) => i.uid === "schedule:sch-1")).toBe(true);
+    expect(merged.activeProjects.map((p) => p.key)).toEqual(["p1"]);
+    expect(merged.quietProjects.map((p) => p.key)).toEqual(["p2"]);
+  });
+
+  it("parses and formats #tab=tl hash with optional scope", () => {
+    expect(parseTimelineHash("#tab=tl")).toEqual({ active: true, scope: null });
+    expect(parseTimelineHash("#tab=tl&scope=project%3Aproj-1")).toEqual({
+      active: true,
+      scope: "proj-1",
+    });
+    expect(parseTimelineHash("#tab=overview")).toEqual({ active: false, scope: null });
+    expect(parseTimelineHash("")).toEqual({ active: false, scope: null });
+    expect(formatTimelineHash(null)).toBe("#tab=tl");
+    expect(formatTimelineHash("proj-1")).toBe("#tab=tl&scope=project%3Aproj-1");
+  });
+});
