@@ -4827,13 +4827,13 @@ async def test_windows_acp_spawn_hides_window_and_keeps_process_group(
     assert all(kwargs[name] == asyncio.subprocess.PIPE for name in ("stdin", "stdout", "stderr"))
 
 
-async def _spawned_argv(
-    monkeypatch: pytest.MonkeyPatch, executor: AcpExecutor, *, windows: bool = False
-) -> list[str]:
-    """Start *executor* against a fake spawn and return the argv it launched."""
+def _fake_spawn(
+    monkeypatch: pytest.MonkeyPatch, *, windows: bool = False, fail: bool = False
+) -> AsyncMock:
+    """Replace the ACP subprocess spawn; ``fail`` stops the turn right after it."""
     from types import SimpleNamespace
 
-    spawn = AsyncMock()
+    spawn = AsyncMock(side_effect=RuntimeError("spawn stopped") if fail else None)
     monkeypatch.setattr(
         acp_executor_module,
         "asyncio",
@@ -4841,6 +4841,8 @@ async def _spawned_argv(
             create_subprocess_exec=spawn,
             create_task=asyncio.create_task,
             subprocess=asyncio.subprocess,
+            timeout_at=asyncio.timeout_at,
+            get_running_loop=asyncio.get_running_loop,
         ),
     )
     monkeypatch.setattr(acp_executor_module, "IS_WINDOWS", windows, raising=False)
@@ -4851,9 +4853,25 @@ async def _spawned_argv(
             "resolve_windows_command_argv",
             lambda argv, **_: ([r"C:\tools\agy.exe", *argv[1:]], {}),
         )
+    return spawn
+
+
+async def _spawned_argv(
+    monkeypatch: pytest.MonkeyPatch,
+    executor: AcpExecutor,
+    model: str | None,
+    *,
+    windows: bool = False,
+) -> list[str]:
+    """Start *executor* for a turn picking *model* and return the argv it launched."""
+    spawn = _fake_spawn(monkeypatch, windows=windows)
     monkeypatch.setattr(executor, "_read_stdout", AsyncMock())
     monkeypatch.setattr(executor, "_read_stderr", AsyncMock())
-    await executor._start_process()
+    try:
+        await executor._start_process(requested_model=model)
+    finally:
+        executor._close_workspace_fd()
+        executor._cleanup_agy_runtime_temp_dir()
     return list(spawn.await_args.args)
 
 
@@ -4865,6 +4883,7 @@ async def _spawned_argv(
         ("gemini-4-neon", ["agy", "--model=gemini-4-neon", "acp", "--stdio"]),
         (None, ["agy", "acp", "--stdio"]),
         ("__default__", ["agy", "acp", "--stdio"]),
+        ("-x\x00", ["agy", "acp", "--stdio"]),
     ],
 )
 @pytest.mark.asyncio
@@ -4873,9 +4892,8 @@ async def test_agy_acp_launch_names_the_model_before_the_subcommand(
 ) -> None:
     """``agy acp`` rejects ``--model``; the global flag precedes the subcommand."""
     executor = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
-    executor._launch_model = model
 
-    assert await _spawned_argv(monkeypatch, executor) == expected
+    assert await _spawned_argv(monkeypatch, executor, model) == expected
 
 
 @pytest.mark.asyncio
@@ -4883,9 +4901,8 @@ async def test_windows_agy_acp_launch_keeps_the_model_through_argv_resolution(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     executor = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
-    executor._launch_model = "claude-opus-5-5"
 
-    assert await _spawned_argv(monkeypatch, executor, windows=True) == [
+    assert await _spawned_argv(monkeypatch, executor, "claude-opus-5-5", windows=True) == [
         r"C:\tools\agy.exe",
         "--model=claude-opus-5-5",
         "acp",
@@ -4898,42 +4915,47 @@ async def test_other_acp_agents_launch_without_a_model_flag(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     executor = AcpExecutor(AcpAgentConfig(command="example-agent --acp"), cwd=str(tmp_path))
-    executor._launch_model = "claude-opus-5-5"
 
-    assert await _spawned_argv(monkeypatch, executor) == ["example-agent", "--acp"]
+    assert await _spawned_argv(monkeypatch, executor, "claude-opus-5-5") == [
+        "example-agent",
+        "--acp",
+    ]
 
 
 @pytest.mark.parametrize(
-    ("default_model", "requested", "resume_id", "expected"),
+    ("default_model", "requested", "resume_id", "previous_model", "expected_model"),
     [
         # New session: the turn's pick, else the configured default.
-        ("gemini-4-neon", "claude-opus-5-5", None, "claude-opus-5-5"),
-        ("gemini-4-neon", None, None, "gemini-4-neon"),
-        ("", None, None, None),
+        ("gemini-4-neon", "claude-opus-5-5", None, None, "claude-opus-5-5"),
+        ("gemini-4-neon", None, None, None, "gemini-4-neon"),
+        ("", None, None, None, None),
         # Resume starts the process the same way.
-        ("gemini-4-neon", "claude-sonnet-5-5", "acp-session-1", "claude-sonnet-5-5"),
+        ("gemini-4-neon", "claude-sonnet-5-5", "acp-session-1", None, "claude-sonnet-5-5"),
+        # Respawn after exit: the turn's pick; a dead session's model never leaks in.
+        ("", "claude-opus-5-5", "acp-session-1", "gemini-4-neon", "claude-opus-5-5"),
+        ("", None, "acp-session-1", "claude-opus-5-5", None),
     ],
 )
 @pytest.mark.asyncio
 async def test_turn_spawn_launches_on_the_model_the_turn_selects(
+    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     default_model: str,
     requested: str | None,
     resume_id: str | None,
-    expected: str | None,
+    previous_model: str | None,
+    expected_model: str | None,
 ) -> None:
     executor = AcpExecutor(
         AcpAgentConfig(command="agy acp --stdio", default_model=default_model),
         cwd=str(tmp_path),
     )
-    seen: list[str | None] = []
-
-    async def start() -> None:
-        seen.append(executor._launch_model)
-        raise RuntimeError("stop after spawn")
-
-    executor._start_process = start  # type: ignore[method-assign]
+    if previous_model is not None:
+        executor._proc = Mock(returncode=1)
+        executor._initial_model = previous_model
+    spawn = _fake_spawn(monkeypatch, fail=True)
     extra = {"acp_session_id": resume_id} if resume_id else {}
+
     events = [
         event
         async for event in executor.run_turn(
@@ -4944,27 +4966,9 @@ async def test_turn_spawn_launches_on_the_model_the_turn_selects(
         )
     ]
 
-    assert seen == [expected]
+    flag = [f"--model={expected_model}"] if expected_model else []
+    assert list(spawn.await_args.args) == ["agy", *flag, "acp", "--stdio"]
     assert isinstance(events[-1], ExecutorError)
-
-
-@pytest.mark.asyncio
-async def test_respawn_after_exit_launches_on_the_turn_model(tmp_path: Path) -> None:
-    executor = AcpExecutor(AcpAgentConfig(command="agy acp --stdio"), cwd=str(tmp_path))
-    executor._proc = Mock(returncode=1)
-    seen: list[str | None] = []
-
-    async def start() -> None:
-        seen.append(executor._launch_model)
-        raise RuntimeError("stop after spawn")
-
-    executor._start_process = start  # type: ignore[method-assign]
-    async for _ in executor.run_turn(
-        [{"role": "user", "content": "hi"}], [], "", ExecutorConfig(model="claude-opus-5-5")
-    ):
-        pass
-
-    assert seen == ["claude-opus-5-5"]
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")

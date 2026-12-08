@@ -2657,9 +2657,6 @@ class AcpExecutor(Executor):
         self._argv: list[str] = split_command_argv(config.command, is_windows=IS_WINDOWS)
         if not self._argv:
             raise ValueError("AcpAgentConfig.command is empty")
-        # Model the next spawn starts on; Antigravity's launch argv names it so a
-        # wrapper in front of ``agy`` can account the launch to that model.
-        self._launch_model: str | None = None
         # Short per-instance TEMP/TMP dir created on Windows for Antigravity
         # to keep unpacked runtime archive paths under Windows' 260-char MAX_PATH.
         self._agy_runtime_temp_dir: Path | None = None
@@ -2811,21 +2808,23 @@ class AcpExecutor(Executor):
     # Low-level ACP transport
     # ------------------------------------------------------------------
 
-    async def _start_process(self) -> None:
+    async def _start_process(self, *, requested_model: str | None = None) -> None:
         attempt = self._context_source.begin_process()
         try:
-            await self._start_process_unobserved()
+            await self._start_process_unobserved(requested_model=requested_model)
         except BaseException:
             self._context_source.failed(attempt)
             raise
         finally:
             self._context_source.process_started()
 
-    async def _start_process_unobserved(self) -> None:
+    async def _start_process_unobserved(self, *, requested_model: str | None = None) -> None:
         """Start the configured ACP agent as an asyncio subprocess.
 
         The StreamReader limit is raised to 16 MiB so a large ``session/new``
         response or tool-output line can't hit the default 64 KiB per-line cap.
+
+        :param requested_model: The starting turn's model pick, or ``None``.
         """
         # Re-validate cwd before every spawn and respawn: the workspace may have
         # been deleted after __init__, and this error flows through
@@ -2857,7 +2856,8 @@ class AcpExecutor(Executor):
         self._model_options = []
         env = self._build_spawn_env()
         try:
-            launch_argv = self._launch_argv()
+            # After the session reset, so a previous session's model never leaks in.
+            launch_argv = self._launch_argv(self._model_override_target(requested_model))
             resolved_argv: list[str] | None = None if launch_argv == self._argv else launch_argv
             if IS_WINDOWS:
                 resolved_argv, shim_env = resolve_windows_command_argv(
@@ -3524,15 +3524,20 @@ class AcpExecutor(Executor):
     # ACP handshake
     # ------------------------------------------------------------------
 
-    def _launch_argv(self) -> list[str]:
-        """Return the spawn argv, naming the launch model for ``agy acp``.
+    def _launch_argv(self, model: str | None) -> list[str]:
+        """Return the spawn argv, naming *model* for ``agy acp``.
 
         ``agy acp`` rejects ``--model``; agy's global flag goes before the
         subcommand. agy keeps ACP sessions on their own default (the model is
         still selected over ACP), while a launcher in front of it can read it.
         """
-        model = self._launch_model
+        from omnigent.models.model_override import validate_model_override
+
         if not model or model == "__default__" or not self._is_agy_acp:
+            return list(self._argv)
+        try:
+            model = validate_model_override(model)
+        except ValueError:
             return list(self._argv)
         return [self._argv[0], f"--model={model}", *self._argv[1:]]
 
@@ -7931,12 +7936,9 @@ class AcpExecutor(Executor):
         self._capture_omnigent_session_id(config)
         try:
             if self._proc is None or self._proc.returncode is not None:
-                # The model this turn selects, computed before the spawn resets
-                # the session state the fallback default reads.
-                self._launch_model = self._model_override_target(
-                    config.model if config is not None else None
+                await self._start_process(
+                    requested_model=config.model if config is not None else None
                 )
-                await self._start_process()
             self._start_effort = config.extra.get("reasoning_effort") if config else None
             self._initialization_deadline = (
                 asyncio.get_running_loop().time() + self._config.init_timeout_s
