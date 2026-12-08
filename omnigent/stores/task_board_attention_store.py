@@ -366,7 +366,13 @@ class AttentionStore:
             if isinstance(parsed, ItemRef) and parsed.source_id in partial:
                 continue
             item = by_ref.get(ref)
-            group = item.get("omnigent.ai:group", {}).get("id") if item else None
+            group = None
+            if item:
+                raw_proj = item.get("omnigent.ai:project")
+                if isinstance(raw_proj, str) and raw_proj and not raw_proj.startswith("src:"):
+                    group = raw_proj
+                else:
+                    group = item.get("omnigent.ai:group", {}).get("id")
             conversation = lookup(parsed.session_id) if isinstance(parsed, SessionRef) else None
             if conversation is not None:
                 group = conversation.project_id

@@ -44,6 +44,30 @@ def utc_sort_key(value: str) -> str:
     return value.removesuffix("Z")
 
 
+def planned_timestamp(task: Mapping[str, Any]) -> float | None:
+    """Earliest UTC timestamp of a task's start and due local datetimes, or None."""
+    tz_name = task.get("timeZone")
+    tz: Any = UTC
+    if isinstance(tz_name, str) and tz_name:
+        try:
+            tz = ZoneInfo(tz_name)
+        except (ValueError, ZoneInfoNotFoundError):
+            tz = UTC
+    candidates: list[float] = []
+    for field_name in ("start", "due"):
+        raw = task.get(field_name)
+        if not isinstance(raw, str) or not raw:
+            continue
+        try:
+            parsed = datetime.fromisoformat(raw)
+        except ValueError:
+            continue
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=tz)
+        candidates.append(parsed.astimezone(UTC).timestamp())
+    return min(candidates) if candidates else None
+
+
 def _utc(value: str) -> str:
     utc_timestamp(value)
     return value
@@ -270,6 +294,7 @@ class _Group(_CalendarObject):
     source: URI | None = None
     complete: Literal["open", "all"] | None = Field(default=None, alias="omnigent.ai:complete")
     shadow: bool | None = Field(default=None, alias="omnigent.ai:shadow")
+    project: str | None = Field(default=None, max_length=128, alias="omnigent.ai:project")
 
 
 @dataclass(frozen=True)
@@ -327,6 +352,9 @@ def validate_native_task(value: dict[str, Any]) -> None:
         owner != "user" and not (owner.startswith("session:") and len(owner) > 8)
     ):
         raise ReportError("bad_value", "owner", "Expected user or a session reference")
+    project = value.get("omnigent.ai:project")
+    if project is not None and (not isinstance(project, str) or not 1 <= len(project) <= 64):
+        raise ReportError("bad_value", "project", "Expected a non-empty project id")
 
 
 def reject_reserved_source(source_id: str) -> None:
@@ -369,6 +397,7 @@ def parse_report(body: bytes, content_type: str, limits: TaskBoardLimits) -> Rep
             "unresolved",
             "relatedTargets",
             "relatedSessions",
+            "project",
         ):
             key = "omnigent.ai:" + read_only
             if key in task:

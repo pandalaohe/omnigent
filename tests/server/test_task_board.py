@@ -946,6 +946,7 @@ async def test_delete_source_is_owner_scoped_atomic_and_recreation_is_new(board_
             **task("replacement"),
             "progress": "needs-action",
             "omnigent.ai:source": "example",
+            "omnigent.ai:project": "src:example",
         }
     }
 
@@ -1004,6 +1005,7 @@ async def test_change_reader_converges_across_pages_and_concurrent_reports(board
             **entry,
             "progress": "needs-action",
             "omnigent.ai:source": "example",
+            "omnigent.ai:project": "src:example",
         }
         for entry in [*entries[:-20], task("new")]
     }

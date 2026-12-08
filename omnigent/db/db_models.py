@@ -3148,6 +3148,7 @@ class SqlTaskBoardSource(OmnigentBase):
     )
     source_display: Mapped[dict[str, Any] | None] = mapped_column(JSON)
     snapshot_state: Mapped[dict[str, Any] | None] = mapped_column(JSON)
+    project_id: Mapped[str | None] = mapped_column(_task_board_key(64), nullable=True)
 
 
 class SqlTaskBoardItem(OmnigentBase):
@@ -3161,16 +3162,86 @@ class SqlTaskBoardItem(OmnigentBase):
     body: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
     progress: Mapped[str] = mapped_column(String(16), nullable=False)
     group_id: Mapped[str] = mapped_column(_task_board_key(64), nullable=False, default="")
+    project_key: Mapped[str] = mapped_column(
+        _task_board_key(72), nullable=False, default="", server_default=""
+    )
     source_updated: Mapped[float] = mapped_column(Double, nullable=False)
     sequence: Mapped[int] = mapped_column(BigInteger, nullable=False)
     closed_at: Mapped[float | None] = mapped_column(Double)
     closed_seen_at: Mapped[float | None] = mapped_column(Double)
+    closed_key: Mapped[float | None] = mapped_column(Double)
+    planned_key: Mapped[float | None] = mapped_column(Double)
+    key_text: Mapped[str] = mapped_column(
+        _task_board_key(64), nullable=False, default="", server_default=""
+    )
     changed_at: Mapped[float] = mapped_column(Double, nullable=False)
     gone_at: Mapped[float | None] = mapped_column(Double)
     __table_args__ = (
         Index("ix_task_board_items_changed", "workspace_id", "owner_id", "changed_at"),
         Index("ix_task_board_items_closed", "workspace_id", "owner_id", "closed_at"),
+        Index(
+            "ix_task_board_items_project_group_closed",
+            "workspace_id",
+            "owner_id",
+            "project_key",
+            "group_id",
+            "closed_key",
+        ),
+        Index(
+            "ix_task_board_items_project_closed",
+            "workspace_id",
+            "owner_id",
+            "project_key",
+            "closed_key",
+        ),
+        Index(
+            "ix_task_board_items_source_group_closed",
+            "workspace_id",
+            "owner_id",
+            "source_id",
+            "group_id",
+            "closed_key",
+        ),
+        Index("ix_task_board_items_closed_key", "workspace_id", "owner_id", "closed_key"),
+        Index("ix_task_board_items_planned_key", "workspace_id", "owner_id", "planned_key"),
+        Index("ix_task_board_items_key_text", "workspace_id", "owner_id", "key_text"),
     )
+
+
+class SqlTaskBoardCloseHour(OmnigentBase):
+    """Hourly closed and opened counts per owner and project key."""
+
+    __tablename__ = "task_board_close_hours"
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
+    )
+    owner_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    project_key: Mapped[str] = mapped_column(_task_board_key(72), primary_key=True)
+    hour_utc: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    closed_n: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    opened_n: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    __table_args__ = (
+        Index(
+            "ix_task_board_close_hours_owner_hour",
+            "workspace_id",
+            "owner_id",
+            "hour_utc",
+            "project_key",
+        ),
+    )
+
+
+class SqlTaskBoardScopeCount(OmnigentBase):
+    """Open visible item counts per owner, project key, and series group."""
+
+    __tablename__ = "task_board_scope_counts"
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
+    )
+    owner_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    project_key: Mapped[str] = mapped_column(_task_board_key(72), primary_key=True)
+    group_id: Mapped[str] = mapped_column(_task_board_key(64), primary_key=True)
+    open_n: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
 
 
 class SqlTaskBoardHistory(OmnigentBase):

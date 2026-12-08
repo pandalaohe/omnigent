@@ -278,7 +278,7 @@
       ],
       "propertyNames": {
         "not": {
-          "pattern": "^omnigent\\.ai:(?:source|gone|closedSeen|unresolved|relatedTargets)$"
+          "pattern": "^omnigent\\.ai:(?:source|gone|closedSeen|unresolved|relatedTargets|project)$"
         }
       },
       "properties": {
@@ -483,6 +483,11 @@
             "all"
           ],
           "description": "Omnigent-defined completeness mode for the Group report."
+        },
+        "omnigent.ai:project": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Optional Omnigent project name resolved when the source has no assigned project."
         },
         "entries": {
           "type": "array",

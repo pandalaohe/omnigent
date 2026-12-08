@@ -1,13 +1,39 @@
 """The additive task schema rolls forward and back without touching existing tables."""
 
+from __future__ import annotations
+
 import importlib
+import json
+from datetime import UTC, datetime
 
 import sqlalchemy as sa
+from alembic import command
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
+from alembic.script import ScriptDirectory
 from sqlalchemy.orm import Session
 
+from omnigent.db.cockroachdb import _crdb_server_version, _prepare_crdb_schema_transaction
 from omnigent.db.db_models import SqlTaskBoardHistory, SqlTaskBoardItem, SqlTaskBoardSource
+from omnigent.db.utils import _build_alembic_config, get_or_create_engine
+
+_STORE_KEYS_REVISION = "a88c20261209"
+_STORE_KEYS_PARENT = "a87p20261208"
+
+
+def _alembic_command(uri: str, engine: sa.Engine, direction: str, revision: str) -> None:
+    """Run Alembic on one connection matching startup's CockroachDB handling."""
+    config = _build_alembic_config(uri)
+    crdb_version = _crdb_server_version(engine) if engine.dialect.name == "cockroachdb" else None
+    with engine.connect() as conn:
+        if crdb_version is not None:
+            _prepare_crdb_schema_transaction(conn, crdb_version)
+        config.attributes["connection"] = conn
+        if direction == "upgrade":
+            command.upgrade(config, revision)
+        else:
+            command.downgrade(config, revision)
+        conn.commit()
 
 
 def test_task_board_sqlite_migration_round_trip():
@@ -20,6 +46,9 @@ def test_task_board_sqlite_migration_round_trip():
     snapshots = importlib.import_module(
         "omnigent.db.migrations.versions.a66c20261112_task_source_snapshots"
     )
+    store_keys = importlib.import_module(
+        "omnigent.db.migrations.versions.a88c20261209_add_task_board_store_keys"
+    )
     engine = sa.create_engine("sqlite://")
     try:
         with engine.begin() as connection:
@@ -28,6 +57,7 @@ def test_task_board_sqlite_migration_round_trip():
                 migration.upgrade()
                 precision.upgrade()
                 snapshots.upgrade()
+                store_keys.upgrade()
                 connection.execute(
                     sa.text(
                         "INSERT INTO task_board_sources "
@@ -35,8 +65,10 @@ def test_task_board_sqlite_migration_round_trip():
                         "VALUES ('retained', 'example', 1, '[]', 'generation')"
                     )
                 )
+                store_keys.downgrade()
                 snapshots.downgrade()
                 snapshots.upgrade()
+                store_keys.upgrade()
                 assert (
                     connection.scalar(
                         sa.text(
@@ -96,6 +128,7 @@ def test_task_board_sqlite_migration_round_trip():
             }
         with engine.begin() as connection:
             with Operations.context(MigrationContext.configure(connection)):
+                store_keys.downgrade()
                 precision.downgrade()
                 migration.downgrade()
             assert set(sa.inspect(connection).get_table_names()) == {"existing_data"}
@@ -103,8 +136,443 @@ def test_task_board_sqlite_migration_round_trip():
                 migration.upgrade()
                 precision.upgrade()
                 snapshots.upgrade()
-            assert {"task_board_sources", "task_board_items", "task_board_history"} <= set(
-                sa.inspect(connection).get_table_names()
-            )
+                store_keys.upgrade()
+            assert {
+                "task_board_sources",
+                "task_board_items",
+                "task_board_history",
+                "task_board_close_hours",
+                "task_board_scope_counts",
+            } <= set(sa.inspect(connection).get_table_names())
     finally:
         engine.dispose()
+
+
+def test_task_board_store_keys_is_single_head() -> None:
+    """One Alembic head exists and chains a88c20261209 directly on a87p20261208."""
+    script = ScriptDirectory.from_config(_build_alembic_config("sqlite://"))
+    heads = script.get_heads()
+    assert len(heads) == 1, f"expected a single head, got {heads!r}"
+    lineage = {rev.revision for rev in script.iterate_revisions(heads[0], "base")}
+    assert _STORE_KEYS_REVISION in lineage
+    rev = script.get_revision(_STORE_KEYS_REVISION)
+    assert rev is not None
+    assert rev.down_revision == _STORE_KEYS_PARENT
+
+
+def test_task_board_store_keys_migration_upgrade_backfill_downgrade(db_uri: str) -> None:
+    """Upgrade creates keys/tables, backfills native + reported items, and downgrades cleanly."""
+    engine = get_or_create_engine(db_uri)
+    _alembic_command(db_uri, engine, "downgrade", _STORE_KEYS_PARENT)
+    owner = "mig-owner@example.test"
+    proj_native = "11111111111111111111111111111111"
+    created_open_ts = datetime(2026, 12, 8, 1, 15, 0, tzinfo=UTC).timestamp()
+    closed_ts = datetime(2026, 12, 8, 4, 45, 0, tzinfo=UTC).timestamp()
+    closed_seen_ts = datetime(2026, 12, 8, 5, 10, 0, tzinfo=UTC).timestamp()
+    planned_due_ts = datetime(2026, 12, 9, 10, 0, 0, tzinfo=UTC).timestamp()
+    planned_tz_ts = datetime(2026, 12, 9, 4, 0, 0, tzinfo=UTC).timestamp()  # 12:00 Asia/Shanghai
+
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                sa.text(
+                    "INSERT INTO task_board_sources "
+                    "(workspace_id, owner_id, source_id, created_at, issues, snapshot_state) "
+                    "VALUES "
+                    "(0, :owner, 'native', :t0, '[]', NULL), "
+                    "(0, :owner, 'example-eng', :t0, '[]', NULL), "
+                    "(0, :owner, 'shadow-src', :t0, '[]', :shadow_state)"
+                ),
+                {
+                    "owner": owner,
+                    "t0": created_open_ts,
+                    "shadow_state": json.dumps({"shadow": True}),
+                },
+            )
+            seed_items = [
+                # Native open with legacy group=project id and start/due in timeZone.
+                (
+                    0,
+                    owner,
+                    "native",
+                    "nat-open",
+                    json.dumps(
+                        {
+                            "@type": "Task",
+                            "uid": "nat-open",
+                            "updated": "2026-12-08T01:15:00Z",
+                            "created": "2026-12-08T01:15:00Z",
+                            "title": "Native open",
+                            "progress": "in-process",
+                            "start": "2026-12-09T12:00:00",
+                            "due": "2026-12-09T18:00:00",
+                            "timeZone": "Asia/Shanghai",
+                            "omnigent.ai:key": "NAT-1",
+                            "omnigent.ai:group": {"id": proj_native, "name": "Native Proj"},
+                        }
+                    ),
+                    "in-process",
+                    proj_native,
+                    created_open_ts,
+                    0,
+                    None,
+                    None,
+                    created_open_ts,
+                    None,
+                ),
+                # Native closed item with legacy group=project id.
+                (
+                    0,
+                    owner,
+                    "native",
+                    "nat-closed",
+                    json.dumps(
+                        {
+                            "@type": "Task",
+                            "uid": "nat-closed",
+                            "updated": "2026-12-08T04:45:00Z",
+                            "created": "2026-12-08T02:20:00Z",
+                            "title": "Native closed",
+                            "progress": "completed",
+                            "progressUpdated": "2026-12-08T04:45:00Z",
+                            "due": "2026-12-09T10:00:00",
+                            "omnigent.ai:group": {"id": proj_native, "name": "Native Proj"},
+                        }
+                    ),
+                    "completed",
+                    proj_native,
+                    closed_ts,
+                    1,
+                    closed_ts,
+                    closed_ts,
+                    closed_ts,
+                    None,
+                ),
+                # Reported open item with series group, key, and due.
+                (
+                    0,
+                    owner,
+                    "example-eng",
+                    "rep-open",
+                    json.dumps(
+                        {
+                            "@type": "Task",
+                            "uid": "rep-open",
+                            "updated": "2026-12-08T01:15:00Z",
+                            "created": "2026-12-08T01:15:00Z",
+                            "title": "Reported open",
+                            "progress": "needs-action",
+                            "due": "2026-12-09T10:00:00",
+                            "omnigent.ai:key": "ENG-10",
+                            "omnigent.ai:group": {"id": "series-a", "name": "Series A"},
+                        }
+                    ),
+                    "needs-action",
+                    "series-a",
+                    created_open_ts,
+                    0,
+                    None,
+                    None,
+                    created_open_ts,
+                    None,
+                ),
+                # Reported closed item without closed_at (falls back to closed_seen_at).
+                (
+                    0,
+                    owner,
+                    "example-eng",
+                    "rep-closed-seen",
+                    json.dumps(
+                        {
+                            "@type": "Task",
+                            "uid": "rep-closed-seen",
+                            "updated": "2026-12-08T05:10:00Z",
+                            "created": "2026-12-08T02:20:00Z",
+                            "title": "Reported closed seen",
+                            "progress": "completed",
+                            "omnigent.ai:key": "ENG-11",
+                            "omnigent.ai:group": {"id": "series-a", "name": "Series A"},
+                        }
+                    ),
+                    "completed",
+                    "series-a",
+                    closed_seen_ts,
+                    0,
+                    None,
+                    closed_seen_ts,
+                    closed_seen_ts,
+                    None,
+                ),
+                # Reported gone item: excluded from planned_key and counter tables.
+                (
+                    0,
+                    owner,
+                    "example-eng",
+                    "rep-gone",
+                    json.dumps(
+                        {
+                            "@type": "Task",
+                            "uid": "rep-gone",
+                            "updated": "2026-12-08T01:15:00Z",
+                            "created": "2026-12-08T01:15:00Z",
+                            "title": "Reported gone",
+                            "progress": "needs-action",
+                            "due": "2026-12-09T10:00:00",
+                        }
+                    ),
+                    "needs-action",
+                    "series-a",
+                    created_open_ts,
+                    0,
+                    None,
+                    None,
+                    created_open_ts,
+                    closed_ts,
+                ),
+                # Shadow source item: excluded from counters, still backfills project_key.
+                (
+                    0,
+                    owner,
+                    "shadow-src",
+                    "sh-1",
+                    json.dumps(
+                        {
+                            "@type": "Task",
+                            "uid": "sh-1",
+                            "updated": "2026-12-08T01:15:00Z",
+                            "created": "2026-12-08T01:15:00Z",
+                            "title": "Shadow item",
+                            "progress": "needs-action",
+                        }
+                    ),
+                    "needs-action",
+                    "",
+                    created_open_ts,
+                    0,
+                    None,
+                    None,
+                    created_open_ts,
+                    None,
+                ),
+            ]
+            # Add 520 extra reported items so PK-batched backfill crosses multiple batches.
+            for idx in range(520):
+                uid = f"batch-{idx:04d}"
+                seed_items.append(
+                    (
+                        0,
+                        owner,
+                        "example-eng",
+                        uid,
+                        json.dumps(
+                            {
+                                "@type": "Task",
+                                "uid": uid,
+                                "updated": "2026-12-08T01:15:00Z",
+                                "created": "2026-12-08T01:15:00Z",
+                                "title": f"Batch {idx}",
+                                "progress": "needs-action",
+                                "omnigent.ai:key": f"B-{idx}",
+                                "omnigent.ai:group": {"id": "series-b", "name": "Series B"},
+                            }
+                        ),
+                        "needs-action",
+                        "series-b",
+                        created_open_ts,
+                        0,
+                        None,
+                        None,
+                        created_open_ts,
+                        None,
+                    )
+                )
+            insert_sql = sa.text(
+                "INSERT INTO task_board_items "
+                "(workspace_id, owner_id, source_id, uid, body, progress, group_id, "
+                "source_updated, sequence, closed_at, closed_seen_at, changed_at, gone_at) "
+                "VALUES (:ws, :owner, :src, :uid, :body, :prog, :grp, "
+                ":upd, :seq, :cat, :csat, :chg, :gone)"
+            )
+            conn.execute(
+                insert_sql,
+                [
+                    {
+                        "ws": row[0],
+                        "owner": row[1],
+                        "src": row[2],
+                        "uid": row[3],
+                        "body": row[4],
+                        "prog": row[5],
+                        "grp": row[6],
+                        "upd": row[7],
+                        "seq": row[8],
+                        "cat": row[9],
+                        "csat": row[10],
+                        "chg": row[11],
+                        "gone": row[12],
+                    }
+                    for row in seed_items
+                ],
+            )
+
+        _alembic_command(db_uri, engine, "upgrade", "head")
+
+        inspector = sa.inspect(engine)
+        tables = set(inspector.get_table_names())
+        assert {"task_board_close_hours", "task_board_scope_counts"} <= tables
+        source_cols = {c["name"] for c in inspector.get_columns("task_board_sources")}
+        assert "project_id" in source_cols
+        item_cols = {c["name"] for c in inspector.get_columns("task_board_items")}
+        assert {"project_key", "closed_key", "planned_key", "key_text"} <= item_cols
+        item_indexes = {idx["name"] for idx in inspector.get_indexes("task_board_items")}
+        assert {
+            "ix_task_board_items_project_group_closed",
+            "ix_task_board_items_project_closed",
+            "ix_task_board_items_source_group_closed",
+            "ix_task_board_items_closed_key",
+            "ix_task_board_items_planned_key",
+            "ix_task_board_items_key_text",
+        } <= item_indexes
+        close_hour_indexes = {
+            idx["name"] for idx in inspector.get_indexes("task_board_close_hours")
+        }
+        assert "ix_task_board_close_hours_owner_hour" in close_hour_indexes
+
+        with engine.connect() as conn:
+            rows = {
+                (r[0], r[1]): {
+                    "project_key": r[2],
+                    "group_id": r[3],
+                    "closed_key": r[4],
+                    "planned_key": r[5],
+                    "key_text": r[6],
+                    "body": json.loads(r[7]) if isinstance(r[7], str) else r[7],
+                }
+                for r in conn.execute(
+                    sa.text(
+                        "SELECT source_id, uid, project_key, group_id, closed_key, "
+                        "planned_key, key_text, body FROM task_board_items WHERE owner_id = :owner"
+                    ),
+                    {"owner": owner},
+                )
+            }
+            # Every item has a resolved non-empty project_key.
+            assert all(item["project_key"] for item in rows.values())
+            # Native items kept their project and cleared group_id (series).
+            nat_open = rows[("native", "nat-open")]
+            assert nat_open["project_key"] == proj_native
+            assert nat_open["group_id"] == ""
+            assert nat_open["closed_key"] is None
+            assert nat_open["planned_key"] == planned_tz_ts
+            assert nat_open["key_text"] == "NAT-1"
+            assert nat_open["body"]["omnigent.ai:project"] == proj_native
+            assert "omnigent.ai:group" not in nat_open["body"]
+
+            nat_closed = rows[("native", "nat-closed")]
+            assert nat_closed["project_key"] == proj_native
+            assert nat_closed["group_id"] == ""
+            assert nat_closed["closed_key"] == closed_ts
+            assert nat_closed["planned_key"] is None
+            assert nat_closed["body"]["omnigent.ai:project"] == proj_native
+
+            rep_open = rows[("example-eng", "rep-open")]
+            assert rep_open["project_key"] == "src:example-eng"
+            assert rep_open["group_id"] == "series-a"
+            assert rep_open["closed_key"] is None
+            assert rep_open["planned_key"] == planned_due_ts
+            assert rep_open["key_text"] == "ENG-10"
+
+            rep_closed = rows[("example-eng", "rep-closed-seen")]
+            assert rep_closed["project_key"] == "src:example-eng"
+            assert rep_closed["closed_key"] == closed_seen_ts
+            assert rep_closed["planned_key"] is None
+            assert rep_closed["key_text"] == "ENG-11"
+
+            assert rows[("example-eng", "rep-gone")]["planned_key"] is None
+            assert rows[("shadow-src", "sh-1")]["project_key"] == "src:shadow-src"
+            assert rows[("example-eng", "batch-0519")]["project_key"] == "src:example-eng"
+            assert rows[("example-eng", "batch-0519")]["key_text"] == "B-519"
+
+            scope_counts = {
+                (r[0], r[1]): r[2]
+                for r in conn.execute(
+                    sa.text(
+                        "SELECT project_key, group_id, open_n FROM task_board_scope_counts "
+                        "WHERE owner_id = :owner"
+                    ),
+                    {"owner": owner},
+                )
+            }
+            assert scope_counts == {
+                (proj_native, ""): 1,
+                ("src:example-eng", "series-a"): 1,
+                ("src:example-eng", "series-b"): 520,
+            }
+
+            hour_01 = int(datetime(2026, 12, 8, 1, 0, 0, tzinfo=UTC).timestamp())
+            hour_02 = int(datetime(2026, 12, 8, 2, 0, 0, tzinfo=UTC).timestamp())
+            hour_04 = int(datetime(2026, 12, 8, 4, 0, 0, tzinfo=UTC).timestamp())
+            hour_05 = int(datetime(2026, 12, 8, 5, 0, 0, tzinfo=UTC).timestamp())
+            close_hours = {
+                (r[0], int(r[1])): (int(r[2]), int(r[3]))
+                for r in conn.execute(
+                    sa.text(
+                        "SELECT project_key, hour_utc, closed_n, opened_n "
+                        "FROM task_board_close_hours WHERE owner_id = :owner"
+                    ),
+                    {"owner": owner},
+                )
+            }
+            assert close_hours == {
+                (proj_native, hour_01): (0, 1),
+                (proj_native, hour_02): (0, 1),
+                (proj_native, hour_04): (1, 0),
+                ("src:example-eng", hour_01): (0, 521),
+                ("src:example-eng", hour_02): (0, 1),
+                ("src:example-eng", hour_05): (1, 0),
+            }
+
+        # Downgrade restores native group_id / body and drops the new schema cleanly.
+        _alembic_command(db_uri, engine, "downgrade", _STORE_KEYS_PARENT)
+        down_inspector = sa.inspect(engine)
+        assert "task_board_close_hours" not in down_inspector.get_table_names()
+        assert "task_board_scope_counts" not in down_inspector.get_table_names()
+        assert "project_id" not in {
+            c["name"] for c in down_inspector.get_columns("task_board_sources")
+        }
+        assert not (
+            {"project_key", "closed_key", "planned_key", "key_text"}
+            & {c["name"] for c in down_inspector.get_columns("task_board_items")}
+        )
+        with engine.connect() as conn:
+            restored = conn.execute(
+                sa.text(
+                    "SELECT group_id, body FROM task_board_items "
+                    "WHERE owner_id = :owner AND source_id = 'native' AND uid = 'nat-open'"
+                ),
+                {"owner": owner},
+            ).one()
+            assert restored[0] == proj_native
+            restored_body = (
+                json.loads(restored[1]) if isinstance(restored[1], str) else restored[1]
+            )
+            assert restored_body["omnigent.ai:group"]["id"] == proj_native
+            assert "omnigent.ai:project" not in restored_body
+    finally:
+        with engine.begin() as conn:
+            conn.execute(
+                sa.text("DELETE FROM task_board_items WHERE owner_id = :owner"), {"owner": owner}
+            )
+            conn.execute(
+                sa.text("DELETE FROM task_board_sources WHERE owner_id = :owner"), {"owner": owner}
+            )
+        _alembic_command(db_uri, engine, "upgrade", "head")
+        with engine.begin() as conn:
+            conn.execute(
+                sa.text("DELETE FROM task_board_close_hours WHERE owner_id = :owner"),
+                {"owner": owner},
+            )
+            conn.execute(
+                sa.text("DELETE FROM task_board_scope_counts WHERE owner_id = :owner"),
+                {"owner": owner},
+            )

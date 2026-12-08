@@ -183,6 +183,7 @@ def apply_snapshot(
     apply_delta: Callable[[Report], WriteOutcome],
     *,
     timestamp: float | None = None,
+    remove_items: Callable[[list[SqlTaskBoardItem], float], None] | None = None,
 ) -> WriteOutcome:
     group = report.group or {}
     display = group.get("omnigent.ai:sourceDisplay", {})
@@ -289,7 +290,15 @@ def apply_snapshot(
                 "bad_value", "omnigent.ai:sourceDisplay", "Only begin supplies metadata"
             )
         if operation == "append":
-            outcome = _append(session, source, report, header, state, apply_delta)
+            outcome = _append(
+                session,
+                source,
+                report,
+                header,
+                state,
+                apply_delta,
+                remove_items=remove_items,
+            )
         else:
             outcome = _publish(session, source, report, state)
         state = _apply_shadow(state, group)
@@ -313,6 +322,8 @@ def _append(
     header: dict[str, Any],
     state: dict[str, Any],
     apply_delta: Callable[[Report], WriteOutcome],
+    *,
+    remove_items: Callable[[list[SqlTaskBoardItem], float], None] | None = None,
 ) -> SnapshotOutcome:
     index = header.get("chunkIndex")
     if type(index) is not int or not 0 <= index < header["chunkCount"]:
@@ -341,8 +352,14 @@ def _append(
     if any(uid not in rows for uid in removals):
         conflict("snapshot_conflict", "snapshot.removedUids")
     result = apply_delta(Report(report.tasks))
-    for uid in removals:
-        rows[uid].gone_at = rows[uid].changed_at = utc_timestamp(state["manifest"]["asOf"])
+    as_of = utc_timestamp(state["manifest"]["asOf"])
+    if removals:
+        if remove_items is not None:
+            remove_items([rows[uid] for uid in removals], as_of)
+        else:
+            for uid in removals:
+                rows[uid].gone_at = rows[uid].changed_at = as_of
+                rows[uid].planned_key = None
     state["uids"] = [*state["uids"], *uids]
     return SnapshotOutcome(**asdict(result), snapshot={})
 
