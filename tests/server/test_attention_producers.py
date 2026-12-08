@@ -2672,8 +2672,12 @@ def test_source_report_evaluates_only_changed_items_bounded(
         "board_reads": 0,
         "hub_reads": 0,
         "reminder_reads": 0,
+        "conv_reads": 0,
+        "project_reads": 0,
     }
     orig_read_committed = board.read_committed
+    orig_get_conv = conv_store.get_conversation
+    orig_get_proj = proj_store.get
 
     class _CountingMaker:
         def __init__(self, inner: Any, key: str) -> None:
@@ -2691,10 +2695,20 @@ def test_source_report_evaluates_only_changed_items_bounded(
         counts["read_committed"] += 1
         return orig_read_committed(*args, **kwargs)
 
+    def _counted_get_conv(*args: Any, **kwargs: Any) -> Any:
+        counts["conv_reads"] += 1
+        return orig_get_conv(*args, **kwargs)
+
+    def _counted_get_proj(*args: Any, **kwargs: Any) -> Any:
+        counts["project_reads"] += 1
+        return orig_get_proj(*args, **kwargs)
+
     monkeypatch.setattr(board, "read_committed", _counted_read_committed)
     monkeypatch.setattr(board, "_reads", _CountingMaker(board._reads, "board_reads"))
     monkeypatch.setattr(hub, "_reads", _CountingMaker(hub._reads, "hub_reads"))
     monkeypatch.setattr(reminders, "_reads", _CountingMaker(reminders._reads, "reminder_reads"))
+    monkeypatch.setattr(conv_store, "get_conversation", _counted_get_conv)
+    monkeypatch.setattr(proj_store, "get", _counted_get_proj)
 
     client = TestClient(app)
     started = time.perf_counter()
@@ -2728,7 +2742,13 @@ def test_source_report_evaluates_only_changed_items_bounded(
         assert evaluator.wait_idle(timeout=5.0)
     elapsed = time.perf_counter() - started
 
-    total_reads = counts["board_reads"] + counts["hub_reads"] + counts["reminder_reads"]
+    total_reads = (
+        counts["board_reads"]
+        + counts["hub_reads"]
+        + counts["reminder_reads"]
+        + counts["conv_reads"]
+        + counts["project_reads"]
+    )
     assert counts["read_committed"] == 0, f"unexpected read_committed calls: {counts}"
     assert total_reads <= 15, f"unbounded read sessions: {counts} ({elapsed:.3f}s)"
     assert elapsed < 1.0, f"report evaluation too slow: {elapsed:.3f}s ({counts})"
@@ -2768,6 +2788,8 @@ def test_source_report_evaluates_only_changed_items_bounded(
         "board_reads": 0,
         "hub_reads": 0,
         "reminder_reads": 0,
+        "conv_reads": 0,
+        "project_reads": 0,
     }
 
     # Full-source report with 1999 unchanged + 1 newly completed item still touches only 1 item.
@@ -2802,9 +2824,14 @@ def test_source_report_evaluates_only_changed_items_bounded(
         assert evaluator.wait_idle(timeout=5.0)
     elapsed_full = time.perf_counter() - started_full
     assert counts["read_committed"] == 0, f"unexpected read_committed on full report: {counts}"
-    assert counts["board_reads"] + counts["hub_reads"] + counts["reminder_reads"] <= 15, (
-        f"unbounded read sessions on full report: {counts}"
-    )
+    assert (
+        counts["board_reads"]
+        + counts["hub_reads"]
+        + counts["reminder_reads"]
+        + counts["conv_reads"]
+        + counts["project_reads"]
+        <= 15
+    ), f"unbounded read sessions on full report: {counts}"
     assert elapsed_full < 1.0
     second_du = [
         d
@@ -3100,3 +3127,308 @@ def test_source_report_snapshot_and_coalesced_background_job(
     }
     assert burst_du == {"burst-src/b-2"}
     evaluator.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_r1_review_snapshot_retry_worker_handoff_locked_timestamp_and_tick_revalidation(
+    db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify R1 fixes: begin/publish retries, locked write ts, worker drain, tick checks."""
+    from omnigent.server.attention.stall import (
+        _completed_unticked_refs,
+        evaluate_stalls_and_done_unticked_tick,
+    )
+    from omnigent.stores.task_board_snapshots import digest
+
+    app = _build_app(db_uri, tmp_path)
+    conv_store: SqlAlchemyConversationStore = app.state.conversation_store
+    proj_store: SqlAlchemyProjectStore = app.state.project_store
+    board: TaskBoardStore = app.state.task_board_store
+    att = AttentionStore("", board=board)
+    hub: AttentionHub = app.state.attention_hub
+    evaluator = app.state.task_board_report_evaluator
+
+    _seed_host(db_uri, _HOST_A, "host-a")
+    proj = proj_store.create(
+        name="ReviewBoard",
+        project_id="cccc0000000000000000000000000062",
+        user_id=None,
+        config={
+            "orchestration": {
+                "attention": {
+                    "done_unticked_nudge": True,
+                    "stall_after_minutes": 60,
+                    "max_nudges": 2,
+                }
+            }
+        },
+    )
+    sid = "88888888888888888888888888888862"
+    _make_conv(conv_store, sid, host_id=_HOST_A, project_id=proj.id)
+    conv_store.set_session_live_status(sid, "idle")
+
+    # 1. PUT leaves timestamp assignment inside store.write (no pre-lock now arg).
+    write_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    orig_write = board.write
+
+    def _spy_write(*args: Any, **kwargs: Any) -> Any:
+        write_calls.append((args, kwargs))
+        return orig_write(*args, **kwargs)
+
+    monkeypatch.setattr(board, "write", _spy_write)
+
+    def _snap_body(
+        tasks: list[dict[str, Any]],
+        *,
+        snap_id: str,
+        base_id: str | None,
+        seq: int,
+        stamp: str,
+        op: str,
+        entries: list[dict[str, Any]] | None = None,
+        source_gen: str | None = None,
+        chunk_index: int | None = None,
+    ) -> dict[str, Any]:
+        meta: dict[str, Any] = {
+            "@type": "Group",
+            "uid": "r1-feed",
+            "updated": stamp,
+            "sequence": seq,
+            "omnigent.ai:sourceDisplay": {"version": 1, "asOf": stamp, "timeZone": "UTC"},
+        }
+        doc = {
+            "group": meta,
+            "tasks": sorted(tasks, key=lambda item: item["uid"]),
+            "removedUids": [],
+        }
+        header: dict[str, Any] = {
+            "id": snap_id,
+            "baseId": base_id,
+            "chunkCount": 1,
+            "expectedTaskCount": len(tasks),
+            "contentHash": digest(doc),
+            "coverageFrom": "2026-06-01",
+            "coverageTo": "2026-06-30",
+            "operation": op,
+        }
+        if source_gen is not None:
+            header["sourceGeneration"] = source_gen
+        if chunk_index is not None:
+            header["chunkIndex"] = chunk_index
+        return {
+            **meta,
+            "entries": list(entries or []),
+            "omnigent.ai:sourceDisplay": {
+                **meta["omnigent.ai:sourceDisplay"],
+                "snapshot": header,
+            },
+        }
+
+    # 2. begin -> append -> retry begin -> publish must NOT drop staged delta; retry publish is 0.
+    task_v1 = {
+        "@type": "Task",
+        "uid": "r1-1",
+        "title": "Retry begin task",
+        "progress": "completed",
+        "updated": "2026-06-10T09:00:00Z",
+        "omnigent.ai:group": {"id": proj.id, "name": proj.name},
+        "omnigent.ai:workedBy": [{"session": f"session:{sid}", "from": "2026-06-10T09:00:00Z"}],
+    }
+    att.checklist_add(RESERVED_USER_LOCAL, "user:local", "r1-snap/r1-1", "verify")
+    client = TestClient(app)
+    begin_payload = _snap_body(
+        [task_v1], snap_id="rs1", base_id=None, seq=1, stamp="2026-06-10T09:00:00Z", op="begin"
+    )
+    b_resp = client.put("/v1/me/tasks/sources/r1-snap", json=begin_payload)
+    assert b_resp.status_code == 200
+    assert len(write_calls[-1][0]) == 3 and "now" not in write_calls[-1][1]
+    gen = b_resp.json()["snapshot"]["sourceGeneration"]
+    assert (
+        client.put(
+            "/v1/me/tasks/sources/r1-snap",
+            json=_snap_body(
+                [task_v1],
+                snap_id="rs1",
+                base_id=None,
+                seq=1,
+                stamp="2026-06-10T09:00:00Z",
+                op="append",
+                entries=[task_v1],
+                source_gen=gen,
+                chunk_index=0,
+            ),
+        ).status_code
+        == 200
+    )
+    # Replay begin after append: staged delta must survive.
+    assert client.put("/v1/me/tasks/sources/r1-snap", json=begin_payload).status_code == 200
+    pub_payload = _snap_body(
+        [task_v1],
+        snap_id="rs1",
+        base_id=None,
+        seq=1,
+        stamp="2026-06-10T09:00:00Z",
+        op="publish",
+        source_gen=gen,
+    )
+    assert client.put("/v1/me/tasks/sources/r1-snap", json=pub_payload).status_code == 200
+    assert evaluator.wait_idle(timeout=5.0)
+    du = [
+        d
+        for d in hub.list_deliveries(RESERVED_USER_LOCAL, target=f"session:{sid}")
+        if d.kind == "done_unticked" and d.ref == "r1-snap/r1-1"
+    ]
+    assert len(du) == 1
+
+    # Publish replay schedules zero additional work.
+    eval_calls = 0
+    orig_eval = evaluator._evaluate_batch
+
+    def _count_eval(batch: Any, **kwargs: Any) -> None:
+        nonlocal eval_calls
+        eval_calls += 1
+        orig_eval(batch, **kwargs)
+
+    monkeypatch.setattr(evaluator, "_evaluate_batch", _count_eval)
+    assert client.put("/v1/me/tasks/sources/r1-snap", json=pub_payload).status_code == 200
+    assert evaluator.wait_idle(timeout=5.0)
+    assert eval_calls == 0
+
+    # Already-nudged item is excluded in SQL by _completed_unticked_refs.
+    assert _completed_unticked_refs(board, RESERVED_USER_LOCAL) == []
+
+    # 3. Transient failure retries once and succeeds; shutdown(wait=True) drains accepted work.
+    att.checklist_add(RESERVED_USER_LOCAL, "user:local", "r1-retry/rt-1", "verify retry")
+    attempts = 0
+
+    def _flaky_eval(batch: Any, **kwargs: Any) -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RuntimeError("transient db error")
+        orig_eval(batch, **kwargs)
+
+    monkeypatch.setattr(evaluator, "_evaluate_batch", _flaky_eval)
+    assert (
+        client.put(
+            "/v1/me/tasks/sources/r1-retry",
+            json={
+                "@type": "Group",
+                "uid": "rt-g",
+                "updated": "2026-06-10T09:10:00Z",
+                "entries": [
+                    {
+                        "@type": "Task",
+                        "uid": "rt-1",
+                        "title": "Retry task",
+                        "progress": "completed",
+                        "updated": "2026-06-10T09:10:00Z",
+                        "omnigent.ai:group": {"id": proj.id, "name": proj.name},
+                        "omnigent.ai:workedBy": [
+                            {"session": f"session:{sid}", "from": "2026-06-10T09:00:00Z"}
+                        ],
+                    }
+                ],
+            },
+        ).status_code
+        == 200
+    )
+    evaluator.shutdown(wait=True)
+    assert attempts == 2
+    rt_du = [
+        d
+        for d in hub.list_deliveries(RESERVED_USER_LOCAL, target=f"session:{sid}")
+        if d.kind == "done_unticked" and d.ref == "r1-retry/rt-1"
+    ]
+    assert len(rt_du) == 1
+
+    # 4. 60s tick caches session lookups across many open items AND revalidates items closed
+    # during await owned_hosts so they are not nudged.
+    monkeypatch.setattr(board, "write", orig_write)
+    open_entries = [
+        {
+            "@type": "Task",
+            "uid": f"open-{idx:02d}",
+            "title": f"Open {idx}",
+            "progress": "in-process",
+            "updated": "2026-06-10T09:00:00Z",
+            "omnigent.ai:group": {"id": proj.id, "name": proj.name},
+            "omnigent.ai:owner": f"session:{sid}",
+        }
+        for idx in range(20)
+    ]
+    board.write(
+        RESERVED_USER_LOCAL,
+        "tick-src",
+        parse_report(
+            json.dumps(
+                {
+                    "@type": "Group",
+                    "uid": "tick-g",
+                    "updated": "2026-06-10T09:00:00Z",
+                    "entries": open_entries,
+                }
+            ).encode(),
+            "application/json",
+            board.limits,
+        ),
+    )
+
+    conv_lookups = 0
+    orig_get_conv = conv_store.get_conversation
+
+    def _counted_conv(session_id: str) -> Any:
+        nonlocal conv_lookups
+        conv_lookups += 1
+        return orig_get_conv(session_id)
+
+    monkeypatch.setattr(conv_store, "get_conversation", _counted_conv)
+
+    async def _owned_hosts_closing_item(keys: Any) -> Any:
+        # Close open-00 while host ownership is being resolved.
+        board.write(
+            RESERVED_USER_LOCAL,
+            "tick-src",
+            parse_report(
+                json.dumps(
+                    {
+                        "@type": "Group",
+                        "uid": "tick-g",
+                        "updated": "2026-06-10T09:05:00Z",
+                        "entries": [
+                            {
+                                **open_entries[0],
+                                "progress": "completed",
+                                "updated": "2026-06-10T09:05:00Z",
+                            }
+                        ],
+                    }
+                ).encode(),
+                "application/json",
+                board.limits,
+            ),
+        )
+        return set(keys)
+
+    tick_stats = await evaluate_stalls_and_done_unticked_tick(
+        hub=hub,
+        task_board_store=board,
+        project_store=proj_store,
+        conversation_store=conv_store,
+        permission_store=None,
+        user_preferences_store=None,
+        owned_hosts=_owned_hosts_closing_item,
+        target_host_key=lambda ws, target: f"{ws}:{_HOST_A}",
+        now=time.time() + 7200,
+    )
+    # Only the 19 still-open items should be nudged; open-00 closed during owned_hosts.
+    assert tick_stats["stalls_enqueued"] == 19
+    stall_refs = {
+        d.ref
+        for d in hub.list_deliveries(RESERVED_USER_LOCAL, target=f"session:{sid}")
+        if d.kind == "stall" and d.ref and d.ref.startswith("tick-src/")
+    }
+    assert "tick-src/open-00" not in stall_refs
+    assert len(stall_refs) == 19
+    # Session lookups were cached per unique session (well below 20 items).
+    assert conv_lookups <= 6

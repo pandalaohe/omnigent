@@ -109,8 +109,8 @@ def create_task_board_router(
             report = parse_report(
                 bytes(body), request.headers.get("content-type", ""), store.limits
             )
-            write_now = datetime.now(UTC)
-            outcome = await asyncio.to_thread(store.write, owner, source_id, report, write_now)
+            before_write_ts = datetime.now(UTC).timestamp()
+            outcome = await asyncio.to_thread(store.write, owner, source_id, report)
         except ReportError as error:
             if error.status in {413, 422}:
                 try:
@@ -141,7 +141,7 @@ def create_task_board_router(
                 source_id=source_id,
                 report=report,
                 outcome=outcome,
-                write_timestamp=write_now.timestamp(),
+                write_timestamp=before_write_ts,
                 task_board_store=store,
                 hub=request.app.state.attention_hub,
                 reminders=request.app.state.attention_reminders,

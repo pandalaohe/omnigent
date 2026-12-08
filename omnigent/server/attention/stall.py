@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import and_, exists, or_, select
 
 from omnigent.db.db_models import (
     SqlTaskBoardAttention,
@@ -88,19 +88,56 @@ def _span_session_id(entry: Mapping[str, Any]) -> str | None:
     return raw.removeprefix("session:")
 
 
+def _resolve_live_session(
+    conversation_store: ConversationStore,
+    session_id: str,
+    *,
+    owner: str,
+    permission_store: PermissionStore | None = None,
+    successor_cache: dict[str, str | None] | None = None,
+) -> str | None:
+    if successor_cache is not None and session_id in successor_cache:
+        return successor_cache[session_id]
+    live = follow_successor(
+        conversation_store, session_id, owner=owner, permission_store=permission_store
+    )
+    if successor_cache is not None:
+        successor_cache[session_id] = live
+    return live
+
+
+def _get_cached_conversation(
+    conversation_store: ConversationStore,
+    session_id: str,
+    *,
+    conv_cache: dict[str, Any] | None = None,
+) -> Any | None:
+    if conv_cache is not None and session_id in conv_cache:
+        return conv_cache[session_id]
+    conv = conversation_store.get_conversation(session_id)
+    if conv_cache is not None:
+        conv_cache[session_id] = conv
+    return conv
+
+
 def _resolve_owner_or_worker_session(
     owner: str,
     item: Mapping[str, Any],
     *,
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None = None,
+    successor_cache: dict[str, str | None] | None = None,
 ) -> str | None:
     """Resolve item owner session, falling back to newest live workedBy session."""
     item_owner = item.get("omnigent.ai:owner")
     if isinstance(item_owner, str) and item_owner.startswith("session:"):
         sid = item_owner.removeprefix("session:")
-        live = follow_successor(
-            conversation_store, sid, owner=owner, permission_store=permission_store
+        live = _resolve_live_session(
+            conversation_store,
+            sid,
+            owner=owner,
+            permission_store=permission_store,
+            successor_cache=successor_cache,
         )
         if live is not None:
             return live
@@ -114,8 +151,12 @@ def _resolve_owner_or_worker_session(
         sid = _span_session_id(span)
         if not sid:
             continue
-        live = follow_successor(
-            conversation_store, sid, owner=owner, permission_store=permission_store
+        live = _resolve_live_session(
+            conversation_store,
+            sid,
+            owner=owner,
+            permission_store=permission_store,
+            successor_cache=successor_cache,
         )
         if live is not None:
             return live
@@ -128,6 +169,8 @@ def _item_project_id(
     *,
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None = None,
+    successor_cache: dict[str, str | None] | None = None,
+    conv_cache: dict[str, Any] | None = None,
 ) -> str | None:
     group = item.get("omnigent.ai:group")
     if isinstance(group, Mapping) and isinstance(group.get("id"), str) and group["id"]:
@@ -142,10 +185,18 @@ def _item_project_id(
         sid = _span_session_id(span)
         if not sid:
             continue
-        live = follow_successor(
-            conversation_store, sid, owner=owner, permission_store=permission_store
+        live = _resolve_live_session(
+            conversation_store,
+            sid,
+            owner=owner,
+            permission_store=permission_store,
+            successor_cache=successor_cache,
         )
-        conv = conversation_store.get_conversation(live) if live is not None else None
+        conv = (
+            _get_cached_conversation(conversation_store, live, conv_cache=conv_cache)
+            if live is not None
+            else None
+        )
         if conv is not None and conv.project_id:
             return conv.project_id
     return None
@@ -261,6 +312,8 @@ def evaluate_done_unticked_for_items(
 
     existing_by_key = hub.get_by_dedupe_keys(owner, [key for _, _, _, key in need_dedupe])
     settings_cache: dict[str | None, ProjectAttentionSettings] = {}
+    successor_cache: dict[str, str | None] = {}
+    conv_cache: dict[str, Any] = {}
     enqueued = 0
     for ref, item, unticked, dedupe_key in need_dedupe:
         try:
@@ -280,6 +333,8 @@ def evaluate_done_unticked_for_items(
                 item,
                 conversation_store=conversation_store,
                 permission_store=permission_store,
+                successor_cache=successor_cache,
+                conv_cache=conv_cache,
             )
             if project_id not in settings_cache:
                 settings_cache[project_id] = _project_attention_settings(
@@ -292,6 +347,7 @@ def evaluate_done_unticked_for_items(
                 item,
                 conversation_store=conversation_store,
                 permission_store=permission_store,
+                successor_cache=successor_cache,
             )
             if target_sid is None:
                 continue
@@ -327,9 +383,14 @@ def evaluate_done_unticked_for_items(
 def _load_open_owned_items(
     task_board_store: TaskBoardStore,
     owner: str,
+    *,
+    refs: Collection[tuple[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Load non-gone open items with a session owner from visible published sources."""
     from omnigent.stores.task_board_snapshots import is_shadow
+
+    if refs is not None and not refs:
+        return []
 
     def read(session: Any) -> list[dict[str, Any]]:
         visible = [
@@ -344,14 +405,34 @@ def _load_open_owned_items(
         ]
         if not visible:
             return []
-        rows = session.scalars(
-            select(SqlTaskBoardItem).where(
-                *task_board_store._scope(SqlTaskBoardItem, owner),
-                SqlTaskBoardItem.source_id.in_(visible),
-                SqlTaskBoardItem.progress.in_(OPEN_PROGRESS),
-                SqlTaskBoardItem.gone_at.is_(None),
-            )
+        base_stmt = select(SqlTaskBoardItem).where(
+            *task_board_store._scope(SqlTaskBoardItem, owner),
+            SqlTaskBoardItem.source_id.in_(visible),
+            SqlTaskBoardItem.progress.in_(OPEN_PROGRESS),
+            SqlTaskBoardItem.gone_at.is_(None),
         )
+        if refs is None:
+            rows = list(session.scalars(base_stmt))
+        else:
+            rows = []
+            identities = sorted(refs)
+            for offset in range(0, len(identities), 250):
+                chunk = identities[offset : offset + 250]
+                rows.extend(
+                    session.scalars(
+                        base_stmt.where(
+                            or_(
+                                *(
+                                    and_(
+                                        SqlTaskBoardItem.source_id == source_id,
+                                        SqlTaskBoardItem.uid == uid,
+                                    )
+                                    for source_id, uid in chunk
+                                )
+                            )
+                        )
+                    )
+                )
         items: list[dict[str, Any]] = []
         for row in rows:
             raw_owner = row.body.get("omnigent.ai:owner")
@@ -368,6 +449,70 @@ def _load_open_owned_items(
         return items
 
     return task_board_store._read("attention_stall_open_items", read)
+
+
+def _load_completed_items_by_refs(
+    task_board_store: TaskBoardStore,
+    owner: str,
+    refs: Collection[tuple[str, str]],
+) -> list[dict[str, Any]]:
+    """Load non-gone completed items for ``refs`` from visible published sources."""
+    from omnigent.stores.task_board_snapshots import is_shadow
+
+    if not refs:
+        return []
+
+    def read(session: Any) -> list[dict[str, Any]]:
+        visible = [
+            source.source_id
+            for source in session.scalars(
+                select(SqlTaskBoardSource).where(
+                    *task_board_store._scope(SqlTaskBoardSource, owner),
+                    SqlTaskBoardSource.source_id != "",
+                )
+            )
+            if not is_shadow(source) and source_pin(source)["phase"] != "staging"
+        ]
+        if not visible:
+            return []
+        base_stmt = select(SqlTaskBoardItem).where(
+            *task_board_store._scope(SqlTaskBoardItem, owner),
+            SqlTaskBoardItem.source_id.in_(visible),
+            SqlTaskBoardItem.progress == "completed",
+            SqlTaskBoardItem.gone_at.is_(None),
+        )
+        rows: list[SqlTaskBoardItem] = []
+        identities = sorted(refs)
+        for offset in range(0, len(identities), 250):
+            chunk = identities[offset : offset + 250]
+            rows.extend(
+                session.scalars(
+                    base_stmt.where(
+                        or_(
+                            *(
+                                and_(
+                                    SqlTaskBoardItem.source_id == source_id,
+                                    SqlTaskBoardItem.uid == uid,
+                                )
+                                for source_id, uid in chunk
+                            )
+                        )
+                    )
+                )
+            )
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            item: dict[str, Any] = {
+                **row.body,
+                "uid": row.uid,
+                "progress": row.progress,
+                "omnigent.ai:source": row.source_id,
+            }
+            item.pop("omnigent.ai:gone", None)
+            items.append(item)
+        return items
+
+    return task_board_store._read("attention_done_unticked_items", read)
 
 
 def _load_stall_attention_by_refs(
@@ -428,6 +573,8 @@ def evaluate_stalls_for_owner(
 
     candidates: list[tuple[str, Mapping[str, Any], str, Any]] = []
     seen_refs: set[str] = set()
+    successor_cache: dict[str, str | None] = {}
+    conv_cache: dict[str, Any] = {}
     for item in items:
         if item.get("omnigent.ai:gone") or item.get("progress") not in OPEN_PROGRESS:
             continue
@@ -437,14 +584,18 @@ def evaluate_stalls_for_owner(
         if item.get("omnigent.ai:waiting"):
             continue
         raw_sid = item_owner.removeprefix("session:")
-        live_sid = follow_successor(
-            conversation_store, raw_sid, owner=owner, permission_store=permission_store
+        live_sid = _resolve_live_session(
+            conversation_store,
+            raw_sid,
+            owner=owner,
+            permission_store=permission_store,
+            successor_cache=successor_cache,
         )
         if live_sid is None:
             continue
         if allowed_session_ids is not None and live_sid not in allowed_session_ids:
             continue
-        conv = conversation_store.get_conversation(live_sid)
+        conv = _get_cached_conversation(conversation_store, live_sid, conv_cache=conv_cache)
         if conv is None:
             continue
         if (
@@ -486,6 +637,8 @@ def evaluate_stalls_for_owner(
                 item,
                 conversation_store=conversation_store,
                 permission_store=permission_store,
+                successor_cache=successor_cache,
+                conv_cache=conv_cache,
             )
             if project_id not in settings_cache:
                 settings_cache[project_id] = _project_attention_settings(
@@ -616,14 +769,30 @@ def _completed_unticked_refs(
     owner: str,
 ) -> list[tuple[str, str]]:
     def read(session: Any) -> list[tuple[str, str]]:
+        already_handled = exists(
+            select(1).where(
+                SqlTaskBoardAttentionEvent.workspace_id == SqlTaskBoardAttention.workspace_id,
+                SqlTaskBoardAttentionEvent.owner_id == SqlTaskBoardAttention.owner_id,
+                SqlTaskBoardAttentionEvent.ref == SqlTaskBoardAttention.ref,
+                or_(
+                    and_(
+                        SqlTaskBoardAttentionEvent.kind == "done_unticked",
+                        SqlTaskBoardAttentionEvent.event_id == "done_unticked:once",
+                    ),
+                    SqlTaskBoardAttentionEvent.kind == "close_reason",
+                ),
+            )
+        )
         rows = session.scalars(
             select(SqlTaskBoardAttention).where(
-                *task_board_store._scope(SqlTaskBoardAttention, owner)
+                *task_board_store._scope(SqlTaskBoardAttention, owner),
+                SqlTaskBoardAttention.star != -1,
+                ~already_handled,
             )
         )
         refs: list[tuple[str, str]] = []
         for row in rows:
-            if row.star == -1 or not row.checklist:
+            if not row.checklist:
                 continue
             if not any(not line.get("done") for line in row.checklist):
                 continue
@@ -662,22 +831,27 @@ async def evaluate_stalls_and_done_unticked_tick(
         # Collect candidate session targets for host-affinity filtering.
         def _candidate_sessions(
             ws: int = ws_id, own: str = owner
-        ) -> tuple[dict[str, str], list[dict[str, Any]], list[dict[str, Any]]]:
+        ) -> tuple[dict[str, str], dict[tuple[str, str], str], dict[tuple[str, str], str]]:
             with workspace_scope(ws):
                 open_items = _load_open_owned_items(task_board_store, own)
                 keys: dict[str, str] = {}
+                successor_cache: dict[str, str | None] = {}
+                open_ref_to_sid: dict[tuple[str, str], str] = {}
                 for item in open_items:
                     raw_owner = item.get("omnigent.ai:owner")
                     if isinstance(raw_owner, str) and raw_owner.startswith("session:"):
                         try:
-                            live = follow_successor(
+                            live = _resolve_live_session(
                                 conversation_store,
                                 raw_owner.removeprefix("session:"),
                                 owner=own,
                                 permission_store=permission_store,
+                                successor_cache=successor_cache,
                             )
                             if live is not None:
-                                keys[live] = target_host_key(ws, f"session:{live}")
+                                if live not in keys:
+                                    keys[live] = target_host_key(ws, f"session:{live}")
+                                open_ref_to_sid[(item["omnigent.ai:source"], item["uid"])] = live
                         except Exception:
                             _logger.warning(
                                 "Skipping malformed stall candidate owner %r",
@@ -685,10 +859,10 @@ async def evaluate_stalls_and_done_unticked_tick(
                                 exc_info=True,
                             )
                 unticked_refs = _completed_unticked_refs(task_board_store, own)
-                completed_items: list[dict[str, Any]] = []
+                completed_ref_to_sid: dict[tuple[str, str], str] = {}
                 if unticked_refs:
-                    loaded, _ = task_board_store.read_committed(
-                        own, refs=set(unticked_refs), progress={"completed"}
+                    loaded = _load_completed_items_by_refs(
+                        task_board_store, own, set(unticked_refs)
                     )
                     for item in loaded:
                         try:
@@ -697,19 +871,23 @@ async def evaluate_stalls_and_done_unticked_tick(
                                 item,
                                 conversation_store=conversation_store,
                                 permission_store=permission_store,
+                                successor_cache=successor_cache,
                             )
                             if live is not None:
-                                keys[live] = target_host_key(ws, f"session:{live}")
-                                completed_items.append(item)
+                                if live not in keys:
+                                    keys[live] = target_host_key(ws, f"session:{live}")
+                                completed_ref_to_sid[(item["omnigent.ai:source"], item["uid"])] = (
+                                    live
+                                )
                         except Exception:
                             _logger.warning(
                                 "Skipping malformed done_unticked candidate %r",
                                 item.get("uid"),
                                 exc_info=True,
                             )
-                return keys, open_items, completed_items
+                return keys, open_ref_to_sid, completed_ref_to_sid
 
-        session_keys, open_candidates, completed_candidates = await asyncio.to_thread(
+        session_keys, open_ref_to_sid, completed_ref_to_sid = await asyncio.to_thread(
             _candidate_sessions
         )
         if not session_keys:
@@ -719,51 +897,77 @@ async def evaluate_stalls_and_done_unticked_tick(
         if not allowed_sids:
             continue
 
+        owned_open_refs = {ref for ref, sid in open_ref_to_sid.items() if sid in allowed_sids}
+        owned_completed_refs = {
+            ref for ref, sid in completed_ref_to_sid.items() if sid in allowed_sids
+        }
+        if not owned_open_refs and not owned_completed_refs:
+            continue
+
         def _run_owner(
             ws: int = ws_id,
             own: str = owner,
             allowed: set[str] = allowed_sids,
-            open_list: list[dict[str, Any]] = open_candidates,
-            completed: list[dict[str, Any]] = completed_candidates,
+            open_refs: set[tuple[str, str]] = owned_open_refs,
+            completed_refs: set[tuple[str, str]] = owned_completed_refs,
         ) -> tuple[int, int]:
             with workspace_scope(ws):
-                stalled = evaluate_stalls_for_owner(
-                    own,
-                    hub=hub,
-                    task_board_store=task_board_store,
-                    attention_store=att_store,
-                    project_store=project_store,
-                    conversation_store=conversation_store,
-                    permission_store=permission_store,
-                    user_preferences_store=user_preferences_store,
-                    allowed_session_ids=allowed,
-                    open_items=open_list,
-                    now=now,
+                # Revalidate narrowed candidates after awaiting owned_hosts so items closed
+                # or reassigned during host resolution are not nudged from stale state.
+                fresh_open = (
+                    _load_open_owned_items(task_board_store, own, refs=open_refs)
+                    if open_refs
+                    else []
                 )
-                owned_completed = [
-                    item
-                    for item in completed
-                    if _resolve_owner_or_worker_session(
+                stalled = (
+                    evaluate_stalls_for_owner(
                         own,
-                        item,
+                        hub=hub,
+                        task_board_store=task_board_store,
+                        attention_store=att_store,
+                        project_store=project_store,
                         conversation_store=conversation_store,
                         permission_store=permission_store,
+                        user_preferences_store=user_preferences_store,
+                        allowed_session_ids=allowed,
+                        open_items=fresh_open,
+                        now=now,
                     )
-                    in allowed
-                ]
-                window_minutes = _personal_window_minutes(user_preferences_store, own)
-                done_u = evaluate_done_unticked_for_items(
-                    own,
-                    owned_completed,
-                    hub=hub,
-                    task_board_store=task_board_store,
-                    attention_store=att_store,
-                    project_store=project_store,
-                    conversation_store=conversation_store,
-                    permission_store=permission_store,
-                    window_minutes=window_minutes,
-                    now=now,
+                    if fresh_open
+                    else 0
                 )
+                done_u = 0
+                if completed_refs:
+                    fresh_completed = _load_completed_items_by_refs(
+                        task_board_store, own, completed_refs
+                    )
+                    successor_cache: dict[str, str | None] = {}
+                    owned_completed = [
+                        item
+                        for item in fresh_completed
+                        if _resolve_owner_or_worker_session(
+                            own,
+                            item,
+                            conversation_store=conversation_store,
+                            permission_store=permission_store,
+                            successor_cache=successor_cache,
+                        )
+                        in allowed
+                    ]
+                    if owned_completed:
+                        window_minutes = _personal_window_minutes(user_preferences_store, own)
+                        done_u = evaluate_done_unticked_for_items(
+                            own,
+                            owned_completed,
+                            hub=hub,
+                            task_board_store=task_board_store,
+                            attention_store=att_store,
+                            project_store=project_store,
+                            conversation_store=conversation_store,
+                            permission_store=permission_store,
+                            window_minutes=window_minutes,
+                            now=now,
+                        )
                 return stalled, done_u
 
         stalled_n, done_n = await asyncio.to_thread(_run_owner)
@@ -799,6 +1003,7 @@ class _PendingSourceEval:
     min_changed_at: float | None = None
     explicit_uids: set[str] = field(default_factory=set)
     fallback_snapshot_uids: bool = False
+    retries: int = 0
 
     def merge_delta(
         self,
@@ -900,8 +1105,10 @@ class SourceReportAttentionEvaluator:
         self._staged: dict[tuple[int, str, str, str], _StagedSnapshotDelta] = {}
         self._deferred_while_staging: dict[tuple[int, str, str], _StagedSnapshotDelta] = {}
         self._published_seq: dict[tuple[int, str, str], int] = {}
+        self._last_published_snap_id: dict[tuple[int, str, str], str] = {}
         self._executor: ThreadPoolExecutor | None = None
         self._closed = False
+        self._draining = False
 
     def record_report_outcome(
         self,
@@ -937,6 +1144,8 @@ class SourceReportAttentionEvaluator:
                 if self._closed:
                     return False
                 if operation == "begin":
+                    if stage_key in self._staged:
+                        return False
                     for existing in [k for k in self._staged if k[:3] == key]:
                         self._staged.pop(existing, None)
                     self._staged[stage_key] = _StagedSnapshotDelta()
@@ -970,6 +1179,10 @@ class SourceReportAttentionEvaluator:
                     return False
                 if operation != "publish":
                     return False
+                if snap_id and self._last_published_snap_id.get(key) == snap_id:
+                    return False
+                if snap_id:
+                    self._last_published_snap_id[key] = snap_id
                 self._published_seq[key] = self._published_seq.get(key, 0) + 1
                 staged = self._staged.pop(stage_key, None)
                 if staged is None:
@@ -1114,17 +1327,24 @@ class SourceReportAttentionEvaluator:
             for existing in [k for k in self._staged if k[:3] == key]:
                 self._staged.pop(existing, None)
             self._deferred_while_staging.pop(key, None)
+            self._last_published_snap_id.pop(key, None)
             self._pending.pop(key, None)
 
     def _run_key(self, key: tuple[int, str, str]) -> None:
         try:
             while True:
                 with self._lock:
-                    if self._closed:
+                    if self._closed and not self._draining:
                         self._pending.pop(key, None)
+                        self._scheduled.discard(key)
+                        if not self._scheduled and not self._pending:
+                            self._idle.notify_all()
                         return
                     batch = self._pending.pop(key, None)
                     if batch is None:
+                        self._scheduled.discard(key)
+                        if not self._scheduled and not self._pending:
+                            self._idle.notify_all()
                         return
                     pub_seq = self._published_seq.get(key, 0)
                 try:
@@ -1136,11 +1356,28 @@ class SourceReportAttentionEvaluator:
                         batch.source_id,
                         exc_info=True,
                     )
-        finally:
+                    if batch.retries < 1:
+                        with self._lock:
+                            if not self._closed or self._draining:
+                                existing = self._pending.get(key)
+                                if existing is None:
+                                    batch.retries += 1
+                                    self._pending[key] = batch
+                                else:
+                                    existing.merge_delta(
+                                        min_changed_at=batch.min_changed_at,
+                                        explicit_uids=batch.explicit_uids,
+                                        fallback_snapshot_uids=batch.fallback_snapshot_uids,
+                                    )
+        except BaseException:
             with self._lock:
                 self._scheduled.discard(key)
-                if not self._scheduled and not self._pending:
+                if not self._closed and key in self._pending and self._executor is not None:
+                    self._scheduled.add(key)
+                    self._executor.submit(self._run_key, key)
+                elif not self._scheduled and not self._pending:
                     self._idle.notify_all()
+            raise
 
     def _evaluate_batch(self, batch: _PendingSourceEval, *, pub_seq: int = 0) -> None:
         from omnigent.server.attention.conditions import evaluate_item_conditions
@@ -1238,11 +1475,14 @@ class SourceReportAttentionEvaluator:
         """Stop accepting new work and shut down the dedicated worker thread."""
         with self._lock:
             self._closed = True
-            self._pending.clear()
+            self._draining = wait
+            if not wait:
+                self._pending.clear()
             self._staged.clear()
             self._deferred_while_staging.clear()
             executor = self._executor
             self._executor = None
-            self._idle.notify_all()
+            if not wait:
+                self._idle.notify_all()
         if executor is not None:
-            executor.shutdown(wait=wait, cancel_futures=True)
+            executor.shutdown(wait=wait, cancel_futures=not wait)
