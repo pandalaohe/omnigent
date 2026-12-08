@@ -11211,7 +11211,7 @@ def test_standing_approval_alias_requires_active_relay_tool(tmp_path: Path) -> N
     """A hidden alias cannot enable a tool absent from the active turn."""
     params = {"name": "sys_standing_pass", "arguments": {"action": "read"}}
     assert not claude_native_bridge._is_relay_tool_call(params, tmp_path)
-    result = claude_native_bridge._call_mcp_tool(params, {}, tmp_path)
+    result = claude_native_bridge._call_mcp_tool(params, tmp_path)
     assert result["isError"] is True
     assert "unknown tool" in result["content"][0]["text"]
 
