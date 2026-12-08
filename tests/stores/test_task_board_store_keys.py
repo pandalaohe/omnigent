@@ -865,6 +865,34 @@ async def test_legacy_native_patch_consistent_and_normalized_scope_counts(
     listed = (await api_client.get("/v1/me/tasks", params={"group": proj_b.id})).json()
     assert [entry["uid"] for entry in listed["entries"]] == [uid]
 
+    # Legacy group-only PATCH with an unowned/unknown project UUID fails 404 (not series).
+    other_proj = project_store.create(
+        "90909090909090909090909090909090", "Other User Proj", "other@example.test"
+    )
+    unowned_resp = await api_client.patch(
+        "/v1/me/tasks/native",
+        params={"uid": uid},
+        json={"group": {"id": other_proj.id}},
+    )
+    assert unowned_resp.status_code == 404
+
+    # Series-only native item (project=None, group=series) keeps project_key="" on title PATCH.
+    series_only = (
+        await api_client.post(
+            "/v1/me/tasks/native",
+            json={"title": "Series only", "project": None, "group": {"id": "s-only"}},
+        )
+    ).json()
+    s_uid = series_only["uid"]
+    assert store.get_native_scope(owner, s_uid) == ("", "s-only")
+    title_edit = await api_client.patch(
+        "/v1/me/tasks/native",
+        params={"uid": s_uid},
+        json={"title": "Series only renamed"},
+    )
+    assert title_edit.status_code == 200
+    assert store.get_native_scope(owner, s_uid) == ("", "s-only")
+
 
 async def test_terminal_change_updates_closed_key_and_extreme_date_rejected(
     api_client: httpx.AsyncClient,
@@ -915,6 +943,35 @@ async def test_terminal_change_updates_closed_key_and_extreme_date_rejected(
     )
     assert overflow_resp.status_code == 422
     assert planned_timestamp({"start": "0001-01-01T00:00:00", "timeZone": "Asia/Shanghai"}) is None
+
+    # Unrelated title-only PATCH on a pre-S3 native row holding an overflow date still succeeds.
+    legacy_ov = (
+        await api_client.post("/v1/me/tasks/native", json={"title": "Legacy overflow date"})
+    ).json()
+    ov_uid = legacy_ov["uid"]
+    with store._writes("seed_legacy_overflow") as session:
+        row = session.scalar(
+            sa.select(SqlTaskBoardItem).where(
+                SqlTaskBoardItem.owner_id == "owner@example.test",
+                SqlTaskBoardItem.source_id == "native",
+                SqlTaskBoardItem.uid == ov_uid,
+            )
+        )
+        assert row is not None
+        row.body = {**row.body, "start": "0001-01-01T00:00:00", "timeZone": "Asia/Shanghai"}
+    title_only = await api_client.patch(
+        "/v1/me/tasks/native",
+        params={"uid": ov_uid},
+        json={"title": "Still editable"},
+    )
+    assert title_only.status_code == 200
+    assert title_only.json()["title"] == "Still editable"
+    bad_date_edit = await api_client.patch(
+        "/v1/me/tasks/native",
+        params={"uid": ov_uid},
+        json={"due": "0001-01-01T00:00:00"},
+    )
+    assert bad_date_edit.status_code == 422
 
 
 async def test_patch_source_auth_origin_and_validation_guards(
@@ -984,6 +1041,16 @@ async def test_patch_source_auth_origin_and_validation_guards(
         assert other_owner.status_code == 404
 
 
+def _collect_scan_work(node: dict[str, Any], out: list[tuple[str, int]]) -> None:
+    node_type = node.get("Node Type")
+    if isinstance(node_type, str) and "Scan" in node_type:
+        scanned = int(node.get("Actual Rows", 0)) + int(node.get("Rows Removed by Filter", 0))
+        out.append((node_type, scanned))
+    for child in node.get("Plans", []):
+        if isinstance(child, dict):
+            _collect_scan_work(child, out)
+
+
 def test_cost_per_trigger_and_pg_explain(db_uri: str, store: TaskBoardStore) -> None:
     """Writes and index-range reads stay flat from 200 -> 2,200 rows; PG EXPLAIN uses indexes."""
     owner = "cost-owner@example.test"
@@ -1038,6 +1105,74 @@ def test_cost_per_trigger_and_pg_explain(db_uri: str, store: TaskBoardStore) -> 
         target_tasks.append(item)
     store.write(owner, "target-src", _parse(_group(*target_tasks)), NOW)
     store.write(owner, "noise-src", _parse(_group(*_make_noise(0, 200))), NOW)
+
+    def _run_snapshot_append(
+        src_id: str,
+        snap_id: str,
+        base_id: str | None,
+        seq: int,
+        gen: str | None,
+        all_tasks: list[dict[str, Any]],
+        delta_tasks: list[dict[str, Any]],
+        when_stamp: str,
+        *,
+        measure: bool,
+    ) -> str:
+        meta: dict[str, Any] = {
+            "@type": "Group",
+            "uid": "snap-cost",
+            "updated": when_stamp,
+            "sequence": seq,
+            "omnigent.ai:sourceDisplay": {"version": 1, "asOf": when_stamp, "timeZone": "UTC"},
+        }
+        hdr: dict[str, Any] = {
+            "id": snap_id,
+            "baseId": base_id,
+            "chunkCount": 1,
+            "expectedTaskCount": len(all_tasks),
+            "contentHash": digest(
+                {
+                    "group": meta,
+                    "tasks": sorted(all_tasks, key=lambda t: t["uid"]),
+                    "removedUids": [],
+                }
+            ),
+            "coverageFrom": "2026-11-01",
+            "coverageTo": "2026-12-09",
+        }
+        if gen is not None:
+            hdr["sourceGeneration"] = gen
+
+        def _op(name: str, entries: list[dict[str, Any]], **kw: Any) -> Any:
+            body = json.loads(json.dumps(meta))
+            body["entries"] = entries
+            body["omnigent.ai:sourceDisplay"]["snapshot"] = {**hdr, "operation": name, **kw}
+            return _parse(body)
+
+        r_begin = store.write(owner, src_id, _op("begin", []), NOW)
+        out_gen = r_begin.snapshot["sourceGeneration"]
+        hdr["sourceGeneration"] = out_gen
+        if measure:
+            captured.clear()
+        store.write(owner, src_id, _op("append", delta_tasks, chunkIndex=0), NOW)
+        append_stmts = len(captured) if measure else 0
+        store.write(owner, src_id, _op("publish", []), NOW)
+        if measure:
+            captured[:] = [("__append_count__", append_stmts)]
+        return out_gen
+
+    snap_initial = _make_noise(5000, 200)
+    snap_gen = _run_snapshot_append(
+        "snap-cost-src",
+        "sc-1",
+        None,
+        1,
+        None,
+        snap_initial,
+        snap_initial,
+        "2026-12-08T01:00:00Z",
+        measure=False,
+    )
 
     captured: list[tuple[str, Any]] = []
 
@@ -1107,7 +1242,7 @@ def test_cost_per_trigger_and_pg_explain(db_uri: str, store: TaskBoardStore) -> 
             after="2026-12-07T00:00:00Z",
             before="2026-12-10T00:00:00Z",
         )
-        assert counts["closed"] == 20 and counts["opened"] == 25
+        assert counts["closed"] >= 20 and counts["opened"] >= 25
         counts_out["read_counts"] = len(captured)
 
         captured.clear()
@@ -1119,8 +1254,68 @@ def test_cost_per_trigger_and_pg_explain(db_uri: str, store: TaskBoardStore) -> 
     event.listen(engine, "before_cursor_execute", _record)
     try:
         small_counts = _measure_round("noise-0001", NOW + timedelta(hours=2))
-        # Grow noise-src 11x (200 -> 2,200 rows) and verify statement counts stay flat.
+        snap_one = _task("snap-delta-1", updated="2026-12-08T02:00:00Z")
+        snap_all = [*snap_initial, snap_one]
+        snap_gen = _run_snapshot_append(
+            "snap-cost-src",
+            "sc-2",
+            "sc-1",
+            2,
+            snap_gen,
+            snap_all,
+            [snap_one],
+            "2026-12-08T02:00:00Z",
+            measure=True,
+        )
+        small_append_stmts = captured[0][1]
+
+        # Grow noise-src 11x (200 -> 2,200), tied closed_key set (15 -> 215), and snap-cost-src.
         store.write(owner, "noise-src", _parse(_group(*_make_noise(200, 2000))), NOW)
+        extra_ties = [
+            {
+                "@type": "Task",
+                "uid": f"tie-{i:04d}",
+                "updated": tie_closed_stamp,
+                "created": "2026-12-08T00:10:00Z",
+                "title": f"Tie {i}",
+                "progress": "completed",
+                "progressUpdated": tie_closed_stamp,
+                "omnigent.ai:group": {"id": "main"},
+            }
+            for i in range(200)
+        ]
+        store.write(owner, "target-src", _parse(_group(*extra_ties)), NOW)
+        snap_bulk = _make_noise(5200, 2000)
+        snap_all = [*snap_all, *snap_bulk]
+        snap_gen = _run_snapshot_append(
+            "snap-cost-src",
+            "sc-3",
+            "sc-2",
+            3,
+            snap_gen,
+            snap_all,
+            snap_bulk,
+            "2026-12-08T03:00:00Z",
+            measure=False,
+        )
+        snap_two = _task("snap-delta-2", updated="2026-12-08T04:00:00Z")
+        snap_all = [*snap_all, snap_two]
+        snap_gen = _run_snapshot_append(
+            "snap-cost-src",
+            "sc-4",
+            "sc-3",
+            4,
+            snap_gen,
+            snap_all,
+            [snap_two],
+            "2026-12-08T04:00:00Z",
+            measure=True,
+        )
+        large_append_stmts = captured[0][1]
+        assert large_append_stmts == small_append_stmts, (
+            f"snapshot append grew: {small_append_stmts} -> {large_append_stmts}"
+        )
+
         large_counts = _measure_round("noise-0003", NOW + timedelta(hours=3))
         assert large_counts == small_counts, (
             f"work grew with data: {small_counts} -> {large_counts}"
@@ -1161,12 +1356,22 @@ def test_cost_per_trigger_and_pg_explain(db_uri: str, store: TaskBoardStore) -> 
                 ),
                 20,
             )
-            _capture_first(
+            _, p2_cursor = _capture_first(
                 "order_closed_page2",
                 "FROM task_board_items",
                 lambda: store.list_items(
                     owner,
                     ItemQuery(project="src:target-src", order="closed", limit=5, cursor=p1_cursor),
+                ),
+                20,
+            )
+            # Page 3 lands right inside the 215-row closed_key tie; scan node work must stay <= 20.
+            _capture_first(
+                "order_closed_page3_inside_tie",
+                "FROM task_board_items",
+                lambda: store.list_items(
+                    owner,
+                    ItemQuery(project="src:target-src", order="closed", limit=5, cursor=p2_cursor),
                 ),
                 20,
             )
@@ -1177,8 +1382,8 @@ def test_cost_per_trigger_and_pg_explain(db_uri: str, store: TaskBoardStore) -> 
                     owner,
                     ItemQuery(
                         project="src:target-src",
-                        closed_after="2026-12-08T01:00:00Z",
-                        closed_before="2026-12-08T02:00:00Z",
+                        closed_after="2026-12-08T01:35:00Z",
+                        closed_before="2026-12-08T03:00:00Z",
                     ),
                 ),
                 40,
@@ -1217,9 +1422,13 @@ def test_cost_per_trigger_and_pg_explain(db_uri: str, store: TaskBoardStore) -> 
                     _collect_plan_nodes(root, nodes)
                     assert "Seq Scan" not in nodes, f"{label} used Seq Scan: {nodes}"
                     assert any("Index" in n for n in nodes), f"{label} lacked index: {nodes}"
-                    assert root["Actual Rows"] <= max_rows, (
-                        f"{label} returned {root['Actual Rows']} rows (limit {max_rows})"
-                    )
+                    scan_work: list[tuple[str, int]] = []
+                    _collect_scan_work(root, scan_work)
+                    assert scan_work, f"{label} had no scan nodes: {nodes}"
+                    for scan_type, touched in scan_work:
+                        assert touched <= max_rows, (
+                            f"{label} {scan_type} touched {touched} rows (limit {max_rows})"
+                        )
     finally:
         event.remove(engine, "before_cursor_execute", _record)
 

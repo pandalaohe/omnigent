@@ -216,15 +216,27 @@ def _backfill_upgrade(conn: sa.Connection) -> None:
                 project_key = (source_project_id or f"src:{src}")[:72]
 
             is_open = progress in OPEN_PROGRESS
-            closed_key = (
-                None
-                if is_open
-                else (
-                    float(row.closed_at)
-                    if row.closed_at is not None
-                    else (float(row.closed_seen_at) if row.closed_seen_at is not None else None)
+            if is_open:
+                closed_key = None
+            else:
+                supplied_closed = None
+                raw_pu = body.get("progressUpdated")
+                if isinstance(raw_pu, str) and raw_pu:
+                    try:
+                        supplied_closed = utc_timestamp(raw_pu)
+                    except ValueError:
+                        supplied_closed = None
+                closed_key = (
+                    supplied_closed
+                    if supplied_closed is not None
+                    else (
+                        float(row.closed_at)
+                        if row.closed_at is not None
+                        else (
+                            float(row.closed_seen_at) if row.closed_seen_at is not None else None
+                        )
+                    )
                 )
-            )
             planned_key = planned_timestamp(body) if (is_open and row.gone_at is None) else None
             raw_key = body.get("omnigent.ai:key")
             key_text = raw_key[:64] if isinstance(raw_key, str) else ""
@@ -475,9 +487,13 @@ def downgrade() -> None:
     )
 
     parent_join.downgrade()
-    if not op.get_context().as_sql:
-        _preflight_lossless_downgrade(op.get_bind())
-        _restore_native_groups_for_downgrade(op.get_bind())
+    if op.get_context().as_sql:
+        raise RuntimeError(
+            "Offline SQL downgrade of a88c20261209 is unsupported; run online so preflight "
+            "and native group restoration can execute."
+        )
+    _preflight_lossless_downgrade(op.get_bind())
+    _restore_native_groups_for_downgrade(op.get_bind())
 
     op.drop_table("task_board_scope_counts")
     op.drop_index("ix_task_board_close_hours_owner_hour", table_name="task_board_close_hours")

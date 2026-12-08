@@ -1219,7 +1219,11 @@ class TaskBoardStore:
                         spans.append(span)
                 if spans:
                     body["omnigent.ai:workedBy"] = spans
-            validate_native_task(body)
+            validate_native_task(
+                body,
+                check_planned_range=creating
+                or bool({"start", "due", "timeZone"} & changes.keys()),
+            )
             before_state = None if creating else _counter_state(row, visible=True)
             progress = task_progress(body)
             row.body, row.progress = body, progress
@@ -1230,8 +1234,8 @@ class TaskBoardStore:
                 row.project_key = explicit_project[:72]
             elif "omnigent.ai:project" in changes:
                 row.project_key = ""
-            else:
-                # Legacy native callers store the Omnigent project id in omnigent.ai:group.id.
+            elif creating:
+                # Direct store native_create callers without explicit project use legacy group.id.
                 row.project_key = row.group_id[:72]
             raw_key = body.get("omnigent.ai:key")
             row.key_text = raw_key[:64] if isinstance(raw_key, str) else ""

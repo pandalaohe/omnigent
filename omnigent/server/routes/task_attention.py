@@ -259,20 +259,10 @@ def _native_fields(
             if not isinstance(group_id, str):
                 raise ReportError("bad_value", "group.id", "Expected group id")
             if not explicit_project:
-                project_store = getattr(request.app.state, "project_store", None)
-                matched = (
-                    project_store.get(
-                        group_id, user_id=owner if auth_provider is not None else None
-                    )
-                    if project_store is not None
-                    else None
-                )
-                if matched is not None:
-                    # Legacy group=<project> callers move project_key without polluting group_id.
-                    fields["project"] = matched.id
-                    fields.pop("group", None)
-                elif not (existing_scope and existing_scope[0]):
-                    raise ReportError("not_found", "project", "Project not found", status=404)
+                # Legacy group-only create/PATCH always requires an owned project.
+                project = _project(request, owner, group_id, auth_provider)
+                fields["project"] = project.id
+                fields.pop("group", None)
     assigned = fields.get("owner")
     if isinstance(assigned, str) and assigned.startswith("session:"):
         session = _session(request, owner, assigned.removeprefix("session:"), auth_provider)

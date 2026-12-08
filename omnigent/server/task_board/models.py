@@ -20,7 +20,6 @@ from pydantic import (
     Field,
     ValidationError,
     field_validator,
-    model_validator,
 )
 
 SOURCE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
@@ -292,24 +291,6 @@ class _Task(_CalendarObject):
                 raise ValueError("Expected an IANA time zone") from exc
         return value
 
-    @model_validator(mode="after")
-    def planned_times_in_utc_range(self) -> _Task:
-        tz: Any = ZoneInfo(self.timeZone) if self.timeZone else UTC
-        for field_name in ("start", "due"):
-            raw = getattr(self, field_name)
-            if raw is None:
-                continue
-            try:
-                parsed = datetime.fromisoformat(raw)
-                if parsed.tzinfo is None:
-                    parsed = parsed.replace(tzinfo=tz)
-                ts = parsed.astimezone(UTC).timestamp()
-            except (ValueError, OverflowError) as exc:
-                raise ValueError(f"{field_name} overflows UTC range in timeZone") from exc
-            if not math.isfinite(ts):
-                raise ValueError(f"{field_name} overflows UTC range in timeZone")
-        return self
-
 
 class _Group(_CalendarObject):
     object_type: Literal["Group"] = Field(alias="@type")
@@ -370,7 +351,27 @@ def _validate(model: type[BaseModel], value: dict[str, Any], prefix: str) -> Non
         raise ReportError(code, path, "Invalid property", params={"path": path}) from None
 
 
-def validate_native_task(value: dict[str, Any]) -> None:
+def validate_planned_times_in_utc_range(value: Mapping[str, Any], prefix: str = "") -> None:
+    """Validate that start/due in timeZone convert to finite UTC timestamps."""
+    tz_name = value.get("timeZone")
+    tz: Any = ZoneInfo(tz_name) if isinstance(tz_name, str) and tz_name else UTC
+    for field_name in ("start", "due"):
+        raw = value.get(field_name)
+        if not isinstance(raw, str) or not raw:
+            continue
+        path = f"{prefix}.{field_name}" if prefix else field_name
+        try:
+            parsed = datetime.fromisoformat(raw)
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=tz)
+            ts = parsed.astimezone(UTC).timestamp()
+        except (ValueError, OverflowError):
+            raise ReportError("bad_value", path, "Planned time overflows UTC range") from None
+        if not math.isfinite(ts):
+            raise ReportError("bad_value", path, "Planned time overflows UTC range")
+
+
+def validate_native_task(value: dict[str, Any], *, check_planned_range: bool = True) -> None:
     _validate(_Task, value, "")
     owner = value.get("omnigent.ai:owner")
     if owner is not None and (
@@ -380,6 +381,8 @@ def validate_native_task(value: dict[str, Any]) -> None:
     project = value.get("omnigent.ai:project")
     if project is not None and (not isinstance(project, str) or not 1 <= len(project) <= 64):
         raise ReportError("bad_value", "project", "Expected a non-empty project id")
+    if check_planned_range:
+        validate_planned_times_in_utc_range(value)
 
 
 def reject_reserved_source(source_id: str) -> None:
@@ -415,6 +418,7 @@ def parse_report(body: bytes, content_type: str, limits: TaskBoardLimits) -> Rep
         if group is not None and "@type" in task and task["@type"] != "Task":
             continue
         _validate(_Task, task, prefix)
+        validate_planned_times_in_utc_range(task, prefix)
         for read_only in (
             "source",
             "gone",

@@ -174,6 +174,7 @@ def test_task_board_store_keys_migration_upgrade_backfill_downgrade(db_uri: str)
     created_open_ts = datetime(2026, 12, 8, 1, 15, 0, tzinfo=UTC).timestamp()
     closed_ts = datetime(2026, 12, 8, 4, 45, 0, tzinfo=UTC).timestamp()
     closed_seen_ts = datetime(2026, 12, 8, 5, 10, 0, tzinfo=UTC).timestamp()
+    terminal_updated_ts = datetime(2026, 12, 8, 6, 30, 0, tzinfo=UTC).timestamp()
     planned_due_ts = datetime(2026, 12, 9, 10, 0, 0, tzinfo=UTC).timestamp()
     planned_tz_ts = datetime(2026, 12, 9, 4, 0, 0, tzinfo=UTC).timestamp()  # 12:00 Asia/Shanghai
 
@@ -317,6 +318,33 @@ def test_task_board_store_keys_migration_upgrade_backfill_downgrade(db_uri: str)
                     None,
                     closed_seen_ts,
                     closed_seen_ts,
+                    None,
+                ),
+                # Legacy terminal-to-terminal item: progressUpdated (06:30) > closed_at (04:45).
+                (
+                    0,
+                    owner,
+                    "example-eng",
+                    "rep-terminal-updated",
+                    json.dumps(
+                        {
+                            "@type": "Task",
+                            "uid": "rep-terminal-updated",
+                            "updated": "2026-12-08T06:30:00Z",
+                            "created": "2026-12-08T02:20:00Z",
+                            "title": "Terminal updated",
+                            "progress": "cancelled",
+                            "progressUpdated": "2026-12-08T06:30:00Z",
+                            "omnigent.ai:group": {"id": "series-a", "name": "Series A"},
+                        }
+                    ),
+                    "cancelled",
+                    "series-a",
+                    terminal_updated_ts,
+                    1,
+                    closed_ts,
+                    closed_ts,
+                    terminal_updated_ts,
                     None,
                 ),
                 # Reported gone item: excluded from planned_key and counter tables.
@@ -580,6 +608,9 @@ def test_task_board_store_keys_migration_upgrade_backfill_downgrade(db_uri: str)
             assert rep_closed["planned_key"] is None
             assert rep_closed["key_text"] == "ENG-11"
 
+            rep_term = rows[("example-eng", "rep-terminal-updated")]
+            assert rep_term["closed_key"] == terminal_updated_ts
+
             assert rows[("example-eng", "rep-gone")]["planned_key"] is None
             assert rows[("shadow-src", "sh-1")]["project_key"] == "src:shadow-src"
             assert rows[("example-eng", "batch-0519")]["project_key"] == "src:example-eng"
@@ -607,6 +638,7 @@ def test_task_board_store_keys_migration_upgrade_backfill_downgrade(db_uri: str)
             hour_02 = int(datetime(2026, 12, 8, 2, 0, 0, tzinfo=UTC).timestamp())
             hour_04 = int(datetime(2026, 12, 8, 4, 0, 0, tzinfo=UTC).timestamp())
             hour_05 = int(datetime(2026, 12, 8, 5, 0, 0, tzinfo=UTC).timestamp())
+            hour_06 = int(datetime(2026, 12, 8, 6, 0, 0, tzinfo=UTC).timestamp())
             close_hours = {
                 (r[0], int(r[1])): (int(r[2]), int(r[3]))
                 for r in conn.execute(
@@ -622,8 +654,9 @@ def test_task_board_store_keys_migration_upgrade_backfill_downgrade(db_uri: str)
                 (proj_native, hour_02): (0, 1),
                 (proj_native, hour_04): (1, 0),
                 ("src:example-eng", hour_01): (0, 523),
-                ("src:example-eng", hour_02): (0, 1),
+                ("src:example-eng", hour_02): (0, 2),
                 ("src:example-eng", hour_05): (1, 0),
+                ("src:example-eng", hour_06): (1, 0),
             }
 
         # Downgrade restores native group_id / body and drops the new schema cleanly.
@@ -739,6 +772,11 @@ def test_task_board_store_keys_downgrade_refuses_lossy_s3_state(db_uri: str) -> 
         with pytest.raises(RuntimeError, match="separate series"):
             _alembic_command(db_uri, engine, "downgrade", _STORE_KEYS_PARENT)
         assert "task_board_scope_counts" in sa.inspect(engine).get_table_names()
+
+        # Offline SQL downgrade is refused because preflight and data restoration require a DB.
+        config = _build_alembic_config(db_uri)
+        with pytest.raises(RuntimeError, match="Offline SQL downgrade"):
+            command.downgrade(config, f"{_STORE_KEYS_REVISION}:{_STORE_KEYS_PARENT}", sql=True)
     finally:
         with engine.begin() as conn:
             conn.execute(
