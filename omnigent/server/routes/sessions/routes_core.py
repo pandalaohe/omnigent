@@ -180,6 +180,9 @@ from omnigent.server.routes._auth_helpers import (
     get_session_owner_id as _get_session_owner_id,
 )
 from omnigent.server.routes._auth_helpers import (
+    get_session_owner_ids as _get_session_owner_ids,
+)
+from omnigent.server.routes._auth_helpers import (
     get_user_id as _get_user_id,
 )
 from omnigent.server.routes._auth_helpers import (
@@ -1282,10 +1285,12 @@ async def apply_session_archive_transition(
             read_worktree_archive_preference_for_cleanup,
         )
 
+        preferences_store = getattr(request.app.state, "user_preferences_store", None)
         archive_preference = await asyncio.to_thread(
-            read_worktree_archive_preference_for_cleanup,
-            getattr(request.app.state, "user_preferences_store", None),
-            _get_session_owner_id(session_id, permission_store) or RESERVED_USER_LOCAL,
+            lambda: read_worktree_archive_preference_for_cleanup(
+                preferences_store,
+                _get_session_owner_id(session_id, permission_store) or RESERVED_USER_LOCAL,
+            )
         )
         if archive_preference is not None:
             effective_mode = body.worktree_archive_mode or archive_preference["mode"]
@@ -2258,29 +2263,47 @@ def register_core_routes(
         if root is None:
             raise _session_not_found()
         descendants = await _collect_descendant_conversation_ids(conversation_store, session_id)
-        rows = [root]
-        for child_id in descendants:
-            child = await asyncio.to_thread(conversation_store.get_conversation, child_id)
-            if child is not None:
-                rows.append(child)
+        children = await asyncio.to_thread(conversation_store.get_conversations, descendants)
+        rows = [root, *(children[child_id] for child_id in descendants if child_id in children)]
+
+        def tree_access() -> tuple[bool, bool, bool]:
+            # Sub-agent access delegates to the parent, so every descendant
+            # resolves to the root's access; check the root once, not per row.
+            if permission_store is None:
+                return True, True, True
+            read, owner, edit = (
+                check_session_access(
+                    user_id, session_id, level, permission_store, conversation_store, root
+                )
+                for level in (LEVEL_READ, LEVEL_OWNER, LEVEL_EDIT)
+            )
+            return read, owner, edit
+
+        (can_read, owns_tree, can_edit), owners = await asyncio.gather(
+            asyncio.to_thread(tree_access),
+            asyncio.to_thread(_get_session_owner_ids, [row.id for row in rows], permission_store),
+        )
+        preference_reads: dict[str, asyncio.Future[dict[str, Any]]] = {}
+
+        async def archive_preference(owner: str) -> dict[str, Any]:
+            # One read per owner per request, shared by every row it owns.
+            if owner not in preference_reads:
+                preference_reads[owner] = asyncio.ensure_future(
+                    asyncio.to_thread(
+                        read_worktree_archive_preference,
+                        getattr(request.app.state, "user_preferences_store", None),
+                        owner,
+                    )
+                )
+            return await asyncio.shield(preference_reads[owner])
+
         registry = getattr(request.app.state, "host_registry", None)
         bindings = getattr(request.app.state, "project_host_binding_store", None)
         semaphore = asyncio.Semaphore(4)
         row_semaphore = asyncio.Semaphore(8)
 
         async def one(conv: Conversation) -> dict[str, Any]:
-            if (
-                conv.id != session_id
-                and permission_store is not None
-                and not await asyncio.to_thread(
-                    check_session_access,
-                    user_id,
-                    conv.id,
-                    LEVEL_READ,
-                    permission_store,
-                    conversation_store,
-                )
-            ):
+            if conv.id != session_id and not can_read:
                 return {
                     "state": "unknown",
                     "reason": "descendant access unavailable",
@@ -2291,29 +2314,8 @@ def register_core_routes(
                     "files": [],
                 }
             path = conv.worktree or conv.workspace
-            owns_workspace = permission_store is None or await asyncio.to_thread(
-                check_session_access,
-                user_id,
-                conv.id,
-                LEVEL_OWNER,
-                permission_store,
-                conversation_store,
-            )
-            can_read_files = (
-                owns_workspace
-                or conv.share_workspace_files
-                or (
-                    permission_store is not None
-                    and await asyncio.to_thread(
-                        check_session_access,
-                        user_id,
-                        conv.id,
-                        LEVEL_EDIT,
-                        permission_store,
-                        conversation_store,
-                    )
-                )
-            )
+            owns_workspace = owns_tree
+            can_read_files = owns_workspace or conv.share_workspace_files or can_edit
             result: dict[str, Any] = {
                 "state": "none",
                 "reason": "no bound worktree",
@@ -2401,12 +2403,7 @@ def register_core_routes(
             elif match.get("status_error") or not isinstance(match.get("files"), list):
                 result.update(state="unknown", reason="Git status unavailable")
             else:
-                owner = _get_session_owner_id(conv.id, permission_store) or RESERVED_USER_LOCAL
-                preference = await asyncio.to_thread(
-                    read_worktree_archive_preference,
-                    getattr(request.app.state, "user_preferences_store", None),
-                    owner,
-                )
+                preference = await archive_preference(owners[conv.id] or RESERVED_USER_LOCAL)
                 files = [
                     {
                         **file,

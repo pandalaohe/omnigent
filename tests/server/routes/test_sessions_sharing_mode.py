@@ -21,7 +21,10 @@ lifespan) since none of these paths need the runtime.
 
 from __future__ import annotations
 
+import collections
+import contextlib
 import errno
+import threading
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -56,6 +59,7 @@ from omnigent.server.sharing_settings import (
     write_sharing_mode_override,
     write_sibling_session_destinations_override,
 )
+from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -1384,6 +1388,103 @@ async def test_worktree_status_hides_paths_and_files_until_workspace_sharing(
             assert owned["own"]["files"] == [
                 {"path": "private.txt", "status": "??", "kind": "source"}
             ]
+
+
+async def test_worktree_status_reads_owners_and_preferences_once_off_the_loop(
+    db_uri: str, tmp_path: Path
+) -> None:
+    """Per-request store work stays constant in the tree size and off the event loop."""
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    host_id = "0123456789abcdef0123456789abcdef"
+    parent = conversations.create_conversation(
+        title="parent",
+        host_id=host_id,
+        workspace="/opt/work/sample-app/parent",
+        git_branch="feature/parent",
+    )
+    rows = [parent]
+    for index in range(4):
+        rows.append(
+            conversations.create_conversation(
+                kind="sub_agent",
+                title=f"child {index}",
+                parent_conversation_id=parent.id,
+                host_id=host_id,
+                workspace=f"/opt/work/sample-app/child-{index}",
+                git_branch=f"feature/child-{index}",
+            )
+        )
+    permissions.ensure_user(_OWNER)
+    for row in rows:
+        permissions.grant(_OWNER, row.id, LEVEL_OWNER)
+    app = _build_app(
+        db_uri,
+        tmp_path,
+        permission_store=permissions,
+        auth_provider=UnifiedAuthProvider(source="header"),
+    )
+    app.state.user_preferences_store = SqlAlchemyUserPreferencesStore(db_uri)
+    conn = SimpleNamespace(
+        hello=SimpleNamespace(
+            capabilities=["worktree_safe_archive_v1", "worktree_archive_content_v1"]
+        )
+    )
+    app.state.host_registry = SimpleNamespace(get=lambda _host_id: conn)
+
+    async def _list(**kwargs):
+        path = kwargs["repo_path"]
+        return [
+            {
+                "path": path,
+                "branch": f"feature/{path.rsplit('/', 1)[-1]}",
+                "is_main": False,
+                "detached": False,
+                "files": [{"path": "draft.txt", "status": "??"}],
+            }
+        ]
+
+    loop_thread = threading.get_ident()
+    calls: list[tuple[str, bool]] = []
+
+    def record(owner: type, name: str):
+        original = getattr(owner, name)
+
+        def wrapper(self, *args, **kwargs):
+            calls.append((name, threading.get_ident() == loop_thread))
+            return original(self, *args, **kwargs)
+
+        return patch.object(owner, name, wrapper)
+
+    watched = [
+        (SqlAlchemyPermissionStore, "list_for_session"),
+        (SqlAlchemyPermissionStore, "list_for_sessions"),
+        (SqlAlchemyPermissionStore, "check_access"),
+        (SqlAlchemyUserPreferencesStore, "get"),
+        (SqlAlchemyConversationStore, "get_conversation"),
+        (SqlAlchemyConversationStore, "has_other_live_session_in_workspace"),
+    ]
+    with patch("omnigent.server.routes._host_worktree.list_worktrees_on_host", _list):
+        async with _client(app, _OWNER) as owner:
+            with contextlib.ExitStack() as stack:
+                for cls, name in watched:
+                    stack.enter_context(record(cls, name))
+                response = await owner.get(f"/v1/sessions/{parent.id}/worktree-status")
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["session_count"] == 5
+    assert {blocker["state"] for blocker in payload["blockers"]} == {"dirty"}
+    assert [name for name, on_loop in calls if on_loop] == []
+    counts = collections.Counter(name for name, _ in calls)
+    # Owners: one batched lookup; preference: one read for the single owner.
+    assert counts["list_for_session"] == 0
+    assert counts["list_for_sessions"] == 1
+    assert counts["get"] == 1
+    # Access resolves through the root once per level, not once per row.
+    assert counts["check_access"] <= 4
+    assert counts["get_conversation"] <= 2
+    # The sharer check excludes each row itself, so it stays one query per row.
+    assert counts["has_other_live_session_in_workspace"] == len(rows)
 
 
 @pytest.mark.parametrize("value", [None, "", "typo", 7])
