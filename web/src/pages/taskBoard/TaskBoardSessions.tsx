@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import { useQueryClient } from "@tanstack/react-query";
+import { clipDisplayWidth } from "./taskBoardWidth";
 import {
   ActivityIcon,
   ArrowLeftRightIcon,
@@ -400,7 +401,11 @@ function SessionLine({
           )}
           <span>
             {[
-              task?.["omnigent.ai:sourceDisplay"]?.identity?.key ?? task?.["omnigent.ai:key"],
+              (() => {
+                const rawKey =
+                  task?.["omnigent.ai:sourceDisplay"]?.identity?.key ?? task?.["omnigent.ai:key"];
+                return rawKey ? clipDisplayWidth(rawKey) : undefined;
+              })(),
               kind === "archived" && session.archivedAt
                 ? t("sessions.archivedAt", { time: clock(session.archivedAt) })
                 : undefined,
@@ -929,9 +934,11 @@ export function TaskBoardSessions({
                   <cite>
                     {task["omnigent.ai:sourceDisplay"]?.identity?.label || taskTitle(task)}
                     {" · "}
-                    {task["omnigent.ai:sourceDisplay"]?.identity?.key ||
-                      task["omnigent.ai:key"] ||
-                      task.uid}
+                    {clipDisplayWidth(
+                      task["omnigent.ai:sourceDisplay"]?.identity?.key ||
+                        task["omnigent.ai:key"] ||
+                        task.uid,
+                    )}
                   </cite>
                 </blockquote>
               </button>

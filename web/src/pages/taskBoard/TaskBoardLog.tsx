@@ -28,6 +28,7 @@ import { boardSourceColors } from "./taskBoardVisual";
 import { BoardIdentityMark } from "./BoardIdentityMark";
 import { TaskBoardFoldText } from "./TaskBoardFoldText";
 import { activityHistoryValue, activityName, boardMoment } from "./taskBoardPresentation";
+import { clipDisplayWidth } from "./taskBoardWidth";
 import type { TaskDisplay } from "./taskBoardDisplay";
 import { t } from "./taskBoardText";
 import {
@@ -276,7 +277,7 @@ export function TaskBoardLog({
         groupIdOf(event),
         t("group.default"),
       );
-    return label ? { label, source: event.source } : undefined;
+    return label ? { label: clipDisplayWidth(label), source: event.source } : undefined;
   };
   const eventState = (event: LogEvent) => {
     const task = taskOf(event);
@@ -398,8 +399,10 @@ export function TaskBoardLog({
               sessions.find((s) => s.id === root)?.title,
               mother?.label !== mother?.id ? mother?.label : undefined,
             ) ?? t("activity.unassigned"))
-          : (activityName(identity?.groupLabel, task?.["omnigent.ai:group"]?.name) ??
-            activitySourceName(event.source, task, sourceLabels));
+          : clipDisplayWidth(
+              activityName(identity?.groupLabel, task?.["omnigent.ai:group"]?.name) ??
+                activitySourceName(event.source, task, sourceLabels),
+            );
     if (!groups.has(key))
       groups.set(key, {
         label,
@@ -673,7 +676,11 @@ export function TaskBoardLog({
                             size={18}
                           />
                           <span>{activitySourceName(row.source, task, sourceLabels)}</span>
-                          {task && activityTaskKey(task) && <code>{activityTaskKey(task)}</code>}
+                          {task && activityTaskKey(task) && (
+                            <code title={activityTaskKey(task)}>
+                              {clipDisplayWidth(activityTaskKey(task)!)}
+                            </code>
+                          )}
                         </span>
                         <ChevronDown size={14} className="lr-chev" />
                       </div>

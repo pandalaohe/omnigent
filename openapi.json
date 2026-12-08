@@ -9403,7 +9403,7 @@
           "key": {
             "anyOf": [
               {
-                "maxLength": 64,
+                "maxLength": 128,
                 "type": "string"
               },
               {
@@ -9487,6 +9487,18 @@
               }
             ],
             "title": "Relatedto"
+          },
+          "series": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Series"
           },
           "start": {
             "anyOf": [
@@ -9646,7 +9658,7 @@
           "key": {
             "anyOf": [
               {
-                "maxLength": 64,
+                "maxLength": 128,
                 "type": "string"
               },
               {
@@ -9731,6 +9743,18 @@
             ],
             "title": "Relatedto"
           },
+          "series": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Series"
+          },
           "start": {
             "anyOf": [
               {
@@ -9793,6 +9817,41 @@
           "reasoningEffort"
         ],
         "title": "NativeReasoningEffortOption",
+        "type": "object"
+      },
+      "NativeSeriesRename": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "project": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project"
+          },
+          "series_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Series Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "series_id",
+          "name"
+        ],
+        "title": "NativeSeriesRename",
         "type": "object"
       },
       "NativeToolData": {
@@ -36167,6 +36226,46 @@
           }
         },
         "summary": "Reopen Native"
+      }
+    },
+    "/v1/me/tasks/native/series": {
+      "patch": {
+        "operationId": "rename_native_series_v1_me_tasks_native_series_patch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NativeSeriesRename"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Rename Native Series V1 Me Tasks Native Series Patch",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Rename Native Series"
       }
     },
     "/v1/me/tasks/project-usage": {

@@ -229,6 +229,29 @@
   gap: 4px;
   font-size: 12px;
   color: var(--muted-foreground);
+  align-content: start;
+}
+.tb-qadd-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.tb-qadd-col-counter {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--muted-foreground);
+}
+.tb-qadd-col-counter.is-over {
+  color: var(--destructive, #dc2626);
+  font-weight: 600;
+}
+.tb-qadd-field-err {
+  font-size: 11.5px;
+  color: var(--destructive, #dc2626);
+  line-height: 1.35;
 }
 .tb-qadd-field input,
 .tb-qadd-field select,

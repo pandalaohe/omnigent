@@ -1443,9 +1443,132 @@ describe("TaskBoardNavBadge, route star ordering, and real project-lane create",
         "/v1/me/tasks/native",
         expect.objectContaining({
           method: "POST",
-          body: expect.stringContaining('"group":{"id":"proj-1","name":"Omnigent Core"}'),
+          body: expect.stringContaining('"project":"proj-1"'),
         }),
       ),
+    );
+  });
+
+  it("shows live 20-column counters in TaskNativeCreate, blocks over-limit save, and submits key + new series", async () => {
+    let postBody: Record<string, unknown> | null = null;
+    mocks.fetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === "/v1/me/tasks/native" && init?.method === "POST") {
+        postBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return Response.json({
+          uid: "n-key-1",
+          title: String(postBody.title),
+          progress: "needs-action",
+          "omnigent.ai:source": "native",
+          "omnigent.ai:key": postBody.key,
+          "omnigent.ai:group": { id: "ser-1", name: postBody.series },
+        });
+      }
+      return Response.json({});
+    });
+
+    const onCreated = vi.fn();
+    renderWithQuery(<TaskNativeCreate sessions={[]} onCreated={onCreated} />);
+    fireEvent.click(screen.getByRole("button", { name: "New task" }));
+    fireEvent.change(screen.getByLabelText("Quick add task"), {
+      target: { value: "Keyed native task" },
+    });
+
+    const keyInput = screen.getByLabelText(/Key \(optional\)/);
+    fireEvent.change(keyInput, { target: { value: "网站首页改版第二阶段-导航" } });
+    expect(screen.getByTestId("native-create-key-counter")).toHaveTextContent("25 / 20 cols");
+    expect(screen.getByTestId("native-create-key-counter")).toHaveClass("is-over");
+    expect(screen.getByRole("button", { name: "Create task" })).toBeDisabled();
+
+    // Fix key to valid 6 cols and enter over-limit new series -> still blocked
+    fireEvent.change(keyInput, { target: { value: "WEB-12" } });
+    expect(screen.getByTestId("native-create-key-counter")).toHaveTextContent("6 / 20 cols");
+
+    fireEvent.change(screen.getByLabelText("Series (optional)"), {
+      target: { value: "__new" },
+    });
+    const seriesInput = screen.getByLabelText(/New series name/);
+    fireEvent.change(seriesInput, { target: { value: "任务看板重设计第四步骤" } });
+    expect(screen.getByTestId("native-create-series-counter")).toHaveTextContent("22 / 20 cols");
+    expect(screen.getByRole("button", { name: "Create task" })).toBeDisabled();
+
+    // Fix series to valid 8 cols -> submit succeeds with key + series
+    fireEvent.change(seriesInput, { target: { value: "网站改版" } });
+    expect(screen.getByTestId("native-create-series-counter")).toHaveTextContent("8 / 20 cols");
+    const submitBtn = screen.getByRole("button", { name: "Create task" });
+    expect(submitBtn).not.toBeDisabled();
+    fireEvent.click(submitBtn);
+    await waitFor(() => expect(onCreated).toHaveBeenCalled());
+    expect(postBody).toMatchObject({
+      title: "Keyed native task",
+      key: "WEB-12",
+      series: "网站改版",
+    });
+  });
+
+  it("renames a native series inline with 20-column counter and shows full text for clipped series headers", async () => {
+    let patchBody: Record<string, unknown> | null = null;
+    mocks.fetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === "/v1/me/tasks/native/series" && init?.method === "PATCH") {
+        patchBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return Response.json({
+          project: "proj-1",
+          series_id: "ser-wide",
+          name: patchBody.name,
+          updated: 1,
+        });
+      }
+      return Response.json({});
+    });
+
+    const longSeriesName = "任务看板重设计第四步骤扩展";
+    const nativeTask: BoardTask = {
+      uid: "n-ser-1",
+      title: "Task in series",
+      progress: "in-process",
+      updated: "2026-12-08T08:00:00Z",
+      "omnigent.ai:source": "native",
+      "omnigent.ai:project": "proj-1",
+      "omnigent.ai:group": {
+        id: "ser-wide",
+        name: longSeriesName,
+        description: "Series full description",
+      },
+    };
+    renderWithQuery(
+      <MemoryRouter>
+        <TaskBoardRoutes
+          tasks={[nativeTask]}
+          sources={[{ id: "native", name: "Omnigent", source: null }]}
+          sessions={[]}
+          aliases={{}}
+          mode="group"
+          onMode={() => {}}
+          focus={[]}
+          onFocus={() => {}}
+          onSelect={() => {}}
+          scheduled={[]}
+        />
+      </MemoryRouter>,
+    );
+
+    // Header clips heading to <= 20 cols while visibly rendering full series name + description.
+    expect(screen.getByRole("heading", { level: 3 })).toHaveTextContent("任务看板重设计第四…");
+    expect(screen.getByText(longSeriesName)).toBeVisible();
+    expect(screen.getByText("Series full description")).toBeVisible();
+
+    // Open inline series rename: over-limit draft disables Save; valid draft calls PATCH.
+    fireEvent.click(screen.getByRole("button", { name: "Rename series" }));
+    const renameInput = screen.getByLabelText("Series name");
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    fireEvent.change(renameInput, { target: { value: "首页改版" } });
+    expect(screen.getByRole("button", { name: "Save" })).not.toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(patchBody).toEqual({
+        project: "proj-1",
+        series_id: "ser-wide",
+        name: "首页改版",
+      }),
     );
   });
 });

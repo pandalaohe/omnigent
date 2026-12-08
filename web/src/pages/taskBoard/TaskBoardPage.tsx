@@ -21,6 +21,7 @@ import { Button } from "@/components/ui/button";
 import { Link } from "@/lib/routing";
 import { Spinner } from "@/components/ui/spinner";
 import { taskIdentity, useTaskBoardData, type BoardTask } from "./taskBoardData";
+import { clipDisplayWidth } from "./taskBoardWidth";
 import {
   useBoardQuota,
   useBoardQuotaCosts,
@@ -396,7 +397,10 @@ function TaskBoardContent({
             options={tasks.map((task) => ({
               id: taskIdentity(task),
               label: taskTitle(task),
-              hint: [task["omnigent.ai:key"], task["omnigent.ai:source"]]
+              hint: [
+                task["omnigent.ai:key"] ? clipDisplayWidth(task["omnigent.ai:key"]) : undefined,
+                task["omnigent.ai:source"],
+              ]
                 .filter(Boolean)
                 .join(" · "),
             }))}

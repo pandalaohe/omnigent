@@ -35,6 +35,7 @@ import {
   PackageCheckIcon,
   ActivityIcon,
   EyeIcon,
+  PencilIcon,
   PinIcon,
   Rows3Icon,
   Rows4Icon,
@@ -42,7 +43,20 @@ import {
 } from "lucide-react";
 import { taskBoardNativeAttentionAvailable } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { taskRef, type AttentionRowRecord } from "./taskAttentionApi";
+import {
+  formatAttentionError,
+  renameNativeSeries,
+  taskRef,
+  useInvalidateAttention,
+  type AttentionRowRecord,
+} from "./taskAttentionApi";
+import {
+  MAX_DISPLAY_COLUMNS,
+  clipDisplayWidth,
+  displayWidth,
+  hasInvalidDisplayChars,
+  isClippedDisplayWidth,
+} from "./taskBoardWidth";
 import { TaskRowAttentionMarks } from "./TaskAttentionGlyphs";
 import { TaskNativeCreate } from "./TaskNativeCreate";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
@@ -211,7 +225,9 @@ function Station({
   );
 }
 const taskKey = (task: BoardTask) =>
-  task["omnigent.ai:sourceDisplay"]?.identity?.key ?? task["omnigent.ai:key"] ?? task.uid;
+  clipDisplayWidth(
+    task["omnigent.ai:sourceDisplay"]?.identity?.key ?? task["omnigent.ai:key"] ?? task.uid,
+  );
 function RouteAgentMark(props: Parameters<typeof BoardIdentityMark>[0]) {
   return props.product === "claude" ? (
     <span className="tb-identity-mark tb-brand-claude" aria-hidden="true">
@@ -418,23 +434,34 @@ function compactRouteLane(entries: RouteEntry[], foldShelved: boolean) {
 
 function RouteLaneRow({
   label,
+  description,
   actions,
+  headerExtra,
   resting,
   expanded,
   compact,
 }: {
   label: string;
+  description?: string;
   actions?: ReactNode;
+  headerExtra?: ReactNode;
   resting: ReactNode;
   expanded?: ReactNode;
   compact: boolean;
 }) {
+  const clippedLabel = clipDisplayWidth(label);
+  const labelClipped = isClippedDisplayWidth(label);
   return (
     <>
       <div className="rt-route-resting" data-compact={compact || undefined}>
         <div className="rt-route-label">
-          <h3 title={label}>{label}</h3>
-          {actions}
+          <div className="rt-route-label-head">
+            <h3 title={label}>{clippedLabel}</h3>
+            {actions}
+          </div>
+          {labelClipped && <p className="rt-route-full-name">{label}</p>}
+          {description && <p className="rt-route-desc">{description}</p>}
+          {headerExtra}
         </div>
         <div className="rt-route-stations">{resting}</div>
       </div>
@@ -468,6 +495,15 @@ function RouteLanes(props: TaskBoardRoutesProps) {
   const [timelineOpen, setTimelineOpen] = useState(false);
   const [watchedOnly, setWatchedOnly] = useState(false);
   const [starredOnly, setStarredOnly] = useState(false);
+  const [renamingSeries, setRenamingSeries] = useState<{
+    laneId: string;
+    seriesId: string;
+    projectId: string | null;
+    draft: string;
+    busy: boolean;
+    error: string | null;
+  } | null>(null);
+  const invalidateAttention = useInvalidateAttention();
   const [createRequest, setCreateRequest] = useState<{
     projectId: string;
     projectName?: string;
@@ -545,7 +581,9 @@ function RouteLanes(props: TaskBoardRoutesProps) {
     project: optionsOf(
       sourceEntries.map(({ project }) => [project || unassignedRouteValue, projectLabel(project)]),
     ),
-    group: optionsOf(groups.map(({ id, name }) => [id, name || t("group.default")])),
+    group: optionsOf(
+      groups.map(({ id, name }) => [id, clipDisplayWidth(name || t("group.default"))]),
+    ),
     state: routeStates.map((value) => ({ value, label: t(`legend.task.${value}`) })),
     host: optionsOf(
       sourceEntries.map(({ host }) => [host || unassignedRouteValue, hostShort(host)]),
@@ -765,6 +803,7 @@ function RouteLanes(props: TaskBoardRoutesProps) {
         ? completed
         : [];
     let laneProjectId = "";
+    let nativeSeriesInfo: { seriesId: string; projectId: string | null } | null = null;
     if (mode === "project") {
       try {
         const parsed = JSON.parse(lane.id) as unknown;
@@ -774,7 +813,63 @@ function RouteLanes(props: TaskBoardRoutesProps) {
       } catch {
         laneProjectId = "";
       }
+    } else if (mode === "group") {
+      try {
+        const parsed = JSON.parse(lane.id) as unknown;
+        if (
+          Array.isArray(parsed) &&
+          parsed[0] === "native" &&
+          typeof parsed[1] === "string" &&
+          parsed[1].length > 0
+        ) {
+          const sampleNative = entries.find((e) => e.task["omnigent.ai:source"] === "native")?.task;
+          const sampleProj = sampleNative?.["omnigent.ai:project"] ?? null;
+          if (sampleNative && parsed[1] !== (sampleProj ?? "")) {
+            nativeSeriesInfo = { seriesId: parsed[1], projectId: sampleProj };
+          }
+        }
+      } catch {
+        nativeSeriesInfo = null;
+      }
     }
+    const laneDescription = entries
+      .map((entry) => entry.task["omnigent.ai:group"]?.description?.trim())
+      .find(Boolean);
+    const isRenamingThis = renamingSeries?.laneId === lane.id;
+    const renameTrimmed = isRenamingThis ? renamingSeries.draft.trim() : "";
+    const renameWidth = isRenamingThis ? displayWidth(renameTrimmed) : 0;
+    const renameInvalid = isRenamingThis && hasInvalidDisplayChars(renamingSeries.draft);
+    const renameOver = isRenamingThis && renameWidth > MAX_DISPLAY_COLUMNS;
+    const renameFieldError = renameInvalid
+      ? t("attn.create.invalidDisplayChars")
+      : renameOver
+        ? t("attn.create.seriesTooWide", { used: renameWidth, limit: MAX_DISPLAY_COLUMNS })
+        : null;
+    const submitSeriesRename = async () => {
+      if (!isRenamingThis || !renamingSeries) return;
+      if (!renameTrimmed) {
+        setRenamingSeries({ ...renamingSeries, error: t("attn.create.seriesRequired") });
+        return;
+      }
+      if (renameFieldError) {
+        setRenamingSeries({ ...renamingSeries, error: renameFieldError });
+        return;
+      }
+      setRenamingSeries({ ...renamingSeries, busy: true, error: null });
+      try {
+        await renameNativeSeries({
+          project: renamingSeries.projectId,
+          series_id: renamingSeries.seriesId,
+          name: renameTrimmed,
+        });
+        setRenamingSeries(null);
+        invalidateAttention();
+      } catch (err) {
+        setRenamingSeries((curr) =>
+          curr ? { ...curr, busy: false, error: formatAttentionError(err) } : null,
+        );
+      }
+    };
     return (
       <SortableRouteLane
         key={lane.id}
@@ -786,6 +881,7 @@ function RouteLanes(props: TaskBoardRoutesProps) {
         {(actions) => (
           <RouteLaneRow
             label={lane.label}
+            description={mode === "group" ? laneDescription : undefined}
             actions={
               nativeAttentionOn &&
               mode === "project" &&
@@ -809,9 +905,91 @@ function RouteLanes(props: TaskBoardRoutesProps) {
                   </button>
                   {actions}
                 </>
+              ) : nativeAttentionOn && nativeSeriesInfo ? (
+                <>
+                  <button
+                    type="button"
+                    className="rt-route-pin"
+                    aria-label={t("attn.series.rename")}
+                    title={t("attn.series.rename")}
+                    onClick={() =>
+                      setRenamingSeries(
+                        isRenamingThis
+                          ? null
+                          : {
+                              laneId: lane.id,
+                              seriesId: nativeSeriesInfo.seriesId,
+                              projectId: nativeSeriesInfo.projectId,
+                              draft: lane.label,
+                              busy: false,
+                              error: null,
+                            },
+                      )
+                    }
+                  >
+                    <PencilIcon size={13} aria-hidden="true" />
+                  </button>
+                  {actions}
+                </>
               ) : (
                 actions
               )
+            }
+            headerExtra={
+              isRenamingThis && renamingSeries ? (
+                <form
+                  className="rt-series-rename"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void submitSeriesRename();
+                  }}
+                >
+                  <div className="rt-series-rename-row">
+                    <input
+                      type="text"
+                      aria-label={t("attn.series.renameLabel")}
+                      value={renamingSeries.draft}
+                      disabled={renamingSeries.busy}
+                      aria-invalid={Boolean(renameFieldError || renamingSeries.error) || undefined}
+                      onChange={(event) =>
+                        setRenamingSeries({
+                          ...renamingSeries,
+                          draft: event.target.value,
+                          error: null,
+                        })
+                      }
+                    />
+                    <span className={`tb-qadd-col-counter${renameOver ? " is-over" : ""}`}>
+                      {t("attn.create.colCounter", {
+                        used: renameWidth,
+                        limit: MAX_DISPLAY_COLUMNS,
+                      })}
+                    </span>
+                  </div>
+                  {(renameFieldError || renamingSeries.error) && (
+                    <p role="alert" className="tb-qadd-field-err">
+                      {renameFieldError ?? renamingSeries.error}
+                    </p>
+                  )}
+                  <div className="rt-series-rename-actions">
+                    <button
+                      type="submit"
+                      className="tb-filter-control"
+                      disabled={renamingSeries.busy || !renameTrimmed || Boolean(renameFieldError)}
+                    >
+                      {t("attn.series.save")}
+                    </button>
+                    <button
+                      type="button"
+                      className="tb-filter-control"
+                      disabled={renamingSeries.busy}
+                      onClick={() => setRenamingSeries(null)}
+                    >
+                      {t("attn.cancel")}
+                    </button>
+                  </div>
+                </form>
+              ) : undefined
             }
             compact={compactRouteLane(entries, foldShelved)}
             resting={
@@ -948,6 +1126,7 @@ function RouteLanes(props: TaskBoardRoutesProps) {
       {nativeAttentionOn && (
         <TaskNativeCreate
           sessions={sessions}
+          tasks={tasks}
           defaultProjectId={
             filters.project && filters.project !== unassignedRouteValue
               ? filters.project

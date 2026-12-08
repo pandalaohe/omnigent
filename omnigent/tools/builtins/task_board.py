@@ -86,8 +86,18 @@ def _check_epoch(value: object, name: str) -> None:
 def _check_native_fields(arguments: Mapping[str, object], *, allow_null: bool) -> None:
     if "project" in arguments and "group" in arguments:
         raise ValueError("Specify either project or group, not both")
+    if "series" in arguments and "group" in arguments:
+        raise ValueError("Specify either series or group, not both")
     if "title" in arguments:
         _require_nonblank_str(arguments["title"], "title", 500)
+    if "key" in arguments:
+        key = arguments["key"]
+        if not (key is None and allow_null):
+            _require_nonblank_str(key, "key", 128)
+    if "series" in arguments:
+        series = arguments["series"]
+        if not (series is None and allow_null):
+            _require_nonblank_str(series, "series", 128)
     if "description" in arguments:
         _check_optional_str(arguments["description"], "description", 20000, allow_null=allow_null)
     if "progress" in arguments:
@@ -121,6 +131,8 @@ def _check_native_fields(arguments: Mapping[str, object], *, allow_null: bool) -
             raise ValueError("group must be an object with a string id")
         else:
             _require_nonblank_str(group["id"], "group.id", 64)
+            if "name" in group and group["name"] is not None:
+                _require_nonblank_str(group["name"], "group.name", 128)
     if "owner" in arguments:
         _check_owner(arguments["owner"], allow_null=allow_null)
 
@@ -137,6 +149,8 @@ def validate_task_arguments(arguments: Mapping[str, object]) -> str:
             "relatedTo",
             "links",
             "project",
+            "key",
+            "series",
             "group",
             "owner",
         },
@@ -151,6 +165,8 @@ def validate_task_arguments(arguments: Mapping[str, object]) -> str:
             "relatedTo",
             "links",
             "project",
+            "key",
+            "series",
             "group",
             "owner",
             "expected_sequence",
@@ -407,7 +423,34 @@ class SysTaskTool(Tool):
                         "relatedTo": {"type": ["object", "null"]},
                         "links": {"type": ["object", "null"]},
                         "project": {"type": ["string", "null"], "maxLength": 64},
-                        "group": {"type": ["object", "null"]},
+                        "key": {
+                            "type": ["string", "null"],
+                            "maxLength": 128,
+                            "description": (
+                                "Optional short key shown as the task's badge. Any format, "
+                                "at most 20 display columns: CJK, full-width, and emoji "
+                                "characters count 2, others 1 (about 10 CJK characters or "
+                                "20 ASCII). If the user has no key in mind, ask them to pick "
+                                "one within this limit, or leave it empty."
+                            ),
+                        },
+                        "series": {
+                            "type": ["string", "null"],
+                            "maxLength": 128,
+                            "description": (
+                                "Optional series name inside the project (or null on update to "
+                                "clear). Any format, at most 20 display columns: CJK, full-width, "
+                                "and emoji characters count 2, others 1 (about 10 CJK characters "
+                                "or 20 ASCII)."
+                            ),
+                        },
+                        "group": {
+                            "type": ["object", "null"],
+                            "description": (
+                                "Optional group/series object {id, name}. group.name follows the "
+                                "same 20 display-column limit."
+                            ),
+                        },
                         "owner": {"type": ["string", "null"], "maxLength": 136},
                         "expected_sequence": {"type": "integer", "minimum": 0},
                         "text": {"type": "string", "minLength": 1, "maxLength": 2000},

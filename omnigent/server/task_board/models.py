@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from datetime import UTC, datetime
@@ -26,6 +27,82 @@ SOURCE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 NATIVE_SOURCE = "native"
 OPEN_PROGRESS = frozenset({"needs-action", "in-process"})
 Progress = Literal["needs-action", "in-process", "completed", "failed", "cancelled"]
+MAX_DISPLAY_COLUMNS = 20
+# K1 shipped in kit 0.5.163; flip to False only if a legacy reporter needs temporary tolerance.
+STRICT_REPORT_GROUP_NAME_WIDTH = True
+
+
+def _char_display_width(ch: str) -> int:
+    if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def display_width(value: str) -> int:
+    """Display columns: East Asian W/F (incl. wide emoji) = 2, combining/format = 0, else 1."""
+    return sum(_char_display_width(ch) for ch in value)
+
+
+def clip_display_width(value: str, limit: int = MAX_DISPLAY_COLUMNS) -> str:
+    """Clip text to at most `limit` display columns, ending in '…' when truncated."""
+    if display_width(value) <= limit:
+        return value
+    if limit <= 1:
+        return "…"[:limit]
+    out: list[str] = []
+    used = 0
+    for ch in value:
+        ch_width = _char_display_width(ch)
+        if used + ch_width > limit - 1:
+            break
+        out.append(ch)
+        used += ch_width
+    return "".join(out).rstrip() + "…"
+
+
+def has_invalid_display_chars(value: str) -> bool:
+    return any(ch in "\r\n\u2028\u2029" or unicodedata.category(ch) == "Cc" for ch in value)
+
+
+def validate_display_width(
+    value: str,
+    *,
+    path: str,
+    field_label: str,
+    limit: int = MAX_DISPLAY_COLUMNS,
+    require_nonblank: bool = False,
+    enforce_width: bool = True,
+) -> str:
+    """Validate single-line display width and return the trimmed value."""
+    if has_invalid_display_chars(value):
+        raise ReportError(
+            "bad_value",
+            path,
+            f"{field_label} cannot contain line breaks or control characters",
+            params={"path": path},
+        )
+    trimmed = value.strip()
+    if require_nonblank and not trimmed:
+        raise ReportError(
+            "bad_value",
+            path,
+            f"{field_label} must not be blank",
+            params={"path": path},
+        )
+    width = display_width(trimmed)
+    if enforce_width and width > limit:
+        raise ReportError(
+            "too_wide",
+            path,
+            (
+                f"{field_label} is {width} display columns; limit {limit} "
+                "(CJK, full-width, and emoji count 2, others 1: about 10 CJK characters "
+                f"or 20 ASCII). Ask the user for a shorter {field_label.lower()}."
+            ),
+            status=422,
+            params={"path": path, "width": width, "limit": limit},
+        )
+    return trimmed
 
 
 def utc_timestamp(value: str) -> float:
@@ -195,6 +272,7 @@ class _Waiting(_Object):
 class _GroupLabel(_Object):
     id: Short
     name: str | None = Field(default=None, max_length=128)
+    description: Line | None = None
 
 
 class _WorkSpan(_Object):
@@ -371,7 +449,45 @@ def validate_planned_times_in_utc_range(value: Mapping[str, Any], prefix: str = 
             raise ReportError("bad_value", path, "Planned time overflows UTC range")
 
 
-def validate_native_task(value: dict[str, Any], *, check_planned_range: bool = True) -> None:
+def _validate_task_display_widths(
+    task: Mapping[str, Any],
+    *,
+    prefix: str = "",
+    strict_group_name: bool = True,
+    require_nonblank: bool = False,
+) -> None:
+    raw_key = task.get("omnigent.ai:key")
+    if isinstance(raw_key, str):
+        key_path = f"{prefix}.omnigent.ai:key" if prefix else "omnigent.ai:key"
+        validate_display_width(
+            raw_key,
+            path=key_path,
+            field_label="Key",
+            require_nonblank=require_nonblank,
+            enforce_width=True,
+        )
+    raw_group = task.get("omnigent.ai:group")
+    if isinstance(raw_group, Mapping):
+        raw_name = raw_group.get("name")
+        if isinstance(raw_name, str):
+            name_path = f"{prefix}.omnigent.ai:group.name" if prefix else "omnigent.ai:group.name"
+            validate_display_width(
+                raw_name,
+                path=name_path,
+                field_label="Series name",
+                require_nonblank=require_nonblank,
+                enforce_width=strict_group_name,
+            )
+
+
+def validate_native_task(
+    value: dict[str, Any],
+    *,
+    check_planned_range: bool = True,
+    check_display_width: bool = True,
+) -> None:
+    if check_display_width:
+        _validate_task_display_widths(value, strict_group_name=True, require_nonblank=True)
     _validate(_Task, value, "")
     owner = value.get("omnigent.ai:owner")
     if owner is not None and (
@@ -417,6 +533,13 @@ def parse_report(body: bytes, content_type: str, limits: TaskBoardLimits) -> Rep
         prefix = f"entries[{i}]" if group is not None else ""
         if group is not None and "@type" in task and task["@type"] != "Task":
             continue
+        if isinstance(task, Mapping):
+            _validate_task_display_widths(
+                task,
+                prefix=prefix,
+                strict_group_name=STRICT_REPORT_GROUP_NAME_WIDTH,
+                require_nonblank=False,
+            )
         _validate(_Task, task, prefix)
         validate_planned_times_in_utc_range(task, prefix)
         for read_only in (

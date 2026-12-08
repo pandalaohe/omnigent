@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect, type CSSProperties } from "react";
 import { ChevronDownIcon, ChevronRightIcon, XIcon } from "lucide-react";
 import { t } from "./taskBoardText";
+import { clipDisplayWidth } from "./taskBoardWidth";
 import { routeState, type MapGroup, type RouteEntry } from "./taskBoardRouteModel";
 
 export function RouteGroupsPanel({
@@ -113,7 +114,9 @@ export function RouteGroupsPanel({
                           )
                         }
                       />
-                      <span>{group.name || t("group.default")}</span>
+                      <span title={group.name || t("group.default")}>
+                        {clipDisplayWidth(group.name || t("group.default"))}
+                      </span>
                       <small>{t("routes.stops", { count })}</small>
                     </label>
                   ))}
@@ -277,7 +280,7 @@ export function TaskBoardRouteFocus({
                   onChange={() => toggle([group.id])}
                 />
                 {bullet(group.color, group.badge)}
-                <span>{group.name}</span>
+                <span title={group.name}>{clipDisplayWidth(group.name)}</span>
                 {open(group) > 0 && <em>{open(group)}</em>}
               </label>
             ))}

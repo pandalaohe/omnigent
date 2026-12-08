@@ -7,6 +7,7 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
+import { clipDisplayWidth } from "./taskBoardWidth";
 import { EllipsisIcon, GripVerticalIcon, XIcon } from "lucide-react";
 import {
   closestCenter,
@@ -315,7 +316,7 @@ export function TaskBoardRoutePins({
   const groupChoice = (group: MapGroup): Choice => ({
     kind: "groups",
     id: group.id,
-    label: group.name || t("group.default"),
+    label: clipDisplayWidth(group.name || t("group.default")),
     hint: sourceName(group.source),
     color: group.color,
     badge: group.badge,
@@ -324,7 +325,12 @@ export function TaskBoardRoutePins({
     kind: "tasks",
     id: taskIdentity(task),
     label: taskTitle(task),
-    hint: [task["omnigent.ai:key"], group.name].filter(Boolean).join(" · "),
+    hint: [
+      task["omnigent.ai:key"] ? clipDisplayWidth(task["omnigent.ai:key"]) : undefined,
+      group.name ? clipDisplayWidth(group.name) : undefined,
+    ]
+      .filter(Boolean)
+      .join(" · "),
     color: group.color,
     badge: group.badge,
   });

@@ -176,7 +176,9 @@ export function routeEntries(
         .sort((a, b) => b.at - a.at);
       const latest = links[0];
       const project =
-        (task["omnigent.ai:source"] === "native" ? task["omnigent.ai:group"]?.id : undefined) ??
+        (task["omnigent.ai:source"] === "native"
+          ? (task["omnigent.ai:project"] ?? task["omnigent.ai:group"]?.id)
+          : undefined) ??
         latest?.session?.project_id ??
         links.find((link) => link.session?.project_id)?.session?.project_id;
       const reportedHost = latest?.host ?? "";
