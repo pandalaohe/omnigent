@@ -57,6 +57,7 @@ from omnigent.stores.task_board_snapshots import (
     apply_snapshot,
     digest,
     guard_sources,
+    is_counter_visible,
     is_shadow,
     source_pin,
 )
@@ -470,7 +471,7 @@ class TaskBoardStore:
         source.project_id = project_id
         if old_key == new_key:
             return
-        visible = not is_shadow(source)
+        visible = is_counter_visible(source)
         scope_deltas: dict[tuple[str, str], int] = {}
         hour_deltas: dict[tuple[str, int], list[int]] = {}
         last_uid: str | None = None
@@ -577,20 +578,19 @@ class TaskBoardStore:
                         self._reassign_source_project_in_tx(
                             session, owner, source, resolved_project
                         )
-            was_shadow = is_shadow(source)
+            was_visible = is_counter_visible(source)
             timestamp = now.timestamp() if now is not None else datetime.now(UTC).timestamp()
 
             def remove_items(rows: list[SqlTaskBoardItem], as_of: float) -> None:
-                visible = not was_shadow
                 scope_deltas: dict[tuple[str, str], int] = {}
                 hour_deltas: dict[tuple[str, int], list[int]] = {}
                 for row in rows:
-                    before = _counter_state(row, visible=visible)
+                    before = _counter_state(row, visible=was_visible)
                     row.gone_at = row.changed_at = as_of
                     row.planned_key = None
-                    after = _counter_state(row, visible=visible)
+                    after = _counter_state(row, visible=was_visible)
                     _record_counter_delta(scope_deltas, hour_deltas, before, after)
-                if visible:
+                if was_visible:
                     _apply_counter_deltas(session, owner, scope_deltas, hour_deltas)
 
             outcome = apply_snapshot(
@@ -598,17 +598,15 @@ class TaskBoardStore:
                 source,
                 report,
                 lambda delta: self._apply_report(
-                    session, owner, source_id, source, delta, timestamp, visible=not was_shadow
+                    session, owner, source_id, source, delta, timestamp, visible=was_visible
                 ),
-                timestamp=timestamp,
                 remove_items=remove_items,
+                timestamp=timestamp,
             )
-            now_shadow = is_shadow(source)
-            if was_shadow != now_shadow:
+            now_visible = is_counter_visible(source)
+            if was_visible != now_visible:
                 session.flush()
-                self._adjust_source_visibility_counters(
-                    session, owner, source_id, add=not now_shadow
-                )
+                self._adjust_source_visibility_counters(session, owner, source_id, add=now_visible)
             return outcome
 
         return run_write_transaction(self._writes, "report_tasks", apply)
@@ -1237,9 +1235,13 @@ class TaskBoardStore:
                 row.project_key = row.group_id[:72]
             raw_key = body.get("omnigent.ai:key")
             row.key_text = raw_key[:64] if isinstance(raw_key, str) else ""
-            row.closed_at = row.closed_seen_at = (
-                None if progress in OPEN_PROGRESS else (row.closed_at or now)
-            )
+            if progress in OPEN_PROGRESS:
+                row.closed_at = None
+                row.closed_seen_at = None
+            else:
+                if body.get("progress") != previous_progress or row.closed_at is None:
+                    row.closed_at = now
+                row.closed_seen_at = row.closed_seen_at or now
             row.closed_key = (
                 None
                 if progress in OPEN_PROGRESS
@@ -1399,7 +1401,18 @@ class TaskBoardStore:
             if query.project is not None:
                 statement = statement.where(SqlTaskBoardItem.project_key == query.project)
             if query.group is not None:
-                statement = statement.where(SqlTaskBoardItem.group_id == query.group)
+                if query.project is not None:
+                    statement = statement.where(SqlTaskBoardItem.group_id == query.group)
+                else:
+                    statement = statement.where(
+                        or_(
+                            SqlTaskBoardItem.group_id == query.group,
+                            and_(
+                                SqlTaskBoardItem.source_id == NATIVE_SOURCE,
+                                SqlTaskBoardItem.project_key == query.group,
+                            ),
+                        )
+                    )
             if not query.include_gone and not changes:
                 statement = statement.where(SqlTaskBoardItem.gone_at.is_(None))
             if query.changed_after is not None:
@@ -1671,11 +1684,43 @@ class TaskBoardStore:
                 return (next(iter(visible)), key)
             return None
 
+        native_compat_project_ids = sorted(
+            {
+                row.project_key
+                for row in rows
+                if row.source_id == NATIVE_SOURCE
+                and row.project_key
+                and "omnigent.ai:group" not in row.body
+            }
+        )
+        native_project_names: dict[str, str] = {}
+        if native_compat_project_ids:
+            ws = current_workspace_id()
+            for offset in range(0, len(native_compat_project_ids), 250):
+                chunk = native_compat_project_ids[offset : offset + 250]
+                for proj_id, proj_name in session.execute(
+                    select(SqlProject.id, SqlProject.name).where(
+                        SqlProject.workspace_id == ws,
+                        SqlProject.id.in_(chunk),
+                    )
+                ):
+                    if proj_id and proj_name:
+                        native_project_names[str(proj_id)] = str(proj_name)
+
         result = []
         for row in rows:
             item = {**row.body, "progress": row.progress, "omnigent.ai:source": row.source_id}
             if row.project_key:
                 item["omnigent.ai:project"] = row.project_key
+            if (
+                row.source_id == NATIVE_SOURCE
+                and row.project_key
+                and "omnigent.ai:group" not in item
+            ):
+                compat_group: dict[str, str] = {"id": row.project_key}
+                if row.project_key in native_project_names:
+                    compat_group["name"] = native_project_names[row.project_key]
+                item["omnigent.ai:group"] = compat_group
             item.pop("omnigent.ai:relatedSessions", None)
             work_spans = row.body.get("omnigent.ai:workedBy")
             if row.source_id == NATIVE_SOURCE and work_spans:
@@ -1715,6 +1760,21 @@ class TaskBoardStore:
                 item["omnigent.ai:history"] = histories.get((row.source_id, row.uid), [])
             result.append(item)
         return result
+
+    def get_native_scope(self, owner: str, uid: str) -> tuple[str, str] | None:
+        """Return persisted (project_key, group_id) for one native item, or None."""
+
+        def read(session: Session) -> tuple[str, str] | None:
+            row = session.execute(
+                select(SqlTaskBoardItem.project_key, SqlTaskBoardItem.group_id).where(
+                    *self._scope(SqlTaskBoardItem, owner),
+                    SqlTaskBoardItem.source_id == NATIVE_SOURCE,
+                    SqlTaskBoardItem.uid == uid,
+                )
+            ).one_or_none()
+            return (str(row[0]), str(row[1])) if row is not None else None
+
+        return self._read("read_native_scope", read)
 
     def get_item(
         self,
@@ -1894,7 +1954,7 @@ class TaskBoardStore:
             )
             if source is None:
                 return False
-            if not is_shadow(source):
+            if is_counter_visible(source):
                 self._adjust_source_visibility_counters(session, owner, source_id, add=False)
             for model in (SqlTaskBoardHistory, SqlTaskBoardItem, SqlTaskBoardSource):
                 session.execute(

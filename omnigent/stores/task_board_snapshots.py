@@ -49,6 +49,14 @@ def is_shadow(source: SqlTaskBoardSource) -> bool:
     return bool((source.snapshot_state or {}).get("shadow"))
 
 
+def is_counter_visible(source: SqlTaskBoardSource) -> bool:
+    """True iff the source's non-gone items are visible to board reads and counters."""
+    if is_shadow(source):
+        return False
+    phase = (source.snapshot_state or {}).get("phase")
+    return not phase or phase == "published"
+
+
 def is_snapshot(source: SqlTaskBoardSource) -> bool:
     return bool((source.snapshot_state or {}).get("phase"))
 
@@ -182,8 +190,8 @@ def apply_snapshot(
     report: Report,
     apply_delta: Callable[[Report], WriteOutcome],
     *,
+    remove_items: Callable[[list[SqlTaskBoardItem], float], None],
     timestamp: float | None = None,
-    remove_items: Callable[[list[SqlTaskBoardItem], float], None] | None = None,
 ) -> WriteOutcome:
     group = report.group or {}
     display = group.get("omnigent.ai:sourceDisplay", {})
@@ -323,7 +331,7 @@ def _append(
     state: dict[str, Any],
     apply_delta: Callable[[Report], WriteOutcome],
     *,
-    remove_items: Callable[[list[SqlTaskBoardItem], float], None] | None = None,
+    remove_items: Callable[[list[SqlTaskBoardItem], float], None],
 ) -> SnapshotOutcome:
     index = header.get("chunkIndex")
     if type(index) is not int or not 0 <= index < header["chunkCount"]:
@@ -334,12 +342,16 @@ def _append(
         raise ReportError("bad_value", "entries", "An append must contain a delta")
     if len(set(uids)) != len(uids) or set(uids).intersection(state["uids"]):
         conflict("chunk_conflict", "entries")
-    rows = {
-        row.uid: row
+    rows: dict[str, SqlTaskBoardItem] = {}
+    for offset in range(0, len(uids), 500):
+        chunk = uids[offset : offset + 500]
         for row in session.scalars(
-            select(SqlTaskBoardItem).where(*_scope(SqlTaskBoardItem, source))
-        )
-    }
+            select(SqlTaskBoardItem).where(
+                *_scope(SqlTaskBoardItem, source),
+                SqlTaskBoardItem.uid.in_(chunk),
+            )
+        ):
+            rows[row.uid] = row
     for task in report.tasks:
         row = rows.get(task["uid"])
         if row is None:
@@ -354,12 +366,7 @@ def _append(
     result = apply_delta(Report(report.tasks))
     as_of = utc_timestamp(state["manifest"]["asOf"])
     if removals:
-        if remove_items is not None:
-            remove_items([rows[uid] for uid in removals], as_of)
-        else:
-            for uid in removals:
-                rows[uid].gone_at = rows[uid].changed_at = as_of
-                rows[uid].planned_key = None
+        remove_items([rows[uid] for uid in removals], as_of)
     state["uids"] = [*state["uids"], *uids]
     return SnapshotOutcome(**asdict(result), snapshot={})
 

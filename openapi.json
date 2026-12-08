@@ -28654,6 +28654,9 @@
             "title": "Project Id"
           }
         },
+        "required": [
+          "project_id"
+        ],
         "title": "_SourceProjectPatch",
         "type": "object"
       }

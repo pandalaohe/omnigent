@@ -14,7 +14,12 @@ from alembic.script import ScriptDirectory
 from sqlalchemy.orm import Session
 
 from omnigent.db.cockroachdb import _crdb_server_version, _prepare_crdb_schema_transaction
-from omnigent.db.db_models import SqlTaskBoardHistory, SqlTaskBoardItem, SqlTaskBoardSource
+from omnigent.db.db_models import (
+    SqlProject,
+    SqlTaskBoardHistory,
+    SqlTaskBoardItem,
+    SqlTaskBoardSource,
+)
 from omnigent.db.utils import _build_alembic_config, get_or_create_engine
 
 _STORE_KEYS_REVISION = "a88c20261209"
@@ -175,18 +180,29 @@ def test_task_board_store_keys_migration_upgrade_backfill_downgrade(db_uri: str)
     try:
         with engine.begin() as conn:
             conn.execute(
+                sa.insert(SqlProject.__table__).values(
+                    workspace_id=0,
+                    id=proj_native,
+                    name="Native Proj",
+                    user_id=owner,
+                    created_at=int(created_open_ts),
+                )
+            )
+            conn.execute(
                 sa.text(
                     "INSERT INTO task_board_sources "
                     "(workspace_id, owner_id, source_id, created_at, issues, snapshot_state) "
                     "VALUES "
                     "(0, :owner, 'native', :t0, '[]', NULL), "
                     "(0, :owner, 'example-eng', :t0, '[]', NULL), "
-                    "(0, :owner, 'shadow-src', :t0, '[]', :shadow_state)"
+                    "(0, :owner, 'shadow-src', :t0, '[]', :shadow_state), "
+                    "(0, :owner, 'staging-src', :t0, '[]', :staging_state)"
                 ),
                 {
                     "owner": owner,
                     "t0": created_open_ts,
                     "shadow_state": json.dumps({"shadow": True}),
+                    "staging_state": json.dumps({"phase": "staging", "id": "snap-1"}),
                 },
             )
             seed_items = [
@@ -354,6 +370,82 @@ def test_task_board_store_keys_migration_upgrade_backfill_downgrade(db_uri: str)
                     created_open_ts,
                     None,
                 ),
+                # Staging snapshot source item: excluded from counters until published.
+                (
+                    0,
+                    owner,
+                    "staging-src",
+                    "stg-1",
+                    json.dumps(
+                        {
+                            "@type": "Task",
+                            "uid": "stg-1",
+                            "updated": "2026-12-08T01:15:00Z",
+                            "created": "2026-12-08T01:15:00Z",
+                            "title": "Staging item",
+                            "progress": "needs-action",
+                        }
+                    ),
+                    "needs-action",
+                    "stg",
+                    created_open_ts,
+                    0,
+                    None,
+                    None,
+                    created_open_ts,
+                    None,
+                ),
+                # Trailing-space series ('x' vs 'x ') verify MySQL utf8mb4_0900_bin no-pad PK.
+                (
+                    0,
+                    owner,
+                    "example-eng",
+                    "space-plain",
+                    json.dumps(
+                        {
+                            "@type": "Task",
+                            "uid": "space-plain",
+                            "updated": "2026-12-08T01:15:00Z",
+                            "created": "2026-12-08T01:15:00Z",
+                            "title": "Series x",
+                            "progress": "needs-action",
+                            "omnigent.ai:group": {"id": "x"},
+                        }
+                    ),
+                    "needs-action",
+                    "x",
+                    created_open_ts,
+                    0,
+                    None,
+                    None,
+                    created_open_ts,
+                    None,
+                ),
+                (
+                    0,
+                    owner,
+                    "example-eng",
+                    "space-trailing",
+                    json.dumps(
+                        {
+                            "@type": "Task",
+                            "uid": "space-trailing",
+                            "updated": "2026-12-08T01:15:00Z",
+                            "created": "2026-12-08T01:15:00Z",
+                            "title": "Series x space",
+                            "progress": "needs-action",
+                            "omnigent.ai:group": {"id": "x "},
+                        }
+                    ),
+                    "needs-action",
+                    "x ",
+                    created_open_ts,
+                    0,
+                    None,
+                    None,
+                    created_open_ts,
+                    None,
+                ),
             ]
             # Add 520 extra reported items so PK-batched backfill crosses multiple batches.
             for idx in range(520):
@@ -507,6 +599,8 @@ def test_task_board_store_keys_migration_upgrade_backfill_downgrade(db_uri: str)
                 (proj_native, ""): 1,
                 ("src:example-eng", "series-a"): 1,
                 ("src:example-eng", "series-b"): 520,
+                ("src:example-eng", "x"): 1,
+                ("src:example-eng", "x "): 1,
             }
 
             hour_01 = int(datetime(2026, 12, 8, 1, 0, 0, tzinfo=UTC).timestamp())
@@ -527,7 +621,7 @@ def test_task_board_store_keys_migration_upgrade_backfill_downgrade(db_uri: str)
                 (proj_native, hour_01): (0, 1),
                 (proj_native, hour_02): (0, 1),
                 (proj_native, hour_04): (1, 0),
-                ("src:example-eng", hour_01): (0, 521),
+                ("src:example-eng", hour_01): (0, 523),
                 ("src:example-eng", hour_02): (0, 1),
                 ("src:example-eng", hour_05): (1, 0),
             }
@@ -556,7 +650,10 @@ def test_task_board_store_keys_migration_upgrade_backfill_downgrade(db_uri: str)
             restored_body = (
                 json.loads(restored[1]) if isinstance(restored[1], str) else restored[1]
             )
-            assert restored_body["omnigent.ai:group"]["id"] == proj_native
+            assert restored_body["omnigent.ai:group"] == {
+                "id": proj_native,
+                "name": "Native Proj",
+            }
             assert "omnigent.ai:project" not in restored_body
     finally:
         with engine.begin() as conn:
@@ -566,6 +663,7 @@ def test_task_board_store_keys_migration_upgrade_backfill_downgrade(db_uri: str)
             conn.execute(
                 sa.text("DELETE FROM task_board_sources WHERE owner_id = :owner"), {"owner": owner}
             )
+            conn.execute(sa.delete(SqlProject.__table__).where(SqlProject.id == proj_native))
         _alembic_command(db_uri, engine, "upgrade", "head")
         with engine.begin() as conn:
             conn.execute(
@@ -575,4 +673,77 @@ def test_task_board_store_keys_migration_upgrade_backfill_downgrade(db_uri: str)
             conn.execute(
                 sa.text("DELETE FROM task_board_scope_counts WHERE owner_id = :owner"),
                 {"owner": owner},
+            )
+
+
+def test_task_board_store_keys_downgrade_refuses_lossy_s3_state(db_uri: str) -> None:
+    """Downgrade refuses before mutating schema when S3-only assignments or series exist."""
+    import pytest
+
+    engine = get_or_create_engine(db_uri)
+    owner = "lossy-owner@example.test"
+    proj_id = "22222222222222222222222222222222"
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                sa.text(
+                    "INSERT INTO task_board_sources "
+                    "(workspace_id, owner_id, source_id, created_at, issues, project_id) "
+                    "VALUES (0, :owner, 'assigned-src', 1.0, '[]', :pid)"
+                ),
+                {"owner": owner, "pid": proj_id},
+            )
+        with pytest.raises(RuntimeError, match="project_id"):
+            _alembic_command(db_uri, engine, "downgrade", _STORE_KEYS_PARENT)
+        assert "task_board_close_hours" in sa.inspect(engine).get_table_names()
+
+        with engine.begin() as conn:
+            conn.execute(
+                sa.text(
+                    "UPDATE task_board_sources SET project_id = NULL "
+                    "WHERE owner_id = :owner AND source_id = 'assigned-src'"
+                ),
+                {"owner": owner},
+            )
+            conn.execute(
+                sa.text(
+                    "INSERT INTO task_board_sources "
+                    "(workspace_id, owner_id, source_id, created_at, issues, snapshot_state) "
+                    "VALUES (0, :owner, 'native', 1.0, '[]', :native_state)"
+                ),
+                {"owner": owner, "native_state": json.dumps({"native": True})},
+            )
+            conn.execute(
+                sa.text(
+                    "INSERT INTO task_board_items "
+                    "(workspace_id, owner_id, source_id, uid, body, progress, group_id, "
+                    "project_key, source_updated, sequence, changed_at, key_text) "
+                    "VALUES (0, :owner, 'native', 'nat-mixed', :body, 'needs-action', "
+                    "'series-1', :pid, 1.0, 0, 1.0, '')"
+                ),
+                {
+                    "owner": owner,
+                    "pid": proj_id,
+                    "body": json.dumps(
+                        {
+                            "@type": "Task",
+                            "uid": "nat-mixed",
+                            "updated": "2026-12-08T01:00:00Z",
+                            "title": "Mixed",
+                            "omnigent.ai:project": proj_id,
+                            "omnigent.ai:group": {"id": "series-1"},
+                        }
+                    ),
+                },
+            )
+        with pytest.raises(RuntimeError, match="separate series"):
+            _alembic_command(db_uri, engine, "downgrade", _STORE_KEYS_PARENT)
+        assert "task_board_scope_counts" in sa.inspect(engine).get_table_names()
+    finally:
+        with engine.begin() as conn:
+            conn.execute(
+                sa.text("DELETE FROM task_board_items WHERE owner_id = :owner"), {"owner": owner}
+            )
+            conn.execute(
+                sa.text("DELETE FROM task_board_sources WHERE owner_id = :owner"), {"owner": owner}
             )

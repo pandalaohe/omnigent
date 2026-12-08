@@ -63,7 +63,7 @@ def _query_time(value: str | None, path: str) -> str | None:
 
 class _SourceProjectPatch(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
-    project_id: str | None = Field(default=None, min_length=1, max_length=64)
+    project_id: str | None = Field(min_length=1, max_length=64)
 
 
 class _TaskBoardRoute(APIRoute):

@@ -235,7 +235,7 @@ def _native_fields(
     fields: dict[str, Any],
     auth_provider: AuthProvider | None,
     *,
-    existing_item: dict[str, Any] | None = None,
+    existing_scope: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
     explicit_project = "project" in fields
     if explicit_project:
@@ -245,21 +245,34 @@ def _native_fields(
                 raise ReportError("bad_value", "project", "Expected project id")
             project = _project(request, owner, project_id, auth_provider)
             fields["project"] = project.id
-    group = fields.get("group")
-    if group is not None:
-        group_id = group.get("id")
-        if not isinstance(group_id, str):
-            raise ReportError("bad_value", "group.id", "Expected group id")
-        already_separated = (
-            existing_item is not None
-            and isinstance(existing_item.get("omnigent.ai:project"), str)
-            and bool(existing_item["omnigent.ai:project"])
-            and existing_item["omnigent.ai:project"]
-            != (existing_item.get("omnigent.ai:group") or {}).get("id")
-        )
-        if not explicit_project and not already_separated:
-            project = _project(request, owner, group_id, auth_provider)
-            fields["group"] = {"id": project.id, "name": project.name}
+    if "group" in fields:
+        group = fields["group"]
+        if group is None:
+            if not explicit_project:
+                # Legacy group=None clears project unless the item carries a persisted series.
+                has_series = bool(existing_scope and existing_scope[1])
+                if not has_series:
+                    fields["project"] = None
+                    fields.pop("group", None)
+        else:
+            group_id = group.get("id")
+            if not isinstance(group_id, str):
+                raise ReportError("bad_value", "group.id", "Expected group id")
+            if not explicit_project:
+                project_store = getattr(request.app.state, "project_store", None)
+                matched = (
+                    project_store.get(
+                        group_id, user_id=owner if auth_provider is not None else None
+                    )
+                    if project_store is not None
+                    else None
+                )
+                if matched is not None:
+                    # Legacy group=<project> callers move project_key without polluting group_id.
+                    fields["project"] = matched.id
+                    fields.pop("group", None)
+                elif not (existing_scope and existing_scope[0]):
+                    raise ReportError("not_found", "project", "Project not found", status=404)
     assigned = fields.get("owner")
     if isinstance(assigned, str) and assigned.startswith("session:"):
         session = _session(request, owner, assigned.removeprefix("session:"), auth_provider)
@@ -353,8 +366,8 @@ def add_task_attention_routes(
     ) -> dict[str, Any]:
         owner, actor = await mutation(request)
         raw_fields = body.model_dump(exclude={"expected_sequence"}, exclude_unset=True)
-        existing_item = (
-            await asyncio.to_thread(store.get_item, owner, "native", uid)
+        existing_scope = (
+            await asyncio.to_thread(store.get_native_scope, owner, uid)
             if "group" in raw_fields and "project" not in raw_fields
             else None
         )
@@ -364,7 +377,7 @@ def add_task_attention_routes(
             owner,
             raw_fields,
             auth_provider,
-            existing_item=existing_item,
+            existing_scope=existing_scope,
         )
         settings = await asyncio.to_thread(personal_settings, request, owner)
         updated = await asyncio.to_thread(

@@ -3186,6 +3186,8 @@ class SqlTaskBoardItem(OmnigentBase):
             "project_key",
             "group_id",
             "closed_key",
+            "uid",
+            "source_id",
         ),
         Index(
             "ix_task_board_items_project_closed",
@@ -3193,6 +3195,8 @@ class SqlTaskBoardItem(OmnigentBase):
             "owner_id",
             "project_key",
             "closed_key",
+            "uid",
+            "source_id",
         ),
         Index(
             "ix_task_board_items_source_group_closed",
@@ -3201,8 +3205,16 @@ class SqlTaskBoardItem(OmnigentBase):
             "source_id",
             "group_id",
             "closed_key",
+            "uid",
         ),
-        Index("ix_task_board_items_closed_key", "workspace_id", "owner_id", "closed_key"),
+        Index(
+            "ix_task_board_items_closed_key",
+            "workspace_id",
+            "owner_id",
+            "closed_key",
+            "uid",
+            "source_id",
+        ),
         Index("ix_task_board_items_planned_key", "workspace_id", "owner_id", "planned_key"),
         Index("ix_task_board_items_key_text", "workspace_id", "owner_id", "key_text"),
     )

@@ -29,24 +29,27 @@ _BATCH_SIZE = 500
 _ITEM_INDEXES: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "ix_task_board_items_project_group_closed",
-        ("workspace_id", "owner_id", "project_key", "group_id", "closed_key"),
+        ("workspace_id", "owner_id", "project_key", "group_id", "closed_key", "uid", "source_id"),
     ),
     (
         "ix_task_board_items_project_closed",
-        ("workspace_id", "owner_id", "project_key", "closed_key"),
+        ("workspace_id", "owner_id", "project_key", "closed_key", "uid", "source_id"),
     ),
     (
         "ix_task_board_items_source_group_closed",
-        ("workspace_id", "owner_id", "source_id", "group_id", "closed_key"),
+        ("workspace_id", "owner_id", "source_id", "group_id", "closed_key", "uid"),
     ),
-    ("ix_task_board_items_closed_key", ("workspace_id", "owner_id", "closed_key")),
+    (
+        "ix_task_board_items_closed_key",
+        ("workspace_id", "owner_id", "closed_key", "uid", "source_id"),
+    ),
     ("ix_task_board_items_planned_key", ("workspace_id", "owner_id", "planned_key")),
     ("ix_task_board_items_key_text", ("workspace_id", "owner_id", "key_text")),
 )
 
 
 def _key(length: int) -> sa.String:
-    return sa.String(length).with_variant(sa.String(length, collation="utf8mb4_bin"), "mysql")
+    return sa.String(length).with_variant(sa.String(length, collation="utf8mb4_0900_bin"), "mysql")
 
 
 def _hour_bucket(ts: float) -> int:
@@ -145,9 +148,11 @@ def _backfill_upgrade(conn: sa.Connection) -> None:
         )
     ):
         state = _decode_json(row.snapshot_state)
+        phase = state.get("phase")
+        visible = not bool(state.get("shadow")) and (not phase or phase == "published")
         source_meta[(int(row.workspace_id), str(row.owner_id), str(row.source_id))] = (
             str(row.project_id) if row.project_id else None,
-            bool(state.get("shadow")),
+            visible,
         )
 
     hour_totals: dict[tuple[int, str, str, int], list[int]] = {}
@@ -186,7 +191,7 @@ def _backfill_upgrade(conn: sa.Connection) -> None:
             body = _decode_json(row.body)
             progress = str(row.progress)
             group_id = str(row.group_id or "")
-            source_project_id, shadow = source_meta.get((ws, owner, src), (None, False))
+            source_project_id, visible = source_meta.get((ws, owner, src), (None, True))
 
             body_changed = False
             new_group_id = group_id
@@ -246,7 +251,7 @@ def _backfill_upgrade(conn: sa.Connection) -> None:
                 .values(**values)
             )
 
-            if row.gone_at is None and not shadow:
+            if row.gone_at is None and visible:
                 opened_hour = _hour_bucket(_created_timestamp(body, float(row.source_updated)))
                 o_key = (ws, owner, project_key, opened_hour)
                 bucket = hour_totals.get(o_key)
@@ -305,6 +310,29 @@ def _backfill_upgrade(conn: sa.Connection) -> None:
         conn.execute(sa.insert(scope_counts), scope_rows[offset : offset + _BATCH_SIZE])
 
 
+def _preflight_lossless_downgrade(conn: sa.Connection) -> None:
+    """Refuse downgrade before mutation when S3-only assignments or series cannot round-trip."""
+    assigned = conn.execute(
+        sa.text("SELECT 1 FROM task_board_sources WHERE project_id IS NOT NULL LIMIT 1")
+    ).first()
+    if assigned is not None:
+        raise RuntimeError(
+            "Clear task_board_sources.project_id assignments before downgrading a88c20261209"
+        )
+    mixed = conn.execute(
+        sa.text(
+            "SELECT 1 FROM task_board_items "
+            "WHERE source_id = :native AND project_key != '' AND group_id != '' "
+            "AND project_key != group_id LIMIT 1"
+        ),
+        {"native": NATIVE_SOURCE},
+    ).first()
+    if mixed is not None:
+        raise RuntimeError(
+            "Native tasks carrying both a project and a separate series cannot downgrade cleanly"
+        )
+
+
 def _restore_native_groups_for_downgrade(conn: sa.Connection) -> None:
     meta = sa.MetaData()
     items = sa.Table(
@@ -318,6 +346,19 @@ def _restore_native_groups_for_downgrade(conn: sa.Connection) -> None:
         sa.Column("group_id", _key(64)),
         sa.Column("project_key", _key(72)),
     )
+    project_names: dict[tuple[int, str], str] = {}
+    inspector = sa.inspect(conn)
+    if "projects" in inspector.get_table_names():
+        for ws_id, proj_id, proj_name in conn.execute(
+            sa.text("SELECT workspace_id, id, name FROM projects")
+        ):
+            if proj_id and proj_name:
+                pid_str = (
+                    bytes(proj_id).hex()
+                    if isinstance(proj_id, (bytes, bytearray, memoryview))
+                    else str(proj_id)
+                )
+                project_names[(int(ws_id), pid_str)] = str(proj_name)
     last_pk: tuple[int, str, str, str] | None = None
     while True:
         stmt = (
@@ -355,7 +396,11 @@ def _restore_native_groups_for_downgrade(conn: sa.Connection) -> None:
             if "omnigent.ai:project" in body:
                 proj = body.pop("omnigent.ai:project")
                 if "omnigent.ai:group" not in body and isinstance(proj, str) and proj:
-                    body["omnigent.ai:group"] = {"id": proj[:64]}
+                    group_payload: dict[str, str] = {"id": proj[:64]}
+                    proj_name = project_names.get((ws, proj))
+                    if proj_name:
+                        group_payload["name"] = proj_name
+                    body["omnigent.ai:group"] = group_payload
                 changed = True
             if changed:
                 conn.execute(
@@ -431,6 +476,7 @@ def downgrade() -> None:
 
     parent_join.downgrade()
     if not op.get_context().as_sql:
+        _preflight_lossless_downgrade(op.get_bind())
         _restore_native_groups_for_downgrade(op.get_bind())
 
     op.drop_table("task_board_scope_counts")

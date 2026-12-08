@@ -10,6 +10,7 @@ import httpx
 import pytest
 import sqlalchemy as sa
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from sqlalchemy import event
 
 from omnigent.db.db_models import (
@@ -19,15 +20,18 @@ from omnigent.db.db_models import (
     SqlTaskBoardSource,
 )
 from omnigent.db.utils import get_or_create_engine
+from omnigent.errors import OmnigentError
 from omnigent.server.auth import UnifiedAuthProvider
 from omnigent.server.routes.task_board import create_task_board_router
 from omnigent.server.task_board.models import (
     ReportError,
     TaskBoardLimits,
     parse_report,
+    planned_timestamp,
     utc_text,
 )
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from omnigent.stores.task_board_snapshots import digest
 from omnigent.stores.task_board_store import ItemQuery, TaskBoardStore
 
 STAMP = "2026-12-08T06:30:00Z"
@@ -81,6 +85,11 @@ async def api_client(
 ):
     auth = UnifiedAuthProvider(source="header", local_single_user=False)
     app = FastAPI()
+
+    @app.exception_handler(OmnigentError)
+    async def _handle_omnigent_error(_request, exc: OmnigentError):
+        return JSONResponse({"detail": str(exc)}, status_code=exc.http_status)
+
     app.state.project_store = project_store
     app.include_router(
         create_task_board_router(store, auth_provider=auth),
@@ -643,177 +652,374 @@ async def test_snapshot_begin_project_hint_and_append_removals_update_counters(
     store: TaskBoardStore,
     project_store: SqlAlchemyProjectStore,
 ) -> None:
+    """Staging snapshots stay invisible to counters until publish, replacement, or abandon."""
     owner = "owner@example.test"
     proj = project_store.create("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "Snap Project", owner)
-    base_display = {
-        "version": 1,
-        "asOf": "2026-12-08T10:00:00Z",
-        "timeZone": "UTC",
-    }
-    snap_header = {
-        "id": "snap-1",
-        "baseId": None,
-        "operation": "begin",
-        "chunkCount": 1,
-        "expectedTaskCount": 2,
-        "contentHash": "0" * 64,
-        "coverageFrom": "2026-12-01",
-        "coverageTo": "2026-12-09",
-    }
+
+    def _build_snap(
+        snap_id: str,
+        *,
+        base_id: str | None,
+        updated: str,
+        sequence: int,
+        tasks_all: list[dict[str, Any]],
+        removed: list[str] | None = None,
+        extra_group: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        meta: dict[str, Any] = {
+            "@type": "Group",
+            "uid": "feed-1",
+            "updated": updated,
+            "sequence": sequence,
+            "omnigent.ai:sourceDisplay": {"version": 1, "asOf": updated, "timeZone": "UTC"},
+            **(extra_group or {}),
+        }
+        doc = {
+            "group": meta,
+            "tasks": sorted(tasks_all, key=lambda item: item["uid"]),
+            "removedUids": sorted(removed or []),
+        }
+        header: dict[str, Any] = {
+            "id": snap_id,
+            "baseId": base_id,
+            "chunkCount": 1,
+            "expectedTaskCount": len(tasks_all) - len(removed or []),
+            "contentHash": digest(doc),
+            "coverageFrom": "2026-12-01",
+            "coverageTo": "2026-12-09",
+        }
+        return meta, header
+
+    def _op_body(
+        meta: dict[str, Any],
+        header: dict[str, Any],
+        op_name: str,
+        entries: list[dict[str, Any]],
+        **kw,
+    ) -> dict[str, Any]:
+        body = json.loads(json.dumps(meta))
+        body["entries"] = entries
+        body["omnigent.ai:sourceDisplay"]["snapshot"] = {**header, "operation": op_name, **kw}
+        return body
+
+    t1 = _task(
+        "s-1",
+        updated="2026-12-08T10:00:00Z",
+        created="2026-12-08T01:00:00Z",
+        due="2026-12-09T10:00:00",
+        **{"omnigent.ai:group": {"id": "ser-1"}},
+    )
+    t2 = _task(
+        "s-2",
+        updated="2026-12-08T10:00:00Z",
+        created="2026-12-08T01:00:00Z",
+        due="2026-12-09T10:00:00",
+        **{"omnigent.ai:group": {"id": "ser-1"}},
+    )
+    meta1, hdr1 = _build_snap(
+        "snap-1",
+        base_id=None,
+        updated="2026-12-08T10:00:00Z",
+        sequence=1,
+        tasks_all=[t1, t2],
+        extra_group={"omnigent.ai:project": "Snap Project"},
+    )
     begin_resp = await api_client.put(
         "/v1/me/tasks/sources/snap-src",
-        content=json.dumps(
-            _group(
-                updated="2026-12-08T10:00:00Z",
-                **{
-                    "omnigent.ai:project": "Snap Project",
-                    "omnigent.ai:sourceDisplay": {**base_display, "snapshot": snap_header},
-                },
-            )
-        ),
+        content=json.dumps(_op_body(meta1, hdr1, "begin", [])),
         headers={"Content-Type": "application/jscalendar+json"},
     )
     assert begin_resp.status_code == 200
+    gen = begin_resp.json()["snapshot"]["sourceGeneration"]
+    hdr1["sourceGeneration"] = gen
+
     sources_by_id = {
         s["id"]: s for s in (await api_client.get("/v1/me/tasks/sources")).json()["sources"]
     }
     assert sources_by_id["snap-src"]["project_id"] == proj.id
     assert sources_by_id["snap-src"]["project_key"] == proj.id
 
-    # Append two open tasks under Snap Project; counters reflect both.
+    # Append during staging MUST NOT leak counts before publish.
     append_resp = await api_client.put(
         "/v1/me/tasks/sources/snap-src",
-        content=json.dumps(
-            _group(
-                _task(
-                    "s-1",
-                    updated="2026-12-08T10:00:00Z",
-                    created="2026-12-08T01:00:00Z",
-                    due="2026-12-09T10:00:00",
-                    **{"omnigent.ai:group": {"id": "ser-1"}},
-                ),
-                _task(
-                    "s-2",
-                    updated="2026-12-08T10:00:00Z",
-                    created="2026-12-08T01:00:00Z",
-                    due="2026-12-09T10:00:00",
-                    **{"omnigent.ai:group": {"id": "ser-1"}},
-                ),
-                updated="2026-12-08T10:00:00Z",
-                **{
-                    "omnigent.ai:sourceDisplay": {
-                        **base_display,
-                        "snapshot": {
-                            **snap_header,
-                            "operation": "append",
-                            "chunkIndex": 0,
-                            "sourceGeneration": sources_by_id["snap-src"]["snapshot"][
-                                "sourceGeneration"
-                            ],
-                        },
-                    }
-                },
-            )
-        ),
+        content=json.dumps(_op_body(meta1, hdr1, "append", [t1, t2], chunkIndex=0)),
         headers={"Content-Type": "application/jscalendar+json"},
     )
     assert append_resp.status_code == 200
+    assert store.read_scope_counts(owner, project=proj.id) == {}
+    assert store.read_counts(owner, project=proj.id)["opened"] == 0
+
+    # Publish exposes both items to counters.
+    pub_resp = await api_client.put(
+        "/v1/me/tasks/sources/snap-src",
+        content=json.dumps(_op_body(meta1, hdr1, "publish", [])),
+        headers={"Content-Type": "application/jscalendar+json"},
+    )
+    assert pub_resp.status_code == 200
     assert store.read_scope_counts(owner, project=proj.id) == {(proj.id, "ser-1"): 2}
     assert store.read_counts(owner, project=proj.id)["opened"] == 2
 
-    # Begin a replacement snapshot and remove s-2 via removedUids; counters and planned_key drop.
-    snap2_header = {
-        "id": "snap-2",
-        "baseId": None,
-        "operation": "begin",
-        "abandons": "snap-1",
-        "chunkCount": 1,
-        "expectedTaskCount": 1,
-        "contentHash": "1" * 64,
-        "coverageFrom": "2026-12-01",
-        "coverageTo": "2026-12-09",
-        "sourceGeneration": sources_by_id["snap-src"]["snapshot"]["sourceGeneration"],
-    }
+    # Begin replacement removing s-2 -> staging hides old counts until publish.
+    meta2, hdr2 = _build_snap(
+        "snap-2",
+        base_id="snap-1",
+        updated="2026-12-08T11:00:00Z",
+        sequence=2,
+        tasks_all=[t1, t2],
+        removed=["s-2"],
+    )
+    hdr2["sourceGeneration"] = gen
     begin2 = await api_client.put(
         "/v1/me/tasks/sources/snap-src",
-        content=json.dumps(
-            _group(
-                updated="2026-12-08T11:00:00Z",
-                **{
-                    "omnigent.ai:sourceDisplay": {
-                        "version": 1,
-                        "asOf": "2026-12-08T11:00:00Z",
-                        "timeZone": "UTC",
-                        "snapshot": snap2_header,
-                    }
-                },
-            )
-        ),
+        content=json.dumps(_op_body(meta2, hdr2, "begin", [])),
         headers={"Content-Type": "application/jscalendar+json"},
     )
     assert begin2.status_code == 200
+    assert store.read_scope_counts(owner, project=proj.id) == {}
+    assert store.read_counts(owner, project=proj.id)["opened"] == 0
+
     append2 = await api_client.put(
         "/v1/me/tasks/sources/snap-src",
+        content=json.dumps(_op_body(meta2, hdr2, "append", [], chunkIndex=0, removedUids=["s-2"])),
+        headers={"Content-Type": "application/jscalendar+json"},
+    )
+    assert append2.status_code == 200
+    assert store.read_scope_counts(owner, project=proj.id) == {}
+
+    pub2 = await api_client.put(
+        "/v1/me/tasks/sources/snap-src",
+        content=json.dumps(_op_body(meta2, hdr2, "publish", [])),
+        headers={"Content-Type": "application/jscalendar+json"},
+    )
+    assert pub2.status_code == 200
+    assert store.read_scope_counts(owner, project=proj.id) == {(proj.id, "ser-1"): 1}
+    assert store.read_counts(owner, project=proj.id)["opened"] == 1
+
+    # Abandoned staging snapshot never leaks counts.
+    t3 = _task("s-3", updated="2026-12-08T12:00:00Z", created="2026-12-08T01:00:00Z")
+    meta3, hdr3 = _build_snap(
+        "snap-3",
+        base_id="snap-2",
+        updated="2026-12-08T12:00:00Z",
+        sequence=3,
+        tasks_all=[t1, t2, t3],
+        removed=["s-2"],
+    )
+    hdr3["sourceGeneration"] = gen
+    assert (
+        await api_client.put(
+            "/v1/me/tasks/sources/snap-src",
+            content=json.dumps(_op_body(meta3, hdr3, "begin", [])),
+            headers={"Content-Type": "application/jscalendar+json"},
+        )
+    ).status_code == 200
+    assert (
+        await api_client.put(
+            "/v1/me/tasks/sources/snap-src",
+            content=json.dumps(_op_body(meta3, hdr3, "append", [t3], chunkIndex=0)),
+            headers={"Content-Type": "application/jscalendar+json"},
+        )
+    ).status_code == 200
+    assert store.read_scope_counts(owner, project=proj.id) == {}
+    assert store.read_counts(owner, project=proj.id)["opened"] == 0
+
+
+async def test_legacy_native_patch_consistent_and_normalized_scope_counts(
+    api_client: httpx.AsyncClient,
+    store: TaskBoardStore,
+    project_store: SqlAlchemyProjectStore,
+) -> None:
+    """Legacy group-only native create/PATCH normalizes group_id='' and moves project cleanly."""
+    owner = "owner@example.test"
+    proj_a = project_store.create("10101010101010101010101010101010", "Proj Alpha", owner)
+    proj_b = project_store.create("20202020202020202020202020202020", "Proj Beta", owner)
+
+    created = (
+        await api_client.post(
+            "/v1/me/tasks/native",
+            json={"title": "Legacy task", "group": {"id": proj_a.id}},
+        )
+    ).json()
+    uid = created["uid"]
+    assert created["omnigent.ai:project"] == proj_a.id
+    # Wire response projects omnigent.ai:group for legacy web readers.
+    assert created["omnigent.ai:group"] == {"id": proj_a.id, "name": "Proj Alpha"}
+    # Persisted scope_counts normalizes series group_id to "".
+    assert store.read_scope_counts(owner, project=proj_a.id) == {(proj_a.id, ""): 1}
+    assert store.get_native_scope(owner, uid) == (proj_a.id, "")
+
+    # Legacy group-only PATCH moves project_key identically whether migrated or newly created.
+    patched = (
+        await api_client.patch(
+            "/v1/me/tasks/native",
+            params={"uid": uid},
+            json={"group": {"id": proj_b.id}},
+        )
+    ).json()
+    assert patched["omnigent.ai:project"] == proj_b.id
+    assert patched["omnigent.ai:group"] == {"id": proj_b.id, "name": "Proj Beta"}
+    assert store.read_scope_counts(owner, project=proj_a.id) == {}
+    assert store.read_scope_counts(owner, project=proj_b.id) == {(proj_b.id, ""): 1}
+
+    # Legacy ?group=<project_id> filter (used by sys_task) still finds native items.
+    listed = (await api_client.get("/v1/me/tasks", params={"group": proj_b.id})).json()
+    assert [entry["uid"] for entry in listed["entries"]] == [uid]
+
+
+async def test_terminal_change_updates_closed_key_and_extreme_date_rejected(
+    api_client: httpx.AsyncClient,
+    store: TaskBoardStore,
+) -> None:
+    """Terminal-to-terminal native close updates closed_key; UTC overflow dates return 422."""
+    created = (await api_client.post("/v1/me/tasks/native", json={"title": "Close twice"})).json()
+    uid = created["uid"]
+    closed_done = (
+        await api_client.post(
+            "/v1/me/tasks/native/close",
+            params={"uid": uid},
+            json={"disposition": "done"},
+        )
+    ).json()
+    first_closed_at = closed_done["progressUpdated"]
+
+    closed_cancel = (
+        await api_client.post(
+            "/v1/me/tasks/native/close",
+            params={"uid": uid},
+            json={"disposition": "cancelled"},
+        )
+    ).json()
+    second_closed_at = closed_cancel["progressUpdated"]
+    assert second_closed_at > first_closed_at
+
+    # Sargable closed_after between first and second progressUpdated MUST find the updated item.
+    after_first = (
+        await api_client.get(
+            "/v1/me/tasks",
+            params={"source": "native", "closed_after": second_closed_at},
+        )
+    ).json()
+    assert [entry["uid"] for entry in after_first["entries"]] == [uid]
+
+    # Out-of-range LocalDateTime + timeZone is rejected cleanly (no OverflowError).
+    overflow_resp = await api_client.put(
+        "/v1/me/tasks/sources/src-overflow",
         content=json.dumps(
-            _group(
-                updated="2026-12-08T11:00:00Z",
-                **{
-                    "omnigent.ai:sourceDisplay": {
-                        "version": 1,
-                        "asOf": "2026-12-08T11:00:00Z",
-                        "timeZone": "UTC",
-                        "snapshot": {
-                            **snap2_header,
-                            "operation": "append",
-                            "chunkIndex": 0,
-                            "removedUids": ["s-2"],
-                        },
-                    }
-                },
+            _task(
+                "ov-1",
+                start="0001-01-01T00:00:00",
+                timeZone="Asia/Shanghai",
             )
         ),
         headers={"Content-Type": "application/jscalendar+json"},
     )
-    assert append2.status_code == 200
-    assert store.read_scope_counts(owner, project=proj.id) == {(proj.id, "ser-1"): 1}
-    assert store.read_counts(owner, project=proj.id)["opened"] == 1
+    assert overflow_resp.status_code == 422
+    assert planned_timestamp({"start": "0001-01-01T00:00:00", "timeZone": "Asia/Shanghai"}) is None
+
+
+async def test_patch_source_auth_origin_and_validation_guards(
+    store: TaskBoardStore,
+    project_store: SqlAlchemyProjectStore,
+) -> None:
+    """PATCH /sources/{id} rejects empty body, unauthenticated, untrusted origin, wrong owner."""
+    auth = UnifiedAuthProvider(source="header", local_single_user=False)
+    app = FastAPI()
+
+    @app.exception_handler(OmnigentError)
+    async def _handle_omnigent_error(_request, exc: OmnigentError):
+        return JSONResponse({"detail": str(exc)}, status_code=exc.http_status)
+
+    app.state.project_store = project_store
+    app.include_router(create_task_board_router(store, auth_provider=auth), prefix="/v1")
+    proj = project_store.create("30303030303030303030303030303030", "Guard Proj", "a@example.test")
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app), base_url="http://test"
+    ) as client:
+        put_resp = await client.put(
+            "/v1/me/tasks/sources/guard-src",
+            content=json.dumps(_task("g-1")),
+            headers={
+                "Content-Type": "application/jscalendar+json",
+                "X-Forwarded-Email": "a@example.test",
+            },
+        )
+        assert put_resp.status_code == 200
+
+        # Empty body {} must not silently clear project_id.
+        empty_resp = await client.patch(
+            "/v1/me/tasks/sources/guard-src",
+            json={},
+            headers={"X-Forwarded-Email": "a@example.test"},
+        )
+        assert empty_resp.status_code == 422
+
+        # Unauthenticated request is rejected.
+        unauth_resp = await client.patch(
+            "/v1/me/tasks/sources/guard-src",
+            json={"project_id": proj.id},
+        )
+        assert unauth_resp.status_code == 401
+
+        # Cross-site untrusted Origin is rejected.
+        bad_origin = await client.patch(
+            "/v1/me/tasks/sources/guard-src",
+            json={"project_id": proj.id},
+            headers={
+                "X-Forwarded-Email": "a@example.test",
+                "Origin": "https://evil.example",
+            },
+        )
+        assert bad_origin.status_code == 403
+
+        # Another owner cannot see or reassign a@example.test's source.
+        other_proj = project_store.create(
+            "40404040404040404040404040404040", "Other Proj", "b@example.test"
+        )
+        other_owner = await client.patch(
+            "/v1/me/tasks/sources/guard-src",
+            json={"project_id": other_proj.id},
+            headers={"X-Forwarded-Email": "b@example.test"},
+        )
+        assert other_owner.status_code == 404
 
 
 def test_cost_per_trigger_and_pg_explain(db_uri: str, store: TaskBoardStore) -> None:
-    """Writes and index-range reads stay O(delta / page) with >= 2,000 unrelated rows."""
+    """Writes and index-range reads stay flat from 200 -> 2,200 rows; PG EXPLAIN uses indexes."""
     owner = "cost-owner@example.test"
     engine = get_or_create_engine(db_uri)
-
-    # Seed 2,100 unrelated items across 3 noise sources + 1 target source with 25 items.
     base_dt = datetime(2026, 11, 1, 0, 0, 0, tzinfo=UTC)
-    noise_tasks = []
-    for i in range(2100):
-        dt = base_dt + timedelta(minutes=i * 15)
-        closed = i % 2 == 0
-        item: dict[str, Any] = {
-            "@type": "Task",
-            "uid": f"noise-{i:04d}",
-            "updated": utc_text(dt.timestamp()),
-            "created": utc_text(dt.timestamp()),
-            "title": f"Noise {i}",
-            "progress": "completed" if closed else "needs-action",
-            "omnigent.ai:group": {"id": f"grp-{i % 500}"},
-            "omnigent.ai:key": f"N-{i}",
-        }
-        if closed:
-            item["progressUpdated"] = utc_text((dt + timedelta(hours=1)).timestamp())
-        elif i % 25 == 1:
-            item["due"] = (dt + timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S")
-        noise_tasks.append(item)
-
-    store.write(owner, "noise-src", _parse(_group(*noise_tasks)), NOW)
-
-    target_tasks = []
     target_base = datetime(2026, 12, 8, 0, 0, 0, tzinfo=UTC)
+    tie_closed_stamp = "2026-12-08T01:30:00Z"
+
+    def _make_noise(start_idx: int, count: int) -> list[dict[str, Any]]:
+        batch = []
+        for i in range(start_idx, start_idx + count):
+            dt = base_dt + timedelta(minutes=i * 15)
+            closed = i % 2 == 0
+            item: dict[str, Any] = {
+                "@type": "Task",
+                "uid": f"noise-{i:04d}",
+                "updated": utc_text(dt.timestamp()),
+                "created": utc_text(dt.timestamp()),
+                "title": f"Noise {i}",
+                "progress": "completed" if closed else "needs-action",
+                "omnigent.ai:group": {"id": f"grp-{i % 500}"},
+                "omnigent.ai:key": f"N-{i}",
+            }
+            if closed:
+                item["progressUpdated"] = utc_text((dt + timedelta(hours=1)).timestamp())
+            elif i % 25 == 1:
+                item["due"] = (dt + timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%S")
+            batch.append(item)
+        return batch
+
+    # Seed target source (including 15 items tied at exact closed_key) + 200 initial noise rows.
+    target_tasks: list[dict[str, Any]] = []
     for i in range(25):
         dt = target_base + timedelta(minutes=i * 10)
         closed = i < 20
-        item = {
+        item: dict[str, Any] = {
             "@type": "Task",
             "uid": f"tgt-{i:02d}",
             "updated": utc_text(dt.timestamp()),
@@ -824,55 +1030,58 @@ def test_cost_per_trigger_and_pg_explain(db_uri: str, store: TaskBoardStore) -> 
             "omnigent.ai:key": f"T-{i}",
         }
         if closed:
-            item["progressUpdated"] = utc_text((dt + timedelta(minutes=5)).timestamp())
+            item["progressUpdated"] = (
+                tie_closed_stamp if i < 15 else utc_text((dt + timedelta(minutes=5)).timestamp())
+            )
         else:
             item["due"] = (target_base + timedelta(hours=2 + i)).strftime("%Y-%m-%dT%H:%M:%S")
         target_tasks.append(item)
     store.write(owner, "target-src", _parse(_group(*target_tasks)), NOW)
+    store.write(owner, "noise-src", _parse(_group(*_make_noise(0, 200))), NOW)
 
-    # Measure statement counts with before_cursor_execute.
-    statements: list[str] = []
+    captured: list[tuple[str, Any]] = []
 
-    def _record(_conn, _cursor, statement, _params, _context, _executemany):
+    def _record(_conn, _cursor, statement, parameters, _context, _executemany):
         upper = statement.lstrip().upper()
         if upper.startswith(("SELECT", "INSERT", "UPDATE", "DELETE")):
-            statements.append(statement)
+            captured.append((statement, parameters))
 
-    event.listen(engine, "before_cursor_execute", _record)
-    try:
-        # 1. Single-item delta write (open -> closed) on noise-src (2,100 rows):
-        #    must NOT scan all 2,100 rows of noise-src.
-        statements.clear()
+    def _measure_round(update_uid: str, when: datetime) -> dict[str, int]:
+        counts_out: dict[str, int] = {}
+        captured.clear()
         store.write(
             owner,
             "noise-src",
             _parse(
                 _task(
-                    "noise-0001",
-                    updated="2026-12-08T10:00:00Z",
+                    update_uid,
+                    updated=utc_text(when.timestamp()),
                     created=utc_text((base_dt + timedelta(minutes=15)).timestamp()),
                     progress="completed",
-                    progressUpdated="2026-12-08T10:00:00Z",
+                    progressUpdated=utc_text(when.timestamp()),
                     **{"omnigent.ai:group": {"id": "grp-1"}},
                 )
             ),
-            NOW + timedelta(hours=3),
+            when,
         )
-        delta_write_stmts = len(statements)
-        assert delta_write_stmts <= 15, f"unexpectedly high statement count: {delta_write_stmts}"
+        counts_out["delta_write"] = len(captured)
 
-        # 2. order=closed page of 5 on target project.
-        statements.clear()
-        entries, cursor = store.list_items(
-            owner,
-            ItemQuery(project="src:target-src", order="closed", limit=5),
+        captured.clear()
+        page1, cursor1 = store.list_items(
+            owner, ItemQuery(project="src:target-src", order="closed", limit=5)
         )
-        assert len(entries) == 5
-        assert cursor is not None
-        assert len(statements) <= 8
+        assert len(page1) == 5 and cursor1 is not None
+        counts_out["closed_page1"] = len(captured)
 
-        # 3. Sargable closed window read.
-        statements.clear()
+        captured.clear()
+        page2, cursor2 = store.list_items(
+            owner, ItemQuery(project="src:target-src", order="closed", limit=5, cursor=cursor1)
+        )
+        assert len(page2) == 5 and cursor2 is not None
+        assert not ({e["uid"] for e in page1} & {e["uid"] for e in page2})
+        counts_out["closed_page2"] = len(captured)
+
+        captured.clear()
         window_entries, _ = store.list_items(
             owner,
             ItemQuery(
@@ -882,92 +1091,137 @@ def test_cost_per_trigger_and_pg_explain(db_uri: str, store: TaskBoardStore) -> 
             ),
         )
         assert len(window_entries) > 0
-        assert len(statements) <= 8
+        counts_out["closed_window"] = len(captured)
 
-        # 4. planned_before read.
-        statements.clear()
+        captured.clear()
         planned_entries, _ = store.list_items(
-            owner,
-            ItemQuery(planned_before="2026-12-08T06:00:00Z"),
+            owner, ItemQuery(planned_before="2026-12-08T06:00:00Z")
         )
         assert len(planned_entries) > 0
-        assert len(statements) <= 8
+        counts_out["planned_before"] = len(captured)
 
-        # 5. read_counts over 7 days reads only task_board_close_hours (1 query).
-        statements.clear()
+        captured.clear()
         counts = store.read_counts(
             owner,
             project="src:target-src",
             after="2026-12-07T00:00:00Z",
             before="2026-12-10T00:00:00Z",
         )
-        assert counts["closed"] == 20
-        assert counts["opened"] == 25
-        assert len(statements) == 1
+        assert counts["closed"] == 20 and counts["opened"] == 25
+        counts_out["read_counts"] = len(captured)
 
-        # 6. read_scope_counts reads only task_board_scope_counts (1 query).
-        statements.clear()
+        captured.clear()
         scopes = store.read_scope_counts(owner, project="src:target-src")
         assert scopes == {("src:target-src", "main"): 5}
-        assert len(statements) == 1
+        counts_out["read_scope_counts"] = len(captured)
+        return counts_out
+
+    event.listen(engine, "before_cursor_execute", _record)
+    try:
+        small_counts = _measure_round("noise-0001", NOW + timedelta(hours=2))
+        # Grow noise-src 11x (200 -> 2,200 rows) and verify statement counts stay flat.
+        store.write(owner, "noise-src", _parse(_group(*_make_noise(200, 2000))), NOW)
+        large_counts = _measure_round("noise-0003", NOW + timedelta(hours=3))
+        assert large_counts == small_counts, (
+            f"work grew with data: {small_counts} -> {large_counts}"
+        )
+        assert large_counts["delta_write"] <= 15
+        assert large_counts["read_counts"] == 1
+        assert large_counts["read_scope_counts"] == 1
+
+        # Capture the ACTUAL store SQL + parameters at 2,200 rows for PostgreSQL EXPLAIN ANALYZE.
+        if engine.dialect.name == "postgresql":
+            with engine.begin() as conn:
+                conn.exec_driver_sql("ANALYZE task_board_items")
+                conn.exec_driver_sql("ANALYZE task_board_close_hours")
+                conn.exec_driver_sql("ANALYZE task_board_scope_counts")
+
+            pg_targets: list[tuple[str, str, Any, int]] = []
+
+            def _capture_first(label: str, table_hint: str, fn: Any, max_rows: int) -> Any:
+                captured.clear()
+                res = fn()
+                match = next(
+                    (
+                        (stmt, params)
+                        for stmt, params in captured
+                        if stmt.lstrip().upper().startswith("SELECT") and table_hint in stmt
+                    ),
+                    None,
+                )
+                assert match is not None, f"no SELECT on {table_hint} captured for {label}"
+                pg_targets.append((label, match[0], match[1], max_rows))
+                return res
+
+            _, p1_cursor = _capture_first(
+                "order_closed_page1",
+                "FROM task_board_items",
+                lambda: store.list_items(
+                    owner, ItemQuery(project="src:target-src", order="closed", limit=5)
+                ),
+                20,
+            )
+            _capture_first(
+                "order_closed_page2",
+                "FROM task_board_items",
+                lambda: store.list_items(
+                    owner,
+                    ItemQuery(project="src:target-src", order="closed", limit=5, cursor=p1_cursor),
+                ),
+                20,
+            )
+            _capture_first(
+                "sargable_closed_window",
+                "FROM task_board_items",
+                lambda: store.list_items(
+                    owner,
+                    ItemQuery(
+                        project="src:target-src",
+                        closed_after="2026-12-08T01:00:00Z",
+                        closed_before="2026-12-08T02:00:00Z",
+                    ),
+                ),
+                40,
+            )
+            _capture_first(
+                "planned_before",
+                "FROM task_board_items",
+                lambda: store.list_items(owner, ItemQuery(planned_before="2026-12-08T06:00:00Z")),
+                40,
+            )
+            _capture_first(
+                "read_counts",
+                "FROM task_board_close_hours",
+                lambda: store.read_counts(
+                    owner,
+                    project="src:target-src",
+                    after="2026-12-07T00:00:00Z",
+                    before="2026-12-10T00:00:00Z",
+                ),
+                40,
+            )
+            _capture_first(
+                "read_scope_counts",
+                "FROM task_board_scope_counts",
+                lambda: store.read_scope_counts(owner, project="src:target-src"),
+                40,
+            )
+            with engine.begin() as conn:
+                conn.exec_driver_sql("SET LOCAL random_page_cost = 1.1")
+                for label, sql, params, max_rows in pg_targets:
+                    raw_plan = conn.exec_driver_sql(
+                        f"EXPLAIN (ANALYZE, FORMAT JSON) {sql}", params
+                    ).scalar_one()
+                    root = raw_plan[0]["Plan"]
+                    nodes: list[str] = []
+                    _collect_plan_nodes(root, nodes)
+                    assert "Seq Scan" not in nodes, f"{label} used Seq Scan: {nodes}"
+                    assert any("Index" in n for n in nodes), f"{label} lacked index: {nodes}"
+                    assert root["Actual Rows"] <= max_rows, (
+                        f"{label} returned {root['Actual Rows']} rows (limit {max_rows})"
+                    )
     finally:
         event.remove(engine, "before_cursor_execute", _record)
-
-    # PostgreSQL EXPLAIN verification: index scan on every S3 query path, zero Seq Scan.
-    if engine.dialect.name == "postgresql":
-        t_start = target_base.timestamp()
-        t_end = (target_base + timedelta(hours=2)).timestamp()
-        h_start = int(target_base.timestamp())
-        h_end = int((target_base + timedelta(days=7)).timestamp())
-        with engine.begin() as conn:
-            conn.exec_driver_sql("ANALYZE task_board_items")
-            conn.exec_driver_sql("ANALYZE task_board_close_hours")
-            conn.exec_driver_sql("ANALYZE task_board_scope_counts")
-            conn.exec_driver_sql("SET LOCAL random_page_cost = 1.1")
-            plan_queries = [
-                (
-                    "project_order_closed",
-                    "EXPLAIN (FORMAT JSON) SELECT uid, closed_key FROM task_board_items "
-                    "WHERE workspace_id = 0 AND owner_id = %s AND project_key = %s "
-                    "AND closed_key IS NOT NULL "
-                    "ORDER BY closed_key DESC, uid DESC, source_id DESC LIMIT 10",
-                    (owner, "src:target-src"),
-                ),
-                (
-                    "sargable_closed_window",
-                    "EXPLAIN (FORMAT JSON) SELECT uid FROM task_board_items "
-                    "WHERE workspace_id = 0 AND owner_id = %s AND project_key = %s "
-                    "AND closed_key >= %s AND closed_key <= %s",
-                    (owner, "src:target-src", t_start, t_end),
-                ),
-                (
-                    "planned_before",
-                    "EXPLAIN (FORMAT JSON) SELECT uid FROM task_board_items "
-                    "WHERE workspace_id = 0 AND owner_id = %s "
-                    "AND planned_key IS NOT NULL AND planned_key <= %s",
-                    (owner, (target_base + timedelta(hours=6)).timestamp()),
-                ),
-                (
-                    "close_hours_range",
-                    "EXPLAIN (FORMAT JSON) SELECT hour_utc, closed_n, opened_n "
-                    "FROM task_board_close_hours "
-                    "WHERE workspace_id = 0 AND owner_id = %s AND project_key = %s "
-                    "AND hour_utc >= %s AND hour_utc < %s",
-                    (owner, "src:target-src", h_start, h_end),
-                ),
-                (
-                    "scope_counts_project",
-                    "EXPLAIN (FORMAT JSON) SELECT group_id, open_n FROM task_board_scope_counts "
-                    "WHERE workspace_id = 0 AND owner_id = %s AND project_key = %s",
-                    (owner, "src:target-src"),
-                ),
-            ]
-            for label, sql, params in plan_queries:
-                raw_plan = conn.exec_driver_sql(sql, params).scalar_one()
-                nodes: list[str] = []
-                _collect_plan_nodes(raw_plan[0]["Plan"], nodes)
-                assert "Seq Scan" not in nodes, f"{label} used Seq Scan: {nodes}"
-                assert any("Index" in n for n in nodes), f"{label} did not use an index: {nodes}"
 
 
 def test_models_export_new_tables() -> None:

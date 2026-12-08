@@ -20,6 +20,7 @@ from pydantic import (
     Field,
     ValidationError,
     field_validator,
+    model_validator,
 )
 
 SOURCE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
@@ -45,7 +46,11 @@ def utc_sort_key(value: str) -> str:
 
 
 def planned_timestamp(task: Mapping[str, Any]) -> float | None:
-    """Earliest UTC timestamp of a task's start and due local datetimes, or None."""
+    """Earliest UTC timestamp of start/due for write-time planned_key indexing, or None.
+
+    Uses min(start, due) so an already-started open task still satisfies any future
+    planned_before cutoff without requiring read-time re-indexing.
+    """
     tz_name = task.get("timeZone")
     tz: Any = UTC
     if isinstance(tz_name, str) and tz_name:
@@ -60,11 +65,13 @@ def planned_timestamp(task: Mapping[str, Any]) -> float | None:
             continue
         try:
             parsed = datetime.fromisoformat(raw)
-        except ValueError:
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=tz)
+            ts = parsed.astimezone(UTC).timestamp()
+        except (ValueError, OverflowError):
             continue
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=tz)
-        candidates.append(parsed.astimezone(UTC).timestamp())
+        if math.isfinite(ts):
+            candidates.append(ts)
     return min(candidates) if candidates else None
 
 
@@ -284,6 +291,24 @@ class _Task(_CalendarObject):
             except (ValueError, ZoneInfoNotFoundError) as exc:
                 raise ValueError("Expected an IANA time zone") from exc
         return value
+
+    @model_validator(mode="after")
+    def planned_times_in_utc_range(self) -> _Task:
+        tz: Any = ZoneInfo(self.timeZone) if self.timeZone else UTC
+        for field_name in ("start", "due"):
+            raw = getattr(self, field_name)
+            if raw is None:
+                continue
+            try:
+                parsed = datetime.fromisoformat(raw)
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=tz)
+                ts = parsed.astimezone(UTC).timestamp()
+            except (ValueError, OverflowError) as exc:
+                raise ValueError(f"{field_name} overflows UTC range in timeZone") from exc
+            if not math.isfinite(ts):
+                raise ValueError(f"{field_name} overflows UTC range in timeZone")
+        return self
 
 
 class _Group(_CalendarObject):
