@@ -433,6 +433,10 @@ async def require_access_and_level(
     )
 
 
+# The owner is the first owner-level grant among a session's first grants by grantee.
+_OWNER_SCAN_GRANTS = 1000
+
+
 def get_session_owner_id(
     conversation_id: str,
     permission_store: PermissionStore | None,
@@ -445,7 +449,7 @@ def get_session_owner_id(
     """
     if permission_store is None:
         return None
-    grants, _ = permission_store.list_for_session(conversation_id, limit=1000)
+    grants, _ = permission_store.list_for_session(conversation_id, limit=_OWNER_SCAN_GRANTS)
     for g in grants:
         if g.level >= LEVEL_OWNER:
             return g.user_id
@@ -466,10 +470,9 @@ def get_session_owner_ids(
     if permission_store is None or not conversation_ids:
         return owners
     for conversation_id, grants in permission_store.list_for_sessions(list(owners)).items():
-        # Same pick as the single lookup: the first owner grant by grantee.
+        first_page = sorted(grants, key=lambda g: g.user_id)[:_OWNER_SCAN_GRANTS]
         owners[conversation_id] = next(
-            (g.user_id for g in sorted(grants, key=lambda g: g.user_id) if g.level >= LEVEL_OWNER),
-            None,
+            (g.user_id for g in first_page if g.level >= LEVEL_OWNER), None
         )
     return owners
 

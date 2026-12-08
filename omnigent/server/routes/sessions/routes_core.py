@@ -2272,6 +2272,7 @@ def register_core_routes(
         for row in rows[1:]:
             if row.parent_conversation_id in anchored:
                 anchored.add(row.id)
+        row_ids = [row.id for row in rows]
         preferences_store = getattr(request.app.state, "user_preferences_store", None)
         shared_reads: dict[tuple[object, ...], asyncio.Future[Any]] = {}
 
@@ -2298,12 +2299,13 @@ def register_core_routes(
                 level,
                 permission_store,
                 conversation_store,
-                root if target == session_id else None,
+                # A polled sub-agent may have moved since it was read: reload it.
+                root if target == session_id and root.parent_conversation_id is None else None,
             )
 
         async def archive_preference(conv: Conversation) -> dict[str, Any]:
             owners = await shared_read(
-                ("owners",), _get_session_owner_ids, [row.id for row in rows], permission_store
+                ("owners",), _get_session_owner_ids, row_ids, permission_store
             )
             owner = owners[conv.id] or RESERVED_USER_LOCAL
             return await shared_read(

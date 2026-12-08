@@ -1596,6 +1596,58 @@ async def test_worktree_status_owner_lookup_failure_stays_on_rows_that_need_it(
     assert all(blocker["session_id"] != child.id for blocker in payload["blockers"])
 
 
+async def test_worktree_status_reloads_a_polled_sub_agent_moved_before_the_batch(
+    db_uri: str, tmp_path: Path
+) -> None:
+    """Polling a sub-agent that succession moves away judges its tree by the new parent."""
+    app, conversations, (parent, child, other) = _status_tree(db_uri, tmp_path)
+    leaf = conversations.create_conversation(
+        kind="sub_agent",
+        title="leaf",
+        parent_conversation_id=child.id,
+        host_id="0123456789abcdef0123456789abcdef",
+        workspace="/opt/work/sample-app/leaf",
+        git_branch="feature/child",
+    )
+    original = SqlAlchemyConversationStore.get_conversations
+
+    def moved_first(self, conversation_ids):
+        if leaf.id in conversation_ids:
+            conversations.reassign_live_children(parent.id, other.id, uuid.uuid4().hex)
+        return original(self, conversation_ids)
+
+    with (
+        patch("omnigent.server.routes._host_worktree.list_worktrees_on_host", _dirty_tree),
+        patch.object(SqlAlchemyConversationStore, "get_conversations", moved_first),
+    ):
+        async with _client(app, _GRANTEE) as viewer:
+            response = await viewer.get(f"/v1/sessions/{child.id}/worktree-status")
+    assert response.status_code == 200, response.text
+    blockers = {blocker["session_id"]: blocker for blocker in response.json()["blockers"]}
+    assert blockers[leaf.id]["title"] == "Restricted session"
+    assert blockers[leaf.id]["reason"] == "descendant access unavailable"
+
+
+def test_batched_owner_lookup_matches_the_single_lookup_past_its_page() -> None:
+    """Both lookups pick the first owner grant among a session's first 1,000 grantees."""
+    from omnigent.server.routes._auth_helpers import get_session_owner_id, get_session_owner_ids
+
+    grants = [
+        SimpleNamespace(user_id=f"user-{index:04d}@sharing.test", level=LEVEL_READ)
+        for index in range(1000)
+    ]
+    grants.append(SimpleNamespace(user_id="user-9999@sharing.test", level=LEVEL_OWNER))
+    store = SimpleNamespace(
+        list_for_session=lambda _id, limit: (
+            sorted(grants, key=lambda grant: grant.user_id)[:limit],
+            None,
+        ),
+        list_for_sessions=lambda ids: {conversation_id: list(grants) for conversation_id in ids},
+    )
+    assert get_session_owner_id("conv-one", store) is None
+    assert get_session_owner_ids(["conv-one"], store) == {"conv-one": None}
+
+
 @pytest.mark.parametrize("value", [None, "", "typo", 7])
 def test_sibling_destinations_coerce_fails_closed(value) -> None:
     assert SiblingSessionDestinations.coerce(value) is SiblingSessionDestinations.CURRENT_HOST

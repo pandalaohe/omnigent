@@ -39,9 +39,16 @@ _logger = logging.getLogger(__name__)
 
 
 @functools.cache
-def _tls_context(trust_env: bool) -> ssl.SSLContext:
-    """One verifying TLS context per env mode; building one parses the CA bundle."""
+def _bundled_tls_context(trust_env: bool) -> ssl.SSLContext:
+    """The bundled CA store changes only with the package, so one context serves every client."""
     return httpx.create_ssl_context(trust_env=trust_env)
+
+
+async def _tls_context(trust_env: bool) -> ssl.SSLContext:
+    """A verifying context; an operator CA override is reread per client, off the event loop."""
+    if trust_env and (os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR")):
+        return await asyncio.to_thread(httpx.create_ssl_context, trust_env=True)
+    return _bundled_tls_context(trust_env)
 
 
 _ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
@@ -445,6 +452,7 @@ class McpRegistry:
         deadline = clock() + service.timeout
         completed_app_call: CallToolResult | None = None
         try:
+            tls = await _tls_context(trust_env)
             with log_scope:
                 async with (
                     asyncio.timeout_at(deadline),
@@ -452,7 +460,7 @@ class McpRegistry:
                         headers=headers,
                         follow_redirects=False,
                         timeout=service.timeout,
-                        verify=_tls_context(trust_env),
+                        verify=tls,
                         trust_env=trust_env,
                         **redirect_options,
                     ) as client,
