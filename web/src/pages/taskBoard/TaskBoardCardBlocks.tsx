@@ -105,6 +105,8 @@ export function useTaskLookup(refs: TaskRef[], enabled = true) {
     },
     enabled: enabled && refs.length > 0,
     staleTime: 60_000,
+    // Keep the marked objects themselves: a shared copy would lose the lookup mark.
+    structuralSharing: false,
     retry: false,
   });
 }

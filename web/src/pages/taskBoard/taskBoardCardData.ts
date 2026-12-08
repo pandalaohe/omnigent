@@ -169,12 +169,13 @@ function relationEntries(item: BoardTask, known: Map<string, BoardTask>): CardRe
     }
   }
   const me = taskIdentity(item);
-  // Display-block edges from this task or any loaded task that touch this one.
-  const displayEdges = new Map<string, DisplayEdge>();
-  for (const holder of [item, ...known.values()])
-    for (const edge of holder["omnigent.ai:sourceDisplay"]?.relations ?? [])
-      displayEdges.set(edge.id, edge);
-  for (const edge of displayEdges.values()) {
+  // Display-block edges from this task and from every other loaded task (never the board's
+  // older copy of this one); `add` keeps one entry per kind and target.
+  const holders = [item, ...[...known.values()].filter((task) => taskIdentity(task) !== me)];
+  const displayEdges = holders.flatMap(
+    (holder) => holder["omnigent.ai:sourceDisplay"]?.relations ?? [],
+  );
+  for (const edge of displayEdges) {
     const fromHere = identity(edge.from) === me;
     if (!fromHere && identity(edge.to) !== me) continue;
     const kind = DISPLAY_KIND[edge.kind][fromHere ? 0 : 1];

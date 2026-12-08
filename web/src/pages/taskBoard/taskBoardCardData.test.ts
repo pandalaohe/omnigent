@@ -182,6 +182,30 @@ describe("card relations: at most ten per side, grouped by kind, open first", ()
     ]);
   });
 
+  it("keeps edges that share an id across tasks and ignores the board's stale copy", () => {
+    const edge = (id: string, from: string, to: string) => ({
+      id,
+      from: { source: "feed", uid: from },
+      to: { source: "feed", uid: to },
+      kind: "parent" as const,
+      origin: "observed" as const,
+      provenance: "source",
+    });
+    const fresh = task("me", { "omnigent.ai:sourceDisplay": { version: 1, relations: [] } });
+    const stale = task("me", {
+      "omnigent.ai:sourceDisplay": { version: 1, relations: [edge("e", "me", "gone")] },
+    });
+    const a = task("a", {
+      "omnigent.ai:sourceDisplay": { version: 1, relations: [edge("e", "a", "me")] },
+    });
+    const b = task("b", {
+      "omnigent.ai:sourceDisplay": { version: 1, relations: [edge("e", "b", "me")] },
+    });
+    const sides = cardRelations(fresh, [stale, a, b]);
+    expect(sides.up.all.map((entry) => entry.key).sort()).toEqual(["a", "b"]);
+    expect(sides.down.total).toBe(0);
+  });
+
   it("ignores a neighbour's key the server could not resolve", () => {
     const me = task("me");
     const other = task("other", {

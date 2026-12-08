@@ -1,5 +1,14 @@
 import userEvent from "@testing-library/user-event";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
@@ -10,7 +19,8 @@ import { boardGroupColors, boardSessionRows } from "./taskBoardSessionData";
 import type { BoardSession } from "./taskBoardNative";
 import type * as TaskBoardNative from "./taskBoardNative";
 import type { SourceCache } from "./taskBoardSnapshotData";
-import { markLookupSummary } from "./taskBoardCardData";
+import { isLookupSummary, markLookupSummary } from "./taskBoardCardData";
+import { useTaskLookup } from "./TaskBoardCardBlocks";
 
 const detailRows = vi.hoisted(() => ({ rows: [] as BoardSession[] }));
 vi.mock("./taskBoardNative", async (importOriginal) => ({
@@ -143,6 +153,7 @@ function mount(
   allTasks = [current, other],
   inSidePanel = false,
   withCache = true,
+  seed?: (client: QueryClient) => void,
 ) {
   const cache = {
     display: { version: 1, asOf, timeZone: "UTC", checkHosts: ["workstation", "other-host"] },
@@ -150,6 +161,7 @@ function mount(
   const onSelect = vi.fn(),
     onClose = vi.fn();
   const client = new QueryClient();
+  seed?.(client);
   client.setQueryData(["taskBoard", "system"], {
     hosts: [
       { host_id: "station", name: "station.example.test" },
@@ -214,6 +226,46 @@ it("waits for the item read before looking up shown relations", () => {
     relatedTo: { far: { relation: { child: true } } },
   };
   mount(parent, undefined, false, [parent], false, false);
+  const urls = fetchSpy.mock.calls.map(([input]) => String(input));
+  expect(urls.some((url) => url.includes("/v1/me/tasks/item"))).toBe(true);
+  expect(urls.some((url) => url.includes("/v1/me/tasks/lookup"))).toBe(false);
+  fetchSpy.mockRestore();
+});
+it("keeps a refreshed lookup result openable", async () => {
+  const titles = ["First", "Second"];
+  vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+    Response.json({
+      entries: [{ uid: "far", title: titles.shift(), "omnigent.ai:source": "example" }],
+    }),
+  );
+  const client = new QueryClient();
+  const refs = [{ source: "example", uid: "far" }];
+  const { result } = renderHook(() => useTaskLookup(refs), {
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    ),
+  });
+  await waitFor(() => expect(result.current.data?.[0]?.title).toBe("First"));
+  await act(() => client.invalidateQueries({ queryKey: ["taskBoard", "lookup"] }));
+  await waitFor(() => expect(result.current.data?.[0]?.title).toBe("Second"));
+  expect(isLookupSummary(result.current.data?.[0])).toBe(true);
+  vi.restoreAllMocks();
+});
+it("waits for a stale item's refetch before looking up shown relations", () => {
+  const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise(() => {}));
+  const parent: BoardTask = {
+    uid: "parent",
+    title: "Parent",
+    "omnigent.ai:source": "example",
+    relatedTo: { far: { relation: { child: true } } },
+  };
+  mount(parent, undefined, false, [parent], false, false, (client) =>
+    client.setQueryData(
+      ["taskBoard", "item", "example", "parent", undefined, undefined, undefined],
+      parent,
+      { updatedAt: 1 },
+    ),
+  );
   const urls = fetchSpy.mock.calls.map(([input]) => String(input));
   expect(urls.some((url) => url.includes("/v1/me/tasks/item"))).toBe(true);
   expect(urls.some((url) => url.includes("/v1/me/tasks/lookup"))).toBe(false);

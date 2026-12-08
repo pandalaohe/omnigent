@@ -524,7 +524,7 @@ export function TaskBoardDetail({
       task={current}
       board={tasks}
       base={relationSides}
-      ready={!!query.data || !query.isFetching}
+      ready={query.fetchStatus === "idle"}
       onSelect={onSelect}
     />
   );
