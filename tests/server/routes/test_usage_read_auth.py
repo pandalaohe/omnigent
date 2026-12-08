@@ -417,7 +417,7 @@ def test_tasks_scope_is_exact_and_never_corroborates_usage(scopes: list[str]) ->
         )
     )
     provider.set_usage_read_account_lookup(lambda _: "generation")
-    for path in ("", "/item", "/history", "/closed-counts", "/sources"):
+    for path in ("", "/item", "/history", "/counts", "/sources"):
         request = _request(token, "/v1/me/tasks" + path)
         assert provider.get_user_id(request) == "owner"
         assert not hasattr(request.state, "usage_read_grant_id")

@@ -26,6 +26,8 @@ _STORE_KEYS_REVISION = "a88c20261209"
 _STORE_KEYS_PARENT = "a87p20261208"
 _SESSION_TASKS_REVISION = "a89c20261209"
 _SESSION_TASKS_PARENT = "a88c20261209"
+_HISTORY_SEARCH_REVISION = "a90c20261209"
+_HISTORY_SEARCH_PARENT = "a89c20261209"
 
 
 def _alembic_command(uri: str, engine: sa.Engine, direction: str, revision: str) -> None:
@@ -59,6 +61,9 @@ def test_task_board_sqlite_migration_round_trip():
     session_tasks = importlib.import_module(
         "omnigent.db.migrations.versions.a89c20261209_add_task_board_session_tasks"
     )
+    history_search = importlib.import_module(
+        "omnigent.db.migrations.versions.a90c20261209_add_task_board_history_search"
+    )
     engine = sa.create_engine("sqlite://")
     try:
         with engine.begin() as connection:
@@ -69,6 +74,7 @@ def test_task_board_sqlite_migration_round_trip():
                 snapshots.upgrade()
                 store_keys.upgrade()
                 session_tasks.upgrade()
+                history_search.upgrade()
                 connection.execute(
                     sa.text(
                         "INSERT INTO task_board_sources "
@@ -76,12 +82,14 @@ def test_task_board_sqlite_migration_round_trip():
                         "VALUES ('retained', 'example', 1, '[]', 'generation')"
                     )
                 )
+                history_search.downgrade()
                 session_tasks.downgrade()
                 store_keys.downgrade()
                 snapshots.downgrade()
                 snapshots.upgrade()
                 store_keys.upgrade()
                 session_tasks.upgrade()
+                history_search.upgrade()
                 assert (
                     connection.scalar(
                         sa.text(
@@ -141,6 +149,7 @@ def test_task_board_sqlite_migration_round_trip():
             }
         with engine.begin() as connection:
             with Operations.context(MigrationContext.configure(connection)):
+                history_search.downgrade()
                 session_tasks.downgrade()
                 store_keys.downgrade()
                 precision.downgrade()
@@ -152,6 +161,7 @@ def test_task_board_sqlite_migration_round_trip():
                 snapshots.upgrade()
                 store_keys.upgrade()
                 session_tasks.upgrade()
+                history_search.upgrade()
             assert {
                 "task_board_sources",
                 "task_board_items",
@@ -159,6 +169,7 @@ def test_task_board_sqlite_migration_round_trip():
                 "task_board_close_hours",
                 "task_board_scope_counts",
                 "task_board_session_tasks",
+                "task_board_work_labels",
             } <= set(sa.inspect(connection).get_table_names())
     finally:
         engine.dispose()
@@ -804,7 +815,9 @@ def test_task_board_session_tasks_is_single_head() -> None:
     """One Alembic head exists and chains a89c20261209 directly on a88c20261209."""
     script = ScriptDirectory.from_config(_build_alembic_config("sqlite://"))
     heads = script.get_heads()
-    assert heads == [_SESSION_TASKS_REVISION], f"expected single head a89c20261209, got {heads!r}"
+    assert len(heads) == 1, f"expected a single head, got {heads!r}"
+    lineage = {rev.revision for rev in script.iterate_revisions(heads[0], "base")}
+    assert _SESSION_TASKS_REVISION in lineage
     rev = script.get_revision(_SESSION_TASKS_REVISION)
     assert rev is not None
     assert rev.down_revision == _SESSION_TASKS_PARENT
@@ -1042,5 +1055,173 @@ def test_task_board_session_tasks_migration_upgrade_backfill_downgrade(db_uri: s
         with engine.begin() as conn:
             conn.execute(
                 sa.text("DELETE FROM task_board_session_tasks WHERE owner_id = :owner"),
+                {"owner": owner},
+            )
+
+
+def test_task_board_history_search_is_single_head() -> None:
+    """One Alembic head exists and chains a90c20261209 directly on a89c20261209."""
+    script = ScriptDirectory.from_config(_build_alembic_config("sqlite://"))
+    heads = script.get_heads()
+    assert len(heads) == 1, f"expected a single head, got {heads!r}"
+    lineage = {rev.revision for rev in script.iterate_revisions(heads[0], "base")}
+    assert _HISTORY_SEARCH_REVISION in lineage
+    rev = script.get_revision(_HISTORY_SEARCH_REVISION)
+    assert rev is not None
+    assert rev.down_revision == _HISTORY_SEARCH_PARENT
+
+
+def test_task_board_history_search_migration_upgrade_backfill_downgrade(db_uri: str) -> None:
+    """Upgrade backfills search text and workedBy labels in batches; downgrade drops them."""
+    import pytest
+
+    engine = get_or_create_engine(db_uri)
+    _alembic_command(db_uri, engine, "downgrade", _HISTORY_SEARCH_PARENT)
+    owner = "s12-mig-owner@example.test"
+    ts = datetime(2026, 12, 8, 1, 0, 0, tzinfo=UTC).timestamp()
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                sa.text(
+                    "INSERT INTO task_board_sources "
+                    "(workspace_id, owner_id, source_id, created_at, issues) "
+                    "VALUES (0, :owner, 'feed-mig', :ts, '[]')"
+                ),
+                {"owner": owner, "ts": ts},
+            )
+            insert_item = sa.text(
+                "INSERT INTO task_board_items "
+                "(workspace_id, owner_id, source_id, uid, body, progress, group_id, "
+                "project_key, source_updated, sequence, changed_at, key_text) "
+                "VALUES (0, :owner, 'feed-mig', :uid, :body, 'needs-action', '', "
+                "'src:feed-mig', :ts, 0, :ts, :key)"
+            )
+            conn.execute(
+                insert_item,
+                [
+                    {
+                        "owner": owner,
+                        "uid": f"item-{index:04d}",
+                        "ts": ts,
+                        "key": f"MIG-{index}",
+                        "body": json.dumps(
+                            {
+                                "@type": "Task",
+                                "uid": f"item-{index:04d}",
+                                "updated": "2026-12-08T01:00:00Z",
+                                "title": f"Board Item {index}",
+                                "omnigent.ai:key": f"MIG-{index}",
+                                "omnigent.ai:next": "Write the Docs",
+                                "omnigent.ai:workedBy": [
+                                    {
+                                        "session": "s-1",
+                                        "agent": "claude" if index % 2 else "codex",
+                                        "host": f"host-{index % 3}",
+                                        "from": "2026-12-08T01:00:00Z",
+                                    }
+                                ],
+                            }
+                        ),
+                    }
+                    for index in range(520)
+                ]
+                + [
+                    {
+                        "owner": owner,
+                        "uid": "bare",
+                        "ts": ts,
+                        "key": "",
+                        "body": json.dumps({"@type": "Task", "uid": "bare"}),
+                    }
+                ],
+            )
+
+        config = _build_alembic_config(db_uri)
+        with pytest.raises(RuntimeError, match="Offline SQL upgrade"):
+            command.upgrade(
+                config, f"{_HISTORY_SEARCH_PARENT}:{_HISTORY_SEARCH_REVISION}", sql=True
+            )
+
+        _alembic_command(db_uri, engine, "upgrade", _HISTORY_SEARCH_REVISION)
+        with engine.connect() as conn:
+            inspector = sa.inspect(conn)
+            indexes = {idx["name"]: idx for idx in inspector.get_indexes("task_board_items")}
+            assert indexes["ix_task_board_items_key_text"]["column_names"] == [
+                "workspace_id",
+                "owner_id",
+                "key_text",
+                "uid",
+                "source_id",
+            ]
+            if engine.dialect.name in {"postgresql", "cockroachdb"}:
+                assert "ix_task_board_items_search_trgm" in indexes
+            row = conn.execute(
+                sa.text(
+                    "SELECT search_text, work_hosts, work_agents FROM task_board_items "
+                    "WHERE owner_id = :owner AND uid = 'item-0007'"
+                ),
+                {"owner": owner},
+            ).one()
+            assert tuple(row) == (
+                "mig-7\nboard item 7\nwrite the docs",
+                "\nhost-1\n",
+                "\nclaude\n",
+            )
+            bare = conn.execute(
+                sa.text(
+                    "SELECT search_text, work_hosts, work_agents FROM task_board_items "
+                    "WHERE owner_id = :owner AND uid = 'bare'"
+                ),
+                {"owner": owner},
+            ).one()
+            assert tuple(bare) == ("", "", "")
+            backfilled = conn.execute(
+                sa.text(
+                    "SELECT COUNT(*) FROM task_board_items "
+                    "WHERE owner_id = :owner AND search_text LIKE 'mig-%'"
+                ),
+                {"owner": owner},
+            ).scalar_one()
+            assert backfilled == 520
+            labels = set(
+                conn.execute(
+                    sa.text(
+                        "SELECT kind, value FROM task_board_work_labels WHERE owner_id = :owner"
+                    ),
+                    {"owner": owner},
+                ).tuples()
+            )
+            assert labels == {
+                ("agent", "claude"),
+                ("agent", "codex"),
+                ("host", "host-0"),
+                ("host", "host-1"),
+                ("host", "host-2"),
+            }
+
+        _alembic_command(db_uri, engine, "downgrade", _HISTORY_SEARCH_PARENT)
+        inspector = sa.inspect(engine)
+        assert "task_board_work_labels" not in inspector.get_table_names()
+        columns = {column["name"] for column in inspector.get_columns("task_board_items")}
+        assert not {"search_text", "work_hosts", "work_agents"} & columns
+        indexes = {idx["name"]: idx for idx in inspector.get_indexes("task_board_items")}
+        assert indexes["ix_task_board_items_key_text"]["column_names"] == [
+            "workspace_id",
+            "owner_id",
+            "key_text",
+        ]
+        assert "ix_task_board_items_search_trgm" not in indexes
+    finally:
+        with engine.begin() as conn:
+            conn.execute(
+                sa.text("DELETE FROM task_board_items WHERE owner_id = :owner"), {"owner": owner}
+            )
+            conn.execute(
+                sa.text("DELETE FROM task_board_sources WHERE owner_id = :owner"), {"owner": owner}
+            )
+        _alembic_command(db_uri, engine, "upgrade", "head")
+        with engine.begin() as conn:
+            conn.execute(
+                sa.text("DELETE FROM task_board_work_labels WHERE owner_id = :owner"),
                 {"owner": owner},
             )

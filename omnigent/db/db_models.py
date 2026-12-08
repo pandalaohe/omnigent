@@ -3176,6 +3176,17 @@ class SqlTaskBoardItem(OmnigentBase):
     )
     changed_at: Mapped[float] = mapped_column(Double, nullable=False)
     gone_at: Mapped[float | None] = mapped_column(Double)
+    # Lowercased key, title, and next step; history search matches substrings here.
+    search_text: Mapped[str] = mapped_column(
+        String(1024), nullable=False, default="", server_default=""
+    )
+    # Newline-framed distinct hosts and agents from workedBy spans.
+    work_hosts: Mapped[str] = mapped_column(
+        _task_board_key(512), nullable=False, default="", server_default=""
+    )
+    work_agents: Mapped[str] = mapped_column(
+        _task_board_key(512), nullable=False, default="", server_default=""
+    )
     __table_args__ = (
         Index("ix_task_board_items_changed", "workspace_id", "owner_id", "changed_at"),
         Index("ix_task_board_items_closed", "workspace_id", "owner_id", "closed_at"),
@@ -3216,8 +3227,35 @@ class SqlTaskBoardItem(OmnigentBase):
             "source_id",
         ),
         Index("ix_task_board_items_planned_key", "workspace_id", "owner_id", "planned_key"),
-        Index("ix_task_board_items_key_text", "workspace_id", "owner_id", "key_text"),
+        Index(
+            "ix_task_board_items_key_text",
+            "workspace_id",
+            "owner_id",
+            "key_text",
+            "uid",
+            "source_id",
+        ),
+        # Alembic owns the PostgreSQL index (its migration enables pg_trgm);
+        # CRDB bootstrap creates this trigram inverted index from model metadata.
+        Index(
+            "ix_task_board_items_search_trgm",
+            "search_text",
+            postgresql_using="gin",
+            postgresql_ops={"search_text": "gin_trgm_ops"},
+        ).ddl_if(dialect="cockroachdb"),
     )
+
+
+class SqlTaskBoardWorkLabel(OmnigentBase):
+    """Distinct workedBy hosts and agents per owner, offered as history filters."""
+
+    __tablename__ = "task_board_work_labels"
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
+    )
+    owner_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(8), primary_key=True)
+    value: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
 
 
 class SqlTaskBoardCloseHour(OmnigentBase):

@@ -399,7 +399,7 @@ def test_search_cost_is_flat_and_pg_uses_indexes(db_uri: str, store: TaskBoardSt
         "agent": SearchQuery(project="src:target-src", agent="claude"),
     }
 
-    def measure() -> dict[str, int]:
+    def measure(round_index: int) -> dict[str, int]:
         counts: dict[str, int] = {}
         cursor = None
         for label, query in queries.items():
@@ -423,17 +423,38 @@ def test_search_cost_is_flat_and_pg_uses_indexes(db_uri: str, store: TaskBoardSt
         counts["summary"] = len(captured)
         captured.clear()
         store.write(
-            OWNER, "target-src", _parse(_group(_closed("tgt-00", 0, title="Retitled"))), NOW
+            OWNER,
+            "target-src",
+            _parse(
+                _group(
+                    _closed(
+                        "tgt-00",
+                        0,
+                        title=f"Retitled {round_index}",
+                        updated=f"2026-12-08T06:4{round_index}:00Z",
+                    )
+                )
+            ),
+            NOW,
         )
         counts["write"] = len(captured)
         return counts
 
     event.listen(engine, "before_cursor_execute", record)
     try:
-        small = measure()
+        # Settle tgt-00 into the retitled shape so both rounds measure the same transition.
+        store.write(
+            OWNER,
+            "target-src",
+            _parse(
+                _group(_closed("tgt-00", 0, title="Retitled 0", updated="2026-12-08T06:39:00Z"))
+            ),
+            NOW,
+        )
+        small = measure(1)
         store.write(OWNER, "noise-src", _parse(_group(*noise(200, 2000))), NOW)
         store.write("other@example.test", "noise-src", _parse(_group(*noise(200, 2000))), NOW)
-        large = measure()
+        large = measure(2)
         assert large == small, f"work grew with unrelated rows: {small} -> {large}"
         assert large["options"] == 1
         assert large["summary"] <= 2

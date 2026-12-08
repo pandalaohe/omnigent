@@ -79,7 +79,7 @@ def scope_allows(scope: str, method: str, path: str) -> bool:
                     "/v1/me/tasks",
                     "/v1/me/tasks/item",
                     "/v1/me/tasks/history",
-                    "/v1/me/tasks/closed-counts",
+                    "/v1/me/tasks/counts",
                     "/v1/me/tasks/sources",
                     "/v1/me/tasks/attention",
                     "/v1/me/tasks/attention/item",

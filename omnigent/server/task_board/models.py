@@ -52,6 +52,43 @@ def normalize_worked_by_session(raw: str) -> str:
     return (normalize_uuid(value) or value)[:128]
 
 
+SEARCH_TEXT_MAX = 1024
+WORK_LABELS_MAX = 512
+
+
+def task_search_text(body: Mapping[str, Any]) -> str:
+    """Lowercased key, title, and next step that the history search matches."""
+    parts = (body.get(name) for name in ("omnigent.ai:key", "title", "omnigent.ai:next"))
+    return "\n".join(part for part in parts if isinstance(part, str) and part).lower()[
+        :SEARCH_TEXT_MAX
+    ]
+
+
+def task_work_labels(body: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    """Distinct hosts and agents named by a task's workedBy spans, sorted."""
+    hosts: set[str] = set()
+    agents: set[str] = set()
+    spans = body.get("omnigent.ai:workedBy")
+    for span in spans if isinstance(spans, list) else []:
+        if not isinstance(span, Mapping):
+            continue
+        for key, found in (("host", hosts), ("agent", agents)):
+            value = span.get(key)
+            if isinstance(value, str) and value.strip() and "\n" not in value:
+                found.add(value)
+    return sorted(hosts), sorted(agents)
+
+
+def joined_work_labels(values: list[str]) -> str:
+    """Newline-framed label list so a filter matches whole values; '' when empty."""
+    joined = "\n"
+    for value in values:
+        if len(joined) + len(value) + 1 > WORK_LABELS_MAX:
+            break
+        joined += value + "\n"
+    return "" if joined == "\n" else joined
+
+
 def extract_worked_by_sessions(spans: Any) -> dict[str, tuple[float, float]]:
     """Aggregate normalized session_id -> (first_at, last_at) across workedBy spans."""
     if not isinstance(spans, list):

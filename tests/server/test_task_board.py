@@ -335,13 +335,15 @@ def test_read_endpoints_do_not_acquire_owner_write_lock(store, monkeypatch):
         pytest.fail("Read attempted to acquire the feeder write lock")
 
     monkeypatch.setattr(store, "_lock_owner", no_write_lock)
-    from omnigent.stores.task_board_store import HistoryQuery
+    from omnigent.stores.task_board_store import HistoryQuery, SearchQuery
 
     assert store.list_items("owner", ItemQuery())[0]
     assert store.get_item("owner", "example", "eng-1")
     store.list_history("owner", HistoryQuery())
     store.list_sources("owner")
-    store.closed_counts("owner", after=None, before=None, offset=0, source=None)
+    store.search_items("owner", SearchQuery(state="open"))
+    store.read_search_options("owner")
+    store.read_project_summary("owner")
 
 
 def test_history_pages_materialize_only_the_page_and_lookahead(store):
@@ -857,46 +859,6 @@ async def test_history_time_order_cursor_and_query_errors(board_client, store):
         ).status_code == 422
 
 
-async def test_closed_counts_offset_observed_time_and_gone(board_client, store):
-    owner = "owner@example.com"
-    store.write(
-        owner,
-        "example",
-        parse(
-            group(
-                task("explicit", progress="completed", progressUpdated="2025-10-01T23:30:00Z"),
-                task("observed", progress="failed"),
-                task("open"),
-            )
-        ),
-        NOW,
-    )
-    store.write(
-        owner,
-        "other",
-        parse(task("cancelled", progress="cancelled", progressUpdated="2025-10-01T23:30:00Z")),
-        NOW,
-    )
-    params = {"from": "2025-10-01T00:00:00Z", "to": "2025-10-03T00:00:00Z", "offset": 60}
-    days = (await board_client.get("/v1/me/tasks/closed-counts", params=params)).json()["days"]
-    assert days == [
-        {"day": "2025-10-02", "source": "example", "closed": 1},
-        {"day": "2025-10-02", "source": "other", "closed": 1},
-    ]
-    days = (
-        await board_client.get("/v1/me/tasks/closed-counts", params={"source": "example"})
-    ).json()["days"]
-    assert days == [
-        {"day": "2025-10-01", "source": "example", "closed": 1},
-        {"day": "2026-11-06", "source": "example", "closed": 1},
-    ]
-    store.write(owner, "example", parse(group(**{"omnigent.ai:complete": "all"})), NOW)
-    assert (
-        await board_client.get("/v1/me/tasks/closed-counts", params={"source": "example"})
-    ).json() == {"days": []}
-    assert (await board_client.get("/v1/me/tasks/closed-counts?offset=1440")).status_code == 422
-
-
 async def test_delete_source_is_owner_scoped_atomic_and_recreation_is_new(board_client, store):
     body = task(**{"omnigent.ai:history": [{"id": "h", "time": STAMP, "kind": "created"}]})
     for owner in ("owner@example.com", "other@example.com"):
@@ -1146,10 +1108,6 @@ async def test_time_window_queries_keep_fractional_precision(board_client, store
     )
     assert [item["uid"] for item in response.json()["entries"]] == ["earlier"]
     response = await board_client.get(
-        "/v1/me/tasks/closed-counts", params={"from": after, "to": before}
-    )
-    assert response.json()["days"] == [{"day": "2026-11-06", "source": "example", "closed": 1}]
-    response = await board_client.get(
         "/v1/me/tasks", params={"changed_after": "2026-11-06T07:00:00.0000001Z"}
     )
     assert response.json()["entries"] == []
@@ -1362,9 +1320,10 @@ async def test_shadow_group_property_validation_and_persistence(board_client):
     assert [
         e["id"] for e in (await board_client.get("/v1/me/tasks/history")).json()["entries"]
     ] == ["h-primary"]
-    assert (await board_client.get("/v1/me/tasks/closed-counts")).json()["days"] == [
-        {"day": "2026-11-06", "source": "primary", "closed": 1}
-    ]
+    assert [
+        (e["omnigent.ai:source"], e["uid"])
+        for e in (await board_client.get("/v1/me/tasks/search")).json()["entries"]
+    ] == [("primary", "primary-1")]
 
     # Explicit source=<id> reads behave as today.
     assert [
@@ -1384,9 +1343,6 @@ async def test_shadow_group_property_validation_and_persistence(board_client):
             await board_client.get("/v1/me/tasks/history", params={"source": "shadow-src"})
         ).json()["entries"]
     ] == ["h-shadow"]
-    assert (
-        await board_client.get("/v1/me/tasks/closed-counts", params={"source": "shadow-src"})
-    ).json()["days"] == [{"day": "2026-11-06", "source": "shadow-src", "closed": 1}]
 
     # Omitting omnigent.ai:shadow preserves shadow state (Group and single-Task PUT).
     assert (

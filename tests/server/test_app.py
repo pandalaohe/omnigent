@@ -631,7 +631,7 @@ async def test_task_board_deployment_gate_and_info(
         assert (await client.get("/v1/me/tasks")).status_code == (200 if enabled else 404)
         assert (await client.get("/v1/me/tasks/sources")).status_code == (200 if enabled else 404)
         if not enabled:
-            for suffix in ("/item", "/history", "/closed-counts"):
+            for suffix in ("/item", "/history", "/counts", "/search"):
                 assert (await client.get("/v1/me/tasks" + suffix)).status_code == 404
             assert (await client.put("/v1/me/tasks/sources/example", json={})).status_code == 404
             assert (await client.delete("/v1/me/tasks/sources/example")).status_code == 404
