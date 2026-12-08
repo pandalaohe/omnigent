@@ -15264,6 +15264,17 @@ async def _stop_session_without_a_turn(
     return response, [event["status"] for event in events]
 
 
+def _assert_stop_without_a_turn_answer(stop_type: str, response: httpx.Response) -> None:
+    """Interrupt answers an idle no-op with a body; stop_session answers 204."""
+    if stop_type == "interrupt":
+        # Idle interrupt is a reported no-op, so the server neither marks
+        # pending inputs interrupted nor publishes a cancellation.
+        assert response.status_code == 200, response.text
+        assert response.json() == {"interrupted": False, "reason": "idle"}
+    else:
+        assert response.status_code == 204, response.text
+
+
 @pytest.mark.parametrize("stop_type", ["interrupt", "stop_session"])
 @pytest.mark.parametrize(
     "setup", ["no_turn_slot", "finished_task_slot", "subagent_running", "cache_only_session"]
@@ -15272,7 +15283,7 @@ async def _stop_session_without_a_turn(
 async def test_stop_without_a_turn_settles_idle(stop_type: str, setup: str) -> None:
     """Stop with no turn publishes ``idle``, like stopping a live turn does."""
     response, statuses = await _stop_session_without_a_turn(stop_type, setup)
-    assert response.status_code == 204, response.text
+    _assert_stop_without_a_turn_answer(stop_type, response)
     assert statuses == ["idle"]
 
 
@@ -15286,7 +15297,7 @@ async def test_stop_without_a_turn_leaves_remaining_work_to_report(
 ) -> None:
     """Stop publishes nothing while work remains, after failed setup, or for unknown sessions."""
     response, statuses = await _stop_session_without_a_turn(stop_type, setup)
-    assert response.status_code == 204, response.text
+    _assert_stop_without_a_turn_answer(stop_type, response)
     assert statuses == []
 
 
