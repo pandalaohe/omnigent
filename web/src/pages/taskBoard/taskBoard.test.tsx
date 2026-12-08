@@ -135,6 +135,8 @@ beforeEach(() => {
     if (url.pathname === "/v1/me/usage/activity")
       return Response.json({ accounts: [{ account: "account-0", totals: { cost_usd: 123.456 } }] });
     if (url.pathname === "/v1/scheduled-tasks") return Response.json({ scheduled_tasks: [] });
+    if (url.pathname.endsWith("/file-state"))
+      return Response.json({ state: "present", path: url.searchParams.get("path"), type: "file" });
     throw new Error(`Unexpected board read: ${path}`);
   });
   report([]);
@@ -558,6 +560,9 @@ it("uses socket liveness for file links and prefers live sessions over unknown o
   const emit = (type: string, items: BoardSession[]) =>
     act(() => sockets.at(-1)?.onmessage?.({ data: JSON.stringify({ type, items }) }));
   const live = { runner_online: true, host_online: true };
+  // A file is checked on click; its panel link then follows the live session.
+  for (const open of detail.getAllByRole("button", { name: "Open" })) fireEvent.click(open);
+  expect(await detail.findAllByText("File is there")).toHaveLength(2);
   expect(detail.queryByRole("link", { name: "Open file in panel" })).toBeNull();
   emit("snapshot", [{ ...first, ...live }, second]);
   expect(await detail.findByRole("link", { name: "Open file in panel" })).toHaveAttribute(
