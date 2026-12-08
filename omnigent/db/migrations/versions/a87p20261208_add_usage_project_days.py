@@ -84,7 +84,12 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    """Drop ``usage_project_day_sessions`` and ``usage_project_days``."""
+    """Preflight downstream downgrade refusals, then drop both rollup tables."""
+    from omnigent.db.migrations.versions import (
+        a86c20261208_join_task_attention_and_retirements as parent_join,
+    )
+
+    parent_join.downgrade()
     op.drop_table("usage_project_day_sessions")
     op.drop_index("ix_usage_project_days_owner_day", table_name="usage_project_days")
     op.drop_table("usage_project_days")
