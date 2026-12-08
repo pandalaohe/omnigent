@@ -165,6 +165,21 @@ async def _post_approval(
     )
 
 
+def _displayed_command_fingerprint(event: dict[str, Any], **content: Any) -> dict[str, Any]:
+    """
+    Bind a Codex command-approval answer to the card it answers.
+
+    The web card, hotkey and approve page send the displayed request
+    fingerprint with every Codex command verdict; the server refuses
+    one without it (``_resolve_elicitation_locked``).
+
+    :param event: The ``response.elicitation_request`` event shown.
+    :param content: Other answer content, e.g. ``remember=True``.
+    :returns: Answer content carrying ``request_fingerprint``.
+    """
+    return {**content, "request_fingerprint": event["params"]["approval_request_fingerprint"]}
+
+
 async def _claude_permission_payload(tool_name: str = "Bash") -> dict[str, Any]:
     """
     Build a realistic Claude PermissionRequest hook body.
@@ -3742,7 +3757,9 @@ async def test_codex_pending_elicitation_survives_session_snapshot_refresh(
     assert replay["params"]["command"] == "date"
     assert replay["params"]["cwd"] == "/tmp/workspace"
 
-    verdict = await _post_approval(client, session_id, elicitation_id, "accept")
+    verdict = await _post_approval(
+        client, session_id, elicitation_id, "accept", content=_displayed_command_fingerprint(event)
+    )
     assert verdict.status_code == 202, verdict.text
     resp = await hook_task
     assert resp.status_code == 200, resp.text
@@ -4617,6 +4634,7 @@ async def test_codex_command_approval_hook_accept_round_trip(
         session_id,
         event["elicitation_id"],
         "accept",
+        content=_displayed_command_fingerprint(event),
     )
     assert verdict.status_code == 202, verdict.text
 
@@ -4746,7 +4764,7 @@ async def test_codex_command_approval_hook_rejects_client_supplied_execpolicy_am
         session_id,
         event["elicitation_id"],
         "accept",
-        content={"execpolicy_amendment": []},
+        content=_displayed_command_fingerprint(event, execpolicy_amendment=[]),
     )
     assert verdict.status_code == 202, verdict.text
 
@@ -4859,6 +4877,7 @@ async def test_codex_legacy_exec_command_approval_uses_legacy_decision_literals(
         session_id,
         event["elicitation_id"],
         "decline",
+        content=_displayed_command_fingerprint(event),
     )
     assert verdict.status_code == 202, verdict.text
 
@@ -6660,7 +6679,13 @@ async def test_codex_command_approval_defers_and_grants(
         assert "has NOT run" in pending
         assert "codex-command-approval" in pending
 
-        accept = await _post_approval(client, session_id, event["elicitation_id"], "accept")
+        accept = await _post_approval(
+            client,
+            session_id,
+            event["elicitation_id"],
+            "accept",
+            content=_displayed_command_fingerprint(event),
+        )
         assert accept.status_code == 202, accept.text
         await _wait_until(lambda: any("granted" in text for _, text in delivered.calls))
         await _drain_until_quiet(collector)
@@ -6714,7 +6739,13 @@ async def test_codex_answer_stops_inflight_pending_notice(
         assert response.status_code == 200
         event = await _next_elicitation(collector)
         await asyncio.wait_for(pending_started.wait(), timeout=3)
-        answer = await _post_approval(client, session_id, event["elicitation_id"], "accept")
+        answer = await _post_approval(
+            client,
+            session_id,
+            event["elicitation_id"],
+            "accept",
+            content=_displayed_command_fingerprint(event),
+        )
         assert answer.status_code == 202
         await asyncio.wait_for(pending_stopped.wait(), timeout=3)
         await _wait_until(lambda: bool(delivered))
@@ -6854,7 +6885,13 @@ async def test_codex_argv_grant_key_keeps_boundaries(
         first = await client.post(url, json=granted)
         assert first.json() == {"decision": "decline"}
         event = await _next_elicitation(collector)
-        accept = await _post_approval(client, session_id, event["elicitation_id"], "accept")
+        accept = await _post_approval(
+            client,
+            session_id,
+            event["elicitation_id"],
+            "accept",
+            content=_displayed_command_fingerprint(event),
+        )
         assert accept.status_code == 202, accept.text
         await _wait_until(lambda: any("granted" in text for _, text in delivered.calls))
         await _drain_until_quiet(collector)
