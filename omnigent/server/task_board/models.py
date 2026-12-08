@@ -426,6 +426,7 @@ def parse_report(body: bytes, content_type: str, limits: TaskBoardLimits) -> Rep
             "unresolved",
             "relatedTargets",
             "relatedSessions",
+            "relationStates",
             "project",
         ):
             key = "omnigent.ai:" + read_only

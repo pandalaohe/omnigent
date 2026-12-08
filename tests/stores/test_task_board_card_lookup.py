@@ -144,7 +144,7 @@ async def test_lookup_route_bounds_and_scopes(
         json={"refs": [{"source": "feed", "uid": f"u{i}"} for i in range(51)]},
     )
     assert too_many.status_code == 422
-    assert too_many.json()["code"] == "too_long"
+    assert too_many.json()["path"] == "refs"
 
     stranger = await api_client.post(
         "/v1/me/tasks/lookup",

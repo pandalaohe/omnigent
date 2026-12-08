@@ -167,6 +167,60 @@ def _work_span_end(start: str, archived_at: float) -> str:
     return max(start, utc_text(archived_at), key=utc_sort_key)
 
 
+# Body fields a task card needs to name, place and state one related task.
+_CARD_SUMMARY_FIELDS = (
+    "title",
+    "updated",
+    "created",
+    "progressUpdated",
+    "omnigent.ai:key",
+    "omnigent.ai:group",
+    "omnigent.ai:waiting",
+)
+
+
+def _card_summary(row: Any, archived: dict[str, int | None]) -> dict[str, Any]:
+    body = row.body
+    item: dict[str, Any] = {key: body[key] for key in _CARD_SUMMARY_FIELDS if key in body}
+    item.update({"uid": row.uid, "progress": row.progress, "omnigent.ai:source": row.source_id})
+    if body.get("keywords", {}).get("shelved"):
+        item["keywords"] = {"shelved": True}
+    if row.project_key:
+        item["omnigent.ai:project"] = row.project_key
+    spans = []
+    for span in body.get("omnigent.ai:workedBy", []):
+        end = span.get("to")
+        if end is None and row.source_id == NATIVE_SOURCE:
+            archived_at = archived.get(span["session"])
+            if archived_at is not None:
+                end = _work_span_end(span["from"], archived_at)
+        spans.append(
+            {"session": span["session"], "from": span["from"], **({"to": end} if end else {})}
+        )
+    if spans:
+        item["omnigent.ai:workedBy"] = spans
+    display = body.get("omnigent.ai:sourceDisplay")
+    if isinstance(display, dict):
+        slim = {
+            key: display[key]
+            for key in ("version", "state", "lastActivity", "historyState")
+            if key in display
+        }
+        if isinstance(display.get("sessions"), list):
+            slim["sessions"] = [
+                {"id": entry.get("id"), "status": entry.get("status")}
+                for entry in display["sessions"]
+                if isinstance(entry, dict)
+            ]
+        if slim:
+            item["omnigent.ai:sourceDisplay"] = slim
+    if row.gone_at is not None:
+        item["omnigent.ai:gone"] = {"at": utc_text(row.gone_at)}
+    if row.closed_seen_at is not None and "progressUpdated" not in body:
+        item["omnigent.ai:closedSeen"] = utc_text(row.closed_seen_at)
+    return item
+
+
 _NATIVE_FIELDS = {
     "title",
     "description",
@@ -1542,7 +1596,13 @@ class TaskBoardStore:
         return utc_text(row.closed_seen_at) if row.closed_seen_at is not None else None
 
     def _entries(
-        self, session: Session, owner: str, rows: list[SqlTaskBoardItem], *, history: bool
+        self,
+        session: Session,
+        owner: str,
+        rows: list[SqlTaskBoardItem],
+        *,
+        history: bool,
+        relation_states: bool = False,
     ) -> list[dict[str, Any]]:
         histories: dict[tuple[str, str], list[dict[str, Any]]] = {}
         identities = {(row.source_id, row.uid) for row in rows}
@@ -1573,6 +1633,14 @@ class TaskBoardStore:
         staging_sources: set[str] = set()
         found_qualified: set[tuple[str, str]] = set()
         bare_sources_by_uid: dict[str, set[str]] = {}
+        # Progress and close time of each found target, so a card can order its relations.
+        target_states: dict[tuple[str, str], tuple[str, float | None]] = {}
+        target_columns = (
+            SqlTaskBoardItem.source_id,
+            SqlTaskBoardItem.uid,
+            SqlTaskBoardItem.progress,
+            SqlTaskBoardItem.closed_key,
+        )
         if related_keys:
             for source_id, shadow, phase in session.execute(
                 select(
@@ -1603,22 +1671,22 @@ class TaskBoardStore:
                 }
             )
             for offset in range(0, len(qualified_list), 250):
-                found_qualified.update(
-                    session.execute(
-                        select(SqlTaskBoardItem.source_id, SqlTaskBoardItem.uid).where(
-                            *self._scope(SqlTaskBoardItem, owner),
-                            or_(
-                                *(
-                                    and_(
-                                        SqlTaskBoardItem.source_id == source_id,
-                                        SqlTaskBoardItem.uid == uid,
-                                    )
-                                    for source_id, uid in qualified_list[offset : offset + 250]
+                for target_source, target_uid, progress, closed_key in session.execute(
+                    select(*target_columns).where(
+                        *self._scope(SqlTaskBoardItem, owner),
+                        or_(
+                            *(
+                                and_(
+                                    SqlTaskBoardItem.source_id == source_id,
+                                    SqlTaskBoardItem.uid == uid,
                                 )
-                            ),
-                        )
-                    ).tuples()
-                )
+                                for source_id, uid in qualified_list[offset : offset + 250]
+                            )
+                        ),
+                    )
+                ):
+                    found_qualified.add((target_source, target_uid))
+                    target_states[(target_source, target_uid)] = (progress, closed_key)
 
             literal_list = sorted(
                 key
@@ -1638,14 +1706,17 @@ class TaskBoardStore:
             )
             # Bound IN lists for SQLite and database-driver parameter limits.
             for offset in range(0, len(literal_list), 500):
-                literal_stmt = select(SqlTaskBoardItem.source_id, SqlTaskBoardItem.uid).where(
+                literal_stmt = select(*target_columns).where(
                     *self._scope(SqlTaskBoardItem, owner),
                     SqlTaskBoardItem.uid.in_(literal_list[offset : offset + 500]),
                 )
                 if staging_sources:
                     literal_stmt = literal_stmt.where(not_staging)
-                for target_source, target_uid in session.execute(literal_stmt):
+                for target_source, target_uid, progress, closed_key in session.execute(
+                    literal_stmt
+                ):
                     bare_sources_by_uid.setdefault(target_uid, set()).add(target_source)
+                    target_states[(target_source, target_uid)] = (progress, closed_key)
 
         session_ids = set(sessions_by_key.values())
         for row in rows:
@@ -1743,6 +1814,7 @@ class TaskBoardStore:
             unresolved: list[str] = []
             related_targets: dict[str, dict[str, str]] = {}
             related_sessions: dict[str, str] = {}
+            states: dict[str, dict[str, str]] = {}
             for key in row.body.get("relatedTo", {}):
                 if key in sessions_by_key:
                     session_id = sessions_by_key.get(key)
@@ -1754,6 +1826,13 @@ class TaskBoardStore:
                     unresolved.append(key)
                 elif (target := resolve_target(row.source_id, key)) is not None:
                     related_targets[key] = {"source": target[0], "uid": target[1]}
+                    if relation_states and target in target_states:
+                        progress, closed_key = target_states[target]
+                        states[key] = {"progress": progress}
+                        if closed_key is not None:
+                            states[key]["closed"] = utc_text(closed_key)
+            if states:
+                item["omnigent.ai:relationStates"] = states
             if unresolved:
                 item["omnigent.ai:unresolved"] = unresolved
             if related_targets:
@@ -1800,9 +1879,58 @@ class TaskBoardStore:
                     SqlTaskBoardItem.uid == uid,
                 )
             )
-            return self._entries(session, owner, [row], history=True)[0] if row else None
+            if row is None:
+                return None
+            return self._entries(session, owner, [row], history=True, relation_states=True)[0]
 
         return self._read("read_task", read)
+
+    def lookup_items(self, owner: str, refs: list[tuple[str, str]]) -> list[dict[str, Any]]:
+        """Read the card summary of each known (source, uid) by primary key; unknown refs drop."""
+        wanted = sorted(set(refs))
+        if not wanted:
+            return []
+
+        def read(session: Session) -> list[dict[str, Any]]:
+            rows = list(
+                session.execute(
+                    select(
+                        SqlTaskBoardItem.source_id,
+                        SqlTaskBoardItem.uid,
+                        SqlTaskBoardItem.progress,
+                        SqlTaskBoardItem.project_key,
+                        SqlTaskBoardItem.closed_seen_at,
+                        SqlTaskBoardItem.gone_at,
+                        SqlTaskBoardItem.body,
+                    ).where(
+                        *self._scope(SqlTaskBoardItem, owner),
+                        or_(
+                            *(
+                                and_(
+                                    SqlTaskBoardItem.source_id == source_id,
+                                    SqlTaskBoardItem.uid == uid,
+                                )
+                                for source_id, uid in wanted
+                            )
+                        ),
+                    )
+                )
+            )
+            open_sessions: set[str] = set()
+            for row in rows:
+                if row.source_id == NATIVE_SOURCE:
+                    for span in row.body.get("omnigent.ai:workedBy", []):
+                        if "to" not in span:
+                            with suppress(InvalidUuidError):
+                                open_sessions.add(uuid_to_bytes(span["session"]).hex())
+            archived = (
+                self.session_lookup(session, owner, open_sessions)
+                if self.session_lookup is not None and open_sessions
+                else {}
+            )
+            return [_card_summary(row, archived) for row in rows]
+
+        return self._read("lookup_tasks", read)
 
     def list_history(
         self, owner: str, query: HistoryQuery
