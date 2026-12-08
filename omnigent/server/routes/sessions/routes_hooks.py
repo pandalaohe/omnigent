@@ -92,7 +92,6 @@ from omnigent.server.routes._auth_helpers import (
 )
 from omnigent.server.routes._codex_elicitation import (
     CodexElicitationRequest,
-    _codex_command_approval_fingerprint,
     parse_codex_elicitation_request,
 )
 from omnigent.server.routes._content_type import (
@@ -3794,17 +3793,6 @@ def register_hooks_routes(
                 conversation_store,
             )
             if granted is not None:
-                content = granted.content if isinstance(granted.content, dict) else {}
-                if content.get("remember") is True:
-                    # The answered card bound the remembered rule to the request it
-                    # showed; the grant key already matched this re-issue's argv and
-                    # cwd, so bind the rule to the re-issue Codex is asking about now.
-                    fingerprint = _codex_command_approval_fingerprint(
-                        codex_request.method, codex_request.codex_params
-                    )
-                    granted = granted.model_copy(
-                        update={"content": {**content, "request_fingerprint": fingerprint}}
-                    )
                 try:
                     body = codex_request.build_response(granted)
                 except OmnigentError:

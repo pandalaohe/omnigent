@@ -166,17 +166,7 @@ async def _post_approval(
 
 
 def _displayed_command_fingerprint(event: dict[str, Any], **content: Any) -> dict[str, Any]:
-    """
-    Bind a Codex command-approval answer to the card it answers.
-
-    The web card, hotkey and approve page send the displayed request
-    fingerprint with every Codex command verdict; the server refuses
-    one without it (``_resolve_elicitation_locked``).
-
-    :param event: The ``response.elicitation_request`` event shown.
-    :param content: Other answer content, e.g. ``remember=True``.
-    :returns: Answer content carrying ``request_fingerprint``.
-    """
+    """Answer content bound to the displayed Codex command card's request fingerprint."""
     return {**content, "request_fingerprint": event["params"]["approval_request_fingerprint"]}
 
 
@@ -3756,9 +3746,17 @@ async def test_codex_pending_elicitation_survives_session_snapshot_refresh(
     assert replay["elicitation_id"] == elicitation_id
     assert replay["params"]["command"] == "date"
     assert replay["params"]["cwd"] == "/tmp/workspace"
+    assert (
+        replay["params"]["approval_request_fingerprint"]
+        == event["params"]["approval_request_fingerprint"]
+    )
 
     verdict = await _post_approval(
-        client, session_id, elicitation_id, "accept", content=_displayed_command_fingerprint(event)
+        client,
+        session_id,
+        elicitation_id,
+        "accept",
+        content=_displayed_command_fingerprint(replay),
     )
     assert verdict.status_code == 202, verdict.text
     resp = await hook_task
@@ -6755,13 +6753,15 @@ async def test_codex_answer_stops_inflight_pending_notice(
         await collector.stop()
 
 
-async def test_codex_command_grant_replays_remembered_amendment(
+async def test_codex_command_grant_replays_a_remembered_answer_as_plain_accept(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    A remembered grant re-issues the offered execpolicy amendment as the structured
-    ``acceptWithExecpolicyAmendment`` decision instead of a bare accept.
+    A deferred grant answered with ``remember`` still runs the re-issued command.
+
+    The answer is bound to the card it answered, so the re-issue (a new item)
+    gets a plain accept rather than a policy amendment nobody approved for it.
     """
     await _enable_async_approvals(monkeypatch)
     delivered = _DeliveryRecorder()
@@ -6799,13 +6799,7 @@ async def test_codex_command_grant_replays_remembered_amendment(
 
         second = await client.post(url, json=_remember_payload(62))
         assert second.status_code == 200, second.text
-        assert second.json() == {
-            "decision": {
-                "acceptWithExecpolicyAmendment": {
-                    "execpolicy_amendment": amendment,
-                }
-            }
-        }
+        assert second.json() == {"decision": "accept"}
         await collector.assert_no_event(0.2)
     finally:
         await collector.stop()
