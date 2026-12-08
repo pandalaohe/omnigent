@@ -3794,3 +3794,67 @@ async def test_stall_tick_reads_follow_changed_rows_not_board_size(
     # A steady tick reads only the linked candidate: to pick its session, then to revalidate.
     assert small[1] == 2
     assert large == small
+
+
+def test_stall_targets_the_most_recently_working_span_session(db_uri: str, tmp_path: Path) -> None:
+    project_id = "cccc0000000000000000000000000085"
+    app = _linked_task_app(db_uri, tmp_path, project_id)
+    conv_store: SqlAlchemyConversationStore = app.state.conversation_store
+    earlier = "88888888888888888888888888888886"
+    later = "88888888888888888888888888888887"
+    for sid in (earlier, later):
+        _make_conv(conv_store, sid, project_id=project_id)
+        conv_store.set_session_live_status(sid, "idle")
+    # A source may list spans in any order; the newest work decides the target.
+    _write_linked_task(
+        app.state.task_board_store,
+        "order-src",
+        {
+            "@type": "Task",
+            "uid": "order-1",
+            "title": "Spans out of order",
+            "progress": "in-process",
+            "updated": "2026-06-10T09:00:00Z",
+            "omnigent.ai:group": {"id": project_id},
+            "omnigent.ai:workedBy": [
+                {"session": later, "from": "2026-06-10T08:00:00Z", "to": "2026-06-10T08:30:00Z"},
+                {"session": earlier, "from": "2026-06-10T06:00:00Z", "to": "2026-06-10T06:30:00Z"},
+            ],
+        },
+    )
+    assert _stall_count(app, time.time() + 65 * 60) == 1
+    assert _stall_targets(app, "order-src/order-1") == [f"session:{later}"]
+
+
+def test_stall_skips_only_the_item_with_an_unreadable_time(db_uri: str, tmp_path: Path) -> None:
+    project_id = "cccc0000000000000000000000000086"
+    app = _linked_task_app(db_uri, tmp_path, project_id)
+    conv_store: SqlAlchemyConversationStore = app.state.conversation_store
+    board: TaskBoardStore = app.state.task_board_store
+    sid = "88888888888888888888888888888888"
+    _make_conv(conv_store, sid, project_id=project_id)
+    conv_store.set_session_live_status(sid, "idle")
+    base = {
+        "progress": "in-process",
+        "omnigent.ai:source": "direct-src",
+        "omnigent.ai:group": {"id": project_id},
+        "omnigent.ai:owner": f"session:{sid}",
+    }
+    items = [
+        {**base, "uid": "bad", "title": "Bad time", "updated": "not a time"},
+        {**base, "uid": "good", "title": "Good time", "updated": "2026-06-10T09:00:00Z"},
+    ]
+    assert (
+        evaluate_stalls_for_owner(
+            RESERVED_USER_LOCAL,
+            hub=app.state.attention_hub,
+            task_board_store=board,
+            attention_store=AttentionStore("", board=board),
+            project_store=app.state.project_store,
+            conversation_store=conv_store,
+            open_items=items,
+            now=time.time() + 65 * 60,
+        )
+        == 1
+    )
+    assert _stall_targets(app, "direct-src/good") == [f"session:{sid}"]

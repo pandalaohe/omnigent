@@ -38,7 +38,10 @@ export function routeState(task: BoardTask): RouteState {
   if (task.keywords?.shelved) return "shelved";
   const supplied = task["omnigent.ai:sourceDisplay"]?.state;
   // A source may call a card running; without live work behind it the card is open and idle.
-  if (supplied) return supplied === "running" && !routeLive(task) ? "held" : supplied;
+  // Live work behind the card decides running versus idle, whatever the source last said.
+  if (supplied === "running" || (supplied === "held" && progress === "in-process"))
+    return routeLive(task) ? "running" : "held";
+  if (supplied) return supplied;
   if (task["omnigent.ai:waiting"])
     return task["omnigent.ai:waiting"].on === "user" ? "user" : "blocked";
   if (progress === "in-process") return routeLive(task) ? "running" : "held";
@@ -68,12 +71,16 @@ export function routeActivityMoment(task: BoardTask): number | undefined {
     display?.lastActivity,
     task.progressUpdated,
     task["omnigent.ai:closedSeen"],
-    // Every linked session's work counts, not only one bound session.
-    ...(task["omnigent.ai:workedBy"] ?? []).map((span) => span.to ?? span.from),
-  ].flatMap((value) => (value && Number.isFinite(Date.parse(value)) ? [Date.parse(value)] : []));
-  if (supplied.length) return Math.max(...supplied);
-  const fallback = task.updated ?? task.created;
-  return fallback && Number.isFinite(Date.parse(fallback)) ? Date.parse(fallback) : undefined;
+  ];
+  // Every linked session's work counts, not only one bound session.
+  const spans = (task["omnigent.ai:workedBy"] ?? []).map((span) => span.to ?? span.from);
+  const moments = (values: (string | null | undefined)[]) =>
+    values.flatMap((value) =>
+      value && Number.isFinite(Date.parse(value)) ? [Date.parse(value)] : [],
+    );
+  const known = moments(supplied);
+  const found = moments([...(known.length ? [] : [task.updated ?? task.created]), ...spans]);
+  return known.length || found.length ? Math.max(...known, ...found) : undefined;
 }
 export interface MapGroup {
   id: string;

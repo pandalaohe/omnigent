@@ -101,25 +101,31 @@ def _linked_session_ids(item: Mapping[str, Any]) -> list[str]:
     owner = item.get("omnigent.ai:owner")
     if isinstance(owner, str) and owner.startswith("session:") and owner != "session:":
         linked.append(owner.removeprefix("session:"))
-    for span in reversed(_work_spans(item)):
-        sid = _span_session_id(span)
+    for _, sid in sorted(
+        ((_span_moment(span), _span_session_id(span)) for span in _work_spans(item)),
+        key=lambda pair: pair[0],
+        reverse=True,
+    ):
         if sid and sid not in linked:
             linked.append(sid)
     return linked
 
 
+def _span_moment(span: Mapping[str, Any]) -> float:
+    """A span's latest readable time (end, else start); 0 when neither parses."""
+    for key in ("to", "from"):
+        value = span.get(key)
+        if isinstance(value, str) and value:
+            try:
+                return utc_timestamp(value)
+            except (TypeError, ValueError):
+                continue
+    return 0.0
+
+
 def _span_activity(item: Mapping[str, Any]) -> float:
-    """Latest start or end time over the item's work spans; 0 when none parse."""
-    latest = 0.0
-    for span in _work_spans(item):
-        for key in ("to", "from"):
-            value = span.get(key)
-            if isinstance(value, str) and value:
-                try:
-                    latest = max(latest, utc_timestamp(value))
-                except (TypeError, ValueError):
-                    continue
-    return latest
+    """Latest time over the item's work spans; 0 when none parse."""
+    return max((_span_moment(span) for span in _work_spans(item)), default=0.0)
 
 
 def _stall_eligible(item: Mapping[str, Any]) -> bool:
@@ -407,6 +413,30 @@ def evaluate_done_unticked_for_items(
     return enqueued
 
 
+def _visible_source_ids(
+    session: Any,
+    task_board_store: TaskBoardStore,
+    owner: str,
+    source_ids: Collection[str] | None = None,
+) -> list[str]:
+    """Published, non-shadow source ids, read as scalars so snapshot payloads stay unread."""
+    stmt = select(
+        SqlTaskBoardSource.source_id,
+        SqlTaskBoardSource.snapshot_state["shadow"].as_boolean(),
+        SqlTaskBoardSource.snapshot_state["phase"].as_string(),
+    ).where(
+        *task_board_store._scope(SqlTaskBoardSource, owner),
+        SqlTaskBoardSource.source_id != "",
+    )
+    if source_ids is not None:
+        stmt = stmt.where(SqlTaskBoardSource.source_id.in_(sorted(set(source_ids))))
+    return [
+        source_id
+        for source_id, shadow, phase in session.execute(stmt)
+        if not shadow and phase != "staging"
+    ]
+
+
 def _load_open_linked_items(
     task_board_store: TaskBoardStore,
     owner: str,
@@ -414,25 +444,16 @@ def _load_open_linked_items(
     refs: Collection[tuple[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Load non-gone open items linked to a session (owner or work span) from visible sources."""
-    from omnigent.stores.task_board_snapshots import is_shadow
-
     if refs is not None and not refs:
         return []
 
     def read(session: Any) -> list[dict[str, Any]]:
-        source_stmt = select(SqlTaskBoardSource).where(
-            *task_board_store._scope(SqlTaskBoardSource, owner),
-            SqlTaskBoardSource.source_id != "",
+        visible = _visible_source_ids(
+            session,
+            task_board_store,
+            owner,
+            None if refs is None else {source_id for source_id, _ in refs},
         )
-        if refs is not None:
-            source_stmt = source_stmt.where(
-                SqlTaskBoardSource.source_id.in_(sorted({source_id for source_id, _ in refs}))
-            )
-        visible = [
-            source.source_id
-            for source in session.scalars(source_stmt)
-            if not is_shadow(source) and source_pin(source)["phase"] != "staging"
-        ]
         if not visible:
             return []
         base_stmt = select(SqlTaskBoardItem).where(
@@ -516,7 +537,6 @@ class StallCandidateIndex:
         self, task_board_store: TaskBoardStore, workspace_id: int, owner: str
     ) -> set[tuple[str, str]]:
         """Bring the owner's candidates up to date and return a copy of them."""
-        from omnigent.stores.task_board_snapshots import is_shadow
 
         with self._lock:
             started = self._clock()
@@ -527,16 +547,7 @@ class StallCandidateIndex:
                 state = _OwnerStallCandidates(rebuilt_at=started)
 
             def read(session: Any) -> tuple[frozenset[str], list[SqlTaskBoardItem]]:
-                visible = frozenset(
-                    source.source_id
-                    for source in session.scalars(
-                        select(SqlTaskBoardSource).where(
-                            *task_board_store._scope(SqlTaskBoardSource, owner),
-                            SqlTaskBoardSource.source_id != "",
-                        )
-                    )
-                    if not is_shadow(source) and source_pin(source)["phase"] != "staging"
-                )
+                visible = frozenset(_visible_source_ids(session, task_board_store, owner))
                 scope = (
                     *task_board_store._scope(SqlTaskBoardItem, owner),
                     SqlTaskBoardItem.source_id.in_(sorted(visible)),
@@ -584,13 +595,6 @@ class StallCandidateIndex:
             self._owners[key] = state
             return set(state.refs)
 
-    def forget(self, workspace_id: int, owner: str, refs: Iterable[tuple[str, str]]) -> None:
-        """Drop refs a tick found closed, gone or no longer eligible."""
-        with self._lock:
-            state = self._owners.get((workspace_id, owner))
-            if state is not None:
-                state.refs.difference_update(refs)
-
 
 def _load_completed_items_by_refs(
     task_board_store: TaskBoardStore,
@@ -598,25 +602,16 @@ def _load_completed_items_by_refs(
     refs: Collection[tuple[str, str]],
 ) -> list[dict[str, Any]]:
     """Load non-gone completed items for ``refs`` from visible published sources."""
-    from omnigent.stores.task_board_snapshots import is_shadow
-
     if not refs:
         return []
 
     def read(session: Any) -> list[dict[str, Any]]:
-        source_stmt = select(SqlTaskBoardSource).where(
-            *task_board_store._scope(SqlTaskBoardSource, owner),
-            SqlTaskBoardSource.source_id != "",
+        visible = _visible_source_ids(
+            session,
+            task_board_store,
+            owner,
+            None if refs is None else {source_id for source_id, _ in refs},
         )
-        if refs is not None:
-            source_stmt = source_stmt.where(
-                SqlTaskBoardSource.source_id.in_(sorted({source_id for source_id, _ in refs}))
-            )
-        visible = [
-            source.source_id
-            for source in session.scalars(source_stmt)
-            if not is_shadow(source) and source_pin(source)["phase"] != "staging"
-        ]
         if not visible:
             return []
         base_stmt = select(SqlTaskBoardItem).where(
@@ -729,7 +724,11 @@ def evaluate_stalls_for_owner(
             continue
         # Activity covers the item, its work spans and every linked live session; any
         # linked session still working means the task is not stalled.
-        item_updated = utc_timestamp(item["updated"]) if item.get("updated") else 0.0
+        try:
+            item_updated = utc_timestamp(item["updated"]) if item.get("updated") else 0.0
+        except (TypeError, ValueError):
+            _logger.warning("Skipping stall candidate %s with an unreadable update time", ref)
+            continue
         last_activity = max(item_updated, _span_activity(item))
         live_sids: list[str] = []
         busy = False
@@ -1006,17 +1005,6 @@ async def evaluate_stalls_and_done_unticked_tick(
                 keys: dict[str, str] = {}
                 successor_cache: dict[str, str | None] = {}
                 open_ref_to_sid: dict[tuple[str, str], str] = {}
-                found = {(item["omnigent.ai:source"], item["uid"]) for item in open_items}
-                index.forget(
-                    ws,
-                    own,
-                    (candidate_refs - found)
-                    | {
-                        (item["omnigent.ai:source"], item["uid"])
-                        for item in open_items
-                        if not _stall_eligible(item)
-                    },
-                )
                 for item in open_items:
                     if not _stall_eligible(item):
                         continue

@@ -45,6 +45,15 @@ describe("task state: explicit lifecycle, activity from every linked session", (
       "held",
       "idle",
     ],
+    [
+      "the source reports idle while a linked session works",
+      open("reported-live", {
+        "omnigent.ai:sourceDisplay": { version: 1, state: "held" },
+        "omnigent.ai:workedBy": [{ session: "s1", from }],
+      }),
+      "running",
+      "running",
+    ],
     ["explicitly shelved", open("shelf", { keywords: { shelved: true } }), "shelved", "shelved"],
     [
       "shelved with a live span stays shelved",
@@ -82,6 +91,14 @@ describe("task state: explicit lifecycle, activity from every linked session", (
       ],
     });
     expect(routeActivityMoment(task)).toBe(Date.parse(to));
+  });
+
+  it("keeps a newer task update over older work spans", () => {
+    const task = open("updated", {
+      updated: "2026-12-08T09:00:00Z",
+      "omnigent.ai:workedBy": [{ session: "s1", from, to }],
+    });
+    expect(routeActivityMoment(task)).toBe(Date.parse("2026-12-08T09:00:00Z"));
   });
 
   it("shows no idle in-progress task of the 2026-12-08 board as shelved", () => {
