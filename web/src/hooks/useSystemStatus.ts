@@ -192,12 +192,8 @@ export interface SystemServerPoint {
   loop_max_ms?: number | null;
 }
 
-/** How promptly the server's event loop runs; `"unknown"` before the first reading. */
-export type SystemServerVerdict = "normal" | "slow" | "stalled" | "unknown";
-
-/** The server's responsiveness verdict and the numbers behind it (last 60 s). */
+/** The server's event-loop delay and process CPU (last 60 s). */
 export interface SystemServerResponsiveness {
-  verdict: SystemServerVerdict;
   loop_delay_p95_ms: number | null;
   loop_delay_max_ms: number | null;
   /** Process CPU where 100 % is one full core. */

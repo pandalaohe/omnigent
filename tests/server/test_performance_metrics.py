@@ -331,27 +331,21 @@ def test_snapshot_reports_rolling_request_windows_and_process_metrics() -> None:
 
 
 @pytest.mark.parametrize(
-    ("delays_s", "verdict"),
+    ("delays_s", "p95_ms"),
     [
-        # One outlier in a minute of prompt heartbeats does not flip the verdict.
-        ([0.002] * 59 + [0.46], "normal"),
-        ([0.002] * 50 + [0.3] * 10, "slow"),
-        # One pause of a second or more is felt even when the tail stays prompt.
-        ([0.002] * 59 + [1.5], "slow"),
-        ([0.002] * 50 + [1.2] * 10, "stalled"),
-        # A single heartbeat as late as the watchdog's stall report is a stall on its own.
-        ([0.002] * 59 + [6.0], "stalled"),
+        # One outlier in a minute of prompt heartbeats stays out of the tail.
+        ([0.002] * 59 + [0.46], 2.0),
+        ([0.002] * 50 + [0.3] * 10, 300.0),
+        ([0.002] * 50 + [1.2] * 10, 1200.0),
     ],
 )
-def test_loop_delay_window_drives_responsiveness_verdict(
-    delays_s: list[float], verdict: str
-) -> None:
+def test_loop_delay_window_keeps_the_last_minute(delays_s: list[float], p95_ms: float) -> None:
     """p95 and max come from the last 60 s of heartbeat delays; older ones drop out."""
     from omnigent.server.system_status import server_responsiveness
 
     inputs = _FakeMetricInputs()
     metrics = _fake_metrics(inputs)
-    assert server_responsiveness(metrics.snapshot())["verdict"] == "unknown"
+    assert server_responsiveness(metrics.snapshot())["loop_delay_max_ms"] is None
     metrics.record_loop_delay(9.0)  # falls out of the window below
     inputs.wall = 30.0
     for delay in delays_s:
@@ -359,7 +353,8 @@ def test_loop_delay_window_drives_responsiveness_verdict(
         metrics.record_loop_delay(delay)
     snapshot = metrics.snapshot()
     assert snapshot.loop_delay_max_ms == pytest.approx(max(delays_s) * 1000.0)
-    assert server_responsiveness(snapshot)["verdict"] == verdict
+    assert snapshot.loop_delay_p95_ms == pytest.approx(p95_ms)
+    assert "verdict" not in server_responsiveness(snapshot)
 
 
 def test_snapshot_tracks_active_websocket_connections() -> None:

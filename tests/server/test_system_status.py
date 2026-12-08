@@ -2055,8 +2055,8 @@ def test_host_load_names_a_pegged_process_the_machine_average_hides(tmp_path: Pa
         hub.close()
 
 
-def test_server_view_reports_responsiveness_verdict(tmp_path: Path) -> None:
-    """The server card carries the event-loop verdict from the latest metrics snapshot."""
+def test_server_view_reports_loop_delay_and_one_core_cpu(tmp_path: Path) -> None:
+    """The server card carries the loop delay and one-core CPU from the latest metrics snapshot."""
     from omnigent.server.performance_metrics import ServerPerformanceMetrics
 
     clock = [100.0]
@@ -2081,15 +2081,15 @@ def test_server_view_reports_responsiveness_verdict(tmp_path: Path) -> None:
         return view["server"]["responsiveness"]
 
     try:
-        assert view_server()["verdict"] == "unknown"
+        assert view_server()["loop_delay_max_ms"] is None
         for _ in range(30):
             clock[0] += 1.0
             metrics.record_loop_delay(0.003)
         cpu[0] += 28.5  # 95 % of one core over the 30 s since the baseline
         metrics.last_snapshot = metrics.snapshot()
-        normal = view_server()
-        assert normal["verdict"] == "normal"
-        assert normal["cpu_saturated"] is True
-        assert normal["loop_delay_max_ms"] == pytest.approx(3.0)
+        server = view_server()
+        assert "verdict" not in server
+        assert server["cpu_saturated"] is True
+        assert server["loop_delay_max_ms"] == pytest.approx(3.0)
     finally:
         hub.close()
