@@ -527,11 +527,11 @@ async def test_acp_executor_windows_unwraps_agy_and_sets_short_temp(
         return _FakeProc()
 
     monkeypatch.setattr(acp_mod.asyncio, "create_subprocess_exec", fake_spawn)
-    await executor._start_process_unobserved()
+    await executor._start_process_unobserved(requested_model="claude-opus-5-5")
 
     assert len(spawned) == 1
     argv, kwargs = spawned[0]
-    assert argv == (str(agy_exe.resolve()), "acp")
+    assert argv == (str(agy_exe.resolve()), "--model=claude-opus-5-5", "acp")
     spawn_env = kwargs["env"]
     assert isinstance(spawn_env, dict)
     assert spawn_env["TEMP"] == spawn_env["TMP"]
