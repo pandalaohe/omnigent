@@ -5014,45 +5014,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
         return changed
 
-    @staticmethod
-    def _resolve_locked_project_id(
-        session: Session,
-        workspace_id: int,
-        conversation_id: str,
-        meta: SqlConversationMetadata | None,
-        root_conversation_id: str | None = None,
-    ) -> str | None:
-        if meta is None:
-            return None
-        if meta.project_id:
-            return meta.project_id
-        root_id = (
-            root_conversation_id
-            if root_conversation_id is not None
-            else session.scalars(
-                select(SqlConversation.root_conversation_id).where(
-                    SqlConversation.workspace_id == workspace_id,
-                    SqlConversation.id == conversation_id,
-                )
-            ).first()
-        )
-        if root_id and root_id != conversation_id:
-            return session.scalars(
-                select(SqlConversationMetadata.project_id).where(
-                    SqlConversationMetadata.workspace_id == workspace_id,
-                    SqlConversationMetadata.id == root_id,
-                )
-            ).first()
-        return None
-
     def increment_session_usage_with_project(
         self,
         conversation_id: str,
         delta: dict[str, Any],
-        *,
-        root_conversation_id: str | None = None,
     ) -> tuple[dict[str, Any], str | None]:
-        """Atomically increment ``session_usage`` and capture the committed project id."""
+        """Atomically increment ``session_usage`` and return the locked row's ``project_id``."""
         import json
 
         from omnigent.stores.conversation_store import apply_session_usage_delta
@@ -5078,10 +5045,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
                 .values(session_usage=json.dumps(current))
             )
-            project_id = self._resolve_locked_project_id(
-                session, ws_id, conversation_id, meta, root_conversation_id
-            )
-            return current, project_id
+            return current, (meta.project_id if meta is not None else None)
 
         return run_write_transaction(
             self._session_immediate,
@@ -5123,10 +5087,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         self,
         conversation_id: str,
         updater: Callable[[dict[str, Any]], tuple[dict[str, Any], _UsageUpdateResult]],
-        *,
-        root_conversation_id: str | None = None,
     ) -> tuple[dict[str, Any], str | None, _UsageUpdateResult] | None:
-        """Atomically transform ``session_usage`` under row lock and capture ``project_id``."""
+        """Atomically transform ``session_usage`` under row lock and return ``project_id``."""
         import json
 
         def write(
@@ -5154,10 +5116,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
                 .values(session_usage=json.dumps(updated))
             )
-            project_id = self._resolve_locked_project_id(
-                session, ws_id, conversation_id, meta, root_conversation_id
-            )
-            return updated, project_id, extra
+            return updated, meta.project_id, extra
 
         return run_write_transaction(
             self._session_immediate,

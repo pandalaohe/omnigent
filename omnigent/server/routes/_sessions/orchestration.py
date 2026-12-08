@@ -4090,7 +4090,6 @@ def _accumulate_session_usage(
     new_current, committed_project_id = conversation_store.increment_session_usage_with_project(
         session_id,
         delta,
-        root_conversation_id=conv.root_conversation_id if conv is not None else None,
     )
     # Per-user daily rollup (policy-gated; this is the per-turn delta).
     _record_daily_cost(conv, cost_delta, conversation_store)
@@ -4495,7 +4494,6 @@ def _persist_native_cumulative_usage(
     committed = conversation_store.update_session_usage_atomic(
         session_id,
         _apply_native_update,
-        root_conversation_id=conv.root_conversation_id if conv is not None else None,
     )
     if committed is None:
         fallback_current, _ = _apply_native_update({})

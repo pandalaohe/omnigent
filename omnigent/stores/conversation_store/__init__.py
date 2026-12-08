@@ -2994,47 +2994,35 @@ class ConversationStore(ABC):
         self,
         conversation_id: str,
         delta: dict[str, Any],
-        *,
-        root_conversation_id: str | None = None,
     ) -> tuple[dict[str, Any], str | None]:
-        """Atomically increment ``session_usage`` and return the committed project id."""
+        """Increment ``session_usage`` and return the conversation's own ``project_id``.
+
+        Row-level transactional atomicity is provided by
+        :class:`SqlAlchemyConversationStore`; this default fallback is for
+        in-memory test doubles only.
+        """
         updated = self.increment_session_usage(conversation_id, delta)
         conv = self.get_conversation(conversation_id)
-        project_id = conv.project_id if conv is not None else None
-        effective_root = (
-            root_conversation_id
-            if root_conversation_id is not None
-            else (conv.root_conversation_id if conv is not None else None)
-        )
-        if not project_id and effective_root and effective_root != conversation_id:
-            root = self.get_conversation(effective_root)
-            if root is not None:
-                project_id = root.project_id
-        return updated, project_id
+        return updated, (conv.project_id if conv is not None else None)
 
     def update_session_usage_atomic(
         self,
         conversation_id: str,
         updater: Callable[[dict[str, Any]], tuple[dict[str, Any], _UsageUpdateResult]],
-        *,
-        root_conversation_id: str | None = None,
     ) -> tuple[dict[str, Any], str | None, _UsageUpdateResult] | None:
-        """Atomically read-modify-write ``session_usage`` and capture the committed project id."""
+        """Transform ``session_usage`` and return the conversation's own ``project_id``.
+
+        Row-level transactional atomicity (``SELECT ... FOR UPDATE`` /
+        ``BEGIN IMMEDIATE``) is provided by :class:`SqlAlchemyConversationStore`;
+        this default fallback is for in-memory test doubles only.
+        """
         conv = self.get_conversation(conversation_id)
         if conv is None:
             return None
         current = dict(conv.session_usage) if conv.session_usage else {}
         updated, extra = updater(current)
         self.set_session_usage(conversation_id, updated)
-        project_id = conv.project_id
-        effective_root = (
-            root_conversation_id if root_conversation_id is not None else conv.root_conversation_id
-        )
-        if not project_id and effective_root and effective_root != conversation_id:
-            root = self.get_conversation(effective_root)
-            if root is not None:
-                project_id = root.project_id
-        return updated, project_id, extra
+        return updated, conv.project_id, extra
 
     @abstractmethod
     def add_daily_cost(self, user_id: str, day_utc: str, delta_usd: float) -> None:

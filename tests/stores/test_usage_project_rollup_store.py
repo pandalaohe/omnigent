@@ -513,8 +513,8 @@ def test_cost_per_trigger_flat_with_2000_unrelated_rows(db_uri: str) -> None:
                 limit=100,
             )
             proj_compiled = proj_stmt.compile(dialect=engine.dialect)
-            proj_plan_raw = conn.execute(
-                sa.text(f"EXPLAIN (FORMAT JSON) {proj_compiled}"),
+            proj_plan_raw = conn.exec_driver_sql(
+                f"EXPLAIN (FORMAT JSON) {proj_compiled}",
                 proj_compiled.params,
             ).scalar_one()
             proj_plan = (
@@ -540,8 +540,8 @@ def test_cost_per_trigger_flat_with_2000_unrelated_rows(db_uri: str) -> None:
                 limit=100,
             )
             day_compiled = day_stmt.compile(dialect=engine.dialect)
-            day_plan_raw = conn.execute(
-                sa.text(f"EXPLAIN (FORMAT JSON) {day_compiled}"),
+            day_plan_raw = conn.exec_driver_sql(
+                f"EXPLAIN (FORMAT JSON) {day_compiled}",
                 day_compiled.params,
             ).scalar_one()
             day_plan = (

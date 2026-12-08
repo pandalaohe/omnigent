@@ -599,6 +599,91 @@ def test_project_rollup_store_failure_does_not_fail_turn(
     assert (conv.session_usage or {}).get("total_tokens") == 200
 
 
+def test_child_succession_and_lookup_failure_preserve_usage(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Succession reparents child attribution to the new root; lookup errors never roll back."""
+    from sqlalchemy import update
+
+    _patch_price(
+        monkeypatch,
+        ModelPricing(input_per_token=1.0 / 1_000_000, output_per_token=1.0 / 1_000_000),
+    )
+    conv_store, project_rollup = _make_conv_store(db_uri)
+    proj_old = _create_project(db_uri, name="old-root-proj")
+    proj_new = _create_project(db_uri, name="new-root-proj")
+    old_root = _create_session(db_uri, owner=_OWNER, project_id=proj_old)
+    new_root = _create_session(db_uri, owner=_OWNER, project_id=proj_new)
+    child = _create_session(
+        db_uri, owner=None, project_id=None, parent_id=old_root, root_id=old_root
+    )
+
+    # Commit succession after the initial get_conversation() read and before rollup attribution.
+    orig_get = conv_store.get_conversation
+    succeeded = {"done": False}
+    engine = get_or_create_engine(db_uri)
+
+    def _get_then_succeed(cid: str):
+        conv = orig_get(cid)
+        if cid == child and not succeeded["done"]:
+            succeeded["done"] = True
+            with Session(engine) as session, session.begin():
+                session.execute(
+                    update(SqlConversation)
+                    .where(SqlConversation.id == child)
+                    .values(parent_conversation_id=new_root, root_conversation_id=new_root)
+                )
+        return conv
+
+    monkeypatch.setattr(conv_store, "get_conversation", _get_then_succeed)
+    _accumulate_session_usage(
+        {
+            "usage": {
+                "model": "claude-sonnet-4-5",
+                "input_tokens": 500,
+                "output_tokens": 250,
+                "total_tokens": 750,
+            }
+        },
+        child,
+        conv_store,
+    )
+
+    summaries, _ = project_rollup.summarize_by_project(_OWNER)
+    assert len(summaries) == 1
+    assert summaries[0].project_id == proj_new
+    assert summaries[0].total_tokens == 750
+
+    # Inject a lookup failure during rollup attribution; primary session_usage must still commit.
+    calls = {"count": 0}
+
+    def _fail_on_rollup_lookup(cid: str):
+        calls["count"] += 1
+        if calls["count"] > 1:
+            raise RuntimeError("root lookup unavailable")
+        return orig_get(cid)
+
+    monkeypatch.setattr(conv_store, "get_conversation", _fail_on_rollup_lookup)
+    cost = _accumulate_session_usage(
+        {
+            "usage": {
+                "model": "claude-sonnet-4-5",
+                "input_tokens": 200,
+                "output_tokens": 50,
+                "total_tokens": 250,
+            }
+        },
+        child,
+        conv_store,
+    )
+    assert cost == pytest.approx(0.001)
+    monkeypatch.setattr(conv_store, "get_conversation", orig_get)
+    updated_child = conv_store.get_conversation(child)
+    assert updated_child is not None
+    assert (updated_child.session_usage or {}).get("total_tokens") == 1000
+
+
 def test_project_usage_route_reads_rollup_without_scanning_conversations(db_uri: str) -> None:
     rollup_store = UsageProjectRollupStore(db_uri)
     task_store = TaskBoardStore(db_uri)

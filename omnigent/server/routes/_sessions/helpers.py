@@ -3404,34 +3404,55 @@ def _record_usage_hours(
 def _project_usage_owner_authority(
     conv: Conversation | None,
     conversation_store: ConversationStore,
+    *,
+    root_id: str | None = None,
 ) -> Any | None:
     """Resolve the owner-level authority for per-project usage attribution.
 
     Requires an explicit owner grant (never a lower-level share grant) on the
-    session or, for sub-agents without their own owner grant, on its root.
+    session or, for sub-agents without their own owner grant, on its live root.
     """
     if conv is None:
         return None
     owner = conversation_store.get_session_owner_authority(conv.id, owner_only=True)
-    if owner is None and conv.root_conversation_id and conv.root_conversation_id != conv.id:
-        owner = conversation_store.get_session_owner_authority(
-            conv.root_conversation_id, owner_only=True
-        )
+    effective_root = root_id if root_id is not None else conv.root_conversation_id
+    if owner is None and effective_root and effective_root != conv.id:
+        owner = conversation_store.get_session_owner_authority(effective_root, owner_only=True)
     return owner
 
 
-def _resolve_session_project_id(
+def _resolve_live_child_root_and_project(
     conv: Conversation,
     conversation_store: ConversationStore,
-) -> str:
-    """Resolve the project id at write time, falling back to the spawn-tree root."""
-    if conv.project_id:
-        return conv.project_id
-    if conv.root_conversation_id and conv.root_conversation_id != conv.id:
-        root = conversation_store.get_conversation(conv.root_conversation_id)
+    committed_project_id: str | None,
+) -> tuple[str | None, str]:
+    """Resolve the live root id and project id at the failure-isolated rollup boundary.
+
+    Top-level sessions use the ``project_id`` captured under the usage write lock
+    with zero additional reads. Child sessions re-read their current root so a
+    committed succession updates both inherited project and owner attribution.
+    """
+    is_child = conv.parent_conversation_id is not None or (
+        bool(conv.root_conversation_id) and conv.root_conversation_id != conv.id
+    )
+    if not is_child:
+        return conv.root_conversation_id, committed_project_id or ""
+    live_conv = conversation_store.get_conversation(conv.id)
+    live_root_id = (
+        live_conv.root_conversation_id if live_conv is not None else conv.root_conversation_id
+    )
+    own_project = (
+        committed_project_id
+        if committed_project_id
+        else (live_conv.project_id if live_conv is not None else conv.project_id)
+    )
+    if own_project:
+        return live_root_id, own_project
+    if live_root_id and live_root_id != conv.id:
+        root = conversation_store.get_conversation(live_root_id)
         if root is not None and root.project_id:
-            return root.project_id
-    return ""
+            return live_root_id, root.project_id
+    return live_root_id, ""
 
 
 def _record_project_usage(
@@ -3448,7 +3469,7 @@ def _record_project_usage(
     """Add one turn's usage delta to the per-project daily rollup table.
 
     Never raises into the turn: recording usage is bookkeeping, and a store
-    failure must not fail the request that produced the usage.
+    or attribution-lookup failure must not fail the request that produced the usage.
     """
     if conv is None:
         return
@@ -3462,7 +3483,10 @@ def _record_project_usage(
         )
         if store is None:
             return
-        owner = _project_usage_owner_authority(conv, conversation_store)
+        live_root_id, resolved_project = _resolve_live_child_root_and_project(
+            conv, conversation_store, project_id
+        )
+        owner = _project_usage_owner_authority(conv, conversation_store, root_id=live_root_id)
         if owner is not None:
             owner_id = owner.user_id
             generation = owner.generation
@@ -3475,11 +3499,6 @@ def _record_project_usage(
             generation = None
         from omnigent.db.account_authority import target_account_scope
 
-        resolved_project = (
-            project_id
-            if project_id is not None
-            else _resolve_session_project_id(conv, conversation_store)
-        )
         with target_account_scope(owner_id, generation):
             store.add_growth(
                 owner=owner_id,
