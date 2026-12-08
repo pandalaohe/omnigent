@@ -72,11 +72,12 @@ async def test_session_prompt_override_is_per_session_and_refreshed_on_reinit(mo
 
     async def record_spec(current, _harness):
         observed.append(current.instructions)
+        return current
 
     async def resolve(_agent_id, _session_id):
         return spec
 
-    monkeypatch.setattr("omnigent.runner.app._evaluate_agent_start_gate", record_spec)
+    monkeypatch.setattr("omnigent.runner.app._apply_agent_start_gate", record_spec)
     app = create_runner_app(
         process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),
         spec_resolver=resolve,
