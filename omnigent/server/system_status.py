@@ -85,9 +85,10 @@ _WINDOW_SLACK_S = 90.0
 _CPU_SUSTAIN_MIN_RANGE = (1, 1440)
 
 # Responsiveness verdict over the 60 s event-loop delay window. The tail (p95)
-# drives it so one outlier does not flip it; a single delay as long as the
-# watchdog's stall report (5 s) counts as stalled on its own.
+# drives it so one sub-second outlier does not flip it; one pause of 1 s reads
+# slow and one as long as the watchdog's stall report (5 s) reads stalled.
 SERVER_SLOW_DELAY_MS = 250.0
+SERVER_SLOW_MAX_DELAY_MS = 1000.0
 SERVER_STALLED_DELAY_MS = 1000.0
 SERVER_STALLED_MAX_DELAY_MS = 5000.0
 # A process at this share of one core is at its single-thread (GIL) ceiling.
@@ -213,6 +214,8 @@ class _HostEntry:
     status_entries: list[dict[str, Any]] = field(default_factory=list)
     presence: dict[str, Any] | None = None
     active_cpu_share: float | None = None
+    # Picked once per snapshot so host_load reads stay constant-time.
+    busiest_process: dict[str, Any] | None = None
     last_runner_count: int = 0
     points: list[dict[str, Any]] = field(default_factory=list)
     minute_buffer: list[dict[str, Any]] = field(default_factory=list)
@@ -383,6 +386,7 @@ class SystemStatusHub:
             raw_share = snapshot.pop("active_cpu_share", None)
             entry.active_cpu_share = valid_active_cpu_share(raw_share)
             entry.last_snapshot = snapshot
+            entry.busiest_process = busiest_process(snapshot)
             entry.last_received_at = now
             try:
                 sampled_at = datetime.fromisoformat(frame.sampled_at)
@@ -1342,7 +1346,9 @@ class SystemStatusHub:
             "active_cpu_share": (
                 entry.active_cpu_share if fresh_snapshot and entry is not None else None
             ),
-            "busiest_process": busiest_process(snapshot) if fresh_snapshot else None,
+            "busiest_process": (
+                entry.busiest_process if fresh_snapshot and entry is not None else None
+            ),
             "sampled_at": snapshot.get("sampled_at"),
         }
         if include_decision and load["level"] != "unknown":
@@ -1561,6 +1567,7 @@ class SystemStatusHub:
 
     def _reset_telemetry(self, entry: _HostEntry) -> None:
         entry.last_snapshot = None
+        entry.busiest_process = None
         entry.status_entries = []
         entry.presence = None
         entry.active_cpu_share = None
@@ -1600,7 +1607,7 @@ def server_responsiveness(snapshot: ServerMetricsSnapshot | None) -> dict[str, A
         verdict = "unknown"
     elif p95 >= SERVER_STALLED_DELAY_MS or peak >= SERVER_STALLED_MAX_DELAY_MS:
         verdict = "stalled"
-    elif p95 >= SERVER_SLOW_DELAY_MS:
+    elif p95 >= SERVER_SLOW_DELAY_MS or peak >= SERVER_SLOW_MAX_DELAY_MS:
         verdict = "slow"
     else:
         verdict = "normal"

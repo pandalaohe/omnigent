@@ -288,3 +288,21 @@ async def test_heartbeat_delay_flips_server_verdict_when_loop_is_blocked() -> No
         snapshot = metrics.snapshot()
     assert snapshot.loop_delay_p95_ms is not None and snapshot.loop_delay_p95_ms >= 250.0
     assert server_responsiveness(snapshot)["verdict"] == "slow"
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_delay_is_measured_from_the_timer_deadline() -> None:
+    """Time spent in the delay callback itself never reads as loop delay."""
+    import time
+
+    delays: list[float] = []
+
+    def slow_callback(delay: float) -> None:
+        delays.append(delay)
+        time.sleep(0.1)
+
+    with watchdog.monitor_event_loop(
+        stall_threshold_s=60.0, sample_interval_s=0.3, on_delay=slow_callback
+    ):
+        await poll_until_async(lambda: len(delays) >= 3, timeout_s=budget(10))
+    assert max(delays) < 0.08

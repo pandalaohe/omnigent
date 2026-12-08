@@ -81,20 +81,19 @@ def monitor_event_loop(
     lock = threading.Lock()
     last_heartbeat = monotonic()
     heartbeat_handle: asyncio.TimerHandle | None = None
-    heartbeat_due: float | None = None
 
     def heartbeat() -> None:
-        nonlocal last_heartbeat, heartbeat_handle, heartbeat_due
+        nonlocal last_heartbeat, heartbeat_handle
         now = loop.time()
+        fired = heartbeat_handle
         with lock:
             last_heartbeat = monotonic()
-        if on_delay is not None and heartbeat_due is not None:
+        heartbeat_handle = loop.call_later(sample_interval_s, heartbeat)
+        if on_delay is not None and fired is not None:
             try:
-                on_delay(max(0.0, now - heartbeat_due))
+                on_delay(max(0.0, now - fired.when()))
             except Exception:
                 _logger.debug("Event-loop delay callback failed", exc_info=True)
-        heartbeat_due = now + sample_interval_s
-        heartbeat_handle = loop.call_later(sample_interval_s, heartbeat)
 
     def watch() -> None:
         last_report = -math.inf

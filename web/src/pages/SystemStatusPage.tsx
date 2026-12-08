@@ -67,6 +67,9 @@ function formatMs(value: number | null): string {
   return value >= 1000 ? `${(value / 1000).toFixed(1)} s` : `${Math.round(value)} ms`;
 }
 
+// A process at this share of one core is at its single-thread ceiling (as the server's flag).
+const ONE_CORE_LIMIT_PCT = 90;
+
 // How promptly the server's event loop runs: the p95 delay of its 1 s heartbeat.
 const SERVER_VERDICTS: Record<
   Exclude<SystemServerVerdict, "unknown">,
@@ -80,7 +83,8 @@ const SERVER_VERDICTS: Record<
   slow: {
     label: "Slow",
     className: "bg-amber-500/10 text-amber-700 dark:text-amber-400",
-    title: "Event-loop delay p95 of 250 ms or more over the last minute: pages and replies lag.",
+    title:
+      "Event-loop delay p95 of 250 ms or more, or one pause of 1 s, over the last minute: pages and replies lag.",
   },
   stalled: {
     label: "Stalled",
@@ -613,7 +617,7 @@ function ServerCard({
                 (coreLabel === undefined
                   ? "of one core"
                   : `${(point.cpu / 100).toFixed(1)} of ${coreLabel}`) +
-                (responsiveness?.cpu_saturated ? " · one core's limit" : "")
+                (cpuCount !== null && point.cpu >= ONE_CORE_LIMIT_PCT ? " · one core's limit" : "")
               }
               alert={
                 settings !== null ? (
@@ -1340,7 +1344,7 @@ function HostLoad({
       : Number.NaN;
   const showSince =
     Number.isFinite(levelSinceMs) && host.state !== "needs_update" && !readingExpired;
-  const busiest = host.busiest_process ?? null;
+  const busiest = fresh ? (host.busiest_process ?? null) : null;
   return (
     <div className="mt-3" data-testid={`host-load-${host.host_id}`}>
       <div className="text-xs text-muted-foreground">Load</div>

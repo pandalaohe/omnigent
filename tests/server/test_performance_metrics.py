@@ -336,6 +336,8 @@ def test_snapshot_reports_rolling_request_windows_and_process_metrics() -> None:
         # One outlier in a minute of prompt heartbeats does not flip the verdict.
         ([0.002] * 59 + [0.46], "normal"),
         ([0.002] * 50 + [0.3] * 10, "slow"),
+        # One pause of a second or more is felt even when the tail stays prompt.
+        ([0.002] * 59 + [1.5], "slow"),
         ([0.002] * 50 + [1.2] * 10, "stalled"),
         # A single heartbeat as late as the watchdog's stall report is a stall on its own.
         ([0.002] * 59 + [6.0], "stalled"),

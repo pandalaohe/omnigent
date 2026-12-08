@@ -1239,7 +1239,7 @@ describe("SystemStatusPage chart and panel entry", () => {
 
     const card = within(screen.getByTestId("system-status-server-card"));
     expect(card.getByText("3.4%")).toBeInTheDocument();
-    expect(card.getByText("1.1 of 32 cores")).toBeInTheDocument();
+    expect(card.getByText("1.1 of 32 cores · one core's limit")).toBeInTheDocument();
     expect(card.getByText("32 cores")).toBeInTheDocument();
     // A stored 110% point is about 4% of the distance from zero to the 85% line.
     const chart = card.getByRole("img", { name: /Server CPU.*Alert line 85%/ });
