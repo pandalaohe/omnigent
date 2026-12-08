@@ -324,6 +324,83 @@ def evaluate_done_unticked_for_items(
     return enqueued
 
 
+def _load_open_owned_items(
+    task_board_store: TaskBoardStore,
+    owner: str,
+) -> list[dict[str, Any]]:
+    """Load non-gone open items with a session owner from visible published sources."""
+    from omnigent.stores.task_board_snapshots import is_shadow
+
+    def read(session: Any) -> list[dict[str, Any]]:
+        visible = [
+            source.source_id
+            for source in session.scalars(
+                select(SqlTaskBoardSource).where(
+                    *task_board_store._scope(SqlTaskBoardSource, owner),
+                    SqlTaskBoardSource.source_id != "",
+                )
+            )
+            if not is_shadow(source) and source_pin(source)["phase"] != "staging"
+        ]
+        if not visible:
+            return []
+        rows = session.scalars(
+            select(SqlTaskBoardItem).where(
+                *task_board_store._scope(SqlTaskBoardItem, owner),
+                SqlTaskBoardItem.source_id.in_(visible),
+                SqlTaskBoardItem.progress.in_(OPEN_PROGRESS),
+                SqlTaskBoardItem.gone_at.is_(None),
+            )
+        )
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            raw_owner = row.body.get("omnigent.ai:owner")
+            if not isinstance(raw_owner, str) or not raw_owner.startswith("session:"):
+                continue
+            item: dict[str, Any] = {
+                **row.body,
+                "uid": row.uid,
+                "progress": row.progress,
+                "omnigent.ai:source": row.source_id,
+            }
+            item.pop("omnigent.ai:gone", None)
+            items.append(item)
+        return items
+
+    return task_board_store._read("attention_stall_open_items", read)
+
+
+def _load_stall_attention_by_refs(
+    task_board_store: TaskBoardStore,
+    owner: str,
+    refs: Sequence[str],
+) -> dict[str, dict[str, Any]]:
+    """Batch-load star/snooze/expected_by fields for qualified refs without read_committed."""
+    if not refs:
+        return {}
+    ref_list = list(refs)
+
+    def read(session: Any) -> dict[str, dict[str, Any]]:
+        result: dict[str, dict[str, Any]] = {}
+        for offset in range(0, len(ref_list), 250):
+            chunk = ref_list[offset : offset + 250]
+            for row in session.scalars(
+                select(SqlTaskBoardAttention).where(
+                    *task_board_store._scope(SqlTaskBoardAttention, owner),
+                    SqlTaskBoardAttention.ref.in_(chunk),
+                )
+            ):
+                result[row.ref] = {
+                    "ref": row.ref,
+                    "star": row.star,
+                    "snooze_until": row.snooze_until,
+                    "expected_by": row.expected_by,
+                }
+        return result
+
+    return task_board_store._read("attention_stall_attention_batch", read)
+
+
 def evaluate_stalls_for_owner(
     owner: str,
     *,
@@ -335,16 +412,22 @@ def evaluate_stalls_for_owner(
     permission_store: PermissionStore | None = None,
     user_preferences_store: Any | None = None,
     allowed_session_ids: Collection[str] | None = None,
+    open_items: Sequence[Mapping[str, Any]] | None = None,
     now: float | None = None,
 ) -> int:
     """Evaluate open owned items for stalls and enqueue bounded windowed nudges."""
     ts = time.time() if now is None else float(now)
-    att_store = attention_store or AttentionStore("", board=task_board_store)
-    window_minutes = _personal_window_minutes(user_preferences_store, owner)
-    items, _ = task_board_store.read_committed(owner, progress=set(OPEN_PROGRESS))
+    board = attention_store.board if attention_store is not None else task_board_store
+    items = (
+        list(open_items)
+        if open_items is not None
+        else _load_open_owned_items(task_board_store, owner)
+    )
     if not items:
         return 0
-    enqueued = 0
+
+    candidates: list[tuple[str, Mapping[str, Any], str, Any]] = []
+    seen_refs: set[str] = set()
     for item in items:
         if item.get("omnigent.ai:gone") or item.get("progress") not in OPEN_PROGRESS:
             continue
@@ -371,8 +454,28 @@ def evaluate_stalls_for_owner(
         ):
             continue
         ref = f"{item['omnigent.ai:source']}/{item['uid']}"
+        if ref in seen_refs:
+            continue
+        seen_refs.add(ref)
+        candidates.append((ref, item, live_sid, conv))
+    if not candidates:
+        return 0
+
+    att_by_ref = _load_stall_attention_by_refs(board, owner, [ref for ref, _, _, _ in candidates])
+    settings_cache: dict[str | None, ProjectAttentionSettings] = {}
+    due_candidates: list[
+        tuple[
+            str, Mapping[str, Any], str, ProjectAttentionSettings, float, float, float | None, bool
+        ]
+    ] = []
+    for ref, item, live_sid, conv in candidates:
         try:
-            att = att_store.get(owner, ref)
+            att = att_by_ref.get(ref) or {
+                "ref": ref,
+                "star": 0,
+                "snooze_until": None,
+                "expected_by": None,
+            }
             if att.get("star") == -1:
                 continue
             snooze_until = att.get("snooze_until")
@@ -384,7 +487,11 @@ def evaluate_stalls_for_owner(
                 conversation_store=conversation_store,
                 permission_store=permission_store,
             )
-            settings = _project_attention_settings(project_store, owner, project_id)
+            if project_id not in settings_cache:
+                settings_cache[project_id] = _project_attention_settings(
+                    project_store, owner, project_id
+                )
+            settings = settings_cache[project_id]
             if settings.stall_after_minutes <= 0 or settings.max_nudges <= 0:
                 continue
             interval = settings.stall_after_minutes * 60.0
@@ -395,9 +502,33 @@ def evaluate_stalls_for_owner(
             overdue = expected is not None and ts >= expected
             if elapsed < interval and not overdue:
                 continue
+            due_candidates.append(
+                (ref, item, live_sid, settings, interval, elapsed, expected, overdue)
+            )
+        except Exception:
+            _logger.warning("Could not evaluate stall nudge for %s", ref, exc_info=True)
+    if not due_candidates:
+        return 0
 
+    window_minutes = _personal_window_minutes(user_preferences_store, owner)
+    durable_by_ref = hub.list_durable_events_for_refs(
+        owner, [entry[0] for entry in due_candidates], kind="stall_nudge"
+    )
+    missing_dedupe_keys: list[str] = []
+    for ref, _, _, settings, _, _, _, _ in due_candidates:
+        durable = durable_by_ref.get(ref, {})
+        for n in range(1, settings.max_nudges + 1):
+            if f"stall:{n}" not in durable:
+                missing_dedupe_keys.append(bounded_dedupe_key("stall", ref, str(n)))
+    existing_by_key = (
+        hub.get_by_dedupe_keys(owner, missing_dedupe_keys) if missing_dedupe_keys else {}
+    )
+
+    enqueued = 0
+    for ref, item, live_sid, settings, interval, elapsed, expected, overdue in due_candidates:
+        try:
             # Find next unissued nudge in 1..max_nudges using durable ledger + deliveries.
-            durable = hub.list_durable_events(owner, ref, kind="stall_nudge")
+            durable = durable_by_ref.get(ref, {})
             next_nudge: int | None = None
             prev_created_at: float | None = None
             for n in range(1, settings.max_nudges + 1):
@@ -405,7 +536,7 @@ def evaluate_stalls_for_owner(
                 if marker is not None:
                     prev_created_at = marker[0]
                     continue
-                existing = hub.get_by_dedupe_key(owner, bounded_dedupe_key("stall", ref, str(n)))
+                existing = existing_by_key.get(bounded_dedupe_key("stall", ref, str(n)))
                 if existing is None:
                     next_nudge = n
                     break
@@ -531,9 +662,9 @@ async def evaluate_stalls_and_done_unticked_tick(
         # Collect candidate session targets for host-affinity filtering.
         def _candidate_sessions(
             ws: int = ws_id, own: str = owner
-        ) -> tuple[dict[str, str], list[dict[str, Any]]]:
+        ) -> tuple[dict[str, str], list[dict[str, Any]], list[dict[str, Any]]]:
             with workspace_scope(ws):
-                open_items, _ = task_board_store.read_committed(own, progress=set(OPEN_PROGRESS))
+                open_items = _load_open_owned_items(task_board_store, own)
                 keys: dict[str, str] = {}
                 for item in open_items:
                     raw_owner = item.get("omnigent.ai:owner")
@@ -576,9 +707,11 @@ async def evaluate_stalls_and_done_unticked_tick(
                                 item.get("uid"),
                                 exc_info=True,
                             )
-                return keys, completed_items
+                return keys, open_items, completed_items
 
-        session_keys, completed_candidates = await asyncio.to_thread(_candidate_sessions)
+        session_keys, open_candidates, completed_candidates = await asyncio.to_thread(
+            _candidate_sessions
+        )
         if not session_keys:
             continue
         owned = set(await owned_hosts(sorted(set(session_keys.values()))))
@@ -590,6 +723,7 @@ async def evaluate_stalls_and_done_unticked_tick(
             ws: int = ws_id,
             own: str = owner,
             allowed: set[str] = allowed_sids,
+            open_list: list[dict[str, Any]] = open_candidates,
             completed: list[dict[str, Any]] = completed_candidates,
         ) -> tuple[int, int]:
             with workspace_scope(ws):
@@ -603,6 +737,7 @@ async def evaluate_stalls_and_done_unticked_tick(
                     permission_store=permission_store,
                     user_preferences_store=user_preferences_store,
                     allowed_session_ids=allowed,
+                    open_items=open_list,
                     now=now,
                 )
                 owned_completed = [
