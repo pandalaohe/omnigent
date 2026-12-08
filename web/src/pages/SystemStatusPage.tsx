@@ -587,7 +587,7 @@ function ServerCard({
         <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-xs font-medium text-emerald-700 dark:text-emerald-400">
           Online
         </span>
-        {verdict !== null && responsiveness !== undefined && (
+        {verdict !== null && responsiveness !== undefined && point !== null && (
           <span
             className={cn("rounded-full px-2 py-0.5 text-xs font-medium", verdict.className)}
             title={verdict.title}
