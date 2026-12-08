@@ -5311,6 +5311,7 @@ class _ScriptedCodexPane:
     """A live Codex pane whose screen text the test changes as the launcher moves on."""
 
     diagnostic_id = "terminal-1"
+    elevated = False
 
     def __init__(self, screen: str) -> None:
         self.screen = screen
@@ -5325,6 +5326,8 @@ class _ScriptedCodexPane:
 
 class _ClosableStub:
     """The discovery wait's event client and app-server, closed on teardown."""
+
+    workspace_profile = None
 
     async def close(self) -> None:
         return None
