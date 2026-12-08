@@ -2293,6 +2293,9 @@ class SqlUsageProjectDay(OmnigentBase):
     total_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False)
     cost_usd: Mapped[float] = mapped_column(Double, nullable=False)
     sessions: Mapped[int] = mapped_column(Integer, nullable=False)
+    project_sessions: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
     __table_args__ = (
@@ -2308,7 +2311,7 @@ class SqlUsageProjectDay(OmnigentBase):
 
 
 class SqlUsageProjectDaySession(OmnigentBase):
-    """Distinct-session deduplication set for ``usage_project_days.sessions``."""
+    """Distinct-session deduplication set for model and project-day counts."""
 
     __tablename__ = "usage_project_day_sessions"
 
@@ -2322,6 +2325,7 @@ class SqlUsageProjectDaySession(OmnigentBase):
     owner_id: Mapped[str] = mapped_column(_usage_key(128), primary_key=True)
     project_id: Mapped[str] = mapped_column(_usage_key(64), primary_key=True)
     day_utc: Mapped[str] = mapped_column(_usage_key(10), primary_key=True)
+    bucket_kind: Mapped[str] = mapped_column(_usage_key(16), primary_key=True)
     model: Mapped[str] = mapped_column(_usage_key(128), primary_key=True)
     session_id: Mapped[str] = mapped_column(_usage_key(64), primary_key=True)
 

@@ -406,10 +406,7 @@ from omnigent.stores.usage_hours_store import (
     record_turn_usage,
     usage_hours_recorder,
 )
-from omnigent.stores.usage_project_rollup_store import (
-    record_project_turn_usage,
-    usage_project_rollup_recorder,
-)
+from omnigent.stores.usage_project_rollup_store import UsageProjectRollupStore
 from omnigent.util.cost_plan import (
     COST_CONTROL_LABEL_NAMESPACE,
     reserved_cost_control_keys,
@@ -3404,6 +3401,25 @@ def _record_usage_hours(
         _logger.warning("usage_hours attribution failed; continuing the turn", exc_info=True)
 
 
+def _project_usage_owner_authority(
+    conv: Conversation | None,
+    conversation_store: ConversationStore,
+) -> Any | None:
+    """Resolve the owner-level authority for per-project usage attribution.
+
+    Requires an explicit owner grant (never a lower-level share grant) on the
+    session or, for sub-agents without their own owner grant, on its root.
+    """
+    if conv is None:
+        return None
+    owner = conversation_store.get_session_owner_authority(conv.id, owner_only=True)
+    if owner is None and conv.root_conversation_id and conv.root_conversation_id != conv.id:
+        owner = conversation_store.get_session_owner_authority(
+            conv.root_conversation_id, owner_only=True
+        )
+    return owner
+
+
 def _resolve_session_project_id(
     conv: Conversation,
     conversation_store: ConversationStore,
@@ -3426,6 +3442,8 @@ def _record_project_usage(
     growth: TokenGrowth,
     cost_usd: float,
     priced: bool,
+    project_id: str | None = None,
+    project_usage_store: UsageProjectRollupStore | None = None,
 ) -> None:
     """Add one turn's usage delta to the per-project daily rollup table.
 
@@ -3437,10 +3455,14 @@ def _record_project_usage(
     if not (growth.any() or growth.total_tokens) and (not priced or cost_usd <= 0):
         return
     try:
-        recorder = usage_project_rollup_recorder()
-        if recorder is None or not recorder.enabled:
+        store = (
+            project_usage_store
+            if project_usage_store is not None
+            else conversation_store.project_usage_store
+        )
+        if store is None:
             return
-        owner = _session_owner_authority(conv, conversation_store)
+        owner = _project_usage_owner_authority(conv, conversation_store)
         if owner is not None:
             owner_id = owner.user_id
             generation = owner.generation
@@ -3453,11 +3475,15 @@ def _record_project_usage(
             generation = None
         from omnigent.db.account_authority import target_account_scope
 
-        project_id = _resolve_session_project_id(conv, conversation_store)
+        resolved_project = (
+            project_id
+            if project_id is not None
+            else _resolve_session_project_id(conv, conversation_store)
+        )
         with target_account_scope(owner_id, generation):
-            record_project_turn_usage(
+            store.add_growth(
                 owner=owner_id,
-                project_id=project_id,
+                project_id=resolved_project,
                 model=model or "",
                 session_id=conv.id,
                 growth=growth,
@@ -3482,6 +3508,7 @@ def _record_native_hours(
     price_ref: str | None = None,
     tokens_by_model_reported: bool,
     token_growth_by_model: Mapping[str, TokenGrowth],
+    project_id: str | None = None,
 ) -> None:
     """Record one native report's growth as hourly rows.
 
@@ -3542,6 +3569,7 @@ def _record_native_hours(
                 growth=growth,
                 cost_usd=cost_growth if carries_cost else 0.0,
                 priced=True,
+                project_id=project_id,
             )
         if priced and cost_growth > 0 and not attributed:
             # The active model has no token growth of its own this report, so
@@ -3563,6 +3591,7 @@ def _record_native_hours(
                 growth=TokenGrowth(),
                 cost_usd=cost_growth,
                 priced=True,
+                project_id=project_id,
             )
         return
     growth = TokenGrowth(
@@ -3602,6 +3631,7 @@ def _record_native_hours(
         growth=growth,
         cost_usd=cost_growth,
         priced=priced,
+        project_id=project_id,
     )
 
 

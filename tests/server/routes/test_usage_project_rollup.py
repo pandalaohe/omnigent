@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import uuid
 from datetime import UTC, datetime
 
@@ -32,21 +33,18 @@ from omnigent.stores.usage_hours_store import (
     UsageHoursStore,
     configure_usage_hours,
 )
-from omnigent.stores.usage_project_rollup_store import (
-    UsageProjectRollupRecorder,
-    UsageProjectRollupStore,
-    configure_usage_project_rollup,
-)
+from omnigent.stores.usage_project_rollup_store import UsageProjectRollupStore
 
 _OWNER = "alice@example.test"
 
 
-@pytest.fixture()
-def project_rollup(db_uri: str):
-    store = UsageProjectRollupStore(db_uri)
-    configure_usage_project_rollup(UsageProjectRollupRecorder(store))
-    yield store
-    configure_usage_project_rollup(None)
+def _make_conv_store(
+    db_uri: str, rollup_store: UsageProjectRollupStore | None = None
+) -> tuple[SqlAlchemyConversationStore, UsageProjectRollupStore]:
+    store = SqlAlchemyConversationStore(db_uri)
+    rollup = rollup_store if rollup_store is not None else UsageProjectRollupStore(db_uri)
+    store.project_usage_store = rollup
+    return store, rollup
 
 
 def _create_project(db_uri: str, *, owner: str = _OWNER, name: str = "demo") -> str:
@@ -114,6 +112,7 @@ def _patch_price(monkeypatch: pytest.MonkeyPatch, pricing: ModelPricing) -> None
 def _sum_session_usage(
     store: SqlAlchemyConversationStore, conv_ids: list[str]
 ) -> dict[str, float]:
+    """Sum persisted ``session_usage`` counters (Claude native uses ``native_tokens_by_model``)."""
     totals = {
         "cost_usd": 0.0,
         "input_tokens": 0,
@@ -127,17 +126,27 @@ def _sum_session_usage(
         assert conv is not None
         usage = conv.session_usage or {}
         totals["cost_usd"] += float(usage.get("total_cost_usd", 0.0) or 0.0)
-        totals["input_tokens"] += int(usage.get("input_tokens", 0) or 0)
-        totals["cached_tokens"] += int(usage.get("cache_read_input_tokens", 0) or 0)
-        totals["cache_write_tokens"] += int(usage.get("cache_creation_input_tokens", 0) or 0)
-        totals["output_tokens"] += int(usage.get("output_tokens", 0) or 0)
-        totals["total_tokens"] += int(usage.get("total_tokens", 0) or 0)
+        native_by_model = usage.get("native_tokens_by_model")
+        if isinstance(native_by_model, dict) and native_by_model:
+            for counts in native_by_model.values():
+                if not isinstance(counts, dict):
+                    continue
+                totals["input_tokens"] += int(counts.get("input_tokens", 0) or 0)
+                totals["cached_tokens"] += int(counts.get("cached_tokens", 0) or 0)
+                totals["cache_write_tokens"] += int(counts.get("cache_write_tokens", 0) or 0)
+                totals["output_tokens"] += int(counts.get("output_tokens", 0) or 0)
+                totals["total_tokens"] += int(counts.get("total_tokens", 0) or 0)
+        else:
+            totals["input_tokens"] += int(usage.get("input_tokens", 0) or 0)
+            totals["cached_tokens"] += int(usage.get("cache_read_input_tokens", 0) or 0)
+            totals["cache_write_tokens"] += int(usage.get("cache_creation_input_tokens", 0) or 0)
+            totals["output_tokens"] += int(usage.get("output_tokens", 0) or 0)
+            totals["total_tokens"] += int(usage.get("total_tokens", 0) or 0)
     return totals
 
 
 def test_relay_usage_write_matches_session_usage_sums(
     db_uri: str,
-    project_rollup: UsageProjectRollupStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _patch_price(
@@ -149,7 +158,7 @@ def test_relay_usage_write_matches_session_usage_sums(
             cache_write_per_token=2.5 / 1_000_000,
         ),
     )
-    conv_store = SqlAlchemyConversationStore(db_uri)
+    conv_store, project_rollup = _make_conv_store(db_uri)
     proj_a = _create_project(db_uri, name="proj-a")
     proj_b = _create_project(db_uri, name="proj-b")
 
@@ -246,34 +255,32 @@ def test_relay_usage_write_matches_session_usage_sums(
         assert actual.output_tokens == expected["output_tokens"]
         assert actual.total_tokens == expected["total_tokens"]
 
-    assert by_proj[proj_a].models["claude-sonnet-4-5"].sessions == 1
-    assert by_proj[proj_a].models["claude-haiku-4-5"].sessions == 1
+    assert by_proj[proj_a].session_days == 2
+    assert by_proj[proj_a].models["claude-sonnet-4-5"].session_days == 1
+    assert by_proj[proj_a].models["claude-haiku-4-5"].session_days == 1
 
 
 def test_native_usage_write_matches_session_usage_sums(
     db_uri: str,
-    project_rollup: UsageProjectRollupStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _patch_price(
         monkeypatch,
         ModelPricing(input_per_token=1.0 / 1_000_000, output_per_token=5.0 / 1_000_000),
     )
-    conv_store = SqlAlchemyConversationStore(db_uri)
+    conv_store, project_rollup = _make_conv_store(db_uri)
     proj_a = _create_project(db_uri, name="native-proj")
     sess_flat = _create_session(db_uri, project_id=proj_a)
     sess_by_model = _create_session(db_uri, project_id=proj_a)
 
-    # Flat cumulative native report + replay (lower report must not double-count).
+    # Flat cumulative native report (Codex/Pi shape) + lower replay must not double-count.
     _persist_native_cumulative_usage(
         sess_flat,
         {
             "model": "gpt-5",
             "cumulative_input_tokens": 1000,
             "cumulative_cache_read_input_tokens": 200,
-            "cumulative_cache_creation_input_tokens": 100,
             "cumulative_output_tokens": 300,
-            "cumulative_total_tokens": 1600,
             "cumulative_cost_usd": 0.42,
         },
         conv_store,
@@ -284,9 +291,7 @@ def test_native_usage_write_matches_session_usage_sums(
             "model": "gpt-5",
             "cumulative_input_tokens": 800,
             "cumulative_cache_read_input_tokens": 100,
-            "cumulative_cache_creation_input_tokens": 50,
             "cumulative_output_tokens": 200,
-            "cumulative_total_tokens": 1150,
             "cumulative_cost_usd": 0.30,
         },
         conv_store,
@@ -297,42 +302,40 @@ def test_native_usage_write_matches_session_usage_sums(
             "model": "gpt-5",
             "cumulative_input_tokens": 1500,
             "cumulative_cache_read_input_tokens": 300,
-            "cumulative_cache_creation_input_tokens": 100,
             "cumulative_output_tokens": 500,
-            "cumulative_total_tokens": 2400,
             "cumulative_cost_usd": 0.70,
         },
         conv_store,
     )
 
-    # Claude-style per-model cumulative tokens.
+    # Actual Claude native forwarder payload: per-model cumulative tokens, no flat counters.
     _persist_native_cumulative_usage(
         sess_by_model,
         {
             "model": "claude-sonnet-4-5",
             "cumulative_cost_usd": 0.55,
-            "cumulative_input_tokens": 900,
-            "cumulative_output_tokens": 200,
-            "cumulative_total_tokens": 1100,
             "cumulative_tokens_by_model": {
                 "claude-sonnet-4-5": {
                     "input_tokens": 700,
-                    "cached_tokens": 0,
-                    "cache_write_tokens": 0,
+                    "cached_tokens": 120,
+                    "cache_write_tokens": 30,
                     "output_tokens": 150,
-                    "total_tokens": 850,
+                    "total_tokens": 1000,
                 },
                 "claude-haiku-4-5": {
                     "input_tokens": 200,
-                    "cached_tokens": 0,
-                    "cache_write_tokens": 0,
+                    "cached_tokens": 40,
+                    "cache_write_tokens": 10,
                     "output_tokens": 50,
-                    "total_tokens": 250,
+                    "total_tokens": 300,
                 },
             },
         },
         conv_store,
     )
+    claude_conv = conv_store.get_conversation(sess_by_model)
+    assert claude_conv is not None
+    assert "input_tokens" not in (claude_conv.session_usage or {})
 
     [summary], truncated = project_rollup.summarize_by_project(_OWNER, project_id=proj_a)
     assert truncated is False
@@ -343,22 +346,23 @@ def test_native_usage_write_matches_session_usage_sums(
     assert summary.cache_write_tokens == expected["cache_write_tokens"]
     assert summary.output_tokens == expected["output_tokens"]
     assert summary.total_tokens == expected["total_tokens"]
+    # Two distinct sessions on one UTC day, even though sess_by_model used two models.
+    assert summary.session_days == 2
     assert set(summary.models) == {"gpt-5", "claude-sonnet-4-5", "claude-haiku-4-5"}
-    assert summary.models["gpt-5"].sessions == 1
-    assert summary.models["claude-sonnet-4-5"].sessions == 1
-    assert summary.models["claude-haiku-4-5"].sessions == 1
+    assert summary.models["gpt-5"].session_days == 1
+    assert summary.models["claude-sonnet-4-5"].session_days == 1
+    assert summary.models["claude-haiku-4-5"].session_days == 1
 
 
 def test_project_move_keeps_prior_project_rollup_and_attributes_new_turns(
     db_uri: str,
-    project_rollup: UsageProjectRollupStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _patch_price(
         monkeypatch,
         ModelPricing(input_per_token=1.0 / 1_000_000, output_per_token=2.0 / 1_000_000),
     )
-    conv_store = SqlAlchemyConversationStore(db_uri)
+    conv_store, project_rollup = _make_conv_store(db_uri)
     proj_a = _create_project(db_uri, name="origin-proj")
     proj_b = _create_project(db_uri, name="dest-proj")
     sess = _create_session(db_uri, project_id=proj_a)
@@ -393,9 +397,9 @@ def test_project_move_keeps_prior_project_rollup_and_attributes_new_turns(
     by_proj = {item.project_id: item for item in summaries}
     assert set(by_proj) == {proj_a, proj_b}
     assert by_proj[proj_a].total_tokens == 1500
-    assert by_proj[proj_a].sessions == 1
+    assert by_proj[proj_a].session_days == 1
     assert by_proj[proj_b].total_tokens == 3000
-    assert by_proj[proj_b].sessions == 1
+    assert by_proj[proj_b].session_days == 1
 
     expected = _sum_session_usage(conv_store, [sess])
     combined_cost = by_proj[proj_a].cost_usd + by_proj[proj_b].cost_usd
@@ -403,9 +407,134 @@ def test_project_move_keeps_prior_project_rollup_and_attributes_new_turns(
     assert by_proj[proj_a].total_tokens + by_proj[proj_b].total_tokens == expected["total_tokens"]
 
 
+def test_shared_child_attributes_to_root_owner_only_not_grantee(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A read/edit share on a child without its own owner grant must not steal attribution."""
+    _patch_price(
+        monkeypatch,
+        ModelPricing(input_per_token=1.0 / 1_000_000, output_per_token=1.0 / 1_000_000),
+    )
+    conv_store, project_rollup = _make_conv_store(db_uri)
+    proj_secret = _create_project(db_uri, owner=_OWNER, name="secret-proj")
+    root = _create_session(db_uri, owner=_OWNER, project_id=proj_secret)
+    child = _create_session(db_uri, owner=None, project_id=None, parent_id=root, root_id=root)
+    # Grant a non-owner collaborator (EDIT = level 2) directly on the child session.
+    engine = get_or_create_engine(db_uri)
+    with Session(engine) as session, session.begin():
+        session.add(
+            SqlSessionPermission(user_id="bob@example.test", conversation_id=child, level=2)
+        )
+
+    _accumulate_session_usage(
+        {
+            "usage": {
+                "model": "claude-sonnet-4-5",
+                "input_tokens": 600,
+                "output_tokens": 400,
+                "total_tokens": 1000,
+            }
+        },
+        child,
+        conv_store,
+    )
+
+    alice_summaries, _ = project_rollup.summarize_by_project(_OWNER)
+    assert len(alice_summaries) == 1
+    assert alice_summaries[0].project_id == proj_secret
+    assert alice_summaries[0].total_tokens == 1000
+    bob_summaries, _ = project_rollup.summarize_by_project("bob@example.test")
+    assert bob_summaries == []
+
+
+def test_concurrent_native_reports_and_mid_write_project_move(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent native reports serialize under the row lock and use committed project_id."""
+    conv_store, project_rollup = _make_conv_store(db_uri)
+    proj_a = _create_project(db_uri, name="before-move")
+    proj_b = _create_project(db_uri, name="after-move")
+    sess = _create_session(db_uri, project_id=proj_a)
+
+    # Race two identical native cumulative reports across threads.
+    barrier = threading.Barrier(2)
+    errors: list[Exception] = []
+
+    def _worker() -> None:
+        try:
+            barrier.wait()
+            _persist_native_cumulative_usage(
+                sess,
+                {
+                    "model": "claude-sonnet-4-5",
+                    "cumulative_cost_usd": 1.0,
+                    "cumulative_tokens_by_model": {
+                        "claude-sonnet-4-5": {
+                            "input_tokens": 1000,
+                            "cached_tokens": 0,
+                            "cache_write_tokens": 0,
+                            "output_tokens": 200,
+                            "total_tokens": 1200,
+                        }
+                    },
+                },
+                conv_store,
+            )
+        except Exception as exc:  # pragma: no cover - surfaced by assert below
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == []
+
+    [summary], _ = project_rollup.summarize_by_project(_OWNER, project_id=proj_a)
+    assert summary.cost_usd == pytest.approx(1.0)
+    assert summary.total_tokens == 1200
+
+    # Simulate a project move committed after initial get_conversation and before the lock.
+    orig_get = conv_store.get_conversation
+    moved = {"done": False}
+
+    def _get_then_move(cid: str):
+        conv = orig_get(cid)
+        if cid == sess and not moved["done"]:
+            moved["done"] = True
+            conv_store.set_conversation_project(sess, proj_b)
+        return conv
+
+    monkeypatch.setattr(conv_store, "get_conversation", _get_then_move)
+    _persist_native_cumulative_usage(
+        sess,
+        {
+            "model": "claude-sonnet-4-5",
+            "cumulative_cost_usd": 1.5,
+            "cumulative_tokens_by_model": {
+                "claude-sonnet-4-5": {
+                    "input_tokens": 1500,
+                    "cached_tokens": 0,
+                    "cache_write_tokens": 0,
+                    "output_tokens": 300,
+                    "total_tokens": 1800,
+                }
+            },
+        },
+        conv_store,
+    )
+    summaries, _ = project_rollup.summarize_by_project(_OWNER)
+    by_proj = {item.project_id: item for item in summaries}
+    assert by_proj[proj_a].cost_usd == pytest.approx(1.0)
+    assert by_proj[proj_a].total_tokens == 1200
+    assert by_proj[proj_b].cost_usd == pytest.approx(0.5)
+    assert by_proj[proj_b].total_tokens == 600
+
+
 def test_project_rollup_records_when_usage_hours_disabled(
     db_uri: str,
-    project_rollup: UsageProjectRollupStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _patch_price(
@@ -414,7 +543,7 @@ def test_project_rollup_records_when_usage_hours_disabled(
     )
     configure_usage_hours(UsageHoursRecorder(UsageHoursStore(db_uri), enabled=False))
     try:
-        conv_store = SqlAlchemyConversationStore(db_uri)
+        conv_store, project_rollup = _make_conv_store(db_uri)
         proj = _create_project(db_uri, name="enabled-check")
         sess = _create_session(db_uri, project_id=proj)
         _accumulate_session_usage(
@@ -449,29 +578,25 @@ def test_project_rollup_store_failure_does_not_fail_turn(
         def add_turn(self, *args, **kwargs) -> None:
             raise RuntimeError("boom")
 
-    configure_usage_project_rollup(UsageProjectRollupRecorder(_BoomStore(db_uri)))
-    try:
-        conv_store = SqlAlchemyConversationStore(db_uri)
-        proj = _create_project(db_uri, name="boom-proj")
-        sess = _create_session(db_uri, project_id=proj)
-        cost = _accumulate_session_usage(
-            {
-                "usage": {
-                    "model": "claude-sonnet-4-5",
-                    "input_tokens": 100,
-                    "output_tokens": 100,
-                    "total_tokens": 200,
-                }
-            },
-            sess,
-            conv_store,
-        )
-        assert cost == pytest.approx(0.0002)
-        conv = conv_store.get_conversation(sess)
-        assert conv is not None
-        assert (conv.session_usage or {}).get("total_tokens") == 200
-    finally:
-        configure_usage_project_rollup(None)
+    conv_store, _ = _make_conv_store(db_uri, _BoomStore(db_uri))
+    proj = _create_project(db_uri, name="boom-proj")
+    sess = _create_session(db_uri, project_id=proj)
+    cost = _accumulate_session_usage(
+        {
+            "usage": {
+                "model": "claude-sonnet-4-5",
+                "input_tokens": 100,
+                "output_tokens": 100,
+                "total_tokens": 200,
+            }
+        },
+        sess,
+        conv_store,
+    )
+    assert cost == pytest.approx(0.0002)
+    conv = conv_store.get_conversation(sess)
+    assert conv is not None
+    assert (conv.session_usage or {}).get("total_tokens") == 200
 
 
 def test_project_usage_route_reads_rollup_without_scanning_conversations(db_uri: str) -> None:
@@ -527,8 +652,9 @@ def test_project_usage_route_reads_rollup_without_scanning_conversations(db_uri:
     assert entry["project_id"] == proj
     assert entry["cost_usd"] == pytest.approx(0.18)
     assert entry["total_tokens"] == 600
-    assert entry["sessions"] == 1
+    assert entry["session_days"] == 1
     assert entry["models"]["claude-sonnet-4-5"]["cost_usd"] == pytest.approx(0.18)
+    assert entry["models"]["claude-sonnet-4-5"]["session_days"] == 1
     assert all("conversations" not in sql for sql in executed)
 
     bad = client.get("/v1/me/tasks/project-usage", params={"from": "not-a-date"})
@@ -537,8 +663,17 @@ def test_project_usage_route_reads_rollup_without_scanning_conversations(db_uri:
 
 def test_project_usage_route_denies_unauthenticated_cross_owner_and_tasks_key(
     db_uri: str,
+    tmp_path,
 ) -> None:
-    from omnigent.server.auth import UnifiedAuthProvider, scope_allows
+    from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.server import app as server_app
+    from omnigent.server.accounts_config import AccountsConfig
+    from omnigent.server.accounts_store import SqlAlchemyAccountStore
+    from omnigent.server.api_key_store import UserApiKeyStore
+    from omnigent.server.auth import UnifiedAuthProvider
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 
     rollup_store = UsageProjectRollupStore(db_uri)
     task_store = TaskBoardStore(db_uri)
@@ -580,32 +715,128 @@ def test_project_usage_route_denies_unauthenticated_cross_owner_and_tasks_key(
     )
     assert other_resp.status_code == 200
     assert other_resp.json() == {"projects": [], "truncated": False}
-    # Task-source API keys must not read LLM cost rollups.
-    assert scope_allows("tasks", "GET", "/v1/me/tasks/project-usage") is False
+
+    # End-to-end HTTP check: a valid tasks-scoped API key works on /v1/me/tasks
+    # and is denied (401) on /v1/me/tasks/project-usage, while a browser user session succeeds.
+    from omnigent.server.oidc import mint_session_cookie
+
+    uri_auth = f"sqlite:///{tmp_path / 'project-usage-auth.db'}"
+    conv_store_auth = SqlAlchemyConversationStore(uri_auth)
+    accounts = SqlAlchemyAccountStore(uri_auth)
+    alice_acct = accounts.create_user_with_password("alice", "synthetic-hash")
+    api_keys = UserApiKeyStore(uri_auth)
+    _key, tasks_token = api_keys.create(
+        "alice", name="tasks-only", scopes=("tasks",), expires_at=None, now=1_800_000_000
+    )
+    cookie_secret = b"a" * 32
+    accounts_cfg = AccountsConfig(
+        cookie_secret=cookie_secret,
+        session_ttl_hours=8,
+        base_url="http://127.0.0.1",
+        init_admin_password=None,
+        invite_ttl_seconds=3600,
+        magic_ttl_seconds=300,
+    )
+    auth = UnifiedAuthProvider(source="accounts", accounts_config=accounts_cfg)
+    auth.set_api_key_store(api_keys.resolve, api_keys.touch)
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts-auth"))
+    accounts_app = server_app.create_app(
+        agent_store=SqlAlchemyAgentStore(uri_auth),
+        file_store=SqlAlchemyFileStore(uri_auth),
+        conversation_store=conv_store_auth,
+        artifact_store=artifacts,
+        agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache-auth"),
+        account_store=accounts,
+        auth_provider=auth,
+        server_config={"task_board": {"enabled": True}},
+    )
+    auth_client = TestClient(accounts_app)
+    headers = {"Authorization": f"Bearer {tasks_token}"}
+    assert auth_client.get("/v1/me/tasks", headers=headers).status_code == 200
+    denied = auth_client.get("/v1/me/tasks/project-usage", headers=headers)
+    assert denied.status_code == 401
+    user_cookie = mint_session_cookie(
+        "alice",
+        cookie_secret,
+        8,
+        "accounts",
+        account_generation=alice_acct.account_generation,
+        browser_session=True,
+    )
+    allowed = auth_client.get(
+        "/v1/me/tasks/project-usage",
+        headers={"cookie": f"{auth.session_cookie_name}={user_cookie}"},
+    )
+    assert allowed.status_code == 200
+    assert allowed.headers.get("cache-control") == "no-store"
+    assert allowed.json() == {"projects": [], "truncated": False}
 
 
-def test_create_app_wires_project_usage_rollup_and_route(db_uri: str, tmp_path) -> None:
+def test_create_app_wires_isolated_per_app_project_usage_stores(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two create_app instances on separate DBs keep their rollup writers isolated."""
     from omnigent.runtime.agent_cache import AgentCache
     from omnigent.server import app as server_app
     from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
     from omnigent.stores.artifact_store.local import LocalArtifactStore
     from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
-    from omnigent.stores.usage_project_rollup_store import usage_project_rollup_recorder
 
-    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
-    app = server_app.create_app(
-        agent_store=SqlAlchemyAgentStore(db_uri),
-        file_store=SqlAlchemyFileStore(db_uri),
-        conversation_store=SqlAlchemyConversationStore(db_uri),
-        artifact_store=artifact_store,
-        agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+    _patch_price(
+        monkeypatch,
+        ModelPricing(input_per_token=1.0 / 1_000_000, output_per_token=1.0 / 1_000_000),
+    )
+
+    uri_a = f"sqlite:///{tmp_path / 'app-a.db'}"
+    uri_b = f"sqlite:///{tmp_path / 'app-b.db'}"
+    conv_a = SqlAlchemyConversationStore(uri_a)
+    conv_b = SqlAlchemyConversationStore(uri_b)
+    art_a = LocalArtifactStore(str(tmp_path / "art-a"))
+    art_b = LocalArtifactStore(str(tmp_path / "art-b"))
+
+    app_a = server_app.create_app(
+        agent_store=SqlAlchemyAgentStore(uri_a),
+        file_store=SqlAlchemyFileStore(uri_a),
+        conversation_store=conv_a,
+        artifact_store=art_a,
+        agent_cache=AgentCache(artifact_store=art_a, cache_dir=tmp_path / "cache-a"),
         server_config={"task_board": {"enabled": True}},
     )
-    try:
-        assert usage_project_rollup_recorder() is not None
-        client = TestClient(app)
-        resp = client.get("/v1/me/tasks/project-usage")
-        assert resp.status_code == 200
-        assert resp.json() == {"projects": [], "truncated": False}
-    finally:
-        configure_usage_project_rollup(None)
+    app_b = server_app.create_app(
+        agent_store=SqlAlchemyAgentStore(uri_b),
+        file_store=SqlAlchemyFileStore(uri_b),
+        conversation_store=conv_b,
+        artifact_store=art_b,
+        agent_cache=AgentCache(artifact_store=art_b, cache_dir=tmp_path / "cache-b"),
+        server_config={"task_board": {"enabled": True}},
+    )
+    assert conv_a.project_usage_store is not None
+    assert conv_b.project_usage_store is not None
+    assert conv_a.project_usage_store is not conv_b.project_usage_store
+
+    # Write usage through app A's store AFTER app B was constructed.
+    proj_a = _create_project(uri_a, owner=RESERVED_USER_LOCAL, name="app-a-proj")
+    sess_a = _create_session(uri_a, owner=RESERVED_USER_LOCAL, project_id=proj_a)
+    _accumulate_session_usage(
+        {
+            "usage": {
+                "model": "claude-sonnet-4-5",
+                "input_tokens": 300,
+                "output_tokens": 100,
+                "total_tokens": 400,
+            }
+        },
+        sess_a,
+        conv_a,
+    )
+
+    resp_a = TestClient(app_a).get("/v1/me/tasks/project-usage")
+    assert resp_a.status_code == 200
+    assert len(resp_a.json()["projects"]) == 1
+    assert resp_a.json()["projects"][0]["project_id"] == proj_a
+    assert resp_a.json()["projects"][0]["total_tokens"] == 400
+
+    resp_b = TestClient(app_b).get("/v1/me/tasks/project-usage")
+    assert resp_b.status_code == 200
+    assert resp_b.json() == {"projects": [], "truncated": False}

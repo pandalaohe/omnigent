@@ -67,6 +67,7 @@ def test_migrated_store_has_usage_project_days_tables_and_indexes(db_uri: str) -
         "total_tokens",
         "cost_usd",
         "sessions",
+        "project_sessions",
         "updated_at",
     }
     assert inspector.get_pk_constraint("usage_project_days")["constrained_columns"] == [
@@ -87,6 +88,7 @@ def test_migrated_store_has_usage_project_days_tables_and_indexes(db_uri: str) -
         "owner_id",
         "project_id",
         "day_utc",
+        "bucket_kind",
         "model",
         "session_id",
     }
@@ -95,6 +97,7 @@ def test_migrated_store_has_usage_project_days_tables_and_indexes(db_uri: str) -
         "owner_id",
         "project_id",
         "day_utc",
+        "bucket_kind",
         "model",
         "session_id",
     ]
@@ -146,19 +149,58 @@ def test_upsert_session_dedup_and_range_read_work_on_this_dialect(db_uri: str) -
         total_tokens=15,
         cost_usd=0.05,
     )
+    # Same session switching to a second model increments that model's sessions
+    # without incrementing project_sessions a second time on the same UTC day.
+    store.add_turn(
+        owner,
+        proj,
+        "2026-12-08",
+        "claude-haiku-4-5",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        input_tokens=20,
+        cached_tokens=0,
+        cache_write_tokens=0,
+        output_tokens=10,
+        total_tokens=30,
+        cost_usd=0.02,
+    )
     rows, has_more = store.list_days(owner, project_id=proj)
     assert has_more is False
-    assert len(rows) == 1
-    row = rows[0]
+    assert len(rows) == 2
+    by_model = {row.model: row for row in rows}
+    sonnet = by_model["claude-sonnet-4-5"]
     assert (
-        row.input_tokens,
-        row.cached_tokens,
-        row.cache_write_tokens,
-        row.output_tokens,
-        row.total_tokens,
-        row.sessions,
-    ) == (150, 25, 10, 70, 255, 2)
-    assert abs(row.cost_usd - 0.40) < 1e-6
+        sonnet.input_tokens,
+        sonnet.cached_tokens,
+        sonnet.cache_write_tokens,
+        sonnet.output_tokens,
+        sonnet.total_tokens,
+        sonnet.sessions,
+        sonnet.project_sessions,
+    ) == (150, 25, 10, 70, 255, 2, 2)
+    assert abs(sonnet.cost_usd - 0.40) < 1e-6
+    haiku = by_model["claude-haiku-4-5"]
+    assert (haiku.sessions, haiku.project_sessions) == (1, 0)
+
+    [summary], _ = store.summarize_by_project(owner, project_id=proj)
+    assert summary.session_days == 2
+    assert summary.models["claude-sonnet-4-5"].session_days == 2
+    assert summary.models["claude-haiku-4-5"].session_days == 1
+
+
+def test_downgrade_and_reupgrade_work_on_this_dialect(db_uri: str) -> None:
+    """Downgrading to the parent revision and upgrading back works on every DB backend."""
+    engine = get_or_create_engine(db_uri)
+    _alembic_command(db_uri, engine, "downgrade", _PARENT_REVISION)
+    try:
+        inspector = sa.inspect(engine)
+        assert "usage_project_days" not in inspector.get_table_names()
+        assert "usage_project_day_sessions" not in inspector.get_table_names()
+    finally:
+        _alembic_command(db_uri, engine, "upgrade", "head")
+    inspector = sa.inspect(engine)
+    assert "usage_project_days" in inspector.get_table_names()
+    assert "usage_project_day_sessions" in inspector.get_table_names()
 
 
 def test_downgrade_drops_usage_project_days_tables(tmp_path) -> None:

@@ -46,6 +46,7 @@ def upgrade() -> None:
         sa.Column("total_tokens", sa.BigInteger(), nullable=False),
         sa.Column("cost_usd", sa.Double(), nullable=False),
         sa.Column("sessions", sa.Integer(), nullable=False),
+        sa.Column("project_sessions", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("updated_at", sa.BigInteger(), nullable=False),
         sa.PrimaryKeyConstraint(
             "workspace_id",
@@ -67,6 +68,7 @@ def upgrade() -> None:
         sa.Column("owner_id", _key(128), nullable=False),
         sa.Column("project_id", _key(64), nullable=False),
         sa.Column("day_utc", _key(10), nullable=False),
+        sa.Column("bucket_kind", _key(16), nullable=False),
         sa.Column("model", _key(128), nullable=False),
         sa.Column("session_id", _key(64), nullable=False),
         sa.PrimaryKeyConstraint(
@@ -74,6 +76,7 @@ def upgrade() -> None:
             "owner_id",
             "project_id",
             "day_utc",
+            "bucket_kind",
             "model",
             "session_id",
         ),

@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import PurePosixPath, PureWindowsPath
-from typing import TYPE_CHECKING, Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar
 
 from omnigent.entities import (
     Agent,
@@ -43,6 +43,9 @@ class ConversationSearchHit(ConversationItem):
 
 if TYPE_CHECKING:
     from omnigent.db.account_authority import AccountAuthority
+    from omnigent.stores.usage_project_rollup_store import UsageProjectRollupStore
+
+_UsageUpdateResult = TypeVar("_UsageUpdateResult")
 
 # Label set on a fork of a session that had a working directory, or a
 # runner-bound native session whose working-directory metadata was lost.
@@ -1126,6 +1129,8 @@ class ConversationStore(ABC):
     paginated listing, appending items, full-text search,
     updates, and deletion.
     """
+
+    project_usage_store: "UsageProjectRollupStore | None" = None
 
     def list_pending_inputs_page(
         self,
@@ -2984,6 +2989,52 @@ class ConversationStore(ABC):
         :returns: The updated ``session_usage`` dict after the increment.
         """
         ...
+
+    def increment_session_usage_with_project(
+        self,
+        conversation_id: str,
+        delta: dict[str, Any],
+        *,
+        root_conversation_id: str | None = None,
+    ) -> tuple[dict[str, Any], str | None]:
+        """Atomically increment ``session_usage`` and return the committed project id."""
+        updated = self.increment_session_usage(conversation_id, delta)
+        conv = self.get_conversation(conversation_id)
+        project_id = conv.project_id if conv is not None else None
+        effective_root = (
+            root_conversation_id
+            if root_conversation_id is not None
+            else (conv.root_conversation_id if conv is not None else None)
+        )
+        if not project_id and effective_root and effective_root != conversation_id:
+            root = self.get_conversation(effective_root)
+            if root is not None:
+                project_id = root.project_id
+        return updated, project_id
+
+    def update_session_usage_atomic(
+        self,
+        conversation_id: str,
+        updater: Callable[[dict[str, Any]], tuple[dict[str, Any], _UsageUpdateResult]],
+        *,
+        root_conversation_id: str | None = None,
+    ) -> tuple[dict[str, Any], str | None, _UsageUpdateResult] | None:
+        """Atomically read-modify-write ``session_usage`` and capture the committed project id."""
+        conv = self.get_conversation(conversation_id)
+        if conv is None:
+            return None
+        current = dict(conv.session_usage) if conv.session_usage else {}
+        updated, extra = updater(current)
+        self.set_session_usage(conversation_id, updated)
+        project_id = conv.project_id
+        effective_root = (
+            root_conversation_id if root_conversation_id is not None else conv.root_conversation_id
+        )
+        if not project_id and effective_root and effective_root != conversation_id:
+            root = self.get_conversation(effective_root)
+            if root is not None:
+                project_id = root.project_id
+        return updated, project_id, extra
 
     @abstractmethod
     def add_daily_cost(self, user_id: str, day_utc: str, delta_usd: float) -> None:

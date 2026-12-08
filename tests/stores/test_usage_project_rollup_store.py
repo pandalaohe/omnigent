@@ -118,15 +118,76 @@ def test_add_turn_aggregates_and_deduplicates_sessions(db_uri: str) -> None:
     assert proj_a.total_tokens == 315
     assert proj_a.first_day == "2026-12-08"
     assert proj_a.last_day == "2026-12-08"
-    assert proj_a.models["claude-sonnet-4-5"].sessions == 2
+    assert proj_a.session_days == 2
+    assert proj_a.models["claude-sonnet-4-5"].session_days == 2
     assert proj_a.models["claude-sonnet-4-5"].cost_usd == pytest.approx(0.25)
-    assert proj_a.models["claude-haiku-4-5"].sessions == 1
+    assert proj_a.models["claude-haiku-4-5"].session_days == 1
     assert proj_a.models["claude-haiku-4-5"].cost_usd == pytest.approx(0.01)
 
     unfiled = by_project[""]
     assert unfiled.cost_usd == pytest.approx(0.30)
-    assert unfiled.sessions == 1
+    assert unfiled.session_days == 1
     assert unfiled.total_tokens == 250
+
+
+def test_summarize_deduplicates_sessions_across_models_within_a_day(db_uri: str) -> None:
+    """One session using two models on one day counts once for the project that day."""
+    store = UsageProjectRollupStore(db_uri)
+    # Day 1: session s1 uses model-a and model-b; s2 uses model-b only.
+    store.add_turn(
+        _OWNER,
+        _PROJ_A,
+        "2026-12-08",
+        "model-a",
+        "s1",
+        input_tokens=100,
+        cached_tokens=0,
+        cache_write_tokens=0,
+        output_tokens=20,
+        total_tokens=120,
+        cost_usd=0.10,
+    )
+    store.add_turn(
+        _OWNER,
+        _PROJ_A,
+        "2026-12-08",
+        "model-b",
+        "s1",
+        input_tokens=50,
+        cached_tokens=0,
+        cache_write_tokens=0,
+        output_tokens=10,
+        total_tokens=60,
+        cost_usd=0.05,
+    )
+    # Day 2: same session s1 uses model-a again (one additional session-day).
+    store.add_turn(
+        _OWNER,
+        _PROJ_A,
+        "2026-12-09",
+        "model-a",
+        "s1",
+        input_tokens=80,
+        cached_tokens=0,
+        cache_write_tokens=0,
+        output_tokens=20,
+        total_tokens=100,
+        cost_usd=0.08,
+    )
+
+    [day1], _ = store.summarize_by_project(
+        _OWNER, project_id=_PROJ_A, from_day="2026-12-08", to_day="2026-12-08"
+    )
+    assert day1.session_days == 1
+    assert day1.models["model-a"].session_days == 1
+    assert day1.models["model-b"].session_days == 1
+
+    [both_days], _ = store.summarize_by_project(
+        _OWNER, project_id=_PROJ_A, from_day="2026-12-08", to_day="2026-12-09"
+    )
+    assert both_days.session_days == 2
+    assert both_days.models["model-a"].session_days == 2
+    assert both_days.models["model-b"].session_days == 1
 
 
 def test_add_turn_ignores_empty_and_sanitizes_inputs(db_uri: str) -> None:
@@ -394,6 +455,7 @@ def test_cost_per_trigger_flat_with_2000_unrelated_rows(db_uri: str) -> None:
                     "total_tokens": 15,
                     "cost_usd": 0.01,
                     "sessions": 1,
+                    "project_sessions": 1,
                     "updated_at": 1_800_000_000,
                 }
             )
@@ -428,7 +490,7 @@ def test_cost_per_trigger_flat_with_2000_unrelated_rows(db_uri: str) -> None:
     )
 
     assert write_all_large == write_all_small
-    assert write_data_large == write_data_small <= 3
+    assert write_data_large == write_data_small <= 4
     assert proj_all_large == proj_all_small
     assert proj_data_large == proj_data_small == 1
     assert day_all_large == day_all_small
@@ -436,29 +498,24 @@ def test_cost_per_trigger_flat_with_2000_unrelated_rows(db_uri: str) -> None:
     assert len(proj_rows_large) == len(proj_rows_small) == 1
     assert len(day_rows_large) == len(day_rows_small) == 1
 
-    # On PostgreSQL, assert EXPLAIN uses the indexes (no Seq Scan).
+    # On PostgreSQL, assert EXPLAIN of the actual store SQLAlchemy queries uses indexes.
     if engine.dialect.name == "postgresql":
         with engine.begin() as conn:
             conn.execute(sa.text("ANALYZE usage_project_days"))
         with engine.connect() as conn:
+            proj_stmt = UsageProjectRollupStore._build_list_days_stmt(
+                "postgresql",
+                workspace_id=ws_id,
+                owner=_OWNER,
+                project_id=target_project,
+                from_day="2026-12-01",
+                to_day=target_day,
+                limit=100,
+            )
+            proj_compiled = proj_stmt.compile(dialect=engine.dialect)
             proj_plan_raw = conn.execute(
-                sa.text(
-                    "EXPLAIN (FORMAT JSON) "
-                    "SELECT workspace_id, owner_id, project_id, day_utc, model, "
-                    "input_tokens, cached_tokens, cache_write_tokens, output_tokens, "
-                    "total_tokens, cost_usd, sessions, updated_at "
-                    "FROM usage_project_days "
-                    "WHERE workspace_id = :ws_id AND owner_id = :owner "
-                    "AND project_id = :project AND day_utc >= :from_day AND day_utc <= :to_day "
-                    "ORDER BY project_id, day_utc, model LIMIT 100"
-                ),
-                {
-                    "ws_id": ws_id,
-                    "owner": _OWNER,
-                    "project": target_project,
-                    "from_day": "2026-12-01",
-                    "to_day": target_day,
-                },
+                sa.text(f"EXPLAIN (FORMAT JSON) {proj_compiled}"),
+                proj_compiled.params,
             ).scalar_one()
             proj_plan = (
                 json.loads(proj_plan_raw)[0]["Plan"]
@@ -474,23 +531,18 @@ def test_cost_per_trigger_flat_with_2000_unrelated_rows(db_uri: str) -> None:
                 for node in proj_nodes
             ), proj_nodes
 
+            day_stmt = UsageProjectRollupStore._build_list_days_stmt(
+                "postgresql",
+                workspace_id=ws_id,
+                owner=_OWNER,
+                from_day=target_day,
+                to_day=target_day,
+                limit=100,
+            )
+            day_compiled = day_stmt.compile(dialect=engine.dialect)
             day_plan_raw = conn.execute(
-                sa.text(
-                    "EXPLAIN (FORMAT JSON) "
-                    "SELECT workspace_id, owner_id, project_id, day_utc, model, "
-                    "input_tokens, cached_tokens, cache_write_tokens, output_tokens, "
-                    "total_tokens, cost_usd, sessions, updated_at "
-                    "FROM usage_project_days "
-                    "WHERE workspace_id = :ws_id AND owner_id = :owner "
-                    "AND day_utc >= :from_day AND day_utc <= :to_day "
-                    "ORDER BY day_utc, project_id, model LIMIT 100"
-                ),
-                {
-                    "ws_id": ws_id,
-                    "owner": _OWNER,
-                    "from_day": target_day,
-                    "to_day": target_day,
-                },
+                sa.text(f"EXPLAIN (FORMAT JSON) {day_compiled}"),
+                day_compiled.params,
             ).scalar_one()
             day_plan = (
                 json.loads(day_plan_raw)[0]["Plan"]

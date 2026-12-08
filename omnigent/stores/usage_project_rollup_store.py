@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, cast
 
-from sqlalchemy import delete, select
+from sqlalchemy import Select, delete, select
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -45,6 +45,8 @@ from omnigent.stores.usage_hours_store import TokenGrowth
 
 _logger = logging.getLogger(__name__)
 
+_BUCKET_KIND_MODEL = "model"
+_BUCKET_KIND_PROJECT = "project"
 _MAX_OWNER_LEN = 128
 _MAX_PROJECT_LEN = 64
 _MAX_DAY_LEN = 10
@@ -85,12 +87,13 @@ class ProjectDayUsageRow:
     total_tokens: int
     cost_usd: float
     sessions: int
+    project_sessions: int
     updated_at: int
 
 
 @dataclass(frozen=True)
 class ProjectModelUsage:
-    """Aggregated usage for one model within a project summary."""
+    """Aggregated usage for one model across the queried UTC days."""
 
     cost_usd: float
     input_tokens: int
@@ -98,12 +101,17 @@ class ProjectModelUsage:
     cache_write_tokens: int
     output_tokens: int
     total_tokens: int
-    sessions: int
+    session_days: int
 
 
 @dataclass(frozen=True)
 class ProjectUsageSummary:
-    """Aggregated usage across the queried day window for one project."""
+    """Aggregated usage across the queried day window for one project.
+
+    ``session_days`` sums distinct sessions per UTC day (deduplicated across
+    models within each day); on a single-day query it equals the distinct
+    session count for that project.
+    """
 
     project_id: str
     cost_usd: float
@@ -112,7 +120,7 @@ class ProjectUsageSummary:
     cache_write_tokens: int
     output_tokens: int
     total_tokens: int
-    sessions: int
+    session_days: int
     first_day: str
     last_day: str
     models: dict[str, ProjectModelUsage]
@@ -126,7 +134,7 @@ class _ModelAccumulator:
     cache_write_tokens: int = 0
     output_tokens: int = 0
     total_tokens: int = 0
-    sessions: int = 0
+    session_days: int = 0
 
 
 @dataclass
@@ -139,7 +147,7 @@ class _ProjectAccumulator:
     cache_write_tokens: int = 0
     output_tokens: int = 0
     total_tokens: int = 0
-    sessions: int = 0
+    session_days: int = 0
     models: dict[str, _ModelAccumulator] = field(default_factory=dict)
 
 
@@ -157,6 +165,7 @@ def _row_from_orm(row: SqlUsageProjectDay) -> ProjectDayUsageRow:
         total_tokens=row.total_tokens,
         cost_usd=row.cost_usd,
         sessions=row.sessions,
+        project_sessions=row.project_sessions,
         updated_at=row.updated_at,
     )
 
@@ -222,19 +231,30 @@ class UsageProjectRollupStore:
         def write(session: Session) -> None:
             require_active_account(session, owner_key)
             workspace_id = current_workspace_id()
-            session_delta = (
-                self._record_session_presence(
+            if session_key:
+                session_delta = self._record_session_presence(
                     session,
                     workspace_id=workspace_id,
                     owner_id=owner_key,
                     project_id=project_key,
                     day_utc=day_key,
+                    bucket_kind=_BUCKET_KIND_MODEL,
                     model=model_key,
                     session_id=session_key,
                 )
-                if session_key
-                else 0
-            )
+                project_session_delta = self._record_session_presence(
+                    session,
+                    workspace_id=workspace_id,
+                    owner_id=owner_key,
+                    project_id=project_key,
+                    day_utc=day_key,
+                    bucket_kind=_BUCKET_KIND_PROJECT,
+                    model="",
+                    session_id=session_key,
+                )
+            else:
+                session_delta = 0
+                project_session_delta = 0
             self._upsert_day_row(
                 session,
                 workspace_id=workspace_id,
@@ -249,10 +269,43 @@ class UsageProjectRollupStore:
                 total_tokens=total_tok,
                 cost_usd=cost,
                 session_delta=session_delta,
+                project_session_delta=project_session_delta,
                 updated_at=now_epoch(),
             )
 
         run_write_transaction(self._write_session(), "add_usage_project_day", write)
+
+    def add_growth(
+        self,
+        *,
+        owner: str,
+        project_id: str,
+        model: str,
+        session_id: str,
+        growth: TokenGrowth,
+        cost_usd: float,
+        priced: bool,
+        day_utc: str | None = None,
+    ) -> None:
+        """Record one turn's growth at the current UTC day, swallowing store failures."""
+        if not owner:
+            return
+        try:
+            self.add_turn(
+                owner,
+                project_id,
+                day_utc if day_utc is not None else _utc_day(now_epoch()),
+                model or "",
+                session_id,
+                input_tokens=growth.input_tokens,
+                cached_tokens=growth.cached_tokens,
+                cache_write_tokens=growth.cache_write_tokens,
+                output_tokens=growth.output_tokens,
+                total_tokens=growth.total_tokens,
+                cost_usd=cost_usd if priced else 0.0,
+            )
+        except Exception:
+            _logger.warning("usage_project_days write failed; continuing the turn", exc_info=True)
 
     @staticmethod
     def _record_session_presence(
@@ -262,6 +315,7 @@ class UsageProjectRollupStore:
         owner_id: str,
         project_id: str,
         day_utc: str,
+        bucket_kind: str,
         model: str,
         session_id: str,
     ) -> int:
@@ -270,10 +324,19 @@ class UsageProjectRollupStore:
             "owner_id": owner_id,
             "project_id": project_id,
             "day_utc": day_utc,
+            "bucket_kind": bucket_kind,
             "model": model,
             "session_id": session_id,
         }
-        key = ["workspace_id", "owner_id", "project_id", "day_utc", "model", "session_id"]
+        key = [
+            "workspace_id",
+            "owner_id",
+            "project_id",
+            "day_utc",
+            "bucket_kind",
+            "model",
+            "session_id",
+        ]
         dialect = session.get_bind().dialect.name
         if is_postgresql_family(dialect):
             pg_stmt = (
@@ -314,6 +377,7 @@ class UsageProjectRollupStore:
         total_tokens: int,
         cost_usd: float,
         session_delta: int,
+        project_session_delta: int,
         updated_at: int,
     ) -> None:
         values = {
@@ -329,6 +393,7 @@ class UsageProjectRollupStore:
             "total_tokens": total_tokens,
             "cost_usd": cost_usd,
             "sessions": session_delta,
+            "project_sessions": project_session_delta,
             "updated_at": updated_at,
         }
         key = ["workspace_id", "owner_id", "project_id", "day_utc", "model"]
@@ -346,6 +411,7 @@ class UsageProjectRollupStore:
                 total_tokens=SqlUsageProjectDay.total_tokens + proposed.total_tokens,
                 cost_usd=SqlUsageProjectDay.cost_usd + proposed.cost_usd,
                 sessions=SqlUsageProjectDay.sessions + proposed.sessions,
+                project_sessions=SqlUsageProjectDay.project_sessions + proposed.project_sessions,
                 updated_at=updated_at,
             )
         elif dialect == "sqlite":
@@ -363,6 +429,9 @@ class UsageProjectRollupStore:
                     "total_tokens": SqlUsageProjectDay.total_tokens + proposed.total_tokens,
                     "cost_usd": SqlUsageProjectDay.cost_usd + proposed.cost_usd,
                     "sessions": SqlUsageProjectDay.sessions + proposed.sessions,
+                    "project_sessions": (
+                        SqlUsageProjectDay.project_sessions + proposed.project_sessions
+                    ),
                     "updated_at": updated_at,
                 },
             )
@@ -381,6 +450,9 @@ class UsageProjectRollupStore:
                     "total_tokens": SqlUsageProjectDay.total_tokens + proposed.total_tokens,
                     "cost_usd": SqlUsageProjectDay.cost_usd + proposed.cost_usd,
                     "sessions": SqlUsageProjectDay.sessions + proposed.sessions,
+                    "project_sessions": (
+                        SqlUsageProjectDay.project_sessions + proposed.project_sessions
+                    ),
                     "updated_at": updated_at,
                 },
             )
@@ -389,6 +461,64 @@ class UsageProjectRollupStore:
         session.execute(stmt)
 
     # -- reads ----------------------------------------------------------
+
+    @staticmethod
+    def _build_list_days_stmt(
+        dialect: str,
+        *,
+        workspace_id: int,
+        owner: str,
+        project_id: str | None = None,
+        from_day: str | None = None,
+        to_day: str | None = None,
+        limit: int = _DEFAULT_LIMIT,
+        after: tuple[str, str, str] | None = None,
+    ) -> Select[tuple[SqlUsageProjectDay]]:
+        clamped_limit = max(1, min(int(limit), _MAX_LIMIT))
+        stmt = select(SqlUsageProjectDay).where(
+            SqlUsageProjectDay.workspace_id == workspace_id,
+            SqlUsageProjectDay.owner_id == owner,
+        )
+        if project_id is not None:
+            stmt = stmt.where(SqlUsageProjectDay.project_id == project_id)
+        if from_day is not None:
+            stmt = stmt.where(SqlUsageProjectDay.day_utc >= from_day)
+        if to_day is not None:
+            stmt = stmt.where(SqlUsageProjectDay.day_utc <= to_day)
+
+        if project_id is not None:
+            if after is not None:
+                stmt = stmt.where(
+                    keyset_after(
+                        dialect,
+                        (SqlUsageProjectDay.day_utc, SqlUsageProjectDay.model),
+                        (after[0], after[2]),
+                    )
+                )
+            stmt = stmt.order_by(
+                SqlUsageProjectDay.project_id.asc(),
+                SqlUsageProjectDay.day_utc.asc(),
+                SqlUsageProjectDay.model.asc(),
+            )
+        else:
+            if after is not None:
+                stmt = stmt.where(
+                    keyset_after(
+                        dialect,
+                        (
+                            SqlUsageProjectDay.day_utc,
+                            SqlUsageProjectDay.project_id,
+                            SqlUsageProjectDay.model,
+                        ),
+                        after,
+                    )
+                )
+            stmt = stmt.order_by(
+                SqlUsageProjectDay.day_utc.asc(),
+                SqlUsageProjectDay.project_id.asc(),
+                SqlUsageProjectDay.model.asc(),
+            )
+        return stmt.limit(clamped_limit + 1)
 
     def list_days(
         self,
@@ -419,51 +549,17 @@ class UsageProjectRollupStore:
 
         with self._read_session()("list_usage_project_days") as session:
             dialect = session.get_bind().dialect.name
-            stmt = select(SqlUsageProjectDay).where(
-                SqlUsageProjectDay.workspace_id == workspace_id,
-                SqlUsageProjectDay.owner_id == owner,
+            stmt = self._build_list_days_stmt(
+                dialect,
+                workspace_id=workspace_id,
+                owner=owner,
+                project_id=project_id,
+                from_day=from_day,
+                to_day=to_day,
+                limit=clamped_limit,
+                after=after,
             )
-            if project_id is not None:
-                stmt = stmt.where(SqlUsageProjectDay.project_id == project_id)
-            if from_day is not None:
-                stmt = stmt.where(SqlUsageProjectDay.day_utc >= from_day)
-            if to_day is not None:
-                stmt = stmt.where(SqlUsageProjectDay.day_utc <= to_day)
-
-            if project_id is not None:
-                if after is not None:
-                    stmt = stmt.where(
-                        keyset_after(
-                            dialect,
-                            (SqlUsageProjectDay.day_utc, SqlUsageProjectDay.model),
-                            (after[0], after[2]),
-                        )
-                    )
-                stmt = stmt.order_by(
-                    SqlUsageProjectDay.project_id.asc(),
-                    SqlUsageProjectDay.day_utc.asc(),
-                    SqlUsageProjectDay.model.asc(),
-                )
-            else:
-                if after is not None:
-                    stmt = stmt.where(
-                        keyset_after(
-                            dialect,
-                            (
-                                SqlUsageProjectDay.day_utc,
-                                SqlUsageProjectDay.project_id,
-                                SqlUsageProjectDay.model,
-                            ),
-                            after,
-                        )
-                    )
-                stmt = stmt.order_by(
-                    SqlUsageProjectDay.day_utc.asc(),
-                    SqlUsageProjectDay.project_id.asc(),
-                    SqlUsageProjectDay.model.asc(),
-                )
-
-            rows = list(session.scalars(stmt.limit(clamped_limit + 1)))
+            rows = list(session.scalars(stmt))
 
         has_more = len(rows) > clamped_limit
         if has_more:
@@ -499,7 +595,7 @@ class UsageProjectRollupStore:
             entry.cache_write_tokens += row.cache_write_tokens
             entry.output_tokens += row.output_tokens
             entry.total_tokens += row.total_tokens
-            entry.sessions += row.sessions
+            entry.session_days += row.project_sessions
             if row.day_utc < entry.first_day:
                 entry.first_day = row.day_utc
             if row.day_utc > entry.last_day:
@@ -515,7 +611,7 @@ class UsageProjectRollupStore:
             m_entry.cache_write_tokens += row.cache_write_tokens
             m_entry.output_tokens += row.output_tokens
             m_entry.total_tokens += row.total_tokens
-            m_entry.sessions += row.sessions
+            m_entry.session_days += row.sessions
 
         summaries = [
             ProjectUsageSummary(
@@ -526,7 +622,7 @@ class UsageProjectRollupStore:
                 cache_write_tokens=data.cache_write_tokens,
                 output_tokens=data.output_tokens,
                 total_tokens=data.total_tokens,
-                sessions=data.sessions,
+                session_days=data.session_days,
                 first_day=data.first_day,
                 last_day=data.last_day,
                 models={
@@ -537,7 +633,7 @@ class UsageProjectRollupStore:
                         cache_write_tokens=model_data.cache_write_tokens,
                         output_tokens=model_data.output_tokens,
                         total_tokens=model_data.total_tokens,
-                        sessions=model_data.sessions,
+                        session_days=model_data.session_days,
                     )
                     for model_name, model_data in sorted(data.models.items())
                 },
@@ -566,102 +662,9 @@ class UsageProjectRollupStore:
         )
 
 
-class UsageProjectRollupRecorder:
-    """Seam-side writer wired once by ``create_app``."""
-
-    def __init__(self, store: UsageProjectRollupStore, *, enabled: bool = True) -> None:
-        self._store = store
-        self._enabled = enabled
-
-    @property
-    def store(self) -> UsageProjectRollupStore:
-        return self._store
-
-    @property
-    def enabled(self) -> bool:
-        return self._enabled
-
-    def add_growth(
-        self,
-        *,
-        owner: str,
-        project_id: str,
-        model: str,
-        session_id: str,
-        growth: TokenGrowth,
-        cost_usd: float,
-        priced: bool,
-        day_utc: str | None = None,
-    ) -> None:
-        """Record one turn's growth at the current UTC day, swallowing store failures."""
-        if not self._enabled:
-            return
-        try:
-            self._store.add_turn(
-                owner,
-                project_id,
-                day_utc if day_utc is not None else _utc_day(now_epoch()),
-                model or "",
-                session_id,
-                input_tokens=growth.input_tokens,
-                cached_tokens=growth.cached_tokens,
-                cache_write_tokens=growth.cache_write_tokens,
-                output_tokens=growth.output_tokens,
-                total_tokens=growth.total_tokens,
-                cost_usd=cost_usd if priced else 0.0,
-            )
-        except Exception:
-            _logger.warning("usage_project_days write failed; continuing the turn", exc_info=True)
-
-
-_recorder: UsageProjectRollupRecorder | None = None
-
-
-def configure_usage_project_rollup(recorder: UsageProjectRollupRecorder | None) -> None:
-    """Install the process-wide project rollup recorder."""
-    global _recorder
-    _recorder = recorder
-
-
-def usage_project_rollup_recorder() -> UsageProjectRollupRecorder | None:
-    """Return the configured project rollup recorder, or ``None``."""
-    return _recorder
-
-
-def record_project_turn_usage(
-    *,
-    owner: str | None,
-    project_id: str,
-    model: str,
-    session_id: str,
-    growth: TokenGrowth,
-    cost_usd: float,
-    priced: bool,
-    day_utc: str | None = None,
-) -> None:
-    """Record a turn's project usage through the configured recorder, if any."""
-    recorder = _recorder
-    if recorder is None or not owner:
-        return
-    recorder.add_growth(
-        owner=owner,
-        project_id=project_id,
-        model=model,
-        session_id=session_id,
-        growth=growth,
-        cost_usd=cost_usd,
-        priced=priced,
-        day_utc=day_utc,
-    )
-
-
 __all__ = [
     "ProjectDayUsageRow",
     "ProjectModelUsage",
     "ProjectUsageSummary",
-    "UsageProjectRollupRecorder",
     "UsageProjectRollupStore",
-    "configure_usage_project_rollup",
-    "record_project_turn_usage",
-    "usage_project_rollup_recorder",
 ]
