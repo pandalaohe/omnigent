@@ -377,7 +377,12 @@ Content hashes use SHA-256 of RFC 8785 JCS UTF-8 bytes, implemented with `rfc878
 shape is `{group,tasks,removedUids}`. `group` is the exact begin Group excluding `entries`, with
 its entire `sourceDisplay.snapshot` removed. `tasks` contains every resulting stored raw task
 body (gone tasks included), sorted by uid; append-only `omnigent.ai:history` is included when
-nonempty, sorted by event id within task uid. `removedUids` is the sorted resulting tombstone
+nonempty, sorted by event id within task uid. When a task supplies more than 200
+`omnigent.ai:workedBy` spans, the server indexes every span in the reverse session index and
+stores a compacted `omnigent.ai:workedBy` array in chronological order (all open spans plus
+earliest 10 closed spans and latest closed spans within the 200-span cap, with the folded closed
+span count added to `omnigent.ai:workedByCompacted`, capped at `9007199254740991`); snapshot
+`contentHash` hashes that resulting stored body. `removedUids` is the sorted resulting tombstone
 set. Server-added observation fields are excluded. Unknown raw JSCalendar fields are retained.
 Object keys use JCS UTF-16 order; array order stays as supplied except these specified sorts.
 See the executable [golden vectors](schemas/task-board-snapshot-vectors.json) for all three

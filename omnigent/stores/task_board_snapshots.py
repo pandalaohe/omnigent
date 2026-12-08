@@ -14,14 +14,17 @@ from sqlalchemy.orm import Session
 from omnigent.db.db_models import (
     SqlTaskBoardHistory,
     SqlTaskBoardItem,
+    SqlTaskBoardSessionTask,
     SqlTaskBoardSource,
     current_workspace_id,
 )
 from omnigent.server.task_board.models import (
+    MAX_WORKED_BY_SPANS,
     OPEN_PROGRESS,
     Report,
     ReportError,
     WriteOutcome,
+    extract_worked_by_sessions,
     normalize_task_body,
     task_progress,
     utc_sort_key,
@@ -324,6 +327,51 @@ def apply_snapshot(
     return outcome
 
 
+def same_version_sessions_match(
+    session: Session,
+    owner: str,
+    source_id: str,
+    uid: str,
+    task: dict[str, Any],
+) -> bool:
+    """Verify folded workedBy spans match stored session links on equal-version replays."""
+    raw_spans = task.get("omnigent.ai:workedBy")
+    if not isinstance(raw_spans, list) or len(raw_spans) <= MAX_WORKED_BY_SPANS:
+        return True
+    incoming = extract_worked_by_sessions(raw_spans)
+    raw_compacted = task.get("omnigent.ai:workedByCompacted")
+    preserve_existing = type(raw_compacted) is int and raw_compacted > 0
+    stored: dict[str, tuple[float, float]] = {}
+    if preserve_existing:
+        incoming_sids = list(incoming)
+        for offset in range(0, len(incoming_sids), 500):
+            sid_chunk = incoming_sids[offset : offset + 500]
+            for st_row in session.scalars(
+                select(SqlTaskBoardSessionTask).where(
+                    SqlTaskBoardSessionTask.workspace_id == current_workspace_id(),
+                    SqlTaskBoardSessionTask.owner_id == owner,
+                    SqlTaskBoardSessionTask.source_id == source_id,
+                    SqlTaskBoardSessionTask.uid == uid,
+                    SqlTaskBoardSessionTask.session_id.in_(sid_chunk),
+                )
+            ):
+                stored[st_row.session_id] = (float(st_row.first_at), float(st_row.last_at))
+        return all(
+            sid in stored and stored[sid][0] <= fa and stored[sid][1] >= la
+            for sid, (fa, la) in incoming.items()
+        )
+    for st_row in session.scalars(
+        select(SqlTaskBoardSessionTask).where(
+            SqlTaskBoardSessionTask.workspace_id == current_workspace_id(),
+            SqlTaskBoardSessionTask.owner_id == owner,
+            SqlTaskBoardSessionTask.source_id == source_id,
+            SqlTaskBoardSessionTask.uid == uid,
+        )
+    ):
+        stored[st_row.session_id] = (float(st_row.first_at), float(st_row.last_at))
+    return stored == incoming
+
+
 def _append(
     session: Session,
     source: SqlTaskBoardSource,
@@ -360,7 +408,15 @@ def _append(
         incoming = (utc_sort_key(task["updated"]), task.get("sequence", 0))
         stored = (utc_sort_key(row.body["updated"]), row.sequence)
         body = normalize_task_body(task)
-        if incoming < stored or (incoming == stored and body != row.body):
+        if incoming < stored or (
+            incoming == stored
+            and (
+                body != row.body
+                or not same_version_sessions_match(
+                    session, source.owner_id, source.source_id, task["uid"], task
+                )
+            )
+        ):
             conflict("held_chunk", f"entries.{task['uid']}")
     if any(uid not in rows for uid in removals):
         conflict("snapshot_conflict", "snapshot.removedUids")

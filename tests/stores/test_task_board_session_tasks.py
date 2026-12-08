@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -28,12 +29,13 @@ from omnigent.server.task_board.models import (
     ReportError,
     TaskBoardLimits,
     compact_worked_by,
+    normalize_task_body,
     normalize_worked_by_session,
     parse_report,
     utc_text,
     utc_timestamp,
 )
-from omnigent.stores.task_board_snapshots import SnapshotOutcome
+from omnigent.stores.task_board_snapshots import SnapshotOutcome, digest
 from omnigent.stores.task_board_store import SessionTaskQuery, TaskBoardStore
 
 STAMP = "2026-12-08T06:30:00Z"
@@ -144,7 +146,9 @@ def test_normalize_worked_by_session_handles_prefix_uuid_and_plain() -> None:
     assert normalize_worked_by_session(f"session:{dashed}") == raw_hex
     assert normalize_worked_by_session(f"conv_{raw_hex}") == raw_hex
     assert normalize_worked_by_session("session:worker-1") == "worker-1"
+    assert normalize_worked_by_session("session:session:worker-1") == "worker-1"
     assert normalize_worked_by_session("worker-1") == "worker-1"
+    assert normalize_worked_by_session("bad\x00sid") == ""
     assert normalize_worked_by_session("session:") == ""
     assert normalize_worked_by_session("   ") == ""
 
@@ -374,7 +378,7 @@ def test_worked_by_compaction_over_200_spans_reported_and_native(
     }
     assert {"nat-000", "nat-010", "nat-200", "nat-201"} <= native_rows
 
-    # Reverse-ordered spans still keep true earliest 10 and true latest 190 (drop middle).
+    # Reverse-ordered spans keep true earliest 10 and true latest 190 in chronological order.
     reversed_spans = [
         {
             "session": f"rev-{i:03d}",
@@ -384,28 +388,168 @@ def test_worked_by_compaction_over_200_spans_reported_and_native(
         for i in range(201, 0, -1)
     ]
     rev_kept, rev_folded = compact_worked_by(reversed_spans)
-    rev_sessions = {s["session"] for s in rev_kept}
+    rev_sessions = [s["session"] for s in rev_kept]
     assert len(rev_kept) == MAX_WORKED_BY_SPANS and rev_folded == 1
-    assert "rev-001" in rev_sessions and "rev-010" in rev_sessions
-    assert "rev-191" in rev_sessions and "rev-201" in rev_sessions
+    assert rev_sessions[:10] == [f"rev-{i:03d}" for i in range(1, 11)]
+    assert rev_sessions[-1] == "rev-201"
+    assert "rev-191" in rev_sessions
     assert "rev-011" not in rev_sessions
 
-    # >190 open spans preserves all open spans up to MAX_WORKED_BY_SPANS.
-    many_open = [
-        {
-            "session": f"mo-{i:03d}",
-            "from": utc_text((base + timedelta(minutes=i)).timestamp()),
-            **(
-                {"to": utc_text((base + timedelta(minutes=i, seconds=10)).timestamp())}
-                if i < 15
-                else {}
-            ),
-        }
-        for i in range(210)
+    # Open spans are never folded even when >MAX_WORKED_BY_SPANS open sessions exist.
+    open_201 = [
+        {"session": f"op-{i:03d}", "from": utc_text((base + timedelta(minutes=i)).timestamp())}
+        for i in range(201)
     ]
-    mo_kept, mo_folded = compact_worked_by(many_open)
-    assert len(mo_kept) == MAX_WORKED_BY_SPANS and mo_folded == 10
-    assert {f"mo-{i:03d}" for i in range(15, 210)} <= {s["session"] for s in mo_kept}
+    op_kept, op_folded = compact_worked_by(open_201)
+    assert len(op_kept) == 201 and op_folded == 0
+
+    # Native task with 201 open spans keeps all 201 open spans so archiving closes the 201st.
+    nat_open = store.native_create(owner, "session:nop-000", {"title": "Native 201 open"})
+    nop_uid = nat_open["uid"]
+    nop_spans = [
+        {"session": f"nop-{i:03d}", "from": utc_text((base + timedelta(minutes=i)).timestamp())}
+        for i in range(200)
+    ]
+    with sa.orm.Session(get_or_create_engine(db_uri)) as db_sess, db_sess.begin():
+        nrow2 = db_sess.get(SqlTaskBoardItem, (0, owner, "native", nop_uid))
+        assert nrow2 is not None
+        nrow2.body = {**nrow2.body, "omnigent.ai:workedBy": nop_spans}
+        for i in range(1, 200):
+            ts = (base + timedelta(minutes=i)).timestamp()
+            db_sess.add(
+                SqlTaskBoardSessionTask(
+                    workspace_id=0,
+                    owner_id=owner,
+                    session_id=f"nop-{i:03d}",
+                    source_id="native",
+                    uid=nop_uid,
+                    first_at=ts,
+                    last_at=ts,
+                )
+            )
+    after_201_open = store.native_comment(owner, "session:nop-200", nop_uid, "201st open")
+    assert len(after_201_open["omnigent.ai:workedBy"]) == 201
+    assert "omnigent.ai:workedByCompacted" not in after_201_open
+    assert store.close_worked_by(owner, {"nop-010"}, (NOW + timedelta(hours=4)).timestamp()) == 1
+
+    # Same-version 201-span replay is unchanged; changing only the folded span is held.
+    v1_spans = [
+        {
+            "session": f"fold-orig-{i:03d}",
+            "from": utc_text((base + timedelta(minutes=i)).timestamp()),
+            "to": utc_text((base + timedelta(minutes=i, seconds=10)).timestamp()),
+        }
+        for i in range(201)
+    ]
+    t_fold = _task(
+        "fold-conflict", updated="2026-12-08T10:10:00Z", **{"omnigent.ai:workedBy": v1_spans}
+    )
+    assert store.write(owner, "compact-feed", _parse(t_fold), NOW).applied == 1
+    assert store.write(owner, "compact-feed", _parse(t_fold), NOW).unchanged == 1
+    v1_mutated = [dict(s) for s in v1_spans]
+    v1_mutated[10]["session"] = "fold-replaced-010"
+    t_fold_mut = _task(
+        "fold-conflict", updated="2026-12-08T10:10:00Z", **{"omnigent.ai:workedBy": v1_mutated}
+    )
+    out_mut = store.write(owner, "compact-feed", _parse(t_fold_mut), NOW)
+    assert out_mut.unchanged == 0 and len(out_mut.held) == 1
+
+    # Snapshot begin -> append -> publish with 201 spans succeeds using stored normalized hash.
+    snap_meta = {
+        "@type": "Group",
+        "uid": "snap-201-feed",
+        "updated": "2026-12-08T10:20:00Z",
+        "omnigent.ai:sourceDisplay": {
+            "version": 1,
+            "asOf": "2026-12-08T10:20:00Z",
+            "timeZone": "UTC",
+        },
+    }
+    snap_task = _task(
+        "snap-201-task",
+        updated="2026-12-08T10:20:00Z",
+        **{"omnigent.ai:workedBy": v1_spans},
+    )
+    snap_doc = {
+        "group": snap_meta,
+        "tasks": [normalize_task_body(snap_task)],
+        "removedUids": [],
+    }
+    snap_hdr = {
+        "id": "snap-201-id",
+        "baseId": None,
+        "chunkCount": 1,
+        "expectedTaskCount": 1,
+        "contentHash": digest(snap_doc),
+        "coverageFrom": "2026-11-01",
+        "coverageTo": "2026-12-09",
+    }
+    s_begin = store.write(
+        owner,
+        "snap-201-src",
+        _parse(
+            {
+                **snap_meta,
+                "entries": [],
+                "omnigent.ai:sourceDisplay": {
+                    **snap_meta["omnigent.ai:sourceDisplay"],
+                    "snapshot": {**snap_hdr, "operation": "begin"},
+                },
+            }
+        ),
+        NOW,
+    )
+    assert isinstance(s_begin, SnapshotOutcome)
+    s_gen = s_begin.snapshot["sourceGeneration"]
+    store.write(
+        owner,
+        "snap-201-src",
+        _parse(
+            {
+                **snap_meta,
+                "entries": [snap_task],
+                "omnigent.ai:sourceDisplay": {
+                    **snap_meta["omnigent.ai:sourceDisplay"],
+                    "snapshot": {
+                        **snap_hdr,
+                        "sourceGeneration": s_gen,
+                        "operation": "append",
+                        "chunkIndex": 0,
+                    },
+                },
+            }
+        ),
+        NOW,
+    )
+    s_pub = store.write(
+        owner,
+        "snap-201-src",
+        _parse(
+            {
+                **snap_meta,
+                "entries": [],
+                "omnigent.ai:sourceDisplay": {
+                    **snap_meta["omnigent.ai:sourceDisplay"],
+                    "snapshot": {**snap_hdr, "sourceGeneration": s_gen, "operation": "publish"},
+                },
+            }
+        ),
+        NOW,
+    )
+    assert isinstance(s_pub, SnapshotOutcome)
+    assert s_pub.snapshot["phase"] == "published"
+    mid_entries, _ = store.list_tasks_by_session(owner, SessionTaskQuery(session="fold-orig-010"))
+    assert any(e["omnigent.ai:source"] == "snap-201-src" for e in mid_entries)
+
+    # New report with NUL byte in workedBy.session is rejected (422).
+    with pytest.raises(ReportError):
+        _parse(
+            _task(
+                "nul-task",
+                updated="2026-12-08T10:25:00Z",
+                **{"omnigent.ai:workedBy": [{"session": "bad\x00sid", "from": STAMP}]},
+            )
+        )
 
     # workedByCompacted saturates at schema max instead of overflowing.
     cap_task = _task(
@@ -690,6 +834,37 @@ async def test_by_session_api_pagination_visibility_normalization_and_isolation(
     assert gone_resp.json()["entries"][0]["uid"] == "g-1"
     assert "omnigent.ai:gone" in gone_resp.json()["entries"][0]
 
+    # Double-prefixed session:session:worker normalizes identically in store and HTTP route.
+    store.write(
+        owner,
+        "feed-a",
+        _parse(
+            _task(
+                "dbl-pref",
+                updated="2026-12-08T09:40:00Z",
+                **{
+                    "omnigent.ai:workedBy": [
+                        {"session": "session:session:worker-dbl", "from": "2026-12-08T09:40:00Z"}
+                    ]
+                },
+            )
+        ),
+        NOW,
+    )
+    dbl_resp = await api_client.get(
+        "/v1/me/tasks/by-session",
+        params={"session": "session:session:worker-dbl"},
+    )
+    assert dbl_resp.status_code == 200
+    assert dbl_resp.json()["session"] == "worker-dbl"
+    assert [e["uid"] for e in dbl_resp.json()["entries"]] == ["dbl-pref"]
+    dbl_roundtrip = await api_client.get(
+        "/v1/me/tasks/by-session",
+        params={"session": dbl_resp.json()["session"]},
+    )
+    assert dbl_roundtrip.status_code == 200
+    assert [e["uid"] for e in dbl_roundtrip.json()["entries"]] == ["dbl-pref"]
+
     # Invalid / mismatched cursor and blank session fail with 422.
     bad_cursor = await api_client.get(
         "/v1/me/tasks/by-session",
@@ -932,6 +1107,105 @@ def test_session_tasks_cost_per_trigger_and_pg_explain(store: TaskBoardStore, db
                         assert touched <= max_rows, (
                             f"{label} {scan_type} touched {touched} rows (limit {max_rows})"
                         )
+
+        # MySQL 8.0 EXPLAIN ANALYZE on a deep page inside the 215-row tie must seek via index.
+        if engine.dialect.name == "mysql":
+            with engine.begin() as conn:
+                conn.exec_driver_sql("ANALYZE TABLE task_board_session_tasks, task_board_items")
+            _, cur_m = store.list_tasks_by_session(
+                owner, SessionTaskQuery(session=target_session, limit=5)
+            )
+            for _ in range(11):
+                assert cur_m is not None
+                _, cur_m = store.list_tasks_by_session(
+                    owner, SessionTaskQuery(session=target_session, limit=5, cursor=cur_m)
+                )
+            assert cur_m is not None
+            captured.clear()
+            store.list_tasks_by_session(
+                owner, SessionTaskQuery(session=target_session, limit=5, cursor=cur_m)
+            )
+            deep_sql, deep_params = next(
+                (stmt, params)
+                for stmt, params in captured
+                if stmt.lstrip().upper().startswith("SELECT")
+                and "FROM task_board_session_tasks" in stmt
+            )
+            with engine.begin() as conn:
+                plan_text = str(
+                    conn.exec_driver_sql(f"EXPLAIN ANALYZE {deep_sql}", deep_params).scalar_one()
+                )
+            assert "Table scan" not in plan_text, f"MySQL used table scan:\n{plan_text}"
+            assert "ix_task_board_session_tasks_session_last" in plan_text, plan_text
+            for line in plan_text.splitlines():
+                if "task_board_session_tasks" in line:
+                    m = re.search(r"actual time=[\d.]+\.\.[\d.]+\s+rows=(\d+)\s+loops=(\d+)", line)
+                    if m:
+                        touched = int(m.group(1)) * int(m.group(2))
+                        assert touched <= 20, (
+                            f"MySQL deep tie page walked {touched} rows:\n{plan_text}"
+                        )
+
+        # preserve_existing compacted update fetches only incoming session PKs, not 2,500 rows.
+        hist_uid = "preserve-history-task"
+        store.write(
+            owner,
+            "target-src",
+            _parse(
+                _task(
+                    hist_uid,
+                    updated="2026-12-08T06:00:00Z",
+                    **{
+                        "omnigent.ai:workedBy": [
+                            {"session": "hist-0000", "from": "2026-12-08T06:00:00Z"}
+                        ],
+                        "omnigent.ai:workedByCompacted": 2500,
+                    },
+                )
+            ),
+            NOW,
+        )
+        with sa.orm.Session(engine) as db_sess, db_sess.begin():
+            db_sess.bulk_insert_mappings(
+                SqlTaskBoardSessionTask,  # type: ignore[arg-type]
+                [
+                    {
+                        "workspace_id": 0,
+                        "owner_id": owner,
+                        "session_id": f"hist-{i:04d}",
+                        "source_id": "target-src",
+                        "uid": hist_uid,
+                        "first_at": NOW.timestamp(),
+                        "last_at": NOW.timestamp(),
+                    }
+                    for i in range(1, 2501)
+                ],
+            )
+        captured.clear()
+        store.write(
+            owner,
+            "target-src",
+            _parse(
+                _task(
+                    hist_uid,
+                    updated="2026-12-08T06:30:00Z",
+                    **{
+                        "omnigent.ai:workedBy": [
+                            {"session": "hist-new-1", "from": "2026-12-08T06:30:00Z"}
+                        ],
+                        "omnigent.ai:workedByCompacted": 2500,
+                    },
+                )
+            ),
+            NOW + timedelta(minutes=30),
+        )
+        st_selects = [
+            stmt
+            for stmt, _ in captured
+            if stmt.lstrip().upper().startswith("SELECT")
+            and "FROM task_board_session_tasks" in stmt
+        ]
+        assert st_selects and all("session_id IN" in stmt for stmt in st_selects), st_selects
     finally:
         event.remove(engine, "before_cursor_execute", _record)
 

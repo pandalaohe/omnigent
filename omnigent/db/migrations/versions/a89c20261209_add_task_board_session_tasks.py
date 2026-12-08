@@ -239,6 +239,11 @@ def _preflight_parent_downgrade() -> None:
 
 def upgrade() -> None:
     """Create task_board_session_tasks reverse index and backfill existing workedBy spans."""
+    if op.get_context().as_sql:
+        raise RuntimeError(
+            "Offline SQL upgrade of a89c20261209 is unsupported; run online so workedBy "
+            "backfill into task_board_session_tasks can execute."
+        )
     op.create_table(
         "task_board_session_tasks",
         sa.Column("workspace_id", sa.BigInteger(), nullable=False, server_default="0"),
@@ -263,8 +268,7 @@ def upgrade() -> None:
 
     flush_cockroachdb_schema_change()
 
-    if not op.get_context().as_sql:
-        _backfill_upgrade(op.get_bind())
+    _backfill_upgrade(op.get_bind())
 
 
 def downgrade() -> None:

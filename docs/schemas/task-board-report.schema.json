@@ -411,7 +411,7 @@
           "items": {
             "$ref": "#/$defs/WorkedBy"
           },
-          "description": "Omnigent-defined sessions that worked on this task. Server compacts stored arrays over 200 spans by keeping earliest and latest spans while indexing every span."
+          "description": "Omnigent-defined sessions that worked on this task. Server indexes every span and compacts stored arrays over 200 spans in chronological order by keeping all open spans plus earliest 10 and latest closed spans within the cap."
         },
         "omnigent.ai:workedByCompacted": {
           "type": "integer",

@@ -38,9 +38,11 @@ _MAX_UTC_TIMESTAMP = math.nextafter(
 
 
 def normalize_worked_by_session(raw: str) -> str:
-    """Normalize a workedBy session identifier for index storage and queries."""
+    """Normalize a workedBy session identifier idempotently for index storage and queries."""
+    if "\x00" in raw:
+        return ""
     value = raw.strip()
-    if value.startswith("session:"):
+    while value.startswith("session:"):
         value = value[8:].strip()
     if not value:
         return ""
@@ -96,7 +98,7 @@ def compact_worked_by(
     max_spans: int = MAX_WORKED_BY_SPANS,
     head_keep: int = WORKED_BY_HEAD_KEEP,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Keep earliest and latest work spans within cap, preserving open spans."""
+    """Fold excess closed spans in chronological order while never dropping open spans."""
     total = len(spans)
     safe_existing = min(max(0, existing_compacted), MAX_WORKED_BY_COMPACTED)
     if total <= max_spans:
@@ -104,24 +106,17 @@ def compact_worked_by(
     chrono = sorted(range(total), key=lambda i: _span_chrono_key(spans[i], i))
     open_chrono = [i for i in chrono if "to" not in spans[i]]
     closed_chrono = [i for i in chrono if "to" in spans[i]]
-    head_limit = min(head_keep, max_spans)
-    kept_indices: set[int] = set()
-    if len(open_chrono) >= max_spans:
-        kept_indices.update(open_chrono[:head_limit])
-        tail_need = max_spans - len(kept_indices)
-        if tail_need > 0:
-            kept_indices.update(open_chrono[-tail_need:])
-    else:
-        kept_indices.update(open_chrono)
-        for idx in chrono[:head_limit]:
-            if len(kept_indices) >= max_spans:
-                break
-            kept_indices.add(idx)
-        for idx in reversed(closed_chrono):
-            if len(kept_indices) >= max_spans:
-                break
-            kept_indices.add(idx)
-    compacted = [spans[i] for i in sorted(kept_indices)]
+    closed_budget = max(0, max_spans - len(open_chrono))
+    kept_indices: set[int] = set(open_chrono)
+    if len(closed_chrono) <= closed_budget:
+        kept_indices.update(closed_chrono)
+    elif closed_budget > 0:
+        head_limit = min(head_keep, closed_budget)
+        tail_limit = closed_budget - head_limit
+        kept_indices.update(closed_chrono[:head_limit])
+        if tail_limit > 0:
+            kept_indices.update(closed_chrono[-tail_limit:])
+    compacted = [spans[i] for i in chrono if i in kept_indices]
     folded = min(safe_existing + (total - len(compacted)), MAX_WORKED_BY_COMPACTED)
     return compacted, folded
 
@@ -316,6 +311,13 @@ class _WorkSpan(_Object):
     host: str | None = Field(default=None, max_length=128)
     start: UTCDateTime = Field(alias="from")
     end: UTCDateTime | None = Field(default=None, alias="to")
+
+    @field_validator("session")
+    @classmethod
+    def _reject_nul_session(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("Session identifier cannot contain NUL bytes")
+        return value
 
 
 class _SourceField(_Object):

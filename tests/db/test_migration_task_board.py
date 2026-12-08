@@ -880,6 +880,11 @@ def test_task_board_session_tasks_migration_upgrade_backfill_downgrade(db_uri: s
                                     "to": "2026-12-08T05:45:00Z",
                                 },
                                 {"session": "", "from": "2026-12-08T01:00:00Z"},
+                                *(
+                                    [{"session": "bad\x00nul", "from": "2026-12-08T01:00:00Z"}]
+                                    if engine.dialect.name != "cockroachdb"
+                                    else []
+                                ),
                                 {"session": "bad-time", "from": "invalid"},
                             ],
                         }
@@ -926,6 +931,11 @@ def test_task_board_session_tasks_migration_upgrade_backfill_downgrade(db_uri: s
                 for i in range(520)
             ]
             conn.execute(insert_item, batch_params)
+
+        # Offline SQL upgrade is refused before DDL because backfill requires an online connection.
+        config = _build_alembic_config(db_uri)
+        with pytest.raises(RuntimeError, match="Offline SQL upgrade"):
+            command.upgrade(config, f"{_SESSION_TASKS_PARENT}:{_SESSION_TASKS_REVISION}", sql=True)
 
         # Upgrade to a89c20261209 and verify table, indexes, and backfilled rows.
         _alembic_command(db_uri, engine, "upgrade", _SESSION_TASKS_REVISION)

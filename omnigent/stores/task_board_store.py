@@ -65,6 +65,7 @@ from omnigent.stores.task_board_snapshots import (
     guard_sources,
     is_counter_visible,
     is_shadow,
+    same_version_sessions_match,
     source_pin,
 )
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
@@ -766,7 +767,11 @@ class TaskBoardStore:
                     preserve_existing,
                 )
                 outcome.applied += 1
-            elif incoming_version == stored_version and body == item.body:
+            elif (
+                incoming_version == stored_version
+                and body == item.body
+                and same_version_sessions_match(session, owner, source_id, uid, task)
+            ):
                 outcome.unchanged += 1
             else:
                 outcome.held.append({"uid": uid, "reason": "older"})
@@ -841,9 +846,13 @@ class TaskBoardStore:
     ) -> None:
         ws = current_workspace_id()
         existing_by_uid: dict[str, dict[str, SqlTaskBoardSessionTask]] = {}
-        existing_check = [uid for uid in updates if uid in preexisting_uids]
-        for offset in range(0, len(existing_check), 500):
-            chunk = existing_check[offset : offset + 500]
+        full_replace_uids = [
+            uid
+            for uid, (_desired, preserve) in updates.items()
+            if not preserve and uid in preexisting_uids
+        ]
+        for offset in range(0, len(full_replace_uids), 500):
+            chunk = full_replace_uids[offset : offset + 500]
             for st_row in session.scalars(
                 select(SqlTaskBoardSessionTask).where(
                     *self._scope(SqlTaskBoardSessionTask, owner),
@@ -852,6 +861,22 @@ class TaskBoardStore:
                 )
             ):
                 existing_by_uid.setdefault(st_row.uid, {})[st_row.session_id] = st_row
+
+        for uid, (desired, preserve_existing) in updates.items():
+            if not preserve_existing or uid not in preexisting_uids or not desired:
+                continue
+            incoming_sids = list(desired)
+            for offset in range(0, len(incoming_sids), 500):
+                sid_chunk = incoming_sids[offset : offset + 500]
+                for st_row in session.scalars(
+                    select(SqlTaskBoardSessionTask).where(
+                        *self._scope(SqlTaskBoardSessionTask, owner),
+                        SqlTaskBoardSessionTask.source_id == source_id,
+                        SqlTaskBoardSessionTask.uid == uid,
+                        SqlTaskBoardSessionTask.session_id.in_(sid_chunk),
+                    )
+                ):
+                    existing_by_uid.setdefault(uid, {})[st_row.session_id] = st_row
 
         for uid, (desired, preserve_existing) in updates.items():
             current = existing_by_uid.get(uid, {})
@@ -1772,7 +1797,20 @@ class TaskBoardStore:
                 c_last = float(cursor["position"][0])
                 c_source = cursor["position"][1]
                 c_uid = cursor["position"][2]
-                statement = statement.where(tuple_(*keys) < (c_last, c_source, c_uid))
+                if session.get_bind().dialect.name == "mysql":
+                    statement = statement.with_hint(
+                        SqlTaskBoardSessionTask,
+                        "USE INDEX (ix_task_board_session_tasks_session_last)",
+                        "mysql",
+                    ).where(_keyset(keys, (c_last, c_source, c_uid), descending=True))
+                else:
+                    statement = statement.where(tuple_(*keys) < (c_last, c_source, c_uid))
+            elif session.get_bind().dialect.name == "mysql":
+                statement = statement.with_hint(
+                    SqlTaskBoardSessionTask,
+                    "USE INDEX (ix_task_board_session_tasks_session_last)",
+                    "mysql",
+                )
             rows = list(
                 session.execute(
                     statement.order_by(*(key.desc() for key in keys)).limit(norm_query.limit + 1)
