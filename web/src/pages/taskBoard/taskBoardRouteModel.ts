@@ -25,7 +25,8 @@ import {
 import type { SourceCache } from "./taskBoardSnapshotData";
 import { boardColors } from "./taskBoardVisual";
 
-export type RouteState = NonNullable<TaskDisplay["state"]>;
+/** Shelved is a lifecycle state set only by an explicit marker, never by a session ending. */
+export type RouteState = NonNullable<TaskDisplay["state"]> | "shelved";
 /** A card runs only while a session works on it: a running source session or an open work span. */
 export const routeLive = (task: BoardTask) =>
   !!task["omnigent.ai:sourceDisplay"]?.sessions?.some((session) => session.status === "running") ||
@@ -34,6 +35,7 @@ export function routeState(task: BoardTask): RouteState {
   const progress = taskProgress(task);
   if (progress === "completed" || progress === "cancelled") return "done";
   if (progress === "failed") return "failed";
+  if (task.keywords?.shelved) return "shelved";
   const supplied = task["omnigent.ai:sourceDisplay"]?.state;
   // A source may call a card running; without live work behind it the card is open and idle.
   if (supplied) return supplied === "running" && !routeLive(task) ? "held" : supplied;
@@ -66,6 +68,8 @@ export function routeActivityMoment(task: BoardTask): number | undefined {
     display?.lastActivity,
     task.progressUpdated,
     task["omnigent.ai:closedSeen"],
+    // Every linked session's work counts, not only one bound session.
+    ...(task["omnigent.ai:workedBy"] ?? []).map((span) => span.to ?? span.from),
   ].flatMap((value) => (value && Number.isFinite(Date.parse(value)) ? [Date.parse(value)] : []));
   if (supplied.length) return Math.max(...supplied);
   const fallback = task.updated ?? task.created;
@@ -84,6 +88,7 @@ export const routeStates = [
   "waiting",
   "failed",
   "running",
+  "idle",
   "blocked",
   "ready",
   "queued",
@@ -101,7 +106,8 @@ export const unassignedRouteValue = "-";
 
 export function boardRouteState(task: BoardTask): (typeof routeStates)[number] {
   const state = routeState(task);
-  return state === "user" ? "waiting" : state === "held" ? "shelved" : state;
+  // In progress with nobody working is still in progress: idle, never shelved.
+  return state === "user" ? "waiting" : state === "held" ? "idle" : state;
 }
 
 export function doneVisible(tasks: BoardTask[], now: number, doneDays: number, doneMin: number) {
@@ -1076,9 +1082,17 @@ export function placeMapLabels(
     node.hub
       ? 0
       : (node.tasks.length === 1
-          ? { running: 1, user: 2, failed: 3, ready: 4, held: 5, done: 5, queued: 6, blocked: 6 }[
-              routeState(node.tasks[0])
-            ]
+          ? {
+              running: 1,
+              user: 2,
+              failed: 3,
+              ready: 4,
+              held: 5,
+              done: 5,
+              queued: 6,
+              blocked: 6,
+              shelved: 7,
+            }[routeState(node.tasks[0])]
           : 7) + (node.tasks.length > 1 ? 1 : 0);
   [...labelled]
     .sort((a, b) => rank(a) - rank(b) || b.x - a.x)
