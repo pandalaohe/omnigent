@@ -245,6 +245,16 @@ def usage_evidence_body_limit(config: Mapping[str, Any]) -> int:
     return limit
 
 
+def usage_otlp_body_limit(config: Mapping[str, Any]) -> int:
+    """The OTLP door's byte cap, read once at startup; an unusable value keeps 4 MiB."""
+    default = 4 * 1024 * 1024
+    raw: Any = config
+    for name in ("usage", "ingest", "max_body_bytes"):
+        raw = raw.get(name) if isinstance(raw, Mapping) else None
+    limit = raw.get("otlp", default) if isinstance(raw, Mapping) else default
+    return limit if type(limit) is int and limit > 0 else default
+
+
 def usage_import_body_limit(config: Mapping[str, Any]) -> int:
     """Validate the import door's byte cap at server startup."""
     raw: Any = config

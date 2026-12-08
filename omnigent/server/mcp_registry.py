@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import hashlib
 import logging
 import math
 import os
 import re
 import secrets
+import ssl
 import time
 from builtins import ExceptionGroup
 from collections.abc import Iterator
@@ -34,6 +36,14 @@ from omnigent.stores.credential_store.secret_cipher import SecretTooLargeError, 
 from omnigent.stores.credential_store.sqlalchemy_store import CredentialStore
 
 _logger = logging.getLogger(__name__)
+
+
+@functools.cache
+def _tls_context(trust_env: bool) -> ssl.SSLContext:
+    """One verifying TLS context per env mode; building one parses the CA bundle."""
+    return httpx.create_ssl_context(trust_env=trust_env)
+
+
 _ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 _BEARER_VALUE = re.compile(r"[!-~]{16,}")
 _ENV_REQUEST = ContextVar("mcp_env_request", default=False)
@@ -442,6 +452,7 @@ class McpRegistry:
                         headers=headers,
                         follow_redirects=False,
                         timeout=service.timeout,
+                        verify=_tls_context(trust_env),
                         trust_env=trust_env,
                         **redirect_options,
                     ) as client,
