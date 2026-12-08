@@ -2199,7 +2199,8 @@
         "contentHash": {
           "pattern": "^[0-9a-f]{64}$",
           "title": "Contenthash",
-          "type": "string"
+          "type": "string",
+          "description": "SHA-256 hex digest of RFC 8785 JCS bytes of {group, tasks, removedUids} over the resulting stored task bodies (including workedBy compaction when > 200 spans are supplied)."
         },
         "coverageFrom": {
           "pattern": "^(?![\\s\\S]*[\\r\\n])(?!0000)(?:(?:\\d{4}-(?:(?:0[13578]|1[02])-(?:0[1-9]|[12]\\d|3[01])|(?:0[469]|11)-(?:0[1-9]|[12]\\d|30)|02-(?:0[1-9]|1\\d|2[0-8])))|(?:(?:\\d{2}(?:0[48]|[2468][048]|[13579][26])|(?:0[48]|[2468][048]|[13579][26])00)-02-29))$",

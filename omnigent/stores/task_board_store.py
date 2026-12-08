@@ -42,6 +42,7 @@ from omnigent.server.task_board.models import (
     MAX_WORKED_BY_SPANS,
     NATIVE_SOURCE,
     OPEN_PROGRESS,
+    WORKED_BY_DIGEST_KEY,
     Report,
     ReportError,
     TaskBoardLimits,
@@ -65,7 +66,6 @@ from omnigent.stores.task_board_snapshots import (
     guard_sources,
     is_counter_visible,
     is_shadow,
-    same_version_sessions_match,
     source_pin,
 )
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
@@ -767,11 +767,7 @@ class TaskBoardStore:
                     preserve_existing,
                 )
                 outcome.applied += 1
-            elif (
-                incoming_version == stored_version
-                and body == item.body
-                and same_version_sessions_match(session, owner, source_id, uid, task)
-            ):
+            elif incoming_version == stored_version and body == item.body:
                 outcome.unchanged += 1
             else:
                 outcome.held.append({"uid": uid, "reason": "older"})
@@ -862,21 +858,25 @@ class TaskBoardStore:
             ):
                 existing_by_uid.setdefault(st_row.uid, {})[st_row.session_id] = st_row
 
-        for uid, (desired, preserve_existing) in updates.items():
-            if not preserve_existing or uid not in preexisting_uids or not desired:
-                continue
-            incoming_sids = list(desired)
-            for offset in range(0, len(incoming_sids), 500):
-                sid_chunk = incoming_sids[offset : offset + 500]
-                for st_row in session.scalars(
-                    select(SqlTaskBoardSessionTask).where(
-                        *self._scope(SqlTaskBoardSessionTask, owner),
-                        SqlTaskBoardSessionTask.source_id == source_id,
-                        SqlTaskBoardSessionTask.uid == uid,
-                        SqlTaskBoardSessionTask.session_id.in_(sid_chunk),
-                    )
-                ):
-                    existing_by_uid.setdefault(uid, {})[st_row.session_id] = st_row
+        preserve_pairs = [
+            (sid, uid)
+            for uid, (desired, preserve_existing) in updates.items()
+            if preserve_existing and uid in preexisting_uids
+            for sid in desired
+        ]
+        for offset in range(0, len(preserve_pairs), 200):
+            pair_chunk = preserve_pairs[offset : offset + 200]
+            for st_row in session.scalars(
+                select(SqlTaskBoardSessionTask).where(
+                    *self._scope(SqlTaskBoardSessionTask, owner),
+                    SqlTaskBoardSessionTask.source_id == source_id,
+                    tuple_(
+                        SqlTaskBoardSessionTask.session_id,
+                        SqlTaskBoardSessionTask.uid,
+                    ).in_(pair_chunk),
+                )
+            ):
+                existing_by_uid.setdefault(st_row.uid, {})[st_row.session_id] = st_row
 
         for uid, (desired, preserve_existing) in updates.items():
             current = existing_by_uid.get(uid, {})
@@ -1174,13 +1174,24 @@ class TaskBoardStore:
                             utc_timestamp(span["from"]),
                             utc_timestamp(end_stamp),
                         )
-                row.sequence += 1
-                row.body = {
+                updated_body = {
                     **row.body,
-                    "omnigent.ai:workedBy": spans,
                     "updated": stamp,
-                    "sequence": row.sequence,
+                    "sequence": row.sequence + 1,
                 }
+                if len(spans) > MAX_WORKED_BY_SPANS:
+                    existing_compacted = updated_body.get("omnigent.ai:workedByCompacted")
+                    existing_count = (
+                        existing_compacted
+                        if type(existing_compacted) is int and existing_compacted > 0
+                        else 0
+                    )
+                    spans, folded = compact_worked_by(spans, existing_compacted=existing_count)
+                    if folded > 0:
+                        updated_body["omnigent.ai:workedByCompacted"] = folded
+                updated_body["omnigent.ai:workedBy"] = spans
+                row.sequence += 1
+                row.body = updated_body
                 row.changed_at = row.source_updated = now
                 history_count = len(
                     list(
@@ -1251,8 +1262,13 @@ class TaskBoardStore:
         ):
             if alias in changes:
                 changes[key] = changes.pop(alias)
+        if "\x00" in actor:
+            raise ReportError("bad_value", "actor", "Session identifier cannot contain NUL bytes")
         if changes.keys() - _NATIVE_FIELDS:
             raise ReportError("bad_value", "fields", "Unknown native task field")
+        new_owner_val = changes.get("omnigent.ai:owner")
+        if isinstance(new_owner_val, str) and "\x00" in new_owner_val:
+            raise ReportError("bad_value", "owner", "Session identifier cannot contain NUL bytes")
         if "progress" in changes and (
             not isinstance(changes["progress"], str) or changes["progress"] not in OPEN_PROGRESS
         ):
@@ -1302,6 +1318,7 @@ class TaskBoardStore:
                     )
                 now = max(now, row.changed_at + 0.000001)
                 body = dict(row.body)
+                body.pop(WORKED_BY_DIGEST_KEY, None)
                 body["sequence"] = row.sequence + 1
                 history_count = (
                     session.scalar(
@@ -2016,7 +2033,11 @@ class TaskBoardStore:
 
         result = []
         for row in rows:
-            item = {**row.body, "progress": row.progress, "omnigent.ai:source": row.source_id}
+            item = {
+                **{k: v for k, v in row.body.items() if k != WORKED_BY_DIGEST_KEY},
+                "progress": row.progress,
+                "omnigent.ai:source": row.source_id,
+            }
             if row.project_key:
                 item["omnigent.ai:project"] = row.project_key
             if (

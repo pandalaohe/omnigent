@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -12,6 +13,7 @@ from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import rfc8785
 from pydantic import (
     AfterValidator,
     BaseModel,
@@ -31,6 +33,7 @@ Progress = Literal["needs-action", "in-process", "completed", "failed", "cancell
 MAX_WORKED_BY_SPANS = 200
 WORKED_BY_HEAD_KEEP = 10
 MAX_WORKED_BY_COMPACTED = 9_007_199_254_740_991
+WORKED_BY_DIGEST_KEY = "omnigent.ai:workedByDigest"
 _MIN_UTC_TIMESTAMP = datetime(1, 1, 1, 0, 0, 0, tzinfo=UTC).timestamp()
 _MAX_UTC_TIMESTAMP = math.nextafter(
     datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=UTC).timestamp(), 0.0
@@ -132,6 +135,8 @@ def normalize_task_body(task: Mapping[str, Any]) -> dict[str, Any]:
         body["omnigent.ai:workedBy"] = compacted
         if folded > 0:
             body["omnigent.ai:workedByCompacted"] = folded
+        if len(compacted) < len(raw_spans):
+            body[WORKED_BY_DIGEST_KEY] = hashlib.sha256(rfc8785.dumps(raw_spans)).hexdigest()
     return body
 
 
@@ -311,13 +316,6 @@ class _WorkSpan(_Object):
     host: str | None = Field(default=None, max_length=128)
     start: UTCDateTime = Field(alias="from")
     end: UTCDateTime | None = Field(default=None, alias="to")
-
-    @field_validator("session")
-    @classmethod
-    def _reject_nul_session(cls, value: str) -> str:
-        if "\x00" in value:
-            raise ValueError("Session identifier cannot contain NUL bytes")
-        return value
 
 
 class _SourceField(_Object):
@@ -544,11 +542,22 @@ def parse_report(body: bytes, content_type: str, limits: TaskBoardLimits) -> Rep
             "relatedSessions",
             "project",
             "sessionWork",
+            "workedByDigest",
         ):
             key = "omnigent.ai:" + read_only
             if key in task:
                 raise ReportError(
                     "bad_value", f"{prefix}." + key if prefix else key, "Read-only property"
+                )
+        for span_index, span in enumerate(task.get("omnigent.ai:workedBy", [])):
+            if "\x00" in span["session"]:
+                span_path = (
+                    f"{prefix}.omnigent.ai:workedBy[{span_index}].session"
+                    if prefix
+                    else f"omnigent.ai:workedBy[{span_index}].session"
+                )
+                raise ReportError(
+                    "bad_value", span_path, "Session identifier cannot contain NUL bytes"
                 )
         if task["uid"] in seen:
             raise ReportError("duplicate_uid", prefix + ".uid", "Duplicate task uid")

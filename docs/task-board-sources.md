@@ -100,7 +100,8 @@ Unknown standard JSCalendar properties (for example `recurrenceRules`, `location
 | `omnigent.ai:group` | **Omnigent-defined** | Optional object `{"id": string (<= 64), "name"?: string (<= 128)}`. Groups tasks into route/milestone cards on the **Routes** tab. |
 | `omnigent.ai:next` | **Omnigent-defined** | Optional string (`<= 500` chars). Short next-step note shown on the route card and detail drawer. |
 | `omnigent.ai:actions` | **Omnigent-defined** | Optional array (at most 8) of `{"kind": "new-session", "label": string (1..64), "project"?: string (<= 128), "prompt": string (<= 2000)}`. Buttons appear inside the task detail card. Selecting a task only opens its details. A button opens the new-session composer over the board, prefills the prompt and project, and never sends. Project resolves by Omnigent project ID first, then exact name; an unresolved project leaves no project preselected. Values round-trip unchanged. Unknown kinds and malformed entries are skipped when rendering; unsupported kinds and invalid values are rejected on write. With usable actions and no `alternate` link, the card omits the no-page message. |
-| `omnigent.ai:workedBy` | **Omnigent-defined** | Optional array (`<= 200`) of `{"session": string (1..128), "agent"?: string (<= 64), "host"?: string (<= 128), "from": UTCDateTime, "to"?: UTCDateTime}`. Links the task to Omnigent sessions so session cards, waiting prompts, and cost rollups join across both views. |
+| `omnigent.ai:workedBy` | **Omnigent-defined** | Optional array of `{"session": string (1..128, no NUL), "agent"?: string (<= 64), "host"?: string (<= 128), "from": UTCDateTime, "to"?: UTCDateTime}`. Every span is indexed in the reverse session index. When more than 200 spans are supplied, the server keeps all open spans (those without `to`, which are never folded even if > 200) and compacts closed spans in chronological order by `(from, to or from, input_index)` keeping the earliest 10 closed spans and the latest closed spans up to 200 total, adding the folded closed count to `omnigent.ai:workedByCompacted` (capped at `9007199254740991`). |
+| `omnigent.ai:workedByCompacted` | **Omnigent-defined** | Optional non-negative integer (`<= 9007199254740991`) recording how many middle closed `omnigent.ai:workedBy` spans were folded during compaction. |
 | `omnigent.ai:sourceFields` | **Omnigent-defined** | Optional map (`<= 32` entries) of field key (`1..64` chars) to `{"label": string (<= 64), "value": string (<= 2000)}` rendered in the task detail drawer. |
 | `omnigent.ai:history` | **Omnigent-defined** | Optional array (`<= 5,000` per task) of append-only events `{"id": string (1..128), "time": UTCDateTime, "kind": "created"\|"state"\|"waiting"\|"assignee"\|"parent"\|"relation"\|"field"\|"comment"\|"closed"\|"reopened"\|"commit"\|"other", "actor"?: string (<= 128), "label"?: string (<= 64), "field"?: string (<= 64), "from"?: string (<= 500), "to"?: string (<= 500), "note"?: string (<= 2000)}`. Deduplicated by `(source_id, uid, id)`. |
 
@@ -379,10 +380,12 @@ its entire `sourceDisplay.snapshot` removed. `tasks` contains every resulting st
 body (gone tasks included), sorted by uid; append-only `omnigent.ai:history` is included when
 nonempty, sorted by event id within task uid. When a task supplies more than 200
 `omnigent.ai:workedBy` spans, the server indexes every span in the reverse session index and
-stores a compacted `omnigent.ai:workedBy` array in chronological order (all open spans plus
-earliest 10 closed spans and latest closed spans within the 200-span cap, with the folded closed
-span count added to `omnigent.ai:workedByCompacted`, capped at `9007199254740991`); snapshot
-`contentHash` hashes that resulting stored body. `removedUids` is the sorted resulting tombstone
+stores a compacted `omnigent.ai:workedBy` array sorted chronologically by
+`(from, to or from, input_index)` (all open spans — never folded, even if more than 200 open
+spans exist — plus the earliest 10 closed spans and latest closed spans within the remaining
+`max(0, 200 - len(open))` closed budget, with the folded closed count added to
+`omnigent.ai:workedByCompacted`, capped at `9007199254740991`); snapshot `contentHash` hashes
+that resulting stored body (excluding any server-internal fields). `removedUids` is the sorted resulting tombstone
 set. Server-added observation fields are excluded. Unknown raw JSCalendar fields are retained.
 Object keys use JCS UTF-16 order; array order stays as supplied except these specified sorts.
 See the executable [golden vectors](schemas/task-board-snapshot-vectors.json) for all three

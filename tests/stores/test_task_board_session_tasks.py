@@ -26,10 +26,10 @@ from omnigent.server.routes.task_board import create_task_board_router
 from omnigent.server.task_board.models import (
     MAX_WORKED_BY_COMPACTED,
     MAX_WORKED_BY_SPANS,
+    WORKED_BY_DIGEST_KEY,
     ReportError,
     TaskBoardLimits,
     compact_worked_by,
-    normalize_task_body,
     normalize_worked_by_session,
     parse_report,
     utc_text,
@@ -431,8 +431,18 @@ def test_worked_by_compaction_over_200_spans_reported_and_native(
     assert len(after_201_open["omnigent.ai:workedBy"]) == 201
     assert "omnigent.ai:workedByCompacted" not in after_201_open
     assert store.close_worked_by(owner, {"nop-010"}, (NOW + timedelta(hours=4)).timestamp()) == 1
+    # Closing all remaining 200 open spans triggers compaction down to 200 + compacted=1.
+    rest_sids = {f"nop-{i:03d}" for i in range(201) if i != 10}
+    assert store.close_worked_by(owner, rest_sids, (NOW + timedelta(hours=5)).timestamp()) == 1
+    nop_after_all_closed = store.get_item(owner, "native", nop_uid)
+    assert nop_after_all_closed is not None
+    assert len(nop_after_all_closed["omnigent.ai:workedBy"]) == MAX_WORKED_BY_SPANS
+    assert nop_after_all_closed["omnigent.ai:workedByCompacted"] == 1
+    assert WORKED_BY_DIGEST_KEY not in nop_after_all_closed
+    assert any(sid == "nop-010" and u == nop_uid for (sid, _src, u) in _index_rows(db_uri, owner))
 
-    # Same-version 201-span replay is unchanged; changing only the folded span is held.
+    # Same-version 201-span replay is unchanged; changing only the folded span (even between two
+    # sessions that already have wider retained ranges) is held on both report and snapshot writes.
     v1_spans = [
         {
             "session": f"fold-orig-{i:03d}",
@@ -441,20 +451,36 @@ def test_worked_by_compaction_over_200_spans_reported_and_native(
         }
         for i in range(201)
     ]
+    v1_spans[0]["session"] = "shared-a"
+    v1_spans[0]["to"] = utc_text((base + timedelta(minutes=250)).timestamp())
+    v1_spans[1]["session"] = "shared-b"
+    v1_spans[1]["to"] = utc_text((base + timedelta(minutes=250)).timestamp())
+    v1_spans[10]["session"] = "shared-a"
     t_fold = _task(
         "fold-conflict", updated="2026-12-08T10:10:00Z", **{"omnigent.ai:workedBy": v1_spans}
     )
     assert store.write(owner, "compact-feed", _parse(t_fold), NOW).applied == 1
     assert store.write(owner, "compact-feed", _parse(t_fold), NOW).unchanged == 1
+    stored_fold = store.get_item(owner, "compact-feed", "fold-conflict")
+    assert stored_fold is not None and WORKED_BY_DIGEST_KEY not in stored_fold
     v1_mutated = [dict(s) for s in v1_spans]
-    v1_mutated[10]["session"] = "fold-replaced-010"
+    v1_mutated[10]["session"] = "shared-b"
     t_fold_mut = _task(
         "fold-conflict", updated="2026-12-08T10:10:00Z", **{"omnigent.ai:workedBy": v1_mutated}
     )
     out_mut = store.write(owner, "compact-feed", _parse(t_fold_mut), NOW)
     assert out_mut.unchanged == 0 and len(out_mut.held) == 1
 
-    # Snapshot begin -> append -> publish with 201 spans succeeds using stored normalized hash.
+    # Snapshot begin -> append -> publish with 201 spans computes hash independently
+    # using the documented sort keys (from, to or from, input_index).
+    snap_spans = [
+        {
+            "session": f"snap-s-{i:03d}",
+            "from": utc_text((base + timedelta(minutes=i)).timestamp()),
+            "to": utc_text((base + timedelta(minutes=i, seconds=10)).timestamp()),
+        }
+        for i in range(201)
+    ]
     snap_meta = {
         "@type": "Group",
         "uid": "snap-201-feed",
@@ -468,11 +494,16 @@ def test_worked_by_compaction_over_200_spans_reported_and_native(
     snap_task = _task(
         "snap-201-task",
         updated="2026-12-08T10:20:00Z",
-        **{"omnigent.ai:workedBy": v1_spans},
+        **{"omnigent.ai:workedBy": snap_spans},
     )
+    expected_stored_snap_task = {
+        **snap_task,
+        "omnigent.ai:workedBy": [*snap_spans[:10], *snap_spans[11:]],
+        "omnigent.ai:workedByCompacted": 1,
+    }
     snap_doc = {
         "group": snap_meta,
-        "tasks": [normalize_task_body(snap_task)],
+        "tasks": [expected_stored_snap_task],
         "removedUids": [],
     }
     snap_hdr = {
@@ -538,10 +569,11 @@ def test_worked_by_compaction_over_200_spans_reported_and_native(
     )
     assert isinstance(s_pub, SnapshotOutcome)
     assert s_pub.snapshot["phase"] == "published"
-    mid_entries, _ = store.list_tasks_by_session(owner, SessionTaskQuery(session="fold-orig-010"))
+    mid_entries, _ = store.list_tasks_by_session(owner, SessionTaskQuery(session="snap-s-010"))
     assert any(e["omnigent.ai:source"] == "snap-201-src" for e in mid_entries)
 
-    # New report with NUL byte in workedBy.session is rejected (422).
+    # New report or native actor with NUL byte is rejected (422), while an unrelated native edit
+    # on a legacy task carrying a preserved NUL span succeeds.
     with pytest.raises(ReportError):
         _parse(
             _task(
@@ -550,6 +582,21 @@ def test_worked_by_compaction_over_200_spans_reported_and_native(
                 **{"omnigent.ai:workedBy": [{"session": "bad\x00sid", "from": STAMP}]},
             )
         )
+    with pytest.raises(ReportError):
+        store.native_create(owner, "session:bad\x00actor", {"title": "Bad actor"})
+    leg_nat = store.native_create(owner, "user:owner", {"title": "Legacy NUL span"})
+    leg_uid = leg_nat["uid"]
+    eng = get_or_create_engine(db_uri)
+    if eng.dialect.name != "cockroachdb":
+        with sa.orm.Session(eng) as db_sess, db_sess.begin():
+            lrow = db_sess.get(SqlTaskBoardItem, (0, owner, "native", leg_uid))
+            assert lrow is not None
+            lrow.body = {
+                **lrow.body,
+                "omnigent.ai:workedBy": [{"session": "legacy\x00sid", "from": STAMP}],
+            }
+        commented = store.native_comment(owner, "user:owner", leg_uid, "Unrelated comment")
+        assert commented["uid"] == leg_uid
 
     # workedByCompacted saturates at schema max instead of overflowing.
     cap_task = _task(
@@ -1205,7 +1252,50 @@ def test_session_tasks_cost_per_trigger_and_pg_explain(store: TaskBoardStore, db
             if stmt.lstrip().upper().startswith("SELECT")
             and "FROM task_board_session_tasks" in stmt
         ]
-        assert st_selects and all("session_id IN" in stmt for stmt in st_selects), st_selects
+        assert len(st_selects) == 1 and "session_id" in st_selects[0], st_selects
+
+        # 500-task preserve_existing batch stays batched (<= 5 SELECTs, not 500).
+        batch_init = [
+            _task(
+                f"pb-{i:03d}",
+                updated="2026-12-08T06:00:00Z",
+                **{
+                    "omnigent.ai:workedBy": [
+                        {"session": f"pbs-{i:03d}", "from": "2026-12-08T06:00:00Z"}
+                    ],
+                    "omnigent.ai:workedByCompacted": 10,
+                },
+            )
+            for i in range(500)
+        ]
+        store.write(owner, "batch-preserve-src", _parse(_group(*batch_init)), NOW)
+        batch_upd = [
+            _task(
+                f"pb-{i:03d}",
+                updated="2026-12-08T06:30:00Z",
+                **{
+                    "omnigent.ai:workedBy": [
+                        {"session": f"pbs-next-{i:03d}", "from": "2026-12-08T06:30:00Z"}
+                    ],
+                    "omnigent.ai:workedByCompacted": 10,
+                },
+            )
+            for i in range(500)
+        ]
+        captured.clear()
+        store.write(
+            owner,
+            "batch-preserve-src",
+            _parse(_group(*batch_upd)),
+            NOW + timedelta(minutes=30),
+        )
+        batch_st_selects = [
+            stmt
+            for stmt, _ in captured
+            if stmt.lstrip().upper().startswith("SELECT")
+            and "FROM task_board_session_tasks" in stmt
+        ]
+        assert 1 <= len(batch_st_selects) <= 5, len(batch_st_selects)
     finally:
         event.remove(engine, "before_cursor_execute", _record)
 
