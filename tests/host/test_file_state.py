@@ -238,3 +238,10 @@ def test_host_serves_file_state_without_a_workspace(repo: Path) -> None:
         400,
         "invalid_path",
     )
+
+
+def test_large_present_file_is_not_read(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(file_state_module, "FILE_STATE_MAX_BYTES", 4)
+    monkeypatch.setattr(file_state_module.os, "open", lambda *_a, **_k: pytest.fail("read"))
+
+    assert file_state(str(repo / "notes" / "plan.md"), content=True)["truncated"] is True

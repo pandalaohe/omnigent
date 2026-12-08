@@ -9,6 +9,7 @@ in the background.
 from __future__ import annotations
 
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -118,7 +119,8 @@ def file_state(path: str, *, content: bool) -> dict[str, Any]:
         "bytes": info.st_size if kind == "file" else None,
     }
     if content and kind == "file":
-        result.update(_content(_read_capped(target)))
+        oversize = info.st_size > FILE_STATE_MAX_BYTES
+        result.update({"truncated": True} if oversize else _content(_read_capped(target)))
     return result
 
 
@@ -169,7 +171,16 @@ def _missing(target: Path, *, content: bool) -> dict[str, Any]:
         return {**gone, "reason": "no_repository"}
     name = relative.as_posix()
     # First-parent history: a side branch's deletion shows as the merge that brought it in.
-    log = git(root, "log", "-1", "--first-parent", "--format=%H%x1f%P%x1f%ct%x1f%s", "--", name)
+    log = git(
+        root,
+        "log",
+        "-1",
+        "--first-parent",
+        "--no-show-signature",
+        "--format=%H%x1f%P%x1f%ct%x1f%s",
+        "--",
+        name,
+    )
     if not log or not log.strip():
         return {**gone, "reason": "no_history"}
     commit, parents, committed_at, subject = (
@@ -222,16 +233,22 @@ class _Git:
             **{name: os.environ[name] for name in inherited if name in os.environ},
             **_FIXED,
         }
+        # Only absolute search entries, so "git" never resolves inside the looked-up folder.
+        search = os.pathsep.join(
+            entry for entry in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(entry)
+        )
+        self._environment["PATH"] = search
+        self._executable = shutil.which("git", path=search)
 
     def __call__(self, cwd: Path, *args: str, stdin: bytes | None = None) -> bytes | None:
         """Run one command; ``None`` when it fails or the deadline passes."""
         remaining = self._deadline - time.monotonic()
-        if remaining <= 0:
+        if remaining <= 0 or self._executable is None:
             return None
         configuration = [part for pair in _CONFIGURATION for part in ("-c", pair)]
         try:
             completed = subprocess.run(
-                ["git", *configuration, "--no-optional-locks", *args],
+                [self._executable, *configuration, "--no-optional-locks", *args],
                 cwd=cwd,
                 env=self._environment,
                 input=stdin,
