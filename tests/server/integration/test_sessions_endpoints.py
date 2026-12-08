@@ -19782,7 +19782,8 @@ async def test_patch_permission_mode_rejects_modes_the_cycle_cannot_reach(
     ``dontAsk`` is never in Claude's shift+tab cycle and
     ``bypassPermissions`` only joins it when the session launched into it, so
     a live switch toward either would wander through unrelated modes before
-    failing. Reject up front, before touching the runner.
+    failing. Reject up front, before touching the runner. A mode the agent's
+    permission settings don't list at all is rejected as invalid.
     """
     agent = await create_test_agent(client)
     session = await _create_session(
@@ -19800,7 +19801,10 @@ async def test_patch_permission_mode_rejects_modes_the_cycle_cannot_reach(
     )
 
     assert resp.status_code == 400, resp.text
-    assert "This permission setting applies at session start only." in resp.text
+    if bad_mode == "nonsense":
+        assert "permission_mode must be one of" in resp.text
+    else:
+        assert "This permission setting applies at session start only." in resp.text
 
 
 async def test_patch_permission_mode_rejects_non_claude_session(
