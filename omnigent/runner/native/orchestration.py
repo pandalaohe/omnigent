@@ -821,7 +821,8 @@ def _codex_backend_key_for_session(
     try:
         owner = read_bridge_resource_owner(bridge_dir)
     except (OSError, ValueError, RecursionError):
-        owner = None
+        # An unreadable owner cannot rule out a transfer; never resolve across sessions.
+        return session_id
     if owner is not None and owner != session_id:
         return session_id
     return next(
