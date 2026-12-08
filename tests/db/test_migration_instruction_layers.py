@@ -128,12 +128,32 @@ def test_upgrade_preserves_all_shared_history_and_dev_downgrade_keeps_it(db_uri:
                     run("downgrade", "a29c20261010")
             finally:
                 sa.event.remove(engine, "before_cursor_execute", interrupt_older_downgrade)
+            script = ScriptDirectory.from_config(config)
+            head = script.get_current_head()
+            assert head is not None
+            expected_heads = {head}
+            for rev in script.iterate_revisions(head, _MIGRATION):
+                expected_heads.discard(rev.revision)
+                downs = rev.down_revision
+                if isinstance(downs, str):
+                    expected_heads.add(downs)
+                elif downs:
+                    expected_heads.update(downs)
+            minimal_heads = set(expected_heads)
+            for branch in expected_heads:
+                ancestors = {rev.revision for rev in script.iterate_revisions(branch, "base")} - {
+                    branch
+                }
+                minimal_heads -= ancestors
             with engine.connect() as connection:
-                assert set(
-                    connection.execute(
-                        sa.text("SELECT version_num FROM alembic_version")
-                    ).scalars()
-                ) == {_MIGRATION, "47d3e8fc3e25"}
+                assert (
+                    set(
+                        connection.execute(
+                            sa.text("SELECT version_num FROM alembic_version")
+                        ).scalars()
+                    )
+                    == minimal_heads
+                )
             assert "scope" not in {
                 column["name"] for column in sa.inspect(engine).get_columns(_TABLE)
             }

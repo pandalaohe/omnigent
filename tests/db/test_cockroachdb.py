@@ -6,13 +6,13 @@ import os
 
 import pytest
 from alembic import command
+from alembic.script import ScriptDirectory
 from packaging.version import Version
 from sqlalchemy import Engine, inspect, text
 
 from omnigent.db.cockroachdb import (
     _CRDB_BOOTSTRAP_MARKER_TABLE,
     _CRDB_BOOTSTRAP_MARKER_TOKEN,
-    CRDB_BASELINE_REVISION,
     _crdb_revision_is_supported,
     _crdb_server_version,
     _prepare_crdb_schema_transaction,
@@ -86,6 +86,22 @@ def test_cockroachdb_search_indexes_exist(db_uri: str) -> None:
     assert "ix_conversation_items_search_text_trgm" not in found
 
 
+def _expected_heads_after_downgrade(script: ScriptDirectory, head: str, target: str) -> set[str]:
+    heads = {head}
+    for rev in script.iterate_revisions(head, target):
+        heads.discard(rev.revision)
+        downs = rev.down_revision
+        if isinstance(downs, str):
+            heads.add(downs)
+        elif downs:
+            heads.update(downs)
+    minimal = set(heads)
+    for branch in heads:
+        ancestors = {rev.revision for rev in script.iterate_revisions(branch, "base")} - {branch}
+        minimal -= ancestors
+    return minimal
+
+
 def test_cockroachdb_upgrades_from_supported_baseline(db_uri: str) -> None:
     engine = _crdb_engine(db_uri)
     version = _crdb_server_version(engine)
@@ -96,28 +112,38 @@ def test_cockroachdb_upgrades_from_supported_baseline(db_uri: str) -> None:
         pytest.skip("requires a migration after the CRDB baseline")
 
     config = _build_alembic_config(db_uri)
+    script = ScriptDirectory.from_config(config)
     try:
         with engine.connect() as connection:
             _prepare_crdb_schema_transaction(connection, version)
             config.attributes["connection"] = connection
-            command.downgrade(config, CRDB_BASELINE_REVISION)
+            command.downgrade(config, baseline)
             connection.commit()
 
         # Upstream's lineage stays at its own head, which the current head joins.
-        assert set(_get_current_db_heads(engine)) == {baseline, "47d3e8fc3e25"}
-    finally:
+        assert set(_get_current_db_heads(engine)) == _expected_heads_after_downgrade(
+            script, head, baseline
+        )
         _initialize_or_verify_schema(engine, db_uri)
+        assert _get_current_db_revision(engine) == head
 
-    assert _get_current_db_revision(engine) == head
-
-    with engine.connect() as connection:
-        _prepare_crdb_schema_transaction(connection, version)
-        config.attributes["connection"] = connection
-        command.downgrade(config, "086cb9e32408")
-        connection.commit()
-    assert _get_current_db_revision(engine) == ("086cb9e32408", "8e1a06fad781")
-    _initialize_or_verify_schema(engine, db_uri)
-    assert _get_current_db_revision(engine) == head
+        with engine.connect() as connection:
+            _prepare_crdb_schema_transaction(connection, version)
+            config.attributes["connection"] = connection
+            command.downgrade(config, "086cb9e32408")
+            connection.commit()
+        assert _get_current_db_revision(engine) == tuple(
+            sorted(_expected_heads_after_downgrade(script, head, "086cb9e32408"))
+        )
+        _initialize_or_verify_schema(engine, db_uri)
+        assert _get_current_db_revision(engine) == head
+    finally:
+        if _get_current_db_revision(engine) != head:
+            with engine.connect() as connection:
+                _prepare_crdb_schema_transaction(connection, version)
+                config.attributes["connection"] = connection
+                command.upgrade(config, "head")
+                connection.commit()
 
 
 def test_cockroachdb_resumes_empty_revision_and_repairs_indexes(db_uri: str) -> None:
