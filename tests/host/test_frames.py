@@ -4532,6 +4532,37 @@ def test_context_inventory_v2_budget_finds_an_escaped_evidence_key():
         decode_host_frame(inflated)
 
 
+def test_context_inventory_v2_budget_finds_an_escaped_kind():
+    text = _v2_result_wire().replace(
+        '"host.context_inventory_v2_result"', '"host.\\u0063ontext_inventory_v2_result"', 1
+    )
+    assert "context_inventory_v2" not in text
+    assert decode_host_frame(text).evidence is not None
+
+    marker = '"evidence": {'
+    inflated = text.replace(marker, marker + " " * (CONTEXT_INVENTORY_MAX_BYTES + 1), 1)
+    with pytest.raises(ValueError, match="wire byte budget"):
+        decode_host_frame(inflated)
+
+
+def test_frames_that_cannot_name_a_v2_kind_skip_the_lexical_scan(monkeypatch):
+    def scan_forbidden(_text):
+        pytest.fail("a frame without a v2 kind was scanned character by character")
+
+    monkeypatch.setattr("omnigent.host.frames._scan_context_inventory_v2_wire", scan_forbidden)
+    files = [{"path": f"src/été_{index}.py", "status": " M"} for index in range(500)]
+    text = encode_host_frame(
+        HostListWorktreesResultFrame(
+            request_id="r1",
+            status="ok",
+            worktrees=[{"path": "/opt/work/sample-app", "branch": "main", "files": files}],
+        )
+    )
+    decoded = decode_host_frame(text)
+    assert isinstance(decoded, HostListWorktreesResultFrame)
+    assert decoded.worktrees[0]["files"] == files
+
+
 def test_context_inventory_v2_budget_ignores_a_nested_lookalike_member():
     text = _v2_result_wire()
     full = text.replace(
