@@ -1633,6 +1633,7 @@ class TaskBoardStore:
         staging_sources: set[str] = set()
         found_qualified: set[tuple[str, str]] = set()
         bare_sources_by_uid: dict[str, set[str]] = {}
+        owner_sources: set[str] = {NATIVE_SOURCE}
         # Progress and close time of each found target, so a card can order its relations.
         target_states: dict[tuple[str, str], tuple[str, float | None]] = {}
         target_columns = (
@@ -1652,6 +1653,7 @@ class TaskBoardStore:
                     SqlTaskBoardSource.source_id != "",
                 )
             ):
+                owner_sources.add(source_id)
                 if shadow:
                     shadow_sources.add(source_id)
                 if phase == "staging":
@@ -1708,6 +1710,8 @@ class TaskBoardStore:
             for offset in range(0, len(literal_list), 500):
                 literal_stmt = select(*target_columns).where(
                     *self._scope(SqlTaskBoardItem, owner),
+                    # Naming the owner's few sources lets the primary key bound the read.
+                    SqlTaskBoardItem.source_id.in_(sorted(owner_sources)),
                     SqlTaskBoardItem.uid.in_(literal_list[offset : offset + 500]),
                 )
                 if staging_sources:
@@ -1913,6 +1917,15 @@ class TaskBoardStore:
                                 for source_id, uid in wanted
                             )
                         ),
+                        # A source mid-way through a staged snapshot has not published its rows.
+                        ~select(SqlTaskBoardSource.source_id)
+                        .where(
+                            SqlTaskBoardSource.workspace_id == SqlTaskBoardItem.workspace_id,
+                            SqlTaskBoardSource.owner_id == SqlTaskBoardItem.owner_id,
+                            SqlTaskBoardSource.source_id == SqlTaskBoardItem.source_id,
+                            SqlTaskBoardSource.snapshot_state["phase"].as_string() == "staging",
+                        )
+                        .exists(),
                     )
                 )
             )

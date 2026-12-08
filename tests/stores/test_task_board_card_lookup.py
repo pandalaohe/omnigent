@@ -154,9 +154,9 @@ async def test_lookup_route_bounds_and_scopes(
     assert stranger.json()["entries"] == []
 
 
-def _collect_plan_nodes(node: dict[str, Any], out: list[str]) -> None:
+def _collect_plan_nodes(node: dict[str, Any], out: list[dict[str, Any]]) -> None:
     if isinstance(node.get("Node Type"), str):
-        out.append(node["Node Type"])
+        out.append(node)
     for child in node.get("Plans", []):
         _collect_plan_nodes(child, out)
 
@@ -166,6 +166,7 @@ def test_card_reads_stay_flat_over_unrelated_rows(db_uri: str, store: TaskBoardS
     children = [f"child-{i:03d}" for i in range(352)]
     family = [
         _task("lead", progress="in-process", relatedTo=_children(*children)),
+        _task("mid", progress="in-process", relatedTo=_children(*children[:10])),
         *(
             _task(
                 uid,
@@ -215,16 +216,26 @@ def test_card_reads_stay_flat_over_unrelated_rows(db_uri: str, store: TaskBoardS
                 conn.exec_driver_sql("ANALYZE task_board_items")
             captured.clear()
             store.lookup_items(OWNER, shown)
-            sql, params = next(
+            store.get_item(OWNER, "feed", "mid")
+            item_selects = [
                 (stmt, params)
                 for stmt, params in captured
-                if stmt.lstrip().upper().startswith("SELECT") and "task_board_items" in stmt
-            )
+                if stmt.lstrip().upper().startswith("SELECT") and "FROM task_board_items" in stmt
+            ]
+            assert item_selects
             with engine.begin() as conn:
-                plan = conn.exec_driver_sql(f"EXPLAIN (FORMAT JSON) {sql}", params).scalar_one()
-            nodes: list[str] = []
-            _collect_plan_nodes(plan[0]["Plan"], nodes)
-            assert "Seq Scan" not in nodes, nodes
-            assert any("Index" in node for node in nodes), nodes
+                # A card with a handful of relations; the 352-row set above is too large a
+                # share of this small table for the planner to prefer an index.
+                conn.exec_driver_sql("SET LOCAL random_page_cost = 1.1")
+                for sql, params in item_selects:
+                    plan = conn.exec_driver_sql(
+                        f"EXPLAIN (FORMAT JSON) {sql}", params
+                    ).scalar_one()
+                    nodes: list[dict[str, Any]] = []
+                    _collect_plan_nodes(plan[0]["Plan"], nodes)
+                    types = [node["Node Type"] for node in nodes]
+                    assert "Seq Scan" not in types, (sql, types)
+                    conditions = " ".join(str(node.get("Index Cond", "")) for node in nodes)
+                    assert "uid" in conditions, (sql, types, conditions)
     finally:
         event.remove(engine, "before_cursor_execute", record)

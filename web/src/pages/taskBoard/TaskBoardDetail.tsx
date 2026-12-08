@@ -64,7 +64,7 @@ import {
   TaskStateBlock,
   type CardSession,
 } from "./TaskBoardCardBlocks";
-import { cardBadge, cardRelations } from "./taskBoardCardData";
+import { cardBadge, cardRelations, isLookupSummary } from "./taskBoardCardData";
 import "./taskBoardDetail.css";
 
 export const taskTitle = (task: BoardTask) => activityTaskName(task);
@@ -173,7 +173,22 @@ export function TaskBoardDetail({
     staleTime: 30_000,
     refetchInterval: cadence,
   });
-  const current = query.data ?? task;
+  // A summary from the relation lookup carries no full session rows; show it without them
+  // until the item read returns the task itself.
+  const current = useMemo(
+    () =>
+      query.data ??
+      (isLookupSummary(task)
+        ? {
+            ...task,
+            "omnigent.ai:sourceDisplay": task["omnigent.ai:sourceDisplay"] && {
+              ...task["omnigent.ai:sourceDisplay"],
+              sessions: [],
+            },
+          }
+        : task),
+    [query.data, task],
+  );
   const display = current["omnigent.ai:sourceDisplay"];
   const ids = [
     ...new Set([
@@ -469,7 +484,9 @@ export function TaskBoardDetail({
     return {
       id: session.id,
       title: session.title,
-      live: available && ["running", "waiting", "idle"].includes(observation.state),
+      // A native session must be reachable; a source-only session is as live as the source says.
+      live:
+        (native ? available : true) && ["running", "waiting", "idle"].includes(observation.state),
       from: work?.from ?? session.createdAt,
       to: work?.to,
       agent: activityAgentName(session.agentId),
@@ -503,7 +520,13 @@ export function TaskBoardDetail({
     <TaskSessionsBlock taskId={id} sessions={cardSessions} onSelect={onSelect} />
   );
   const relationsBlock = (
-    <TaskRelationsBlock task={current} board={tasks} base={relationSides} onSelect={onSelect} />
+    <TaskRelationsBlock
+      task={current}
+      board={tasks}
+      base={relationSides}
+      ready={!!query.data || !query.isFetching}
+      onSelect={onSelect}
+    />
   );
   const checklistBlock = current["omnigent.ai:source"] !== "native" && (
     <TaskChecklistBlock task={current} />

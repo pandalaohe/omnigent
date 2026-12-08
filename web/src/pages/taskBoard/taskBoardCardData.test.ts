@@ -158,6 +158,39 @@ describe("card relations: at most ten per side, grouped by kind, open first", ()
     ]);
   });
 
+  it("reads display edges from loaded neighbours and keeps include apart from parent", () => {
+    const me = task("me");
+    const holder = task("box", {
+      "omnigent.ai:sourceDisplay": {
+        version: 1,
+        relations: [
+          {
+            id: "inc",
+            from: { source: "feed", uid: "box" },
+            to: { source: "feed", uid: "me" },
+            kind: "include",
+            origin: "observed",
+            provenance: "source",
+          },
+        ],
+      },
+    });
+    const sides = cardRelations(me, [me, holder]);
+    expect(sides.up.all.map((entry) => [entry.key, entry.kind])).toEqual([["box", "includedBy"]]);
+    expect(cardRelations(holder, [me, holder]).down.all.map((entry) => entry.kind)).toEqual([
+      "includes",
+    ]);
+  });
+
+  it("ignores a neighbour's key the server could not resolve", () => {
+    const me = task("me");
+    const other = task("other", {
+      relatedTo: { me: rel("parent") },
+      "omnigent.ai:unresolved": ["me"],
+    });
+    expect(cardRelations(me, [me, other]).down.total).toBe(0);
+  });
+
   it("asks the lookup only for shown relations the board has not loaded", () => {
     const sides = cardRelations(lead(), [task("boss", { progress: "in-process" })]);
     const refs = relationLookupRefs([...sides.up.shown, ...sides.down.shown]);
@@ -188,6 +221,13 @@ describe("card badge, steps, checklist and sessions", () => {
     });
     expect(cardSteps("one; two; three")).toEqual({ intro: "", items: ["one", "two", "three"] });
     expect(cardSteps("just one step")).toEqual({ intro: "", items: ["just one step"] });
+  });
+
+  it("treats a checklist that is not a list as none", () => {
+    const odd = task("odd", {
+      "omnigent.ai:checklist": "x" as unknown as BoardTask["omnigent.ai:checklist"],
+    });
+    expect(cardChecklist(odd).total).toBe(0);
   });
 
   it("reads the reported checklist and says when the source sent none", () => {

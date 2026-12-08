@@ -1045,5 +1045,7 @@
   "card.checklistNotSent": "The source has not sent checklist items.",
   "card.sessionUnlisted": "Session {{id}} (no longer listed)",
   "card.sessionEnded": "Ended",
-  "card.sessionUnknown": "State unknown"
+  "card.sessionUnknown": "State unknown",
+  "card.kind.includes": "Includes",
+  "card.kind.includedBy": "Included by"
 }

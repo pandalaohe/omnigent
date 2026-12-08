@@ -450,17 +450,20 @@ export function TaskRelationsBlock({
   task,
   board,
   base,
+  ready,
   onSelect,
 }: {
   task: BoardTask;
   board: BoardTask[];
   /** cardRelations(task, board), computed once by the card. */
   base: ReturnType<typeof cardRelations>;
+  /** The item read has settled, so the shown relations will not change under the lookup. */
+  ready: boolean;
   onSelect: (task: BoardTask) => void;
 }) {
   const [overlay, setOverlay] = useState<"up" | "down" | null>(null);
   const refs = relationLookupRefs([...base.up.shown, ...base.down.shown]);
-  const lookup = useTaskLookup(refs);
+  const lookup = useTaskLookup(refs, ready);
   const sides = useMemo(
     () => (lookup.data?.length ? cardRelations(task, board, lookup.data) : base),
     [base, board, lookup.data, task],

@@ -10,6 +10,7 @@ import { boardGroupColors, boardSessionRows } from "./taskBoardSessionData";
 import type { BoardSession } from "./taskBoardNative";
 import type * as TaskBoardNative from "./taskBoardNative";
 import type { SourceCache } from "./taskBoardSnapshotData";
+import { markLookupSummary } from "./taskBoardCardData";
 
 const detailRows = vi.hoisted(() => ({ rows: [] as BoardSession[] }));
 vi.mock("./taskBoardNative", async (importOriginal) => ({
@@ -121,12 +122,27 @@ const other: BoardTask = {
   title: "Upstream task",
   "omnigent.ai:source": "example",
 };
+function markedSummary(): BoardTask {
+  const summary: BoardTask = {
+    uid: "looked",
+    title: "Looked up",
+    "omnigent.ai:source": "example",
+    progress: "in-process",
+    "omnigent.ai:sourceDisplay": {
+      version: 1,
+      sessions: [{ id: "s", status: "running" } as unknown as DisplaySession],
+    },
+  };
+  markLookupSummary(summary);
+  return summary;
+}
 function mount(
   current = task,
   selectedSessionId?: string,
   native: boolean | BoardSession[] = false,
   allTasks = [current, other],
   inSidePanel = false,
+  withCache = true,
 ) {
   const cache = {
     display: { version: 1, asOf, timeZone: "UTC", checkHosts: ["workstation", "other-host"] },
@@ -154,7 +170,7 @@ function mount(
                 ? [{ id: "session-1", title: "Session 1", status: "idle", archived: true }]
                 : []
           }
-          sourceCache={cache}
+          sourceCache={withCache ? cache : undefined}
           onSelect={onSelect}
           onClose={onClose}
           selectedSessionId={selectedSessionId}
@@ -183,6 +199,25 @@ it("renders distinct current, need and next, estimated sessions-first cost, chec
   expect(container.querySelector(".tb-dc-commits li")?.textContent).toContain("abcdef4");
   expect(container.querySelector("blockquote")?.textContent).toContain("<script>example</script>");
   expect(container.querySelector("script")).toBeNull();
+});
+it("opens a lookup summary whose source sessions are slim without crashing", () => {
+  const summary = markedSummary();
+  const { container } = mount(summary, undefined, false, [summary]);
+  expect(container.querySelector(".tb-dc-title")?.textContent).toBe("Looked up");
+});
+it("waits for the item read before looking up shown relations", () => {
+  const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise(() => {}));
+  const parent: BoardTask = {
+    uid: "parent",
+    title: "Parent",
+    "omnigent.ai:source": "example",
+    relatedTo: { far: { relation: { child: true } } },
+  };
+  mount(parent, undefined, false, [parent], false, false);
+  const urls = fetchSpy.mock.calls.map(([input]) => String(input));
+  expect(urls.some((url) => url.includes("/v1/me/tasks/item"))).toBe(true);
+  expect(urls.some((url) => url.includes("/v1/me/tasks/lookup"))).toBe(false);
+  fetchSpy.mockRestore();
 });
 it("lists every linked session, the selected one included, and invents no source-only exits", () => {
   const { container } = mount(task, "session-0");

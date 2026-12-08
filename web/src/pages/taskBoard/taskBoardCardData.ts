@@ -14,7 +14,8 @@ export const CARD_PAST_SESSIONS = 5;
 /** Relations per overlay page, one lookup each. */
 export const RELATION_PAGE = 50;
 
-export type RelationKind = "parent" | "previous" | "dependsOn" | "child" | "next" | "blocks";
+export type RelationKind =
+  "parent" | "includedBy" | "previous" | "dependsOn" | "child" | "includes" | "next" | "blocks";
 export type RelationSide = "up" | "down";
 export type RelationGroup = "open" | "closed" | "gone";
 export interface TaskRef {
@@ -47,14 +48,34 @@ export interface RelationSideView {
   all: CardRelation[];
 }
 
-const KIND_ORDER: RelationKind[] = ["parent", "previous", "dependsOn", "child", "next", "blocks"];
+const KIND_ORDER: RelationKind[] = [
+  "parent",
+  "includedBy",
+  "previous",
+  "dependsOn",
+  "child",
+  "includes",
+  "next",
+  "blocks",
+];
 const SIDE: Record<RelationKind, RelationSide> = {
   parent: "up",
+  includedBy: "up",
+  includes: "down",
   previous: "up",
   dependsOn: "up",
   child: "down",
   next: "down",
   blocks: "down",
+};
+type DisplayEdge = NonNullable<
+  NonNullable<BoardTask["omnigent.ai:sourceDisplay"]>["relations"]
+>[number];
+/** A display edge's kind as seen from its `from` end and from its `to` end. */
+const DISPLAY_KIND: Record<DisplayEdge["kind"], [RelationKind, RelationKind]> = {
+  parent: ["child", "parent"],
+  include: ["includes", "includedBy"],
+  dependency: ["blocks", "dependsOn"],
 };
 /** What a relation key on this task makes the other task. */
 const OWN: Record<string, RelationKind> = {
@@ -148,18 +169,15 @@ function relationEntries(item: BoardTask, known: Map<string, BoardTask>): CardRe
     }
   }
   const me = taskIdentity(item);
-  // A source may also describe edges in its display block; they join the same list.
-  for (const edge of item["omnigent.ai:sourceDisplay"]?.relations ?? []) {
+  // Display-block edges from this task or any loaded task that touch this one.
+  const displayEdges = new Map<string, DisplayEdge>();
+  for (const holder of [item, ...known.values()])
+    for (const edge of holder["omnigent.ai:sourceDisplay"]?.relations ?? [])
+      displayEdges.set(edge.id, edge);
+  for (const edge of displayEdges.values()) {
     const fromHere = identity(edge.from) === me;
     if (!fromHere && identity(edge.to) !== me) continue;
-    const kind: RelationKind =
-      edge.kind === "dependency"
-        ? fromHere
-          ? "blocks"
-          : "dependsOn"
-        : fromHere
-          ? "child"
-          : "parent";
+    const kind = DISPLAY_KIND[edge.kind][fromHere ? 0 : 1];
     const ref = fromHere ? edge.to : edge.from;
     add(
       classify(
@@ -170,7 +188,9 @@ function relationEntries(item: BoardTask, known: Map<string, BoardTask>): CardRe
   }
   for (const other of known.values()) {
     if (taskIdentity(other) === me) continue;
+    const otherUnresolved = new Set(other["omnigent.ai:unresolved"] ?? []);
     for (const [key, { relation }] of Object.entries(other.relatedTo ?? {})) {
+      if (otherUnresolved.has(key)) continue;
       const target = other["omnigent.ai:relatedTargets"]?.[key] ?? {
         source: other["omnigent.ai:source"],
         uid: key,
@@ -291,7 +311,8 @@ export interface CardChecklist {
 }
 /** The checklist a source reports; on a closed task it is the list as it stood at close. */
 export function cardChecklist(task: BoardTask): CardChecklist {
-  const items = (task["omnigent.ai:checklist"] ?? []).flatMap((item) =>
+  const reported = task["omnigent.ai:checklist"];
+  const items = (Array.isArray(reported) ? reported : []).flatMap((item) =>
     typeof item?.text === "string" && ["open", "done", "dropped"].includes(item.state)
       ? [{ state: item.state as ChecklistState, text: item.text }]
       : [],

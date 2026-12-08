@@ -563,6 +563,7 @@ function TaskBoardContent({
           />
         ) : linkedTask ? (
           <TaskBoardDetail
+            key={taskIdentity(linkedTask)}
             inSidePanel
             task={linkedTask}
             sourceCache={tasksQuery.data?.sourceCaches?.[linkedTask["omnigent.ai:source"]]}
