@@ -3537,3 +3537,260 @@ async def test_r1_review_snapshot_retry_worker_handoff_locked_timestamp_and_tick
     eval2.shutdown(wait=True)
     # Pass 1 fails (retries=0 -> merges with retries=1); pass 2 fails (retries=1 -> stops).
     assert fail_passes == 2
+
+
+def _linked_task_app(db_uri: str, tmp_path: Path, project_id: str) -> Any:
+    app = _build_app(db_uri, tmp_path)
+    app.state.project_store.create(
+        name=f"Linked {project_id[-4:]}",
+        project_id=project_id,
+        user_id=None,
+        config={"orchestration": {"attention": {"stall_after_minutes": 60, "max_nudges": 2}}},
+    )
+    return app
+
+
+def _write_linked_task(board: TaskBoardStore, source: str, entry: dict[str, Any]) -> None:
+    board.write(
+        RESERVED_USER_LOCAL,
+        source,
+        parse_report(
+            json.dumps(
+                {
+                    "@type": "Group",
+                    "uid": f"{source}-group",
+                    "updated": entry["updated"],
+                    "entries": [entry],
+                }
+            ).encode(),
+            "application/json",
+            board.limits,
+        ),
+    )
+
+
+def _stall_count(app: Any, now: float) -> int:
+    board: TaskBoardStore = app.state.task_board_store
+    return evaluate_stalls_for_owner(
+        RESERVED_USER_LOCAL,
+        hub=app.state.attention_hub,
+        task_board_store=board,
+        attention_store=AttentionStore("", board=board),
+        project_store=app.state.project_store,
+        conversation_store=app.state.conversation_store,
+        now=now,
+    )
+
+
+def _stall_targets(app: Any, ref: str) -> list[str]:
+    return [
+        delivery.target
+        for delivery in app.state.attention_hub.list_deliveries(RESERVED_USER_LOCAL)
+        if delivery.kind == "stall" and delivery.ref == ref
+    ]
+
+
+def _iso(timestamp: float) -> str:
+    return datetime.fromtimestamp(timestamp, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def test_stall_fires_for_a_task_linked_only_through_a_work_span(
+    db_uri: str, tmp_path: Path
+) -> None:
+    project_id = "cccc0000000000000000000000000081"
+    app = _linked_task_app(db_uri, tmp_path, project_id)
+    conv_store: SqlAlchemyConversationStore = app.state.conversation_store
+    worker = "88888888888888888888888888888881"
+    _make_conv(conv_store, worker, project_id=project_id)
+    conv_store.set_session_live_status(worker, "idle")
+    _write_linked_task(
+        app.state.task_board_store,
+        "span-src",
+        {
+            "@type": "Task",
+            "uid": "span-1",
+            "title": "Worked by a session, owned by nobody",
+            "progress": "in-process",
+            "updated": "2026-06-10T09:00:00Z",
+            "omnigent.ai:group": {"id": project_id},
+            "omnigent.ai:workedBy": [{"session": worker, "from": "2026-06-10T09:00:00Z"}],
+        },
+    )
+
+    base_now = time.time()
+    assert _stall_count(app, base_now + 30 * 60) == 0
+    assert _stall_count(app, base_now + 65 * 60) == 1
+    assert _stall_targets(app, "span-src/span-1") == [f"session:{worker}"]
+
+
+def test_stall_waits_while_any_linked_session_works(db_uri: str, tmp_path: Path) -> None:
+    project_id = "cccc0000000000000000000000000082"
+    app = _linked_task_app(db_uri, tmp_path, project_id)
+    conv_store: SqlAlchemyConversationStore = app.state.conversation_store
+    board: TaskBoardStore = app.state.task_board_store
+    owner_sid = "88888888888888888888888888888882"
+    worker = "88888888888888888888888888888883"
+    for sid in (owner_sid, worker):
+        _make_conv(conv_store, sid, project_id=project_id)
+    conv_store.set_session_live_status(owner_sid, "idle")
+    conv_store.set_session_live_status(worker, "running")
+    entry = {
+        "@type": "Task",
+        "uid": "shared-1",
+        "title": "Owned by one session, worked by another",
+        "progress": "in-process",
+        "updated": "2026-06-10T09:00:00Z",
+        "omnigent.ai:group": {"id": project_id},
+        "omnigent.ai:owner": f"session:{owner_sid}",
+        "omnigent.ai:workedBy": [{"session": worker, "from": "2026-06-10T09:00:00Z"}],
+    }
+    _write_linked_task(board, "shared-src", entry)
+
+    base_now = time.time()
+    # The owner is idle, but the non-owner linked session is working: no stall.
+    assert _stall_count(app, base_now + 65 * 60) == 0
+    # The worker's span ended 10 minutes ago: its activity counts, so still no stall.
+    conv_store.set_session_live_status(worker, "idle")
+    entry["omnigent.ai:workedBy"] = [
+        {"session": worker, "from": "2026-06-10T09:00:00Z", "to": _iso(base_now + 55 * 60)}
+    ]
+    entry["updated"] = "2026-06-10T09:01:00Z"
+    _write_linked_task(board, "shared-src", entry)
+    assert _stall_count(app, base_now + 65 * 60) == 0
+    # Every linked session idle past the threshold: the stall fires to the owner.
+    assert _stall_count(app, base_now + 120 * 60) == 1
+    assert _stall_targets(app, "shared-src/shared-1") == [f"session:{owner_sid}"]
+
+
+def test_stall_skips_a_shelved_task(db_uri: str, tmp_path: Path) -> None:
+    project_id = "cccc0000000000000000000000000083"
+    app = _linked_task_app(db_uri, tmp_path, project_id)
+    conv_store: SqlAlchemyConversationStore = app.state.conversation_store
+    sid = "88888888888888888888888888888884"
+    _make_conv(conv_store, sid, project_id=project_id)
+    conv_store.set_session_live_status(sid, "idle")
+    _write_linked_task(
+        app.state.task_board_store,
+        "shelf-src",
+        {
+            "@type": "Task",
+            "uid": "shelf-1",
+            "title": "Explicitly shelved",
+            "progress": "in-process",
+            "updated": "2026-06-10T09:00:00Z",
+            "keywords": {"shelved": True},
+            "omnigent.ai:group": {"id": project_id},
+            "omnigent.ai:owner": f"session:{sid}",
+        },
+    )
+    assert _stall_count(app, time.time() + 65 * 60) == 0
+
+
+@pytest.mark.asyncio
+async def test_stall_tick_reads_follow_changed_rows_not_board_size(
+    db_uri: str, tmp_path: Path
+) -> None:
+    from sqlalchemy import event
+
+    from omnigent.db.db_models import SqlTaskBoardItem
+    from omnigent.server.attention.stall import (
+        StallCandidateIndex,
+        evaluate_stalls_and_done_unticked_tick,
+    )
+
+    project_id = "cccc0000000000000000000000000084"
+    app = _linked_task_app(db_uri, tmp_path, project_id)
+    conv_store: SqlAlchemyConversationStore = app.state.conversation_store
+    board: TaskBoardStore = app.state.task_board_store
+    sid = "88888888888888888888888888888885"
+    _make_conv(conv_store, sid, project_id=project_id)
+    conv_store.set_session_live_status(sid, "idle")
+    _write_linked_task(
+        board,
+        "cost-src",
+        {
+            "@type": "Task",
+            "uid": "linked-1",
+            "title": "The one linked task",
+            "progress": "in-process",
+            "updated": "2026-06-10T09:00:00Z",
+            "omnigent.ai:group": {"id": project_id},
+            "omnigent.ai:workedBy": [{"session": sid, "from": "2026-06-10T09:00:00Z"}],
+        },
+    )
+    # No commit-lag overlap, so a steady tick re-reads nothing written before the previous one.
+    index = StallCandidateIndex(overlap_seconds=0.0)
+
+    async def owned(keys: Any) -> Any:
+        return set(keys)
+
+    async def tick() -> dict[str, int]:
+        return await evaluate_stalls_and_done_unticked_tick(
+            hub=app.state.attention_hub,
+            task_board_store=board,
+            project_store=app.state.project_store,
+            conversation_store=conv_store,
+            permission_store=None,
+            user_preferences_store=None,
+            owned_hosts=owned,
+            target_host_key=lambda ws, target: f"{ws}:{_HOST_A}",
+            now=time.time(),
+            candidate_index=index,
+        )
+
+    engine = get_or_create_engine(db_uri)
+
+    async def measured_tick() -> tuple[int, int]:
+        counts = {"statements": 0, "rows": 0}
+
+        def on_statement(*_: Any) -> None:
+            counts["statements"] += 1
+
+        def on_load(*_: Any) -> None:
+            counts["rows"] += 1
+
+        event.listen(engine, "before_cursor_execute", on_statement)
+        event.listen(SqlTaskBoardItem, "load", on_load)
+        try:
+            await tick()
+        finally:
+            event.remove(engine, "before_cursor_execute", on_statement)
+            event.remove(SqlTaskBoardItem, "load", on_load)
+        return counts["statements"], counts["rows"]
+
+    await tick()
+    small = await measured_tick()
+    # 2,000 unrelated rows: open tasks no session works on and closed tasks.
+    stamp = "2026-06-10T09:00:00Z"
+    for name, progress in (("idle-src", "needs-action"), ("closed-src", "completed")):
+        _write_entries = [
+            {
+                "@type": "Task",
+                "uid": f"{name}-{index_:04d}",
+                "title": f"Unrelated {index_}",
+                "progress": progress,
+                "updated": stamp,
+            }
+            for index_ in range(1000)
+        ]
+        board.write(
+            RESERVED_USER_LOCAL,
+            name,
+            parse_report(
+                json.dumps(
+                    {
+                        "@type": "Group",
+                        "uid": f"{name}-g",
+                        "updated": stamp,
+                        "entries": _write_entries,
+                    }
+                ).encode(),
+                "application/json",
+                board.limits,
+            ),
+        )
+    await tick()  # absorbs the new rows once, as any change is absorbed
+    large = await measured_tick()
+    # A steady tick reads only the linked candidate: to pick its session, then to revalidate.
+    assert small[1] == 2
+    assert large == small
