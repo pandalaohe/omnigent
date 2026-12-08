@@ -142,3 +142,16 @@ it("offers no check for a file whose host is unknown", () => {
   expect(screen.queryByRole("button", { name: "Open" })).toBeNull();
   expect(fetchMock).not.toHaveBeenCalled();
 });
+
+it("never links a folder or other non-file into the panel", async () => {
+  fetchMock.mockResolvedValueOnce(
+    json(200, { state: "present", path, type: "directory", bytes: null }),
+  );
+  renderFile(new Map([[host, "linked"]]));
+
+  fireEvent.click(screen.getByRole("button", { name: "Open" }));
+
+  expect(await screen.findByText("This path is not a file.")).toBeTruthy();
+  expect(screen.queryByRole("link", { name: "Open file in panel" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "View" })).toBeNull();
+});

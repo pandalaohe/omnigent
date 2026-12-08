@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import base64
+import os
 import subprocess
 from pathlib import Path
 
@@ -41,17 +41,18 @@ def repo(tmp_path: Path) -> Path:
 @pytest.fixture
 def git_calls(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     calls: list[list[str]] = []
-    real = file_state_module.run_git
+    real = subprocess.run
 
     def counting(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[object]:
-        calls.append(list(args[1:]))
+        if "--no-optional-locks" in args:
+            calls.append(args[args.index("--no-optional-locks") + 1 :])
         return real(args, **kwargs)
 
-    monkeypatch.setattr(file_state_module, "run_git", counting)
+    monkeypatch.setattr(file_state_module.subprocess, "run", counting)
     return calls
 
 
-def test_present_file_is_one_stat_and_no_git(repo: Path, git_calls: list[list[str]]) -> None:
+def test_present_file_needs_no_git(repo: Path, git_calls: list[list[str]]) -> None:
     path = repo / "notes" / "plan.md"
     assert file_state(str(path), content=False) == {
         "state": "present",
@@ -81,13 +82,12 @@ def test_file_removed_by_a_commit_reads_its_last_version(
     assert state["removed_by"]["subject"] == "clean up plan"
     assert state["removed_by"]["time"] > 0
     assert (state["encoding"], state["content"]) == ("utf-8", "# plan v2\n")
-    # Cost per click: toplevel, one log, at most two tree reads and one blob read.
-    assert [call[0] for call in git_calls] == [
-        "rev-parse",
-        "log",
-        "ls-tree",
-        "ls-tree",
-        "cat-file",
+    # Cost per click: toplevel, one log, one batched object lookup and one blob read.
+    assert [call[:2] for call in git_calls] == [
+        ["rev-parse", "--show-toplevel"],
+        ["log", "-1"],
+        ["cat-file", "--batch-check"],
+        ["cat-file", "blob"],
     ]
 
 
@@ -136,8 +136,7 @@ def test_binary_and_oversize_versions(repo: Path, monkeypatch: pytest.MonkeyPatc
     binary = file_state(str(repo / "image.bin"), content=True)
     big = file_state(str(repo / "big.txt"), content=True)
 
-    assert binary["encoding"] == "base64"
-    assert base64.b64decode(binary["content"]) == b"\x89PNG\x00\xff"
+    assert binary["binary"] is True and "content" not in binary
     assert big["truncated"] is True and "content" not in big
     assert big["version"]["bytes"] == 64
     assert FILE_STATE_MAX_BYTES == 1024 * 1024
@@ -152,7 +151,57 @@ def test_directory_is_present_without_content(repo: Path) -> None:
     }
 
 
-@pytest.mark.parametrize("path", ["", "relative/notes.md", "/opt/work/a\x00b"])
+def test_non_ascii_name_and_side_branch_removal(repo: Path) -> None:
+    """A name Git would quote is matched as is; a merged side-branch deletion names the merge."""
+    (repo / "计划.md").write_text("# 计划\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "add 计划")
+    kept = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "checkout", "-q", "-b", "side")
+    _git(repo, "rm", "-q", "计划.md")
+    _git(repo, "commit", "-q", "-m", "drop on side")
+    _git(repo, "checkout", "-q", "main")
+    (repo / "other.md").write_text("main moves on\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "main work")
+    before_merge = _git(repo, "rev-parse", "HEAD")
+    _git(repo, "merge", "-q", "--no-edit", "side")
+    merge = _git(repo, "rev-parse", "HEAD")
+
+    state = file_state(str(repo / "计划.md"), content=True)
+
+    assert state["state"] == "removed"
+    assert state["removed_by"]["commit"] == merge
+    assert state["version"]["commit"] == before_merge != kept
+    assert state["content"] == "# 计划\n"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs are POSIX-only")
+def test_fifo_and_unreadable_paths_never_block(repo: Path) -> None:
+    fifo = repo / "pipe"
+    os.mkfifo(fifo)
+    assert file_state(str(fifo), content=True) == {
+        "state": "present",
+        "path": str(fifo),
+        "type": "other",
+        "bytes": None,
+    }
+    locked = repo / "locked"
+    locked.mkdir()
+    (locked / "secret.md").write_text("x")
+    locked.chmod(0)
+    try:
+        if os.access(locked, os.X_OK):
+            pytest.skip("running with permissions that ignore the mode")
+        with pytest.raises(OSError):
+            file_state(str(locked / "secret.md"), content=False)
+    finally:
+        locked.chmod(0o755)
+
+
+@pytest.mark.parametrize(
+    "path", ["", "relative/notes.md", "/opt/work/a\x00b", "/opt/work/../etc/notes", "/opt/a\nb"]
+)
 def test_rejects_paths_that_are_not_absolute(path: str) -> None:
     with pytest.raises(FileStateError):
         file_state(path, content=False)

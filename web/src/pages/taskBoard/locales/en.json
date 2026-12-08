@@ -693,6 +693,7 @@
   "file.open": "Open",
   "file.checking": "Checking…",
   "file.present": "File is there",
+  "file.notAFile": "This path is not a file.",
   "file.view": "View",
   "file.removed": "Removed",
   "file.removedBy": "Removed in {{commit}}: {{subject}}",

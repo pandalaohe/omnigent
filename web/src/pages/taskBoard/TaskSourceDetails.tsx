@@ -334,6 +334,9 @@ function FileCheckResult({
     );
   }
   const { state } = check;
+  if (state.state === "present" && state.type !== "file") {
+    return <span role="status">{t("file.notAFile")}</span>;
+  }
   if (state.state === "present") {
     return (
       <>
@@ -346,11 +349,9 @@ function FileCheckResult({
             {t("detail.openFileInPanel")}
           </Link>
         ) : (
-          state.type === "file" && (
-            <button type="button" className="tb-file-check" onClick={onView}>
-              {t("file.view")}
-            </button>
-          )
+          <button type="button" className="tb-file-check" onClick={onView}>
+            {t("file.view")}
+          </button>
         )}
       </>
     );
@@ -438,9 +439,7 @@ function FileViewDialog({
 
 function FileBody({ state }: { state: FileState }) {
   if (state.truncated) return <p className="text-muted-foreground">{t("file.tooLarge")}</p>;
-  if (state.encoding === "base64") {
-    return <p className="text-muted-foreground">{t("file.binary")}</p>;
-  }
+  if (state.binary) return <p className="text-muted-foreground">{t("file.binary")}</p>;
   if (state.content === undefined) return null;
   return <pre className="tb-file-view">{state.content}</pre>;
 }

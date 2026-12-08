@@ -8,31 +8,51 @@ in the background.
 
 from __future__ import annotations
 
-import base64
 import os
+import stat
 import subprocess
+import sys
+import time
 from pathlib import Path
 from typing import Any
 
-from omnigent.git_commands import run_git
 from omnigent.host.frames import HostFsRequestFrame, HostFsResultFrame
 
 FILE_STATE_OP = "file_state"
 # Larger files report their size only; the reader opens them where they live.
 FILE_STATE_MAX_BYTES = 1024 * 1024
-_GIT_TIMEOUT_S = 10.0
-_GIT_ENV = {"GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never", "GIT_OPTIONAL_LOCKS": "0"}
+# Every Git call of one request shares this, below the server's 20 s wait.
+_GIT_DEADLINE_S = 12.0
+# Only these survive from the host's environment, so no GIT_* variable can
+# redirect the repository; the rest keeps Git read-only, local and literal.
+_INHERITED = ("PATH", "HOME", "XDG_CONFIG_HOME", "TMPDIR")
+_INHERITED_WINDOWS = ("SYSTEMROOT", "COMSPEC", "PATHEXT", "USERPROFILE", "TEMP", "TMP")
+_FIXED = {
+    "GIT_OPTIONAL_LOCKS": "0",
+    "GIT_NO_LAZY_FETCH": "1",
+    "GIT_TERMINAL_PROMPT": "0",
+    "GIT_ALLOW_PROTOCOL": "",
+    "GIT_LITERAL_PATHSPECS": "1",
+    "GIT_NO_REPLACE_OBJECTS": "1",
+    "LC_ALL": "C",
+}
+_CONFIGURATION = ("core.fsmonitor=false", "protocol.allow=never", "core.quotePath=false")
 
 
 class FileStateError(ValueError):
-    """The request names no absolute path."""
+    """The request names no usable absolute path."""
+
+
+class _Unreadable(OSError):
+    """The host could not tell whether the file is there."""
 
 
 def handle_file_state_request(frame: HostFsRequestFrame) -> HostFsResultFrame:
     """Answer a ``file_state`` fs request.
 
     :param frame: Request whose ``params`` carry ``path`` and an optional ``content`` flag.
-    :returns: An ``ok`` result with :func:`file_state`'s payload, or a 400 for a bad path.
+    :returns: An ``ok`` result with :func:`file_state`'s payload, a 400 for a bad path,
+        or a 500 when the host cannot read the path.
     """
     params = frame.params or {}
     try:
@@ -45,6 +65,14 @@ def handle_file_state_request(frame: HostFsRequestFrame) -> HostFsResultFrame:
             error_code="invalid_path",
             error=str(exc),
         )
+    except _Unreadable as exc:
+        return HostFsResultFrame(
+            request_id=frame.request_id,
+            status="error",
+            error_status=500,
+            error_code="unreadable",
+            error=f"The host can't read this path: {exc.strerror or exc}",
+        )
     return HostFsResultFrame(request_id=frame.request_id, status="ok", payload=payload)
 
 
@@ -54,44 +82,72 @@ def file_state(path: str, *, content: bool) -> dict[str, Any]:
     :param path: Absolute or ``~``-prefixed path, e.g. ``"/opt/work/notes.md"``.
     :param content: Also return the file's (or its last committed version's) bytes.
     :returns: ``{"state": "present" | "removed" | "gone", "path": ...}`` plus, for
-        ``present``, ``type`` and ``bytes``; for ``removed``, ``version`` (the commit
-        holding the last content and its ``bytes``) and ``removed_by`` (the removing
-        commit, or ``None`` when only the working copy lost it); for ``gone``, ``reason``
-        (``"no_repository"`` or ``"no_history"``). With ``content``, a file under
-        :data:`FILE_STATE_MAX_BYTES` adds ``encoding`` and ``content``; a larger one
-        adds ``truncated: True``.
-    :raises FileStateError: When the path is not absolute or holds a NUL byte.
+        ``present``, ``type`` (``"file"``, ``"directory"`` or ``"other"``) and ``bytes``;
+        for ``removed``, ``version`` (the commit holding the last content and its
+        ``bytes``) and ``removed_by`` (the removing commit on the checked-out branch's
+        first-parent history, or ``None`` when only the working copy lost it); for
+        ``gone``, ``reason`` (``"no_repository"`` or ``"no_history"``). With ``content``,
+        UTF-8 text up to :data:`FILE_STATE_MAX_BYTES` adds ``encoding`` and ``content``;
+        other bytes add ``binary: True``, a larger file ``truncated: True``.
+    :raises FileStateError: When the path is not absolute, has ``..`` parts or control
+        line breaks, or holds a NUL byte.
+    :raises _Unreadable: When the stat fails for a reason other than absence.
     """
-    if not path or "\x00" in path:
-        raise FileStateError("path must be a non-empty absolute path")
+    if not path or any(char in path for char in "\x00\n\r"):
+        raise FileStateError("path must be a non-empty absolute path on one line")
     target = Path(os.path.expanduser(path))
-    if not target.is_absolute():
-        raise FileStateError("path must be absolute")
-    target = Path(os.path.normpath(target))
+    if not target.is_absolute() or ".." in target.parts:
+        raise FileStateError("path must be absolute, without '..' parts")
     try:
         info = target.stat()
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         return _missing(target, content=content)
-    except OSError:
-        info = None
-    if info is None or not target.is_file():
-        kind = "directory" if info is not None and target.is_dir() else "other"
-        return {"state": "present", "path": str(target), "type": kind, "bytes": None}
+    except OSError as exc:
+        raise _Unreadable(exc.errno, exc.strerror) from exc
+    kind = (
+        "file"
+        if stat.S_ISREG(info.st_mode)
+        else "directory"
+        if stat.S_ISDIR(info.st_mode)
+        else "other"
+    )
     result: dict[str, Any] = {
         "state": "present",
         "path": str(target),
-        "type": "file",
-        "bytes": info.st_size,
+        "type": kind,
+        "bytes": info.st_size if kind == "file" else None,
     }
-    if content:
-        if info.st_size > FILE_STATE_MAX_BYTES:
-            result["truncated"] = True
-        else:
-            try:
-                result.update(_encoded(target.read_bytes()))
-            except OSError:
-                result["truncated"] = True
+    if content and kind == "file":
+        result.update(_content(_read_capped(target)))
     return result
+
+
+def _read_capped(target: Path) -> bytes | None:
+    """Up to the cap plus one byte of a regular file; never blocks on a FIFO."""
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        descriptor = os.open(target, flags | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            return None
+        with os.fdopen(descriptor, "rb", closefd=False) as handle:
+            return handle.read(FILE_STATE_MAX_BYTES + 1)
+    except OSError:
+        return None
+    finally:
+        os.close(descriptor)
+
+
+def _content(data: bytes | None) -> dict[str, Any]:
+    """UTF-8 text as is; anything else is only flagged."""
+    if data is None or len(data) > FILE_STATE_MAX_BYTES:
+        return {"truncated": True}
+    try:
+        return {"encoding": "utf-8", "content": data.decode("utf-8")}
+    except UnicodeDecodeError:
+        return {"binary": True}
 
 
 def _missing(target: Path, *, content: bool) -> dict[str, Any]:
@@ -102,24 +158,36 @@ def _missing(target: Path, *, content: bool) -> dict[str, Any]:
         if folder.parent == folder:
             return {**gone, "reason": "no_repository"}
         folder = folder.parent
-    top = _git(folder, "rev-parse", "--show-toplevel")
-    if top is None or not top.strip():
+    git = _Git()
+    top = git(folder, "rev-parse", "--show-toplevel")
+    if not top or not top.strip():
         return {**gone, "reason": "no_repository"}
-    root = Path(top.strip())
+    root = Path(top.decode().strip())
     try:
         relative = (folder.resolve() / target.relative_to(folder)).relative_to(root.resolve())
     except ValueError:
         return {**gone, "reason": "no_repository"}
     name = relative.as_posix()
-    log = _git(root, "log", "-1", "--format=%H%x1f%P%x1f%ct%x1f%s", "--", f":(literal){name}")
+    # First-parent history: a side branch's deletion shows as the merge that brought it in.
+    log = git(root, "log", "-1", "--first-parent", "--format=%H%x1f%P%x1f%ct%x1f%s", "--", name)
     if not log or not log.strip():
         return {**gone, "reason": "no_history"}
-    commit, parents, committed_at, subject = (log.strip("\n").split("\x1f", 3) + [""] * 3)[:4]
+    commit, parents, committed_at, subject = (
+        log.decode().strip("\n").split("\x1f", 3) + [""] * 3
+    )[:4]
+    first_parent = parents.split()[0] if parents.split() else ""
     # The last commit touching it still holds it when only the working copy lost it.
+    revisions = [commit, *([first_parent] if first_parent else [])]
+    query = "".join(f"{revision}:{name}\n" for revision in revisions).encode()
+    blobs = [
+        _blob(line)
+        for line in (git(root, "cat-file", "--batch-check", stdin=query) or b"").splitlines()
+    ]
+    blobs += [None] * 2
     removed_by: dict[str, Any] | None = None
-    version, blob = commit, _blob(root, commit, name)
-    if blob is None and parents.split():
-        version, blob = parents.split()[0], _blob(root, parents.split()[0], name)
+    version, blob = commit, blobs[0]
+    if blob is None and first_parent:
+        version, blob = first_parent, blobs[1]
         removed_by = {"commit": commit, "subject": subject, "time": _int(committed_at)}
     if blob is None:
         return {**gone, "reason": "no_history"}
@@ -131,51 +199,50 @@ def _missing(target: Path, *, content: bool) -> dict[str, Any]:
         "removed_by": removed_by,
     }
     if content:
-        data = None
-        if size <= FILE_STATE_MAX_BYTES:
-            data = _git(root, "cat-file", "blob", object_name, text=False)
-        if isinstance(data, bytes):
-            result.update(_encoded(data))
-        else:
-            result["truncated"] = True
+        data = git(root, "cat-file", "blob", object_name) if size <= FILE_STATE_MAX_BYTES else None
+        result.update(_content(data))
     return result
 
 
-def _blob(root: Path, revision: str, name: str) -> tuple[str, int] | None:
-    """The blob ``name`` names at ``revision`` and its size, or ``None``."""
-    listing = _git(root, "ls-tree", "-l", "--full-tree", revision, "--", name)
-    if not listing:
+def _blob(line: bytes) -> tuple[str, int] | None:
+    """``<object> blob <size>`` from ``cat-file --batch-check``, else ``None``."""
+    fields = line.split()
+    if len(fields) != 3 or fields[1] != b"blob":
         return None
-    meta, _, listed = listing.rstrip("\n").partition("\t")
-    fields = meta.split()
-    if listed != name or len(fields) != 4 or fields[1] != "blob":
-        return None
-    return fields[2], _int(fields[3])
+    return fields[0].decode(), _int(fields[2].decode())
 
 
-def _git(cwd: Path, *args: str, text: bool = True) -> Any:
-    """Run one read-only Git command; ``None`` when it fails or times out."""
-    try:
-        completed = run_git(
-            ["git", *args],
-            cwd=cwd,
-            env={**os.environ, **_GIT_ENV},
-            capture_output=True,
-            text=text,
-            timeout=_GIT_TIMEOUT_S,
-            check=False,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    return completed.stdout if completed.returncode == 0 else None
+class _Git:
+    """Read-only Git calls sharing one deadline, in a clean environment."""
 
+    def __init__(self) -> None:
+        self._deadline = time.monotonic() + _GIT_DEADLINE_S
+        inherited = _INHERITED + (_INHERITED_WINDOWS if sys.platform == "win32" else ())
+        self._environment = {
+            **{name: os.environ[name] for name in inherited if name in os.environ},
+            **_FIXED,
+        }
 
-def _encoded(data: bytes) -> dict[str, str]:
-    """UTF-8 text as is, anything else as base64."""
-    try:
-        return {"encoding": "utf-8", "content": data.decode("utf-8")}
-    except UnicodeDecodeError:
-        return {"encoding": "base64", "content": base64.b64encode(data).decode("ascii")}
+    def __call__(self, cwd: Path, *args: str, stdin: bytes | None = None) -> bytes | None:
+        """Run one command; ``None`` when it fails or the deadline passes."""
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        configuration = [part for pair in _CONFIGURATION for part in ("-c", pair)]
+        try:
+            completed = subprocess.run(
+                ["git", *configuration, "--no-optional-locks", *args],
+                cwd=cwd,
+                env=self._environment,
+                input=stdin,
+                capture_output=True,
+                timeout=remaining,
+                check=False,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        return completed.stdout if completed.returncode == 0 else None
 
 
 def _int(value: str) -> int:

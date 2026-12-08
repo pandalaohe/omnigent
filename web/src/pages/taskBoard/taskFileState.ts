@@ -8,9 +8,12 @@ export interface FileCommit {
 }
 
 interface FileContent {
-  encoding?: "utf-8" | "base64";
+  encoding?: "utf-8";
   content?: string;
+  /** Too large to send; only its size is known. */
   truncated?: boolean;
+  /** Not UTF-8 text; its bytes are not sent. */
+  binary?: boolean;
 }
 
 /** A file's state on its host, from `GET /v1/hosts/{id}/file-state`. */
