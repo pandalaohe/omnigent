@@ -490,6 +490,11 @@ def test_task_board_status_and_detail_layout(
     side_tl = page.get_by_role("complementary", name="Selected item details")
     expect(side_tl).to_be_visible()
     assert "#tab=tl" in page.url
+    if width > 760:
+        header_box = page.locator(".tb-page-header").bounding_box()
+        details_box = side_tl.bounding_box()
+        assert header_box and details_box
+        assert details_box["y"] >= header_box["y"] + header_box["height"] - 1
     side_tl.get_by_role("button", name="Close details panel", exact=True).click()
     assert "#tab=tl" in page.url
     expect(page.get_by_role("radio", name="Timeline", exact=True)).to_be_checked()

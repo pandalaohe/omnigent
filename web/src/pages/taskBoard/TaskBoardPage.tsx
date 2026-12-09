@@ -189,8 +189,10 @@ function TaskBoardContent({
   const schedule = useBoardSchedule();
   const appearance = useBoardAppearance(preferences);
   const boardFilters = useBoardFilters();
+  const pageHeader = useRef<HTMLElement>(null);
   const detailReturnTarget = useRef<HTMLDivElement>(null);
   const sidePanel = useBoardSidePanel(detailReturnTarget);
+  const panelOpen = sidePanel.item !== null;
   const tabRoutes = useRef(new Map<BoardPage, { hash: string; search: string }>());
   const tabScroll = useRef(new Map<BoardPage, number>());
   useLayoutEffect(() => {
@@ -208,6 +210,30 @@ function TaskBoardContent({
     scroll.addEventListener("scroll", save, { passive: true });
     return () => scroll.removeEventListener("scroll", save);
   }, [view]);
+  useLayoutEffect(() => {
+    if (!panelOpen) return;
+    const header = pageHeader.current;
+    const layout = detailReturnTarget.current?.parentElement;
+    const scroll = layout?.closest<HTMLElement>("[data-testid=task-board-scroll]");
+    if (!header || !layout || !scroll) return;
+    const placePanel = () => {
+      const top = Math.max(
+        header.getBoundingClientRect().bottom,
+        scroll.getBoundingClientRect().top,
+      );
+      layout.style.setProperty("--tb-panel-top", `${top}px`);
+    };
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(placePanel);
+    observer?.observe(header);
+    observer?.observe(scroll);
+    scroll.addEventListener("scroll", placePanel, { passive: true });
+    placePanel();
+    return () => {
+      observer?.disconnect();
+      scroll.removeEventListener("scroll", placePanel);
+      layout.style.removeProperty("--tb-panel-top");
+    };
+  }, [panelOpen]);
   useBoardKeyboard({ Escape: sidePanel.closeTop }, sidePanel.top?.kind === "sheet");
   const boardControls = { ...boardFilters, sidePanel, preferences, updatePreferences };
   const [sidePanelContextTasks, setSidePanelContextTasks] = useState<BoardTask[]>([]);
@@ -452,7 +478,7 @@ function TaskBoardContent({
       ref={detailReturnTarget}
       tabIndex={-1}
     >
-      <header className="tb-page-header">
+      <header ref={pageHeader} className="tb-page-header">
         <div className="tb-board-heading">
           {mobile && !isFramePath(location.pathname) && (
             <button

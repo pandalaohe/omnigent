@@ -589,7 +589,8 @@
   flex-direction: column;
   align-self: flex-start;
   position: fixed;
-  inset: var(--omnigent-inset-top, 0px) 0 var(--omnigent-inset-bottom, 0px) auto;
+  inset: var(--tb-panel-top, var(--omnigent-inset-top, 0px)) 0 var(--omnigent-inset-bottom, 0px)
+    auto;
   z-index: 41;
   width: min(34rem, 52vw);
   flex: none;
@@ -631,6 +632,7 @@
 }
 @media (max-width: 760px) {
   .tb-side-panel {
+    top: var(--omnigent-inset-top, 0px);
     left: 0;
     width: 100%;
     border-radius: 0;
