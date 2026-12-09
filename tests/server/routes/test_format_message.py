@@ -495,6 +495,35 @@ def test_format_message_numbers_annotations_across_files() -> None:
     assert lines[lines.index('User comment: "b image"') - 1] == "Element annotation 3 (image 1)"
 
 
+def test_format_message_names_a_web_page_path_as_a_page() -> None:
+    """Browser annotations keep a page address as their path; the message calls it a page."""
+    element = _make_comment(
+        path="https://example.com/docs",
+        start_index=0,
+        end_index=0,
+        body="Make this bigger",
+        comment_id="p1",
+        anchor_content=_element_anchor(screenshot=_screenshot("file_p1", "p1.jpg")),
+    )
+    region = _make_comment(
+        path="https://example.com/docs",
+        start_index=10,
+        end_index=10,
+        body="Too much space here",
+        comment_id="p2",
+        anchor_content=_element_anchor(),
+    )
+    file_row = _make_comment(path="src/http_client.py", start_index=0, body="rename")
+
+    lines = _format_message([element, region, file_row]).splitlines()
+
+    assert lines.count("Page: https://example.com/docs") == 1
+    assert "File: src/http_client.py" in lines
+    assert not any(line.startswith("File: https://") for line in lines)
+    page_index = lines.index("Page: https://example.com/docs")
+    assert lines[page_index + 1] == "Element annotation 1 (image 1)"
+
+
 def test_format_message_mixes_text_and_element_rows_in_one_file() -> None:
     """Text rows keep the Location/Excerpt form beside element rows."""
     text = _make_comment(

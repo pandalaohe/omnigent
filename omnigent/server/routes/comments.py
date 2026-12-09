@@ -163,6 +163,16 @@ def _location_lines(comment: Comment) -> list[str]:
     return lines
 
 
+def _path_line(path: str) -> str:
+    """Name the commented file, or the web page a browser annotation was made on.
+
+    :param path: The comments' path, e.g. ``"src/App.tsx"`` or ``"https://example.com/docs"``.
+    :returns: ``"File: <path>"``, or ``"Page: <url>"`` for an http(s) address.
+    """
+    label = "Page" if path.startswith(("http://", "https://")) else "File"
+    return f"{label}: {_escape_line_breaks(path)}"
+
+
 def _rows_by_path(
     comments: list[Comment],
     screenshot_files: VisitorScreenshotFiles | None = None,
@@ -244,7 +254,7 @@ def _format_message(
     image_count = 0
     for path, rows in _rows_by_path(owner_comments):
         lines.append("")
-        lines.append(f"File: {_escape_line_breaks(path)}")
+        lines.append(_path_line(path))
         for index, (comment, anchor) in enumerate(rows):
             if index:
                 lines.append("")
@@ -268,7 +278,7 @@ def _format_message(
         lines.append(VISITOR_FEEDBACK_HEADER)
         for path, rows in _rows_by_path(visitor_comments, screenshot_files, reference_time):
             lines.append("")
-            lines.append(f"File: {_escape_line_breaks(path)}")
+            lines.append(_path_line(path))
             for index, (comment, anchor) in enumerate(rows):
                 if index:
                     lines.append("")
