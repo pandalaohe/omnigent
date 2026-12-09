@@ -173,4 +173,15 @@ describe("useElementWidth", () => {
     view.rerender(<Measured width={520} />);
     expect(painted.length).toBe(renders + 1);
   });
+
+  it("preserves fractional inner width when clientWidth rounds up", () => {
+    const observer = stubResizeObserver();
+    const view = render(<Observed />);
+    const element = view.getByTestId("observed");
+    Object.defineProperty(element, "clientWidth", { configurable: true, value: 1101 });
+    Object.defineProperty(element, "offsetWidth", { configurable: true, value: 1101 });
+    vi.spyOn(element, "getBoundingClientRect").mockReturnValue({ width: 1100.625 } as DOMRect);
+    observer.resize(element);
+    expect(painted.at(-1)).toBe(1100.625);
+  });
 });

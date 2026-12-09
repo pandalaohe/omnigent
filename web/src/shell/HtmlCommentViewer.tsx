@@ -518,10 +518,11 @@ export function HtmlCommentViewer({
   onAnnotateControlChangeRef.current = onAnnotateControlChange;
   const onContentFitWidthRef = useRef(onContentFitWidth);
   onContentFitWidthRef.current = onContentFitWidth;
-  const contentFitBaselineOffsetRef = useRef(contentFitBaselineOffsetPx);
-  contentFitBaselineOffsetRef.current = contentFitBaselineOffsetPx;
   // One fit per item visit so in-frame navigation does not jump the rail width.
   const reportedFitRef = useRef(false);
+  const fitKey = `${conversationId}\0${path}\0${isEmbed ? 1 : 0}`;
+  const [settledFitKey, setSettledFitKey] = useState<string | null>(null);
+  const initialFitSettled = settledFitKey === fitKey;
   const openFileRef = useRef(openFile);
   openFileRef.current = openFile;
   // The workspace root/home can arrive after the channel effect has run, so the
@@ -689,6 +690,7 @@ export function HtmlCommentViewer({
         if (!reportedFitRef.current) {
           reportedFitRef.current = true;
           onContentFitWidthRef.current?.(msg.contentWidth ?? null);
+          setSettledFitKey(fitKey);
         }
         if (!isEmbed) handleFrameReady(msg.pathname);
         postState();
@@ -835,7 +837,6 @@ export function HtmlCommentViewer({
           source: BRIDGE_SOURCE,
           nonce,
           type: BRIDGE_MSG.init,
-          overflowBaselineOffset: contentFitBaselineOffsetRef.current,
           restoreScroll:
             isEmbed && scrollKey
               ? { top: getSavedScrollTop(scrollKey) ?? 0, budgetMs: SCROLL_RESTORE_BUDGET_MS }
@@ -861,7 +862,18 @@ export function HtmlCommentViewer({
       channel?.port1.close();
       portRef.current = null;
     };
-  }, [nonce, isEmbed, path, entry, showPage, frameVisible, iframeEl, scrollKey, conversationId]);
+  }, [
+    nonce,
+    isEmbed,
+    path,
+    entry,
+    showPage,
+    frameVisible,
+    iframeEl,
+    scrollKey,
+    conversationId,
+    fitKey,
+  ]);
 
   // Push comment-list changes into the frame.
   useEffect(() => {
@@ -1001,6 +1013,16 @@ export function HtmlCommentViewer({
       </div>
     );
 
+  // Measure initial fit at the undocked rail width so docked trees never change CSS media-query
+  // or overflow fit reports, then snap back to the docked slot once the bridge reports ready.
+  const undockedMeasureOffset =
+    !initialFitSettled &&
+    !bridgeMissing &&
+    onContentFitWidth !== undefined &&
+    contentFitBaselineOffsetPx > 0
+      ? contentFitBaselineOffsetPx
+      : 0;
+
   return (
     <div className="flex h-full flex-col">
       {isEmbed && truncated && <TruncatedBanner />}
@@ -1010,8 +1032,18 @@ export function HtmlCommentViewer({
         </div>
       )}
       <div ref={previewContainerRef} className="relative min-h-0 flex-1 overflow-hidden">
-        <div className="h-full w-full" style={htmlPreviewZoomStyle(zoom)}>
-          {preview}
+        <div
+          data-testid="html-preview-measure-frame"
+          className="h-full"
+          style={
+            undockedMeasureOffset > 0
+              ? { width: `calc(100% + ${undockedMeasureOffset}px)` }
+              : { width: "100%" }
+          }
+        >
+          <div className="h-full w-full" style={htmlPreviewZoomStyle(zoom)}>
+            {preview}
+          </div>
         </div>
         <div
           role="status"

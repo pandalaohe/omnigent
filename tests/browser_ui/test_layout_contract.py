@@ -1799,12 +1799,19 @@ def test_right_panel_docked_file_tree_desktop_and_phone(
     assert chat_box_undocked is not None
     assert abs(chat_box_docked["width"] - chat_box_undocked["width"]) <= 1
 
-    # Phone 390px: opening a file uses the mobile overlay viewer with no docked tree or overflow.
+    # Phone 390px: opening a file uses the fixed mobile overlay viewer with the rail hidden,
+    # no docked tree, and zero horizontal document overflow.
     page.set_viewport_size({"width": 390, "height": 844})
     page.goto(f"{chat.url}?file=README.md")
-    expect(page.get_by_text("Workspace overview")).to_be_visible(timeout=15_000)
+    expect(rail).to_be_hidden(timeout=15_000)
+    mobile_viewer = page.get_by_test_id("file-viewer")
+    expect(mobile_viewer).to_be_visible(timeout=15_000)
+    expect(mobile_viewer).to_have_css("position", "fixed", timeout=10_000)
+    expect(mobile_viewer).to_contain_text("Workspace overview", timeout=15_000)
     expect(page.get_by_test_id("workspace-docked-file-tree")).to_have_count(0)
-    assert_layout(page.locator("body"), "docked-tree-phone-390", shot_dir)
+    assert_layout(mobile_viewer, "docked-tree-phone-390", shot_dir)
+    overflow = page.evaluate("() => document.documentElement.scrollWidth - window.innerWidth")
+    assert overflow <= 1, f"390px phone viewport overflowed horizontally by {overflow}px"
     page.screenshot(path=str(shot_dir / "docked-tree-phone-390.png"))
 
 

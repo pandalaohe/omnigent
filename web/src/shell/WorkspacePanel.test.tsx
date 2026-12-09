@@ -4838,6 +4838,107 @@ describe("WorkspacePanel docked file list", () => {
     expect(onRightRailTabChange).toHaveBeenCalledWith("files");
   });
 
+  it("guards unsaved file edits on Content Search shortcut and adjacent permanent-tab navigation", () => {
+    type CommandListener = (event: { command: string; browserViewId: string | null }) => void;
+    let sendDesktopCommand: CommandListener = () => {};
+    const prevDesktop = (window as { omnigentDesktop?: unknown }).omnigentDesktop;
+    resetDesktopCommandsForTests();
+    Object.assign(window, {
+      omnigentDesktop: {
+        kind: "electron",
+        onDesktopCommand: (callback: CommandListener) => {
+          sendDesktopCommand = callback;
+          return () => {};
+        },
+        setDesktopCommandState: () => {},
+      },
+    });
+    try {
+      writePinnedWorkspaceTabs(["files"]);
+      const allow: (() => void)[] = [];
+      const fileGuard = vi.fn<FileNavigationGuard>((_path, _options, commit) => {
+        allow.push(commit);
+      });
+      const { onRightRailTabChange, onReveal } = renderWorkspace({
+        open: false,
+        showContentSearch: true,
+        openFiles: ["src/a.ts"],
+        selectedFilePath: "src/a.ts",
+        fileGuard,
+      });
+
+      // Content Search shortcut must route switch, reveal, and focus through the file guard.
+      fireEvent.keyDown(window, { code: "KeyF", ctrlKey: true, shiftKey: true });
+      expect(fileGuard).toHaveBeenCalledTimes(1);
+      expect(onRightRailTabChange).not.toHaveBeenCalled();
+      expect(onReveal).not.toHaveBeenCalled();
+
+      act(() => allow[0]!());
+      expect(onRightRailTabChange).toHaveBeenCalledWith("content-search");
+      expect(onReveal).toHaveBeenCalledTimes(1);
+
+      // Adjacent-tab navigation to a permanent tab must not reveal a collapsed rail before the guard approves.
+      onRightRailTabChange.mockClear();
+      onReveal.mockClear();
+      sendDesktopCommand({ command: "next-tab", browserViewId: null });
+      expect(fileGuard).toHaveBeenCalledTimes(2);
+      expect(onRightRailTabChange).not.toHaveBeenCalled();
+      expect(onReveal).not.toHaveBeenCalled();
+
+      act(() => allow[1]!());
+      expect(onRightRailTabChange).toHaveBeenCalledWith("files");
+      expect(onReveal).toHaveBeenCalledTimes(1);
+    } finally {
+      resetDesktopCommandsForTests();
+      if (prevDesktop === undefined) {
+        delete (window as { omnigentDesktop?: unknown }).omnigentDesktop;
+      } else {
+        Object.assign(window, { omnigentDesktop: prevDesktop });
+      }
+    }
+  });
+
+  it("preserves fractional maximized width on drag and undocks if the rail shrinks below minimum fit mid-drag", () => {
+    const fractionalWidth = defaultThreshold + 0.625;
+    const clientWidthSpy = vi
+      .spyOn(HTMLElement.prototype, "clientWidth", "get")
+      .mockReturnValue(Math.round(fractionalWidth));
+    const offsetWidthSpy = vi
+      .spyOn(HTMLElement.prototype, "offsetWidth", "get")
+      .mockReturnValue(Math.round(fractionalWidth));
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockReturnValue({ left: 0, right: fractionalWidth, width: fractionalWidth } as DOMRect);
+    try {
+      const { rerender } = renderWorkspace({
+        width: 480,
+        maximized: true,
+        rightRailTab: "files",
+        openFiles: ["src/App.tsx"],
+        selectedFilePath: "src/App.tsx",
+      });
+      const handle = screen.getByTestId("workspace-docked-file-tree-resize-handle");
+      fireEvent.pointerDown(handle, { clientX: 300 });
+      fireEvent.pointerMove(window, { clientX: 400 });
+      expect(screen.getByTestId("workspace-docked-file-tree")).toHaveStyle({ width: "300px" });
+      fireEvent.pointerUp(window);
+      expect(readPanelSizePreference("dockedFileTreeWidthPx")).toBe(300);
+
+      // Start dragging in non-maximized mode, then shrink below 800 + 220 = 1020px mid-drag:
+      // the drag latch must release instead of squeezing the file viewer below 800px.
+      rerender({ maximized: false, width: defaultThreshold });
+      const activeHandle = screen.getByTestId("workspace-docked-file-tree-resize-handle");
+      fireEvent.pointerDown(activeHandle, { clientX: 300 });
+      rerender({ maximized: false, width: DOCKED_FILE_VIEW_MIN_WIDTH_PX + 219 });
+      expect(screen.queryByTestId("workspace-docked-file-tree")).toBeNull();
+      fireEvent.pointerUp(window);
+    } finally {
+      rectSpy.mockRestore();
+      offsetWidthSpy.mockRestore();
+      clientWidthSpy.mockRestore();
+    }
+  });
+
   it("measures maximized content width synchronously even when ResizeObserver never fires", () => {
     const savedRO = globalThis.ResizeObserver;
     globalThis.ResizeObserver = class {

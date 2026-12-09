@@ -128,7 +128,11 @@ import {
   type WorkspaceTabStripLayoutInfo,
 } from "./WorkspaceTabsScroller";
 import { FilesPanel } from "./FilesPanel";
-import { DOCKED_FILE_TREE_WIDTH_SPEC, shouldDockFileTree } from "./workspaceDockedFileTree";
+import {
+  DOCKED_FILE_TREE_MIN_WIDTH_PX,
+  DOCKED_FILE_TREE_WIDTH_SPEC,
+  shouldDockFileTree,
+} from "./workspaceDockedFileTree";
 import { resolveWorkspaceActiveView } from "./workspaceActiveView";
 import { ContentSearchPanel } from "./ContentSearchPanel";
 import { FileViewer } from "./FileViewer";
@@ -1704,9 +1708,11 @@ function WorkspacePanelImpl({
         return;
       event.preventDefault();
       event.stopPropagation();
-      onRightRailTabChange("content-search");
-      onReveal?.();
-      setContentSearchFocusSession(conversationId);
+      leaveFileRef.current(null, () => {
+        onRightRailTabChange("content-search");
+        onReveal?.();
+        setContentSearchFocusSession(conversationId);
+      });
     };
     // Capture so workspace search also works from Monaco and terminal inputs.
     window.addEventListener("keydown", handleKeyDown, true);
@@ -2089,7 +2095,6 @@ function WorkspacePanelImpl({
     active: boolean;
     select: () => void;
     disabled: boolean;
-    selfGuarded?: boolean;
   }[] = [
     ...[...visiblePermanentTabs, ...visibleOpenPanels].map((tab) => ({
       key: tab,
@@ -2100,9 +2105,8 @@ function WorkspacePanelImpl({
         !browserSelected &&
         !sideChatSelected &&
         rightRailTab === tab,
-      select: () => selectPermanentTab(tab),
+      select: () => commitPermanentTab(tab),
       disabled: false,
-      selfGuarded: true,
     })),
     ...openFiles.map((path) => ({
       key: `file:${path}`,
@@ -2192,11 +2196,12 @@ function WorkspacePanelImpl({
     effectivePanelWidth > 0 ? effectivePanelWidth : null,
   );
   // Dock the file tree beside the open file only when the right panel already has room for both.
-  // Keep docked during an active drag so fractional widths never drop the handle before release.
+  // Keep docked during an active drag while the panel can still fit the minimum tree and viewer.
   const canDockFileTree = showFilesPanel && !pending && fileViewerInFront && !isMobile && open;
   const fileTreeDocked =
     canDockFileTree &&
-    (dockedTreeResize.resizing ||
+    ((dockedTreeResize.resizing &&
+      shouldDockFileTree(effectivePanelWidth, DOCKED_FILE_TREE_MIN_WIDTH_PX)) ||
       shouldDockFileTree(effectivePanelWidth, dockedTreeResize.preferredWidth));
   // Latch the full tree once shown while a file stays open so undocking preserves expansion,
   // scroll, and search/filter inputs; Changes stays mounted independently with its own state.
@@ -2312,8 +2317,8 @@ function WorkspacePanelImpl({
       target.select();
       onReveal?.();
     };
-    // Opening a file or self-guarded panel asks about the one on screen itself; any other tab replaces it here.
-    if (target.key.startsWith("file:") || target.selfGuarded) show();
+    // Opening a file asks about the one on screen itself; any other tab replaces it here.
+    if (target.key.startsWith("file:")) show();
     else leaveFileRef.current(null, show);
   };
   // Tabs that "Close other tabs" and "Close all tabs" close, in strip order. Shells
@@ -2775,7 +2780,10 @@ function WorkspacePanelImpl({
                     {panelOptions.map((option) => (
                       <DropdownMenuItem
                         key={option.key}
-                        onSelect={option.select}
+                        onSelect={() => {
+                          if (option.key.startsWith("file:")) option.select();
+                          else leaveFileRef.current(null, option.select);
+                        }}
                         disabled={option.disabled}
                         title={option.label}
                         aria-current={option.active ? "true" : undefined}

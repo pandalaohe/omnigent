@@ -158,6 +158,8 @@ function renderViewer(
       sel: { start_index: number; end_index: number; anchor_content: string } | null,
     ) => void;
     openFile?: (path: string) => void;
+    onContentFitWidth?: (width: number | null) => void;
+    contentFitBaselineOffsetPx?: number;
   } = {},
 ) {
   const onFrameChange = props.onFrameChange ?? vi.fn();
@@ -179,6 +181,8 @@ function renderViewer(
             onFrameChange={onFrameChange}
             onAnnotationOrphansChange={onAnnotationOrphansChange}
             onAnnotateControlChange={onAnnotateControlChange}
+            onContentFitWidth={props.onContentFitWidth}
+            contentFitBaselineOffsetPx={props.contentFitBaselineOffsetPx}
           />
         )}
       </AnnotateToolbarStub>
@@ -1944,6 +1948,50 @@ describe("HtmlCommentViewer zoom", () => {
     );
     expect(onSetActiveSelection).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: "Add comment" })).toBeNull();
+    port.close();
+  });
+
+  it("measures initial HTML fit at the undocked iframe width and restores docked width on ready", async () => {
+    const onContentFitWidth = vi.fn();
+    const { rerender } = renderViewer({
+      content: "<body><p>Wide preview</p></body>",
+      onContentFitWidth,
+      contentFitBaselineOffsetPx: 300,
+    });
+    const iframe = await screen.findByTitle("HTML preview");
+    const measureFrame = screen.getByTestId("html-preview-measure-frame");
+    // Before ready, the preview lays out at the undocked rail width (100% + docked tree offset).
+    expect(measureFrame).toHaveStyle({ width: "calc(100% + 300px)" });
+
+    const { port, send } = await connectHtmlPreviewBridge(iframe as HTMLIFrameElement);
+    send({ type: BRIDGE_MSG.ready, contentWidth: null });
+    await waitFor(() => expect(onContentFitWidth).toHaveBeenCalledWith(null));
+    expect(measureFrame).toHaveStyle({ width: "100%" });
+
+    // Resizing the docked tree after ready keeps width at 100% without re-handshaking.
+    rerender(
+      <ViewerContext openFile={vi.fn()}>
+        <AnnotateToolbarStub>
+          {(onAnnotateControlChange) => (
+            <HtmlCommentViewer
+              conversationId="conv_1"
+              path={ENTRY_PATH}
+              content="<body><p>Wide preview</p></body>"
+              truncated={false}
+              comments={[]}
+              activeSelection={null}
+              onSetActiveSelection={vi.fn()}
+              onFrameChange={vi.fn()}
+              onAnnotationOrphansChange={vi.fn()}
+              onAnnotateControlChange={onAnnotateControlChange}
+              onContentFitWidth={onContentFitWidth}
+              contentFitBaselineOffsetPx={420}
+            />
+          )}
+        </AnnotateToolbarStub>
+      </ViewerContext>,
+    );
+    expect(measureFrame).toHaveStyle({ width: "100%" });
     port.close();
   });
 });
