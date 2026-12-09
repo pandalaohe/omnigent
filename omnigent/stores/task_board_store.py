@@ -1701,6 +1701,14 @@ class TaskBoardStore:
             else:
                 if row is None:
                     raise ReportError("not_found", "uid", "Task not found", status=404)
+                if kind == "closed":
+                    target_progress = "completed" if disposition == "done" else "cancelled"
+                    target_resolution = None if disposition == "done" else disposition
+                    if (
+                        row.body.get("progress") == target_progress
+                        and row.body.get("omnigent.ai:resolution") == target_resolution
+                    ):
+                        return self._entries(session, owner, [row], history=True)[0]
                 if expected_sequence is not None and row.sequence != expected_sequence:
                     raise ReportError(
                         "sequence_conflict", "expected_sequence", "Task changed", status=409
@@ -1775,16 +1783,17 @@ class TaskBoardStore:
                     body[key] = value
             if not isinstance(body.get("title"), str) or not body["title"].strip():
                 raise ReportError("bad_value", "title", "Task title is required")
+            close_checklist: list[dict[str, Any]] | None = None
             if kind == "closed":
                 unticked = attention is not None and any(
-                    not line["done"] for line in attention.checklist
+                    not line.get("done") for line in attention.checklist
                 )
                 if unticked and (
                     close_gate == "block" or (close_gate == "remind" and not (note or "").strip())
                 ):
                     raise ReportError(
                         "checklist_incomplete",
-                        "reason",
+                        "checklist" if close_gate == "block" else "reason",
                         "Checklist has unticked lines",
                         status=409,
                     )
@@ -1800,6 +1809,19 @@ class TaskBoardStore:
                             payload={"reason": note},
                         )
                     )
+                close_checklist = [
+                    {
+                        "id": line.get("id"),
+                        "text": line["text"],
+                        "done": bool(line.get("done")),
+                        "state": "done" if line.get("done") else "open",
+                        "actor": line.get("actor"),
+                        "at": line.get("at"),
+                        "evidence": line.get("evidence"),
+                    }
+                    for line in (attention.checklist if attention is not None else [])
+                    if isinstance(line, dict) and isinstance(line.get("text"), str)
+                ]
                 body["progress"] = "completed" if disposition == "done" else "cancelled"
                 if disposition == "done":
                     body.pop("omnigent.ai:resolution", None)
@@ -1932,11 +1954,13 @@ class TaskBoardStore:
             _record_counter_delta(scope_deltas, hour_deltas, before_state, after_state)
             _apply_counter_deltas(session, owner, scope_deltas, hour_deltas)
             entry_id = uuid.uuid4().hex
-            entry = {"id": entry_id, "kind": kind, "time": stamp, "actor": actor}
+            entry: dict[str, Any] = {"id": entry_id, "kind": kind, "time": stamp, "actor": actor}
             if label:
                 entry["label"] = label
             if note:
                 entry["note"] = note
+            if close_checklist is not None:
+                entry["checklist"] = close_checklist
             session.add(
                 SqlTaskBoardHistory(
                     owner_id=owner,

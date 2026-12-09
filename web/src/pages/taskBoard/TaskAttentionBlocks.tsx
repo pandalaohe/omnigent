@@ -50,6 +50,8 @@ import {
   type ReminderWhen,
 } from "./taskAttentionApi";
 import { TaskAgeChip } from "./TaskAttentionGlyphs";
+import { TaskBoardFold } from "./TaskBoardFold";
+import { cardChecklistSuggestions, type ChecklistSuggestion } from "./taskBoardCardData";
 import { isOpenTask, type BoardTask } from "./taskBoardData";
 import type { BoardSession } from "./taskBoardNative";
 import { formatDate, t } from "./taskBoardText";
@@ -239,6 +241,8 @@ function TaskAttentionBlocksBody({
   const age = open ? ageChipState(taskStartMs(task), effectiveExpected, Date.now(), silent) : null;
   const checklist = data?.checklist ?? [];
   const ckSummary = checklistSummary(checklist);
+  const checklistSuggestions = open ? cardChecklistSuggestions(task, checklist) : [];
+  const unmountedSuggestions = checklistSuggestions.filter((item) => !item.mounted);
   const closeGate = settingsQuery.data?.project.close_gate ?? "remind";
   const liveSessions = sessions.filter((s) => !s.archived);
 
@@ -319,6 +323,35 @@ function TaskAttentionBlocksBody({
       setNewCheckText("");
     });
   };
+
+  const mountSuggestions = async (items: ChecklistSuggestion[]) => {
+    const remainingSlots = Math.max(0, 50 - checklist.length);
+    const pending = items.filter((item) => !item.mounted).slice(0, remainingSlots);
+    if (!pending.length) {
+      setError(t("attn.error.checklistLimit"));
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setStatus(null);
+    try {
+      for (const item of pending) {
+        // eslint-disable-next-line no-await-in-loop
+        await addChecklistLine(ref, item.text, item.state === "done");
+      }
+    } catch (err) {
+      setError(formatAttentionError(err));
+    } finally {
+      invalidate(ref);
+      setBusy(false);
+    }
+  };
+
+  const handleMountSuggestion = (item: ChecklistSuggestion) => {
+    void mountSuggestions([item]);
+  };
+
+  const handleMountAllSuggestions = () => mountSuggestions(unmountedSuggestions);
 
   const handleCloseNative = () => {
     if (closeGate === "block" && ckSummary.unticked > 0) {
@@ -874,6 +907,63 @@ function TaskAttentionBlocksBody({
               </li>
             ))}
           </ul>
+        )}
+        {checklistSuggestions.length > 0 && (
+          <TaskBoardFold
+            id={`checklist-suggestions:${ref}`}
+            className="tb-attn-ck-sugg"
+            summary={
+              unmountedSuggestions.length > 0
+                ? t("attn.checklist.suggestionsSummary", { count: unmountedSuggestions.length })
+                : t("attn.checklist.suggestionsAllAdded", { count: checklistSuggestions.length })
+            }
+          >
+            {unmountedSuggestions.length > 1 && (
+              <div className="tb-attn-ck-sugg-bar">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  type="button"
+                  disabled={busy || checklist.length >= 50}
+                  onClick={() => void handleMountAllSuggestions()}
+                >
+                  {t("attn.checklist.mountAll", { count: unmountedSuggestions.length })}
+                </Button>
+              </div>
+            )}
+            <ul className="tb-attn-ck-sugg-list">
+              {checklistSuggestions.map((item) => (
+                <li key={`${item.origin}:${item.text}`} className={item.mounted ? "mounted" : ""}>
+                  <button
+                    type="button"
+                    className="tb-attn-icon-btn"
+                    disabled={busy || item.mounted || checklist.length >= 50}
+                    aria-label={
+                      item.mounted
+                        ? t("attn.checklist.mountedItem", { text: item.text })
+                        : t("attn.checklist.mountItem", { text: item.text })
+                    }
+                    title={
+                      item.mounted
+                        ? t("attn.checklist.mounted")
+                        : t("attn.checklist.mountItem", { text: item.text })
+                    }
+                    onClick={() => handleMountSuggestion(item)}
+                  >
+                    {item.mounted ? (
+                      <CheckIcon size={12} aria-hidden="true" />
+                    ) : (
+                      <PlusIcon size={12} aria-hidden="true" />
+                    )}
+                  </button>
+                  <span className="tb-attn-ck-sugg-text">{item.text}</span>
+                  <span className="tb-attn-ck-sugg-origin">
+                    {t(`attn.checklist.origin.${item.origin}`)}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </TaskBoardFold>
         )}
         <form
           className="tb-attn-inline-form"

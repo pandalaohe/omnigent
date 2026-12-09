@@ -764,3 +764,61 @@ it("preserves explicit hex-like user key and series labels in the card", () => {
   mount(hexTask, undefined, [], [hexTask], true);
   expect(screen.getAllByText(hexLabel).length).toBeGreaterThanOrEqual(2);
 });
+
+it("renders close-time checklist snapshot on closed native cards and percent fallback on reported cards", () => {
+  const closedNative: BoardTask = {
+    uid: "native-done",
+    title: "Closed native work",
+    progress: "completed",
+    "omnigent.ai:source": "native",
+    "omnigent.ai:history": [
+      {
+        id: "close-1",
+        time: "2026-12-08T05:00:00Z",
+        kind: "closed",
+        checklist: [
+          { id: "c1", text: "Unit checks green", done: true, state: "done", evidence: "ok" },
+          { id: "c2", text: "Follow-up doc", done: false, state: "open", evidence: null },
+        ],
+      },
+    ],
+  };
+  mount(closedNative, undefined, false, [closedNative]);
+  const block = screen.getByRole("region", { name: "Checklist at close" });
+  expect(within(block).getByText("1/2")).toBeTruthy();
+  expect(within(block).getByText("Unit checks green")).toBeTruthy();
+  expect(within(block).getByText("ok")).toBeTruthy();
+  expect(within(block).getByText("Follow-up doc")).toBeTruthy();
+
+  cleanup();
+  const emptyCloseNative: BoardTask = {
+    uid: "native-empty",
+    title: "Closed native with empty list",
+    progress: "completed",
+    "omnigent.ai:source": "native",
+    "omnigent.ai:history": [
+      { id: "close-2", time: "2026-12-08T05:00:00Z", kind: "closed", checklist: [] },
+    ],
+  };
+  mount(emptyCloseNative, undefined, false, [emptyCloseNative]);
+  expect(
+    within(screen.getByRole("region", { name: "Checklist at close" })).getByText(
+      "No checklist items at close.",
+    ),
+  ).toBeTruthy();
+
+  cleanup();
+  const percentOnlyReported: BoardTask = {
+    uid: "rep-pct",
+    title: "Legacy reporter task",
+    progress: "in-process",
+    percentComplete: 75,
+    "omnigent.ai:source": "example",
+  };
+  mount(percentOnlyReported, undefined, false, [percentOnlyReported]);
+  expect(
+    within(screen.getByRole("region", { name: "Checklist" })).getByText(
+      "75% complete; the source does not send checklist items.",
+    ),
+  ).toBeTruthy();
+});

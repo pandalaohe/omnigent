@@ -260,9 +260,13 @@ class AttentionStore:
 
         return self._write(owner, actor, ref, change)
 
-    def checklist_add(self, owner: str, actor: str, ref: str, text: str) -> dict[str, Any]:
+    def checklist_add(
+        self, owner: str, actor: str, ref: str, text: str, *, done: bool = False
+    ) -> dict[str, Any]:
         if not isinstance(text, str) or not text.strip() or len(text) > 300:
             raise _invalid("text", "Checklist text must contain 1–300 characters")
+        if type(done) is not bool:
+            raise _invalid("done", "Expected boolean")
 
         def change(row: SqlTaskBoardAttention, now: float) -> list[tuple[str, dict[str, Any]]]:
             if len(row.checklist) >= 50:
@@ -270,7 +274,7 @@ class AttentionStore:
             line = {
                 "id": uuid.uuid4().hex,
                 "text": text,
-                "done": False,
+                "done": done,
                 "actor": actor,
                 "at": now,
                 "evidence": None,

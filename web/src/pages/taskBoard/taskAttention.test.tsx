@@ -709,6 +709,149 @@ describe("TaskAttentionBlocks", () => {
       ),
     );
   });
+
+  it("mounts suggested acceptance items into the native checklist with one click", async () => {
+    const detail: AttentionItemDetail = {
+      ref: "feed/rep-9",
+      star: 0,
+      star_actor: null,
+      star_at: null,
+      watch: false,
+      watch_reason: null,
+      expected_by: null,
+      effective_expected_by: null,
+      snooze_until: null,
+      snooze_on_activity: false,
+      pinned_note: null,
+      pinned_actor: null,
+      checklist: [
+        {
+          id: "ck-existing",
+          text: "Already mounted",
+          done: false,
+          actor: "user:local",
+          at: 1700000000,
+          evidence: null,
+        },
+      ],
+      updated_at: 1700000000,
+      events: [],
+    };
+    let nextId = 1;
+    mocks.fetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (
+        url.startsWith("/v1/me/tasks/attention/item") &&
+        (!init?.method || init.method === "GET")
+      ) {
+        return Response.json(detail);
+      }
+      if (url.startsWith("/v1/me/attention/settings")) {
+        return Response.json({
+          personal: {
+            timezone: "UTC",
+            auto_watch: { created: true, dispatched: true, replied: true },
+            window_minutes: 30,
+            wake_cap_hour: 3,
+            wake_cap_day: 20,
+            quiet_hours: { enabled: false, start: "23:00", end: "07:00" },
+            digests: [],
+          },
+          project: {
+            coordinator_session_id: null,
+            expected_default_hours: 24,
+            stall_after_minutes: 120,
+            max_nudges: 2,
+            close_gate: "remind",
+            done_unticked_nudge: true,
+          },
+        });
+      }
+      if (url.startsWith("/v1/me/schedule")) {
+        return Response.json({
+          target: "all",
+          reminders: [],
+          deliveries: [],
+          items: [],
+          excluded_sources: ["flows"],
+          notes: "",
+          window_minutes: 30,
+        });
+      }
+      if (url.startsWith("/v1/me/tasks/attention/checklist") && init?.method === "POST") {
+        const body = JSON.parse(String(init.body)) as { text: string; done?: boolean };
+        detail.checklist = [
+          ...detail.checklist,
+          {
+            id: `ck-new-${nextId++}`,
+            text: body.text,
+            done: Boolean(body.done),
+            actor: "user:local",
+            at: 1700000100,
+            evidence: null,
+          },
+        ];
+        return Response.json(detail);
+      }
+      if (url.startsWith("/v1/me/tasks/attention/checklist") && init?.method === "PATCH") {
+        const parsed = new URL(url, "http://test");
+        const lineId = parsed.searchParams.get("line");
+        const body = JSON.parse(String(init.body)) as { done: boolean };
+        detail.checklist = detail.checklist.map((line) =>
+          line.id === lineId ? { ...line, done: body.done } : line,
+        );
+        return Response.json(detail);
+      }
+      return Response.json({});
+    });
+
+    const reportedTask: BoardTask = {
+      uid: "rep-9",
+      title: "Reported task with feed and acceptance items",
+      progress: "in-process",
+      "omnigent.ai:source": "feed",
+      "omnigent.ai:checklist": [
+        { state: "open", text: "Already mounted" },
+        { state: "done", text: "Source done item" },
+        { state: "dropped", text: "Dropped source item" },
+      ],
+      description: "## Acceptance\n- [ ] Verify close snapshot\n- [ ] Check mobile width",
+    };
+
+    renderWithQuery(<TaskAttentionBlocks task={reportedTask} sessions={sessions} />);
+    const foldSummary = await screen.findByText(/Suggested items/);
+    fireEvent.click(foldSummary);
+
+    expect(screen.queryByText("Dropped source item")).toBeNull();
+    expect(screen.getByText("Verify close snapshot")).toBeTruthy();
+
+    // One-click mount of a done source item sends one atomic POST with done=true (no PATCH).
+    fireEvent.click(screen.getByRole("button", { name: "Add Source done item to checklist" }));
+    await waitFor(() =>
+      expect(mocks.fetch).toHaveBeenCalledWith(
+        "/v1/me/tasks/attention/checklist?ref=feed%2Frep-9",
+        expect.objectContaining({
+          method: "POST",
+          body: JSON.stringify({ text: "Source done item", done: true }),
+        }),
+      ),
+    );
+    expect(mocks.fetch).not.toHaveBeenCalledWith(
+      expect.stringContaining("/v1/me/tasks/attention/checklist"),
+      expect.objectContaining({ method: "PATCH" }),
+    );
+
+    // One-click Add all mounts the remaining acceptance items.
+    fireEvent.click(screen.getByRole("button", { name: /Add all/ }));
+    await waitFor(() =>
+      expect(mocks.fetch).toHaveBeenCalledWith(
+        "/v1/me/tasks/attention/checklist?ref=feed%2Frep-9",
+        expect.objectContaining({
+          method: "POST",
+          body: JSON.stringify({ text: "Check mobile width" }),
+        }),
+      ),
+    );
+  });
 });
 
 describe("TaskScheduleList and TaskNativeCreate", () => {

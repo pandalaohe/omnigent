@@ -529,8 +529,11 @@ export function TaskBoardDetail({
       onSelect={onSelect}
     />
   );
-  const checklistBlock = current["omnigent.ai:source"] !== "native" && (
-    <TaskChecklistBlock task={current} />
+  const checklistBlock = (current["omnigent.ai:source"] !== "native" || !isOpenTask(current)) && (
+    <TaskChecklistBlock
+      task={current}
+      loading={query.isLoading && !Array.isArray(current["omnigent.ai:history"])}
+    />
   );
   const footer = (quote.length > 0 || commits.length > 0) && (
     <footer className="tb-dc-footer">

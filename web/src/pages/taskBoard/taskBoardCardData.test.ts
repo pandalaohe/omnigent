@@ -4,9 +4,11 @@ import {
   CARD_RELATIONS_PER_SIDE,
   cardBadge,
   cardChecklist,
+  cardChecklistSuggestions,
   cardRelations,
   cardSessionGroups,
   cardSteps,
+  hasCloseChecklistSnapshot,
   overlayGroups,
   relationLookupRefs,
 } from "./taskBoardCardData";
@@ -279,6 +281,146 @@ describe("card badge, steps, checklist and sessions", () => {
       done: 0,
       total: 0,
     });
+    // Previously stored reported items with an invalid state never fall back to `done: true`.
+    const badReported = task("bad-rep", {
+      progress: "completed",
+      "omnigent.ai:checklist": [
+        { state: "bogus", done: true, text: "Invalid state" },
+        { state: "done", text: "Valid item" },
+      ] as unknown as BoardTask["omnigent.ai:checklist"],
+    });
+    expect(cardChecklist(badReported)).toEqual({
+      atClose: true,
+      items: [{ state: "done", text: "Valid item" }],
+      done: 1,
+      total: 1,
+    });
+  });
+
+  it("reads the latest close-time checklist snapshot from history on closed native tasks", () => {
+    const closedNative = task("n-1", {
+      "omnigent.ai:source": "native",
+      progress: "completed",
+      "omnigent.ai:history": [
+        {
+          id: "h1",
+          time: "2026-12-08T01:00:00Z",
+          kind: "closed",
+          checklist: [{ id: "old", text: "First pass", done: false, state: "open" }],
+        },
+        { id: "h2", time: "2026-12-08T02:00:00Z", kind: "reopened" },
+        {
+          id: "h3",
+          time: "2026-12-08T03:00:00Z",
+          kind: "closed",
+          checklist: [
+            {
+              id: "c1",
+              text: "Unit tests pass",
+              done: true,
+              state: "done",
+              evidence: "5 passed",
+            },
+            { id: "c2", text: "Docs updated", done: false, state: "open", evidence: null },
+          ],
+        },
+      ],
+    });
+    expect(hasCloseChecklistSnapshot(closedNative)).toBe(true);
+    expect(cardChecklist(closedNative)).toEqual({
+      atClose: true,
+      items: [
+        { state: "done", text: "Unit tests pass", evidence: "5 passed" },
+        { state: "open", text: "Docs updated" },
+      ],
+      done: 1,
+      total: 2,
+    });
+
+    const emptySnapshot = task("n-empty", {
+      "omnigent.ai:source": "native",
+      progress: "completed",
+      "omnigent.ai:history": [
+        { id: "h1", time: "2026-12-08T03:00:00Z", kind: "closed", checklist: [] },
+      ],
+    });
+    expect(hasCloseChecklistSnapshot(emptySnapshot)).toBe(true);
+    expect(cardChecklist(emptySnapshot).total).toBe(0);
+
+    const legacyClosed = task("n-legacy", {
+      "omnigent.ai:source": "native",
+      progress: "completed",
+      "omnigent.ai:history": [{ id: "h1", time: "2026-12-08T03:00:00Z", kind: "closed" }],
+    });
+    expect(hasCloseChecklistSnapshot(legacyClosed)).toBe(false);
+
+    const reopened = task("n-open", {
+      "omnigent.ai:source": "native",
+      progress: "in-process",
+      "omnigent.ai:history": closedNative["omnigent.ai:history"],
+    });
+    expect(cardChecklist(reopened)).toEqual({ atClose: false, items: [], done: 0, total: 0 });
+
+    // Reported cards never fall back to unvalidated history properties.
+    const reportedWithHistory = task("rep-hist", {
+      "omnigent.ai:source": "feed",
+      progress: "completed",
+      "omnigent.ai:history": [
+        {
+          id: "h1",
+          time: "2026-12-08T03:00:00Z",
+          kind: "closed",
+          checklist: [{ text: "x".repeat(501), done: true, state: "bogus" }],
+        },
+      ],
+    });
+    expect(hasCloseChecklistSnapshot(reportedWithHistory)).toBe(false);
+    expect(cardChecklist(reportedWithHistory)).toEqual({
+      atClose: true,
+      items: [],
+      done: 0,
+      total: 0,
+    });
+  });
+
+  it("extracts one-click checklist suggestions from source items and GFM description safely", () => {
+    const emojiOverflow = `${"A".repeat(298)}😀${"B".repeat(10)}`;
+    const sourceTask = task("r-1", {
+      "omnigent.ai:checklist": [
+        { state: "open", text: "Run DB lanes" },
+        { state: "done", text: "Update schema" },
+        { state: "dropped", text: "Obsolete step" },
+      ],
+      description: [
+        "## Acceptance",
+        "- [ ] Run DB lanes",
+        "  ```sh",
+        "  npm run build",
+        "  ```",
+        "1. [ ] Check ordered task list",
+        "````md",
+        "```md",
+        "- [ ] Ignore nested fenced example",
+        "```",
+        "````",
+        `* [x] ${emojiOverflow}`,
+      ].join("\n"),
+    });
+    const suggestions = cardChecklistSuggestions(sourceTask, [{ text: "Run DB lanes" }]);
+    expect(suggestions).toEqual([
+      { text: "Run DB lanes", state: "open", origin: "source", mounted: true },
+      { text: "Update schema", state: "done", origin: "source", mounted: false },
+      { text: "Check ordered task list", state: "open", origin: "description", mounted: false },
+      {
+        text: `${"A".repeat(298)}😀…`,
+        state: "done",
+        origin: "description",
+        mounted: false,
+      },
+    ]);
+    // Ensure clipping never produces a lone UTF-16 surrogate.
+    const serialized = JSON.stringify(suggestions);
+    expect(serialized).not.toMatch(/\\ud[89ab][0-9a-f]{2}(?!\\ud[c-f][0-9a-f]{2})/i);
   });
 
   it("lists every current session and the five latest past ones", () => {

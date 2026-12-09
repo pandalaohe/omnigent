@@ -53,6 +53,15 @@ export interface BoardTask {
   relatedTo?: Record<string, { relation: Record<string, boolean> }>;
   links?: Record<string, { href: string; rel?: string; title?: string }>;
 }
+export interface TaskHistoryChecklistItem {
+  id?: string | null;
+  text: string;
+  done?: boolean;
+  state?: string;
+  actor?: string | null;
+  at?: number | null;
+  evidence?: string | null;
+}
 export interface TaskHistory {
   id: string;
   time: string;
@@ -63,6 +72,7 @@ export interface TaskHistory {
   field?: string;
   from?: string;
   to?: string;
+  checklist?: TaskHistoryChecklistItem[];
 }
 export interface TaskSource {
   snapshot?: SourcePin;
