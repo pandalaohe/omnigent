@@ -3256,6 +3256,39 @@ class SqlTaskBoardScopeCount(OmnigentBase):
     open_n: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
 
 
+class SqlTaskBoardSessionTask(OmnigentBase):
+    """Reverse index mapping a session to the task board items it worked on."""
+
+    __tablename__ = "task_board_session_tasks"
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
+    )
+    owner_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    session_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    source_id: Mapped[str] = mapped_column(_task_board_key(64), primary_key=True)
+    uid: Mapped[str] = mapped_column(_task_board_key(255), primary_key=True)
+    first_at: Mapped[float] = mapped_column(Double, nullable=False)
+    last_at: Mapped[float] = mapped_column(Double, nullable=False)
+    __table_args__ = (
+        Index(
+            "ix_task_board_session_tasks_session_last",
+            "workspace_id",
+            "owner_id",
+            "session_id",
+            "last_at",
+            "source_id",
+            "uid",
+        ),
+        Index(
+            "ix_task_board_session_tasks_item",
+            "workspace_id",
+            "owner_id",
+            "source_id",
+            "uid",
+        ),
+    )
+
+
 class SqlTaskBoardHistory(OmnigentBase):
     __tablename__ = "task_board_history"
     workspace_id: Mapped[int] = mapped_column(

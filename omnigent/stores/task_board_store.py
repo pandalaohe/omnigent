@@ -15,7 +15,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, TypeVar
 
-from sqlalchemy import and_, case, delete, func, or_, select
+from sqlalchemy import and_, case, delete, func, or_, select, tuple_
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -29,6 +29,7 @@ from omnigent.db.db_models import (
     SqlTaskBoardHistory,
     SqlTaskBoardItem,
     SqlTaskBoardScopeCount,
+    SqlTaskBoardSessionTask,
     SqlTaskBoardSource,
     current_workspace_id,
 )
@@ -39,12 +40,18 @@ from omnigent.db.utils import (
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.task_board.models import (
+    MAX_WORKED_BY_SPANS,
     NATIVE_SOURCE,
     OPEN_PROGRESS,
+    WORKED_BY_DIGEST_KEY,
     Report,
     ReportError,
     TaskBoardLimits,
     WriteOutcome,
+    compact_worked_by,
+    extract_worked_by_sessions,
+    normalize_task_body,
+    normalize_worked_by_session,
     planned_timestamp,
     reject_reserved_source,
     task_progress,
@@ -101,6 +108,14 @@ class HistoryQuery:
     changed_after: str | None = None
 
 
+@dataclass(frozen=True)
+class SessionTaskQuery:
+    session: str
+    include_gone: bool = False
+    cursor: str | None = None
+    limit: int = 20
+
+
 def _read_cursor(owner: str, kind: str, query: Any) -> tuple[str, dict[str, Any]]:
     filters = {
         key: value
@@ -119,7 +134,7 @@ def _read_cursor(owner: str, kind: str, query: Any) -> tuple[str, dict[str, Any]
         if not isinstance(cursor, dict) or cursor["query"] != fingerprint:
             raise ValueError
         position = cursor["position"]
-        expected = 3 if kind in {"changes", "closed"} else 4
+        expected = 3 if kind in {"changes", "closed", "session_tasks"} else 4
         if (
             not isinstance(position, list)
             or len(position) != expected
@@ -130,9 +145,9 @@ def _read_cursor(owner: str, kind: str, query: Any) -> tuple[str, dict[str, Any]
             utc_timestamp(cursor["through"])
         if kind in {"history", "changes"}:
             utc_timestamp(position[0] + "Z")
-        if kind == "closed":
-            parsed_closed = float(position[0])
-            if not math.isfinite(parsed_closed):
+        if kind in {"closed", "session_tasks"}:
+            parsed_num = float(position[0])
+            if not math.isfinite(parsed_num):
                 raise ValueError
         return fingerprint, cursor
     except (ValueError, KeyError, TypeError, UnicodeDecodeError, RecursionError):
@@ -366,6 +381,36 @@ def _apply_counter_deltas(
         else:
             row.closed_n = new_closed
             row.opened_n = new_opened
+
+
+def _upsert_session_task(
+    session: Session,
+    owner: str,
+    session_id: str,
+    source_id: str,
+    uid: str,
+    first_at: float,
+    last_at: float,
+) -> None:
+    ws = current_workspace_id()
+    row = session.get(SqlTaskBoardSessionTask, (ws, owner, session_id, source_id, uid))
+    if row is None:
+        session.add(
+            SqlTaskBoardSessionTask(
+                workspace_id=ws,
+                owner_id=owner,
+                session_id=session_id,
+                source_id=source_id,
+                uid=uid,
+                first_at=first_at,
+                last_at=last_at,
+            )
+        )
+    else:
+        if first_at < row.first_at:
+            row.first_at = first_at
+        if last_at > row.last_at:
+            row.last_at = last_at
 
 
 def _native_uid(timestamp: float) -> str:
@@ -724,12 +769,14 @@ class TaskBoardStore:
                 ).tuples()
             )
         project_key = _source_project_key(source_id, source.project_id)
+        preexisting_uids = set(items)
+        session_updates: dict[str, tuple[dict[str, tuple[float, float]], bool]] = {}
         scope_deltas: dict[tuple[str, str], int] = {}
         hour_deltas: dict[tuple[str, int], list[int]] = {}
         outcome = WriteOutcome()
         for task in report.tasks:
             uid = task["uid"]
-            body = {key: value for key, value in task.items() if key != "omnigent.ai:history"}
+            body = normalize_task_body(task)
             updated, sequence = utc_timestamp(task["updated"]), task.get("sequence", 0)
             item = items.get(uid)
             before_state = _counter_state(item, visible=visible)
@@ -772,6 +819,12 @@ class TaskBoardStore:
                     sequence,
                     timestamp,
                 )
+                raw_compacted = task.get("omnigent.ai:workedByCompacted")
+                preserve_existing = type(raw_compacted) is int and raw_compacted > 0
+                session_updates[uid] = (
+                    extract_worked_by_sessions(task.get("omnigent.ai:workedBy")),
+                    preserve_existing,
+                )
                 outcome.applied += 1
             elif incoming_version == stored_version and body == item.body:
                 outcome.unchanged += 1
@@ -806,6 +859,10 @@ class TaskBoardStore:
                 history_ids.add(identity)
                 outcome.history_added += 1
                 item.changed_at = timestamp
+        if session_updates:
+            self._sync_report_session_tasks(
+                session, owner, source_id, session_updates, preexisting_uids
+            )
         if report.group is not None and complete:
             version = report.group["updated"]
             if source.complete_version is not None and utc_sort_key(version) < utc_sort_key(
@@ -833,6 +890,81 @@ class TaskBoardStore:
             _apply_counter_deltas(session, owner, scope_deltas, hour_deltas)
         source.last_write = {"time": utc_text(timestamp), **asdict(outcome)}
         return outcome
+
+    def _sync_report_session_tasks(
+        self,
+        session: Session,
+        owner: str,
+        source_id: str,
+        updates: dict[str, tuple[dict[str, tuple[float, float]], bool]],
+        preexisting_uids: set[str],
+    ) -> None:
+        ws = current_workspace_id()
+        existing_by_uid: dict[str, dict[str, SqlTaskBoardSessionTask]] = {}
+        full_replace_uids = [
+            uid
+            for uid, (_desired, preserve) in updates.items()
+            if not preserve and uid in preexisting_uids
+        ]
+        for offset in range(0, len(full_replace_uids), 500):
+            chunk = full_replace_uids[offset : offset + 500]
+            for st_row in session.scalars(
+                select(SqlTaskBoardSessionTask).where(
+                    *self._scope(SqlTaskBoardSessionTask, owner),
+                    SqlTaskBoardSessionTask.source_id == source_id,
+                    SqlTaskBoardSessionTask.uid.in_(chunk),
+                )
+            ):
+                existing_by_uid.setdefault(st_row.uid, {})[st_row.session_id] = st_row
+
+        preserve_pairs = [
+            (sid, uid)
+            for uid, (desired, preserve_existing) in updates.items()
+            if preserve_existing and uid in preexisting_uids
+            for sid in desired
+        ]
+        for offset in range(0, len(preserve_pairs), 200):
+            pair_chunk = preserve_pairs[offset : offset + 200]
+            for st_row in session.scalars(
+                select(SqlTaskBoardSessionTask).where(
+                    *self._scope(SqlTaskBoardSessionTask, owner),
+                    SqlTaskBoardSessionTask.source_id == source_id,
+                    tuple_(
+                        SqlTaskBoardSessionTask.session_id,
+                        SqlTaskBoardSessionTask.uid,
+                    ).in_(pair_chunk),
+                )
+            ):
+                existing_by_uid.setdefault(st_row.uid, {})[st_row.session_id] = st_row
+
+        for uid, (desired, preserve_existing) in updates.items():
+            current = existing_by_uid.get(uid, {})
+            for sid, (first_at, last_at) in desired.items():
+                st_row = current.get(sid)
+                if st_row is None:
+                    session.add(
+                        SqlTaskBoardSessionTask(
+                            workspace_id=ws,
+                            owner_id=owner,
+                            session_id=sid,
+                            source_id=source_id,
+                            uid=uid,
+                            first_at=first_at,
+                            last_at=last_at,
+                        )
+                    )
+                elif preserve_existing:
+                    if first_at < st_row.first_at:
+                        st_row.first_at = first_at
+                    if last_at > st_row.last_at:
+                        st_row.last_at = last_at
+                elif st_row.first_at != first_at or st_row.last_at != last_at:
+                    st_row.first_at = first_at
+                    st_row.last_at = last_at
+            if not preserve_existing:
+                for sid, st_row in current.items():
+                    if sid not in desired:
+                        session.delete(st_row)
 
     def read_committed(
         self,
@@ -1239,6 +1371,11 @@ class TaskBoardStore:
         transaction: Session | None = None,
     ) -> int:
         """End open workedBy spans when their sessions archive."""
+        norm_ids = {
+            sid for raw in session_ids if raw and (sid := normalize_worked_by_session(raw))
+        }
+        if not norm_ids:
+            return 0
 
         def write(session: Session) -> int:
             self._lock_owner(session, owner)
@@ -1250,15 +1387,37 @@ class TaskBoardStore:
             )
             if source is None or not (source.snapshot_state or {}).get("native"):
                 return 0
-            rows = session.scalars(
-                select(SqlTaskBoardItem)
-                .where(
-                    *self._scope(SqlTaskBoardItem, owner),
-                    SqlTaskBoardItem.source_id == NATIVE_SOURCE,
+            sorted_sids = sorted(norm_ids)
+            candidate_uids: set[str] = set()
+            for offset in range(0, len(sorted_sids), 500):
+                chunk = sorted_sids[offset : offset + 500]
+                candidate_uids.update(
+                    session.scalars(
+                        select(SqlTaskBoardSessionTask.uid).where(
+                            *self._scope(SqlTaskBoardSessionTask, owner),
+                            SqlTaskBoardSessionTask.session_id.in_(chunk),
+                            SqlTaskBoardSessionTask.source_id == NATIVE_SOURCE,
+                        )
+                    )
                 )
-                .with_for_update()
-                .execution_options(populate_existing=True)
-            )
+            if not candidate_uids:
+                return 0
+            sorted_uids = sorted(candidate_uids)
+            rows: list[SqlTaskBoardItem] = []
+            for offset in range(0, len(sorted_uids), 500):
+                chunk = sorted_uids[offset : offset + 500]
+                rows.extend(
+                    session.scalars(
+                        select(SqlTaskBoardItem)
+                        .where(
+                            *self._scope(SqlTaskBoardItem, owner),
+                            SqlTaskBoardItem.source_id == NATIVE_SOURCE,
+                            SqlTaskBoardItem.uid.in_(chunk),
+                        )
+                        .with_for_update()
+                        .execution_options(populate_existing=True)
+                    )
+                )
             count = 0
             now = datetime.now(UTC).timestamp()
             if source.last_write:
@@ -1266,21 +1425,47 @@ class TaskBoardStore:
             for row in rows:
                 spans = [dict(span) for span in row.body.get("omnigent.ai:workedBy", [])]
                 active = [
-                    span for span in spans if span["session"] in session_ids and "to" not in span
+                    span
+                    for span in spans
+                    if normalize_worked_by_session(span["session"]) in norm_ids
+                    and "to" not in span
                 ]
                 if not active:
                     continue
                 now = max(now, row.changed_at + 0.000001)
                 stamp = utc_text(now)
                 for span in active:
-                    span["to"] = _work_span_end(span["from"], archived_at)
-                row.sequence += 1
-                row.body = {
+                    end_stamp = _work_span_end(span["from"], archived_at)
+                    span["to"] = end_stamp
+                    sid = normalize_worked_by_session(span["session"])
+                    if sid:
+                        _upsert_session_task(
+                            session,
+                            owner,
+                            sid,
+                            NATIVE_SOURCE,
+                            row.uid,
+                            utc_timestamp(span["from"]),
+                            utc_timestamp(end_stamp),
+                        )
+                updated_body = {
                     **row.body,
-                    "omnigent.ai:workedBy": spans,
                     "updated": stamp,
-                    "sequence": row.sequence,
+                    "sequence": row.sequence + 1,
                 }
+                if len(spans) > MAX_WORKED_BY_SPANS:
+                    existing_compacted = updated_body.get("omnigent.ai:workedByCompacted")
+                    existing_count = (
+                        existing_compacted
+                        if type(existing_compacted) is int and existing_compacted > 0
+                        else 0
+                    )
+                    spans, folded = compact_worked_by(spans, existing_compacted=existing_count)
+                    if folded > 0:
+                        updated_body["omnigent.ai:workedByCompacted"] = folded
+                updated_body["omnigent.ai:workedBy"] = spans
+                row.sequence += 1
+                row.body = updated_body
                 row.changed_at = row.source_updated = now
                 history_count = len(
                     list(
@@ -1355,6 +1540,8 @@ class TaskBoardStore:
         ):
             if alias in changes:
                 changes[key] = changes.pop(alias)
+        if "\x00" in actor:
+            raise ReportError("bad_value", "actor", "Session identifier cannot contain NUL bytes")
         if changes.keys() - _NATIVE_FIELDS:
             raise ReportError("bad_value", "fields", "Unknown native task field")
         if "omnigent.ai:key" in changes and changes["omnigent.ai:key"] is not None:
@@ -1397,6 +1584,9 @@ class TaskBoardStore:
                 )
             else:
                 raise ReportError("bad_type", "series", "Expected a series name string")
+        new_owner_val = changes.get("omnigent.ai:owner")
+        if isinstance(new_owner_val, str) and "\x00" in new_owner_val:
+            raise ReportError("bad_value", "owner", "Session identifier cannot contain NUL bytes")
         if "progress" in changes and (
             not isinstance(changes["progress"], str) or changes["progress"] not in OPEN_PROGRESS
         ):
@@ -1461,6 +1651,7 @@ class TaskBoardStore:
                     )
                 now = max(now, row.changed_at + 0.000001)
                 body = dict(row.body)
+                body.pop(WORKED_BY_DIGEST_KEY, None)
                 body["sequence"] = row.sequence + 1
                 history_count = (
                     session.scalar(
@@ -1569,12 +1760,22 @@ class TaskBoardStore:
             body["updated"] = stamp
             if body.get("progress") != previous_progress:
                 body["progressUpdated"] = stamp
+            touched_sessions: dict[str, tuple[float, float]] = {}
             if previous_owner != body.get("omnigent.ai:owner") or actor.startswith("session:"):
                 spans = [dict(span) for span in body.get("omnigent.ai:workedBy", [])]
                 if previous_owner != body.get("omnigent.ai:owner"):
                     for span in spans:
                         if previous_owner == f"session:{span['session']}" and "to" not in span:
                             span["to"] = stamp
+                            sid = normalize_worked_by_session(span["session"])
+                            if sid:
+                                start_ts = utc_timestamp(span["from"])
+                                prev = touched_sessions.get(sid)
+                                touched_sessions[sid] = (
+                                    (min(prev[0], start_ts), max(prev[1], now))
+                                    if prev
+                                    else (start_ts, max(start_ts, now))
+                                )
                 if actor.startswith("session:") and not (
                     previous_owner == actor and previous_owner != body.get("omnigent.ai:owner")
                 ):
@@ -1588,7 +1789,23 @@ class TaskBoardStore:
                         if host:
                             span["host"] = host
                         spans.append(span)
+                        sid = normalize_worked_by_session(actor_session)
+                        if sid:
+                            prev = touched_sessions.get(sid)
+                            touched_sessions[sid] = (
+                                (min(prev[0], now), max(prev[1], now)) if prev else (now, now)
+                            )
                 if spans:
+                    if len(spans) > MAX_WORKED_BY_SPANS:
+                        existing_compacted = body.get("omnigent.ai:workedByCompacted")
+                        existing_count = (
+                            existing_compacted
+                            if type(existing_compacted) is int and existing_compacted > 0
+                            else 0
+                        )
+                        spans, folded = compact_worked_by(spans, existing_compacted=existing_count)
+                        if folded > 0:
+                            body["omnigent.ai:workedByCompacted"] = folded
                     body["omnigent.ai:workedBy"] = spans
             validate_native_task(
                 body,
@@ -1649,6 +1866,10 @@ class TaskBoardStore:
                 next_state = dict(source.snapshot_state or {"native": True})
                 next_state["item_count"] = native_item_count + 1
                 source.snapshot_state = next_state
+            for sid, (first_at, last_at) in touched_sessions.items():
+                _upsert_session_task(
+                    session, owner, sid, NATIVE_SOURCE, item_id, first_at, last_at
+                )
             after_state = _counter_state(row, visible=True)
             scope_deltas: dict[tuple[str, str], int] = {}
             hour_deltas: dict[tuple[str, int], list[int]] = {}
@@ -1918,6 +2139,105 @@ class TaskBoardStore:
 
         return self._read("read_tasks", read)
 
+    def list_tasks_by_session(
+        self, owner: str, query: SessionTaskQuery
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """List visible tasks touched by one session, ordered newest-activity first."""
+        norm_session = normalize_worked_by_session(query.session)
+        if not norm_session:
+            raise ReportError("bad_value", "session", "Invalid session id")
+        norm_query = SessionTaskQuery(
+            session=norm_session,
+            include_gone=query.include_gone,
+            cursor=query.cursor,
+            limit=query.limit,
+        )
+        fingerprint, cursor = _read_cursor(owner, "session_tasks", norm_query)
+
+        def read(session: Session) -> tuple[list[dict[str, Any]], str | None]:
+            visible_sources = [
+                src.source_id
+                for src in session.scalars(
+                    select(SqlTaskBoardSource).where(
+                        *self._scope(SqlTaskBoardSource, owner),
+                        SqlTaskBoardSource.source_id != "",
+                    )
+                )
+                if not is_shadow(src) and source_pin(src)["phase"] != "staging"
+            ]
+            if not visible_sources:
+                return [], None
+            statement = (
+                select(
+                    SqlTaskBoardSessionTask.first_at,
+                    SqlTaskBoardSessionTask.last_at,
+                    SqlTaskBoardItem,
+                )
+                .join(
+                    SqlTaskBoardItem,
+                    and_(
+                        SqlTaskBoardItem.workspace_id == SqlTaskBoardSessionTask.workspace_id,
+                        SqlTaskBoardItem.owner_id == SqlTaskBoardSessionTask.owner_id,
+                        SqlTaskBoardItem.source_id == SqlTaskBoardSessionTask.source_id,
+                        SqlTaskBoardItem.uid == SqlTaskBoardSessionTask.uid,
+                    ),
+                )
+                .where(
+                    *self._scope(SqlTaskBoardSessionTask, owner),
+                    SqlTaskBoardSessionTask.session_id == norm_session,
+                    SqlTaskBoardSessionTask.source_id.in_(visible_sources),
+                )
+            )
+            if not norm_query.include_gone:
+                statement = statement.where(SqlTaskBoardItem.gone_at.is_(None))
+            keys = (
+                SqlTaskBoardSessionTask.last_at,
+                SqlTaskBoardSessionTask.source_id,
+                SqlTaskBoardSessionTask.uid,
+            )
+            if cursor:
+                c_last = float(cursor["position"][0])
+                c_source = cursor["position"][1]
+                c_uid = cursor["position"][2]
+                if session.get_bind().dialect.name == "mysql":
+                    statement = statement.with_hint(
+                        SqlTaskBoardSessionTask,
+                        "USE INDEX (ix_task_board_session_tasks_session_last)",
+                        "mysql",
+                    ).where(_keyset(keys, (c_last, c_source, c_uid), descending=True))
+                else:
+                    statement = statement.where(tuple_(*keys) < (c_last, c_source, c_uid))
+            elif session.get_bind().dialect.name == "mysql":
+                statement = statement.with_hint(
+                    SqlTaskBoardSessionTask,
+                    "USE INDEX (ix_task_board_session_tasks_session_last)",
+                    "mysql",
+                )
+            rows = list(
+                session.execute(
+                    statement.order_by(*(key.desc() for key in keys)).limit(norm_query.limit + 1)
+                ).all()
+            )
+            page = rows[: norm_query.limit]
+            if not page:
+                return [], None
+            entries = self._entries(session, owner, [row[2] for row in page], history=False)
+            for entry, (first_at, last_at, _item) in zip(entries, page, strict=True):
+                entry["omnigent.ai:sessionWork"] = {
+                    "firstAt": utc_text(float(first_at)),
+                    "lastAt": utc_text(float(last_at)),
+                }
+            next_cursor = None
+            if len(rows) > norm_query.limit:
+                last_row = page[-1]
+                next_cursor = _next_cursor(
+                    fingerprint,
+                    (repr(float(last_row[1])), last_row[2].source_id, last_row[2].uid),
+                )
+            return entries, next_cursor
+
+        return self._read("read_tasks_by_session", read)
+
     @staticmethod
     def _closed_time(row: SqlTaskBoardItem) -> str | None:
         if row.progress in OPEN_PROGRESS:
@@ -2098,7 +2418,11 @@ class TaskBoardStore:
 
         result = []
         for row in rows:
-            item = {**row.body, "progress": row.progress, "omnigent.ai:source": row.source_id}
+            item = {
+                **{k: v for k, v in row.body.items() if k != WORKED_BY_DIGEST_KEY},
+                "progress": row.progress,
+                "omnigent.ai:source": row.source_id,
+            }
             if row.project_key:
                 item["omnigent.ai:project"] = row.project_key
             if (
@@ -2345,7 +2669,12 @@ class TaskBoardStore:
                 return False
             if is_counter_visible(source):
                 self._adjust_source_visibility_counters(session, owner, source_id, add=False)
-            for model in (SqlTaskBoardHistory, SqlTaskBoardItem, SqlTaskBoardSource):
+            for model in (
+                SqlTaskBoardSessionTask,
+                SqlTaskBoardHistory,
+                SqlTaskBoardItem,
+                SqlTaskBoardSource,
+            ):
                 session.execute(
                     delete(model).where(*self._scope(model, owner), model.source_id == source_id)
                 )

@@ -19,9 +19,11 @@ from omnigent.db.db_models import (
 )
 from omnigent.server.task_board.models import (
     OPEN_PROGRESS,
+    WORKED_BY_DIGEST_KEY,
     Report,
     ReportError,
     WriteOutcome,
+    normalize_task_body,
     task_progress,
     utc_sort_key,
     utc_text,
@@ -149,7 +151,7 @@ def result_document(
         histories.setdefault(row.uid, []).append(row.entry)
     tasks, removed = [], []
     for row in session.scalars(select(SqlTaskBoardItem).where(*_scope(SqlTaskBoardItem, source))):
-        body = dict(row.body)
+        body = {k: v for k, v in row.body.items() if k != WORKED_BY_DIGEST_KEY}
         if row.uid in histories:
             body["omnigent.ai:history"] = sorted(histories[row.uid], key=lambda event: event["id"])
         tasks.append(body)
@@ -358,7 +360,7 @@ def _append(
             continue
         incoming = (utc_sort_key(task["updated"]), task.get("sequence", 0))
         stored = (utc_sort_key(row.body["updated"]), row.sequence)
-        body = {key: value for key, value in task.items() if key != "omnigent.ai:history"}
+        body = normalize_task_body(task)
         if incoming < stored or (incoming == stored and body != row.body):
             conflict("held_chunk", f"entries.{task['uid']}")
     if any(uid not in rows for uid in removals):
