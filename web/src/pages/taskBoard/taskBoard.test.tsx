@@ -174,6 +174,17 @@ function report(
       });
     }
     if (url.pathname.endsWith("/sources")) return Response.json({ sources });
+    if (url.pathname.endsWith("/by-session")) {
+      const sid = url.searchParams.get("session") ?? "";
+      return Response.json({
+        session: sid,
+        entries: tasks.filter(
+          (task) =>
+            (task["omnigent.ai:workedBy"] ?? []).some((span) => span.session === sid) ||
+            (task["omnigent.ai:sourceDisplay"]?.sessions ?? []).some((s) => s.id === sid),
+        ),
+      });
+    }
     if (url.pathname.endsWith("/item"))
       return Response.json(tasks.find((task) => task.uid === url.searchParams.get("uid")));
     const state = url.searchParams.get("state");
@@ -479,24 +490,25 @@ it("defaults to native parent/child sessions and watches without device activity
   renderBoard();
   const region = await screen.findByRole("region", { name: "Sessions" });
   expect(await within(region).findByText("Verifying resumed chunks")).toBeTruthy();
-  fireEvent.click(
-    within(region).getByRole("button", { name: "Collapse child sessions: Transfer reliability" }),
+  const childRow = within(region).getByRole("button", {
+    name: "Session details: Check retry behaviour",
+  });
+  expect(childRow).toHaveClass("child");
+  fireEvent.click(childRow);
+  const side = screen.getByRole("complementary", { name: "Selected item details" });
+  expect(within(side).getByRole("link", { name: "Open session" }).getAttribute("href")).toBe(
+    "/c/child",
   );
-  expect(within(region).queryByRole("link", { name: /Check retry behaviour/ })).toBeNull();
-  fireEvent.click(
-    within(region).getByRole("button", { name: "Expand child sessions: Transfer reliability" }),
+  fireEvent.click(within(side).getByRole("button", { name: "Close details panel" }));
+  fireEvent.click(within(region).getByRole("button", { name: /All/ }));
+  const archivedRow = within(region).getByRole("button", {
+    name: "Session details: Document the recovery path",
+  });
+  fireEvent.click(archivedRow);
+  const reopened = screen.getByRole("complementary", { name: "Selected item details" });
+  expect(within(reopened).getByRole("link", { name: "Open session" }).getAttribute("href")).toBe(
+    "/c/archived",
   );
-  expect(
-    within(region)
-      .getByRole("link", { name: /Check retry behaviour/ })
-      .getAttribute("href"),
-  ).toBe("/c/child");
-  fireEvent.click(within(region).getByRole("button", { name: "1 archived today" }));
-  expect(
-    within(region)
-      .getByRole("link", { name: /Document the recovery path/ })
-      .getAttribute("href"),
-  ).toBe("/c/archived");
   await waitFor(() => expect(sockets[0]?.send).toHaveBeenCalled());
   expect(
     sockets.flatMap((socket) => socket.send.mock.calls.map(([body]) => JSON.parse(body))),
@@ -914,8 +926,16 @@ it("counts reply-needed sessions alongside cards and shows review tiers without 
     waiting.queryByRole("link", { name: /Background work|Child question|Archived question/ }),
   ).toBeNull();
   const tree = within(await screen.findByRole("region", { name: "Sessions" }));
-  expect(tree.getAllByText("Waiting for your reply")).toHaveLength(1);
-  expect(tree.getAllByText("Ready for your review")).toHaveLength(2);
+  expect(
+    tree.getByRole("button", { name: "Session details: Request a decision" }),
+  ).toHaveAccessibleDescription("Waiting for your reply");
+  fireEvent.click(tree.getByRole("button", { name: /Online/ }));
+  expect(
+    tree.getByRole("button", { name: "Session details: Delivered work" }),
+  ).toHaveAccessibleDescription("Ready for your review");
+  expect(
+    tree.getByRole("button", { name: "Session details: Unclear outcome" }),
+  ).toHaveAccessibleDescription("Ready for your review");
   expect(tree.getByText("Child question")).toBeVisible();
   expect(tree.getByText("Background work")).toBeVisible();
 
@@ -926,7 +946,9 @@ it("counts reply-needed sessions alongside cards and shows review tiers without 
   await screen.findByRole("button", { name: "0 Waiting on me" });
   expect(waiting.getByRole("link", { name: /Delivered work/ })).toBeVisible();
   expect(waiting.queryByRole("link", { name: /Request a decision/ })).toBeNull();
-  expect(tree.queryByText("Waiting for your reply")).toBeNull();
+  expect(
+    tree.getByRole("button", { name: "Session details: Request a decision" }),
+  ).not.toHaveAccessibleDescription("Waiting for your reply");
 });
 
 it("updates both reply tiers when the preference goes off, on and off in one mount", async () => {
@@ -938,14 +960,15 @@ it("updates both reply tiers when the preference goes off, on and off in one mou
   renderBoard();
 
   const tree = within(await screen.findByRole("region", { name: "Sessions" }));
-  expect(await tree.findByText("Request a decision")).toBeVisible();
-  expect(tree.getByText("Delivered work")).toBeVisible();
+  fireEvent.click(tree.getByRole("button", { name: /Online/ }));
+  const replyRow = await tree.findByRole("button", { name: "Session details: Request a decision" });
+  const doneRow = tree.getByRole("button", { name: "Session details: Delivered work" });
   fireEvent.click(screen.getByRole("button", { name: "0 Waiting on me" }));
   expect(
     within(screen.getByRole("region", { name: "Waiting on me" })).queryByRole("link"),
   ).toBeNull();
-  expect(tree.queryByText("Waiting for your reply")).toBeNull();
-  expect(tree.queryByText("Ready for your review")).toBeNull();
+  expect(replyRow).not.toHaveAccessibleDescription("Waiting for your reply");
+  expect(doneRow).not.toHaveAccessibleDescription("Ready for your review");
   const waiting = within(screen.getByRole("region", { name: "Waiting on me" }));
   const setReplyTier = (replyTier: boolean) =>
     act(() => {
@@ -960,14 +983,14 @@ it("updates both reply tiers when the preference goes off, on and off in one mou
   expect(screen.getByRole("button", { name: "1 Waiting on me" })).toBeVisible();
   expect(waiting.getByRole("link", { name: /Request a decision/ })).toBeVisible();
   expect(waiting.getByRole("link", { name: /Delivered work/ })).toBeVisible();
-  expect(tree.getByText("Waiting for your reply")).toBeVisible();
-  expect(tree.getByText("Ready for your review")).toBeVisible();
+  expect(replyRow).toHaveAccessibleDescription("Waiting for your reply");
+  expect(doneRow).toHaveAccessibleDescription("Ready for your review");
 
   setReplyTier(false);
   expect(screen.getByRole("button", { name: "0 Waiting on me" })).toBeVisible();
   expect(waiting.queryByRole("link")).toBeNull();
-  expect(tree.queryByText("Waiting for your reply")).toBeNull();
-  expect(tree.queryByText("Ready for your review")).toBeNull();
+  expect(replyRow).not.toHaveAccessibleDescription("Waiting for your reply");
+  expect(doneRow).not.toHaveAccessibleDescription("Ready for your review");
 });
 
 it("holds both views on the running frame after an equal-timestamp list read and detail hydrate", async () => {
@@ -1032,6 +1055,8 @@ it("holds both views on the running frame after an equal-timestamp list read and
     );
     await pending;
   });
+  const sessionsRegion = screen.getByRole("region", { name: "Sessions" });
+  fireEvent.click(within(sessionsRegion).getByRole("button", { name: /Online/ }));
   expect(
     await screen.findByRole("button", { name: "Session details: Newly listed session" }),
   ).toBeVisible();
@@ -1111,6 +1136,8 @@ it("suppresses a removed session tier until the active list reconciles and ignor
   const discovered = { ...reply, id: "discovered", title: "Discovered reply" };
   mocks.sessions = [reply];
   renderBoard();
+  const sessionsRegion = await screen.findByRole("region", { name: "Sessions" });
+  fireEvent.click(within(sessionsRegion).getByRole("button", { name: /Online/ }));
   const treeRow = await screen.findByRole("button", { name: "Session details: Removed reply" });
   expect(treeRow).toHaveAccessibleDescription("Waiting for your reply");
   const heldRead = holdListResponse();
@@ -1351,6 +1378,10 @@ it("reveals a related task in the side panel and restores its opening row on clo
   renderBoard();
   const row = await screen.findByRole("button", { name: "Session details: Example worker" });
   fireEvent.click(row);
+  const sessionPanel = await screen.findByRole("region", {
+    name: "Session details: Example worker",
+  });
+  fireEvent.click(within(sessionPanel).getByRole("button", { name: /Choose the retry budget/ }));
   const original = await screen.findByRole("region", { name: "Details: Choose the retry budget" });
   fireEvent.click(within(original).getByRole("button", { name: /ENG-123/ }));
   const target = await screen.findByRole("region", {
@@ -1368,8 +1399,8 @@ it("reveals a related task in the side panel and restores its opening row on clo
 it("steps through the visible session rows with j and k", async () => {
   enableBoard();
   mocks.sessions = [
-    { id: "first", title: "First", status: "idle" },
-    { id: "second", title: "Second", status: "idle" },
+    { id: "first", title: "First", status: "running" },
+    { id: "second", title: "Second", status: "running" },
   ];
   renderBoard();
   fireEvent.click(await screen.findByRole("button", { name: "Session details: First" }));

@@ -118,6 +118,13 @@ def test_task_board_display_switch_and_source_list(
             rows = []
         return {"data": rows, "has_more": False, "last_id": None, "first_id": None}
 
+    browser_contract.json(
+        "/v1/me/tasks/by-session",
+        lambda request: {
+            "session": (parse_qs(urlparse(request.url).query).get("session") or [""])[0],
+            "entries": [],
+        },
+    )
     browser_contract.json("/v1/sessions", session_list)
     for session in native_sessions:
         browser_contract.json(
@@ -274,6 +281,7 @@ def test_task_board_display_switch_and_source_list(
         },
     )
     source_name = "Example tracker"
+    browser_contract.json("/v1/me/tasks/by-session", {"session": "sess-worker", "entries": []})
     browser_contract.json(
         "/v1/me/tasks/sources",
         {
@@ -528,30 +536,26 @@ def test_task_board_display_switch_and_source_list(
             "radio", name="Sessions", exact=True
         ).click()
         expect(native.get_by_text("Transfer reliability", exact=True)).to_be_visible()
-    expect(native.locator('a[href="/c/child"]')).to_be_visible()
-    if width >= 621:
-        native.get_by_role(
-            "button", name="Collapse child sessions: Transfer reliability", exact=True
-        ).click()
-        expect(native.locator('a[href="/c/child"]')).to_have_count(0)
-        pane = native.locator(".tb-fixed-pane-body").first
-        assert pane.evaluate("pane => pane.scrollHeight <= pane.clientHeight + 1")
-        native.get_by_role(
-            "button", name="Expand child sessions: Transfer reliability", exact=True
-        ).click()
-        expect(native.locator('a[href="/c/child"]')).to_be_visible()
-    native.get_by_role("button", name="1 archived today", exact=True).click()
-    expect(native.locator('a[href="/c/archived"]')).to_be_visible()
+    expect(
+        native.get_by_role("button", name="Session details: Check retry behaviour", exact=True)
+    ).to_be_visible()
+    expect(native.locator('[data-session-id="child"].child')).to_be_visible()
+    native.get_by_role("button", name=re.compile(r"^All")).click()
+    expect(
+        native.get_by_role("button", name="Session details: Document recovery", exact=True)
+    ).to_be_visible()
+    native.get_by_role("button", name=re.compile(r"^Running")).click()
     native.get_by_role("button", name="Session details: Transfer reliability", exact=True).click()
     side = page.get_by_role("complementary", name="Selected item details")
     session_detail = side.get_by_role(
         "region", name="Session details: Transfer reliability", exact=True
     )
-    expect(
-        session_detail.get_by_text("No linked task was supplied for this session.")
-    ).to_be_visible()
+    expect(session_detail.get_by_text("No tasks are linked to this session yet.")).to_be_visible()
+    expect(session_detail.get_by_text("Verify resumed chunks")).to_be_visible()
+    expect(session_detail.get_by_role("link", name="Open session")).to_have_attribute(
+        "href", "/c/parent"
+    )
     side.get_by_role("button", name="Close details panel", exact=True).click()
-    expect(native.get_by_text("Verify resumed chunks").first).to_be_visible()
     page.get_by_role("button", name="2 Waiting on me", exact=True).click()
     waiting = page.get_by_role("region", name="Waiting on me", exact=True)
     expect(waiting.get_by_text("Approve the retry budget")).to_be_visible()
@@ -828,33 +832,22 @@ def test_task_board_display_switch_and_source_list(
     )
     board_settings.update(theme=theme, defaultView="sessions")
     page.goto(appearance_url + "/task-board")
-    marker = page.locator('[data-session-id="source-stale"] .tb-session-station.current')
+    stale_row = page.locator('[data-session-id="source-stale"]')
     danger = "rgb(231, 98, 125)" if theme == "dark" else "rgb(193, 49, 74)"
-    expect(marker).to_have_css("background-color", danger)
-    expect(marker).to_have_css("border-top-color", danger)
-    expect(marker).to_have_css("color", "rgb(255, 255, 255)")
-    failed = page.get_by_role("button", name=re.compile("host-failed failed"))
-    expect(failed.locator(".tb-recent-kind")).to_have_css("color", danger)
-    flaky = page.get_by_role("button", name=re.compile("host-flaky flaky"))
-    expect(flaky.locator(".tb-recent-kind")).to_have_css(
-        "color", "rgb(212, 151, 42)" if theme == "dark" else "rgb(129, 95, 34)"
-    )
-    if width >= 621:
-        page.get_by_role("button", name="Session details: Source stale", exact=True).hover()
-        expect(page.get_by_role("tooltip").locator(".tb-session-context b.hot")).to_have_css(
-            "background-color", danger
-        )
-        page.get_by_role("button", name="2 archived today", exact=True).click()
-        page.get_by_role("button", name="Session details: Source archive", exact=True).hover()
-        expect(page.get_by_role("tooltip")).to_contain_text("Archived")
-        expect(page.get_by_role("tooltip")).to_contain_text(str(now.year))
-        expect(page.get_by_role("tooltip").locator(".tb-session-context b.hot")).to_have_count(0)
-        failed.focus()
-        expect(page.get_by_role("tooltip")).to_contain_text("Recovery owner")
-        expect(page.get_by_role("tooltip")).to_contain_text("Verify the recovery path")
-        expect(page.get_by_role("tooltip")).to_contain_text("host-failed failed")
-        page.keyboard.press("Escape")
-        expect(page.get_by_role("tooltip")).to_have_count(0)
+    expect(stale_row.locator('.tb-s2-icon[data-state="stale"]')).to_have_css("color", danger)
+    if width >= 721:
+        expect(stale_row.locator(".tb-s2-plan")).to_contain_text("0/1")
+    stale_row.click()
+    side = page.get_by_role("complementary", name="Selected item details")
+    expect(side.locator(".tb-sd-context-bar b.hot")).to_have_css("background-color", danger)
+    expect(side.get_by_text("Review recovered output")).to_be_visible()
+    side.get_by_role("button", name="Close details panel", exact=True).click()
+    page.get_by_role("button", name=re.compile(r"^All")).click()
+    archive_row = page.locator('[data-session-id="source-archive"]')
+    expect(archive_row.locator('.tb-s2-icon[data-state="archived"]')).to_be_visible()
+    archive_row.click()
+    expect(side.locator(".tb-sd-context-bar b.hot")).to_have_count(0)
+    side.get_by_role("button", name="Close details panel", exact=True).click()
     # Related-task navigation from a task tree row opens target in SidePanel and restores focus.
     nav_first = {
         "uid": "nav-0",
@@ -1131,6 +1124,7 @@ def test_task_board_history_source_names_and_scroll(
     output = Path(request.config.getoption("--output"))
     output.mkdir(parents=True, exist_ok=True)
     source_ids = [f"project-{index:02d}" for index in range(1, 11)]
+    browser_contract.json("/v1/me/tasks/by-session", {"session": "sess-worker", "entries": []})
     browser_contract.json(
         "/v1/me/tasks/sources",
         {
@@ -1428,6 +1422,7 @@ def test_task_board_attention_ui_layout(
             "pending_elicitations": [],
         },
     )
+    browser_contract.json("/v1/me/tasks/by-session", {"session": "sess-worker", "entries": []})
     browser_contract.json(
         "/v1/me/tasks/sources",
         {
@@ -1698,6 +1693,7 @@ def test_task_board_attention_ui_layout(
 
     # Open Sessions view -> session detail -> Next up schedule table + clickable schedule control
     page.get_by_role("radio", name="Sessions", exact=True).click()
+    page.get_by_role("button", name=re.compile(r"^Online")).click()
     page.get_by_role("button", name=re.compile("Worker session")).first.click()
     next_up = side.get_by_role("region", name="Next up", exact=True)
     expect(next_up.get_by_text("Follow up on phone layout check")).to_be_visible()
