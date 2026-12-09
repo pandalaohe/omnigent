@@ -40,6 +40,7 @@ from omnigent.server.host_registry import HostRegistry
 from omnigent.server.schemas import SessionEventInput
 from omnigent.server.startup_inputs import ManagedStartupInputs, StartupInputContext
 from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -505,6 +506,77 @@ async def test_stop_keeps_ready_annotation_for_explicit_retry(db_uri: str) -> No
     assert (pending.id, pending.status) == (receipt["item_id"], "in_progress")
     saved = store.get_annotation_receipt(USER_ID, GRANT_ID, batch.batch_id)
     assert saved is not None
+    assert (saved["dispatch_phase"], saved["retry_required"]) == ("ready", True)
+
+
+@pytest.mark.asyncio
+async def test_drain_passes_an_annotation_waiting_for_retry(db_uri: str) -> None:
+    store = _ready_store(db_uri)
+    batch = _batch()
+    receipt, _ = store.admit_annotation_batch(
+        USER_ID, GRANT_ID, GENERATION, SESSION_ID, batch, target_live=True
+    )
+    service = ManagedStartupInputs(store, HostRegistry())
+    await service.cancel(SESSION_ID)
+    (later,) = store.append(
+        SESSION_ID,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                status="in_progress",
+                data=MessageData(role="user", content=[{"type": "input_text", "text": "later"}]),
+            )
+        ],
+    )
+
+    head = await service._drain_head(SESSION_ID, store.list_pending_inputs(SESSION_ID))
+
+    assert head is not None and head.id == later.id
+    saved = store.get_annotation_receipt(USER_ID, GRANT_ID, batch.batch_id)
+    assert (saved["dispatch_phase"], saved["retry_required"]) == ("ready", True)
+    assert receipt["item_id"] in {item.id for item in store.list_pending_inputs(SESSION_ID)}
+
+
+@pytest.mark.asyncio
+async def test_polling_drain_leaves_a_dispatch_in_flight_retriable(db_uri: str) -> None:
+    store = _ready_store(db_uri)
+    batch = _batch()
+    receipt, _ = store.admit_annotation_batch(
+        USER_ID, GRANT_ID, GENERATION, SESSION_ID, batch, target_live=True
+    )
+    service = ManagedStartupInputs(store, HostRegistry())
+    item_id = str(receipt["item_id"])
+    deliver = service._deliver
+    observed: list[str] = []
+
+    async def drain_polls_then_deliver(*args: object, **kwargs: object) -> object:
+        (head,) = store.list_pending_inputs(SESSION_ID)
+        await service._route_annotation_head(
+            SimpleNamespace(state=SimpleNamespace()),
+            SESSION_ID,
+            head,
+            recover_dispatching=False,
+        )
+        observed.append(
+            store.get_annotation_receipt(USER_ID, GRANT_ID, batch.batch_id)["dispatch_phase"]
+        )
+        return await deliver(*args, **kwargs)  # type: ignore[arg-type]
+
+    service._deliver = drain_polls_then_deliver  # type: ignore[method-assign]
+    await service.dispatch_annotation(
+        SimpleNamespace(state=SimpleNamespace()),
+        SESSION_ID,
+        item_id,
+        USER_ID,
+        GRANT_ID,
+        GENERATION,
+        batch.batch_id,
+        target_live=lambda _: True,
+    )
+
+    assert observed == ["dispatching"]
+    saved = store.get_annotation_receipt(USER_ID, GRANT_ID, batch.batch_id)
     assert (saved["dispatch_phase"], saved["retry_required"]) == ("ready", True)
 
 

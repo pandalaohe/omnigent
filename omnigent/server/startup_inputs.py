@@ -904,8 +904,33 @@ class ManagedStartupInputs:
         self._drains[key] = (task, wake)
         return True
 
-    async def _route_annotation_head(self, app: Any, session_id: str, head: Any) -> bool:
-        """Send an annotation input through its receipt; ``True`` when *head* is one."""
+    async def _drain_head(self, session_id: str, items: list[Any]) -> Any:
+        """The next input to drain, past annotations that wait for an explicit retry."""
+        for item in items:
+            if item.status == "failed":
+                continue
+            if isinstance(self.conversations, SqlAlchemyConversationStore):
+                receipt = await asyncio.to_thread(
+                    self.conversations.annotation_receipt_for_item, session_id, item.id
+                )
+                if (
+                    receipt is not None
+                    and receipt["dispatch_phase"] == "ready"
+                    and receipt["retry_required"]
+                ):
+                    continue
+            return item
+        return None
+
+    async def _route_annotation_head(
+        self, app: Any, session_id: str, head: Any, *, recover_dispatching: bool = True
+    ) -> bool:
+        """Send an annotation input through its receipt; ``True`` when *head* is one.
+
+        :param recover_dispatching: Mark a ``dispatching`` receipt with no local
+            delivery uncertain. Only a host recovery may; a polling drain can see the
+            batch route's dispatch before its delivery registers.
+        """
         if not isinstance(self.conversations, SqlAlchemyConversationStore):
             return False
         annotation_store = self.conversations
@@ -915,7 +940,11 @@ class ManagedStartupInputs:
         if receipt is None:
             return False
         key = (current_workspace_id(), session_id)
-        if receipt["dispatch_phase"] == "dispatching" and key not in self._deliveries:
+        if (
+            receipt["dispatch_phase"] == "dispatching"
+            and recover_dispatching
+            and key not in self._deliveries
+        ):
             await asyncio.to_thread(
                 annotation_store.mark_annotation_uncertain, session_id, head.id
             )
@@ -972,8 +1001,11 @@ class ManagedStartupInputs:
                                 await asyncio.wait_for(wake.wait(), timeout=0.25)
                             continue
                         await self._finish(session_id)
-                    head = next((item for item in items if item.status != "failed"), None)
-                    if head is None:
+                    head = await self._drain_head(session_id, items)
+                    if head is None and any(item.status != "failed" for item in items):
+                        # Only annotations waiting for an explicit retry are left.
+                        delay = min(delay * 2, 5.0)
+                    elif head is None:
                         await self._finish(session_id)
                         # Stop taking wakes before the last look, so an input saved
                         # after it starts a new task instead of waking this one.
@@ -983,7 +1015,9 @@ class ManagedStartupInputs:
                             return
                         self._drains[key] = (task, wake)
                         continue
-                    if await self._route_annotation_head(app, session_id, head):
+                    elif await self._route_annotation_head(
+                        app, session_id, head, recover_dispatching=False
+                    ):
                         # An annotation goes through its receipt, never a plain delivery.
                         delay = min(delay * 2, 5.0)
                     elif head.status == "in_progress" and key not in self._deliveries:

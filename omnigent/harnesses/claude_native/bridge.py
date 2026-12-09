@@ -3729,10 +3729,8 @@ def augment_claude_args(
         args.extend(["--append-system-prompt-file", str(prompt_path)])
     else:
         prompt_path.unlink(missing_ok=True)
-        if (
-            append_system_prompt
-            and (has_configured_prompt or configured_resume)
-            and not has_caller_prompt
+        if append_system_prompt and (
+            configured_resume or (has_configured_prompt and not has_caller_prompt)
         ):
             _write_private_file(startup_context, append_system_prompt)
         else:
