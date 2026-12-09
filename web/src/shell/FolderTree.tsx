@@ -438,6 +438,7 @@ function FolderTreeInner({
   onExitSearch,
   scrollParentRef,
   refreshToken = 0,
+  activePath = null,
 }: {
   files: WorkspaceFile[] | undefined;
   isLoading: boolean;
@@ -496,6 +497,8 @@ function FolderTreeInner({
   scrollParentRef?: RefObject<HTMLElement | null>;
   /** Changes when the user explicitly refreshes expanded directory listings. */
   refreshToken?: number;
+  /** Currently open file path relative to the browsed location, highlighted when shown. */
+  activePath?: string | null;
 }) {
   // Initialise from the module-level cache so expanded state survives
   // unmount/remount (e.g. opening the FileViewer and navigating back).
@@ -829,6 +832,7 @@ function FolderTreeInner({
               conversationId={conversationId}
               changedFileMap={changedFileMap}
               showModifiedAt={sort === "recent"}
+              active={activePath !== null && file.path === activePath}
             />
           ))}
         </ul>
@@ -914,6 +918,11 @@ function FolderTreeInner({
                   showModifiedAt={sort === "recent"}
                   onNavigateDir={onNavigateDir}
                   highlighted={row.kind === "node" && row.key === revealedPath}
+                  active={
+                    activePath !== null &&
+                    row.node.type === "file" &&
+                    row.node.file.path === activePath
+                  }
                 />
               )}
             </div>
@@ -951,6 +960,7 @@ function FileRowItem({
   showModifiedAt,
   onFileSelect,
   conversationId,
+  active = false,
 }: {
   file: WorkspaceFile;
   /** Text shown in the label span — full path for search results, filename for tree. */
@@ -965,6 +975,7 @@ function FileRowItem({
   showModifiedAt: boolean;
   onFileSelect: (path: string) => void;
   conversationId: string | undefined;
+  active?: boolean;
 }) {
   const { path, bytes, modified_at: modifiedAt } = file;
   const fileStatus = changedFile?.status;
@@ -982,9 +993,14 @@ function FileRowItem({
     <li className="list-none">
       <div
         onContextMenu={reveal.onContextMenu}
+        data-active={active || undefined}
         className={cn(
           "group relative flex w-full min-w-0 items-center gap-1.5 rounded-md py-0.5 pr-1",
-          isDeleted ? "opacity-50" : "hover:bg-muted",
+          isDeleted
+            ? "opacity-50"
+            : active
+              ? "bg-accent/70 text-accent-foreground"
+              : "hover:bg-muted",
         )}
         style={{ paddingLeft: `${indentFor(depth)}px` }}
       >
@@ -999,6 +1015,7 @@ function FileRowItem({
         >
           <button
             type="button"
+            aria-current={active ? "page" : undefined}
             className={cn(
               "flex min-w-0 flex-1 items-center gap-2 text-left",
               isDeleted ? "cursor-default" : "cursor-pointer",
@@ -1079,6 +1096,7 @@ function SearchResultRow({
   conversationId,
   changedFileMap,
   showModifiedAt,
+  active = false,
 }: {
   file: WorkspaceFile;
   onFileSelect: (path: string) => void;
@@ -1087,6 +1105,7 @@ function SearchResultRow({
   conversationId: string | undefined;
   changedFileMap: Map<string, WorkspaceChangedFile>;
   showModifiedAt: boolean;
+  active?: boolean;
 }) {
   if (file.type === "directory") {
     return <SearchDirRow file={file} onRevealDir={onRevealDir} />;
@@ -1100,6 +1119,7 @@ function SearchResultRow({
       showModifiedAt={showModifiedAt}
       onFileSelect={onFileSelect}
       conversationId={conversationId}
+      active={active}
     />
   );
 }
@@ -1175,6 +1195,7 @@ const TreeNodeRow = memo(function TreeNodeRow({
   showModifiedAt,
   onNavigateDir,
   highlighted = false,
+  active = false,
 }: {
   node: TreeNode;
   depth: number;
@@ -1189,6 +1210,7 @@ const TreeNodeRow = memo(function TreeNodeRow({
   onNavigateDir?: (relativePath: string) => void;
   /** Briefly flash this row — used when a folder is revealed from search. */
   highlighted?: boolean;
+  active?: boolean;
 }) {
   const reveal = useRevealMenu(node.type === "file" ? null : node.path, true);
   if (node.type === "file") {
@@ -1201,6 +1223,7 @@ const TreeNodeRow = memo(function TreeNodeRow({
         conversationId={conversationId}
         changedFile={changedFileMap.get(node.file.path)}
         showModifiedAt={showModifiedAt}
+        active={active}
       />
     );
   }

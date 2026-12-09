@@ -28,7 +28,12 @@ export function ShortcutSettingsRow({
     <li
       ref={rowRef}
       data-settings-item={entry.id}
-      className={cn(SETTINGS_HIGHLIGHT_CLASS, className)}
+      tabIndex={-1}
+      className={cn(
+        SETTINGS_HIGHLIGHT_CLASS,
+        "focus-visible:outline-2 focus-visible:outline-ring",
+        className,
+      )}
       {...rest}
     >
       {children}

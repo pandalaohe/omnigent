@@ -8,6 +8,7 @@ import {
   PI_PERMISSION_TIERS,
   agyPermissionTierFromSession,
   normalizeAgyPermissionTier,
+  normalizePiPermissionTier,
   CODEX_NATIVE_APPROVAL_MODES,
   permissionModeConcept,
   canonicalNativeHarness,
@@ -129,20 +130,38 @@ describe("shared Pi and Antigravity tiers", () => {
       sessionDefaultModeOptions("antigravity-native", "permission").map((row) => row.value),
     ).toEqual(["ask", "plan", "accept-edits", "auto", "full"]);
     expect(sessionDefaultModeOptions("pi", "permission").map((row) => row.value)).toEqual([
-      "ask",
       "plan",
-      "accept-edits",
       "auto",
       "full",
     ]);
     expect(sessionDefaultModeOptions("pi-native", "permission").map((row) => row.value)).toEqual([
-      "ask",
       "plan",
-      "accept-edits",
       "auto",
       "full",
     ]);
+    expect(PI_PERMISSION_TIERS.map(({ value, label, args }) => [value, label, args])).toEqual([
+      ["plan", "Plan", []],
+      ["auto", "Auto", []],
+      ["full", "Full access", []],
+    ]);
     expect(sessionDefaultModeOptions("antigravity-native", "speed")).toEqual([]);
+  });
+  it.each([
+    ["plan", "plan"],
+    ["auto", "auto"],
+    ["full", "full"],
+    ["skip", "full"],
+    ["ask", "auto"],
+    ["accept-edits", "auto"],
+    ["omni-auto", "auto"],
+    ["auto-standard", "auto"],
+    ["auto-strict", "auto"],
+    ["auto-relaxed", "auto"],
+    ["", "auto"],
+    [null, "auto"],
+    [undefined, "auto"],
+  ])("maps legacy Pi permission tier %s to %s", (value, expected) => {
+    expect(normalizePiPermissionTier(value)).toBe(expected);
   });
   it.each([
     ["default", "ask"],

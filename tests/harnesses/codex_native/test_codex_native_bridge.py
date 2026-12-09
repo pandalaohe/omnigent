@@ -46,6 +46,7 @@ from omnigent.harnesses.codex_native.bridge import (
     record_app_server_stopped,
     record_certificate_failure,
     record_child_usage_baseline,
+    record_failed_turn,
     settle_pending_mcp_startup,
     update_active_turn_id,
     update_mcp_server_startup,
@@ -87,88 +88,6 @@ def test_codex_terminal_interactive_requires_thread_and_enabled_composer(
     assert codex_terminal_interactive(bridge_dir, "› Input disabled.") is False
     assert codex_terminal_interactive(bridge_dir, "› Shutting down...") is False
     assert codex_terminal_interactive(bridge_dir, "Codex is starting") is False
-
-
-def test_retry_input_identity_survives_restart_and_later_inputs(bridge_dir, tmp_path):
-    write_bridge_state(
-        bridge_dir,
-        CodexNativeBridgeState(
-            session_id="child",
-            socket_path="/opt/work/app.sock",
-            thread_id="thread",
-            codex_home=str(tmp_path / "home"),
-        ),
-    )
-    for input_id, turn_id in (("a" * 32, "turn-1"), ("b" * 32, "turn-2")):
-        codex_native_bridge.record_retry_input(
-            bridge_dir,
-            session_id="child",
-            thread_id="thread",
-            input_id=input_id,
-        )
-        assert read_bridge_state(bridge_dir).retry_inputs[input_id] is None
-        codex_native_bridge.record_retry_input(
-            bridge_dir,
-            session_id="child",
-            thread_id="thread",
-            input_id=input_id,
-            turn_id=turn_id,
-        )
-        source = f"thread:{turn_id}:vendor-{input_id}"
-        assert (
-            codex_native_bridge.record_retry_source(
-                bridge_dir,
-                session_id="child",
-                thread_id="thread",
-                input_id=input_id,
-                turn_id=turn_id,
-                source_id=source,
-            )
-            == source
-        )
-        assert (
-            codex_native_bridge.record_retry_source(
-                bridge_dir,
-                session_id="child",
-                thread_id="thread",
-                input_id=input_id,
-                turn_id=turn_id,
-                source_id=f"thread:{turn_id}:item-1",
-            )
-            == source
-        )
-    update_active_turn_id(bridge_dir, "human-turn", input_id="human")
-    write_bridge_state(
-        bridge_dir,
-        CodexNativeBridgeState(
-            session_id="child",
-            socket_path="/opt/work/app.sock",
-            thread_id="thread",
-            codex_home=str(tmp_path / "home"),
-        ),
-    )
-    assert read_bridge_state(bridge_dir).retry_inputs == {"a" * 32: "turn-1", "b" * 32: "turn-2"}
-    assert read_bridge_state(bridge_dir).retry_sources == {
-        "a" * 32: "thread:turn-1:vendor-" + "a" * 32,
-        "b" * 32: "thread:turn-2:vendor-" + "b" * 32,
-    }
-    for session_id, thread_id, turn_id in (
-        ("other", "thread", "turn-1"),
-        ("child", "other", "turn-1"),
-        ("child", "thread", "other"),
-    ):
-        with pytest.raises(ValueError):
-            codex_native_bridge.record_retry_input(
-                bridge_dir,
-                session_id=session_id,
-                thread_id=thread_id,
-                input_id="a" * 32,
-                turn_id=turn_id,
-            )
-    assert read_bridge_state(bridge_dir).retry_inputs["a" * 32] == "turn-1"
-    codex_native_bridge.update_thread_id(bridge_dir, "replacement-thread")
-    assert read_bridge_state(bridge_dir).retry_inputs == {}
-    assert read_bridge_state(bridge_dir).retry_sources == {}
 
 
 def test_codex_mcp_config_overrides_isolate_the_bridge_relay(tmp_path: Path) -> None:
@@ -751,6 +670,74 @@ def test_clear_active_turn_id_if_matches(
     # The cleared/preserved active turn id also governs steering: a turn
     # wrongly cleared here means later web messages stop steering it.
     assert state.active_turn_id == expected_active_after
+
+
+@pytest.mark.parametrize(
+    ("seed", "thread_id", "expected", "revision_after", "shell_after"),
+    [
+        pytest.param({"active_turn_id": "failed"}, "thread_test", (True, 1), 1, None, id="live"),
+        pytest.param(
+            {"active_shell_turn_id": "failed"}, "thread_test", (True, 1), 1, None, id="shell-turn"
+        ),
+        pytest.param(
+            {"active_turn_id": "newer"}, "thread_test", (False, None), 0, None, id="newer-live"
+        ),
+        pytest.param(
+            {"last_terminal_turn_id": "newer", "last_terminal_outcome": "completed"},
+            "thread_test",
+            (True, None),
+            0,
+            None,
+            id="late-error-after-newer-terminal",
+        ),
+        pytest.param(
+            {"active_shell_turn_id": "shell"},
+            "thread_test",
+            (True, None),
+            0,
+            "shell",
+            id="other-shell",
+        ),
+        pytest.param({}, "thread_other", (False, None), 0, None, id="other-thread"),
+        pytest.param(
+            {"last_terminal_turn_id": "failed", "last_terminal_outcome": "failed"},
+            "thread_test",
+            (True, 0),
+            0,
+            None,
+            id="already-recorded",
+        ),
+    ],
+)
+def test_record_failed_turn_versions_only_the_turn_it_ends(
+    bridge_dir: Path,
+    seed: dict[str, str],
+    thread_id: str,
+    expected: tuple[bool, int | None],
+    revision_after: int,
+    shell_after: str | None,
+) -> None:
+    """A standalone failure takes a terminal revision only for the turn it ends."""
+    write_bridge_state(
+        bridge_dir,
+        CodexNativeBridgeState(
+            session_id="conv_test",
+            socket_path=str(bridge_dir / "app-server.sock"),
+            thread_id="thread_test",
+            codex_home=str(bridge_dir / "codex-home"),
+            **seed,
+        ),
+    )
+
+    recorded, state = record_failed_turn(bridge_dir, "failed", thread_id)
+
+    assert (recorded, state.active_turn_revision if state else None) == expected
+    after = read_bridge_state(bridge_dir)
+    assert after is not None
+    assert (after.active_turn_revision, after.active_shell_turn_id) == (
+        revision_after,
+        shell_after,
+    )
 
 
 @pytest.mark.parametrize(
@@ -2640,7 +2627,11 @@ def test_prune_ages_standalone_launch_state(
     monkeypatch.setenv("OMNIGENT_CODEX_NATIVE_STATE_DIR", str(root))
     now = 2_000_000_000.0
     monkeypatch.setattr(codex_native_bridge.time, "time", lambda: now)
-    activity_at = now - (71 if expired else 69) * 86400
+    activity_at = (
+        now - codex_native_bridge._ORPHAN_RETENTION_SECONDS - 86400
+        if expired
+        else now - codex_native_bridge._ORPHAN_RETENTION_SECONDS + 86400
+    )
 
     session_id = "0123456789abcdef0123456789abcdef"
     write_launch_state(session_id, str(tmp_path))

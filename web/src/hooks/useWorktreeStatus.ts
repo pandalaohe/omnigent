@@ -160,9 +160,14 @@ export async function fetchSessionWorktreeStatus(
   }
 }
 
+/** Poll for views of one session (header, details, its sub-agents). */
+export const WORKTREE_ACTIVE_POLL_MS = 25_000;
+/** Poll for a mark on every list row: each read walks that row's sub-agent tree on its host. */
+export const WORKTREE_LIST_POLL_MS = 5 * 60_000;
+
 export function useWorktreeStatus(
   sessionId: string | null | undefined,
-  options?: { enabled?: boolean },
+  options?: { enabled?: boolean; pollMs?: number },
 ) {
   const info = useServerInfo();
   const serverId = isTempConvId(sessionId) ? null : (sessionId ?? null);
@@ -173,6 +178,7 @@ export function useWorktreeStatus(
   const generation = getOmnigentHostGeneration();
   const queryKey = ["session-worktree-status", server, generation, serverId] as const;
   const authPaused = useAuthPollingRecovery(queryKey, enabled);
+  const pollMs = options?.pollMs ?? WORKTREE_ACTIVE_POLL_MS;
   const query = useQuery({
     queryKey,
     queryFn:
@@ -181,11 +187,11 @@ export function useWorktreeStatus(
         : skipToken,
     enabled,
     retry: false,
-    staleTime: 30_000,
+    staleTime: Math.max(30_000, pollMs),
     refetchInterval:
       enabled && !authPaused
         ? (current) =>
-            isPollingBackoffStatus(current.state.error) ? RECOVERABLE_POLL_BACKOFF_MS : 25_000
+            isPollingBackoffStatus(current.state.error) ? RECOVERABLE_POLL_BACKOFF_MS : pollMs
         : false,
     refetchIntervalInBackground: false,
     refetchOnWindowFocus: !authPaused,

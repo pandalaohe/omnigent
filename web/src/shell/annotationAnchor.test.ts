@@ -307,3 +307,69 @@ describe("elementAnchorRange", () => {
     expect(range).toEqual({ start_index: 130_003, end_index: 130_003 });
   });
 });
+
+describe("surface anchors (image / PDF regions)", () => {
+  const box = { x: 0.2, y: 0.5, w: 0.3, h: 0.1 };
+
+  it("keeps a valid PDF surface and an image surface", () => {
+    const pdf = makeAnchor({
+      kind: "region",
+      rect: box,
+      region: box,
+      surface: { type: "pdf", page: 3 },
+    });
+    expect(decodeElementAnchor(encodeElementAnchor(pdf))?.surface).toEqual({
+      type: "pdf",
+      page: 3,
+    });
+    const image = clampElementAnchor({
+      ...makeAnchor({ kind: "region", rect: box, region: box }),
+      surface: { type: "image", x: 1 },
+    });
+    expect(image?.surface).toEqual({ type: "image" });
+  });
+
+  it("drops a malformed surface and leaves HTML anchors without the field", () => {
+    for (const surface of [{ type: "pdf", page: 0 }, { type: "pdf" }, { type: "video" }, "image"]) {
+      const anchor = clampElementAnchor({ ...makeAnchor(), surface });
+      expect(anchor).not.toBeNull();
+      expect(anchor && "surface" in anchor).toBe(false);
+    }
+    expect(JSON.stringify(clampElementAnchor(makeAnchor()))).not.toContain("surface");
+  });
+
+  it("sorts surface boxes by page, then top, then left", () => {
+    const at = (page: number, y: number, x: number) =>
+      elementAnchorRange(
+        clampElementAnchor(
+          makeAnchor({
+            kind: "region",
+            rect: { x, y, w: 0.1, h: 0.1 },
+            region: { x, y, w: 0.1, h: 0.1 },
+            surface: { type: "pdf", page },
+          }),
+        )!,
+      ).start_index;
+    expect(at(1, 0.9, 0.9)).toBeLessThan(at(2, 0, 0));
+    expect(at(2, 0.1, 0.9)).toBeLessThan(at(2, 0.2, 0));
+    expect(at(2, 0.2, 0.1)).toBeLessThan(at(2, 0.2, 0.5));
+    expect(at(9_999, 0.9, 0.9)).toBeLessThan(2 ** 31 - 1);
+    expect(at(2, 0, 0)).toBeGreaterThan(at(1, 0.9, 0.9));
+  });
+});
+
+describe("surface needs a fractional region", () => {
+  it("drops a surface on an element pick or a pixel/out-of-bounds region", () => {
+    const cases: Partial<ElementAnchorV1>[] = [
+      { kind: "element", region: null },
+      { kind: "region", region: null },
+      { kind: "region", region: { x: 12, y: 300, w: 120, h: 32 } },
+      { kind: "region", region: { x: 0.9, y: 0.1, w: 0.2, h: 0.2 } },
+      { kind: "region", region: { x: 0.1, y: 0.1, w: 0, h: 0.2 } },
+    ];
+    for (const overrides of cases) {
+      const anchor = clampElementAnchor({ ...makeAnchor(overrides), surface: { type: "image" } });
+      expect(anchor && "surface" in anchor).toBe(false);
+    }
+  });
+});

@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import re
+import time
 from collections.abc import Iterator, Mapping
 from contextvars import ContextVar
+
+NATIVE_INPUT_TIMING_ENV_VAR = "OMNIGENT_NATIVE_INPUT_TIMING"
+_POLICY_REQUEST_ID = re.compile(r"elicit_evaluate_[0-9a-f]{32}")
 
 _IDENTIFIERS = {
     "input_stable_id": re.compile(r"[0-9a-f]{32}"),
@@ -144,3 +149,54 @@ def log_input_event(
     except Exception as exc:  # noqa: BLE001 — diagnostics must not interrupt delivery.
         with contextlib.suppress(Exception):
             logger.debug("Native input diagnostic could not be emitted (%s)", type(exc).__name__)
+
+
+def native_input_timing_start() -> int | None:
+    """Start an opt-in measurement without enabling harness stderr capture."""
+    if os.environ.get(NATIVE_INPUT_TIMING_ENV_VAR) == "1":
+        return time.monotonic_ns()
+    return None
+
+
+def prompt_policy_timing_id(payload: object) -> str | None:
+    """Join a prompt policy request across the relay and server by its existing ID."""
+    if not isinstance(payload, dict):
+        return None
+    event = payload.get("event")
+    if not isinstance(event, dict) or event.get("type") != "PHASE_REQUEST":
+        return None
+    request_id = payload.get("_omnigent_elicitation_id")
+    if isinstance(request_id, str) and _POLICY_REQUEST_ID.fullmatch(request_id):
+        return request_id
+    return None
+
+
+def log_native_input_timing(
+    logger: logging.Logger,
+    event: str,
+    session_id: str,
+    correlation_id: object,
+    started_ns: int | None,
+    stage: str,
+    *,
+    status_code: int | None = None,
+) -> None:
+    """Keep the join fields in the message itself for compact local logs."""
+    if started_ns is None or not _DETAIL_ID_PATTERN.fullmatch(session_id):
+        return
+    if not isinstance(correlation_id, str) or not (
+        _IDENTIFIERS["input_stable_id"].fullmatch(correlation_id)
+        or _POLICY_REQUEST_ID.fullmatch(correlation_id)
+    ):
+        return
+    # A failing log handler must not abort delivery or mask a transport error.
+    with contextlib.suppress(Exception):
+        logger.info(
+            "%s stage=%s session_id=%s correlation_id=%s elapsed_ms=%d status_code=%s",
+            event,
+            stage,
+            session_id,
+            correlation_id,
+            (time.monotonic_ns() - started_ns) // 1_000_000,
+            status_code if status_code is not None else "-",
+        )

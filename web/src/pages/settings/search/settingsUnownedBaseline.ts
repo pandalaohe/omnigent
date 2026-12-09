@@ -1520,6 +1520,10 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/pages/settings/ModelProvidersSection.tsx › ModelProvidersSection › Button": {
+    count: 3,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/pages/settings/ModelProvidersSection.tsx › ModelProvidersSection › DialogContent": {
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
@@ -1533,6 +1537,10 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
   },
   "src/pages/settings/ModelProvidersSection.tsx › ProviderEditor › Input": {
     count: 6,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/pages/settings/ModelProvidersSection.tsx › ProviderEditor › div": {
+    count: 1,
     reason: FORK_CONTROL_REASON,
   },
   "src/pages/settings/ModelProvidersSection.tsx › ProviderList › button": {

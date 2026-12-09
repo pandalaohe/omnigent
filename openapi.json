@@ -1976,40 +1976,115 @@
         "title": "ArtifactOpenRequestEvent",
         "type": "object"
       },
-      "AutoRetryMetadata": {
+      "AttentionPatch": {
         "additionalProperties": false,
-        "description": "Visible input correlation; execution still requires a trusted admission receipt.",
         "properties": {
-          "attempt": {
-            "format": "int64",
-            "minimum": 1.0,
-            "title": "Attempt",
-            "type": "integer"
+          "expected_by": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected By"
           },
-          "chain_id": {
-            "pattern": "^[0-9a-f]{32}$",
-            "title": "Chain Id",
-            "type": "string"
+          "pinned_note": {
+            "anyOf": [
+              {
+                "maxLength": 2000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pinned Note"
           },
-          "input_id": {
-            "pattern": "^[0-9a-f]{32}$",
-            "title": "Input Id",
-            "type": "string"
+          "reason": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
           },
-          "of": {
-            "format": "int64",
-            "minimum": 1.0,
-            "title": "Of",
-            "type": "integer"
+          "snooze_on_activity": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Snooze On Activity"
+          },
+          "snooze_until": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Snooze Until"
+          },
+          "star": {
+            "anyOf": [
+              {
+                "enum": [
+                  -1,
+                  0,
+                  1
+                ],
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Star"
+          },
+          "watch": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Watch"
+          },
+          "watch_reason": {
+            "anyOf": [
+              {
+                "enum": [
+                  "created",
+                  "dispatched",
+                  "replied",
+                  "manual"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Watch Reason"
           }
         },
-        "required": [
-          "chain_id",
-          "input_id",
-          "attempt",
-          "of"
-        ],
-        "title": "AutoRetryMetadata",
+        "title": "AttentionPatch",
         "type": "object"
       },
       "AutomaticSessionRenameRequest": {
@@ -2778,34 +2853,6 @@
         "title": "CallingDefaultsSyncRequest",
         "type": "object"
       },
-      "CancelStartupRequest": {
-        "additionalProperties": false,
-        "properties": {
-          "attempt_id": {
-            "anyOf": [
-              {
-                "pattern": "^[0-9a-f]{32}$",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Attempt Id"
-          },
-          "startup_id": {
-            "pattern": "^[0-9a-f]{32}$",
-            "title": "Startup Id",
-            "type": "string"
-          }
-        },
-        "required": [
-          "startup_id",
-          "attempt_id"
-        ],
-        "title": "CancelStartupRequest",
-        "type": "object"
-      },
       "CancelledEvent": {
         "description": "Terminal event for a turn cancelled before completion.",
         "properties": {
@@ -3048,6 +3095,48 @@
           "label"
         ],
         "title": "ChartSource",
+        "type": "object"
+      },
+      "ChecklistAdd": {
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "maxLength": 300,
+            "minLength": 1,
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "title": "ChecklistAdd",
+        "type": "object"
+      },
+      "ChecklistTick": {
+        "additionalProperties": false,
+        "properties": {
+          "done": {
+            "title": "Done",
+            "type": "boolean"
+          },
+          "evidence": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Evidence"
+          }
+        },
+        "required": [
+          "done"
+        ],
+        "title": "ChecklistTick",
         "type": "object"
       },
       "ChildSessionList": {
@@ -4181,6 +4270,37 @@
         "title": "CloneScheduledTaskRequest",
         "type": "object"
       },
+      "CloseBody": {
+        "additionalProperties": false,
+        "properties": {
+          "disposition": {
+            "enum": [
+              "done",
+              "cancelled",
+              "duplicate"
+            ],
+            "title": "Disposition",
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "maxLength": 2000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "required": [
+          "disposition"
+        ],
+        "title": "CloseBody",
+        "type": "object"
+      },
       "CodexGoalObject": {
         "description": "Current Codex goal state for a Codex-native session.\n\nMirrors Codex app-server's `ThreadGoal` shape using Omnigent's\nsnake-case API convention. `created_at` and `updated_at` are optional\nbecause older app-server documentation examples omit them even though the\ncurrent protocol includes them.",
         "properties": {
@@ -4434,6 +4554,22 @@
           }
         },
         "title": "CodexPermissionObservation",
+        "type": "object"
+      },
+      "CommentBody": {
+        "additionalProperties": false,
+        "properties": {
+          "text": {
+            "maxLength": 2000,
+            "minLength": 1,
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text"
+        ],
+        "title": "CommentBody",
         "type": "object"
       },
       "CommentPage": {
@@ -4889,6 +5025,36 @@
           "id"
         ],
         "title": "ConversationRef",
+        "type": "object"
+      },
+      "CoordinatorAction": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "claim",
+              "release"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "session_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session Id"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "title": "CoordinatorAction",
         "type": "object"
       },
       "CopyFilesRequest": {
@@ -5656,6 +5822,25 @@
         "title": "DictationPunctuationResponse",
         "type": "object"
       },
+      "DigestPreviewBody": {
+        "additionalProperties": false,
+        "properties": {
+          "digest": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Digest"
+          }
+        },
+        "title": "DigestPreviewBody",
+        "type": "object"
+      },
       "ElicitationAnswerer": {
         "description": "Parent session that answered an approval, with its rationale.",
         "properties": {
@@ -5798,6 +5983,18 @@
             "default": null,
             "description": "JSON-Schema dict for form mode (or `None` for url mode). camelCase preserved per MCP spec, e.g. `{\"type\": \"object\", \"properties\": {\"approve\": {\"type\": \"boolean\"}}}`.",
             "title": "Requestedschema"
+          },
+          "reviewer_reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reviewer Reason"
           },
           "target_session_id": {
             "anyOf": [
@@ -8995,16 +9192,6 @@
       "MessageData": {
         "description": "Data for a message item (user or assistant).\n\n**Parameters**\n\n- `agent` \u2014 Agent name (required for assistant messages, absent for user). Serialized as `\"model\"` in JSON.",
         "properties": {
-          "auto_retry": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/AutoRetryMetadata"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "content": {
             "description": "Heterogeneous content blocks, e.g. `[{\"type\": \"input_text\", \"text\": \"Hello\"}]`.",
             "items": {
@@ -9248,6 +9435,113 @@
         "title": "ModelUsage",
         "type": "object"
       },
+      "NativeFields": {
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "anyOf": [
+              {
+                "maxLength": 20000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "group": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Group"
+          },
+          "keywords": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "boolean"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Keywords"
+          },
+          "links": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Links"
+          },
+          "owner": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Owner"
+          },
+          "progress": {
+            "anyOf": [
+              {
+                "enum": [
+                  "needs-action",
+                  "in-process"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Progress"
+          },
+          "relatedTo": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Relatedto"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          }
+        },
+        "title": "NativeFields",
+        "type": "object"
+      },
       "NativeModelOption": {
         "additionalProperties": true,
         "description": "One runner-owned native model-picker row.",
@@ -9312,6 +9606,126 @@
           "id"
         ],
         "title": "NativeModelOption",
+        "type": "object"
+      },
+      "NativePatch": {
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "anyOf": [
+              {
+                "maxLength": 20000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "expected_sequence": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Sequence"
+          },
+          "group": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Group"
+          },
+          "keywords": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "boolean"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Keywords"
+          },
+          "links": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Links"
+          },
+          "owner": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Owner"
+          },
+          "progress": {
+            "anyOf": [
+              {
+                "enum": [
+                  "needs-action",
+                  "in-process"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Progress"
+          },
+          "relatedTo": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Relatedto"
+          },
+          "title": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Title"
+          }
+        },
+        "title": "NativePatch",
         "type": "object"
       },
       "NativeReasoningEffortOption": {
@@ -9744,6 +10158,196 @@
           "level"
         ],
         "title": "PermissionObject",
+        "type": "object"
+      },
+      "PermissionReviewBinding": {
+        "description": "Call/prompt binding identifiers for a central permission reviewer verdict.",
+        "properties": {
+          "call_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Call Id"
+          },
+          "elicitation_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Elicitation Id"
+          },
+          "step_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Step Id"
+          },
+          "tier_revision": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Tier Revision"
+          }
+        },
+        "title": "PermissionReviewBinding",
+        "type": "object"
+      },
+      "PermissionReviewEvent": {
+        "description": "Verdict emitted by the central auto-permission reviewer (never contains arguments).",
+        "properties": {
+          "binding": {
+            "$ref": "#/components/schemas/PermissionReviewBinding"
+          },
+          "conversation_id": {
+            "title": "Conversation Id",
+            "type": "string"
+          },
+          "decision": {
+            "enum": [
+              "allow",
+              "block",
+              "ask",
+              "unavailable"
+            ],
+            "title": "Decision",
+            "type": "string"
+          },
+          "latency_ms": {
+            "default": 0,
+            "format": "int64",
+            "title": "Latency Ms",
+            "type": "integer"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Model"
+          },
+          "prompt_digest": {
+            "default": "",
+            "title": "Prompt Digest",
+            "type": "string"
+          },
+          "reason": {
+            "default": "",
+            "title": "Reason",
+            "type": "string"
+          },
+          "sequence_number": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Sequence Number"
+          },
+          "tool": {
+            "title": "Tool",
+            "type": "string"
+          },
+          "type": {
+            "const": "permission.review",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "type",
+          "conversation_id",
+          "binding",
+          "tool",
+          "decision"
+        ],
+        "title": "PermissionReviewEvent",
+        "type": "object"
+      },
+      "PermissionReviewSummary": {
+        "description": "Sanitized central auto-reviewer verdict attached to one persisted function call.",
+        "properties": {
+          "binding": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PermissionReviewBinding"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "decision": {
+            "enum": [
+              "allow",
+              "block",
+              "ask",
+              "unavailable"
+            ],
+            "title": "Decision",
+            "type": "string"
+          },
+          "latency_ms": {
+            "default": 0,
+            "format": "int64",
+            "title": "Latency Ms",
+            "type": "integer"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "prompt_digest": {
+            "default": "",
+            "title": "Prompt Digest",
+            "type": "string"
+          },
+          "reason": {
+            "default": "",
+            "title": "Reason",
+            "type": "string"
+          }
+        },
+        "required": [
+          "decision"
+        ],
+        "title": "PermissionReviewSummary",
         "type": "object"
       },
       "PiSessionSettingsReadback": {
@@ -10205,6 +10809,26 @@
           "agent_id"
         ],
         "title": "PreviewCandidate",
+        "type": "object"
+      },
+      "PreviewSessionArchiveRequest": {
+        "description": "Optional body for `POST /v1/session-archive/preview`.",
+        "properties": {
+          "months": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Optional override month window for a dry preview.",
+            "title": "Months"
+          }
+        },
+        "title": "PreviewSessionArchiveRequest",
         "type": "object"
       },
       "PriceEstimate": {
@@ -10840,6 +11464,65 @@
         "title": "ProactiveAgentToggle",
         "type": "object"
       },
+      "ProjectAttentionSettings": {
+        "additionalProperties": false,
+        "properties": {
+          "close_gate": {
+            "default": "remind",
+            "enum": [
+              "off",
+              "remind",
+              "block"
+            ],
+            "title": "Close Gate",
+            "type": "string"
+          },
+          "coordinator_session_id": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Coordinator Session Id"
+          },
+          "done_unticked_nudge": {
+            "default": true,
+            "title": "Done Unticked Nudge",
+            "type": "boolean"
+          },
+          "expected_default_hours": {
+            "default": 24,
+            "format": "int64",
+            "maximum": 8760.0,
+            "minimum": 1.0,
+            "title": "Expected Default Hours",
+            "type": "integer"
+          },
+          "max_nudges": {
+            "default": 2,
+            "format": "int64",
+            "maximum": 100.0,
+            "minimum": 0.0,
+            "title": "Max Nudges",
+            "type": "integer"
+          },
+          "stall_after_minutes": {
+            "default": 120,
+            "format": "int64",
+            "maximum": 525600.0,
+            "minimum": 0.0,
+            "title": "Stall After Minutes",
+            "type": "integer"
+          }
+        },
+        "title": "ProjectAttentionSettings",
+        "type": "object"
+      },
       "ProjectList": {
         "description": "Response for `GET /v1/projects`.",
         "properties": {
@@ -11316,18 +11999,6 @@
             ],
             "default": null,
             "title": "Sandbox Provider"
-          },
-          "session_prompt": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Session Prompt"
           },
           "sibling_source_id": {
             "anyOf": [
@@ -12064,6 +12735,115 @@
         "title": "ReconnectLiveMCPServerRequest",
         "type": "object"
       },
+      "ReminderCreateBody": {
+        "additionalProperties": false,
+        "properties": {
+          "ref": {
+            "anyOf": [
+              {
+                "maxLength": 320,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ref"
+          },
+          "target": {
+            "maxLength": 160,
+            "minLength": 1,
+            "title": "Target",
+            "type": "string"
+          },
+          "text": {
+            "maxLength": 1000,
+            "minLength": 1,
+            "title": "Text",
+            "type": "string"
+          },
+          "when": {
+            "additionalProperties": true,
+            "title": "When",
+            "type": "object"
+          }
+        },
+        "required": [
+          "target",
+          "text",
+          "when"
+        ],
+        "title": "ReminderCreateBody",
+        "type": "object"
+      },
+      "ReminderPatchBody": {
+        "additionalProperties": false,
+        "properties": {
+          "active": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Active"
+          },
+          "ref": {
+            "anyOf": [
+              {
+                "maxLength": 320,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Ref"
+          },
+          "target": {
+            "anyOf": [
+              {
+                "maxLength": 160,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target"
+          },
+          "text": {
+            "anyOf": [
+              {
+                "maxLength": 1000,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Text"
+          },
+          "when": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "When"
+          }
+        },
+        "title": "ReminderPatchBody",
+        "type": "object"
+      },
       "ReplaceCliRetentionPolicyRequest": {
         "additionalProperties": false,
         "description": "Compare-and-swap replacement for one Host policy.",
@@ -12084,6 +12864,15 @@
         ],
         "title": "ReplaceCliRetentionPolicyRequest",
         "type": "object"
+      },
+      "ReplyState": {
+        "enum": [
+          "needs_reply",
+          "background_running",
+          "done_for_review",
+          "unknown"
+        ],
+        "type": "string"
       },
       "ReportModel": {
         "properties": {
@@ -12564,6 +13353,22 @@
         "title": "ResponseObject",
         "type": "object"
       },
+      "RestoreSessionArchiveRequest": {
+        "description": "Body for `POST /v1/session-archive/restore`.",
+        "properties": {
+          "root_id": {
+            "description": "Root session id of the tree to restore.",
+            "minLength": 1,
+            "title": "Root Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "root_id"
+        ],
+        "title": "RestoreSessionArchiveRequest",
+        "type": "object"
+      },
       "RetryErrorDetail": {
         "description": "Error block carried by `RetryEvent` and `ErrorEvent`.\n\nMirrors the shape that `llm_retry.py` and `tool_retry.py`\nemit today \u2014 flat `code` / `message` plus an optional\n`detail` for provider-specific structured fields.",
         "properties": {
@@ -12675,6 +13480,361 @@
           "error"
         ],
         "title": "RetryEvent",
+        "type": "object"
+      },
+      "ReviewerSettings": {
+        "description": "Per-user reviewer settings in the `permission_reviewer` namespace.",
+        "properties": {
+          "connection": {
+            "default": "",
+            "maxLength": 48,
+            "title": "Connection",
+            "type": "string"
+          },
+          "effort": {
+            "default": "default",
+            "enum": [
+              "default",
+              "off",
+              "low",
+              "medium",
+              "high"
+            ],
+            "title": "Effort",
+            "type": "string"
+          },
+          "enabled": {
+            "default": false,
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "fallback_model": {
+            "default": "",
+            "maxLength": 200,
+            "title": "Fallback Model",
+            "type": "string"
+          },
+          "fallback_row": {
+            "default": "",
+            "maxLength": 200,
+            "title": "Fallback Row",
+            "type": "string"
+          },
+          "model": {
+            "default": "",
+            "maxLength": 200,
+            "title": "Model",
+            "type": "string"
+          },
+          "policy": {
+            "default": "",
+            "maxLength": 4000,
+            "title": "Policy",
+            "type": "string"
+          },
+          "row": {
+            "default": "",
+            "maxLength": 200,
+            "title": "Row",
+            "type": "string"
+          }
+        },
+        "title": "ReviewerSettings",
+        "type": "object"
+      },
+      "ReviewerSettingsResponse": {
+        "description": "Current user's permission reviewer configuration, status, and selectable providers.",
+        "properties": {
+          "connection": {
+            "title": "Connection",
+            "type": "string"
+          },
+          "default_policy": {
+            "title": "Default Policy",
+            "type": "string"
+          },
+          "default_policy_version": {
+            "title": "Default Policy Version",
+            "type": "string"
+          },
+          "effort": {
+            "enum": [
+              "default",
+              "off",
+              "low",
+              "medium",
+              "high"
+            ],
+            "title": "Effort",
+            "type": "string"
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "fallback_model": {
+            "title": "Fallback Model",
+            "type": "string"
+          },
+          "fallback_row": {
+            "title": "Fallback Row",
+            "type": "string"
+          },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "policy": {
+            "title": "Policy",
+            "type": "string"
+          },
+          "prompt_digest": {
+            "title": "Prompt Digest",
+            "type": "string"
+          },
+          "providers": {
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Providers",
+            "type": "array"
+          },
+          "resolved_fallback_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved Fallback Model"
+          },
+          "resolved_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resolved Model"
+          },
+          "row": {
+            "title": "Row",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "not_configured",
+              "provider_unavailable",
+              "key_rejected",
+              "ready"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "status_label": {
+            "title": "Status Label",
+            "type": "string"
+          }
+        },
+        "required": [
+          "enabled",
+          "connection",
+          "row",
+          "model",
+          "fallback_row",
+          "fallback_model",
+          "effort",
+          "policy",
+          "default_policy",
+          "default_policy_version",
+          "prompt_digest",
+          "status",
+          "status_label",
+          "providers"
+        ],
+        "title": "ReviewerSettingsResponse",
+        "type": "object"
+      },
+      "ReviewerTestRequest": {
+        "additionalProperties": false,
+        "description": "Optional unsaved draft overrides to run one sample review against.",
+        "properties": {
+          "connection": {
+            "anyOf": [
+              {
+                "maxLength": 48,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Connection"
+          },
+          "effort": {
+            "anyOf": [
+              {
+                "enum": [
+                  "default",
+                  "off",
+                  "low",
+                  "medium",
+                  "high"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Effort"
+          },
+          "fallback_model": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fallback Model"
+          },
+          "fallback_row": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Fallback Row"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "policy": {
+            "anyOf": [
+              {
+                "maxLength": 4000,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Policy"
+          },
+          "row": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Row"
+          }
+        },
+        "title": "ReviewerTestRequest",
+        "type": "object"
+      },
+      "ReviewerTestResponse": {
+        "description": "Sanitized result of one bounded sample review (never contains credentials).",
+        "properties": {
+          "decision": {
+            "enum": [
+              "allow",
+              "block",
+              "ask",
+              "unavailable"
+            ],
+            "title": "Decision",
+            "type": "string"
+          },
+          "error_kind": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error Kind"
+          },
+          "latency_ms": {
+            "format": "int64",
+            "title": "Latency Ms",
+            "type": "integer"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "ok": {
+            "title": "Ok",
+            "type": "boolean"
+          },
+          "prompt_digest": {
+            "title": "Prompt Digest",
+            "type": "string"
+          },
+          "reason": {
+            "title": "Reason",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "not_configured",
+              "provider_unavailable",
+              "key_rejected",
+              "ready"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "status_label": {
+            "title": "Status Label",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "decision",
+          "reason",
+          "latency_ms",
+          "prompt_digest",
+          "status",
+          "status_label"
+        ],
+        "title": "ReviewerTestResponse",
         "type": "object"
       },
       "RoutingDecisionData": {
@@ -12817,6 +13977,26 @@
           "users"
         ],
         "title": "RunProactiveAgent",
+        "type": "object"
+      },
+      "RunSessionArchiveRequest": {
+        "description": "Optional body for `POST /v1/session-archive/run`.",
+        "properties": {
+          "max_trees": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Maximum number of eligible trees to process. Setting max_trees=1 runs one real tree even when dry-run is active.",
+            "title": "Max Trees"
+          }
+        },
+        "title": "RunSessionArchiveRequest",
         "type": "object"
       },
       "SandboxProfileSummary": {
@@ -12964,6 +14144,45 @@
           "stage"
         ],
         "title": "SandboxStatus",
+        "type": "object"
+      },
+      "ScheduleMergeBody": {
+        "additionalProperties": false,
+        "properties": {
+          "ids": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 50,
+            "minItems": 1,
+            "title": "Ids",
+            "type": "array"
+          }
+        },
+        "required": [
+          "ids"
+        ],
+        "title": "ScheduleMergeBody",
+        "type": "object"
+      },
+      "ScheduleSuggestBody": {
+        "additionalProperties": false,
+        "properties": {
+          "target": {
+            "anyOf": [
+              {
+                "maxLength": 160,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Target"
+          }
+        },
+        "title": "ScheduleSuggestBody",
         "type": "object"
       },
       "ScheduledRunLogContext": {
@@ -13241,6 +14460,11 @@
           "attachment_oversize_to_filesystem": {
             "default": false,
             "title": "Attachment Oversize To Filesystem",
+            "type": "boolean"
+          },
+          "attention_hub_enabled": {
+            "default": false,
+            "title": "Attention Hub Enabled",
             "type": "boolean"
           },
           "automation_trigger_poll_minutes": {
@@ -13583,6 +14807,11 @@
             "title": "Server Version",
             "type": "string"
           },
+          "session_archive_available": {
+            "default": false,
+            "title": "Session Archive Available",
+            "type": "boolean"
+          },
           "session_archive_runner_checks": {
             "default": false,
             "title": "Session Archive Runner Checks",
@@ -13798,6 +15027,11 @@
             "title": "Task Board Enabled",
             "type": "boolean"
           },
+          "task_board_native_attention_enabled": {
+            "default": false,
+            "title": "Task Board Native Attention Enabled",
+            "type": "boolean"
+          },
           "telemetry": {
             "$ref": "#/components/schemas/TelemetryStatus"
           },
@@ -13861,6 +15095,7 @@
           "mapping": {
             "artifact.open_request": "#/components/schemas/ArtifactOpenRequestEvent",
             "browser.action_request": "#/components/schemas/BrowserActionRequestEvent",
+            "permission.review": "#/components/schemas/PermissionReviewEvent",
             "response.cancelled": "#/components/schemas/CancelledEvent",
             "response.client_task.cancel": "#/components/schemas/ClientTaskCancelEvent",
             "response.compaction.completed": "#/components/schemas/CompactionCompletedEvent",
@@ -13912,7 +15147,6 @@
             "session.sandbox_status": "#/components/schemas/SessionSandboxStatusEvent",
             "session.speed_tier": "#/components/schemas/SessionSpeedTierEvent",
             "session.standing_approval": "#/components/schemas/SessionStandingApprovalEvent",
-            "session.startup": "#/components/schemas/SessionStartupEvent",
             "session.status": "#/components/schemas/SessionStatusEvent",
             "session.superseded": "#/components/schemas/SessionSupersededEvent",
             "session.terminal.activity": "#/components/schemas/SessionTerminalActivityEvent",
@@ -13973,9 +15207,6 @@
           },
           {
             "$ref": "#/components/schemas/SessionSandboxStatusEvent"
-          },
-          {
-            "$ref": "#/components/schemas/SessionStartupEvent"
           },
           {
             "$ref": "#/components/schemas/SessionMcpStartupEvent"
@@ -14075,6 +15306,9 @@
           },
           {
             "$ref": "#/components/schemas/PolicyDeniedEvent"
+          },
+          {
+            "$ref": "#/components/schemas/PermissionReviewEvent"
           },
           {
             "$ref": "#/components/schemas/CreatedEvent"
@@ -14840,18 +16074,6 @@
             "description": "Which configured sandbox provider to provision on `host_type: \"managed\"` (one of the server's `sandbox_providers`); `None` takes the server's first. Only valid with `host_type: \"managed\"`.",
             "title": "Sandbox Provider"
           },
-          "session_prompt": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Session Prompt"
-          },
           "sibling_source_id": {
             "anyOf": [
               {
@@ -15210,18 +16432,6 @@
             ],
             "default": null,
             "title": "Sandbox Provider"
-          },
-          "session_prompt": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Session Prompt"
           },
           "sibling_source_id": {
             "anyOf": [
@@ -15961,6 +17171,16 @@
               }
             ],
             "title": "Namespace"
+          },
+          "permission_review": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PermissionReviewSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "response_id": {
             "description": "ID of the task/response that produced this item.",
@@ -17455,6 +18675,17 @@
             "description": "Per-session reasoning-effort hint.",
             "title": "Reasoning Effort"
           },
+          "reply_state": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ReplyState"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Heuristic reply state for the most recently completed turn."
+          },
           "runner_id": {
             "anyOf": [
               {
@@ -17788,16 +19019,6 @@
       "SessionMessageItem": {
         "description": "`message` item as returned by `GET /v1/sessions/{id}/items`.\n\nMirrors `MessageData` field for field. The entity keeps the blocks\nas free-form dicts, so this variant spells out the typed block shape\ninstead of inheriting it.",
         "properties": {
-          "auto_retry": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/AutoRetryMetadata"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
           "content": {
             "description": "Content blocks in order.",
             "items": {
@@ -19645,6 +20866,17 @@
             "description": "For sub-agent sessions, the parent conversation's id, e.g. `\"conv_parent987\"`. `None` for top-level sessions. Lets clients identify a session as a child and link back to its parent without an extra round-trip \u2014 the same conversation row exposes this via `parent_conversation_id` internally.",
             "title": "Parent Session Id"
           },
+          "pending_elicitation_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pending Elicitation Key"
+          },
           "pending_elicitations": {
             "description": "Outstanding approval prompts on this session at the moment the snapshot was built \u2014 the original `response.elicitation_request` event dicts. Lets the UI render the ApprovalCard on cold load, since the live SSE stream has no replay and a prompt emitted before the user opened the chat would otherwise vanish. Empty list when no prompts are outstanding. Sourced from the Omnigent server's in-memory `omnigent.runtime.pending_elicitations` index.",
             "items": {
@@ -19917,17 +21149,6 @@
             ],
             "title": "Session Choice"
           },
-          "session_prompt": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Session Prompt"
-          },
           "share_workspace_files": {
             "default": false,
             "description": "Whether the owner opted into letting view-level collaborators browse the workspace (Files/Changes/GitHub surfaces). `False` by default \u2014 read grants share the conversation only. The web share dialog reads this to render the toggle, and the rail reads it to decide whether to mount the file surfaces for a view-only viewer.",
@@ -19963,9 +21184,6 @@
           },
           "startup": {
             "anyOf": [
-              {
-                "$ref": "#/components/schemas/SessionStartupStatus"
-              },
               {
                 "additionalProperties": true,
                 "type": "object"
@@ -20748,49 +21966,6 @@
         "title": "SessionStandingApprovalEvent",
         "type": "object"
       },
-      "SessionStartupEvent": {
-        "properties": {
-          "conversation_id": {
-            "title": "Conversation Id",
-            "type": "string"
-          },
-          "sequence_number": {
-            "anyOf": [
-              {
-                "format": "int64",
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Sequence Number"
-          },
-          "startup": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/SessionStartupStatus"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "type": {
-            "const": "session.startup",
-            "title": "Type",
-            "type": "string"
-          }
-        },
-        "required": [
-          "type",
-          "conversation_id",
-          "startup"
-        ],
-        "title": "SessionStartupEvent",
-        "type": "object"
-      },
       "SessionStartupInput": {
         "description": "A first user input the server accepts durably before provisioning a host.",
         "properties": {
@@ -20861,150 +22036,6 @@
           "type"
         ],
         "title": "SessionStartupInput",
-        "type": "object"
-      },
-      "SessionStartupStatus": {
-        "description": "Permission-filtered presentation carries no provider identity or input payload.",
-        "properties": {
-          "admitted_elapsed_seconds": {
-            "anyOf": [
-              {
-                "format": "int64",
-                "minimum": 0.0,
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Admitted Elapsed Seconds"
-          },
-          "attempt_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Attempt Id"
-          },
-          "can_cancel": {
-            "default": false,
-            "title": "Can Cancel",
-            "type": "boolean"
-          },
-          "elapsed_seconds": {
-            "format": "int64",
-            "minimum": 0.0,
-            "title": "Elapsed Seconds",
-            "type": "integer"
-          },
-          "evidence": {
-            "$ref": "#/components/schemas/StartupEvidence"
-          },
-          "host_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Host Id"
-          },
-          "id": {
-            "title": "Id",
-            "type": "string"
-          },
-          "input_elapsed_seconds": {
-            "anyOf": [
-              {
-                "format": "int64",
-                "minimum": 0.0,
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Input Elapsed Seconds"
-          },
-          "input_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Input Id"
-          },
-          "queue_position_estimate": {
-            "anyOf": [
-              {
-                "format": "int64",
-                "minimum": 1.0,
-                "type": "integer"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Queue Position Estimate"
-          },
-          "reason": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Reason"
-          },
-          "state": {
-            "enum": [
-              "queued",
-              "starting",
-              "verifying",
-              "uncertain",
-              "blocked",
-              "cancelling",
-              "ready_empty",
-              "waiting_input",
-              "working",
-              "opened",
-              "operator_released",
-              "cancelled",
-              "stopped",
-              "command_completed"
-            ],
-            "title": "State",
-            "type": "string"
-          },
-          "unconfirmed_startups": {
-            "default": 0,
-            "format": "int64",
-            "minimum": 0.0,
-            "title": "Unconfirmed Startups",
-            "type": "integer"
-          }
-        },
-        "required": [
-          "id",
-          "attempt_id",
-          "input_id",
-          "state",
-          "reason",
-          "elapsed_seconds",
-          "evidence"
-        ],
-        "title": "SessionStartupStatus",
         "type": "object"
       },
       "SessionStatusEvent": {
@@ -21871,6 +22902,22 @@
         "title": "SetProactiveAgentPrompt",
         "type": "object"
       },
+      "SetSessionArchiveRequest": {
+        "description": "Body for `PUT /v1/session-archive`.",
+        "properties": {
+          "retention_months": {
+            "description": "Whole UTC months to retain in the live database besides the current month (0 disables).",
+            "format": "int64",
+            "title": "Retention Months",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "retention_months"
+        ],
+        "title": "SetSessionArchiveRequest",
+        "type": "object"
+      },
       "SetSharingRequest": {
         "description": "Body for `PUT /v1/sharing`.\n\nEvery field is optional so an admin can update each setting\nindependently; at least one must be present.",
         "properties": {
@@ -22516,34 +23563,6 @@
         "title": "StartedRun",
         "type": "object"
       },
-      "StartupEvidence": {
-        "properties": {
-          "input_accepted": {
-            "title": "Input Accepted",
-            "type": "boolean"
-          },
-          "runtime_ready": {
-            "title": "Runtime Ready",
-            "type": "boolean"
-          },
-          "tools_ready": {
-            "title": "Tools Ready",
-            "type": "boolean"
-          },
-          "work_started": {
-            "title": "Work Started",
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "runtime_ready",
-          "tools_ready",
-          "input_accepted",
-          "work_started"
-        ],
-        "title": "StartupEvidence",
-        "type": "object"
-      },
       "StartupInputOptions": {
         "description": "Request options retained only while a startup input awaits delivery.",
         "properties": {
@@ -22623,228 +23642,6 @@
           }
         },
         "title": "StartupInputOptions",
-        "type": "object"
-      },
-      "StartupReleasePreview": {
-        "properties": {
-          "current_host_generation": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Current Host Generation"
-          },
-          "targets": {
-            "items": {
-              "$ref": "#/components/schemas/StartupReleasePreviewItem"
-            },
-            "title": "Targets",
-            "type": "array"
-          }
-        },
-        "required": [
-          "current_host_generation",
-          "targets"
-        ],
-        "title": "StartupReleasePreview",
-        "type": "object"
-      },
-      "StartupReleasePreviewItem": {
-        "properties": {
-          "target": {
-            "$ref": "#/components/schemas/StartupReleaseTarget"
-          },
-          "title": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Title"
-          },
-          "work_hint": {
-            "default": "unknown",
-            "enum": [
-              "working",
-              "unknown"
-            ],
-            "title": "Work Hint",
-            "type": "string"
-          }
-        },
-        "required": [
-          "target",
-          "title"
-        ],
-        "title": "StartupReleasePreviewItem",
-        "type": "object"
-      },
-      "StartupReleaseReceipt": {
-        "additionalProperties": false,
-        "properties": {
-          "actor_account_generation": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Actor Account Generation"
-          },
-          "actor_user_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Actor User Id"
-          },
-          "current_host_generation": {
-            "maxLength": 128,
-            "minLength": 1,
-            "title": "Current Host Generation",
-            "type": "string"
-          },
-          "released_at": {
-            "format": "int64",
-            "title": "Released At",
-            "type": "integer"
-          },
-          "targets": {
-            "items": {
-              "$ref": "#/components/schemas/StartupReleaseTarget"
-            },
-            "maxItems": 2,
-            "minItems": 1,
-            "title": "Targets",
-            "type": "array"
-          }
-        },
-        "required": [
-          "current_host_generation",
-          "targets",
-          "actor_user_id",
-          "actor_account_generation",
-          "released_at"
-        ],
-        "title": "StartupReleaseReceipt",
-        "type": "object"
-      },
-      "StartupReleaseRequest": {
-        "additionalProperties": false,
-        "properties": {
-          "current_host_generation": {
-            "maxLength": 128,
-            "minLength": 1,
-            "title": "Current Host Generation",
-            "type": "string"
-          },
-          "targets": {
-            "items": {
-              "$ref": "#/components/schemas/StartupReleaseTarget"
-            },
-            "maxItems": 2,
-            "minItems": 1,
-            "title": "Targets",
-            "type": "array"
-          }
-        },
-        "required": [
-          "current_host_generation",
-          "targets"
-        ],
-        "title": "StartupReleaseRequest",
-        "type": "object"
-      },
-      "StartupReleaseTarget": {
-        "additionalProperties": false,
-        "properties": {
-          "attempt_id": {
-            "pattern": "^[0-9a-f]{32}$",
-            "title": "Attempt Id",
-            "type": "string"
-          },
-          "host_generation": {
-            "anyOf": [
-              {
-                "maxLength": 128,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Host Generation"
-          },
-          "input_id": {
-            "anyOf": [
-              {
-                "pattern": "^[0-9a-f]{32}$",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Input Id"
-          },
-          "runner_id": {
-            "anyOf": [
-              {
-                "maxLength": 128,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Runner Id"
-          },
-          "runtime_id": {
-            "anyOf": [
-              {
-                "maxLength": 128,
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "title": "Runtime Id"
-          },
-          "session_id": {
-            "pattern": "^[0-9a-f]{32}$",
-            "title": "Session Id",
-            "type": "string"
-          },
-          "startup_id": {
-            "pattern": "^[0-9a-f]{32}$",
-            "title": "Startup Id",
-            "type": "string"
-          }
-        },
-        "required": [
-          "startup_id",
-          "session_id",
-          "attempt_id",
-          "input_id",
-          "runtime_id",
-          "host_generation",
-          "runner_id"
-        ],
-        "title": "StartupReleaseTarget",
         "type": "object"
       },
       "StoreHarnessCredentialRequest": {
@@ -27232,6 +28029,8 @@
                 "calling_last",
                 "session_collab",
                 "host_colors",
+                "task_board",
+                "attention",
                 "instruction_grid",
                 "keep_warm",
                 "child_idle",
@@ -28269,6 +29068,16 @@
       "_OrchestrationPatch": {
         "additionalProperties": false,
         "properties": {
+          "attention": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProjectAttentionSettings"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "child_cap": {
             "anyOf": [
               {
@@ -32633,98 +33442,6 @@
         ]
       }
     },
-    "/v1/hosts/{host_id}/startup-releases": {
-      "get": {
-        "operationId": "preview_startup_releases_v1_hosts__host_id__startup_releases_get",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "host_id",
-            "required": true,
-            "schema": {
-              "title": "Host Id",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/StartupReleasePreview"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Preview Startup Releases",
-        "tags": [
-          "sessions"
-        ]
-      },
-      "post": {
-        "operationId": "release_startups_v1_hosts__host_id__startup_releases_post",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "host_id",
-            "required": true,
-            "schema": {
-              "title": "Host Id",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/StartupReleaseRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/StartupReleaseReceipt"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Release Startups",
-        "tags": [
-          "sessions"
-        ]
-      }
-    },
     "/v1/hosts/{host_id}/terminals": {
       "get": {
         "operationId": "list_terminals_v1_hosts__host_id__terminals_get",
@@ -33387,6 +34104,134 @@
         "summary": "Report Quota"
       }
     },
+    "/v1/me/attention/settings": {
+      "get": {
+        "operationId": "get_settings_v1_me_attention_settings_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project"
+            }
+          },
+          {
+            "in": "query",
+            "name": "ref",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 320,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Ref"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Settings V1 Me Attention Settings Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Settings"
+      }
+    },
+    "/v1/me/digests/preview": {
+      "post": {
+        "operationId": "preview_digest_v1_me_digests_preview_post",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Id"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/DigestPreviewBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview Digest"
+      }
+    },
     "/v1/me/keep-warm": {
       "get": {
         "operationId": "read_keep_warm_v1_me_keep_warm_get",
@@ -33431,6 +34276,114 @@
         ]
       }
     },
+    "/v1/me/permission-reviewer": {
+      "get": {
+        "operationId": "get_permission_reviewer_v1_me_permission_reviewer_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReviewerSettingsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Permission Reviewer",
+        "tags": [
+          "permission reviewer"
+        ]
+      },
+      "put": {
+        "operationId": "put_permission_reviewer_v1_me_permission_reviewer_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReviewerSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReviewerSettingsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Permission Reviewer",
+        "tags": [
+          "permission reviewer"
+        ]
+      }
+    },
+    "/v1/me/permission-reviewer/test": {
+      "post": {
+        "operationId": "test_permission_reviewer_v1_me_permission_reviewer_test_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ReviewerTestRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReviewerTestResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Test Permission Reviewer",
+        "tags": [
+          "permission reviewer"
+        ]
+      }
+    },
     "/v1/me/preferences": {
       "put": {
         "description": "Initialize the caller's full preference envelope exactly once.",
@@ -33449,6 +34402,7 @@
                         "agent_controls",
                         "agent_pins",
                         "approval_timeout",
+                        "attention",
                         "builtin_agent_prompts",
                         "calling_defaults",
                         "calling_last",
@@ -33467,6 +34421,7 @@
                         "session_navigation",
                         "sidebar_layout",
                         "sound_alerts",
+                        "task_board",
                         "usage_context",
                         "voice_input",
                         "worktree_archive",
@@ -33633,6 +34588,8 @@
                 "calling_last",
                 "session_collab",
                 "host_colors",
+                "task_board",
+                "attention",
                 "instruction_grid",
                 "keep_warm",
                 "child_idle",
@@ -33659,6 +34616,26 @@
               "schema": {
                 "additionalProperties": false,
                 "properties": {
+                  "attention_digest_delete": {
+                    "maxLength": 128,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "attention_digest_upsert": {
+                    "type": "object"
+                  },
+                  "task_board_host_aliases": {
+                    "additionalProperties": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "type": "object"
+                  },
+                  "task_board_import": {
+                    "type": "object"
+                  },
                   "terminal_keyboard": {
                     "type": "object"
                   },
@@ -33812,6 +34789,282 @@
         "tags": [
           "sessions"
         ]
+      }
+    },
+    "/v1/me/schedule": {
+      "get": {
+        "operationId": "list_schedule_v1_me_schedule_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "target",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 160,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Target"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include_history",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Include History",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include_inactive",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Include Inactive",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "history_offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "maximum": 10000,
+              "minimum": 0,
+              "title": "History Offset",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Schedule"
+      }
+    },
+    "/v1/me/schedule/merge": {
+      "post": {
+        "operationId": "merge_schedule_items_v1_me_schedule_merge_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScheduleMergeBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Merge Schedule Items"
+      }
+    },
+    "/v1/me/schedule/reminders": {
+      "delete": {
+        "operationId": "delete_reminder_v1_me_schedule_reminders_delete",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "maxLength": 64,
+              "minLength": 1,
+              "title": "Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Reminder"
+      },
+      "patch": {
+        "operationId": "patch_reminder_v1_me_schedule_reminders_patch",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "maxLength": 64,
+              "minLength": 1,
+              "title": "Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReminderPatchBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Patch Reminder"
+      },
+      "post": {
+        "operationId": "create_reminder_v1_me_schedule_reminders_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReminderCreateBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Reminder"
+      }
+    },
+    "/v1/me/schedule/suggest": {
+      "post": {
+        "operationId": "suggest_schedule_merges_v1_me_schedule_suggest_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ScheduleSuggestBody"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Suggest Schedule Merges"
       }
     },
     "/v1/me/session-choice": {
@@ -34470,6 +35723,362 @@
         "summary": "Read Tasks"
       }
     },
+    "/v1/me/tasks/attention": {
+      "get": {
+        "operationId": "list_attention_v1_me_tasks_attention_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "filter",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "starred",
+                    "watched",
+                    "stalled",
+                    "overdue",
+                    "waiting_on_me",
+                    "closed_unticked",
+                    "stuck"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Filter"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 320,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 100,
+              "maximum": 1000,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response List Attention V1 Me Tasks Attention Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Attention"
+      }
+    },
+    "/v1/me/tasks/attention/checklist": {
+      "delete": {
+        "operationId": "remove_line_v1_me_tasks_attention_checklist_delete",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "ref",
+            "required": true,
+            "schema": {
+              "maxLength": 320,
+              "title": "Ref",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "line",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "title": "Line",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Remove Line V1 Me Tasks Attention Checklist Delete",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Remove Line"
+      },
+      "patch": {
+        "operationId": "tick_line_v1_me_tasks_attention_checklist_patch",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "ref",
+            "required": true,
+            "schema": {
+              "maxLength": 320,
+              "title": "Ref",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "line",
+            "required": true,
+            "schema": {
+              "maxLength": 128,
+              "title": "Line",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChecklistTick"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Tick Line V1 Me Tasks Attention Checklist Patch",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Tick Line"
+      },
+      "post": {
+        "operationId": "add_line_v1_me_tasks_attention_checklist_post",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "ref",
+            "required": true,
+            "schema": {
+              "maxLength": 320,
+              "title": "Ref",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChecklistAdd"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Add Line V1 Me Tasks Attention Checklist Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Add Line"
+      }
+    },
+    "/v1/me/tasks/attention/item": {
+      "get": {
+        "operationId": "get_attention_v1_me_tasks_attention_item_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "ref",
+            "required": true,
+            "schema": {
+              "maxLength": 320,
+              "title": "Ref",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Attention V1 Me Tasks Attention Item Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Attention"
+      },
+      "patch": {
+        "operationId": "set_attention_v1_me_tasks_attention_item_patch",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "ref",
+            "required": true,
+            "schema": {
+              "maxLength": 320,
+              "title": "Ref",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AttentionPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Set Attention V1 Me Tasks Attention Item Patch",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Set Attention"
+      }
+    },
     "/v1/me/tasks/closed-counts": {
       "get": {
         "operationId": "read_closed_counts_v1_me_tasks_closed_counts_get",
@@ -34837,9 +36446,263 @@
         "summary": "Read Item"
       }
     },
+    "/v1/me/tasks/native": {
+      "patch": {
+        "operationId": "patch_native_v1_me_tasks_native_patch",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "uid",
+            "required": true,
+            "schema": {
+              "maxLength": 255,
+              "title": "Uid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NativePatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Patch Native V1 Me Tasks Native Patch",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Patch Native"
+      },
+      "post": {
+        "operationId": "create_native_v1_me_tasks_native_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NativeFields"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Create Native V1 Me Tasks Native Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Native"
+      }
+    },
+    "/v1/me/tasks/native/close": {
+      "post": {
+        "operationId": "close_native_v1_me_tasks_native_close_post",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "uid",
+            "required": true,
+            "schema": {
+              "maxLength": 255,
+              "title": "Uid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CloseBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Close Native V1 Me Tasks Native Close Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Close Native"
+      }
+    },
+    "/v1/me/tasks/native/comment": {
+      "post": {
+        "operationId": "comment_native_v1_me_tasks_native_comment_post",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "uid",
+            "required": true,
+            "schema": {
+              "maxLength": 255,
+              "title": "Uid",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CommentBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Comment Native V1 Me Tasks Native Comment Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Comment Native"
+      }
+    },
+    "/v1/me/tasks/native/reopen": {
+      "post": {
+        "operationId": "reopen_native_v1_me_tasks_native_reopen_post",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "uid",
+            "required": true,
+            "schema": {
+              "maxLength": 255,
+              "title": "Uid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Reopen Native V1 Me Tasks Native Reopen Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Reopen Native"
+      }
+    },
     "/v1/me/tasks/sources": {
       "get": {
         "operationId": "read_sources_v1_me_tasks_sources_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "source",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Source"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -34848,6 +36711,16 @@
               }
             },
             "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
           }
         },
         "summary": "Read Sources"
@@ -42328,6 +44201,108 @@
         ]
       }
     },
+    "/v1/projects/{project_id}/attention": {
+      "patch": {
+        "operationId": "patch_project_attention_v1_projects__project_id__attention_patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ProjectAttentionSettings"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Patch Project Attention V1 Projects  Project Id  Attention Patch",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Patch Project Attention"
+      }
+    },
+    "/v1/projects/{project_id}/attention/coordinator": {
+      "post": {
+        "operationId": "coordinator_v1_projects__project_id__attention_coordinator_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CoordinatorAction"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Coordinator V1 Projects  Project Id  Attention Coordinator Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Coordinator"
+      }
+    },
     "/v1/projects/{project_id}/calling-defaults": {
       "patch": {
         "description": "Apply selected defaults without replacing the project's other config.",
@@ -44493,6 +46468,287 @@
         ]
       }
     },
+    "/v1/session-archive": {
+      "get": {
+        "description": "Return cold-archive configuration, folder readiness, last run, and months.",
+        "operationId": "get_session_archive_v1_session_archive_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Session Archive V1 Session Archive Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Session Archive",
+        "tags": [
+          "session_archive"
+        ]
+      },
+      "put": {
+        "description": "Update the admin override for whole UTC retention months (0 = off).",
+        "operationId": "put_session_archive_v1_session_archive_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetSessionArchiveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Put Session Archive V1 Session Archive Put",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Session Archive",
+        "tags": [
+          "session_archive"
+        ]
+      }
+    },
+    "/v1/session-archive/init": {
+      "post": {
+        "description": "Write the cold-archive folder marker and pin its identity in the database.",
+        "operationId": "init_session_archive_v1_session_archive_init_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Init Session Archive V1 Session Archive Init Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Init Session Archive",
+        "tags": [
+          "session_archive"
+        ]
+      }
+    },
+    "/v1/session-archive/months/{month}": {
+      "get": {
+        "description": "List cold-packed session trees for one `YYYY-MM` month in the caller's workspace.",
+        "operationId": "get_session_archive_month_v1_session_archive_months__month__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "month",
+            "required": true,
+            "schema": {
+              "title": "Month",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Session Archive Month V1 Session Archive Months  Month  Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Session Archive Month",
+        "tags": [
+          "session_archive"
+        ]
+      }
+    },
+    "/v1/session-archive/preview": {
+      "post": {
+        "description": "Run the live eligibility query dry for the caller's workspace.",
+        "operationId": "preview_session_archive_v1_session_archive_preview_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/PreviewSessionArchiveRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Preview Session Archive V1 Session Archive Preview Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview Session Archive",
+        "tags": [
+          "session_archive"
+        ]
+      }
+    },
+    "/v1/session-archive/restore": {
+      "post": {
+        "description": "Restore one cold-packed session tree into the caller's workspace.",
+        "operationId": "restore_session_archive_v1_session_archive_restore_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RestoreSessionArchiveRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Restore Session Archive V1 Session Archive Restore Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Restore Session Archive",
+        "tags": [
+          "session_archive"
+        ]
+      }
+    },
+    "/v1/session-archive/run": {
+      "post": {
+        "description": "Trigger one retention sweep now for the caller's workspace.",
+        "operationId": "run_session_archive_v1_session_archive_run_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/RunSessionArchiveRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Run Session Archive V1 Session Archive Run Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Run Session Archive",
+        "tags": [
+          "session_archive"
+        ]
+      }
+    },
     "/v1/sessions": {
       "get": {
         "description": "List sessions with cursor-based pagination.\n\nSessions are conversations with a non-`None` `agent_id`\n\u2014 i.e. those created via `POST /v1/sessions`.\nConversations without an agent binding are excluded.\n\n**Returns:** A `PaginatedList` of `SessionListItem`.",
@@ -45613,6 +47869,26 @@
               "default": false,
               "title": "Include Preview",
               "type": "boolean"
+            }
+          },
+          {
+            "description": "Limit the pending prompt snapshot to these IDs and return its actionable prompt revision.",
+            "in": "query",
+            "name": "pending_prompt_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Pending Prompt Id"
             }
           }
         ],
@@ -51989,67 +54265,6 @@
           }
         },
         "summary": "Get Permission Startup Observation V1",
-        "tags": [
-          "sessions"
-        ]
-      }
-    },
-    "/v1/sessions/{session_id}/startup/cancel": {
-      "post": {
-        "operationId": "cancel_startup_v1_sessions__session_id__startup_cancel_post",
-        "parameters": [
-          {
-            "in": "path",
-            "name": "session_id",
-            "required": true,
-            "schema": {
-              "title": "Session Id",
-              "type": "string"
-            }
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/CancelStartupRequest"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SessionStartupStatus"
-                }
-              }
-            },
-            "description": "Successful Response"
-          },
-          "403": {
-            "description": "Owner access required"
-          },
-          "404": {
-            "description": "Session startup not found"
-          },
-          "409": {
-            "description": "Startup attempt changed or already completed"
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/HTTPValidationError"
-                }
-              }
-            },
-            "description": "Validation Error"
-          }
-        },
-        "summary": "Cancel Startup",
         "tags": [
           "sessions"
         ]

@@ -801,22 +801,34 @@ def codex_native_bridge_dir(session_id: str, *, bridge_id: str | None = None) ->
 
 
 def _codex_backend_key_for_session(
-    session_id: str, bridge_state: CodexNativeBridgeState | None
+    session_id: str, bridge_state: CodexNativeBridgeState | None, bridge_dir: Path
 ) -> str:
     """Return the registry key of the Codex backend a session's bridge points at.
 
     A forwarder rotation moves the bridge onto a new session while its app-server and
-    forwarder stay registered under the session that launched them.
+    forwarder stay registered under the session that launched them. A pane transfer
+    is the opposite: the runtime moved to the pane's new owner, so it is not this
+    session's backend even though the bridge state still names this session.
 
     :param session_id: Session/conversation id, e.g. ``"conv_new"``.
     :param bridge_state: The session's current bridge state, if any.
+    :param bridge_dir: The session's bridge directory, read for its pane owner.
     :returns: The launching session's id for a rotated session, else *session_id*.
     """
+    from omnigent.harnesses.codex_native.bridge import read_bridge_resource_owner
+
     if (
         session_id in _AUTO_CODEX_APP_SERVERS
         or bridge_state is None
         or bridge_state.session_id != session_id
     ):
+        return session_id
+    try:
+        owner = read_bridge_resource_owner(bridge_dir)
+    except (OSError, ValueError, RecursionError):
+        # An unreadable owner cannot rule out a transfer; never resolve across sessions.
+        return session_id
+    if owner is not None and owner != session_id:
         return session_id
     return next(
         (
@@ -1035,7 +1047,7 @@ def _bind_codex_inventory_client(
     backend: CodexNativeAppServer | None,
     client: CodexAppServerClient | None,
     *,
-    incarnation_id: str | None,
+    incarnation_id: str | None = None,
 ) -> None:
     """Observe the forwarder's existing client without taking over its lifecycle."""
     from omnigent.harnesses.codex_native.app_server import (
@@ -6792,7 +6804,6 @@ async def _auto_create_codex_terminal(
     session_init: RunnerSessionInitEnvelope | None = None,
     ensure_comment_relay: _EnsureCommentRelay | None = None,
     global_instructions: str | None = None,
-    startup_required: bool = False,
     fallback_permission_args: Sequence[str] | None = None,
 ) -> SessionResourceView:
     """
@@ -6874,6 +6885,7 @@ async def _auto_create_codex_terminal(
         write_bridge_startup_timeout,
         write_bridge_state,
     )
+    from omnigent.harnesses.codex_native.launch_args import with_codex_config_override
     from omnigent.inner.codex_executor import codex_extended_catalog_env
 
     launch_config = await _codex_native_launch_config(
@@ -6881,11 +6893,27 @@ async def _auto_create_codex_terminal(
         server_client=server_client,
         session_init=session_init,
     )
+    from omnigent.official_permission_rules import (
+        codex_auto_review_override,
+        fetch_official_rules,
+    )
+
+    # Read at every launch and resume, so a saved policy applies from the next one.
+    auto_review_override = codex_auto_review_override(
+        await fetch_official_rules(server_client, session_id, "codex-native")
+    )
+    if auto_review_override is not None:
+        launch_config = dataclasses.replace(
+            launch_config,
+            terminal_launch_args=with_codex_config_override(
+                launch_config.terminal_launch_args or (), auto_review_override
+            ),
+        )
     original_external_session_id = launch_config.external_session_id
     workspace = str(launch_config.workspace)
     bridge_dir = codex_native_bridge_dir(session_id, bridge_id=launch_config.bridge_id)
     bridge_state = read_bridge_state(bridge_dir)
-    backend_key = _codex_backend_key_for_session(session_id, bridge_state)
+    backend_key = _codex_backend_key_for_session(session_id, bridge_state, bridge_dir)
     app_server = _AUTO_CODEX_APP_SERVERS.get(backend_key)
     forwarder = _AUTO_FORWARDER_TASKS.get(backend_key)
     process = getattr(app_server, "proc", None)
@@ -7519,7 +7547,6 @@ async def _auto_create_codex_terminal(
     _AUTO_CODEX_APP_SERVERS[session_id] = app_server
     _AUTO_CODEX_BRIDGE_DIRS[session_id] = bridge_dir
 
-    inventory_incarnation_id = app_server.resident_incarnation_id if startup_required else None
     event_client = CodexAppServerClient(
         ws_url=codex_ws_url,
         client_name="omnigent-codex-native-auto",
@@ -7757,7 +7784,6 @@ async def _auto_create_codex_terminal(
                 codex_home=codex_home,
                 workspace=workspace,
                 event_client=event_client,
-                inventory_incarnation_id=inventory_incarnation_id,
                 app_server=app_server,
                 terminal_instance=terminal_instance,
                 routing_summary=_codex_launch.summary,
@@ -7778,7 +7804,6 @@ async def _auto_create_codex_terminal(
                 codex_ws_url=codex_ws_url,
                 thread_id=launch_config.external_session_id,
                 client=retained_resume_client,
-                inventory_incarnation_id=inventory_incarnation_id,
                 app_server=app_server,
                 terminal_instance=terminal_instance,
                 subagent_router=_codex_router,
@@ -8063,15 +8088,11 @@ async def _codex_discover_thread_and_forward(
     apply_plan_mode: Callable[[str], Awaitable[None]] | None = None,
     subagent_router: SubagentRouter | None = None,
     turn_router: TurnRouter | None = None,
-    inventory_incarnation_id: str | None = None,
     unlisted_model: str | None = None,
     relaunch_terminal: Callable[[str, str], Awaitable[None]] | None = None,
 ) -> None:
     """
     Adopt the fresh Codex TUI's thread, then mirror it into the Omnigent session.
-
-    Inventory binding requires an admission-enabled incarnation captured before
-    connecting the client; None leaves transport metadata and bindings untouched.
 
     Runs as a background task spawned by :func:`_auto_create_codex_terminal`
     so session creation never blocks on TUI startup. Waits for the fresh TUI
@@ -8178,9 +8199,7 @@ async def _codex_discover_thread_and_forward(
     sign_in_recorded = False
     cancelled = False
     try:
-        _bind_codex_inventory_client(
-            session_id, app_server, event_client, incarnation_id=inventory_incarnation_id
-        )
+        _bind_codex_inventory_client(session_id, app_server, event_client)
         while True:
             try:
                 if login_required or startup_pending_recorded:
@@ -8532,15 +8551,11 @@ async def _codex_forward_known_thread(
     app_server: CodexNativeAppServer | None = None,
     subagent_router: SubagentRouter | None = None,
     turn_router: TurnRouter | None = None,
-    inventory_incarnation_id: str | None = None,
     terminal_instance: TerminalInstance | None = None,
     relaunch_terminal: Callable[[str, str], Awaitable[None]] | None = None,
 ) -> None:
     """
     Forward a runner-owned Codex terminal that resumes an existing thread.
-
-    Inventory binding requires an admission-enabled incarnation captured before
-    preloading the client; None leaves transport metadata and bindings untouched.
 
     :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
     :param bridge_dir: Native Codex bridge directory for this session.
@@ -8573,9 +8588,7 @@ async def _codex_forward_known_thread(
     owner = _track_codex_forwarder(session_id, subagent_router, turn_router, terminal_instance)
     cancelled = False
     try:
-        _bind_codex_inventory_client(
-            session_id, app_server, client, incarnation_id=inventory_incarnation_id
-        )
+        _bind_codex_inventory_client(session_id, app_server, client)
         server_url = _required_runner_env("RUNNER_SERVER_URL")
         auth_factory = await asyncio.to_thread(_make_auth_token_factory)
         auth_token = await asyncio.to_thread(auth_factory) if auth_factory is not None else None
@@ -12303,11 +12316,20 @@ async def _auto_create_claude_terminal(
         if offer_claim is not None:
             release_claude_memory_import_offer(*offer_claim)
 
+    from omnigent.official_permission_rules import (
+        claude_auto_mode_settings,
+        fetch_official_rules,
+    )
+
+    claude_auto_mode = claude_auto_mode_settings(
+        await fetch_official_rules(server_client, session_id, "claude-native")
+    )
     claude_args = augment_claude_args(
         base_claude_args,
         active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
         # Strict MCP discovery runs once the wrapper's cwd and environment are known.
         defer_inherited_mcp_discovery=True,
+        auto_mode=claude_auto_mode,
         bridge_dir=bridge_dir,
         workspace=Path(workspace),
         ap_server_url=server_url,
@@ -13267,16 +13289,6 @@ class NativeLaunchContext:
     resolve_launch_config: Callable[[], Awaitable[ClaudeNativeUcodeConfig | None]] | None = None
     record_launch_config: Callable[[str, ClaudeNativeUcodeConfig | None], None] | None = None
     rebind_bridge: Callable[[str, str], Awaitable[None]] | None = None
-    startup_required: bool = False
-    admit_cold: Callable[[], Awaitable[None]] | None = None
-    settle_empty: Callable[[], Awaitable[None]] | None = None
-
-
-async def _admit_native_cold(ctx: NativeLaunchContext) -> None:
-    if ctx.admit_cold is not None:
-        await ctx.admit_cold()
-    elif ctx.startup_required:
-        raise OmnigentError("Startup permission unavailable", code=ErrorCode.CONFLICT)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -13440,7 +13452,6 @@ async def _launch_codex(ctx: NativeLaunchContext) -> SessionResourceView:
             session_init=ctx.session_init,
             ensure_comment_relay=ctx.ensure_comment_relay,
             global_instructions=ctx.global_instructions,
-            startup_required=ctx.startup_required,
             fallback_permission_args=fallback_permission_args,
         )
 
@@ -13632,15 +13643,12 @@ async def _launch_native_terminal(
         pending = False
         checking_pre_launch = False
         try:
-            if not has_terminal:
-                await _admit_native_cold(ctx)
             checking_pre_launch = True
             decision = (
                 await pre_launch(has_terminal) if pre_launch is not None else PreLaunchResult()
             )
             checking_pre_launch = False
             if has_terminal and decision.force_recreate:
-                await _admit_native_cold(ctx)
                 if registry is not None:
                     await registry.cleanup_conversation(ctx.session_id)
                 has_terminal = False
@@ -13668,8 +13676,6 @@ async def _launch_native_terminal(
                 ),
             )
             await adapter(ctx)
-            if ctx.settle_empty is not None:
-                await ctx.settle_empty()
             _logger.info(
                 "Native terminal started",
                 extra=debug_event(
@@ -13778,7 +13784,6 @@ async def _ensure_native_terminal(
     terminal_id = terminal_resource_id(terminal_name, "main")
     lock = ensure_locks.setdefault(ctx.session_id, asyncio.Lock())
     async with lock:
-        admitted = False
         existing = await ctx.resource_registry.get_terminal_resource(ctx.session_id, terminal_id)
         if existing is not None:
             if existing.metadata.get("elevated"):
@@ -13795,13 +13800,6 @@ async def _ensure_native_terminal(
                     extra={"session_id": ctx.session_id},
                 )
                 return respond(existing)
-            try:
-                await _admit_native_cold(ctx)
-                admitted = True
-            except (OmnigentError, RuntimeError, httpx.HTTPError, OSError, ValueError) as exc:
-                return _native_terminal_start_error_response(
-                    exc, agent.display_name, session_id=ctx.session_id
-                )
             _logger.info(
                 "Replacing non-native %s terminal %s for session %s",
                 terminal_name,
@@ -13825,8 +13823,6 @@ async def _ensure_native_terminal(
         if adapter is None:
             return None
         try:
-            if not admitted:
-                await _admit_native_cold(ctx)
             if build_context is not None:
                 ctx = await build_context(ctx)
             _logger.info(
@@ -13839,8 +13835,6 @@ async def _ensure_native_terminal(
                 ),
             )
             view = await adapter(ctx)
-            if ctx.settle_empty is not None:
-                await ctx.settle_empty()
             _logger.info(
                 "Native terminal started",
                 extra=debug_event(

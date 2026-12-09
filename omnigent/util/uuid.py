@@ -69,9 +69,12 @@ def uuid_to_bytes(value: str | uuid.UUID) -> bytes:
     if len(normalized) != _UUID_HEX_LEN:
         raise InvalidUuidError(f"expected a 32-char hex uuid, got {value!r}")
     try:
-        return bytes.fromhex(normalized)
+        raw = bytes.fromhex(normalized)
     except ValueError as exc:
         raise InvalidUuidError(f"invalid hex uuid: {value!r}") from exc
+    if len(raw) != 16:
+        raise InvalidUuidError(f"invalid hex uuid: {value!r}")
+    return raw
 
 
 def parse_uuid(value: str | None) -> str | None:

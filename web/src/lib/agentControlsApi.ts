@@ -58,6 +58,18 @@ export interface AgentControlsAgent {
   model_map?: Record<string, string>;
   model_customized?: boolean;
   model_failures?: Record<string, AgentControlFailure>;
+  /** Vendor rule text this agent passes through at launch, if any. */
+  official_rules?: OfficialRulesKind | null;
+}
+
+export type OfficialRulesKind = "claude_auto_mode" | "codex_auto_review";
+
+export const CLAUDE_AUTO_MODE_LISTS = ["environment", "allow", "soft_deny", "hard_deny"] as const;
+export type ClaudeAutoModeList = (typeof CLAUDE_AUTO_MODE_LISTS)[number];
+
+export interface OfficialRules {
+  auto_mode?: Partial<Record<ClaudeAutoModeList, string[]>>;
+  auto_review_policy?: string;
 }
 
 export interface AgentControlsDocument {
@@ -87,6 +99,7 @@ export interface AgentControlsDocument {
       model?: {
         map?: Record<string, string>;
       };
+      official?: OfficialRules;
     }
   >;
   failures?: Record<string, Record<string, AgentControlFailure>>;
@@ -278,6 +291,12 @@ export function isCatalogModelAvailable(
   return findCatalogRow(rows, target, snapshot?.provider_aliases) !== undefined;
 }
 
+const PI_SERVER_BUILTIN_LABELS: Record<string, string> = {
+  plan: "Plan",
+  auto: "Omni auto",
+  full: "Full access",
+};
+
 export function effectivePermissionOptions(
   harness: string | null | undefined,
   snapshot: AgentControlsSnapshot | null | undefined,
@@ -288,17 +307,27 @@ export function effectivePermissionOptions(
   const canonical = canonicalNativeHarness(harness);
   const agent = snapshot?.agents?.[canonical] ?? snapshot?.agents?.[harness];
   if (agent && agent.entries.length > 0) {
+    const isPi = canonical === "pi" || canonical === "pi-native";
+    const piLocalizedById = isPi
+      ? new Map(PI_PERMISSION_TIERS.map((tier) => [tier.value, tier]))
+      : null;
     return agent.entries
       .filter((entry) => !entry.hidden && entry.contexts.includes(context))
-      .map((entry) => ({
-        value: entry.id,
-        label: entry.label,
-        description: entry.description,
-        concept: entry.concept,
-        liveSwitch: entry.live_switch,
-        marks: entry.marks,
-        source: entry.source,
-      }));
+      .map((entry) => {
+        const localizedPi =
+          entry.source === "builtin" && PI_SERVER_BUILTIN_LABELS[entry.id] === entry.label
+            ? piLocalizedById?.get(entry.id)
+            : null;
+        return {
+          value: entry.id,
+          label: localizedPi ? localizedPi.label : entry.label,
+          description: localizedPi ? localizedPi.description : entry.description,
+          concept: entry.concept,
+          liveSwitch: entry.live_switch,
+          marks: entry.marks,
+          source: entry.source,
+        };
+      });
   }
   if (canonical === "pi" || canonical === "pi-native") {
     return PI_PERMISSION_TIERS.map((option) => ({
@@ -392,6 +421,20 @@ export function validateModelIdValue(raw: string): { ok: true; value: string } |
   return { ok: true, value: trimmed };
 }
 
+function cleanOfficialRules(rules: OfficialRules | undefined): OfficialRules | undefined {
+  if (!rules) return undefined;
+  const next: OfficialRules = {};
+  const autoMode: Partial<Record<ClaudeAutoModeList, string[]>> = {};
+  for (const name of CLAUDE_AUTO_MODE_LISTS) {
+    const entries = (rules.auto_mode?.[name] ?? []).map((entry) => entry.trim()).filter(Boolean);
+    if (entries.length > 0) autoMode[name] = [...new Set(entries)];
+  }
+  if (Object.keys(autoMode).length > 0) next.auto_mode = autoMode;
+  const policy = rules.auto_review_policy?.trim();
+  if (policy) next.auto_review_policy = policy;
+  return Object.keys(next).length > 0 ? next : undefined;
+}
+
 export function cleanAgentControlsDocument(doc: AgentControlsDocument): AgentControlsDocument {
   const next: AgentControlsDocument = { version: 1 };
   if (doc.tiers && Object.keys(doc.tiers).length > 0) {
@@ -429,6 +472,10 @@ export function cleanAgentControlsDocument(doc: AgentControlsDocument): AgentCon
         if (Object.keys(cleanMap).length > 0) {
           cleanedAgent.model = { map: cleanMap };
         }
+      }
+      const official = cleanOfficialRules(cfg.official);
+      if (official) {
+        cleanedAgent.official = official;
       }
       if (Object.keys(cleanedAgent).length > 0) {
         cleanedAgents[harness] = cleanedAgent;

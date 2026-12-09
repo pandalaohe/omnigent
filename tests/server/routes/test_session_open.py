@@ -1770,8 +1770,6 @@ async def test_r1_f8_open_startup_receipt_strips_internal_ids(
     open_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Open receipt projects public startup fields only and excludes id/attempt_id/input_id."""
-    from omnigent.entities.session_startup import SessionStartupStatus, StartupEvidence
-
     env = open_env
 
     async def fake_create(*args: Any, **kwargs: Any) -> Any:
@@ -1792,21 +1790,21 @@ async def test_r1_f8_open_startup_receipt_strips_internal_ids(
             agent_name="test-agent",
             status="idle",
             created_at=int(time.time()),
-            startup=SessionStartupStatus(
-                id="s_internal_id",
-                host_id=HOST_ID,
-                attempt_id="a_internal_id",
-                input_id="i_internal_id",
-                state="verifying",
-                reason="waiting_runtime",
-                elapsed_seconds=2,
-                evidence=StartupEvidence(
-                    runtime_ready=True,
-                    tools_ready=False,
-                    input_accepted=False,
-                    work_started=False,
-                ),
-            ),
+            startup={
+                "id": "s_internal_id",
+                "host_id": HOST_ID,
+                "attempt_id": "a_internal_id",
+                "input_id": "i_internal_id",
+                "state": "verifying",
+                "reason": "waiting_runtime",
+                "elapsed_seconds": 2,
+                "evidence": {
+                    "runtime_ready": True,
+                    "tools_ready": False,
+                    "input_accepted": False,
+                    "work_started": False,
+                },
+            },
             startup_hold={"reason": "host_load", "host_id": HOST_ID, "since": 1},
         )
         return resp, conv, body

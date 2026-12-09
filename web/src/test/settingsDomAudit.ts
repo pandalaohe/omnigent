@@ -640,7 +640,8 @@ function tabProblem(tab: Element, name: string, entryFor: EntryLookup): string |
   if (tab.closest("[data-settings-item]") !== list.closest("[data-settings-item]")) {
     return `is a tab of ${value} in another row`;
   }
-  return isPartChoice(owner.entry, owner.part, name)
+  const choiceName = tab.getAttribute("data-settings-choice") ?? name;
+  return isPartChoice(owner.entry, owner.part, choiceName)
     ? null
     : `is a tab of ${value} named "${name}", which its entry doesn't list`;
 }

@@ -1,4 +1,5 @@
 import { parseNativePermissionDelivery } from "./nativePermissionDelivery";
+import { parsePermissionReviewRecord } from "./permissionReview";
 import { mcpAppFromItem } from "./mcpAppResource";
 import { parseTerminalAccess } from "./terminalAccess";
 // Mirrors sdks/python-client/omnigent_client/_sse.py.
@@ -15,7 +16,6 @@ import { assistantMessagePhase, terminalCommandSubmission } from "./conversation
 import type { JournalEntry } from "./sessionJournal";
 import { readSubagentActivity } from "./subagentActivity";
 import { codexPermissionObservationFromEvent } from "./codexApprovalMode";
-import { sessionStartupFromWire } from "./sessionStartup";
 import { readTaskActivity } from "./taskActivity";
 import type {
   ArtifactOpenRequestEvent,
@@ -32,6 +32,7 @@ import type {
   ReasoningDone,
   NativeToolCall,
   OutputFileDone,
+  PermissionReviewEvent,
   PolicyDenied,
   ReasoningDelta,
   ReasoningStarted,
@@ -953,13 +954,6 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
       details: typeof data.details === "string" ? data.details : null,
     } satisfies SessionSandboxStatusEvent;
   }
-  if (eventType === "session.startup") {
-    const conversationId = data.conversation_id;
-    if (typeof conversationId !== "string" || !conversationId) return null;
-    const startup = sessionStartupFromWire(data.startup);
-    if (data.startup !== null && startup === null) return null;
-    return { type: "session_startup", conversationId, startup };
-  }
   if (eventType === "session.mcp_startup") {
     const conversationId = data.conversation_id;
     if (typeof conversationId !== "string" || !conversationId) return null;
@@ -1216,6 +1210,21 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
     return { type: "ui_open_file", path: data.path };
   }
 
+  if (eventType === "permission.review") {
+    const conversationId = data.conversation_id;
+    if (typeof conversationId !== "string" || !conversationId) return null;
+    const review = parsePermissionReviewRecord(data);
+    if (!review) return null;
+    const responseId =
+      typeof data.response_id === "string" && data.response_id ? data.response_id : undefined;
+    return {
+      type: "permission_review",
+      conversationId,
+      ...(responseId ? { responseId } : {}),
+      review,
+    } satisfies PermissionReviewEvent;
+  }
+
   // Embedded-browser action request: asks the desktop relay to run the agent's
   // browser_* action against the view. Ignored by non-Electron renderers.
   if (eventType === "browser.action_request") {
@@ -1359,6 +1368,9 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
     return {
       type: "elicitation_request",
       ...(triage ? { triage } : {}),
+      ...(typeof p.reviewer_reason === "string" && p.reviewer_reason.trim()
+        ? { reviewerReason: p.reviewer_reason.trim() }
+        : {}),
       ...(parseTerminalAccess(p) ? { terminalAccess: parseTerminalAccess(p) } : {}),
       ...(p.native_delivery
         ? { nativeDelivery: parseNativePermissionDelivery(p.native_delivery) }

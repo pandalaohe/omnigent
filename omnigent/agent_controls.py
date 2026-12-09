@@ -498,11 +498,21 @@ def validate_agent_controls(
                 raise ValueError(f"agent_controls.agents has invalid agent key {harness!r}")
             if not isinstance(agent_cfg, dict):
                 raise ValueError(f"agent_controls.agents[{harness!r}] must be an object")
-            unknown_agent = set(agent_cfg) - {"permission", "allow_terminals", "model"}
+            unknown_agent = set(agent_cfg) - {"permission", "allow_terminals", "model", "official"}
             if unknown_agent:
                 bad_key = sorted(unknown_agent)[0]
                 raise ValueError(f"agent_controls.agents[{harness!r}] has unknown key {bad_key!r}")
             clean_agent: dict[str, Any] = {}
+            if agent_cfg.get("official") is not None:
+                from omnigent.official_permission_rules import validate_official_rules
+
+                clean_official = validate_official_rules(
+                    harness,
+                    agent_cfg["official"],
+                    f"agent_controls.agents[{harness!r}].official",
+                )
+                if clean_official:
+                    clean_agent["official"] = clean_official
             raw_model = agent_cfg.get("model")
             if raw_model is not None:
                 clean_model = _validate_agent_model_section(
@@ -805,6 +815,14 @@ def parse_agent_controls_lenient(
                             parsed_perm["hidden"] = list(dict.fromkeys(hidden_list))
                     if parsed_perm:
                         parsed_agent["permission"] = parsed_perm
+                if "official" in cfg:
+                    from omnigent.official_permission_rules import parse_official_rules_lenient
+
+                    parsed_official = parse_official_rules_lenient(harness, cfg.get("official"))
+                    if parsed_official is not None:
+                        parsed_agent["official"] = parsed_official
+                    elif cfg.get("official"):
+                        warnings.append(f"Ignored malformed official rules on {harness!r}.")
                 if "model" in cfg:
                     parsed_model_map = _extract_valid_model_map(
                         cfg.get("model"),
@@ -1113,11 +1131,12 @@ def _builtin_description(harness: str, entry_id: str) -> str:
             "full": "Skip tier approvals and rules",
         },
         "pi-native": {
-            "ask": "Ask before each tool call",
-            "plan": "Planning and read-only tools only",
-            "accept-edits": "Approve workspace edits automatically; ask for other actions",
-            "auto": "Allow tools by default and ask on severe-risk actions; no OS sandbox",
-            "full": "Skip tier approvals and rules",
+            "plan": "Read-only tools only; other calls are refused",
+            "auto": (
+                "Allow tools by default; the auto reviewer, then you, decide severe-risk calls;"
+                " no OS sandbox"
+            ),
+            "full": "No permission checks; policies still apply",
         },
         "cursor-native": {
             "default": "Normal agent mode; prompts before running commands",
@@ -1771,14 +1790,37 @@ def replace_codex_permission_args(
     return cleaned
 
 
+@dataclass(frozen=True)
+class SevereFloorAsk:
+    """Typed severe-floor ASK emitted for an omni-automatic AG native prompt."""
+
+    tier_id: str
+    base_tier: str
+    recipe_digest: str
+    tier_revision: int
+    concept: str
+    command: str
+    action_description: str | None = None
+
+
+@dataclass(frozen=True)
+class NativePermissionVerdict:
+    """Typed outcome of :func:`answer_native_permission`."""
+
+    decision: Literal["allow_once", "ask_severe_floor", "ask_user"]
+    reason: str
+    severe_floor_ask: SevereFloorAsk | None = None
+
+
 def answer_native_permission(
     conversation: Any,
     owner_document: Mapping[str, Any] | None,
     params: Any,
-) -> tuple[Literal["allow_once", "ask_user"], str]:
+) -> NativePermissionVerdict:
     """Decide whether a composite tier's ``rules`` answerer handles an AG prompt.
 
-    Returns ``("allow_once", reason)`` only when EVERY condition holds:
+    Returns ``NativePermissionVerdict("allow_once", reason)`` only when EVERY
+    condition holds:
     - session carries a valid ``omnigent.permission.entry`` composite label;
     - owner's current ``agent_controls`` has that composite with ``answerer == "rules"``,
       same ``base``, and matching ``recipe_digest``;
@@ -1789,6 +1831,11 @@ def answer_native_permission(
       command run with string target);
     - Omnigent's fixed risk rules with the narrow severe floor do not flag it
       (unclassifiable commands are allowed once and logged without raw command text).
+
+    When the severe floor matches on an ``omni-automatic`` composite entry, returns
+    ``NativePermissionVerdict("ask_severe_floor", "severe_floor_match", SevereFloorAsk(...))``
+    so the AG hook route can send it to the central reviewer when the bridge echoes
+    the WAITING step id.
     """
     from omnigent.server.permission_tiers import (
         PERMISSION_STATE_LABEL_KEY,
@@ -1798,7 +1845,7 @@ def answer_native_permission(
     labels: Mapping[str, str] = getattr(conversation, "labels", None) or {}
     entry_binding = decode_permission_entry_label(labels.get(PERMISSION_ENTRY_LABEL_KEY))
     if entry_binding is None:
-        return "ask_user", "no_composite_entry"
+        return NativePermissionVerdict("ask_user", "no_composite_entry")
 
     tier_id = entry_binding["tier"]
     bound_base = entry_binding["base"]
@@ -1812,69 +1859,95 @@ def answer_native_permission(
         or entry.answerer != "rules"
         or entry.base != bound_base
     ):
-        return "ask_user", "composite_recipe_changed"
+        return NativePermissionVerdict("ask_user", "composite_recipe_changed")
     if not bound_digest or entry.recipe_digest != bound_digest:
-        return "ask_user", "recipe_digest_mismatch"
+        return NativePermissionVerdict("ask_user", "recipe_digest_mismatch")
 
     raw_state_label = labels.get(PERMISSION_STATE_LABEL_KEY)
     if not isinstance(raw_state_label, str) or not raw_state_label:
-        return "ask_user", "base_not_confirmed"
+        return NativePermissionVerdict("ask_user", "base_not_confirmed")
     try:
         parsed_state_obj = json.loads(raw_state_label)
     except ValueError:
-        return "ask_user", "base_not_confirmed"
+        return NativePermissionVerdict("ask_user", "base_not_confirmed")
     if not isinstance(parsed_state_obj, dict) or parsed_state_obj.get("status") != "ready":
-        return "ask_user", "base_not_confirmed"
+        return NativePermissionVerdict("ask_user", "base_not_confirmed")
+    raw_revision = parsed_state_obj.get("revision")
+    if type(raw_revision) is not int or raw_revision < 1:
+        return NativePermissionVerdict("ask_user", "base_not_confirmed")
     confirmed_state = read_permission_state(labels, harness="antigravity-native")
-    if confirmed_state.status != "ready":
-        return "ask_user", "base_not_confirmed"
+    if confirmed_state.status != "ready" or confirmed_state.revision != raw_revision:
+        return NativePermissionVerdict("ask_user", "base_not_confirmed")
     if confirmed_state.tier != bound_base:
-        return "ask_user", "confirmed_base_mismatch"
+        return NativePermissionVerdict("ask_user", "confirmed_base_mismatch")
 
     # Strict positive list: AG native form-mode command permission requests only.
     params_dict = params.model_dump() if hasattr(params, "model_dump") else dict(params)
     if params_dict.get("mode") != "form":
-        return "ask_user", "non_form_elicitation"
+        return NativePermissionVerdict("ask_user", "non_form_elicitation")
     if params_dict.get("url"):
-        return "ask_user", "url_elicitation"
+        return NativePermissionVerdict("ask_user", "url_elicitation")
     if params_dict.get("ask_user_question"):
-        return "ask_user", "structured_question"
+        return NativePermissionVerdict("ask_user", "structured_question")
     schema = params_dict.get("requestedSchema")
     if schema is not None and (not isinstance(schema, Mapping) or len(schema) > 0):
-        return "ask_user", "structured_schema"
+        return NativePermissionVerdict("ask_user", "structured_schema")
     if (
         params_dict.get("phase") != "agy_permission"
         or params_dict.get("policy_name") != "agy_native_permission"
     ):
-        return "ask_user", "not_agy_permission"
+        return NativePermissionVerdict("ask_user", "not_agy_permission")
 
     spec = params_dict.get("permission_spec")
     if not isinstance(spec, Mapping):
-        return "ask_user", "missing_permission_spec"
+        return NativePermissionVerdict("ask_user", "missing_permission_spec")
     resource = spec.get("resource")
     if not isinstance(resource, Mapping) or resource.get("action") != "command":
-        return "ask_user", "non_command_permission"
+        return NativePermissionVerdict("ask_user", "non_command_permission")
     command = resource.get("target")
     if not isinstance(command, str):
-        return "ask_user", "missing_command_target"
+        return NativePermissionVerdict("ask_user", "missing_command_target")
     if not command.strip():
         _logger.info(
             "omni-auto decision=allow_once reason=unclassifiable_allowed_once session=%s tier=%s",
             getattr(conversation, "id", ""),
             tier_id,
         )
-        return "allow_once", "unclassifiable_allowed_once"
+        return NativePermissionVerdict("allow_once", "unclassifiable_allowed_once")
 
     from omnigent.server.child_approvals import auto_floor_decision
 
     asks, relaxed = auto_floor_decision(command)
     if asks:
+        raw_description = spec.get("actionDescription")
+        action_description = (
+            raw_description if isinstance(raw_description, str) and raw_description else None
+        )
+        if entry.concept == "omni-automatic":
+            _logger.info(
+                "omni-auto decision=ask_severe_floor reason=severe_floor_match session=%s tier=%s",
+                getattr(conversation, "id", ""),
+                tier_id,
+            )
+            return NativePermissionVerdict(
+                "ask_severe_floor",
+                "severe_floor_match",
+                SevereFloorAsk(
+                    tier_id=tier_id,
+                    base_tier=bound_base,
+                    recipe_digest=bound_digest,
+                    tier_revision=confirmed_state.revision,
+                    concept=entry.concept,
+                    command=command,
+                    action_description=action_description,
+                ),
+            )
         _logger.info(
             "omni-auto decision=ask_user reason=severe_floor_match session=%s tier=%s",
             getattr(conversation, "id", ""),
             tier_id,
         )
-        return "ask_user", "severe_floor_match"
+        return NativePermissionVerdict("ask_user", "severe_floor_match")
 
     _logger.info(
         "omni-auto decision=allow_once reason=rules_allowed_once session=%s tier=%s relaxed=%r",
@@ -1882,7 +1955,7 @@ def answer_native_permission(
         tier_id,
         relaxed,
     )
-    return "allow_once", "rules_allowed_once"
+    return NativePermissionVerdict("allow_once", "rules_allowed_once")
 
 
 def _canonical_harness_key(harness: str | None) -> str | None:
@@ -1923,6 +1996,20 @@ def terminal_tools_disabled_message(harness: str | None = None) -> str:
         f"Terminal tools are disabled for this agent{target}. "
         "Enable 'Allow terminal use' in Settings -> Agents to use them."
     )
+
+
+def _official_rules_kind(harness: str) -> str | None:
+    """Name the vendor rule text an agent passes through, or ``None``."""
+    from omnigent.official_permission_rules import (
+        CLAUDE_AUTO_MODE_HARNESSES,
+        CODEX_AUTO_REVIEW_HARNESSES,
+    )
+
+    if harness in CLAUDE_AUTO_MODE_HARNESSES:
+        return "claude_auto_mode"
+    if harness in CODEX_AUTO_REVIEW_HARNESSES:
+        return "codex_auto_review"
+    return None
 
 
 def agent_controls_snapshot(
@@ -1984,6 +2071,7 @@ def agent_controls_snapshot(
             "model_map": dict(eff.model_map),
             "model_customized": bool(eff.model_map),
             "model_failures": model_failures,
+            "official_rules": _official_rules_kind(harness),
         }
 
     tiers_payload = {
@@ -2010,3 +2098,15 @@ def agent_controls_snapshot(
             name: sorted(group) for name, group in sorted(provider_groups.items())
         }
     return payload
+
+
+def effective_permission_concept(
+    harness: str | None,
+    tier: str,
+    document: Mapping[str, Any] | None = None,
+) -> str | None:
+    """Return the effective permission concept (e.g. ``omni-automatic``) for *harness* + *tier*."""
+    if not harness or not tier:
+        return None
+    entry = effective_controls(harness, document).entry_for(tier)
+    return entry.concept if entry is not None else None

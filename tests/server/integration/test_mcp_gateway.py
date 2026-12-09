@@ -79,7 +79,7 @@ def policy(monkeypatch, call_action=PolicyAction.ALLOW, result_action=PolicyActi
     seen = []
     engine = _FixedPolicyEngine(PolicyResult(action=PolicyAction.ALLOW))
 
-    async def evaluate(session_id, spec, store, conv, ctx):
+    async def evaluate(session_id, spec, store, conv, ctx, *, read_only=False):
         seen.append(ctx)
         if ctx.phase == Phase.TOOL_CALL:
             return engine, PolicyResult(
@@ -247,6 +247,11 @@ async def test_gateway_approval_preserves_transformed_arguments(
     backend.call_tool.assert_not_awaited()
     eid = next(iter(initial["inputRequests"]))
     try:
+        resolved = await client.post(
+            f"/v1/sessions/{session_id}/elicitations/{eid}/resolve",
+            json={"action": decision},
+        )
+        assert resolved.status_code == 202, resolved.text
         response = await rpc(
             client,
             session_id,

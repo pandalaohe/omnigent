@@ -4371,11 +4371,11 @@ def test_prune_orphaned_bridge_dirs_removes_expired_bridge(
     dead_dir = _dead_owner_bridge(
         tmp_path / "antigravity-native",
         monkeypatch,
-        owner_marker_age_s=_mod.native_bridge_common.ORPHAN_RETENTION_SECONDS,
+        owner_marker_age_s=_mod._ORPHAN_RETENTION_SECONDS,
     )
     conversations = _conversations_dir(dead_dir)
     conversations.mkdir(parents=True)
-    expired_at = _RETENTION_NOW - _mod.native_bridge_common.ORPHAN_RETENTION_SECONDS
+    expired_at = _RETENTION_NOW - _mod._ORPHAN_RETENTION_SECONDS
     for name in ("7d5e1c2a.db", "7d5e1c2a.db-wal", "7d5e1c2a.db-shm"):
         (conversations / name).write_bytes(b"history")
         os.utime(conversations / name, (expired_at, expired_at))
@@ -4399,12 +4399,12 @@ def test_prune_orphaned_bridge_dirs_removes_bridge_with_non_directory_store(
     dead_dir = _dead_owner_bridge(
         tmp_path / "antigravity-native",
         monkeypatch,
-        owner_marker_age_s=_mod.native_bridge_common.ORPHAN_RETENTION_SECONDS,
+        owner_marker_age_s=_mod._ORPHAN_RETENTION_SECONDS,
     )
     conversations = _conversations_dir(dead_dir)
     conversations.parent.mkdir(parents=True)
     conversations.write_bytes(b"not a directory")
-    expired_at = _RETENTION_NOW - _mod.native_bridge_common.ORPHAN_RETENTION_SECONDS
+    expired_at = _RETENTION_NOW - _mod._ORPHAN_RETENTION_SECONDS
     os.utime(conversations, (expired_at, expired_at))
 
     assert _mod.prune_orphaned_bridge_dirs() == 1
@@ -4421,11 +4421,11 @@ def test_prune_orphaned_bridge_dirs_uses_latest_conversation_activity(
     dead_dir = _dead_owner_bridge(
         tmp_path / "antigravity-native",
         monkeypatch,
-        owner_marker_age_s=_mod.native_bridge_common.ORPHAN_RETENTION_SECONDS + 1,
+        owner_marker_age_s=_mod._ORPHAN_RETENTION_SECONDS + 1,
     )
     conversations = _conversations_dir(dead_dir)
     conversations.mkdir(parents=True)
-    expired_at = _RETENTION_NOW - _mod.native_bridge_common.ORPHAN_RETENTION_SECONDS - 1
+    expired_at = _RETENTION_NOW - _mod._ORPHAN_RETENTION_SECONDS - 1
     conversation_files = []
     for suffix in (".db", ".db-wal", ".db-shm"):
         conversation_file = conversations / f"7d5e1c2a{suffix}"
@@ -4486,15 +4486,13 @@ def test_prune_orphaned_bridge_dirs_retains_bridge_when_conversation_scan_fails(
     dead_dir = _dead_owner_bridge(
         tmp_path / "antigravity-native",
         monkeypatch,
-        owner_marker_age_s=_mod.native_bridge_common.ORPHAN_RETENTION_SECONDS + 1,
+        owner_marker_age_s=_mod._ORPHAN_RETENTION_SECONDS + 1,
     )
     conversations = _conversations_dir(dead_dir)
     conversations.mkdir(parents=True)
     database = conversations / "7d5e1c2a.db"
     database.write_bytes(b"history")
-    os.utime(
-        database, (_RETENTION_NOW - _mod.native_bridge_common.ORPHAN_RETENTION_SECONDS - 1,) * 2
-    )
+    os.utime(database, (_RETENTION_NOW - _mod._ORPHAN_RETENTION_SECONDS - 1,) * 2)
 
     install_failure(monkeypatch, conversations, database)
 
@@ -4512,10 +4510,10 @@ def test_prune_orphaned_bridge_dirs_keeps_live_and_unmarked_bridges(
     dead_dir = _dead_owner_bridge(
         root,
         monkeypatch,
-        owner_marker_age_s=_mod.native_bridge_common.ORPHAN_RETENTION_SECONDS + 1,
+        owner_marker_age_s=_mod._ORPHAN_RETENTION_SECONDS + 1,
     )
     monkeypatch.setattr("omnigent.inner.terminal._process_alive", lambda pid: pid == os.getpid())
-    expired_at = _RETENTION_NOW - _mod.native_bridge_common.ORPHAN_RETENTION_SECONDS - 1
+    expired_at = _RETENTION_NOW - _mod._ORPHAN_RETENTION_SECONDS - 1
     held_dir = root / "heldowner"
     held_dir.mkdir()
     held_marker = held_dir / "owner.pid"

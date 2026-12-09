@@ -182,6 +182,14 @@ async def test_host_load_empty_scope_and_server_failures_are_observable(status, 
 @pytest.mark.asyncio
 async def test_sys_host_load_passes_through_presence_and_active_cpu_share():
     """S3: sys_host_load includes presence and active_cpu_share for every host."""
+    busiest = {
+        "pid": 20,
+        "name": "node",
+        "role": "harness",
+        "session_id": "conv_a",
+        "cpu_pct": 99.0,
+        "saturated": True,
+    }
     presence = {
         "state": "live_play",
         "since": "2026-12-02T15:40:00+00:00",
@@ -218,6 +226,7 @@ async def test_sys_host_load_passes_through_presence_and_active_cpu_share():
                 "level_since": "2026-12-02T15:00:00+00:00",
                 "presence": presence,
                 "active_cpu_share": 65.0,
+                "busiest_process": busiest,
             }
         ]
     }
@@ -236,3 +245,4 @@ async def test_sys_host_load_passes_through_presence_and_active_cpu_share():
     host_row = result["hosts"][0]
     assert host_row["presence"] == presence
     assert host_row["active_cpu_share"] == 65.0
+    assert host_row["busiest_process"] == busiest

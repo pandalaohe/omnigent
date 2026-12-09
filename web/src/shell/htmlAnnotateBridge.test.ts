@@ -103,6 +103,17 @@ describe("parseAnnotateMessage — picked", () => {
     expect(msg.screenshot).toBeNull();
   });
 
+  it("strips a file surface a page claims, even with a valid fractional region", () => {
+    const box = { x: 0.1, y: 0.1, w: 0.2, h: 0.2 };
+    const msg = parsePicked(
+      picked({
+        anchor: { ...ANCHOR, kind: "region", region: box, surface: { type: "pdf", page: 2 } },
+      }),
+    );
+    expect("surface" in msg.anchor).toBe(false);
+    expect(msg.anchor.kind).toBe("region");
+  });
+
   it("rejects a picked message whose anchor does not validate", () => {
     expect(parseAnnotateMessage(picked({ anchor: null }), NONCE)).toBeNull();
     expect(parseAnnotateMessage(picked({ anchor: { ...ANCHOR, v: 2 } }), NONCE)).toBeNull();

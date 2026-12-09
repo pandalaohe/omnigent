@@ -91,8 +91,12 @@ interface HtmlCommentViewerProps {
   /** Lifts the annotate toggle for the panel toolbar; null when annotation is
    * unavailable or the user cannot edit. */
   onAnnotateControlChange?: (control: AnnotateControl | null) => void;
+  /** Called after an annotation is stacked while this preview still shows it. */
+  onAnnotationStacked?: () => void;
   /** Reports the frame's measured preferred content width once on initial ready. */
   onContentFitWidth?: (width: number | null) => void;
+  /** Extra undocked width (e.g. a docked file tree) added to iframe overflow checks. */
+  contentFitBaselineOffsetPx?: number;
 }
 
 /** Annotation mode state and toggle, rendered by the file panel toolbar. */
@@ -360,7 +364,9 @@ export function HtmlCommentViewer({
   onFrameChange,
   onAnnotationOrphansChange,
   onAnnotateControlChange,
+  onAnnotationStacked,
   onContentFitWidth,
+  contentFitBaselineOffsetPx = 0,
 }: HtmlCommentViewerProps) {
   const canEdit = useCanEdit(conversationId);
   const isEmbed = hasOmnigentHostFetcher();
@@ -514,6 +520,9 @@ export function HtmlCommentViewer({
   onContentFitWidthRef.current = onContentFitWidth;
   // One fit per item visit so in-frame navigation does not jump the rail width.
   const reportedFitRef = useRef(false);
+  const fitKey = `${conversationId}\0${path}\0${isEmbed ? 1 : 0}`;
+  const [settledFitKey, setSettledFitKey] = useState<string | null>(null);
+  const initialFitSettled = settledFitKey === fitKey;
   const openFileRef = useRef(openFile);
   openFileRef.current = openFile;
   // The workspace root/home can arrive after the channel effect has run, so the
@@ -681,6 +690,7 @@ export function HtmlCommentViewer({
         if (!reportedFitRef.current) {
           reportedFitRef.current = true;
           onContentFitWidthRef.current?.(msg.contentWidth ?? null);
+          setSettledFitKey(fitKey);
         }
         if (!isEmbed) handleFrameReady(msg.pathname);
         postState();
@@ -852,7 +862,18 @@ export function HtmlCommentViewer({
       channel?.port1.close();
       portRef.current = null;
     };
-  }, [nonce, isEmbed, path, entry, showPage, frameVisible, iframeEl, scrollKey, conversationId]);
+  }, [
+    nonce,
+    isEmbed,
+    path,
+    entry,
+    showPage,
+    frameVisible,
+    iframeEl,
+    scrollKey,
+    conversationId,
+    fitKey,
+  ]);
 
   // Push comment-list changes into the frame.
   useEffect(() => {
@@ -911,6 +932,7 @@ export function HtmlCommentViewer({
     sessionId: conversationId,
     comments,
     onSelectComment: handleSelectAnnotationComment,
+    onAnnotationStacked,
   });
 
   // Lift the orphan set so the comments panel can label those cards; the ref
@@ -991,6 +1013,16 @@ export function HtmlCommentViewer({
       </div>
     );
 
+  // Measure initial fit at the undocked rail width so docked trees never change CSS media-query
+  // or overflow fit reports, then snap back to the docked slot once the bridge reports ready.
+  const undockedMeasureOffset =
+    !initialFitSettled &&
+    !bridgeMissing &&
+    onContentFitWidth !== undefined &&
+    contentFitBaselineOffsetPx > 0
+      ? contentFitBaselineOffsetPx
+      : 0;
+
   return (
     <div className="flex h-full flex-col">
       {isEmbed && truncated && <TruncatedBanner />}
@@ -1000,8 +1032,18 @@ export function HtmlCommentViewer({
         </div>
       )}
       <div ref={previewContainerRef} className="relative min-h-0 flex-1 overflow-hidden">
-        <div className="h-full w-full" style={htmlPreviewZoomStyle(zoom)}>
-          {preview}
+        <div
+          data-testid="html-preview-measure-frame"
+          className="h-full"
+          style={
+            undockedMeasureOffset > 0
+              ? { width: `calc(100% + ${undockedMeasureOffset}px)` }
+              : { width: "100%" }
+          }
+        >
+          <div className="h-full w-full" style={htmlPreviewZoomStyle(zoom)}>
+            {preview}
+          </div>
         </div>
         <div
           role="status"

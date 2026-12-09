@@ -1805,6 +1805,74 @@ async def test_create_skips_an_unbindable_agent_before_choosing_next(choice_env,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "spec_model", "refused"),
+    [
+        ("gemini-example", None, True),
+        ("claude-example", None, False),
+        (None, None, True),
+        # A link without a model launches on the spec's model; a Databricks
+        # gateway id launches with none, so the launcher's default decides.
+        (None, "claude-example", False),
+        (None, "databricks-claude-example", True),
+        # The spawn forwards a Unity Catalog id, so its own prefix decides.
+        (None, "system.ai.claude-example", False),
+    ],
+)
+async def test_work_type_create_passes_over_a_link_its_launcher_cannot_admit(
+    choice_env, model, spec_model, refused
+):
+    from omnigent.host.frames import HARNESS_ADMISSION_MAX_AGE_S, HarnessAdmission, HostHelloFrame
+
+    env = choice_env
+    executor = {"type": "omnigent", "config": {"harness": "ag-acp"}}
+    if spec_model is not None:
+        executor["model"] = spec_model
+    launched = await create_test_agent(
+        env.client, name="choice-launched", include_llm=False, executor=executor
+    )
+    link = {"agent": launched["id"], "model": model, "meter": "launcher-budget"}
+    env.settings["presets"][0]["links"] = [link]
+    env.settings["hosts"][HOST]["work"][0][0]["links"] = [link]
+    env.prefs.replace_session_choice(
+        RESERVED_USER_LOCAL,
+        env.settings,
+        env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
+    )
+    conn = env.app.state.host_registry.register(
+        HOST, AsyncMock(), HostHelloFrame("test", 1, "sample-host"), RESERVED_USER_LOCAL
+    )
+    full = HarnessAdmission(
+        default=False,
+        models={"gemini-": False, "claude-": True, "databricks-": True, "system.ai.": True},
+    )
+    conn.harness_admission = (time.monotonic(), {"ag-acp": full})
+
+    response = await create(env)
+    assert response.status_code == 201, response.text
+    body = response.json()
+    if refused:
+        assert body["agent_id"] == env.agents[1]["id"], body["session_choice"]
+        assert body["session_choice"]["skipped"][0]["why"] == "launcher_not_ready"
+    else:
+        assert body["agent_id"] == launched["id"], body["session_choice"]
+
+    # A launcher with capacity again, a report too old to trust, a report for
+    # another harness and one from a host another user owns all admit the link.
+    for sample, owner in (
+        ((time.monotonic(), {"ag-acp": HarnessAdmission(default=True, models={})}), None),
+        ((time.monotonic() - HARNESS_ADMISSION_MAX_AGE_S, {"ag-acp": full}), None),
+        ((time.monotonic(), {"codex": full}), None),
+        ((time.monotonic(), {"ag-acp": full}), "another-user"),
+    ):
+        conn.harness_admission = sample
+        conn.owner = owner or RESERVED_USER_LOCAL
+        response = await create(env)
+        assert response.status_code == 201, response.text
+        assert response.json()["agent_id"] == launched["id"], response.json()["session_choice"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("default_model", [False, True])
 @pytest.mark.parametrize("schema_version", [1, 2])
 async def test_named_reason_checks_cap_but_user_can_override(
@@ -3580,7 +3648,7 @@ async def test_link_permission_tier_create_source_precedence_and_validation(
             "tiered": {
                 "agent": pi_agent["id"],
                 "model": "test-model",
-                "permissionTier": "accept-edits",
+                "permissionTier": "plan",
             },
             "default": {"agent": pi_agent["id"], "model": "test-model"},
             "invalid": {
@@ -3604,9 +3672,9 @@ async def test_link_permission_tier_create_source_precedence_and_validation(
     )
     assert from_link.status_code == 201, from_link.text
     body_link = from_link.json()
-    assert body_link["permission_tier"] == "accept-edits"
+    assert body_link["permission_tier"] == "plan"
     assert body_link["permission_tier_source"] == "link"
-    assert body_link["session_choice"]["permissionTier"] == "accept-edits"
+    assert body_link["session_choice"]["permissionTier"] == "plan"
     assert body_link["session_choice"]["permissionTierSource"] == "link"
 
     # 2. Explicit permission_tier wins over link permissionTier.
@@ -3616,14 +3684,14 @@ async def test_link_permission_tier_create_source_precedence_and_validation(
         json={
             "parent_session_id": env.parent.id,
             "work_type": "tiered",
-            "permission_tier": "plan",
+            "permission_tier": "auto",
         },
     )
     assert from_explicit.status_code == 201, from_explicit.text
     body_explicit = from_explicit.json()
-    assert body_explicit["permission_tier"] == "plan"
+    assert body_explicit["permission_tier"] == "auto"
     assert body_explicit["permission_tier_source"] == "explicit"
-    assert body_explicit["session_choice"]["permissionTier"] == "plan"
+    assert body_explicit["session_choice"]["permissionTier"] == "auto"
     assert body_explicit["session_choice"]["permissionTierSource"] == "explicit"
 
     # 3. Absent link tier uses host default.
@@ -3682,7 +3750,7 @@ async def test_link_permission_tier_create_source_precedence_and_validation(
             inherited_host_id=HOST,
         )
     )
-    assert handle["permission_tier"] == "accept-edits"
+    assert handle["permission_tier"] == "plan"
     assert handle["permission_tier_source"] == "link"
     assert handle["session_choice"]["permissionTierSource"] == "link"
 
@@ -3818,7 +3886,6 @@ async def project_choice_env(runtime_init, db_uri, tmp_path, mock_llm, monkeypat
     )
     app.state.host_store = host_store
     app.state.host_registry = None
-    app.state.startup_admission = None
     from omnigent.server.routes import _session_create_validation, _workspace_validation
     from omnigent.server.routes._sessions import helpers as helpers_mod
     from omnigent.server.routes._sessions import orchestration as orch_mod
@@ -4306,7 +4373,6 @@ async def test_project_blocked_agents_enforced_at_funnel_choice_routing_and_suba
     from omnigent.server.routes._sessions import orchestration as orch_mod
 
     with monkeypatch.context() as mp:
-        mp.setattr(env.app.state, "startup_admission", None)
         mp.setattr(
             orch_mod,
             "native_coding_agent_for_agent_name",

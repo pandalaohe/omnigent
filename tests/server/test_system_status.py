@@ -1713,3 +1713,383 @@ def test_host_load_exposes_presence_omits_raw_snapshot_copy_and_expires(tmp_path
         assert stale["active_cpu_share"] is None
     finally:
         hub.close()
+
+
+def test_sustained_findings_work_with_120s_idle_snapshots(tmp_path: Path) -> None:
+    """120 s idle snapshots still trigger CPU (10 min), mem (2 consecutive) and disk alerts."""
+    hub = SystemStatusHub(tmp_path, None)
+    try:
+        _connect(hub, host_id="host_idle", now=0.0)
+
+        def _idle_frame(
+            *, cpu_pct: float = 10.0, mem_used: int = 4 * _GIB, disk_used: int = 50
+        ) -> HostResourceSnapshotFrame:
+            return replace(
+                _frame(cpu_pct=cpu_pct, mem_used=mem_used, disk_used=disk_used),
+                interval_s=120,
+            )
+
+        # Single hot 120 s point triggers disk immediately but not memory or 10-min CPU.
+        hub.ingest(
+            host_id="host_idle",
+            workspace_id=0,
+            frame=_idle_frame(cpu_pct=92.0, mem_used=15 * _GIB, disk_used=95),
+            now=1.0,
+        )
+        assert _tick(hub, 60.0) is True
+        assert (0, "host_idle:disk") in hub._findings
+        assert (0, "host_idle:mem") not in hub._findings
+        assert (0, "host_idle:cpu") not in hub._findings
+
+        # Empty alternating 60 s server tick keeps the fresh disk finding intact.
+        assert _tick(hub, 120.0) is False
+        assert (0, "host_idle:disk") in hub._findings
+
+        # Second consecutive 120 s hot point triggers memory finding (no single-spike alarm).
+        hub.ingest(
+            host_id="host_idle",
+            workspace_id=0,
+            frame=_idle_frame(cpu_pct=92.0, mem_used=15 * _GIB, disk_used=95),
+            now=121.0,
+        )
+        assert _tick(hub, 180.0) is True
+        assert (0, "host_idle:mem") in hub._findings
+        assert (0, "host_idle:cpu") not in hub._findings
+
+        # Points 3 and 4 (6 min and 8 min covered) stay below the 10 min CPU sustain line.
+        for sample_t, tick_t in ((241.0, 300.0), (361.0, 420.0)):
+            _tick(hub, tick_t - 60.0)
+            hub.ingest(
+                host_id="host_idle",
+                workspace_id=0,
+                frame=_idle_frame(cpu_pct=92.0, mem_used=15 * _GIB, disk_used=95),
+                now=sample_t,
+            )
+            assert _tick(hub, tick_t) is False
+        assert (0, "host_idle:cpu") not in hub._findings
+
+        # Point 5 reaches 10 min covered (5 x 120 s) -> CPU finding fires.
+        _tick(hub, 480.0)
+        hub.ingest(
+            host_id="host_idle",
+            workspace_id=0,
+            frame=_idle_frame(cpu_pct=92.0, mem_used=15 * _GIB, disk_used=95),
+            now=481.0,
+        )
+        assert _tick(hub, 540.0) is True
+        assert (0, "host_idle:cpu") in hub._findings
+
+        # Stale tail past 120 s + 90 s slack clears all resource findings.
+        assert _tick(hub, 800.0) is True
+        assert (0, "host_idle:cpu") not in hub._findings
+        assert (0, "host_idle:mem") not in hub._findings
+        assert (0, "host_idle:disk") not in hub._findings
+    finally:
+        hub.close()
+
+
+def test_urgent_pushes_with_120s_interval_do_not_double_count_cpu_sustain(tmp_path: Path) -> None:
+    """Urgent snapshots 60 s apart carrying interval_s=120 cannot fire 10-min CPU in 5 min."""
+    hub = SystemStatusHub(tmp_path, None)
+    try:
+        _connect(hub, host_id="host_urgent", now=0.0)
+        for minute in range(5):
+            hub.ingest(
+                host_id="host_urgent",
+                workspace_id=0,
+                frame=replace(_frame(cpu_pct=95.0), interval_s=120),
+                now=minute * 60.0 + 1.0,
+            )
+            assert _tick(hub, (minute + 1) * 60.0) is False
+        assert (0, "host_urgent:cpu") not in hub._findings
+
+        # Continuing through minute 9 (oldest 120 s + 8 x 60 s = 600 s) reaches 10 min.
+        for minute in range(5, 8):
+            hub.ingest(
+                host_id="host_urgent",
+                workspace_id=0,
+                frame=replace(_frame(cpu_pct=95.0), interval_s=120),
+                now=minute * 60.0 + 1.0,
+            )
+            assert _tick(hub, (minute + 1) * 60.0) is False
+        hub.ingest(
+            host_id="host_urgent",
+            workspace_id=0,
+            frame=replace(_frame(cpu_pct=95.0), interval_s=120),
+            now=8 * 60.0 + 1.0,
+        )
+        assert _tick(hub, 9 * 60.0) is True
+        assert (0, "host_urgent:cpu") in hub._findings
+    finally:
+        hub.close()
+
+
+def test_sustained_window_handles_mixed_idle_and_fast_points(tmp_path: Path) -> None:
+    """Switching from 120 s idle to 10 s fast snapshots accumulates exact sustained duration."""
+    hub = SystemStatusHub(tmp_path, None)
+    try:
+        _connect(hub, host_id="host_mix", now=0.0)
+        # 3 idle points (360 s covered) at ticks 120, 240, 360.
+        for sample_t, tick_t in ((61.0, 120.0), (181.0, 240.0), (301.0, 360.0)):
+            hub.ingest(
+                host_id="host_mix",
+                workspace_id=0,
+                frame=replace(_frame(cpu_pct=95.0), interval_s=120),
+                now=sample_t,
+            )
+            assert _tick(hub, tick_t) is False
+        # 4 fast minute points (240 s covered) at ticks 420, 480, 540, 600 -> total 600 s.
+        for tick_t in (420.0, 480.0, 540.0):
+            hub.ingest(
+                host_id="host_mix",
+                workspace_id=0,
+                frame=replace(_frame(cpu_pct=95.0), interval_s=10),
+                now=tick_t - 30.0,
+            )
+            assert _tick(hub, tick_t) is False
+        hub.ingest(
+            host_id="host_mix",
+            workspace_id=0,
+            frame=replace(_frame(cpu_pct=95.0), interval_s=10),
+            now=570.0,
+        )
+        assert _tick(hub, 600.0) is True
+        assert (0, "host_mix:cpu") in hub._findings
+    finally:
+        hub.close()
+
+
+async def test_wait_for_viewer_blocks_until_mark_viewer_and_returns_immediately_when_leased(
+    tmp_path: Path,
+) -> None:
+    """Fast-loop viewer waiter sleeps with zero polling when idle and wakes on mark_viewer."""
+    import asyncio
+
+    hub = SystemStatusHub(tmp_path, None)
+    try:
+        waiter = asyncio.create_task(hub.wait_for_viewer())
+        await asyncio.sleep(0.05)
+        assert not waiter.done()
+
+        hub.mark_viewer(["host_a"], workspace_id=0, now=1000.0)
+        await asyncio.wait_for(waiter, timeout=1.0)
+
+        # Already leased -> returns immediately without blocking.
+        await asyncio.wait_for(hub.wait_for_viewer(), timeout=1.0)
+    finally:
+        hub.close()
+
+
+def test_huge_interval_in_frame_or_history_clamps_without_overflow(tmp_path: Path) -> None:
+    """Out-of-range integer interval_s never raises OverflowError in tick() or view()."""
+    now = time.time()
+    hub = SystemStatusHub(tmp_path, None)
+    try:
+        _connect(hub, host_id="host_huge", now=now)
+        hub.ingest(
+            host_id="host_huge",
+            workspace_id=0,
+            frame=replace(_frame(cpu_pct=95.0), interval_s=10**400),
+            now=now + 1.0,
+        )
+        _tick(hub, now + 60.0)
+        assert hub._entries[(0, "host_huge")].points[-1]["interval_s"] == 180
+
+        # Persisted history point with out-of-range int also clamps safely.
+        hub._entries[(0, "host_huge")].points.append(
+            {"t": now + 120.0, "obs_t": 10**400, "interval_s": 10**400, "cpu_avg": 95.0}
+        )
+        _tick(hub, now + 120.0)
+        # Full view overhead calculation also handles huge interval_s without OverflowError.
+        view = hub.view(
+            user_id="alice",
+            is_admin=True,
+            own_host_ids=set(),
+            own_offline_hosts=[],
+            workspace_id=0,
+            summary=False,
+        )
+        assert "host_huge" in view["monitor_overhead"]["hosts"]
+    finally:
+        hub.close()
+
+
+def test_repeated_gaps_do_not_trigger_sustained_cpu_alert(tmp_path: Path) -> None:
+    """Ten hot 60 s points with every other minute missing must not trigger a 10-min CPU alert."""
+    hub = SystemStatusHub(tmp_path, None)
+    try:
+        _connect(hub, host_id="host_gappy", now=0.0)
+        for index in range(10):
+            obs_t = index * 120.0 + 1.0
+            tick_t = index * 120.0 + 60.0
+            hub.ingest(
+                host_id="host_gappy",
+                workspace_id=0,
+                frame=_frame(cpu_pct=95.0),
+                now=obs_t,
+            )
+            assert _tick(hub, tick_t) is False
+            _tick(hub, tick_t + 60.0)
+        assert (0, "host_gappy:cpu") not in hub._findings
+    finally:
+        hub.close()
+
+
+def test_replayed_cached_snapshot_does_not_count_as_second_observation(tmp_path: Path) -> None:
+    """Resending the same cached hot frame across a minute close cannot trigger a 2-point alert."""
+    base_now = 1_796_210_000.0
+    hub = SystemStatusHub(tmp_path, None)
+    try:
+        _connect(hub, host_id="host_replay", now=base_now)
+        hot_frame = replace(
+            _frame(mem_used=15 * _GIB, mem_total=16 * _GIB),
+            sampled_at=datetime.fromtimestamp(base_now + 59.0, UTC).isoformat(),
+            interval_s=120,
+        )
+        hub.ingest(host_id="host_replay", workspace_id=0, frame=hot_frame, now=base_now + 59.0)
+        assert _tick(hub, base_now + 60.0) is False
+        # Reconnect resends the identical cached frame 2 s later across the minute boundary.
+        hub.ingest(host_id="host_replay", workspace_id=0, frame=hot_frame, now=base_now + 61.0)
+        assert _tick(hub, base_now + 120.0) is False
+        assert (0, "host_replay:mem") not in hub._findings
+    finally:
+        hub.close()
+
+
+def test_urgent_pushes_across_minute_boundary_do_not_inflate_duration(tmp_path: Path) -> None:
+    """Snapshots 2 s apart straddling a minute close credit 2 s, not 60 s."""
+    hub = SystemStatusHub(tmp_path, None)
+    try:
+        _connect(hub, host_id="host_edge", now=0.0)
+        # Pair 1: t=59 (tick 60) and t=61 (tick 120) -> only 2 s apart.
+        hub.ingest(
+            host_id="host_edge",
+            workspace_id=0,
+            frame=replace(_frame(cpu_pct=95.0), interval_s=120),
+            now=59.0,
+        )
+        assert _tick(hub, 60.0) is False
+        hub.ingest(
+            host_id="host_edge",
+            workspace_id=0,
+            frame=replace(_frame(cpu_pct=95.0), interval_s=120),
+            now=61.0,
+        )
+        assert _tick(hub, 120.0) is False
+        # Even with 3 more closely spaced pushes (total elapsed < 200 s), 10-min CPU does not fire.
+        for obs_t, tick_t in ((179.0, 180.0), (181.0, 240.0), (239.0, 300.0)):
+            hub.ingest(
+                host_id="host_edge",
+                workspace_id=0,
+                frame=replace(_frame(cpu_pct=95.0), interval_s=120),
+                now=obs_t,
+            )
+            assert _tick(hub, tick_t) is False
+        assert (0, "host_edge:cpu") not in hub._findings
+    finally:
+        hub.close()
+
+
+def test_host_load_names_a_pegged_process_the_machine_average_hides(tmp_path: Path) -> None:
+    """One process at a full core on a 32-core host reads ~3 % machine-wide but is flagged."""
+    now = 1_796_210_000.0
+    hub = SystemStatusHub(tmp_path, None)
+
+    def rows(harness_cpu: float) -> list[ResourceProcessRow]:
+        return [
+            ResourceProcessRow(
+                pid=10, ppid=1, name="omnigent", role="daemon", session_id=None, cpu_pct=2.0, rss=1
+            ),
+            ResourceProcessRow(
+                pid=20,
+                ppid=10,
+                name="node",
+                role="harness",
+                session_id="conv_a",
+                cpu_pct=harness_cpu,
+                rss=1,
+            ),
+            # A folded row sums many processes; it is never "one process".
+            ResourceProcessRow(
+                pid=0,
+                ppid=20,
+                name="12 more",
+                role="folded",
+                session_id="conv_a",
+                cpu_pct=400.0,
+                rss=1,
+            ),
+        ]
+
+    try:
+        _connect(hub, host_id="host_big", now=now)
+        stamp = datetime.fromtimestamp(now, UTC).isoformat()
+        hub.ingest(
+            host_id="host_big",
+            workspace_id=0,
+            frame=replace(_frame(cpu_pct=3.4, processes=rows(99.0)), sampled_at=stamp),
+            now=now,
+        )
+        load = hub.host_load(0, "host_big", now=now + 1)
+        assert load["cpu_pct"]["10s"] == 3.4
+        assert load["busiest_process"] == {
+            "pid": 20,
+            "name": "node",
+            "role": "harness",
+            "session_id": "conv_a",
+            "cpu_pct": 99.0,
+            "saturated": True,
+        }
+
+        hub.ingest(
+            host_id="host_big",
+            workspace_id=0,
+            frame=replace(_frame(cpu_pct=3.4, processes=rows(30.0)), sampled_at=stamp),
+            now=now + 2,
+        )
+        quiet = hub.host_load(0, "host_big", now=now + 3)["busiest_process"]
+        assert quiet is not None and quiet["saturated"] is False and quiet["cpu_pct"] == 30.0
+
+        assert hub.host_load(0, "host_big", now=now + 400)["busiest_process"] is None
+    finally:
+        hub.close()
+
+
+def test_server_view_reports_loop_delay_and_one_core_cpu(tmp_path: Path) -> None:
+    """The server card carries the loop delay and one-core CPU from the latest metrics snapshot."""
+    from omnigent.server.performance_metrics import ServerPerformanceMetrics
+
+    clock = [100.0]
+    cpu = [0.0]
+    metrics = ServerPerformanceMetrics(
+        clock=lambda: clock[0],
+        process_time_fn=lambda: cpu[0],
+        rss_bytes_fn=lambda: 1,
+        load_avg_fn=lambda: None,
+    )
+    hub = SystemStatusHub(tmp_path, metrics)
+
+    def view_server() -> dict:
+        view = hub.view(
+            user_id="alice",
+            is_admin=True,
+            own_host_ids=set(),
+            own_offline_hosts=[],
+            workspace_id=0,
+            summary=False,
+        )
+        return view["server"]["responsiveness"]
+
+    try:
+        assert view_server()["loop_delay_max_ms"] is None
+        for _ in range(30):
+            clock[0] += 1.0
+            metrics.record_loop_delay(0.003)
+        cpu[0] += 28.5  # 95 % of one core over the 30 s since the baseline
+        metrics.last_snapshot = metrics.snapshot()
+        server = view_server()
+        assert "verdict" not in server
+        assert server["cpu_saturated"] is True
+        assert server["loop_delay_max_ms"] == pytest.approx(3.0)
+    finally:
+        hub.close()

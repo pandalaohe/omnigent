@@ -750,7 +750,6 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
             self.closed = True
 
     app_server = _FakeCodexAppServer()
-    association_incarnation_id = app_server.resident_incarnation_id
     build_calls: list[dict[str, Any]] = []
     resolve_calls: list[dict[str, Any]] = []
     real_resolve_launch = codex_app_mod.resolve_native_codex_launch
@@ -913,8 +912,6 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
         assert session_id == app_server.session_id
         assert isinstance(cwd, Path)
         assert retain_client is retain_subscription
-        if retain_client and provider_profile == "configured-workspace":
-            app_server.resident_incarnation_id = "restarted-after-resume-preload"
         return retained_client if retain_client else None
 
     async def _fake_forward_known_thread(**kwargs: Any) -> None:
@@ -1048,7 +1045,6 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
             global_instructions=expected_global,
             session_init=session_init,
             ensure_comment_relay=_write_resume_relay,
-            startup_required=retain_subscription,
         )
         await asyncio.sleep(0)
         remembered_dir = orchestration._AUTO_CODEX_BRIDGE_DIRS.get(session_id)
@@ -1169,9 +1165,6 @@ async def test_auto_create_codex_terminal_uses_persisted_resume_launch_config(
             "codex_ws_url": app_server.listen_url,
             "thread_id": thread_id,
             "client": retained_client if retain_subscription else None,
-            "inventory_incarnation_id": (
-                association_incarnation_id if retain_subscription else None
-            ),
             # The forwarder tears down only the app-server this launch started.
             "app_server": app_server,
             "terminal_instance": None,
@@ -1911,11 +1904,9 @@ async def test_auto_create_codex_terminal_fork_builds_rollout_from_items_and_res
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("startup_required", [False, True])
 async def test_auto_create_codex_terminal_uses_worktree_workspace_not_bundle_dir(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    startup_required: bool,
 ) -> None:
     """
     Codex-native launches in the session worktree, not the bundle dir.
@@ -2035,7 +2026,6 @@ async def test_auto_create_codex_terminal_uses_worktree_workspace_not_bundle_dir
             """:returns: None."""
 
     app_server = _FakeCodexAppServer()
-    association_incarnation_id = app_server.resident_incarnation_id
     build_calls: list[dict[str, Any]] = []
 
     def _fake_build_codex_native_server(**kwargs: Any) -> _FakeCodexAppServer:
@@ -2061,7 +2051,6 @@ async def test_auto_create_codex_terminal_uses_worktree_workspace_not_bundle_dir
 
         async def connect(self) -> None:
             """:returns: None."""
-            app_server.resident_incarnation_id = "restarted-after-client-connect"
 
         async def close(self) -> None:
             """:returns: None."""
@@ -2173,7 +2162,6 @@ async def test_auto_create_codex_terminal_uses_worktree_workspace_not_bundle_dir
                 lambda _sid, event: None,
                 agent_spec=agent_spec,
                 server_client=_WorktreeSnapshotClient(),  # type: ignore[arg-type]
-                startup_required=startup_required,
             )
         )
         await asyncio.sleep(0)
@@ -2182,9 +2170,6 @@ async def test_auto_create_codex_terminal_uses_worktree_workspace_not_bundle_dir
 
     assert len(discovery_observations) == 1
     discover_kwargs, observed_state, observed_timeout = discovery_observations[0]
-    assert discover_kwargs["inventory_incarnation_id"] == (
-        association_incarnation_id if startup_required else None
-    )
     assert discover_kwargs["bridge_dir"] == bridge_dir
     assert observed_state is None, (
         "fresh Codex launch must clear stale bridge state before the "
@@ -4847,25 +4832,27 @@ async def test_codex_forwarder_client_close_keeps_backend_visible_on_second_canc
         "bridge_dir": tmp_path,
         "codex_ws_url": "ws://127.0.0.1:1",
         "app_server": backend,
-        "inventory_incarnation_id": (
-            backend.resident_incarnation_id if inventory_mode != "disabled" else None
-        ),
     }
+    client = _Client()
+    incarnation_id = backend.resident_incarnation_id if inventory_mode != "disabled" else None
     if inventory_mode == "restart-before-binding":
         backend.resident_incarnation_id = "restarted-backend"
+    orchestration._bind_codex_inventory_client(
+        session_id, backend, client, incarnation_id=incarnation_id
+    )
     if forwarder == "discovery":
         operation = orchestration._codex_discover_thread_and_forward(
             **common,
             codex_home=tmp_path / "home",
             workspace="/opt/work/project",
-            event_client=_Client(),
+            event_client=client,
             routing_summary="test",
         )
     else:
         operation = orchestration._codex_forward_known_thread(
             **common,
             thread_id="thread-test",
-            client=_Client(),
+            client=client,
         )
     task = asyncio.create_task(operation)
     try:
@@ -5337,6 +5324,7 @@ class _ScriptedCodexPane:
     """A live Codex pane whose screen text the test changes as the launcher moves on."""
 
     diagnostic_id = "terminal-1"
+    elevated = False
 
     def __init__(self, screen: str) -> None:
         self.screen = screen
@@ -5351,6 +5339,8 @@ class _ScriptedCodexPane:
 
 class _ClosableStub:
     """The discovery wait's event client and app-server, closed on teardown."""
+
+    workspace_profile = None
 
     async def close(self) -> None:
         return None
@@ -6723,7 +6713,10 @@ async def test_codex_forwarder_survives_old_owner_cleanup_after_pane_transfer(
 
     close = AsyncMock()
     backend = SimpleNamespace(
-        resident_incarnation_id="incarnation", close=close, exit_confirmed=True
+        resident_incarnation_id="incarnation",
+        close=close,
+        exit_confirmed=True,
+        listen_url=state.socket_path,
     )
     monkeypatch.setattr(codex_forwarder, "supervise_forwarder", supervise)
     monkeypatch.setitem(orchestration._AUTO_CODEX_APP_SERVERS, old_id, backend)

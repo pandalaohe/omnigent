@@ -26,10 +26,12 @@ import {
   activityNumber,
   activitySourceName,
   activityAgentName,
-  activityStamp,
 } from "./TaskBoardActivityParts";
+import { boardMoment } from "./taskBoardPresentation";
 import { BoardAgentLogo, BoardIdentityMark } from "./BoardIdentityMark";
 import { TaskBoardDetail, taskTitle } from "./TaskBoardDetail";
+import { taskRef, type AttentionRowRecord } from "./taskAttentionApi";
+import { HistoryUntickedBadge } from "./TaskAttentionGlyphs";
 import { t, formatDate } from "./taskBoardText";
 import { boardExitProps } from "@/lib/boardFrame";
 import { Link } from "@/lib/routing";
@@ -187,15 +189,17 @@ export function TaskBoardHistory({
   detailSelection,
   now,
   sourceLabels,
+  attentionByRef,
 }: {
   tasks: BoardTask[];
   sessions: BoardSession[];
   caches: Record<string, SourceCache>;
   counts: ClosedDay[];
-  onSelect: (task: BoardTask) => void;
+  onSelect: (task: BoardTask, contextTasks?: BoardTask[]) => void;
   detailSelection?: HistoryDetailSelection;
   now: number;
   sourceLabels?: Record<string, string>;
+  attentionByRef?: Map<string, AttentionRowRecord>;
 }) {
   const names = {
     ...Object.fromEntries(
@@ -263,7 +267,7 @@ export function TaskBoardHistory({
       : undefined;
   const selectTask = (task: BoardTask) => {
     setArchiveGeneration(generationKey);
-    onSelect(task);
+    onSelect(task, [...merged.values()]);
   };
   const historyStart = Math.min(
     now,
@@ -833,11 +837,16 @@ export function TaskBoardHistory({
                                       />
                                       <span className="h-ttl">
                                         <b>{c.task.title || taskTitle(c.task)}</b>
+                                        {attentionByRef && (
+                                          <HistoryUntickedBadge
+                                            attention={attentionByRef.get(taskRef(c.task))}
+                                          />
+                                        )}
                                         <small>
                                           {" · "}
                                           {t("g6.outcome." + (c.outcome || "unknown"))}
                                           {" · "}
-                                          {activityStamp(c.end)}
+                                          {boardMoment(c.end)}
                                           {c.task["omnigent.ai:sourceDisplay"]?.historyState
                                             ?.commitCount
                                             ? ` · ${activityNumber(c.task["omnigent.ai:sourceDisplay"]!.historyState!.commitCount!)} ${t("g6.commits")}`
@@ -876,8 +885,8 @@ export function TaskBoardHistory({
                                                 size={22}
                                               />
                                               <span className="n-t">
-                                                {activityStamp(n.from)} {t("g6.to")}{" "}
-                                                {activityStamp(n.to)}
+                                                {boardMoment(n.from)} {t("g6.to")}{" "}
+                                                {boardMoment(n.to)}
                                               </span>
                                               <span className="n-d">
                                                 {activityDuration(

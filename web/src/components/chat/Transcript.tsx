@@ -55,9 +55,8 @@ import {
   createBubbleCache,
   liveCandidateAssistantIndex,
 } from "@/lib/renderItems";
-import { handleSessionEvent, sendableQueuedHead, useChatStore } from "@/store/chatStore";
-import { cancelStartup, getSession, searchSessionItems } from "@/lib/sessionsApi";
-import { SessionStartupIndicator } from "./SessionStartupIndicator";
+import { sendableQueuedHead, useChatStore } from "@/store/chatStore";
+import { searchSessionItems } from "@/lib/sessionsApi";
 import { ChatFindBar, useChatFindHighlight } from "./ChatFindBar";
 import {
   type ChatFindReveal,
@@ -135,9 +134,7 @@ export interface TranscriptProps {
   agentsError: unknown;
   /** True while a managed-sandbox launch is in flight (cold-launch spinner). */
   sandboxLaunching: boolean;
-  canCancelStartup?: boolean;
   conversationId: string | null;
-  hostId?: string | null;
   scrollToBottomOnSessionOpen: boolean;
   openedConversationIdRef: { current: string | null };
   /** Pub/sub ref for the LatestTurnSpacer's synchronous re-measure handle. */
@@ -372,9 +369,7 @@ function TranscriptImpl({
   showsWorking,
   agentsError,
   sandboxLaunching,
-  canCancelStartup = false,
   conversationId: selectedConversationId,
-  hostId,
   scrollToBottomOnSessionOpen,
   openedConversationIdRef,
   spacerMeasureRef,
@@ -394,21 +389,6 @@ function TranscriptImpl({
   const subagentRoutingOverride = useChatStore((s) => s.subagentRoutingOverride);
   const mcpStartupActive = useChatStore((s) => s.mcpStartup !== null);
   const conversationId = useChatStore((s) => s.conversationId);
-  const startup = useChatStore((s) => s.startup);
-  const startupVisible =
-    startup !== null &&
-    [
-      "queued",
-      "starting",
-      "verifying",
-      "uncertain",
-      "blocked",
-      "cancelling",
-      "ready_empty",
-      "waiting_input",
-      "opened",
-      "operator_released",
-    ].includes(startup.state);
   const tasks = useSessionTasks(conversationId ?? undefined, true);
   const hasNativeTodos = useChatStore((state) => state.todos.length > 0);
   const showNativePlan = !tasks.plan && hasNativeTodos;
@@ -667,9 +647,7 @@ function TranscriptImpl({
   }, [nav, registryMessageSteps]);
 
   const showWorkingIndicator =
-    !sandboxFailed &&
-    (!startupVisible || startup?.state === "opened" || startup?.state === "operator_released") &&
-    shouldShowWorkingIndicator(display.showsWorking, display.bubbles);
+    !sandboxFailed && shouldShowWorkingIndicator(display.showsWorking, display.bubbles);
   const hasPinnedBanner = display.hasTasks;
   return (
     <TaskMarkersProvider value={taskMarkers}>
@@ -726,39 +704,7 @@ function TranscriptImpl({
               scrollElement={scroller?.el ?? null}
               rowCount={display.streamBubbles.length}
             />
-            {startupVisible && startup !== null && conversationId !== null && (
-              <SessionStartupIndicator
-                key={startup.id}
-                startup={startup}
-                readOnly={!canCancelStartup}
-                hostId={hostId}
-                onReleased={async () => {
-                  const startupBeforeFetch = useChatStore.getState().startup;
-                  const session = await getSession(conversationId);
-                  const current = useChatStore.getState();
-                  if (
-                    current.conversationId === conversationId &&
-                    current.startup === startupBeforeFetch
-                  ) {
-                    handleSessionEvent(
-                      { type: "session_startup", conversationId, startup: session.startup ?? null },
-                      conversationId,
-                    );
-                  }
-                }}
-                onCancel={async (id, attemptId) => {
-                  const status = await cancelStartup(conversationId, id, attemptId);
-                  handleSessionEvent(
-                    { type: "session_startup", conversationId, startup: status },
-                    conversationId,
-                  );
-                }}
-              />
-            )}
-            {display.bubbles.length === 0 &&
-            !startupVisible &&
-            !showWorkingIndicator &&
-            !display.mcpStartupActive ? (
+            {display.bubbles.length === 0 && !showWorkingIndicator && !display.mcpStartupActive ? (
               sandboxLaunching || sandboxFailed ? (
                 <RunnerStartingIndicator variant="hero" />
               ) : (

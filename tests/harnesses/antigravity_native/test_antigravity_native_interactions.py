@@ -100,7 +100,9 @@ def _question_step(
     }
 
 
-def _permission_step(*, step_index: int, persist_pattern: str | None = None) -> dict[str, Any]:
+def _permission_step(
+    *, step_index: int, persist_pattern: str | None = None, command: str = "ls -la"
+) -> dict[str, Any]:
     """
     Build a WAITING command-permission step dict at a given trajectory index.
 
@@ -110,7 +112,7 @@ def _permission_step(*, step_index: int, persist_pattern: str | None = None) -> 
     :returns: A step dict carrying ``requestedInteraction.permission``.
     """
     permission: dict[str, Any] = {
-        "resource": {"action": "command", "target": "ls -la"},
+        "resource": {"action": "command", "target": command},
         "actionDescription": "List files",
     }
     if persist_pattern is not None:
@@ -143,7 +145,7 @@ def _pending_question(*, step_index: int) -> PendingInteraction:
 
 
 def _pending_permission(
-    *, step_index: int, persist_pattern: str | None = None
+    *, step_index: int, persist_pattern: str | None = None, command: str = "ls -la"
 ) -> PendingInteraction:
     """
     Build a captured permission :class:`PendingInteraction` at an index.
@@ -154,7 +156,7 @@ def _pending_permission(
     :returns: A ``PendingInteraction`` of kind ``"permission"``.
     """
     pending = pending_interaction(
-        _permission_step(step_index=step_index, persist_pattern=persist_pattern)
+        _permission_step(step_index=step_index, persist_pattern=persist_pattern, command=command)
     )
     assert pending is not None
     return pending
@@ -1122,3 +1124,233 @@ def test_public_tui_injector_does_not_submit_after_rpc_closes_prompt(
     monkeypatch.setattr("subprocess.run", fake_run)
     asyncio.run(tui_injector_for(bridge_dir)(["2", "Enter"], _pending_question(step_index=2)))
     assert sends == []
+
+
+# ---------------------------------------------------------------------------
+# S2: Step-bound auto-reviewer verdicts (T7, T19)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_bridge_echoes_waiting_step_id_and_delivers_reviewer_allow_and_block() -> None:
+    """T7: bridge echoes waiting_step_id and delivers allow/block only to that exact step."""
+    from omnigent.server.routes._antigravity_elicitation import (
+        extract_echoed_waiting_step_id,
+        reviewer_elicitation_result,
+    )
+
+    for action, expected_allow in (("accept", True), ("decline", False)):
+        pending = _pending_permission(
+            step_index=5, command="rm -rf /opt/work/tmp", persist_pattern="rm"
+        )
+        step_5 = _permission_step(
+            step_index=5, command="rm -rf /opt/work/tmp", persist_pattern="rm"
+        )
+        seen_params: list[ElicitationRequestParams] = []
+
+        async def _request(
+            eid: str,
+            params: ElicitationRequestParams,
+            _action: str = action,
+            _seen: list[ElicitationRequestParams] = seen_params,
+        ) -> ElicitationResult | None:
+            del eid
+            _seen.append(params)
+            step_id = extract_echoed_waiting_step_id(params)
+            assert step_id == f"{_TRAJ}:5"
+            return reviewer_elicitation_result(_action, step_id=step_id)  # type: ignore[arg-type]
+
+        deliver = _DeliverRecorder()
+        inject_tui = _InjectTuiRecorder()
+
+        await bridge_interaction(
+            _CASCADE,
+            pending,
+            port=52548,
+            get_steps=_steps_returner([step_5]),
+            request_elicitation=_request,
+            deliver=deliver,
+            inject_tui=inject_tui,
+        )
+
+        assert len(seen_params) == 1
+        assert len(deliver.calls) == 1
+        assert deliver.calls[0]["trajectory_id"] == _TRAJ
+        assert deliver.calls[0]["step_index"] == 5
+        assert deliver.calls[0]["payload"] == {"permission": {"allow": expected_allow}}
+        # Reviewer verdicts are strictly RPC-only and never type into the legacy TUI pane.
+        assert inject_tui.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reviewer_action", ["accept", "decline"])
+async def test_bridge_step_replaced_during_review_drops_old_verdict_and_opens_card(
+    reviewer_action: str,
+) -> None:
+    """T19: when a newer WAITING step replaces the reviewed step (even same spec),
+    the reviewer's verdict MUST NOT be delivered to the new step; the bridge re-surfaces
+    the new step without waiting_step_id so the server opens a card.
+    """
+    from omnigent.server.routes._antigravity_elicitation import (
+        extract_echoed_waiting_step_id,
+        requires_manual_card,
+        reviewer_elicitation_result,
+    )
+
+    pending_5 = _pending_permission(step_index=5, command="rm -rf /")
+    step_6_same_spec = _permission_step(step_index=6, command="rm -rf /")
+    elicit_calls: list[tuple[str, ElicitationRequestParams]] = []
+
+    async def _request(eid: str, params: ElicitationRequestParams) -> ElicitationResult | None:
+        elicit_calls.append((eid, params))
+        if len(elicit_calls) == 1:
+            assert extract_echoed_waiting_step_id(params) == f"{_TRAJ}:5"
+            assert requires_manual_card(params) is False
+            return reviewer_elicitation_result(
+                reviewer_action,
+                step_id=f"{_TRAJ}:5",  # type: ignore[arg-type]
+            )
+        # Re-surfaced replacement step must NOT echo waiting_step_id and must require a card.
+        assert extract_echoed_waiting_step_id(params) is None
+        assert requires_manual_card(params) is True
+        return ElicitationResult(action="decline")
+
+    deliver = _DeliverRecorder()
+    inject_tui = _InjectTuiRecorder()
+
+    await bridge_interaction(
+        _CASCADE,
+        pending_5,
+        port=52548,
+        get_steps=_steps_returner([step_6_same_spec]),
+        request_elicitation=_request,
+        deliver=deliver,
+        inject_tui=inject_tui,
+    )
+
+    assert len(elicit_calls) == 2
+    assert elicit_calls[0][0] != elicit_calls[1][0]
+    # Only the human card verdict for step 6 was delivered — never step 5's reviewer verdict.
+    assert len(deliver.calls) == 1
+    assert deliver.calls[0]["step_index"] == 6
+    assert deliver.calls[0]["payload"] == {"permission": {"allow": False}}
+
+
+@pytest.mark.asyncio
+async def test_bridge_reviewer_rpc_timeout_race_resurfaces_without_step_id() -> None:
+    """If step 5 times out right as the reviewer verdict hits RPC, step 6 surfaces as a card."""
+    from omnigent.server.routes._antigravity_elicitation import (
+        extract_echoed_waiting_step_id,
+        requires_manual_card,
+        reviewer_elicitation_result,
+    )
+
+    pending_5 = _pending_permission(step_index=5, command="rm -rf /")
+    step_5 = _permission_step(step_index=5, command="rm -rf /")
+    step_6 = _permission_step(step_index=6, command="rm -rf /")
+    snapshots = [[step_5], [step_6], [step_6], [step_6]]
+    snap_idx = {"n": 0}
+
+    async def _get_steps() -> list[dict[str, object]]:
+        idx = min(snap_idx["n"], len(snapshots) - 1)
+        snap_idx["n"] += 1
+        return snapshots[idx]
+
+    elicit_calls: list[tuple[str, ElicitationRequestParams]] = []
+
+    async def _request(eid: str, params: ElicitationRequestParams) -> ElicitationResult | None:
+        elicit_calls.append((eid, params))
+        if len(elicit_calls) == 1:
+            assert extract_echoed_waiting_step_id(params) == f"{_TRAJ}:5"
+            return reviewer_elicitation_result("accept", step_id=f"{_TRAJ}:5")
+        assert extract_echoed_waiting_step_id(params) is None
+        assert requires_manual_card(params) is True
+        return ElicitationResult(action="decline")
+
+    deliver = _DeliverRecorder(
+        errors=[AntigravityRpcError("input not registered for step 5"), None]
+    )
+    inject_tui = _InjectTuiRecorder()
+
+    await bridge_interaction(
+        _CASCADE,
+        pending_5,
+        port=52548,
+        get_steps=_get_steps,
+        request_elicitation=_request,
+        deliver=deliver,
+        inject_tui=inject_tui,
+    )
+
+    assert len(elicit_calls) == 2
+    assert len(deliver.calls) == 2
+    assert deliver.calls[0]["step_index"] == 5
+    assert deliver.calls[0]["payload"] == {"permission": {"allow": True}}
+    assert deliver.calls[1]["step_index"] == 6
+    assert deliver.calls[1]["payload"] == {"permission": {"allow": False}}
+
+
+@pytest.mark.asyncio
+async def test_bridge_refuses_reviewer_verdict_with_mismatched_target_step_id(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A reviewer verdict bound to a different step id is never delivered or logged verbatim."""
+    from omnigent.server.routes._antigravity_elicitation import reviewer_elicitation_result
+
+    pending_5 = _pending_permission(step_index=5, command="rm -rf /")
+    step_5 = _permission_step(step_index=5, command="rm -rf /")
+    rejected_secret = "sensitive-untrusted-step-marker-999"
+    request, _ = _elicitation_returner(
+        reviewer_elicitation_result("accept", step_id=rejected_secret)
+    )
+    deliver = _DeliverRecorder()
+    inject_tui = _InjectTuiRecorder()
+
+    with caplog.at_level("WARNING"):
+        await bridge_interaction(
+            _CASCADE,
+            pending_5,
+            port=52548,
+            get_steps=_steps_returner([step_5]),
+            request_elicitation=request,
+            deliver=deliver,
+            inject_tui=inject_tui,
+        )
+
+    assert deliver.calls == []
+    assert inject_tui.calls == []
+    assert rejected_secret not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_bridge_reviewer_verdict_never_triggers_persistent_tui_branch() -> None:
+    """Even if a reviewer verdict somehow carried persist meta, it stays one-time RPC only."""
+    pending_5 = _pending_permission(step_index=5, command="rm -rf /", persist_pattern="rm")
+    step_5 = _permission_step(step_index=5, command="rm -rf /", persist_pattern="rm")
+    spoofed = ElicitationResult.model_validate(
+        {
+            "action": "accept",
+            "_meta": {
+                "source": "auto_reviewer",
+                "target_step_id": f"{_TRAJ}:5",
+                "persist": "always",
+            },
+        }
+    )
+    request, _ = _elicitation_returner(spoofed)
+    deliver = _DeliverRecorder()
+    inject_tui = _InjectTuiRecorder()
+
+    await bridge_interaction(
+        _CASCADE,
+        pending_5,
+        port=52548,
+        get_steps=_steps_returner([step_5]),
+        request_elicitation=request,
+        deliver=deliver,
+        inject_tui=inject_tui,
+    )
+
+    # Delivered via RPC (allow_once), NOT persistent TUI-only branch.
+    assert len(deliver.calls) == 1
+    assert deliver.calls[0]["payload"] == {"permission": {"allow": True}}

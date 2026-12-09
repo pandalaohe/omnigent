@@ -64,7 +64,9 @@ import {
 } from "./taskBoardSessionData";
 import type { SourceCache } from "./taskBoardSnapshotData";
 import { formatDate, formatNumber, t } from "./taskBoardText";
+import { boardDuration } from "./taskBoardPresentation";
 import { interfaceText } from "@/lib/interfaceText";
+import { TaskScheduleList } from "./TaskScheduleList";
 
 const sessionPaneUnit = 136;
 const minRootHeight = 60;
@@ -102,13 +104,7 @@ const clock = (value: string) =>
   formatDate(Date.parse(value), { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 function duration(seconds?: number) {
   if (seconds == null || !Number.isFinite(seconds)) return t("sessions.unknown");
-  const minutes = Math.max(1, Math.round(seconds / 60)),
-    hours = Math.floor(seconds / 3600);
-  return hours < 1
-    ? `${minutes}m`
-    : hours < 24
-      ? `${hours}h${Math.round((seconds % 3600) / 60) ? ` ${Math.round((seconds % 3600) / 60)}m` : ""}`
-      : `${Math.floor(hours / 24)}d ${hours % 24}h`;
+  return boardDuration(seconds);
 }
 function SessionCost({ session }: { session: DisplaySession }) {
   const cost = session.cost;
@@ -487,16 +483,19 @@ export function TaskBoardSessionDetail({
   if (!row) return <p>{t("sidePanel.missing")}</p>;
   if (row.task) {
     return (
-      <TaskBoardDetail
-        inSidePanel
-        task={row.task}
-        selectedSessionId={sessionId}
-        tasks={tasks}
-        sessions={hydrated}
-        sourceCache={sourceCaches?.[row.task["omnigent.ai:source"]]}
-        onSelect={(task) => sidePanel.open(taskIdentity(task))}
-        onClose={sidePanel.close}
-      />
+      <>
+        <TaskBoardDetail
+          inSidePanel
+          task={row.task}
+          selectedSessionId={sessionId}
+          tasks={tasks}
+          sessions={hydrated}
+          sourceCache={sourceCaches?.[row.task["omnigent.ai:source"]]}
+          onSelect={(task) => sidePanel.open(taskIdentity(task))}
+          onClose={sidePanel.close}
+        />
+        <TaskScheduleList sessionId={sessionId} />
+      </>
     );
   }
   return (
@@ -513,6 +512,7 @@ export function TaskBoardSessionDetail({
           {t("sessions.open", { title: row.session.label })}
         </Link>
       )}
+      <TaskScheduleList sessionId={sessionId} />
     </section>
   );
 }

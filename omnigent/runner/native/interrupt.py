@@ -419,6 +419,26 @@ class NativeInterruptRunner:
         # send that reused the same child session.
         self._pending_interrupts: dict[str, str | None] = {}
         self._pending_interrupt_timers: dict[str, asyncio.TimerHandle] = {}
+        # Sessions whose latest Codex interrupt stopped MCP startup and then left
+        # the rest to the runner (see :meth:`take_codex_startup_stop`).
+        self._codex_startup_stops: set[str] = set()
+
+    def take_codex_startup_stop(self, conv_id: str) -> bool:
+        """
+        Report, once, whether the latest Codex interrupt stopped the session's MCP startup.
+
+        :meth:`interrupt` returns ``None`` for Codex both when there was nothing to
+        stop and when only MCP startup was stopped, so the runner may still cancel
+        a held message. A Stop that finds no runner turn uses this to answer that
+        it took effect rather than that the session was idle.
+
+        :param conv_id: Session the interrupt was for.
+        :returns: ``True`` when that interrupt cancelled pending MCP servers.
+        """
+        if conv_id not in self._codex_startup_stops:
+            return False
+        self._codex_startup_stops.discard(conv_id)
+        return True
 
     async def interrupt(
         self, harness_name: str | None, conv_id: str, *, prompt_pending: bool = False
@@ -954,11 +974,14 @@ class NativeInterruptRunner:
             read_mcp_startup,
         )
 
+        self._codex_startup_stops.discard(conv_id)
         state, bridge_dir = await self._codex_bridge_state_for_session(conv_id, action="interrupt")
         if state is None:
             # A message held for Codex to start lives in the runner's turn, not in Codex.
             return None
         pending_mcp = cancel_pending_mcp_startup(bridge_dir)
+        if pending_mcp:
+            self._codex_startup_stops.add(conv_id)
         active_child_turns = [
             (child_tid, info.get("turn_id"))
             for child_tid, info in read_active_child_turns(bridge_dir).items()

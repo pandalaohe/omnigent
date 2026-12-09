@@ -1408,19 +1408,6 @@ async def test_launch_runner_happy_path(
             title=title, runner_id="1" * 32, host_id=_HOST_ID, workspace="/opt/work/shared"
         )
 
-    from unittest.mock import AsyncMock
-
-    from omnigent.startup_protocol import StartupAttemptRef
-
-    startup = StartupAttemptRef(
-        startup_id="a" * 32,
-        attempt_id="b" * 32,
-        input_id=None,
-        runtime_id="context",
-        host_generation="connection",
-    )
-    registry.startup_admitter = AsyncMock(return_value=startup)
-
     async def _respond_to_launch() -> None:
         """Read the launch frame from the host's outbound queue and respond."""
         conn = registry.get(_HOST_ID)
@@ -1435,7 +1422,6 @@ async def test_launch_runner_happy_path(
                 continue
             frame = decode_host_frame(output["text"])
             if isinstance(frame, HostLaunchRunnerFrame):
-                assert frame.startup == startup and frame.startup_required
                 assert frame.retain_runner_ids == ["1" * 32]
                 result = encode_host_frame(
                     HostLaunchRunnerResultFrame(

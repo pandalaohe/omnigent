@@ -477,7 +477,8 @@ async def test_terminal_launch_with_bridge_inject_advertises_comment_tools(
     # sys_session_get_startup_observation_v1),
     # read-only agent tools (sys_agent_list / sys_agent_get /
     # sys_agent_download), policy tools (sys_add_policy /
-    # sys_policy_registry), timers, and user interaction — claude-native ignores the harness tool
+    # sys_policy_registry), timers, task-board tools (sys_task / sys_attention),
+    # and user interaction — claude-native ignores the harness tool
     # schemas, so this relay is the only surface that reaches Claude Code.
     # All are routed through the AP server's /mcp endpoint for policy
     # enforcement. The opt-in spawn writes (sys_session_send/close/create)
@@ -510,6 +511,10 @@ async def test_terminal_launch_with_bridge_inject_advertises_comment_tools(
         "sys_policy_registry",
         "sys_timer_set",
         "sys_timer_cancel",
+        "sys_schedule",
+        "sys_task",
+        "sys_attention",
+        "sys_digest",
         "open_in_panel",
         "ask_user_async",
     }

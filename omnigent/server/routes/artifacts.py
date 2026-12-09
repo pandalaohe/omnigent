@@ -763,8 +763,10 @@ class VisitorCommentRequest(BaseModel):
                 parsed = parse_element_anchor(self.anchor_content)
                 if parsed is None:
                     raise ValueError("invalid element anchor")
-                # Only the server can assign a stored-file reference.
+                # Only the server can assign a stored-file reference, and a
+                # visitor page is HTML: it never claims an image or PDF surface.
                 parsed["screenshot"] = None
+                parsed.pop("surface", None)
                 self.anchor_content = ELEMENT_ANCHOR_PREFIX + json.dumps(
                     parsed, ensure_ascii=False, separators=(",", ":")
                 )

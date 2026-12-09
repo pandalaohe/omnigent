@@ -264,6 +264,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _MODEL_OPTIONS_ENDPOINT_BY_WRAPPER,
     _MODEL_TOKEN_KEYS,
     _PI_NATIVE_WRAPPER_LABEL_VALUE,
+    _RETIRED_SERVER_OWNED_EVENT_KEYS,
     _RUNNER_FORWARD_TIMEOUT,
     _RUNNER_RELAY_READY_TIMEOUT_S,
     _RUNNER_SESSION_INIT_TIMEOUT_S,
@@ -283,6 +284,8 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _llm_response_denied_turns,
     _logger,
     _managed_launch_tasks,
+    _mcp_policy_refusals,
+    _McpPolicyApproval,
     _MirroredToolCall,
     _model_catalog_scope,
     _model_options_cache,
@@ -438,6 +441,7 @@ from omnigent.server.routes._sessions.helpers import (
     _reject_server_reserved_label_seed,
     _relay_persist,
     _relay_persist_error_once,
+    _remember_policy_ask_grant,
     _remove_session_worktree_best_effort,
     _repl_terminal_ui_labels,
     _require_declared_subagent,
@@ -533,12 +537,6 @@ from omnigent.server.subagent_activity import (
     record_claude_subagent_return,
     record_subagent_activity,
 )
-from omnigent.server.subagent_retry_admission import (
-    active_final_dispatch,
-    active_retry_dispatch,
-    claim_retry_forward,
-    native_retry_marker,
-)
 from omnigent.server.user_preferences_store import read_worktree_path_template
 from omnigent.session_default_modes import (
     SPEED_TIER_LABEL_KEY,
@@ -554,7 +552,6 @@ from omnigent.spec.types import (
     Phase,
     PolicyAction,
 )
-from omnigent.startup_protocol import StartupAttemptRef
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
@@ -628,7 +625,9 @@ def _harness_elicitation_request_fingerprint(params: ElicitationRequestParams) -
         ``"9f86d081..."``.
     """
     canonical = json.dumps(
-        params.model_dump(mode="json", exclude={"triage", "approval_owner_reason"}),
+        params.model_dump(
+            mode="json", exclude={"triage", "approval_owner_reason", "reviewer_reason"}
+        ),
         sort_keys=True,
         separators=(",", ":"),
     )
@@ -997,7 +996,7 @@ def _parse_steer_refused_response(resp: httpx.Response) -> SteerRefusedError | N
 
 
 def _extract_delivery_outcome(resp: httpx.Response) -> str | None:
-    """Extract optional ``delivery_outcome`` from a 2xx runner response."""
+    """Read the delivery result, including queue replies from older runners."""
     try:
         payload = resp.json()
     except ValueError:
@@ -1005,7 +1004,11 @@ def _extract_delivery_outcome(resp: httpx.Response) -> str | None:
     if not isinstance(payload, dict):
         return None
     outcome = payload.get("delivery_outcome")
-    return outcome if isinstance(outcome, str) and outcome else None
+    if isinstance(outcome, str) and outcome:
+        return outcome
+    if payload.get("status") == "queued":
+        return "queued"
+    return None
 
 
 def _has_blocking_pending_elicitation(conv: Conversation, session_id: str) -> bool:
@@ -1239,6 +1242,7 @@ async def _publish_and_wait_for_harness_elicitation(
         stopped the turn; ``None`` on terminal-side resolution, native
         timeout, or disconnect.
     """
+    wait_started = time.monotonic()
     if elicitation_id is None:
         elicitation_id = f"elicit_{secrets.token_hex(16)}"
     from omnigent.server.host_restart_approval import restart_card_fields
@@ -1387,6 +1391,8 @@ async def _publish_and_wait_for_harness_elicitation(
                 # ancestor publish above awaited, so the remaining budget is
                 # measured here — a slow publish must not extend the wait.
                 wait_timeout_s = max(0.0, timeout_snapshot.deadline - time.time())
+            else:
+                wait_timeout_s = max(0.0, timeout_s - (time.monotonic() - wait_started))
             waiters: set[asyncio.Future[Any]] = {future, *race_tasks}
             done, _pending = await asyncio.wait(
                 waiters,
@@ -3698,7 +3704,6 @@ def _build_session_response(
 
     return SessionResponse(
         id=conv.id,
-        session_prompt=conv.session_prompt,
         agent_id=conv.agent_id,
         agent_template_id=(
             getattr(agent_store, "get_template_ids", lambda _ids: {})([conv.agent_id]).get(
@@ -4821,8 +4826,18 @@ async def _persist_external_session_usage(
             f"{last_cache_read},{last_cache_creation},{last_cache_observed_at}"
         )
     if raw_tokens is not None and auto_rotation_app_state is not None:
+        from omnigent.server.attention.star import maybe_enqueue_star_list_for_app
         from omnigent.server.auto_rotation import record_auto_rotation_usage
 
+        on_compaction = (
+            (
+                lambda target_conv: maybe_enqueue_star_list_for_app(
+                    auto_rotation_app_state, target_conv
+                )
+            )
+            if getattr(auto_rotation_app_state, "attention_hub", None) is not None
+            else None
+        )
         context_payload, rotation_status = await asyncio.to_thread(
             record_auto_rotation_usage,
             session_id,
@@ -4832,6 +4847,7 @@ async def _persist_external_session_usage(
             getattr(auto_rotation_app_state, "user_preferences_store", None),
             conv,
             label_updates=label_updates,
+            on_compaction=on_compaction,
         )
         notices = getattr(auto_rotation_app_state, "auto_rotation_notices", None)
         if rotation_status is not None and rotation_status.due and notices is not None:
@@ -5564,7 +5580,39 @@ async def _resolve_elicitation_locked(
     if isinstance(elicitation_id, str) and await _resolve_native_delivery(
         session_id, elicitation_id, data, conversation_store
     ):
+        from omnigent.server.permission_reviewer import get_default_breaker
+
+        get_default_breaker().card_answered(session_id)
         return "won"
+    pending_policy = _pending_policy_ask_writes.get(elicitation_id) or _mcp_policy_refusals.get(
+        elicitation_id
+    )
+    if pending_policy is not None and pending_policy.mcp_approval is not None:
+        approval = pending_policy.mcp_approval
+        identity = pending_policy.mcp_call_identity
+        if (
+            identity is None
+            or identity[0] != session_id
+            or pending_entry is None
+            or approval.verdict is not None
+        ):
+            return "already_resolved"
+        try:
+            verdict = ElicitationResult.model_validate(data)
+        except ValidationError as exc:
+            raise OmnigentError(
+                "Invalid MCP approval verdict", code=ErrorCode.INVALID_INPUT
+            ) from exc
+        if verdict.action == "accept":
+            _remember_policy_ask_grant(session_id, elicitation_id, pending_policy)
+        approval.verdict = verdict
+        if verdict.action != "accept":
+            _mcp_policy_refusals[elicitation_id] = replace(
+                pending_policy, state_updates=None, set_labels=None, transformed_arguments=None
+            )
+            _pending_policy_ask_writes.pop(elicitation_id)
+        if approval.legacy_pi_wait is not None:
+            approval.legacy_pi_wait[1].set()
     if conversation_store is not None and pending_entry is not None:
         params = pending_entry.get("params")
         try:
@@ -5697,6 +5745,9 @@ async def _resolve_elicitation_locked(
     # resolve when the canonical approval event reaches the runner.
     if not skip_runner_forward:
         await _forward_approval_to_runner(session_id, data, runner_router)
+    from omnigent.server.permission_reviewer import get_default_breaker
+
+    get_default_breaker().card_answered(session_id)
     return "won"
 
 
@@ -6320,47 +6371,6 @@ async def _persist_external_conversation_item_unlocked(
         if item.idempotency_key is not None
         else None
     )
-    saved_marker = (
-        existing.data.auto_retry
-        if existing is not None and isinstance(existing.data, MessageData)
-        else None
-    )
-    correlated_retry = body.data.get("input_id") is not None
-    if saved_marker is not None or correlated_retry:
-        if not (
-            isinstance(item.data, MessageData)
-            and item.data.role == "user"
-            and not item.data.is_meta
-            and item.idempotency_key is not None
-            and _message_text(item.data.content) == "retry"
-        ):
-            raise OmnigentError("Invalid native retry echo", code=ErrorCode.INVALID_INPUT)
-        marker = saved_marker
-        if correlated_retry:
-            if existing is not None and (
-                saved_marker is None or saved_marker.input_id != body.data["input_id"]
-            ):
-                raise OmnigentError("Native source input changed", code=ErrorCode.CONFLICT)
-            marker = await asyncio.to_thread(
-                native_retry_marker,
-                conversation_store,
-                session_id,
-                body.data["input_id"],
-                body.data.get("input_turn_id"),
-                body.data["source_id"].strip(),
-                body.data.get("item_data", {}).get("auto_retry"),
-            )
-            if existing is not None and saved_marker != marker:
-                raise OmnigentError("Native source input changed", code=ErrorCode.CONFLICT)
-        assert marker is not None
-        supplied_marker = body.data.get("item_data", {}).get("auto_retry")
-        if supplied_marker is not None and supplied_marker != marker.model_dump(mode="json"):
-            raise OmnigentError("Native retry marker changed", code=ErrorCode.INVALID_INPUT)
-        item = item.model_copy(
-            update={"data": item.data.model_copy(update={"auto_retry": marker})}
-        )
-        if existing is not None and not existing.matches_native_replay(item, exact_source=True):
-            raise OmnigentError("Native source data changed", code=ErrorCode.CONFLICT)
     if "recovery_after" in body.data:
         after = body.data["recovery_after"]
         historical = item.model_copy(update={"native_recovery": True, "recovery_after": after})
@@ -6445,27 +6455,14 @@ async def _persist_external_conversation_item_unlocked(
         # to the oldest entry, except for Kiro, whose prompt text is exact.
         text = _message_text(item.data.content) or ""
         agent_message_candidate = body.data.get("agent_message_candidate") is True
-        if item.data.auto_retry is not None:
-            pending_id = pending_inputs.pending_id_for_stable_id(
-                session_id, item.data.auto_retry.input_id
-            )
-            matched = pending_inputs.MatchedDrain(
-                matched=pending_inputs.resolve(session_id, pending_id, hold=True)
-                if pending_id is not None
-                else None,
-                skipped=[],
-                match_method="input_id",
-            )
-        else:
-            native_agent = _native_coding_agent_for_session(conv)
-            matched = pending_inputs.resolve_matching_text(
-                session_id,
-                text,
-                hold=True,
-                claude_commands=native_agent is not None
-                and native_agent.harness == "claude-native",
-                expired_receipts=expired_receipts,
-            )
+        native_agent = _native_coding_agent_for_session(conv)
+        matched = pending_inputs.resolve_matching_text(
+            session_id,
+            text,
+            hold=True,
+            claude_commands=native_agent is not None and native_agent.harness == "claude-native",
+            expired_receipts=expired_receipts,
+        )
         drained = matched.matched
         match_method = matched.match_method
         original_held = [*matched.skipped, *matched.uncertain]
@@ -6497,7 +6494,6 @@ async def _persist_external_conversation_item_unlocked(
                 drained is None
                 and match_method
                 not in ("attachment_attempt", "unattributed_claim", "expired_receipt")
-                and item.data.auto_retry is None
                 and not agent_message_candidate
                 and not _is_kiro_native_session(conv)
             ):
@@ -6544,6 +6540,7 @@ async def _persist_external_conversation_item_unlocked(
             clean_exact_match = match_method in (
                 "normalized_text",
                 "attachment_normalized_text",
+                "injected_prefix_text",
             ) and not (drained.uncertain or drained.interrupted)
             delivery_confirmed = match_method in ("input_id", "attachment_attempt") or (
                 match_method != "fifo_fallback"
@@ -6554,7 +6551,10 @@ async def _persist_external_conversation_item_unlocked(
                     or prior_unconfirmed
                 )
             )
-            if match_method == "injected_prefix_text":
+            if match_method == "injected_prefix_text" or (
+                drained.injected_prefix
+                and pending_inputs.matches_injected_prefix_text(drained.injected_prefix, text)
+            ):
                 item = item.model_copy(
                     update={"data": item.data.model_copy(update={"content": drained.content})}
                 )
@@ -7023,11 +7023,14 @@ def _input_only_failure_response_id(event: Mapping[str, Any]) -> str | None:
 
     :param event: Runner SSE event.
     :returns: The failure's own response id, e.g. ``"resp_<32 hex>"``, or
-        ``None`` when the event is not an input-only undelivered failure.
+        ``None`` when the event is not an input-only delivery failure.
     """
     if event.get("type") != "response.failed" or event.get("input_only") is not True:
         return None
-    if not _failed_event_undelivered(event):
+    if (
+        not _failed_event_undelivered(event)
+        and _native_input_reason_code(event) != "native_input_delivery_uncertain"
+    ):
         return None
     raw_response = event.get("response")
     response_id = raw_response.get("id") if isinstance(raw_response, dict) else None
@@ -7085,19 +7088,33 @@ async def _settle_input_only_failure(
     input_stable_id = event.get("input_stable_id")
     pending_id = event.get("pending_id")
     delivery_attempt_id = event.get("delivery_attempt_id")
+    reason_code = _native_input_reason_code(event)
+    error_item = _error_item_from_sse(event, response_id=response_id)
+    uncertain = reason_code == "native_input_delivery_uncertain"
+    delivery_error = (
+        error_item.data
+        if uncertain and error_item is not None and isinstance(error_item.data, ErrorData)
+        else None
+    )
     async with _native_mirror_lock(session_id):
         await _settle_undelivered_native_input(
             conversation_store,
             session_id,
             response_id,
             input_stable_id if isinstance(input_stable_id, str) else None,
-            reason_code=_native_input_reason_code(event),
+            reason_code=reason_code,
             pending_id=pending_id if isinstance(pending_id, str) else None,
             delivery_attempt_id=(
                 delivery_attempt_id if isinstance(delivery_attempt_id, str) else None
             ),
             fallback_content=_undelivered_input_content(event),
+            uncertain=uncertain,
+            delivery_error=delivery_error,
         )
+        if uncertain:
+            # Only report uncertainty while its original input is still pending.
+            # A transcript mirror may already have confirmed it.
+            return
         if pending_inputs.was_retired_runtime_notice(
             session_id,
             pending_id=pending_id if isinstance(pending_id, str) else None,
@@ -7105,7 +7122,6 @@ async def _settle_input_only_failure(
             stable_id=input_stable_id if isinstance(input_stable_id, str) else None,
         ):
             return
-    error_item = _error_item_from_sse(event, response_id=response_id)
     if error_item is None or conversation_store is None:
         return
     # Keyed by the failure's own response, so a relay retry appends nothing twice
@@ -7533,19 +7549,14 @@ async def _settle_undelivered_native_input(
     if drained.dismissed:
         pending_inputs.release(session_id, drained)
         return True
-    # A restored automatic retry keeps its completed transcript row and retry marker.
-    restored_auto_retry = (
-        drained.auto_retry is not None and not uncertain and delivery_error is None
-    )
     item = NewConversationItem(
         type="message",
         response_id=response_id or generate_task_id(),
-        status="completed" if restored_auto_retry else "failed",
+        status="failed",
         data=MessageData(
             role="user",
             content=drained.content,
             user_authored=True,
-            auto_retry=None if uncertain else drained.auto_retry,
             origin=drained.origin,
         ),
         created_by=drained.created_by,
@@ -7902,7 +7913,6 @@ def _build_skipped_native_items(
                     role="user",
                     content=skipped.content,
                     user_authored=True,
-                    auto_retry=skipped.auto_retry,
                     origin=skipped.origin,
                 ),
                 created_by=skipped.created_by,
@@ -9276,12 +9286,9 @@ async def _bind_and_launch_managed_runner(
         runner_id: str | None = None
         runner_launch_acknowledged = False
         host_conn = host_registry.get(managed.host_id) if host_registry is not None else None
-        if held_runner_id is not None and (
-            host_conn is None
-            or (host_registry is not None and host_registry.startup_admitter is not None)
-        ):
-            # The host's recovery worker owns queued starts, even on this replica.
-            # It cannot advance a startup while the move's claim is still bound.
+        if held_runner_id is not None and host_conn is None:
+            # The host's replica starts the runner, and only once none is bound,
+            # so hand the session over without the move's claim on it.
             try:
                 await asyncio.to_thread(
                     conversation_store.clear_runner_id, session_id, expected_binding=conv
@@ -11212,10 +11219,6 @@ async def _persist_native_terminal_failure(
     :param failure_context: Normalized cause metadata from the runner's ensure response.
     :returns: Store-assigned id of the consumed user message item.
     """
-    if active_retry_dispatch() is not None or active_final_dispatch() is not None:
-        from omnigent.server.subagent_retry_admission import RetryDispatchRefused
-
-        raise RetryDispatchRefused("launch_refused")
     turn_id = generate_task_id()
     user_item = _build_new_item(body, turn_id, created_by=created_by)
     persisted_items = await asyncio.to_thread(
@@ -11469,8 +11472,6 @@ def _build_native_terminal_message_event(
     raw_delivery_mode = body.data.get("delivery_mode")
     if raw_delivery_mode in ("queue", "steer"):
         event["delivery_mode"] = raw_delivery_mode
-    if data.auto_retry is not None:
-        event["auto_retry"] = data.auto_retry.model_dump(mode="json")
     # The web's stable id for this message rides along so the runner can name
     # it on a turn that fails before the harness receives it; the relay then
     # settles exactly that queued entry (see _settle_undelivered_native_input).
@@ -11587,11 +11588,6 @@ async def _forward_native_terminal_message(
             event["pending_input_claim_required"] = True
         if body.data.get("_approval_notice") is True:
             event["_approval_notice"] = True
-    event.pop("startup_attempt", None)
-    event.pop("startup_required", None)
-    if startup_context is not None and startup_context.startup is not None:
-        event["startup_required"] = True
-        event["startup_attempt"] = startup_context.startup.model_dump()
     log_input_event(
         _logger,
         "native_input_forward_started",
@@ -11653,7 +11649,6 @@ async def _forward_native_terminal_message(
             from omnigent.harnesses.claude_native.bridge import MESSAGE_READINESS_TIMEOUT_S
 
             forward_timeout = max(forward_timeout, MESSAGE_READINESS_TIMEOUT_S)
-        await claim_retry_forward(session_id, event, deadline=forward_deadline)
         forward_timeout += 5.0
         if before_forward is not None:
             await before_forward()
@@ -11828,11 +11823,6 @@ async def _persist_session_event(
     :returns: The store-assigned item id.
     """
     import uuid
-
-    if active_retry_dispatch() is not None or active_final_dispatch() is not None:
-        from omnigent.server.subagent_retry_admission import RetryDispatchRefused
-
-        raise RetryDispatchRefused("not_forwarded")
 
     turn_id = f"turn_{uuid.uuid4().hex}"
     item = _build_new_item(body, turn_id)
@@ -12286,8 +12276,6 @@ async def _forward_event_to_runner(
     host_store: HostStore | None = None,
     agent_revision: str | None = None,
     startup_input_id: str | None = None,
-    startup_attempt: StartupAttemptRef | None = None,
-    startup_required: bool = False,
     usage_admission: dict[str, Any] | None = None,
     startup_context: StartupInputContext | None = None,
     before_forward: Callable[[], Awaitable[None]] | None = None,
@@ -12295,6 +12283,7 @@ async def _forward_event_to_runner(
     allow_terminals: bool | None = None,
     notice_input_delivery: Mapping[str, object] | None = None,
     resolved_question_content: list[dict[str, Any]] | None = None,
+    attention_hub: Any | None = None,
 ) -> str:
     """
     Persist a user event and forward it to the runner.
@@ -12340,12 +12329,9 @@ async def _forward_event_to_runner(
     item = item.model_copy(update={"replaces_pending_id": startup_input_id})
     sdk_peer = body.data.get("peer_delivery") is not None
     approval_notice = body.data.get("_approval_notice") is True
-    retry_guard = active_retry_dispatch()
-    final_input = active_final_dispatch()
     annotation_lookup = getattr(conversation_store, "annotation_receipt_for_item", None)
     annotation_pending = bool(
         startup_input_id is not None
-        and startup_attempt is None
         and annotation_lookup is not None
         and await asyncio.to_thread(annotation_lookup, session_id, startup_input_id) is not None
     )
@@ -12367,9 +12353,7 @@ async def _forward_event_to_runner(
             ):
                 raise HTTPException(409, "Annotation input owner changed")
             persisted_items = [canonical]
-        elif startup_attempt is not None or (
-            startup_context is not None and startup_context.recovery_id is not None
-        ):
+        elif startup_context is not None and startup_context.recovery_id is not None:
             canonical = (
                 await asyncio.to_thread(conversation_store.get_item, session_id, startup_input_id)
                 if startup_input_id is not None
@@ -12383,21 +12367,15 @@ async def _forward_event_to_runner(
             ):
                 raise HTTPException(409, "Startup input owner changed")
             persisted_items = [canonical]
-        elif sdk_peer or approval_notice or retry_guard is not None or final_input is not None:
+        elif sdk_peer or approval_notice:
             # Undelivered peer/approval-notice inputs stay out of conversation history so
             # SDK recovery never replays queued or retired notices.
             persisted_items = [
                 ConversationItem(
-                    id=retry_guard.input_id
-                    if retry_guard
-                    else (
-                        final_input.input_id
-                        if final_input
-                        else (
-                            str(body.data.get("stable_id") or item.stable_id or turn_id)
-                            if approval_notice
-                            else body.data["peer_delivery"]["attempt_id"]
-                        )
+                    id=(
+                        str(body.data.get("stable_id") or item.stable_id or turn_id)
+                        if approval_notice
+                        else body.data["peer_delivery"]["attempt_id"]
                     ),
                     type=item.type,
                     response_id=turn_id,
@@ -12434,9 +12412,7 @@ async def _forward_event_to_runner(
         if (
             persisted.response_id != PENDING_INPUT_RESPONSE_ID
             and not persisted.deduplicated
-            and not (
-                sdk_peer or approval_notice or retry_guard is not None or final_input is not None
-            )
+            and not (sdk_peer or approval_notice)
         ):
             await asyncio.to_thread(
                 session_live_state.observe_reply_transcript, session_id, persisted
@@ -12557,6 +12533,8 @@ async def _forward_event_to_runner(
             turn_id="recovery_turn_" + uuid.uuid4().hex,
         )
     runner_body.pop("input_generation", None)
+    for retired_key in _RETIRED_SERVER_OWNED_EVENT_KEYS:
+        runner_body.pop(retired_key, None)
     runner_body.pop("_input_admission_required", None)
     runner_body.pop("_runtime_notice", None)
     runner_body.pop("runtime_notice", None)
@@ -12590,12 +12568,6 @@ async def _forward_event_to_runner(
 
     if persisted_items is not None:
         await apply_input_identity(persisted_items[0].id)
-    runner_body.pop("startup_attempt", None)
-    runner_body.pop("startup_required", None)
-    if startup_required or startup_attempt is not None:
-        runner_body["startup_required"] = True
-    if startup_attempt is not None:
-        runner_body["startup_attempt"] = startup_attempt.model_dump(mode="json")
     if runner_body["type"] == "message" and runner_body.get("role") == "user":
         archive_states = await runner_archive_states_for_conversation(
             conv,
@@ -12971,6 +12943,8 @@ async def _forward_event_to_runner(
     # The runner's sessions-native POST returns 202 immediately
     # and starts the turn as a background task. No streaming
     # response to drain — events flow through GET /stream.
+    from omnigent.server.attention import ride_along as attention_ride_along
+
     taken_notes = (
         shell_notes.take(session_id)
         if shell_notes.SHELL_NOTE_HARNESSES
@@ -12980,8 +12954,32 @@ async def _forward_event_to_runner(
     )
     if taken_notes is not None:
         runner_body["content"] = shell_notes.prepend(runner_body["content"], taken_notes.prefix)
+    resolved_attention_hub = _resolve_attention_hub(conversation_store, attention_hub)
+    ride_along_should_claim = (
+        resolved_attention_hub is not None
+        and not sdk_peer
+        and not approval_notice
+        and isinstance(runner_body.get("content"), list)
+        and attention_ride_along.eligible(
+            body.type, body.data, conv.labels, workflow_run_id=body.workflow_run_id
+        )
+    )
+    ride_along_claim_task: asyncio.Task[Any] | None = None
+    claimed_ride_along: Any | None = None
     shell_forwarded = False
+    ride_along_forwarded = False
     try:
+        if ride_along_should_claim:
+            ride_along_claim_task = asyncio.create_task(
+                asyncio.to_thread(
+                    attention_ride_along.claim_for_session, resolved_attention_hub, session_id
+                )
+            )
+            claimed_ride_along = await asyncio.shield(ride_along_claim_task)
+            if claimed_ride_along is not None:
+                runner_body["content"] = attention_ride_along.append_block(
+                    runner_body["content"], claimed_ride_along.block
+                )
         if startup_context is not None:
             startup_context.forward_started = True
         if runner_body.get("input_admission_required") is True:
@@ -12993,7 +12991,6 @@ async def _forward_event_to_runner(
         forward_deadline = runner_body.get(
             "input_admission_deadline"
         ) or _input_admission_deadline(body.data)
-        await claim_retry_forward(session_id, runner_body, deadline=forward_deadline)
         _forward_resp = await runner_client.post(
             f"/v1/sessions/{session_id}/workflow-control"
             if body.workflow_run_id is not None
@@ -13021,18 +13018,10 @@ async def _forward_event_to_runner(
             from omnigent.server.subtree_cancel import is_runner_subtree_cancelled_response
 
             if is_runner_subtree_cancelled_response(_forward_resp):
-                if retry_guard is not None:
-                    from omnigent.server.subagent_retry_admission import RetryDispatchRefused
-
-                    raise RetryDispatchRefused("subtree_cancelled")
                 raise _RunnerSubtreeCancelled(persisted_items[0].id if persisted_items else None)
-            if retry_guard is not None:
-                from omnigent.server.subagent_retry_admission import RetryDispatchRefused
-
-                raise RetryDispatchRefused("runner_refused")
             if startup_context is not None:
                 startup_context.forward_rejected = True
-            if sdk_peer or startup_attempt is not None:
+            if sdk_peer:
                 raise HTTPException(status_code=502, detail="SDK peer forward has no receipt")
             if strict_steer and persisted_items is None:
                 _reject_detail = _runner_reject_detail(_forward_resp)
@@ -13093,6 +13082,7 @@ async def _forward_event_to_runner(
                 "Runner did not positively confirm mid-turn steering.",
                 status_code=502,
             )
+        ride_along_forwarded = True
         if delivery_outcome_out is not None and _outcome is not None:
             delivery_outcome_out.append(_outcome)
         if strict_steer and persisted_items is None:
@@ -13114,9 +13104,6 @@ async def _forward_event_to_runner(
         if (
             not sdk_peer
             and not approval_notice
-            and retry_guard is None
-            and final_input is None
-            and startup_attempt is None
             and not (startup_context is not None and startup_context.recovery_id is not None)
         ):
             _publish_input_consumed(session_id, persisted_items[0])
@@ -13222,7 +13209,6 @@ async def _forward_event_to_runner(
         if (
             sdk_peer
             or approval_notice
-            or startup_attempt is not None
             or (startup_context is not None and startup_context.recovery_id is not None)
         ):
             raise HTTPException(status_code=502, detail="SDK peer forward has no receipt") from exc
@@ -13255,6 +13241,12 @@ async def _forward_event_to_runner(
             shell_notes.restore(session_id, taken_notes)
         elif taken_notes is not None:
             shell_notes.release(session_id, taken_notes)
+        await _finalize_ride_along_safe(
+            resolved_attention_hub,
+            ride_along_claim_task,
+            claimed_ride_along,
+            forwarded=ride_along_forwarded,
+        )
 
     if shell_forwarded:
         _schedule_sdk_launched_model_record(
@@ -13684,6 +13676,8 @@ async def _dispatch_session_event_to_runner_impl(
     before_forward: Callable[[], Awaitable[None]] | None = None,
     allow_terminals: bool | None = None,
     resolved_question_content: list[dict[str, Any]] | None = None,
+    attention_hub: Any | None = None,
+    input_timing: Callable[[str], None] | None = None,
 ) -> _SessionEventDispatchResult:
     """
     Forward an item-event to the runner with harness-aware dispatch.
@@ -13806,6 +13800,8 @@ async def _dispatch_session_event_to_runner_impl(
                 and (connection := host_registry.get(conv.host_id)) is not None
             ):
                 owner = connection.owner
+            if input_timing is not None:
+                input_timing("usage_admission_started")
             usage_id = await asyncio.to_thread(
                 admit_turn,
                 storage_location,
@@ -13814,6 +13810,8 @@ async def _dispatch_session_event_to_runner_impl(
                 resolve_harness=_resolve_session_harness,
                 owner_id=owner,
             )
+            if input_timing is not None:
+                input_timing("usage_admission_finished")
             from omnigent.usage_export.cutover import UsageCutoverStore
 
             if usage_id is not None:
@@ -14017,9 +14015,6 @@ async def _dispatch_session_event_to_runner_impl(
                     notice_item=body.data.get("runtime_notice") is True,
                     background_titles_enabled=background_titles_enabled,
                     admission_id=usage_admission["admission_id"] if usage_admission else None,
-                    auto_retry=(
-                        guard.metadata if (guard := active_retry_dispatch()) is not None else None
-                    ),
                     peer_message_id=(
                         peer_message_id
                         if isinstance(peer_message_id := body.data.get("peer_message_id"), str)
@@ -14158,8 +14153,16 @@ async def _dispatch_session_event_to_runner_impl(
         # dropping the first message). model_override alone is applied only
         # at spawn, so the in-band switch is what makes routing take on an
         # already-running pane.
+        from omnigent.server.attention import ride_along as attention_ride_along
+
+        resolved_attention_hub = _resolve_attention_hub(conversation_store, attention_hub)
+        pane_harness = (
+            await _native_pane_harness(conv)
+            if shell_notes.SHELL_NOTE_HARNESSES or resolved_attention_hub is not None
+            else None
+        )
         note_enabled = bool(shell_notes.SHELL_NOTE_HARNESSES) and (
-            await _native_pane_harness(conv) in shell_notes.SHELL_NOTE_HARNESSES
+            pane_harness in shell_notes.SHELL_NOTE_HARNESSES
         )
         taken_notes = (
             shell_notes.take(session_id)
@@ -14168,38 +14171,75 @@ async def _dispatch_session_event_to_runner_impl(
             and shell_notes.eligible(body.type, body.data, conv.labels)
             else None
         )
+        ride_along_enabled = (
+            resolved_attention_hub is not None
+            and pane_harness in attention_ride_along.RIDE_ALONG_NATIVE_HARNESSES
+        )
+        ride_along_should_claim = (
+            queues_message
+            and ride_along_enabled
+            and attention_ride_along.eligible(
+                body.type, body.data, conv.labels, workflow_run_id=body.workflow_run_id
+            )
+        )
+        ride_along_claim_task: asyncio.Task[Any] | None = None
+        claimed_ride_along: Any | None = None
+        combined_prefix = ""
         forwarded = False
+        keep_pending_input = False
+        ride_along_forwarded = False
+        native_forward_started = False
         native_receipt_pending = False
         try:
             # Native initialization or model routing may outlast the run shown by the UI.
             await require_current_workflow_run(
                 conversation_store, session_id, body.workflow_run_id
             )
-            if taken_notes is not None and (
-                pending_id is None
-                or not pending_inputs.set_injected_prefix(
-                    session_id, pending_id, taken_notes.prefix
+            if ride_along_should_claim:
+                ride_along_claim_task = asyncio.create_task(
+                    asyncio.to_thread(
+                        attention_ride_along.claim_for_session, resolved_attention_hub, session_id
+                    )
                 )
+                claimed_ride_along = await asyncio.shield(ride_along_claim_task)
+            combined_prefix = (taken_notes.prefix if taken_notes is not None else "") + (
+                claimed_ride_along.prefix if claimed_ride_along is not None else ""
+            )
+            if combined_prefix and (
+                pending_id is None
+                or not pending_inputs.set_injected_prefix(session_id, pending_id, combined_prefix)
             ):
-                shell_notes.restore(session_id, taken_notes)
-                taken_notes = None
+                if taken_notes is not None:
+                    shell_notes.restore(session_id, taken_notes)
+                    taken_notes = None
+                if claimed_ride_along is not None:
+                    await _finalize_ride_along_safe(
+                        resolved_attention_hub,
+                        None,
+                        claimed_ride_along,
+                        forwarded=False,
+                    )
+                    claimed_ride_along = None
+                    ride_along_claim_task = None
+                combined_prefix = ""
             forward_body = body
-            if taken_notes is not None:
+            if combined_prefix:
                 assert isinstance(content, list)
                 forward_body = body.model_copy(
                     update={
                         "data": {
                             **body.data,
-                            "content": shell_notes.prepend(content, taken_notes.prefix),
+                            "content": shell_notes.prepend(content, combined_prefix),
                         }
                     }
                 )
                 if resolved_question_content is not None:
                     resolved_options["resolved_question_content"] = shell_notes.prepend(
-                        resolved_question_content, taken_notes.prefix
+                        resolved_question_content, combined_prefix
                     )
             if pending_id is not None:
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_requested")
+            native_forward_started = True
             native_delivery_outcomes: list[str] = []
             supports_claim = await _forward_native_terminal_message(
                 runner_client,
@@ -14223,6 +14263,8 @@ async def _dispatch_session_event_to_runner_impl(
                 **resolved_options,
             )
             forwarded = True
+            keep_pending_input = True
+            ride_along_forwarded = True
             if pending_id is not None:
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_accepted")
                 if (claude_native and supports_claim) or body.data.get("_runtime_notice") is True:
@@ -14252,18 +14294,33 @@ async def _dispatch_session_event_to_runner_impl(
             lost_confirmation = isinstance(exc, _NativeForwardReplyLost) and (
                 body.data.get("confirm_delivery") is True and claude_native
             )
-            # The runner's claim proves receipt even if its forward reply was lost.
+            # Only positive forwarding evidence spends the ride-along lease; ambiguous
+            # delivery / lost-reply with an injected prefix keeps pending_inputs metadata
+            # enrolled so late mirror echoes still restore the original bubble cleanly.
+            confirmed_delivery = claimed or buffered_notice or isinstance(exc, _NativePeerBuffered)
+            lost_prefix_reply = (
+                pending_id is not None
+                and bool(combined_prefix)
+                and (
+                    isinstance(exc, _NativeForwardReplyLost)
+                    or (isinstance(exc, asyncio.CancelledError) and native_forward_started)
+                )
+            )
             forwarded = (
                 forwarded
-                or claimed
-                or buffered_notice
+                or confirmed_delivery
                 or lost_confirmation
-                or isinstance(exc, (_NativeDeliveryUncertain, _NativePeerBuffered))
+                or isinstance(exc, _NativeDeliveryUncertain)
             )
+            keep_pending_input = keep_pending_input or forwarded or lost_prefix_reply
+            ride_along_forwarded = ride_along_forwarded or confirmed_delivery
             if (
                 pending_id is not None
-                and forwarded
-                and isinstance(exc, (_NativeForwardReplyLost, _NativeDeliveryUncertain))
+                and keep_pending_input
+                and (
+                    isinstance(exc, (_NativeForwardReplyLost, _NativeDeliveryUncertain))
+                    or (isinstance(exc, asyncio.CancelledError) and native_forward_started)
+                )
             ):
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_ambiguous")
                 _enroll_ambiguous_input_for_reconcile(session_id, pending_id)
@@ -14283,7 +14340,7 @@ async def _dispatch_session_event_to_runner_impl(
                 raise
         finally:
             if pending_id is not None:
-                if not forwarded:
+                if not keep_pending_input:
                     pending_inputs.resolve(session_id, pending_id)
                 elif pending_inputs.runner_lease_remaining(session_id, pending_id) is not None:
                     watcher = asyncio.create_task(
@@ -14295,6 +14352,12 @@ async def _dispatch_session_event_to_runner_impl(
                 shell_notes.restore(session_id, taken_notes)
             elif taken_notes is not None:
                 shell_notes.release(session_id, taken_notes)
+            await _finalize_ride_along_safe(
+                resolved_attention_hub,
+                ride_along_claim_task,
+                claimed_ride_along,
+                forwarded=ride_along_forwarded,
+            )
         # Emit the routing chip AFTER forwarding the message to the
         # terminal so the live SSE stream delivers the user bubble
         # (echoed back by the CLI) before the chip.
@@ -14406,15 +14469,13 @@ async def _dispatch_session_event_to_runner_impl(
                 host_store=host_store,
                 agent_revision=agent_revision,
                 startup_input_id=startup_input.input_id if startup_input is not None else None,
-                startup_attempt=startup_input.startup if startup_input is not None else None,
-                startup_required=host_registry is not None
-                and host_registry.startup_admitter is not None,
                 usage_admission=usage_admission,
                 startup_context=startup_input,
                 before_forward=before_forward,
                 delivery_outcome_out=sdk_delivery_outcomes,
                 allow_terminals=resolved_allow_terminals,
                 notice_input_delivery=notice_input_delivery or None,
+                attention_hub=attention_hub,
                 **resolved_options,
             )
             sdk_notice_forwarded = True
@@ -15233,6 +15294,61 @@ async def _relay_runner_stream(
 _relay_auto_rotation_app_states: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
 
 
+def _resolve_attention_hub(conversation_store: Any, explicit_hub: Any | None = None) -> Any | None:
+    if explicit_hub is not None:
+        return explicit_hub
+    try:
+        app_state = _relay_auto_rotation_app_states.get(conversation_store)
+    except TypeError:
+        return None
+    return getattr(app_state, "attention_hub", None) if app_state is not None else None
+
+
+async def _finalize_ride_along_safe(
+    hub: Any | None,
+    claim_task: asyncio.Task[Any] | None,
+    claimed: Any | None,
+    *,
+    forwarded: bool,
+) -> None:
+    """Resolve any in-flight claim and finalize the ride-along even across task cancellation."""
+    from omnigent.server.attention import ride_along as attention_ride_along
+
+    if claimed is None and claim_task is not None:
+        try:
+            claimed = await asyncio.shield(claim_task)
+        except asyncio.CancelledError:
+            if not claim_task.done() and hub is not None:
+                loop = asyncio.get_running_loop()
+
+                def _release_late(done_task: asyncio.Task[Any]) -> None:
+                    if not done_task.cancelled() and done_task.exception() is None:
+                        late = done_task.result()
+                        if late is not None:
+                            loop.run_in_executor(
+                                None,
+                                lambda: attention_ride_along.finalize_claim(
+                                    hub, late, forwarded=False
+                                ),
+                            )
+
+                claim_task.add_done_callback(_release_late)
+            return
+        except Exception:  # noqa: BLE001
+            return
+    if claimed is None or hub is None:
+        return
+    with contextlib.suppress(asyncio.CancelledError):
+        await asyncio.shield(
+            asyncio.to_thread(
+                attention_ride_along.finalize_claim,
+                hub,
+                claimed,
+                forwarded=forwarded,
+            )
+        )
+
+
 def configure_relay_auto_rotation(conversation_store: Any, app_state: Any) -> None:
     """Bind or clear the server app state used by stream relays for auto-rotation."""
     try:
@@ -15945,6 +16061,31 @@ async def _relay_runner_stream_once(
                                 conv_item,
                             )
                         ) or turn_last_item_id
+                        if conv_item.type == "compaction":
+                            try:
+                                _compaction_state = (
+                                    auto_rotation_app_state
+                                    if auto_rotation_app_state is not None
+                                    else _relay_auto_rotation_app_states.get(conversation_store)
+                                )
+                            except TypeError:
+                                _compaction_state = auto_rotation_app_state
+                            if (
+                                _compaction_state is not None
+                                and getattr(_compaction_state, "attention_hub", None) is not None
+                            ):
+                                from omnigent.server.attention.star import (
+                                    maybe_enqueue_star_list_for_app,
+                                )
+
+                                _compaction_conv = await asyncio.to_thread(
+                                    conversation_store.get_conversation, session_id
+                                )
+                                await asyncio.to_thread(
+                                    maybe_enqueue_star_list_for_app,
+                                    _compaction_state,
+                                    _compaction_conv,
+                                )
 
                     # On ANY terminal event (not just completed), persist the
                     # final text segment: narration streamed before a failure /
@@ -16376,10 +16517,23 @@ async def _relay_runner_stream_once(
                                 _resp_usage.get("context_tokens") is not None
                                 and _rotation_app_state is not None
                             ):
+                                from omnigent.server.attention.star import (
+                                    maybe_enqueue_star_list_for_app,
+                                )
                                 from omnigent.server.auto_rotation import (
                                     record_auto_rotation_usage,
                                 )
 
+                                _on_compaction = (
+                                    (
+                                        lambda target_conv, _state=_rotation_app_state: (
+                                            maybe_enqueue_star_list_for_app(_state, target_conv)
+                                        )
+                                    )
+                                    if getattr(_rotation_app_state, "attention_hub", None)
+                                    is not None
+                                    else None
+                                )
                                 _context_payload, _rotation_status = await asyncio.to_thread(
                                     record_auto_rotation_usage,
                                     session_id,
@@ -16387,6 +16541,7 @@ async def _relay_runner_stream_once(
                                     conversation_store,
                                     getattr(_rotation_app_state, "permission_store", None),
                                     getattr(_rotation_app_state, "user_preferences_store", None),
+                                    on_compaction=_on_compaction,
                                 )
                                 _notices = getattr(
                                     _rotation_app_state, "auto_rotation_notices", None
@@ -16795,6 +16950,7 @@ async def _register_policy_elicitation(
     tool_name: str | None = None,
     tool_input: dict[str, Any] | None = None,
     ask_timeout_s: float = 86400,
+    pending_writes: _PendingPolicyAskWrites | None = None,
 ) -> str:
     """
     Publish an elicitation request event on the session stream.
@@ -16824,12 +16980,6 @@ async def _register_policy_elicitation(
         policy_names=result.deciding_policies or ["unknown"],
         content_preview=arguments_preview[:1024],
     )
-    # Approval state lives on the runner (in-memory
-    # _pending_approvals dict of elicitation_id → Future).
-    # The server just publishes the elicitation SSE event and
-    # returns the elicitation_id. The runner parks on the
-    # Future; the client's approval event is forwarded to the
-    # runner which resolves it. No server-side state needed.
     _elicit_event = build_elicitation_request_event(
         elicitation_id, elicitation, session_id=session_id
     )
@@ -16849,6 +16999,8 @@ async def _register_policy_elicitation(
     )
     from omnigent.server.child_approvals import _schedule_mirror_to_ancestors
 
+    if pending_writes is not None:
+        _pending_policy_ask_writes[elicitation_id] = pending_writes
     session_stream.publish(session_id, _elicit_event)
     _schedule_mirror_to_ancestors(conversation_store, session_id, _elicit_event)
     return elicitation_id
@@ -16869,12 +17021,16 @@ async def _evaluate_policy_with_fresh_engine(
     conversation_store: ConversationStore,
     conv: Conversation,
     ctx: EvaluationContext,
+    *,
+    read_only: bool = False,
 ) -> tuple[PolicyEngine, PolicyResult]:
     """Build and evaluate atomically against persisted policy state."""
     async with _policy_evaluation_lock(session_id):
         engine = await asyncio.to_thread(
             _build_policy_engine_from_spec, spec, session_id, conversation_store, conv
         )
+        if read_only:
+            return engine, await engine.evaluate(ctx, read_only=True)
         return engine, await engine.evaluate(ctx)
 
 
@@ -16887,6 +17043,11 @@ async def _evaluate_tool_call_policy(
     _runner_router: RunnerRouter | None,
     *,
     actor: dict[str, str] | None = None,
+    permission_store: PermissionStore | None = None,
+    user_preferences_store: Any | None = None,
+    host_registry: Any | None = None,
+    user_id: str | None = None,
+    caller_deadline: float | None = None,
 ) -> dict[str, Any] | None:
     harness = await asyncio.to_thread(_resolve_harness, conv, agent_store=agent_store)
     from omnigent.server.permission_tiers import TIER_HARNESSES
@@ -16901,8 +17062,14 @@ async def _evaluate_tool_call_policy(
             authorize_permission_call,
             inspect_permission_call,
         )
+        from omnigent.server.permission_reviewer import DEFAULT_CARD_WAIT_S
         from omnigent.server.permission_tiers import read_permission_state
 
+        effective_deadline = (
+            caller_deadline
+            if caller_deadline is not None
+            else (time.monotonic() + DEFAULT_CARD_WAIT_S)
+        )
         session_tier = read_permission_state(conv.labels, harness=harness).tier
         name = body.data.get("name")
         arguments = body.data.get("arguments")
@@ -16962,6 +17129,7 @@ async def _evaluate_tool_call_policy(
                     ),
                 }
             return independent
+        raw_turn_id = body.data.get("turn_id")
         decision = await authorize_permission_call(
             inspection,
             request=None,
@@ -16969,6 +17137,13 @@ async def _evaluate_tool_call_policy(
             arguments=arguments,
             conversation_store=conversation_store,
             runner_router=_runner_router,
+            conversation=conv,
+            permission_store=permission_store,
+            user_preferences_store=user_preferences_store,
+            host_registry=host_registry,
+            user_id=user_id,
+            turn_id=raw_turn_id if isinstance(raw_turn_id, str) else "",
+            caller_deadline=effective_deadline,
         )
         if decision.action != Verdict.ALLOW:
             return {"verdict": "deny", "reason": format_tier_denial(decision, tier=session_tier)}
@@ -18587,16 +18762,13 @@ async def _resolve_create_project_context(
     body: SessionCreateInput,
     request: Request,
     user_id: str | None,
-    permission_store: PermissionStore | None,
     project_store: ProjectStore | None,
     created_by_project_id: str | None,
     request_fields_set: frozenset[str] | None = None,
-    require_missing_parent_access: bool = True,
 ) -> _CreateProjectContext:
     resolved_fields = (
         request_fields_set if request_fields_set is not None else frozenset(body.model_fields_set)
     )
-    admission_enabled = getattr(request.app.state, "startup_admission", None) is not None
     parent_conv: Conversation | None = None
     parent_project: Project | None = None
     parent_host_id: str | None = None
@@ -18604,23 +18776,9 @@ async def _resolve_create_project_context(
         parent_conv = await asyncio.to_thread(
             conversation_store.get_conversation, body.parent_session_id
         )
-        if admission_enabled and (parent_conv is not None or require_missing_parent_access):
-            await _require_access(
-                user_id,
-                body.parent_session_id,
-                LEVEL_READ,
-                permission_store,
-                conversation_store,
-            )
         if parent_conv is not None:
-            parent_host_id = (
-                effective_host_id(conversation_store, parent_conv)
-                if admission_enabled
-                else parent_conv.host_id
-            )
-            if (admission_enabled and parent_host_id is not None) or (
-                parent_host_id is None and parent_conv.runner_id is not None
-            ):
+            parent_host_id = parent_conv.host_id
+            if parent_host_id is None and parent_conv.runner_id is not None:
                 inherited_fields: dict[str, Any] = {}
                 if body.host_id is None and parent_host_id is not None:
                     inherited_fields["host_id"] = parent_host_id
@@ -18665,22 +18823,13 @@ async def _resolve_create_project_context(
                         pass
                     else:
                         try:
-                            if admission_enabled:
-                                from omnigent.server.routes._session_create_validation import (
-                                    _require_absolute_host_workspace,
-                                )
-
-                                canonical_owning_workspace = _require_absolute_host_workspace(
-                                    body.workspace
-                                )
-                            else:
-                                canonical_owning_workspace = await validate_workspace(
-                                    host_registry=host_registry,
-                                    host_id=owning_host_id,
-                                    workspace=body.workspace,
-                                    spec_cwd=None,
-                                    host_name_for_errors=None,
-                                )
+                            canonical_owning_workspace = await validate_workspace(
+                                host_registry=host_registry,
+                                host_id=owning_host_id,
+                                workspace=body.workspace,
+                                spec_cwd=None,
+                                host_name_for_errors=None,
+                            )
                             owning = await project_owning_workspace(
                                 project_store=project_store,
                                 binding_store=getattr(
@@ -18808,7 +18957,6 @@ async def _create_session_from_existing_agent(
             )
 
     user_id = kwargs.get("user_id")
-    permission_store = kwargs.get("permission_store")
     project_store = kwargs.get("project_store") or getattr(
         request.app.state, "project_store", None
     )
@@ -18818,10 +18966,8 @@ async def _create_session_from_existing_agent(
         body=body,
         request=request,
         user_id=user_id,
-        permission_store=permission_store,
         project_store=project_store,
         created_by_project_id=created_by_project_id,
-        require_missing_parent_access=False,
     )
     if (
         "project_id" in project_ctx.request_fields_set
@@ -19038,25 +19184,15 @@ async def _create_session_from_existing_agent_impl(
             body=body,
             request=request,
             user_id=user_id,
-            permission_store=permission_store,
             project_store=project_store,
             created_by_project_id=created_by_project_id,
         )
         body = project_ctx.body
     request_fields_set = project_ctx.request_fields_set
     explicit_project_label = "omni_project" in (body.labels or {})
-    admission_enabled = getattr(request.app.state, "startup_admission", None) is not None
     parent_conv = project_ctx.parent_conv
     parent_project = project_ctx.parent_project
     parent_host_id = project_ctx.parent_host_id
-    if body.parent_session_id is not None and admission_enabled and parent_conv is None:
-        await _require_access(
-            user_id,
-            body.parent_session_id,
-            LEVEL_READ,
-            permission_store,
-            conversation_store,
-        )
     source_project = (
         continuation_source_project if continuation is not None else project_ctx.source_project
     )
@@ -19205,12 +19341,6 @@ async def _create_session_from_existing_agent_impl(
     _native_routing_verdict: dict[str, Any] | None = None
     _native_routing_error: str | None = None
     if _native_smart_routing:
-        if admission_enabled and body.host_id is not None:
-            raise OmnigentError(
-                "Host model catalog cannot be read before startup admission; "
-                "turn off Smart Routing or choose a model",
-                code=ErrorCode.INVALID_INPUT,
-            )
         (
             _routed_agent_name,
             _native_routed_model,
@@ -19264,12 +19394,6 @@ async def _create_session_from_existing_agent_impl(
     _fixed_routing_verdict: dict[str, Any] | None = None
     _fixed_routing_error: str | None = None
     if _fixed_native_harness is not None:
-        if admission_enabled and body.host_id is not None:
-            raise OmnigentError(
-                "Host model catalog cannot be read before startup admission; "
-                "turn off Smart Routing or choose a model",
-                code=ErrorCode.INVALID_INPUT,
-            )
         (
             _fixed_routed_model,
             _fixed_routing_verdict,
@@ -19407,14 +19531,10 @@ async def _create_session_from_existing_agent_impl(
     # children route in their own family instead.
     _force_auto_for_child = False
     _parent_for_routing: Conversation | None = None
-    _registration_pending = False
     if body.parent_session_id is not None:
         _parent_for_routing = await asyncio.to_thread(
             conversation_store.get_conversation, body.parent_session_id
         )
-        from omnigent.server.startup_registration import registration_pending_for_create
-
-        _registration_pending = registration_pending_for_create(request, _parent_for_routing)
         if (
             _parent_for_routing is not None
             and subagent_routing_enabled(_parent_for_routing.subagent_routing_override)
@@ -19699,33 +19819,6 @@ async def _create_session_from_existing_agent_impl(
             runner_owner = runner_router.runner_owner(inherited_runner_id)
             if runner_owner is not None and runner_owner != user_id:
                 inherited_runner_id = None
-        if admission_enabled and ("workspace" in request_fields_set or body.git is not None):
-            # A new placement needs admitted host preparation and its own runner.
-            inherited_runner_id = None
-
-    defer_host_preparation = admission_enabled and body.host_id is not None and not host_load_hold
-    defer_initial_items = (
-        admission_enabled
-        and not host_load_hold
-        and (body.host_id is not None or body.parent_session_id is not None)
-    )
-    if defer_initial_items and body.initial_items:
-        from omnigent.server.schemas import SessionStartupInput
-
-        if len(body.initial_items) != 1:
-            raise OmnigentError(
-                "Queued session create accepts one initial user input",
-                code=ErrorCode.INVALID_INPUT,
-            )
-        try:
-            SessionStartupInput.model_validate(body.initial_items[0].model_dump())
-        except ValueError as exc:
-            raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
-        if body.host_id is None:
-            raise OmnigentError(
-                "Queued child input requires a host binding",
-                code=ErrorCode.INVALID_INPUT,
-            )
 
     mcp_selection = resolve_session_mcp_selection(
         getattr(request.app.state, "mcp_registry", None),
@@ -19740,37 +19833,14 @@ async def _create_session_from_existing_agent_impl(
     # Validate the host workspace before creating a session or worktree.
     canonical_workspace: str | None = body.workspace
     if body.host_id is not None:
-        if defer_host_preparation:
-            from omnigent.server.routes._session_create_validation import (
-                _require_absolute_host_workspace,
-            )
-
-            canonical_workspace = _require_absolute_host_workspace(body.workspace)
-            if agent_cache is None:
-                raise OmnigentError(
-                    "workspace validation requires an agent cache",
-                    code=ErrorCode.INTERNAL_ERROR,
-                )
-            if getattr(request.app.state, "host_registry", None) is None:
-                raise OmnigentError(
-                    "host registry is not configured on this server",
-                    code=ErrorCode.INTERNAL_ERROR,
-                )
-            await _authorize_host_for_workspace(
-                user_id=user_id,
-                host_id=body.host_id,
-                host_store=getattr(request.app.state, "host_store", None),
-                host_registry=request.app.state.host_registry,
-            )
-        else:
-            canonical_workspace = await _validate_session_workspace(
-                user_id=user_id,
-                host_id=body.host_id,
-                workspace=body.workspace,
-                agent=agent,
-                agent_cache=agent_cache,
-                request=request,
-            )
+        canonical_workspace = await _validate_session_workspace(
+            user_id=user_id,
+            host_id=body.host_id,
+            workspace=body.workspace,
+            agent=agent,
+            agent_cache=agent_cache,
+            request=request,
+        )
 
     from omnigent.server.routes._session_harness_readiness import (
         require_codex_plan_launch_support,
@@ -20030,14 +20100,7 @@ async def _create_session_from_existing_agent_impl(
     # Canonical root of a just-created worktree, recorded as the session
     # worktree; ``None`` unless Omnigent created one above.
     canonical_worktree_root: str | None = None
-    if body.git is not None and defer_host_preparation:
-        from omnigent.host.git_worktree import WorktreeError, validate_branch_name
-
-        try:
-            validate_branch_name(body.git.branch_name)
-        except WorktreeError as exc:
-            raise OmnigentError(exc.message, code=ErrorCode.INVALID_INPUT) from exc
-    elif body.git is not None:
+    if body.git is not None:
         if body.git.existing_worktree:
             # Starting in a pre-existing worktree: no worktree is created, but
             # record its branch so the sidebar shows it and the opt-in delete
@@ -20184,12 +20247,7 @@ async def _create_session_from_existing_agent_impl(
     ):
         inherit_parent = parent_conv
 
-    if (
-        body.git is None
-        and inherit_parent is None
-        and body.host_id is not None
-        and not defer_host_preparation
-    ):
+    if body.git is None and inherit_parent is None and body.host_id is not None:
         from omnigent.server.routes._host_worktree import (
             existing_linked_worktree,
             refresh_worktree_admission_fence,
@@ -20214,7 +20272,7 @@ async def _create_session_from_existing_agent_impl(
 
     workspace, worktree = _place_project_session(
         target=canonical_workspace,
-        git_used=(body.git is not None and not defer_host_preparation) or git_branch is not None,
+        git_used=body.git is not None or git_branch is not None,
         parent=inherit_parent,
         worktree_root=canonical_worktree_root,
     )
@@ -20582,20 +20640,6 @@ async def _create_session_from_existing_agent_impl(
         initial_labels.update(muted_labels(user_id))
     initial_labels.update(automation_permission_labels)
     initial_labels.update(creator_permission_labels)
-    if defer_host_preparation and inherited_runner_id is None:
-        from omnigent.server.startup_registration import (
-            STARTUP_CREATE_PREPARATION_LABEL_KEY,
-            STARTUP_CREATE_PREPARATION_PENDING,
-        )
-
-        initial_labels[STARTUP_CREATE_PREPARATION_LABEL_KEY] = STARTUP_CREATE_PREPARATION_PENDING
-    if body.parent_session_id is not None and _registration_pending:
-        from omnigent.server.startup_registration import (
-            STARTUP_REGISTRATION_LABEL_KEY,
-            STARTUP_REGISTRATION_PENDING,
-        )
-
-        initial_labels[STARTUP_REGISTRATION_LABEL_KEY] = STARTUP_REGISTRATION_PENDING
     if canonical_worktree_root is not None:
         from omnigent.server.routes._host_worktree import (
             WORKTREE_ROOT_LABEL_KEY,
@@ -20897,7 +20941,6 @@ async def _create_session_from_existing_agent_impl(
                 worktree=worktree,
                 git_branch=git_branch,
                 terminal_launch_args=validated_launch_args,
-                session_prompt=body.session_prompt,
                 project_id=project_id or child_project_id,
                 project_admission="reject"
                 if "project_id" in request_fields_set or explicit_project_label
@@ -21233,7 +21276,7 @@ async def _create_session_from_existing_agent_impl(
             await deliver_initial_items(winner, body.initial_items)
         raise IdentitySessionTaken(taken_by)
 
-    if body.initial_items and not defer_initial_items and not host_load_hold and not choice_held:
+    if body.initial_items and not host_load_hold and not choice_held:
         await deliver_initial_items(conv, body.initial_items)
         with creation_stage("create_persistence_ms"):
             refreshed = await asyncio.to_thread(conversation_store.get_conversation, conv.id)
@@ -21261,15 +21304,7 @@ async def _create_session_from_existing_agent_impl(
         # So the creator reads back the mute they created the session with.
         viewer_id=user_id,
     )
-    from omnigent.server.routes._session_create_validation import (
-        session_acp_harness,
-        session_prompt_warnings,
-    )
-
-    response.warnings = await session_prompt_warnings(
-        request, conv, session_acp_harness(conv, agent_store=agent_store, agent_cache=agent_cache)
-    )
-    response.warnings.extend(calling_warnings)
+    response.warnings = list(calling_warnings)
     response.notes = notes_from_labels(conv.labels)
     if resolved_permission_tier_source is not None:
         response.permission_tier_source = resolved_permission_tier_source
@@ -21581,6 +21616,122 @@ async def _handle_mcp_tools_call(
     execute_tool: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
     credential_user: str | None = None,
 ) -> Response:
+    """Bind an approval retry to the server's verdict and one execution."""
+    state_text = params.get("requestState")
+    pending = None
+    if state_text is not None:
+        input_responses = params.get("inputResponses", {})
+        if not isinstance(input_responses, dict):
+            return _mcp_error_response(
+                rpc_id, -32000, "Invalid inputResponses: expected an object"
+            )
+        try:
+            state = json.loads(state_text)
+        except (TypeError, ValueError):
+            return _mcp_error_response(rpc_id, -32000, "Invalid requestState: not valid JSON")
+        if not isinstance(state, dict):
+            return _mcp_error_response(rpc_id, -32000, "Invalid requestState")
+        if state.get("session_id") != session_id:
+            return _mcp_error_response(rpc_id, -32000, "requestState session mismatch")
+        elicitation_id = state.get("elicitation_id")
+        if not isinstance(elicitation_id, str):
+            return _mcp_error_response(rpc_id, -32000, "Invalid elicitation id")
+        pending = _pending_policy_ask_writes.get(elicitation_id) or _mcp_policy_refusals.get(
+            elicitation_id
+        )
+        if pending is None:
+            return _mcp_error_response(rpc_id, -32000, "Elicitation not found or already resolved")
+        approval = pending.mcp_approval
+        identity = (session_id, params.get("name"), (actor or {}).get("run_as"), credential_user)
+        if (
+            approval is None
+            or pending.mcp_call_identity != identity
+            or approval.operation_id != params.get(MCP_OPERATION_ID_PARAM)
+            or approval.permission_call_id != params.get("_omnigent_permission_call_id")
+        ):
+            return _mcp_error_response(rpc_id, -32000, "Approval does not match this call")
+        if (
+            pending.reviewed_arguments is None
+            or (params.get("arguments") or {}) != pending.reviewed_arguments
+        ):
+            return _mcp_error_response(
+                rpc_id, -32000, "Retry arguments do not match the approved request"
+            )
+        if approval.verdict is None:
+            return _mcp_error_response(rpc_id, -32000, "Approval is still pending")
+        response = input_responses.get(elicitation_id)
+        if (
+            approval.verdict.action != "accept"
+            or not isinstance(response, dict)
+            or response.get("action") != "accept"
+        ):
+            return _mcp_error_response(rpc_id, -32000, "Tool call denied by user")
+    else:
+        elicitation_id = None
+        approval = None
+
+    async def run() -> Response:
+        return await _run_mcp_tools_call(
+            rpc_id,
+            session_id,
+            params,
+            conversation_store,
+            agent_store,
+            runner_router,
+            actor=actor,
+            request=request,
+            execute_tool=execute_tool,
+            credential_user=credential_user,
+            pending=pending,
+            elicitation_id=elicitation_id,
+        )
+
+    if approval is None or pending is None or elicitation_id is None:
+        return await run()
+    if approval.execution is not None and approval.operation_id is None:
+        return _mcp_error_response(rpc_id, -32000, "Elicitation not found or already resolved")
+
+    async def execute_approved() -> dict[str, Any]:
+        detached = False
+        try:
+            result = json.loads(bytes((await run()).body))
+            detached = (
+                approval.runner_call is not None
+                and result.get("error", {}).get("code") == RUNNER_MCP_EXECUTION_DETACHED_CODE
+            )
+            return result
+        finally:
+            approval.execution = None
+            if (
+                approval.claimed
+                and not detached
+                and _pending_policy_ask_writes.get(elicitation_id) is pending
+            ):
+                _pending_policy_ask_writes.pop(elicitation_id, None)
+
+    # The logical operation outlives one HTTP request. A concurrent resend
+    # joins the current attempt and a detached attempt keeps its approval.
+    if approval.execution is None:
+        approval.execution = asyncio.create_task(execute_approved())
+    body = await asyncio.shield(approval.execution)
+    return Response(content=json.dumps({**body, "id": rpc_id}), media_type="application/json")
+
+
+async def _run_mcp_tools_call(
+    rpc_id: int | str | None,
+    session_id: str,
+    params: dict[str, Any],
+    conversation_store: ConversationStore,
+    agent_store: AgentStore,
+    runner_router: RunnerRouter | None,
+    *,
+    actor: dict[str, str] | None = None,
+    request: Request | None = None,
+    execute_tool: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None,
+    credential_user: str | None = None,
+    pending: _PendingPolicyAskWrites | None = None,
+    elicitation_id: str | None = None,
+) -> Response:
     """
     Handle a ``tools/call`` JSON-RPC request for the MCP proxy endpoint.
 
@@ -21628,8 +21779,6 @@ async def _handle_mcp_tools_call(
 
     namespaced_name = params.get("name", "")
     arguments: dict[str, Any] = params.get("arguments") or {}
-    request_state_str: str | None = params.get("requestState")
-    input_responses: dict[str, Any] = params.get("inputResponses") or {}
     operation_id_value = params.get(MCP_OPERATION_ID_PARAM)
     if operation_id_value is not None and not (
         isinstance(operation_id_value, str) and 1 <= len(operation_id_value) <= 128
@@ -21639,7 +21788,9 @@ async def _handle_mcp_tools_call(
     pi_continuation = params.get("_omnigent_pi_origin_receipt") is not None
     if pi_continuation and operation_id is None:
         return _mcp_error_response(rpc_id, -32000, "Pi MCP execution operation is missing")
-    is_retry = request_state_str is not None
+    approval = pending.mcp_approval if pending is not None else None
+    reattaching = approval is not None and approval.runner_call is not None
+    mcp_started = time.monotonic()
     permission_execution_binding: dict[str, object] | None = None
 
     def _runner_execute_body(
@@ -21654,6 +21805,7 @@ async def _handle_mcp_tools_call(
             body["_omnigent_operation"] = {
                 "id": operation_id,
                 "step": "pi-mcp:" + step if pi_continuation else step,
+                **({"reattach": True} if reattaching else {}),
             }
         return body
 
@@ -21661,7 +21813,7 @@ async def _handle_mcp_tools_call(
         "MCP tools/call: session=%r tool=%r is_retry=%r",
         session_id,
         namespaced_name,
-        is_retry,
+        approval is not None,
         extra={"session_id": session_id},
     )
 
@@ -21781,36 +21933,7 @@ async def _handle_mcp_tools_call(
             rpc_id, -32000, "Registry MCP tool is not uniquely approved for this session"
         )
 
-    if is_retry:
-        # ── Retry path: user has responded to the elicitation ────────
-        # Verify the opaque requestState.
-        try:
-            state = json.loads(request_state_str)  # type: ignore[arg-type]
-        except Exception:  # noqa: BLE001
-            return _mcp_error_response(rpc_id, -32000, "Invalid requestState: not valid JSON")
-        if not isinstance(state, dict):
-            return _mcp_error_response(rpc_id, -32000, "Invalid requestState")
-        if state.get("session_id") != session_id:
-            # Reject cross-session replay.
-            return _mcp_error_response(rpc_id, -32000, "requestState session mismatch")
-
-        elicitation_id_from_state = state.get("elicitation_id")
-        if not isinstance(elicitation_id_from_state, str):
-            return _mcp_error_response(rpc_id, -32000, "Invalid elicitation id")
-        pending = _pending_policy_ask_writes.get(elicitation_id_from_state)
-        if pending is None:
-            return _mcp_error_response(rpc_id, -32000, "Elicitation not found or already resolved")
-        identity = (session_id, namespaced_name, (actor or {}).get("run_as"), credential_user)
-        if not pending.from_mcp or pending.mcp_call_identity != identity:
-            return _mcp_error_response(rpc_id, -32000, "Approval does not match this call")
-        if pending.reviewed_arguments is None or arguments != pending.reviewed_arguments:
-            return _mcp_error_response(
-                rpc_id, -32000, "Retry arguments do not match the approved request"
-            )
-        approval = input_responses.get(elicitation_id_from_state) or {}
-        if approval.get("action") != "accept":
-            return _mcp_error_response(rpc_id, -32000, "Tool call denied by user")
-
+    if pending is not None and elicitation_id is not None:
         # Re-evaluate policy on every retry; approval cannot override a denial.
         retry_ctx = EvaluationContext(
             phase=Phase.TOOL_CALL,
@@ -21819,7 +21942,7 @@ async def _handle_mcp_tools_call(
             actor=actor,
         )
         engine, retry_result = await _evaluate_policy_with_fresh_engine(
-            session_id, spec, conversation_store, conv, retry_ctx
+            session_id, spec, conversation_store, conv, retry_ctx, read_only=reattaching
         )
 
         _logger.debug(
@@ -21838,27 +21961,27 @@ async def _handle_mcp_tools_call(
                 f"Denied by policy: {retry_result.reason or 'no reason given'}",
             )
 
-        # These application cards record a separate owner verdict.
-        try:
-            if namespaced_name == "sys_host_restart":
-                from omnigent.server.host_restart_approval import require_restart_card_approval
+        if not reattaching:
+            try:
+                if namespaced_name == "sys_host_restart":
+                    from omnigent.server.host_restart_approval import require_restart_card_approval
 
-                require_restart_card_approval(session_id, elicitation_id_from_state)
-            elif namespaced_name == "sys_terminal_request_access":
-                from omnigent.server.terminal_agent_access import require_terminal_card_approval
+                    require_restart_card_approval(session_id, elicitation_id)
+                elif namespaced_name == "sys_terminal_request_access":
+                    from omnigent.server.terminal_agent_access import (
+                        require_terminal_card_approval,
+                    )
 
-                require_terminal_card_approval(session_id, elicitation_id_from_state)
-        except OmnigentError as exc:
-            return _mcp_error_response(rpc_id, -32000, exc.message)
+                    require_terminal_card_approval(session_id, elicitation_id)
+            except OmnigentError as exc:
+                return _mcp_error_response(rpc_id, -32000, exc.message)
+            if approval is not None:
+                approval.claimed = True
 
-        # Recheck after policy evaluation yields: another retry may have consumed it.
-        if _pending_policy_ask_writes.get(elicitation_id_from_state) is not pending:
-            return _mcp_error_response(rpc_id, -32000, "Elicitation not found or already resolved")
-        _pending_policy_ask_writes.pop(elicitation_id_from_state)
         # Approval never overrides transforms required by the current policy.
         if retry_result.data is not None:
             arguments = cast("dict[str, object]", retry_result.data)
-        if retry_result.action == PolicyAction.ASK:
+        if not reattaching and retry_result.action == PolicyAction.ASK:
             # Apply the deciding policy's deferred writes now that the user
             # approved (POLICIES.md §7.2: only on accept).
             if pending.set_labels:
@@ -21903,6 +22026,16 @@ async def _handle_mcp_tools_call(
             # Emit elicitation SSE event (for REPL approval UI) and return
             # InputRequiredResult per the MCP MRTR spec so the runner can
             # park on the approval Future and retry when the user decides.
+            ask_timeout_s = float(resolve_ask_timeout(engine, call_result))
+            legacy_pi_wait = None
+            if (
+                permission_harness in TIER_HARNESSES
+                and operation_id is None
+                and isinstance(params.get("_omnigent_permission_call_id"), str)
+                and params.get("_omnigent_pi_policy_approval") is not True
+            ):
+                # Older Pi bridges call the native evaluate route to await consent.
+                legacy_pi_wait = (time.monotonic() + ask_timeout_s, asyncio.Event())
             try:
                 elicitation_id = await _register_policy_elicitation(
                     session_id,
@@ -21911,24 +22044,27 @@ async def _handle_mcp_tools_call(
                     conversation_store,
                     tool_name=namespaced_name,
                     tool_input=arguments,
-                    ask_timeout_s=float(resolve_ask_timeout(engine, call_result)),
+                    ask_timeout_s=ask_timeout_s,
+                    pending_writes=_PendingPolicyAskWrites(
+                        state_updates=call_result.state_updates,
+                        set_labels=call_result.set_labels,
+                        mcp_approval=_McpPolicyApproval(
+                            operation_id=operation_id,
+                            permission_call_id=params.get("_omnigent_permission_call_id"),
+                            legacy_pi_wait=legacy_pi_wait,
+                        ),
+                        reviewed_arguments=arguments,
+                        transformed_arguments=cast("dict[str, object] | None", call_result.data),
+                        mcp_call_identity=(
+                            session_id,
+                            namespaced_name,
+                            (actor or {}).get("run_as"),
+                            credential_user,
+                        ),
+                    ),
                 )
             except OmnigentError as exc:
                 return _mcp_error_response(rpc_id, -32000, exc.message)
-            # Keep the reviewed call and deferred writes together until approval.
-            _pending_policy_ask_writes[elicitation_id] = _PendingPolicyAskWrites(
-                state_updates=call_result.state_updates,
-                set_labels=call_result.set_labels,
-                from_mcp=True,
-                reviewed_arguments=arguments,
-                transformed_arguments=cast("dict[str, object] | None", call_result.data),
-                mcp_call_identity=(
-                    session_id,
-                    namespaced_name,
-                    (actor or {}).get("run_as"),
-                    credential_user,
-                ),
-            )
             # The client carries identifiers; reviewed arguments stay on the server.
             request_state_payload: dict[str, Any] = {
                 "elicitation_id": elicitation_id,
@@ -21941,6 +22077,7 @@ async def _handle_mcp_tools_call(
                 message=call_result.reason or "Approval required to run this tool",
                 request_state=request_state,
                 session_id=session_id,
+                ask_timeout_s=ask_timeout_s,
             )
         # ALLOW — apply labels now that we know the action is not ASK.
         if call_result.set_labels:
@@ -21964,6 +22101,8 @@ async def _handle_mcp_tools_call(
             execution_operation_id=operation_id if pi_continuation else None,
             registry_tool=registry_tool,
         )
+    from omnigent.runner.tool_dispatch import MCP_PROXY_FORWARD_TIMEOUT_S
+
     tier_decision = await authorize_permission_call(
         tier_inspection,
         request=request,
@@ -21971,6 +22110,9 @@ async def _handle_mcp_tools_call(
         arguments=arguments,
         conversation_store=conversation_store,
         runner_router=runner_router,
+        conversation=conv,
+        user_id=credential_user,
+        caller_deadline=mcp_started + MCP_PROXY_FORWARD_TIMEOUT_S,
     )
     if tier_decision.action != Verdict.ALLOW:
         return _mcp_error_response(rpc_id, -32000, tier_decision.reason)
@@ -21980,6 +22122,18 @@ async def _handle_mcp_tools_call(
         "sys_advise_models",
         "mcp__omnigent__sys_advise_models",
     )
+    if (
+        reattaching
+        and approval is not None
+        and (
+            approval.runner_call != (conv.runner_id, arguments)
+            or server_advisor
+            or server_search
+            or execute_tool is not None
+            or registry_config is not None
+        )
+    ):
+        return _mcp_error_response(rpc_id, -32000, "Approved runner execution changed")
     if pi_continuation and (
         server_advisor or server_search or execute_tool is not None or registry_config is not None
     ):
@@ -22091,9 +22245,17 @@ async def _handle_mcp_tools_call(
             runner_client = cast("httpx.AsyncClient | None", get_runner_client())
         if runner_client is None:
             await finish_server_execution()
+            if reattaching:
+                return _mcp_error_response(
+                    rpc_id,
+                    RUNNER_MCP_EXECUTION_DETACHED_CODE,
+                    RUNNER_MCP_EXECUTION_DETACHED_MESSAGE,
+                )
             return _mcp_error_response(
                 rpc_id, -32000, f"No runner bound for session {session_id!r}"
             )
+        if approval is not None and operation_id is not None and not reattaching:
+            approval.runner_call = (conv.runner_id, arguments)
         try:
             exec_resp = await runner_client.post(
                 f"/v1/sessions/{session_id}/mcp/execute",
@@ -22140,8 +22302,11 @@ async def _handle_mcp_tools_call(
         mcp_request_state: str = mcp_input_required.get("requestState", "")
 
         # Gather user responses for each inputRequest.
-        elicitation_responses: dict[str, Any] = {}
-        for eid, req_entry in input_requests.items():
+        saved_responses = approval.external_input_responses if approval is not None else None
+        elicitation_responses: dict[str, Any] = (
+            saved_responses if saved_responses is not None else {}
+        )
+        for eid, req_entry in input_requests.items() if saved_responses is None else ():
             req_params = req_entry.get("params", {}) if isinstance(req_entry, dict) else {}
             elicit_params = ElicitationRequestParams(
                 mode=cast(Literal["form", "url"], req_params.get("mode", "form")),
@@ -22165,6 +22330,8 @@ async def _handle_mcp_tools_call(
                 if elicit_result.content is not None:
                     resp_entry["content"] = elicit_result.content
                 elicitation_responses[eid] = resp_entry
+        if approval is not None:
+            approval.external_input_responses = elicitation_responses
 
         if runner_client is None:
             return _mcp_error_response(rpc_id, -32000, "Registry MCP elicitation is not supported")
@@ -22177,9 +22344,13 @@ async def _handle_mcp_tools_call(
                 actor=actor,
             )
             engine, continuation_policy = await _evaluate_policy_with_fresh_engine(
-                session_id, spec, conversation_store, conv, continuation_ctx
+                session_id, spec, conversation_store, conv, continuation_ctx, read_only=reattaching
             )
-            if continuation_policy.set_labels and continuation_policy.action != PolicyAction.ASK:
+            if (
+                not reattaching
+                and continuation_policy.set_labels
+                and continuation_policy.action != PolicyAction.ASK
+            ):
                 await asyncio.to_thread(engine.apply_label_writes, continuation_policy.set_labels)
             # MCP input approval cannot approve a new server-policy ASK.
             if continuation_policy.action != PolicyAction.ALLOW:
@@ -22217,6 +22388,9 @@ async def _handle_mcp_tools_call(
                 arguments=arguments,
                 conversation_store=conversation_store,
                 runner_router=runner_router,
+                conversation=conv,
+                user_id=credential_user,
+                caller_deadline=mcp_started + MCP_PROXY_FORWARD_TIMEOUT_S,
             )
             if retry_permission.action != Verdict.ALLOW:
                 return _mcp_error_response(rpc_id, -32000, retry_permission.reason)
@@ -23566,19 +23740,6 @@ async def _get_session_snapshot(
     from omnigent.server.host_load_queue import presentation
 
     response.startup_hold = presentation(conv)
-    startup_store = (
-        getattr(request.app.state, "startup_store", None) if request is not None else None
-    )
-    if startup_store is not None:
-        from omnigent.entities.session_startup import SessionStartupStatus
-
-        response.startup = await asyncio.to_thread(startup_store.presentation, session_id)
-        if (
-            isinstance(response.startup, SessionStartupStatus)
-            and permission_level is not None
-            and permission_level < 4
-        ):
-            response.startup.can_cancel = False
     startup = (
         getattr(request.app.state, "startup_inputs", None) or session_inputs(request.app)
         if request is not None

@@ -171,6 +171,7 @@ def register_mcp_routes(
                     step=operation_step,
                     params=cast("_JsonObject", {"method": method, "params": params}),
                     run=_run_retained_mcp_execution,
+                    reattach=operation.get("reattach") is True,
                 )
             except McpExecutionConflict as exc:
                 return JSONResponse(

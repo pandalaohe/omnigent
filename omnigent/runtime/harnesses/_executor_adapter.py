@@ -59,12 +59,6 @@ from omnigent.inner.executor import (
     executor_turn_context,
 )
 from omnigent.inner.tracing import TracingContext, is_tracing_enabled
-from omnigent.native.auto_retry import (
-    AutoRetryGuard,
-    NativeRetryRejected,
-    auto_retry_scope,
-    get_snapshot,
-)
 from omnigent.native.input_diagnostics import (
     INPUT_FIELDS,
     input_attributes,
@@ -95,12 +89,6 @@ from omnigent.server.schemas import (
     SessionAutoTitleEvent,
     SessionModelEvent,
     SessionPermissionModeEvent,
-    StartupProofEvent,
-)
-from omnigent.startup_evidence import (
-    StartupPermissionUnavailable,
-    opening_settled,
-    startup_evidence_scope,
 )
 from omnigent.startup_protocol import ContextEvidenceV2, unknown_context_evidence_v2
 
@@ -267,7 +255,11 @@ class ExecutorAdapter(HarnessApp):
         # Lazily-constructed inner executor, reused across turns for the conversation lifetime.
         self._executor: Executor | None = None
         # Stable callbacks and tool-call correlation state belong to one admitted turn.
-        self._turn_active = False
+        # It blocks an overlapping turn until an unconfirmed interrupt detaches its
+        # executor; the next turn then runs on a fresh executor while the detached one
+        # unwinds and is reaped.
+        self._admitted_turn: object | None = None
+        self._admitted_turn_executor: Executor | None = None
         # Per-turn turn context. The stable tool/elicitation/policy bridges read this at call
         # time so MCP handlers that closure-captured the bridge on turn 1 dispatch into the
         # current turn's ctx, not turn 1's dead ctx.
@@ -313,54 +305,24 @@ class ExecutorAdapter(HarnessApp):
         Lazily constructs the executor on the first call; subsequent calls reuse the cached
         instance. Installs stable tool/elicitation/policy bridges once on first use.
         """
-        if self._turn_active:
-            raise StartupPermissionUnavailable(f"{self._harness_label} query already active")
-        self._turn_active = True
+        if self._admitted_turn is not None and (
+            self._admitted_turn_executor is None or self._admitted_turn_executor is self._executor
+        ):
+            raise RuntimeError(f"{self._harness_label} query already active")
+        turn = object()
+        self._admitted_turn = turn
+        self._admitted_turn_executor = None
         try:
             await self._run_admitted_turn(request, ctx)
         finally:
-            self._turn_active = False
+            # A detached turn that unwinds late must not release the turn admitted after it.
+            if self._admitted_turn is turn:
+                self._admitted_turn = None
+                self._admitted_turn_executor = None
 
     async def _run_admitted_turn(self, request: CreateResponseRequest, ctx: TurnContext) -> None:
-        startup_attempt = request.startup_attempt
-        startup_required = request.startup_required or startup_attempt is not None
-        if startup_required:
-            if self._startup_source is None or (
-                self._startup_source in ("native", "acp")
-                and (
-                    (startup_attempt is not None and startup_attempt.mode != "startup_only")
-                    or (startup_attempt is None and self._executor is None)
-                )
-            ):
-                raise RuntimeError("startup_proof_unavailable")
-            if self._executor is None:
-                if startup_attempt is None or not await ctx.claim_startup(
-                    startup_attempt, "executor_construct"
-                ):
-                    raise RuntimeError("Startup permission unavailable")
         executor = await self._ensure_executor_for_turn()
-        native_retry_guard = None
-        if request.retry_guard is not None and self._startup_source == "native":
-            retry = request.retry_guard
-            bridge_dir = getattr(executor, "_bridge_dir", None)
-            if bridge_dir is None or request.input_admission_deadline is None:
-                raise NativeRetryRejected("native_admission_unsupported")
-            snapshot = await asyncio.to_thread(
-                get_snapshot, bridge_dir, ctx.session_id or self._session_key
-            )
-            if not snapshot.idle or snapshot.turn_id != retry.expected_turn_id:
-                raise NativeRetryRejected("superseded_by_human_input")
-            native_retry_guard = AutoRetryGuard(
-                session_id=snapshot.session_id,
-                chain_id=retry.chain_id,
-                input_id=retry.input_id,
-                expected_turn_id=retry.expected_turn_id,
-                expected_input_generation=retry.expected_input_generation,
-                expected_native_generation=snapshot.generation,
-                admission_deadline=request.input_admission_deadline,
-                attempt=retry.attempt,
-                of=retry.of,
-            )
+        self._admitted_turn_executor = executor
         messages = _translate_input_to_messages(
             request.input,
             include_tool_history=executor.replays_tool_history(),
@@ -560,23 +522,6 @@ class ExecutorAdapter(HarnessApp):
                 phase_scope(ErrorPhase.TURN),
                 trace_cm,
                 input_delivery_scope(input_identity, response_id=ctx.response_id),
-                startup_evidence_scope(
-                    startup_attempt,
-                    lambda observation: ctx.emit(StartupProofEvent(observation=observation)),
-                    getattr(ctx, "claim_startup", None),
-                    required=startup_required,
-                ),
-                auto_retry_scope(
-                    native_retry_guard,
-                    lambda: ctx.claim_input_execution(request, boundary="native_reserve"),
-                    lambda outcome, turn_id, reason, detail: ctx.claim_input_execution(
-                        request,
-                        boundary="native_accept" if outcome == "accepted" else "native_refuse",
-                        native_turn_id=turn_id,
-                        native_reason=reason,
-                        native_detail=detail,
-                    ),
-                ),
                 native_shell_authorization(request.authorized_native_shell_command),
             ):
                 log_input_event(
@@ -621,14 +566,6 @@ class ExecutorAdapter(HarnessApp):
                             initial_peer_receipt("accepted", "sdk_turn_response")
                     elif isinstance(event, ExecutorError) and event.undelivered:
                         initial_peer_receipt("refused", "sdk_turn_not_started")
-                        if native_retry_guard is not None:
-                            from omnigent.native.auto_retry import settle_execution
-
-                            await settle_execution(
-                                "refused",
-                                reason=event.code or "launch_refused",
-                                detail=event.message,
-                            )
                     if ctx.cancelled.is_set():
                         log_input_event(
                             _logger,
@@ -703,8 +640,6 @@ class ExecutorAdapter(HarnessApp):
                     # --- End tracing ---
                     self._translate_event(event, ctx)
                     if isinstance(event, TurnComplete):
-                        if self._startup_source == "native":
-                            opening_settled()
                         log_input_event(
                             _logger,
                             "native_input_execution_finished",
@@ -816,8 +751,6 @@ class ExecutorAdapter(HarnessApp):
             if self._executor is not None:
                 await self._executor.interrupt_session(self._session_key)
         except BaseException as exc:
-            if isinstance(exc, StartupPermissionUnavailable):
-                clean_exit = True
             _turn_outcome = "cancelled" if isinstance(exc, asyncio.CancelledError) else "error"
             if input_identity and not input_outcome_logged:
                 log_input_event(

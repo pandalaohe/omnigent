@@ -1,6 +1,7 @@
 import type { AssistantMessagePhase, TerminalCommandSubmission } from "./conversationItems";
 import type { McpAppResource } from "./mcpAppResource";
 import type { NativePermissionDelivery } from "./nativePermissionDelivery";
+import type { PermissionReviewRecord } from "./permissionReview";
 import type { TerminalAccessRequest } from "./terminalAccess";
 import type { JournalEntry } from "./sessionJournal";
 // Mirrors sdks/python-client/omnigent_client/_events.py.
@@ -29,7 +30,6 @@ import type {
   RememberScope,
   Response,
   SandboxLaunchStage,
-  SessionStartupStatus,
 } from "./types";
 
 /** Provider-native tool item types. */
@@ -191,8 +191,17 @@ export interface PolicyDenied {
   phase: string;
 }
 
+/** Verdict emitted by the central auto-permission reviewer (no argument excerpts). */
+export interface PermissionReviewEvent {
+  type: "permission_review";
+  conversationId: string;
+  responseId?: string;
+  review: PermissionReviewRecord;
+}
+
 export interface ElicitationRequest {
   triage?: ApprovalTriage;
+  reviewerReason?: string | null;
   terminalAccess?: TerminalAccessRequest | null;
   nativeDelivery?: NativePermissionDelivery;
   type: "elicitation_request";
@@ -852,12 +861,6 @@ export interface SessionSandboxStatusEvent {
   details?: string | null;
 }
 
-export interface SessionStartupEvent {
-  type: "session_startup";
-  conversationId: string;
-  startup: SessionStartupStatus | null;
-}
-
 /** Startup state of one harness MCP server (Codex's `McpServerStartupState`). */
 export type McpServerStartupState = "starting" | "ready" | "failed" | "cancelled";
 
@@ -1198,6 +1201,7 @@ export type StreamEvent =
   | ElicitationRequest
   | ElicitationResolved
   | PolicyDenied
+  | PermissionReviewEvent
   | SessionStatusEvent
   | SessionUsageEvent
   | SessionModelEvent
@@ -1213,7 +1217,6 @@ export type StreamEvent =
   | SessionTodosEvent
   | SessionTerminalPendingEvent
   | SessionSandboxStatusEvent
-  | SessionStartupEvent
   | SessionMcpStartupEvent
   | SessionInputConsumedEvent
   | {

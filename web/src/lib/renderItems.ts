@@ -1,6 +1,7 @@
 import type { SentViewingSource } from "./activeViewingTarget";
 import type { McpAppResource } from "./mcpAppResource";
 import type { NativePermissionDelivery } from "./nativePermissionDelivery";
+import type { PermissionReviewRecord } from "./permissionReview";
 import type { TerminalAccessRequest } from "./terminalAccess";
 // Block walker — converts a flat `AnyBlock[]` into a list of bubble
 // groups for the JSX layer to map over.
@@ -109,6 +110,7 @@ export type RenderItem =
       state: ToolState;
       startedAt: number | null;
       duration: number | undefined;
+      permissionReview?: PermissionReviewRecord;
     }
   | {
       kind: "native_tool";
@@ -163,6 +165,7 @@ export type RenderItem =
   | {
       kind: "elicitation";
       triage?: ElicitationBlock["triage"];
+      reviewerReason?: string | null;
       terminalAccess?: TerminalAccessRequest | null;
       nativeDelivery?: NativePermissionDelivery;
       itemId: string | null;
@@ -422,7 +425,7 @@ function newestAssistantTurnId(blocks: AnyBlock[]): string | null {
     ) {
       return null;
     }
-    if (isNonRenderingBlock(b) || b.type === "tool_result" || isSubagentActivityBlock(b)) continue;
+    if (isNonRenderingBlock(b) || isFoldedSidecarBlock(b) || isSubagentActivityBlock(b)) continue;
     if (isAnonymousRid(b.ctx.responseId)) continue;
     return b.ctx.responseId;
   }
@@ -786,16 +789,52 @@ function reusablePrefix(
   // bubble's card — reuse would render that card without its output.
   // Older region results were folded by the rebuild that admitted them.
   // Rid-scoped: a backdated result for a reused callId targets the prefix, not the live group.
+  const prefixBareCallIds = new Set<string>();
+  const prefixUnscopedReviewCallIds = new Set<string>();
+  for (let j = 0; j < startBlock; j += 1) {
+    const blk = blocks[j]!;
+    if (blk.type === "tool_group") {
+      for (const ex of blk.executions) {
+        prefixBareCallIds.add(ex.callId);
+      }
+    } else if (
+      blk.type === "permission_review" &&
+      !blk.ctx.responseId &&
+      blk.review.binding.callId
+    ) {
+      prefixUnscopedReviewCallIds.add(blk.review.binding.callId);
+    }
+  }
   const regionCallIds = new Set<string>();
+  const regionBareCallIds = new Set<string>();
   for (let j = startBlock; j < blocks.length; j += 1) {
     const blk = blocks[j]!;
     if (blk.type !== "tool_group") continue;
-    for (const ex of blk.executions) regionCallIds.add(`${blk.ctx.responseId}:${ex.callId}`);
+    for (const ex of blk.executions) {
+      regionCallIds.add(`${blk.ctx.responseId}:${ex.callId}`);
+      regionBareCallIds.add(ex.callId);
+    }
   }
   for (let j = Math.max(startBlock, cache.blocks.length); j < blocks.length; j += 1) {
     const blk = blocks[j]!;
     if (blk.type === "tool_result" && !regionCallIds.has(`${blk.ctx.responseId}:${blk.callId}`)) {
       return null;
+    }
+    if (blk.type === "tool_group") {
+      for (const ex of blk.executions) {
+        if (prefixUnscopedReviewCallIds.has(ex.callId)) {
+          return null;
+        }
+      }
+    }
+    if (blk.type === "permission_review" && blk.review.binding.callId) {
+      const callId = blk.review.binding.callId;
+      const inRegion = blk.ctx.responseId
+        ? regionCallIds.has(`${blk.ctx.responseId}:${callId}`)
+        : regionBareCallIds.has(callId) && !prefixBareCallIds.has(callId);
+      if (!inRegion) {
+        return null;
+      }
     }
   }
   // Drop every bubble the rewalked region produced, including standalone
@@ -923,6 +962,39 @@ function walkBubbles(
       crossBubbleResults.set(`${blk.ctx.responseId}:${blk.callId}`, blk);
     }
   }
+  // Reviewer verdicts may arrive before or after their matching function_call block.
+  // Scope live verdicts by (responseId, callId) so reused callIds across turns never
+  // cross-pollinate; allow bare-callId fallback only for pre-response blocks whose
+  // callId appears unambiguously once across the transcript.
+  const callIdCounts = new Map<string, number>();
+  for (const blk of blocks) {
+    if (blk.type !== "tool_group") continue;
+    for (const ex of blk.executions) {
+      callIdCounts.set(ex.callId, (callIdCounts.get(ex.callId) ?? 0) + 1);
+    }
+  }
+  const scopedReviews = new Map<string, PermissionReviewRecord>();
+  const unscopedReviews = new Map<string, PermissionReviewRecord | null>();
+  for (const blk of blocks) {
+    if (blk.type !== "permission_review" || !blk.review.binding.callId) continue;
+    const callId = blk.review.binding.callId;
+    if (blk.ctx.responseId) {
+      scopedReviews.set(`${blk.ctx.responseId}:${callId}`, blk.review);
+    } else if (callIdCounts.get(callId) === 1) {
+      const prev = unscopedReviews.get(callId);
+      unscopedReviews.set(callId, prev === undefined ? blk.review : null);
+    }
+  }
+  const crossBubbleReviews: ReviewLookup = {
+    resolve(responseId: string, callId: string): PermissionReviewRecord | undefined {
+      const scoped = responseId ? scopedReviews.get(`${responseId}:${callId}`) : undefined;
+      if (scoped) return scoped;
+      if (callIdCounts.get(callId) === 1) {
+        return unscopedReviews.get(callId) ?? undefined;
+      }
+      return undefined;
+    },
+  };
   // A session/turn chip reads as the verdict on the message that triggered it,
   // so it renders below that message. Persistence order varies by harness:
   // native paths write the decision first, others write it after.
@@ -1181,7 +1253,7 @@ function walkBubbles(
       // call's card by callId) — don't let a backdated one split the
       // open bubble. Anonymous blocks never carry turn identity.
       const curRid = cur.ctx.responseId;
-      if (cur.type !== "tool_result" && !isAnonymousRid(curRid) && curRid !== groupResponseId) {
+      if (!isFoldedSidecarBlock(cur) && !isAnonymousRid(curRid) && curRid !== groupResponseId) {
         if (
           !isAnonymousRid(groupResponseId) &&
           (isStandaloneSentinelBlock(cur) || groupOpenedOnSentinel)
@@ -1193,9 +1265,9 @@ function walkBubbles(
       i += 1;
     }
     const groupBlocks = blocks.slice(groupStart, i).filter(isAssistantSideBlock);
-    // A group of only tool_results renders nothing itself — skip it so
-    // an orphan late output doesn't paint an empty assistant bubble.
-    if (groupBlocks.length > 0 && groupBlocks.every((bk) => bk.type === "tool_result")) {
+    // A group of only folded sidecars (tool_result / permission_review) renders
+    // nothing itself — skip it so an orphan event doesn't paint an empty bubble.
+    if (groupBlocks.length > 0 && groupBlocks.every(isFoldedSidecarBlock)) {
       if (handoverRows.length > 0) {
         lastBubbleStart = groupStart;
         lastBubbleCount = handoverRows.length;
@@ -1213,21 +1285,21 @@ function walkBubbles(
 
     const subIndex = subIndexByResp.get(groupResponseId) ?? 0;
     subIndexByResp.set(groupResponseId, subIndex + 1);
-    // Absorbed tool_results don't key the bubble: a backdated one would flip stableId mid-stream.
+    // Absorbed tool_results / permission_reviews don't key the bubble.
     // Skip `live:` preview ids for keying — the authoritative item
     // replaces the preview in place, and keying off the transient id
     // would remount the whole bubble at that swap.
     const firstItemId =
       groupBlocks.find(
         (bk) =>
-          bk.type !== "tool_result" &&
+          !isFoldedSidecarBlock(bk) &&
           bk.ctx.itemId !== null &&
           !bk.ctx.itemId.startsWith(LIVE_ITEM_PREFIX),
       )?.ctx.itemId ?? null;
     // A bubble opened by a streamed block is keyed by that block's response id: ids that
     // commit afterwards (a tool call, the id stamped onto its text) or a later step's
     // response id would otherwise change the key and remount the reply mid-turn.
-    const opener = groupBlocks.find((bk) => bk.type !== "tool_result");
+    const opener = groupBlocks.find((bk) => !isFoldedSidecarBlock(bk));
     const liveOpener =
       opener !== undefined && arrivedLive(opener) && !isAnonymousRid(opener.ctx.responseId)
         ? opener.ctx.responseId
@@ -1263,7 +1335,8 @@ function walkBubbles(
     const groupCreatedAtS = workBlocks
       .filter(
         (bk) =>
-          bk.type !== "tool_result" || localResultKeys.has(`${bk.ctx.responseId}:${bk.callId}`),
+          bk.type !== "permission_review" &&
+          (bk.type !== "tool_result" || localResultKeys.has(`${bk.ctx.responseId}:${bk.callId}`)),
       )
       .map((bk) => bk.ctx.createdAtS ?? bk.ctx.clientCreatedAtS)
       .reduce<number | undefined>(
@@ -1286,6 +1359,7 @@ function walkBubbles(
         groupBlocks,
         lifecycle,
         crossBubbleResults,
+        crossBubbleReviews,
         liveTurnId !== null && groupResponseId === liveTurnId,
         workBlocks,
       ),
@@ -1552,6 +1626,11 @@ function isNonRenderingBlock(b: AnyBlock): boolean {
   return b.type === "response_start" || b.type === "response_end";
 }
 
+/** Sidecar blocks that fold into a tool call by `callId` and never render standalone. */
+function isFoldedSidecarBlock(b: AnyBlock): boolean {
+  return b.type === "tool_result" || b.type === "permission_review";
+}
+
 /**
  * Blocks that may sit between a routing chip and the message it routes.
  *
@@ -1667,7 +1746,7 @@ function isNoticeTransparent(b: AnyBlock): boolean {
   return (
     isSubagentActivityBlock(b) ||
     isNonRenderingBlock(b) ||
-    b.type === "tool_result" ||
+    isFoldedSidecarBlock(b) ||
     b.type === "file"
   );
 }
@@ -1792,16 +1871,21 @@ function groupHasInterruptedText(blocks: AnyBlock[]): boolean {
  * live tool phase. `turnWork` is the span `turnWorkedForS` measures,
  * which task markers measure their place in the turn against.
  */
+interface ReviewLookup {
+  resolve: (responseId: string, callId: string) => PermissionReviewRecord | undefined;
+}
+
 function buildAssistantItems(
   groupBlocks: AnyBlock[],
   lifecycle: ActiveResponse["state"],
   crossBubbleResults: Map<string, ToolResultBlock>,
+  crossBubbleReviews: ReviewLookup,
   sessionLive = false,
   turnWork: AnyBlock[] = [],
 ): RenderItem[] {
-  // Results render only by folding into a call's card — strip them so
-  // an absorbed out-of-band result can't split a text/reasoning run.
-  const blocks = groupBlocks.filter((b) => b.type !== "tool_result");
+  // Sidecar blocks render only by folding into a call's card — strip them so
+  // an absorbed out-of-band event can't split a text/reasoning run.
+  const blocks = groupBlocks.filter((b) => !isFoldedSidecarBlock(b));
   const liveToolCallIds = trailingLiveToolCallIds(blocks, lifecycle, sessionLive);
 
   // Pre-compute: is there any non-empty TextDone in this bubble?
@@ -1870,6 +1954,7 @@ function buildAssistantItems(
           b.ctx.timestamp,
           // Rid-scoped lookup: a reused callId can't adopt another turn's output.
           crossBubbleResults.get(`${b.ctx.responseId}:${ex.callId}`),
+          crossBubbleReviews.resolve(b.ctx.responseId, ex.callId),
           lifecycle,
           liveToolCallIds.has(ex.callId),
         );
@@ -1982,6 +2067,7 @@ function buildAssistantItems(
       items.push({
         kind: "elicitation",
         triage: b.triage,
+        ...(b.reviewerReason ? { reviewerReason: b.reviewerReason } : {}),
         ...(b.nativeDelivery ? { nativeDelivery: b.nativeDelivery } : {}),
         itemId: b.ctx.itemId,
         elicitationId: b.elicitationId,
@@ -2044,7 +2130,7 @@ function trailingLiveToolCallIds(
 
   for (let i = blocks.length - 1; i >= 0; i -= 1) {
     const b = blocks[i]!;
-    if (b.type === "tool_result") continue;
+    if (isFoldedSidecarBlock(b)) continue;
     if (b.type === "native_tool") continue;
     if (b.type !== "tool_group") break;
     for (const ex of b.executions) {
@@ -2123,10 +2209,12 @@ function toolItem(
   itemId: string | null,
   startedAtTimestamp: number,
   result: ToolResultBlock | undefined,
+  review: PermissionReviewRecord | undefined,
   lifecycle: ActiveResponse["state"],
   isLiveToolCall: boolean,
 ): Extract<RenderItem, { kind: "tool" }> {
   const output = result?.output ?? execution.output ?? null;
+  const permissionReview = execution.permissionReview ?? review;
   const startedAt = startedAtTimestamp > 0 ? startedAtTimestamp : null;
   const duration =
     result !== undefined && startedAt !== null && result.ctx.timestamp >= startedAt
@@ -2150,7 +2238,16 @@ function toolItem(
     state = "no-output";
   }
 
-  return { kind: "tool", itemId, execution, output, state, startedAt, duration };
+  return {
+    kind: "tool",
+    itemId,
+    execution,
+    output,
+    state,
+    startedAt,
+    duration,
+    ...(permissionReview ? { permissionReview } : {}),
+  };
 }
 
 /** Same keys, each value strictly equal. */

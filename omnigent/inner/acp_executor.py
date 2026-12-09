@@ -136,7 +136,6 @@ from omnigent.process_logging import current_process_log_path, display_log_path
 from omnigent.runner.identity import OMNIGENT_SESSION_ID_ENV_VAR
 from omnigent.runtime.content_resolver import MAX_ATTACHMENT_UPLOAD_BYTES
 from omnigent.runtime.tool_call_deadline import pause_tool_call_deadline
-from omnigent.startup_evidence import claim_startup_boundary, opening_settled
 from omnigent.startup_protocol import ContextEvidenceV2
 from omnigent.tools.exposure import CALL_TOOL, SEARCH_TOOL, unwrap_meta_call
 
@@ -2809,21 +2808,23 @@ class AcpExecutor(Executor):
     # Low-level ACP transport
     # ------------------------------------------------------------------
 
-    async def _start_process(self) -> None:
+    async def _start_process(self, *, requested_model: str | None = None) -> None:
         attempt = self._context_source.begin_process()
         try:
-            await self._start_process_unobserved()
+            await self._start_process_unobserved(requested_model=requested_model)
         except BaseException:
             self._context_source.failed(attempt)
             raise
         finally:
             self._context_source.process_started()
 
-    async def _start_process_unobserved(self) -> None:
+    async def _start_process_unobserved(self, *, requested_model: str | None = None) -> None:
         """Start the configured ACP agent as an asyncio subprocess.
 
         The StreamReader limit is raised to 16 MiB so a large ``session/new``
         response or tool-output line can't hit the default 64 KiB per-line cap.
+
+        :param requested_model: The starting turn's model pick, or ``None``.
         """
         # Re-validate cwd before every spawn and respawn: the workspace may have
         # been deleted after __init__, and this error flows through
@@ -2855,10 +2856,12 @@ class AcpExecutor(Executor):
         self._model_options = []
         env = self._build_spawn_env()
         try:
-            resolved_argv: list[str] | None = None
+            # After the session reset, so a previous session's model never leaks in.
+            launch_argv = self._launch_argv(self._model_override_target(requested_model))
+            resolved_argv: list[str] | None = None if launch_argv == self._argv else launch_argv
             if IS_WINDOWS:
                 resolved_argv, shim_env = resolve_windows_command_argv(
-                    self._argv, env=env, is_windows=True
+                    launch_argv, env=env, is_windows=True
                 )
                 if shim_env:
                     merged_env = merge_shim_env(
@@ -3520,6 +3523,23 @@ class AcpExecutor(Executor):
     # ------------------------------------------------------------------
     # ACP handshake
     # ------------------------------------------------------------------
+
+    def _launch_argv(self, model: str | None) -> list[str]:
+        """Return the spawn argv, naming *model* for ``agy acp``.
+
+        ``agy acp`` rejects ``--model``; agy's global flag goes before the
+        subcommand. agy keeps ACP sessions on their own default (the model is
+        still selected over ACP), while a launcher in front of it can read it.
+        """
+        if not model or model == "__default__" or not self._is_agy_acp:
+            return list(self._argv)
+        from omnigent.models.model_override import validate_model_override
+
+        try:
+            model = validate_model_override(model)
+        except ValueError:
+            return list(self._argv)
+        return [self._argv[0], f"--model={model}", *self._argv[1:]]
 
     def _is_agy_command(self) -> bool:
         config = getattr(self, "_config", None)
@@ -7915,10 +7935,10 @@ class AcpExecutor(Executor):
         # told which Omnigent session they belong to.
         self._capture_omnigent_session_id(config)
         try:
-            if self._proc is None or self._proc.returncode is not None or self._session_id is None:
-                await claim_startup_boundary("executor_prepare")
             if self._proc is None or self._proc.returncode is not None:
-                await self._start_process()
+                await self._start_process(
+                    requested_model=config.model if config is not None else None
+                )
             self._start_effort = config.extra.get("reasoning_effort") if config else None
             self._initialization_deadline = (
                 asyncio.get_running_loop().time() + self._config.init_timeout_s
@@ -8342,7 +8362,6 @@ class AcpExecutor(Executor):
             if sending_panel_guidance:
                 self._panel_guidance_sent = True
 
-            opening_settled()
             tool_window = max(_RUNNING_TOOL_TIMEOUT_SECONDS, _PROMPT_TIMEOUT_SECONDS)
             deadline = self._now() + _PROMPT_TIMEOUT_SECONDS
             notification_deadline = deadline

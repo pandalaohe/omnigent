@@ -475,14 +475,19 @@ def test_pi_native_cold_resume_keeps_result_before_message_sent_during_tool(
         bridge = (
             stack.runner_home / ".omnigent/pi-native" / bridge_dir_for_session_id(session_id).name
         )
-        intervention = bridge / "auto-retry-intervention.json"
-        before_steer = intervention.read_text() if intervention.is_file() else ""
+        prompt_state = bridge / "auto-retry.json"
+
+        def prompt_generation() -> int:
+            # Pi's input handler starts a native prompt generation for every input.
+            if not prompt_state.is_file():
+                return 0
+            return int(json.loads(prompt_state.read_text())["snapshot"]["generation"])
+
+        before_steer = prompt_generation()
         send_user_text(client, session_id=session_id, text=steer)
         _wait(
             lambda: (
-                intervention.is_file()
-                and intervention.read_text() != before_steer
-                and not any((bridge / "inbox").glob("*.json"))
+                prompt_generation() > before_steer and not any((bridge / "inbox").glob("*.json"))
             )
         )
         release.touch()

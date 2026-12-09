@@ -27,6 +27,7 @@ _LONG_MEMBER = "example-member-with-an-uncommonly-long-account-name-for-testing"
 _SETTINGS = {
     "account": ("Account", "Sign out"),
     "admin": ("Admin settings", "Nested agent destinations"),
+    "cold-archive": ("Cold archive", "September migration"),
     "agents": ("Agents", "Show Agent badges"),
     "api-keys": ("API keys", "No API keys yet."),
     "appearance": ("Appearance", "Interface typography"),
@@ -49,7 +50,7 @@ _SETTINGS = {
         "No global policies configured. Add one to apply it to all sessions.",
     ),
     "sharing": ("Session sharing", "Sharing mode"),
-    "shortcuts": ("Keyboard shortcuts", "Show key bar on this page"),
+    "shortcuts": ("Keyboard shortcuts", "Start a new session"),
     "system": ("System", "Usage telemetry"),
     "updates": ("Updates", "Update settings are unavailable."),
 }
@@ -427,6 +428,7 @@ def test_settings_layout(
             "enabled_connections": ["mcp", "github"],
             "api_keys_available": True,
             "sibling_sessions": True,
+            "session_archive_available": True,
             "telemetry": {"enabled": False, "locked": False, "source": "default"},
             "features": {},
         },
@@ -488,6 +490,61 @@ def test_settings_layout(
     browser_contract.json("/v1/mcp-registry/services", {"data": [], "next_cursor": None})
     browser_contract.json("/v1/policies", list_payload([]))
     browser_contract.json("/v1/policy-registry", list_payload([]))
+    browser_contract.json(
+        "/v1/session-archive",
+        {
+            "object": "session_archive",
+            "archive_dir": "/opt/work/omnigent/cold",
+            "retention_months": 2,
+            "retention_months_config_default": 2,
+            "retention_months_override": None,
+            "retention_months_max": 120,
+            "dry_run": True,
+            "state": "dry-run",
+            "folder_ready": True,
+            "blocked_reason": None,
+            "blocked_detail": None,
+            "archive_id": "arch-layout-1",
+            "free_bytes": 10_737_418_240,
+            "can_initialize": False,
+            "cutoff": 1790812800,
+            "cutoff_iso": "2026-10-01T00:00:00Z",
+            "last_run": {"mode": "dry-run", "trees_packed": 0, "sessions_deleted": 0, "errors": 0},
+            "months": [
+                {
+                    "month": "2026-09",
+                    "tree_count": 1,
+                    "session_count": 3,
+                    "size_bytes": 80_000,
+                    "restorable_tree_count": 1,
+                    "restored_tree_count": 0,
+                }
+            ],
+        },
+    )
+    browser_contract.json(
+        "/v1/session-archive/months/2026-09",
+        {
+            "workspace_id": 0,
+            "month": "2026-09",
+            "trees": [
+                {
+                    "root_id": "11111111111111111111111111111111",
+                    "title": "September migration",
+                    "month": "2026-09",
+                    "member_count": 3,
+                    "last_activity": 1758326400,
+                    "archived_at": 1758412800,
+                    "packed_at": 1796600000,
+                    "size_bytes": 80_000,
+                    "status": "deleted",
+                    "generations_count": 1,
+                    "missing_blob_count": 0,
+                    "live_member_count": 0,
+                }
+            ],
+        },
+    )
     if section == "agents":
         browser_contract.json("/v1/agents/with-sessions", {"agent_ids": []})
         browser_contract.json(
@@ -607,9 +664,12 @@ def test_settings_layout(
         main.get_by_role("link", name="Codex SDK details").click()
         edit_badge = page.get_by_role("button", name="Edit badge for Codex SDK")
         expect(edit_badge).to_be_visible(timeout=5_000)
-        expect(page.get_by_role("heading", name="This agent")).to_be_visible()
+        expect(page.get_by_role("tab", name="Defaults & limits")).to_have_attribute(
+            "aria-selected", "true"
+        )
         expect(page.get_by_role("heading", name="Defaults per host")).to_be_visible()
         page.screenshot(path=str(Path(output_path) / f"agent-detail-{width}.png"))
+        page.get_by_role("tab", name="Machine setup").click()
         terminal_card = page.get_by_test_id("agent-terminal-access-card")
         expect(terminal_card).to_be_visible(timeout=5_000)
         terminal_switch = page.get_by_test_id("agent-allow-terminals-codex")
@@ -1098,6 +1158,10 @@ def _seed_right_panel_html_contract(
         {"available": True, "root": "/opt/work/omnigent/fork/demo"},
     )
     chat.contract.json(
+        f"/v1/sessions/{sid}/resources/environments/default/changes",
+        list_payload([]),
+    )
+    chat.contract.json(
         f"/v1/sessions/{sid}/resources/environments/default/filesystem",
         {
             "object": "list",
@@ -1524,3 +1588,1510 @@ def test_compact_desktop_preserves_wide_rail_minimum_with_a_500px_sidebar(
     chat_box = page.locator("[data-chat-surface]").bounding_box()
     assert chat_box is not None and 458 <= chat_box["width"] <= 462
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
+
+
+def test_right_panel_docked_file_tree_desktop_and_phone(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    output_path: str,
+) -> None:
+    """Right panel docks the file list beside an open file at threshold without narrowing chat."""
+    chat = chat_session_contract
+    sid = chat.session_id
+    readme_text = (
+        "# Workspace overview\n\n"
+        "This fixture exercises the docked file list column in the right panel.\n"
+    )
+    notes_text = (
+        "# Release notes\n\n"
+        "- Docked file list keeps a fixed width while the right panel widens.\n"
+        "- Dragging the tree handle persists the width across reload.\n"
+    )
+    app_ts_text = "export function describeLayout(): string {\n  return 'docked-file-tree';\n}\n"
+    preview_html = (
+        "<!doctype html><html><body style='margin:0;padding:16px'>"
+        "<div style='width:760px'><h1>Rendered HTML preview</h1>"
+        "<p>Pointer dragging the docked tree handle crosses this iframe.</p></div>"
+        "</body></html>"
+    )
+    html_nonce = "docked-tree-html-nonce"
+    chat.set_items(
+        [
+            message_item(
+                "u1", "user", "Open README.md so we can browse workspace files.", response_id="r1"
+            ),
+            message_item(
+                "a1", "assistant", "Opened README.md in the right panel.", response_id="r2"
+            ),
+        ]
+    )
+    chat.contract.json(
+        f"/v1/sessions/{sid}/resources/environments/default",
+        {
+            "id": "default",
+            "available": True,
+            "root": "/opt/work/omnigent/fork/demo",
+            "metadata": {"root": "/opt/work/omnigent/fork/demo", "home": "/opt/work/home-dir"},
+        },
+    )
+    chat.contract.json(
+        f"/v1/sessions/{sid}/resources/environments/default/changes",
+        list_payload([]),
+    )
+    chat.contract.json(
+        f"/v1/sessions/{sid}/resources/environments/default/filesystem",
+        {
+            "object": "list",
+            "data": [
+                {
+                    "path": "README.md",
+                    "name": "README.md",
+                    "type": "file",
+                    "bytes": len(readme_text),
+                },
+                {"path": "notes.md", "name": "notes.md", "type": "file", "bytes": len(notes_text)},
+                {
+                    "path": "preview.html",
+                    "name": "preview.html",
+                    "type": "file",
+                    "bytes": len(preview_html),
+                },
+                {
+                    "path": "src/app.ts",
+                    "name": "app.ts",
+                    "type": "file",
+                    "bytes": len(app_ts_text),
+                },
+            ],
+        },
+    )
+    for file_path, content_type, body in (
+        ("README.md", "text/markdown", readme_text),
+        ("notes.md", "text/markdown", notes_text),
+        ("preview.html", "text/html", preview_html),
+        ("src/app.ts", "text/typescript", app_ts_text),
+    ):
+        chat.contract.json(
+            f"/v1/sessions/{sid}/resources/environments/default/filesystem/{file_path}",
+            {
+                "object": "session.environment.filesystem.file_content",
+                "path": file_path,
+                "content_type": content_type,
+                "encoding": "utf-8",
+                "content": body,
+                "bytes": len(body),
+            },
+        )
+    chat.contract.json(
+        f"/v1/sessions/{sid}/artifacts",
+        {
+            "url": "/v1/artifacts/docked-token/preview.html",
+            "nonce": html_nonce,
+            "kind": "bundle",
+            "expires_at": None,
+        },
+        method="POST",
+    )
+
+    def serve_preview_artifact(route: Route) -> None:
+        injected = _inject_in_frame_assets(preview_html.encode(), html_nonce)
+        assert injected is not None
+        route.fulfill(content_type="text/html", body=injected)
+
+    chat.contract.route(
+        chat.contract.base_url + "/v1/artifacts/docked-token/preview.html",
+        serve_preview_artifact,
+    )
+    chat.contract.json(f"/v1/sessions/{sid}/comments", {"data": []})
+    chat.contract.json(f"/v1/sessions/{sid}/policies", list_payload([]))
+    chat.contract.json("/v1/policy-registry", list_payload([]))
+    chat.contract.json(f"/v1/sessions/{sid}/owner", {"owner": None})
+    _install_right_panel_seed(
+        page,
+        sid,
+        "docked_file_tree_seeded",
+        {
+            "sidebarWidthPx": 280,
+            "inlinePanelWidthPx": 480,
+            "inlinePanelKindWidthsPx": {},
+            "inlinePanelChatReserveWidthPx": 875,
+        },
+    )
+
+    shot_dir = Path(output_path)
+    shot_dir.mkdir(parents=True, exist_ok=True)
+    # Sidebar (280) + chat reserve (875) + gap (8) = 1163 -> rail width = viewport - 1163.
+    open_live(page, chat, {"width": 2262, "height": 900})
+    page.goto(f"{chat.url}?file=README.md")
+    rail = page.get_by_role("complementary", name="Workspace")
+    chat_surface = page.locator("[data-chat-surface]")
+    docked_tree = rail.get_by_test_id("workspace-docked-file-tree")
+    expect(rail).to_be_visible(timeout=15_000)
+    expect(rail).to_have_css("width", "1099px", timeout=10_000)
+    expect(docked_tree).to_have_count(0)
+    page.screenshot(path=str(shot_dir / "docked-tree-below-threshold.png"))
+
+    # At exact default threshold (800 + 300 = 1100px): tree docks at 300px, file view gets 800px.
+    page.set_viewport_size({"width": 2263, "height": 900})
+    expect(rail).to_have_css("width", "1100px", timeout=10_000)
+    expect(docked_tree).to_be_visible(timeout=10_000)
+    expect(docked_tree).to_have_css("width", "300px", timeout=10_000)
+    expect(docked_tree.get_by_role("button", name="README.md", exact=True)).to_be_visible(
+        timeout=10_000
+    )
+    expect(docked_tree.get_by_role("button", name="README.md", exact=True)).to_have_attribute(
+        "aria-current", "page", timeout=10_000
+    )
+    chat_box_docked = chat_surface.bounding_box()
+    assert chat_box_docked is not None
+    file_slot = rail.get_by_test_id("workspace-file-view-slot")
+    tree_box_at = docked_tree.bounding_box()
+    file_box_at = file_slot.bounding_box()
+    assert tree_box_at is not None and file_box_at is not None
+    assert tree_box_at["x"] + tree_box_at["width"] <= file_box_at["x"] + 1
+    assert 798 <= file_box_at["width"] <= 802
+    assert_layout(docked_tree, "docked-tree-at-threshold-tree", shot_dir)
+    assert_layout(file_slot, "docked-tree-at-threshold-viewer", shot_dir)
+    page.screenshot(path=str(shot_dir / "docked-tree-at-threshold.png"))
+
+    # Above threshold (1400px rail): tree stays fixed at 300px while the file view widens.
+    page.set_viewport_size({"width": 2563, "height": 900})
+    expect(rail).to_have_css("width", "1400px", timeout=10_000)
+    expect(docked_tree).to_have_css("width", "300px", timeout=10_000)
+    file_slot_box = file_slot.bounding_box()
+    assert file_slot_box is not None and 1096 <= file_slot_box["width"] <= 1102
+    assert_layout(docked_tree, "docked-tree-above-threshold-tree", shot_dir)
+    assert_layout(file_slot, "docked-tree-above-threshold-viewer", shot_dir)
+    page.screenshot(path=str(shot_dir / "docked-tree-above-threshold.png"))
+
+    # Clicking a file in the docked tree switches the open file and renders its body on the right.
+    docked_tree.get_by_role("button", name="notes.md", exact=True).click()
+    expect(page).to_have_url(re.compile(r"file=notes\.md"), timeout=10_000)
+    expect(docked_tree.get_by_role("button", name="notes.md", exact=True)).to_have_attribute(
+        "aria-current", "page", timeout=10_000
+    )
+    expect(file_slot).to_contain_text("Release notes", timeout=10_000)
+
+    # Open an HTML preview and pointer-drag the tree handle right across the iframe.
+    docked_tree.get_by_role("button", name="preview.html", exact=True).click()
+    expect(page).to_have_url(re.compile(r"file=preview\.html"), timeout=10_000)
+    expect(file_slot.locator("iframe")).to_be_visible(timeout=10_000)
+    tree_handle = rail.get_by_test_id("workspace-docked-file-tree-resize-handle")
+    content_box = rail.locator("[data-workspace-panel-content]").bounding_box()
+    handle_box = tree_handle.bounding_box()
+    assert content_box is not None and handle_box is not None
+    start_x = handle_box["x"] + handle_box["width"] / 2
+    start_y = handle_box["y"] + handle_box["height"] / 2
+    target_x = content_box["x"] + 380
+    page.mouse.move(start_x, start_y)
+    page.mouse.down()
+    page.mouse.move(target_x, start_y, steps=8)
+    page.mouse.up()
+    expect(docked_tree).to_have_css("width", "380px", timeout=10_000)
+
+    # Reload without reseeding restores the remembered 380px width; switch back to README.md
+    # so the docked vs undocked chat-width comparison uses the exact same open file and viewport.
+    page.reload()
+    expect(docked_tree).to_be_visible(timeout=15_000)
+    expect(docked_tree).to_have_css("width", "380px", timeout=10_000)
+    docked_tree.get_by_role("button", name="README.md", exact=True).click()
+    expect(page).to_have_url(re.compile(r"file=README\.md"), timeout=10_000)
+    expect(file_slot).to_contain_text("Workspace overview", timeout=10_000)
+
+    # Back at 2263px (1100px rail < 800 + 380 = 1180px): tree undocks, chat width stays identical.
+    page.set_viewport_size({"width": 2263, "height": 900})
+    expect(rail).to_have_css("width", "1100px", timeout=10_000)
+    expect(docked_tree).to_have_count(0)
+    chat_box_undocked = chat_surface.bounding_box()
+    assert chat_box_undocked is not None
+    assert abs(chat_box_docked["width"] - chat_box_undocked["width"]) <= 1
+
+    # Phone 390px: opening a file uses the fixed mobile overlay viewer with the rail hidden,
+    # no docked tree, and zero horizontal document overflow.
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.goto(f"{chat.url}?file=README.md")
+    expect(rail).to_be_hidden(timeout=15_000)
+    mobile_viewer = page.get_by_test_id("file-viewer")
+    expect(mobile_viewer).to_be_visible(timeout=15_000)
+    expect(mobile_viewer).to_have_css("position", "fixed", timeout=10_000)
+    expect(mobile_viewer).to_contain_text("Workspace overview", timeout=15_000)
+    expect(page.get_by_test_id("workspace-docked-file-tree")).to_have_count(0)
+    assert_layout(mobile_viewer, "docked-tree-phone-390", shot_dir)
+    overflow = page.evaluate("() => document.documentElement.scrollWidth - window.innerWidth")
+    assert overflow <= 1, f"390px phone viewport overflowed horizontally by {overflow}px"
+    page.screenshot(path=str(shot_dir / "docked-tree-phone-390.png"))
+
+
+_CODEX_COMPACT_MODELS = [
+    "provider-a/gpt-5.6-luna",
+    "provider-a/gpt-6-astra",
+    "provider-a/gpt-6.1-sol",
+    "gpt-5.6-sol",
+    "gpt-6-astra",
+    "gpt-6-sol",
+    "gpt-6.1-sol",
+    "gpt-6.2-sol",
+]
+_CLAUDE_COMPACT_MODELS = ["claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"]
+
+
+def _seed_compact_agents_fixtures(
+    browser_contract: BrowserContract,
+    *,
+    extra_hosts: int = 0,
+) -> None:
+    hosts: list[dict[str, Any]] = [
+        {
+            "host_id": "host-a",
+            "name": "host-a.local",
+            "owner": "example",
+            "platform": "darwin",
+            "status": "online",
+            "harness_login_supported": True,
+            "harness_accounts_supported": True,
+            "gateway_inference": {},
+            "harness_accounts": {
+                "codex": {"kind": "chatgpt", "email": "user@example.test", "plan": "Pro"},
+                "claude": {"kind": "subscription", "email": "user@example.test", "plan": "Max"},
+            },
+            "configured_harnesses": {
+                "codex-native": True,
+                "codex": True,
+                "claude-native": True,
+                "claude-sdk": True,
+                "pi-native": True,
+            },
+        },
+        {
+            "host_id": "host-b",
+            "name": "host-b.local",
+            "owner": "example",
+            "platform": "linux",
+            "status": "online",
+            "harness_login_supported": False,
+            "harness_accounts_supported": False,
+            "gateway_inference": {},
+            "harness_accounts": {},
+            "configured_harnesses": {
+                "codex-native": True,
+                "claude-native": True,
+                "pi-native": True,
+            },
+        },
+    ]
+    for index in range(extra_hosts):
+        letter = chr(ord("c") + index)
+        hosts.append(
+            {
+                "host_id": f"host-{letter}",
+                "name": f"host-{letter}.local",
+                "owner": "example",
+                "platform": "linux",
+                "status": "online",
+                "harness_login_supported": False,
+                "harness_accounts_supported": False,
+                "gateway_inference": {},
+                "harness_accounts": {},
+                "configured_harnesses": {"codex-native": True, "claude-native": True},
+            }
+        )
+
+    capabilities_by_harness = {
+        "codex-native": {
+            "label": "Codex",
+            "effort": "openai",
+            "integration_mode": "native-tui",
+            "keep_warm_family": "codex",
+            "native_agent_key": "codex-native-ui",
+            "calling_defaults": {"model_options": True, "inherits_from": None},
+        },
+        "codex": {
+            "label": "Codex SDK",
+            "effort": "openai",
+            "integration_mode": "sdk-in-process",
+            "keep_warm_family": "codex",
+            "calling_defaults": {"model_options": True, "inherits_from": "codex-native"},
+        },
+        "claude-native": {
+            "label": "Claude Code",
+            "effort": "anthropic",
+            "integration_mode": "native-tui",
+            "keep_warm_family": "claude",
+            "native_agent_key": "claude-native",
+            "calling_defaults": {"model_options": True, "inherits_from": None},
+        },
+        "claude-sdk": {
+            "label": "Claude SDK",
+            "effort": "anthropic",
+            "integration_mode": "sdk-in-process",
+            "keep_warm_family": "claude",
+            "calling_defaults": {"model_options": True, "inherits_from": "claude-native"},
+        },
+        "pi-native": {
+            "label": "Pi",
+            "effort": "pi",
+            "integration_mode": "rpc",
+            "keep_warm_family": "pi",
+            "calling_defaults": {"model_options": True, "inherits_from": None},
+        },
+    }
+
+    context_entries = [
+        {"agentName": "codex-native-ui", "harness": "codex-native", "model": ""},
+        {"agentName": "claude-native", "harness": "claude-native", "model": ""},
+        *(
+            {"agentName": "codex-native-ui", "harness": "codex-native", "model": model}
+            for model in _CODEX_COMPACT_MODELS
+        ),
+        *(
+            {"agentName": "claude-native", "harness": "claude-native", "model": model}
+            for model in _CLAUDE_COMPACT_MODELS
+        ),
+    ]
+    context_overrides: dict[str, Any] = {
+        json.dumps(["", "codex-native-ui", "codex-native", "", "column"]): {
+            "contextWindowTokens": 500_000,
+            "autoCompactBufferTokens": None,
+            "autoCompactBufferPercent": 10,
+            "compactBufferMode": "percent",
+        },
+        json.dumps(["host-a", "codex-native-ui", "codex-native", "", "cell"]): {
+            "contextWindowTokens": 500_000,
+            "autoCompactBufferTokens": None,
+            "autoCompactBufferPercent": 10,
+            "compactBufferMode": "percent",
+        },
+        json.dumps(
+            ["", "codex-native-ui", "codex-native", _CODEX_COMPACT_MODELS[0], "agent-model"]
+        ): {
+            "contextWindowTokens": 272_000,
+            "autoCompactBufferTokens": None,
+            "autoCompactBufferPercent": 10,
+            "compactBufferMode": "percent",
+        },
+    }
+    reported_context = {
+        json.dumps(["host-a", "codex-native-ui", "codex-native", model]): {
+            "contextWindow": 500_000,
+            "autoCompactTokenLimit": 450_000,
+            "capturedAt": 1_796_600_000,
+        }
+        for model in _CODEX_COMPACT_MODELS
+    }
+    keep_warm_layers = {
+        "corner": {
+            "main": True,
+            "child": True,
+            "intervalSeconds": 1500,
+            "maxSeconds": 14400,
+            "coldAfterSeconds": 0,
+        },
+        "hosts": {"host-a": {"main": True, "child": True}},
+        "agents": {
+            "harness:codex-native": {
+                "main": True,
+                "child": True,
+                "intervalSeconds": 1680,
+                "maxSeconds": 14400,
+                "coldAfterSeconds": 0,
+            },
+            "harness:claude-native": {
+                "main": True,
+                "child": False,
+                "intervalSeconds": 3300,
+                "maxSeconds": 14400,
+            },
+        },
+        "cells": {
+            "": {
+                "harness:codex-native": {
+                    "main": True,
+                    "child": True,
+                    "intervalSeconds": 1680,
+                    "maxSeconds": 14400,
+                    "coldAfterSeconds": 0,
+                }
+            },
+            "host-a": {
+                "harness:codex-native": {
+                    "main": True,
+                    "child": True,
+                    "intervalSeconds": 1680,
+                    "maxSeconds": 14400,
+                    "coldAfterSeconds": 0,
+                }
+            },
+        },
+        "hostWins": {},
+    }
+    calling_defaults = {
+        "*": {
+            "codex-native": {"model": "gpt-6.2-sol", "effort": "high", "permission": "auto"},
+            "claude-native": {
+                "model": "claude-opus-4-6",
+                "effort": "high",
+                "permission": "accept-edits",
+            },
+        },
+        "host-a": {
+            "codex-native": {"model": "gpt-6.2-sol", "effort": "high", "permission": "auto"}
+        },
+    }
+    preferences = {
+        "user_id": "example",
+        "is_admin": True,
+        "email": "user@example.test",
+        "preferences": {
+            "version": 1,
+            "settings": {
+                "usage_context": {
+                    "version": 6,
+                    "showProviderUsageLimits": True,
+                    "overrides": context_overrides,
+                    "lastProviderUsageLimits": {},
+                    "contextList": {"entries": context_entries, "severalOpen": False},
+                    "reportedContext": reported_context,
+                },
+                "keep_warm": {
+                    "default": {"main": True, "child": True, "maxSeconds": 14400},
+                    "agents": {},
+                    "hostOfflineArchiveSeconds": 0,
+                    "layers": keep_warm_layers,
+                },
+                "calling_defaults": calling_defaults,
+                "agent_terminal_access": {
+                    "codex-native": True,
+                    "codex": True,
+                    "claude-native": True,
+                },
+            },
+        },
+    }
+
+    custom_reviewer = {
+        "id": "custom-reviewer",
+        "name": "Reviewer Bot",
+        "display_name": "Reviewer Bot",
+        "description": "Read-only code reviewer running on Codex SDK.",
+        "harness": "codex",
+        "model": "gpt-6.2-sol",
+        "user_owned": True,
+        "builtin": False,
+        "mine": True,
+        "mcp_servers": [
+            {"name": "github", "transport": "stdio", "description": "Pull request metadata"},
+            {"name": "docs-search", "transport": "http", "description": "Documentation lookup"},
+        ],
+        "skills": [
+            {"name": "review-code", "description": "Run scoped diff review"},
+        ],
+    }
+    agents = [
+        {
+            "id": "codex-native-ui",
+            "name": "codex-native-ui",
+            "display_name": "Codex",
+            "harness": "codex-native",
+            "product_of": "codex-native",
+            "builtin": True,
+            "mine": False,
+        },
+        {
+            "id": "agent-codex-sdk",
+            "name": "codex-sdk",
+            "display_name": "Codex SDK",
+            "harness": "codex",
+            "product_of": "codex",
+            "builtin": True,
+            "mine": False,
+        },
+        {
+            "id": "claude-native",
+            "name": "claude-native",
+            "display_name": "Claude Code",
+            "harness": "claude-native",
+            "product_of": "claude-native",
+            "builtin": True,
+            "mine": False,
+        },
+        custom_reviewer,
+    ]
+
+    browser_contract.json(
+        "/v1/info",
+        {
+            "accounts_enabled": True,
+            "single_user": False,
+            "login_url": "/login",
+            "enabled_connections": ["mcp", "github"],
+            "api_keys_available": True,
+            "sibling_sessions": True,
+            "harness_install_enabled": True,
+            "installable_harnesses": ["codex-native", "claude-native"],
+            "agent_detail": True,
+            "agent_config_edit": True,
+            "telemetry": {"enabled": False, "locked": False, "source": "default"},
+            "features": {"custom_agents_settings_ui": True, "agent_install": True},
+        },
+    )
+    browser_contract.json("/v1/me", preferences)
+    browser_contract.json("/v1/me/preferences", preferences)
+    browser_contract.json("/v1/hosts", {"hosts": hosts})
+    browser_contract.json(
+        "/v1/harnesses",
+        {
+            "object": "list",
+            "data": [
+                {
+                    "id": "claude-sdk",
+                    "label": "Claude SDK",
+                    "capabilities": {"effort": "anthropic"},
+                },
+                {"id": "codex", "label": "Codex", "capabilities": {"effort": "openai"}},
+                {"id": "pi", "label": "Pi", "capabilities": {"effort": "pi"}},
+            ],
+            "capabilities_by_harness": capabilities_by_harness,
+            "setup_steps": {},
+        },
+    )
+    browser_contract.json("/v1/agents", list_payload(agents))
+    browser_contract.json("/v1/agents/custom-reviewer", custom_reviewer)
+    browser_contract.json(
+        "/v1/agents/custom-reviewer/config",
+        {
+            "id": "custom-reviewer",
+            "name": "Reviewer Bot",
+            "version": 1,
+            "description": custom_reviewer["description"],
+            "harness": "codex",
+            "model": "gpt-6.2-sol",
+            "instructions": "Review diffs carefully and report blocking defects only.",
+            "mcp_servers": {
+                "github": {
+                    "transport": "stdio",
+                    "description": "Pull request metadata",
+                    "command": "gh-mcp",
+                    "args": ["--read-only"],
+                    "editable": True,
+                    "configured_env_names": [],
+                    "configured_header_names": [],
+                }
+            },
+        },
+    )
+    browser_contract.json(
+        re.compile(r"/v1/agents/[^/]+/prompt$"),
+        {
+            "text": "Follow workspace conventions and cite file paths.",
+            "builtin_text": "Follow workspace conventions and cite file paths.",
+            "base_sha256": "deadbeef",
+            "saved_base_sha256": None,
+            "customized": False,
+            "builtin_changed": False,
+        },
+    )
+    browser_contract.json("/v1/custom-agents", list_payload([]))
+    browser_contract.json("/v1/agents/with-sessions", {"agent_ids": ["codex-native-ui"]})
+    browser_contract.json(
+        "/v1/me/preferences/keep_warm/convert",
+        {"layers": keep_warm_layers, "already": True},
+        method="POST",
+    )
+    browser_contract.json(
+        "/v1/calling-defaults/catalogs",
+        {
+            "rows": [
+                {
+                    "host_id": host["host_id"],
+                    "harness": harness,
+                    "fetched_at": 1_796_600_000,
+                    "stale": False,
+                    "error": None,
+                    "models": [
+                        {"id": model, "label": model, "efforts": ["low", "medium", "high"]}
+                        for model in (
+                            _CLAUDE_COMPACT_MODELS
+                            if harness.startswith("claude")
+                            else _CODEX_COMPACT_MODELS
+                        )
+                    ],
+                }
+                for host in hosts
+                for harness in ("codex-native", "codex", "claude-native")
+            ]
+        },
+    )
+    browser_contract.json(
+        "/v1/agent-controls",
+        {
+            "version": 1,
+            "unreadable": False,
+            "warnings": [],
+            "document": {},
+            "tiers": {},
+            "agents": {},
+        },
+    )
+    browser_contract.json(
+        "/v1/instruction-layers",
+        {"data": [], "agents": [], "order": [], "route_sizes": [], "size_reminder_chars": 10_000},
+    )
+    for host in hosts:
+        hid = host["host_id"]
+        browser_contract.json(
+            f"/v1/hosts/{hid}/mcp-servers",
+            {
+                "mcp_servers": [
+                    {
+                        "id": f"codex-mcp-{hid}",
+                        "name": "docs-search",
+                        "harness": "codex",
+                        "detail": "http://localhost:8080/mcp",
+                        "enabled": True,
+                    },
+                    {
+                        "id": f"claude-mcp-{hid}",
+                        "name": "repo-tools",
+                        "harness": "claude",
+                        "detail": "stdio",
+                        "enabled": True,
+                    },
+                ],
+            },
+        )
+        browser_contract.json(
+            f"/v1/hosts/{hid}/plugins",
+            {"plugins": []},
+        )
+        browser_contract.json(
+            f"/v1/hosts/{hid}/harnesses/accounts/refresh",
+            {"harness_accounts": host["harness_accounts"]},
+            method="POST",
+        )
+        for family in ("codex", "claude"):
+            for variant in (family, f"{family}-native"):
+                browser_contract.json(
+                    f"/v1/hosts/{hid}/agent-settings/{variant}",
+                    {
+                        "family": variant,
+                        "root": f"/opt/work/agent-home/{family}",
+                        "choosable": False,
+                        "exists": True,
+                        "read_only_reason": None,
+                        "revision": None,
+                        "fields": [],
+                        "account": None,
+                    },
+                )
+            browser_contract.json(
+                f"/v1/hosts/{hid}/harnesses/{family}/model-options",
+                {"models": []},
+            )
+            browser_contract.json(
+                f"/v1/hosts/{hid}/harnesses/{family}/startup",
+                {
+                    "resolved_path": f"/usr/local/bin/{family}",
+                    "command": family,
+                    "command_source": "default",
+                    "arg_count": 0,
+                    "environment": {"inherit": True, "variables": {}, "unset": []},
+                    "args": [],
+                },
+            )
+            browser_contract.json(
+                f"/v1/hosts/{hid}/harnesses/{family}-native/model-options",
+                {"models": []},
+            )
+            browser_contract.json(
+                f"/v1/hosts/{hid}/harnesses/{family}-native/startup",
+                {
+                    "resolved_path": f"/usr/local/bin/{family}",
+                    "command": family,
+                    "command_source": "default",
+                    "arg_count": 0,
+                    "environment": {"inherit": True, "variables": {}, "unset": []},
+                    "args": [],
+                },
+            )
+    browser_contract.json("/v1/skills", {"skills": [], "warnings": []})
+
+
+def _assert_settings_compact_geometry(
+    page: Page,
+    scope: Any,
+    *,
+    width: int,
+    surface: str,
+    output: Path,
+    min_grids: int = 0,
+) -> dict[str, Any]:
+    assert_layout(scope, surface, output)
+    metrics: dict[str, Any] = scope.evaluate(
+        """(root) => {
+            const tol = 2;
+            const visible = (el) =>
+                el.checkVisibility({ visibilityProperty: true, opacityProperty: true })
+                && !el.closest('[hidden], [inert]');
+            const buttonBleeds = [];
+            const range = document.createRange();
+            for (const button of root.querySelectorAll('button')) {
+                if (!visible(button)) continue;
+                const box = button.getBoundingClientRect();
+                if (box.width <= 0 || box.height <= 0) continue;
+                let bled = false;
+                for (const child of button.querySelectorAll('*')) {
+                    if (!visible(child)) continue;
+                    const cb = child.getBoundingClientRect();
+                    if (cb.width <= 0 || cb.height <= 0) continue;
+                    if (
+                        cb.left < box.left - tol ||
+                        cb.right > box.right + tol ||
+                        cb.top < box.top - tol ||
+                        cb.bottom > box.bottom + tol
+                    ) {
+                        const raw =
+                            button.getAttribute('aria-label') || button.textContent || '';
+                        buttonBleeds.push({
+                            button: raw.trim().slice(0, 80),
+                            box: {
+                                left: box.left, top: box.top,
+                                right: box.right, bottom: box.bottom,
+                            },
+                            child: {
+                                left: cb.left, top: cb.top,
+                                right: cb.right, bottom: cb.bottom,
+                            },
+                        });
+                        bled = true;
+                        break;
+                    }
+                }
+                if (bled) continue;
+                const walker = document.createTreeWalker(button, NodeFilter.SHOW_TEXT);
+                for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                    const text = node.textContent || '';
+                    const trimmed = text.trim();
+                    if (!trimmed || !node.parentElement || !visible(node.parentElement)) continue;
+                    if (getComputedStyle(node.parentElement).clip === 'rect(0px, 0px, 0px, 0px)') {
+                        continue;
+                    }
+                    const start = text.indexOf(trimmed);
+                    range.setStart(node, start);
+                    range.setEnd(node, start + trimmed.length);
+                    for (const rect of range.getClientRects()) {
+                        if (rect.width <= 0 || rect.height <= 0) continue;
+                        if (
+                            rect.left < box.left - tol ||
+                            rect.right > box.right + tol ||
+                            rect.top < box.top - tol ||
+                            rect.bottom > box.bottom + tol
+                        ) {
+                            const raw =
+                                button.getAttribute('aria-label') || button.textContent || '';
+                            buttonBleeds.push({
+                                button: raw.trim().slice(0, 80),
+                                text: trimmed.slice(0, 40),
+                                box: {
+                                    left: box.left, top: box.top,
+                                    right: box.right, bottom: box.bottom,
+                                },
+                                child: {
+                                    left: rect.left, top: rect.top,
+                                    right: rect.right, bottom: rect.bottom,
+                                },
+                            });
+                            bled = true;
+                            break;
+                        }
+                    }
+                    if (bled) break;
+                }
+            }
+            const gridSpreads = [];
+            const rowCtrlSel =
+                ':scope > [data-slot="settings-form-row"] > [data-slot="settings-form-control"]';
+            for (const grid of root.querySelectorAll('[data-slot="settings-form-grid"]')) {
+                if (!visible(grid)) continue;
+                const xs = [...grid.querySelectorAll(rowCtrlSel)]
+                    .filter(visible)
+                    .map((el) => Math.round(el.getBoundingClientRect().left));
+                if (xs.length >= 2) {
+                    gridSpreads.push(Math.max(...xs) - Math.min(...xs));
+                }
+            }
+            const clippedLabels = [];
+            const labelSel =
+                '[data-slot="settings-form-label"] label, ' +
+                '[data-slot="settings-form-label"] span';
+            for (const label of root.querySelectorAll(labelSel)) {
+                if (!visible(label)) continue;
+                if (label.scrollWidth > label.clientWidth + tol) {
+                    clippedLabels.push(label.textContent?.trim() || '');
+                }
+            }
+            const scrollEl = root.querySelector('[class*="overflow-y-auto"]') || root;
+            const paneBox = scrollEl.getBoundingClientRect();
+            const paneOverflows = [];
+            const cardSel = '[class*="rounded-xl"][class*="border"]';
+            for (const card of scrollEl.querySelectorAll(cardSel)) {
+                if (!visible(card) || card.closest('[class*="overflow-x-auto"]')) continue;
+                const cb = card.getBoundingClientRect();
+                if (cb.right > paneBox.right + tol || cb.left < paneBox.left - tol) {
+                    paneOverflows.push({
+                        text: (card.textContent || '').trim().slice(0, 40),
+                        right: Math.round(cb.right),
+                        paneRight: Math.round(paneBox.right),
+                    });
+                }
+            }
+            return {
+                docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+                paneOverflow: scrollEl.scrollWidth - scrollEl.clientWidth,
+                scrollHeight: Math.round(scrollEl.scrollHeight),
+                buttonBleeds,
+                gridSpreads,
+                clippedLabels,
+                paneOverflows,
+            };
+        }"""
+    )
+    assert metrics["docOverflow"] <= 1, f"{surface}: document horizontal overflow {metrics}"
+    assert metrics["paneOverflow"] <= 1, f"{surface}: pane horizontal overflow {metrics}"
+    assert metrics["paneOverflows"] == [], f"{surface}: card exceeds pane {metrics}"
+    assert metrics["buttonBleeds"] == [], f"{surface}: button bleed {metrics['buttonBleeds']}"
+    assert metrics["clippedLabels"] == [], f"{surface}: clipped labels {metrics['clippedLabels']}"
+    if width >= 1280:
+        assert len(metrics["gridSpreads"]) >= min_grids, (
+            f"{surface}: expected >= {min_grids} L1 grids, got {metrics['gridSpreads']}"
+        )
+        assert all(spread <= 2 for spread in metrics["gridSpreads"]), (
+            f"{surface}: L1 grid x-spread > 2px: {metrics['gridSpreads']}"
+        )
+    return metrics
+
+
+@pytest.mark.parametrize("lang", ["en", "zh-CN"])
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+@pytest.mark.parametrize(
+    ("case_id", "path", "ready_role", "ready_name", "max_h_1280", "max_h_390"),
+    [
+        ("agents-overview", "/settings/agents", "heading", "Agents", 1290, 1700),
+        (
+            "codex-native-limits",
+            "/settings/agents/codex-native",
+            "heading",
+            "Codex",
+            800,
+            1100,
+        ),
+        (
+            "codex-native-setup",
+            "/settings/agents/codex-native?tab=setup",
+            "heading",
+            "Codex",
+            960,
+            1690,
+        ),
+        (
+            "codex-native-connections",
+            "/settings/agents/codex-native?tab=connections",
+            "heading",
+            "Codex",
+            1200,
+            2110,
+        ),
+        (
+            "claude-native-limits",
+            "/settings/agents/claude-native",
+            "heading",
+            "Claude Code",
+            800,
+            1100,
+        ),
+        (
+            "codex-sdk-limits",
+            "/settings/agents/codex",
+            "heading",
+            "Codex SDK",
+            800,
+            1100,
+        ),
+        (
+            "custom-reviewer-limits",
+            "/settings/agents/custom/custom-reviewer",
+            "heading",
+            "Reviewer Bot",
+            800,
+            1100,
+        ),
+        (
+            "custom-reviewer-config",
+            "/settings/agents/custom/custom-reviewer?tab=config",
+            "heading",
+            "Reviewer Bot",
+            1200,
+            1690,
+        ),
+    ],
+)
+def test_settings_agents_compact_alignment(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    output_path: str,
+    lang: str,
+    width: int,
+    height: int,
+    case_id: str,
+    path: str,
+    ready_role: str,
+    ready_name: str,
+    max_h_1280: int,
+    max_h_390: int,
+) -> None:
+    _seed_compact_agents_fixtures(browser_contract)
+    page.add_init_script(f"localStorage.setItem('omnigent:ui-language', {json.dumps(lang)});")
+    page.set_viewport_size({"width": width, "height": height})
+    page.goto(f"{appearance_url}{path}")
+    heading = page.get_by_role(ready_role, name=ready_name, exact=True).first
+    expect(heading).to_be_visible(timeout=5_000)
+    main = page.get_by_role("main").filter(has=heading).last
+    if case_id == "agents-overview":
+        expect(main.get_by_role("textbox")).not_to_have_count(0)
+        expect(main.get_by_role("switch", name="Show Agent badges")).to_be_visible()
+        expect(main.get_by_text("Codex", exact=True).first).to_be_visible()
+    elif case_id.endswith("-limits"):
+        expect(
+            main.get_by_role("button", name=re.compile("Edit badge|编辑标识"))
+        ).not_to_have_count(0)
+        expect(
+            main.get_by_role("button", name=re.compile("Edit keep-warm|编辑.*保温"))
+        ).not_to_have_count(0)
+        expect(main.get_by_test_id("agent-context-matrix")).to_be_visible()
+        if case_id == "codex-native-limits":
+            toggle = main.get_by_test_id("agent-context-inherited-toggle")
+            expect(toggle).to_be_visible()
+            expect(toggle).to_have_attribute("aria-expanded", "false")
+            if width >= 1280:
+                expect(
+                    main.get_by_role("link", name=re.compile("Agents|智能体")).first
+                ).to_be_in_viewport(ratio=1)
+                expect(
+                    main.get_by_role("button", name=re.compile("Edit badge|编辑标识")).first
+                ).to_be_in_viewport(ratio=1)
+                expect(
+                    main.get_by_role("switch", name=re.compile("Show in agent pickers|选择器"))
+                ).to_be_in_viewport(ratio=1)
+                expect(main.get_by_test_id("agent-section-tab-limits")).to_be_in_viewport(ratio=1)
+                expect(main.get_by_test_id("agent-section-tab-setup")).to_be_in_viewport(ratio=1)
+                expect(main.get_by_test_id("agent-section-tab-connections")).to_be_in_viewport(
+                    ratio=1
+                )
+                expect(main.get_by_test_id("agent-defaults-matrix")).to_be_in_viewport(ratio=1)
+                expect(
+                    main.get_by_role("button", name=re.compile("Edit keep-warm|编辑.*保温")).first
+                ).to_be_in_viewport(ratio=1)
+                expect(main.get_by_test_id("agent-context-matrix")).to_be_in_viewport(ratio=1)
+                expect(toggle).to_be_in_viewport(ratio=1)
+            else:
+                expect(main.get_by_test_id("agent-context-column-picker")).to_be_visible()
+    elif case_id == "codex-native-setup":
+        expect(main.get_by_test_id("agent-terminal-access-card")).to_be_visible()
+        expect(main.get_by_role("heading", name="Model list")).to_be_visible()
+    elif case_id == "codex-native-connections":
+        expect(main.get_by_text("docs-search", exact=True).first).to_be_visible()
+        if width < 768:
+            tab_in_view = main.evaluate(
+                """(root) => {
+                    const list = root.querySelector('[role="tablist"]');
+                    const tab = list?.querySelector('[role="tab"][aria-selected="true"]');
+                    if (!list || !tab) return false;
+                    const lb = list.getBoundingClientRect();
+                    const tb = tab.getBoundingClientRect();
+                    return tb.left >= lb.left - 4 && tb.right <= lb.right + 4;
+                }"""
+            )
+            assert tab_in_view, f"{case_id} ({lang}, {width}): active tab outside tablist bounds"
+    elif case_id == "custom-reviewer-config":
+        expect(main.get_by_role("button", name="Save changes")).to_be_visible()
+        expect(main.get_by_label("Description", exact=True)).to_be_visible()
+    shot_dir = Path(output_path)
+    shot_dir.mkdir(parents=True, exist_ok=True)
+    min_grids = 1 if (case_id.endswith("-limits") or case_id == "custom-reviewer-config") else 0
+    metrics = _assert_settings_compact_geometry(
+        page,
+        main,
+        width=width,
+        surface=f"lay010-s2-{case_id}-{lang}-{width}",
+        output=shot_dir,
+        min_grids=min_grids,
+    )
+    height_limit = max_h_1280 if width >= 1280 else max_h_390
+    assert metrics["scrollHeight"] <= height_limit, (
+        f"lay010-s2-{case_id}-{lang}-{width}: scrollHeight {metrics['scrollHeight']}px "
+        f"> target {height_limit}px"
+    )
+    (shot_dir / f"lay010-s2-{case_id}-{lang}-{width}.metrics.json").write_text(
+        json.dumps(metrics, indent=2) + "\n"
+    )
+    page.screenshot(
+        path=str(shot_dir / f"lay010-s2-{case_id}-{lang}-{width}.png"),
+        full_page=True,
+    )
+
+
+def test_settings_agent_context_matrix_five_hosts(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    output_path: str,
+) -> None:
+    """TS-02g: 5 hosts at 1280px scroll inside the focusable context matrix with sticky col 1."""
+    _seed_compact_agents_fixtures(browser_contract, extra_hosts=3)
+    page.set_viewport_size({"width": 1280, "height": 800})
+    page.goto(f"{appearance_url}/settings/agents/codex-native")
+    heading = page.get_by_role("heading", name="Codex", exact=True).first
+    expect(heading).to_be_visible(timeout=5_000)
+    main = page.get_by_role("main").filter(has=heading).last
+    region = main.get_by_test_id("agent-context-matrix")
+    expect(region).to_be_visible()
+    expect(region).to_have_attribute("tabindex", "0")
+    expect(region).to_have_attribute("role", "region")
+    expect(region).to_have_attribute("aria-label", "Context limits")
+    state = region.evaluate(
+        """(el) => {
+            el.focus();
+            const focused = document.activeElement === el;
+            const sticky = el.querySelector('tbody th');
+            const hasStickyHeader = sticky !== null;
+            const beforeLeft = sticky ? Math.round(sticky.getBoundingClientRect().left) : -1;
+            const overflowsRegion = el.scrollWidth > el.clientWidth;
+            el.scrollLeft = 400;
+            const afterLeft = sticky ? Math.round(sticky.getBoundingClientRect().left) : -1;
+            return {
+                focused,
+                hasStickyHeader,
+                overflowsRegion,
+                scrollLeft: Math.round(el.scrollLeft),
+                beforeLeft,
+                afterLeft,
+                docOverflow: document.documentElement.scrollWidth - window.innerWidth,
+            };
+        }"""
+    )
+    assert state["focused"], f"5-host context matrix region did not take focus: {state}"
+    assert state["hasStickyHeader"], f"5-host context matrix missing row header: {state}"
+    assert state["overflowsRegion"], f"5-host context matrix did not scroll: {state}"
+    assert state["scrollLeft"] > 0, f"5-host context matrix scrollLeft stayed 0: {state}"
+    assert abs(state["afterLeft"] - state["beforeLeft"]) <= 2, (
+        f"sticky first column drifted on scroll: {state}"
+    )
+    assert state["docOverflow"] <= 1, f"5-host page overflowed viewport: {state}"
+    shot_dir = Path(output_path)
+    shot_dir.mkdir(parents=True, exist_ok=True)
+    page.screenshot(
+        path=str(shot_dir / "lay010-s2-codex-native-5hosts-en-1280.png"),
+        full_page=True,
+    )
+
+
+@pytest.mark.parametrize("lang", ["en", "zh-CN"])
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_settings_shortcuts_compact_categories(
+    page: Page, appearance_url: str, output_path: str, lang: str, width: int, height: int
+) -> None:
+    categories = [
+        ("general", "General", "常规", 1200),
+        ("chats", "In chats", "聊天", None),
+        ("navigation", "Navigation", "导航", None),
+        ("view", "View", "视图", 2350),
+        ("menus", "Menus & terminal", "菜单与终端", None),
+        ("mobile", "Mobile controls", "移动端控件", None),
+    ]
+    page.add_init_script(f"localStorage.setItem('omnigent:ui-language', {json.dumps(lang)});")
+    page.set_viewport_size({"width": width, "height": height})
+    page.goto(f"{appearance_url}/settings/shortcuts")
+    heading = page.get_by_role("heading", name="Keyboard shortcuts", exact=True).first
+    expect(heading).to_be_visible(timeout=5_000)
+    main = page.get_by_role("main").filter(has=heading).last
+    tab_list = main.get_by_role(
+        "tablist", name="快捷键分类" if lang == "zh-CN" else "Shortcut categories"
+    )
+    expect(tab_list.get_by_role("tab")).to_have_count(len(categories))
+    expect(tab_list).to_have_attribute("tabindex", "0")
+    first_tab, last_tab = tab_list.get_by_role("tab").first, tab_list.get_by_role("tab").last
+    first_tab.press("End")
+    expect(last_tab).to_be_focused()
+    expect(last_tab).to_have_attribute("aria-selected", "true")
+    last_tab.press("Home")
+    expect(first_tab).to_be_focused()
+    expect(first_tab).to_have_attribute("aria-selected", "true")
+    shot_dir = Path(output_path)
+    shot_dir.mkdir(parents=True, exist_ok=True)
+
+    def capture(case: str, *, min_grids: int = 0, height_limit: int | None = None) -> None:
+        surface = f"shortcuts-{case}-{lang}-{width}"
+        metrics = _assert_settings_compact_geometry(
+            page, main, width=width, surface=surface, output=shot_dir, min_grids=min_grids
+        )
+        (shot_dir / f"{surface}.metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
+        page.screenshot(path=str(shot_dir / f"{surface}.png"))
+        if height_limit is not None:
+            assert metrics["scrollHeight"] <= height_limit, (surface, height_limit, metrics)
+
+    for key, en, zh, phone_limit in categories:
+        label = zh if lang == "zh-CN" else en
+        tab = tab_list.get_by_role("tab", name=re.compile(rf"^{re.escape(label)} \d+$"))
+        tab.click()
+        expect(tab).to_have_attribute("aria-selected", "true")
+        # The active tab stays inside the list's own scrollport, including on the phone.
+        assert tab.evaluate(
+            """tab => {
+                const parent = tab.closest('[role=tablist]').getBoundingClientRect();
+                const rect = tab.getBoundingClientRect();
+                return rect.left >= parent.left - 1 && rect.right <= parent.right + 1;
+            }"""
+        )
+        capture(
+            key,
+            min_grids=1 if key == "navigation" else 0,
+            height_limit=1050 if width == 1280 else phone_limit,
+        )
+
+    search = main.get_by_role("searchbox", name="Search shortcuts")
+    search.fill("session")
+    expect(
+        main.get_by_role("heading", name="全部结果" if lang == "zh-CN" else "All results")
+    ).to_be_visible()
+    expect(tab_list).to_be_hidden()
+    expect(main.get_by_test_id("shortcut-editor-row-newSession")).to_be_visible()
+    expect(main.get_by_test_id("shortcut-editor-row-pollSessions")).to_be_visible()
+    capture("all-results", min_grids=1)
+
+    if width == 1280 and lang == "en":
+        changed = main.get_by_role("switch", name="Changed only")
+        changed.check()
+        settings_search = page.get_by_role("combobox", name="Search settings")
+        settings_search.fill("Toggle Chat / Terminal view")
+        page.get_by_role("option", name="Toggle Chat / Terminal view").first.click()
+        expect(search).to_have_value("")
+        expect(changed).not_to_be_checked()
+        expect(tab_list.get_by_role("tab", name=re.compile(r"^View \d+$"))).to_have_attribute(
+            "aria-selected", "true"
+        )
+        target = main.get_by_test_id("shortcut-editor-row-toggleViewMode")
+        expect(target).to_be_visible()
+        expect(target).to_be_focused()
+        page.go_back()
+        expect(search).to_have_value("session")
+        expect(changed).to_be_checked()
+
+        # The restored filter keeps Mobile controls visible when Back closes
+        # the key editor and restores focus to the View shortcut.
+        settings_search.fill("Toggle Chat / Terminal view")
+        page.get_by_role("option", name="Toggle Chat / Terminal view").first.click()
+        expect(target).to_be_focused()
+        search.fill("terminal")
+        expect(main.get_by_role("heading", name="Mobile controls")).to_be_visible()
+        settings_search.fill("Start a new session")
+        page.get_by_role("option", name="Start a new session").first.click()
+        tab_list.get_by_role("tab", name=re.compile(r"^Mobile controls \d+$")).click()
+        main.get_by_role("button", name="Add key", exact=True).last.click()
+        dialog = page.get_by_role("dialog", name="Add terminal key")
+        dialog.get_by_role("button", name="Record", exact=True).click()
+        expect(dialog.get_by_role("button", name="Stop", exact=True)).to_be_visible()
+        page.go_back()
+        expect(search).to_have_value("terminal")
+        expect(dialog).to_have_count(0)
+        expect(main.get_by_role("heading", name="Mobile controls")).to_be_visible()
+        expect(target).to_be_focused()
+
+
+def _seed_model_providers_fixtures(browser_contract: BrowserContract) -> list[dict[str, Any]]:
+    providers: list[dict[str, Any]] = [
+        {
+            "name": "krill-gateway",
+            "display_name": "Krill Gateway",
+            "kind": "gateway",
+            "base_url": "https://gateway.example.test/v1",
+            "wire_api": "chat",
+            "key_set": True,
+            "key_source": "stored",
+            "editable": True,
+            "used_by": 2,
+            "models": [
+                {
+                    "key": "speech",
+                    "display_name": "Speech Fast",
+                    "model_id": "speech-v2",
+                    "status": "listed",
+                    "used_by": {
+                        "users": 2,
+                        "slots": [
+                            {"feature": "Voice input", "slot": "Speech to text", "users": 2}
+                        ],
+                    },
+                },
+                {
+                    "key": "cleanup",
+                    "display_name": "Cleanup Small",
+                    "model_id": "chat-mini-v1",
+                    "status": "listed",
+                },
+                {
+                    "key": "legacy",
+                    "display_name": "Legacy Chat",
+                    "model_id": "chat-legacy-v0",
+                    "status": "gone",
+                },
+            ],
+            "catalog": {
+                "fetched_at": "2026-12-01T00:00:00Z",
+                "ids": ["speech-v2", "chat-mini-v1", "chat-next-v3"],
+                "complete": True,
+            },
+        },
+        {
+            "name": "litellm-lan",
+            "display_name": "LiteLLM LAN",
+            "kind": "key",
+            "base_url": "https://litellm.example.test/v1",
+            "wire_api": "responses",
+            "key_set": True,
+            "key_source": "env",
+            "editable": True,
+            "used_by": 0,
+            "models": [
+                {
+                    "key": "summary",
+                    "display_name": "Summary Model",
+                    "model_id": "summary-v1",
+                    "status": "listed",
+                },
+                {
+                    "key": "fallback",
+                    "display_name": "Fallback Chat",
+                    "model_id": "fallback-v1",
+                    "status": "unchecked",
+                },
+            ],
+            "catalog": {
+                "fetched_at": "2026-12-02T00:00:00Z",
+                "ids": ["summary-v1", "fallback-v1"],
+                "complete": True,
+            },
+        },
+        {
+            "name": "ollama-workstation",
+            "display_name": "Ollama Workstation",
+            "kind": "local",
+            "base_url": "http://127.0.0.1:11434/v1",
+            "wire_api": "chat",
+            "key_set": False,
+            "key_source": "stored",
+            "editable": True,
+            "used_by": 0,
+            "models": [
+                {
+                    "key": "local-small",
+                    "display_name": "Local Small",
+                    "model_id": "local-small-8b",
+                    "status": "listed",
+                }
+            ],
+            "catalog": {
+                "fetched_at": "2026-12-03T00:00:00Z",
+                "ids": ["local-small-8b"],
+                "complete": True,
+            },
+        },
+    ]
+    browser_contract.json(
+        "/v1/info",
+        {
+            "accounts_enabled": True,
+            "single_user": False,
+            "login_url": "/login",
+            "enabled_connections": ["mcp", "github"],
+            "api_keys_available": True,
+            "sibling_sessions": True,
+            "telemetry": {"enabled": False, "locked": False, "source": "default"},
+            "features": {},
+        },
+    )
+    browser_contract.json(
+        "/v1/me",
+        {"user_id": "example", "is_admin": True, "email": "user@example.test"},
+    )
+    browser_contract.json(
+        "/v1/model-connections",
+        {"connections": providers, "can_manage": True},
+    )
+    for item in providers:
+        browser_contract.json(
+            f"/v1/model-connections/{item['name']}/catalog",
+            item["catalog"],
+        )
+    return providers
+
+
+@pytest.mark.parametrize("lang", ["en", "zh-CN"])
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_settings_model_providers_compact_split(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    output_path: str,
+    lang: str,
+    width: int,
+    height: int,
+) -> None:
+    _seed_model_providers_fixtures(browser_contract)
+    page.add_init_script(f"localStorage.setItem('omnigent:ui-language', {json.dumps(lang)});")
+    page.set_viewport_size({"width": width, "height": height})
+    shot_dir = Path(output_path)
+    shot_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1) List route (/settings/model-providers)
+    page.goto(f"{appearance_url}/settings/model-providers")
+    heading = page.get_by_role("heading", name="Model providers", exact=True).first
+    expect(heading).to_be_visible(timeout=5_000)
+    main = page.get_by_role("main").filter(has=heading).last
+    list_pane = main.locator('[data-slot="model-providers-list-pane"]')
+    detail_pane = main.locator('[data-slot="model-providers-detail-pane"]')
+    expect(list_pane.get_by_role("button", name=re.compile("Krill Gateway"))).to_be_visible()
+    expect(list_pane.get_by_role("button", name=re.compile("LiteLLM LAN"))).to_be_visible()
+    expect(list_pane.get_by_role("button", name=re.compile("Ollama Workstation"))).to_be_visible()
+    if width >= 1280:
+        expect(detail_pane).to_be_visible()
+        list_box = list_pane.bounding_box()
+        detail_box = detail_pane.bounding_box()
+        assert list_box is not None and detail_box is not None
+        assert list_box["x"] + list_box["width"] <= detail_box["x"] + 2
+        assert abs(list_box["y"] - detail_box["y"]) <= 4
+    else:
+        expect(detail_pane).to_be_hidden()
+    list_metrics = _assert_settings_compact_geometry(
+        page,
+        main,
+        width=width,
+        surface=f"lay010-s5-list-{lang}-{width}",
+        output=shot_dir,
+        min_grids=0,
+    )
+    (shot_dir / f"lay010-s5-list-{lang}-{width}.metrics.json").write_text(
+        json.dumps(list_metrics, indent=2) + "\n"
+    )
+    page.screenshot(
+        path=str(shot_dir / f"lay010-s5-list-{lang}-{width}.png"),
+        full_page=True,
+    )
+
+    # 2) Direct provider route (/settings/model-providers/litellm-lan)
+    page.goto(f"{appearance_url}/settings/model-providers/litellm-lan")
+    provider_heading = page.get_by_role("heading", name="LiteLLM LAN", exact=True).first
+    expect(provider_heading).to_be_visible(timeout=5_000)
+    main = page.get_by_role("main").filter(has=provider_heading).last
+    list_pane = main.locator('[data-slot="model-providers-list-pane"]')
+    detail_pane = main.locator('[data-slot="model-providers-detail-pane"]')
+    expect(detail_pane).to_be_visible()
+    if width >= 1280:
+        expect(list_pane).to_be_visible()
+        expect(list_pane.get_by_role("button", name=re.compile("LiteLLM LAN"))).to_have_attribute(
+            "aria-current", "true"
+        )
+        expect(list_pane).to_be_in_viewport()
+        expect(provider_heading).to_be_in_viewport(ratio=1)
+        expect(detail_pane.get_by_label("Provider display name")).to_be_in_viewport(ratio=1)
+        expect(detail_pane.get_by_role("button", name="Back to model providers")).to_be_hidden()
+        list_box = list_pane.bounding_box()
+        detail_box = detail_pane.bounding_box()
+        assert list_box is not None and detail_box is not None
+        assert list_box["x"] + list_box["width"] <= detail_box["x"] + 2
+        assert abs(list_box["y"] - detail_box["y"]) <= 4
+    else:
+        expect(list_pane).to_be_hidden()
+        expect(detail_pane.get_by_role("button", name="Back to model providers")).to_be_visible()
+    models_region = detail_pane.locator('[role="region"][tabindex="0"]')
+    expect(models_region).to_have_count(1)
+    provider_metrics = _assert_settings_compact_geometry(
+        page,
+        main,
+        width=width,
+        surface=f"lay010-s5-provider-{lang}-{width}",
+        output=shot_dir,
+        min_grids=1,
+    )
+    (shot_dir / f"lay010-s5-provider-{lang}-{width}.metrics.json").write_text(
+        json.dumps(provider_metrics, indent=2) + "\n"
+    )
+    page.screenshot(
+        path=str(shot_dir / f"lay010-s5-provider-{lang}-{width}.png"),
+        full_page=True,
+    )
+
+    # 3) Dirty editor discard confirmation + narrow Back focus return
+    name_input = detail_pane.get_by_label("Provider display name")
+    name_input.fill("LiteLLM LAN Edited")
+    if width >= 1280:
+        list_pane.get_by_role("button", name=re.compile("Ollama Workstation")).click()
+        dialog = page.get_by_role("dialog")
+        expect(dialog).to_be_visible()
+        page.keyboard.press("Escape")
+        expect(dialog).to_have_count(0)
+        expect(name_input).to_have_value("LiteLLM LAN Edited")
+        list_pane.get_by_role("button", name=re.compile("Ollama Workstation")).click()
+        dialog = page.get_by_role("dialog")
+        expect(dialog).to_be_visible()
+        dialog.get_by_role("button", name=re.compile("Discard changes|放弃修改")).click()
+        expect(page.get_by_role("heading", name="Ollama Workstation", exact=True)).to_be_visible()
+    else:
+        detail_pane.get_by_role("button", name="Back to model providers").click()
+        dialog = page.get_by_role("dialog")
+        expect(dialog).to_be_visible()
+        page.keyboard.press("Escape")
+        expect(dialog).to_have_count(0)
+        expect(name_input).to_have_value("LiteLLM LAN Edited")
+        detail_pane.get_by_role("button", name="Back to model providers").click()
+        dialog = page.get_by_role("dialog")
+        expect(dialog).to_be_visible()
+        dialog.get_by_role("button", name=re.compile("Discard changes|放弃修改")).click()
+        back_list = page.locator('[data-slot="model-providers-list-pane"]')
+        back_detail = page.locator('[data-slot="model-providers-detail-pane"]')
+        expect(back_list).to_be_visible()
+        expect(back_detail).to_be_hidden()
+        expect(back_list.get_by_role("button", name=re.compile("LiteLLM LAN"))).to_be_focused()
+
+    # 4) Create route (?create) inline in right pane (no dialog)
+    page.goto(f"{appearance_url}/settings/model-providers?create")
+    create_heading = page.get_by_role("heading", name="New model provider", exact=True).first
+    expect(create_heading).to_be_visible(timeout=5_000)
+    expect(page.get_by_role("dialog")).to_have_count(0)
+    main = page.get_by_role("main").filter(has=create_heading).last
+    list_pane = main.locator('[data-slot="model-providers-list-pane"]')
+    detail_pane = main.locator('[data-slot="model-providers-detail-pane"]')
+    if width >= 1280:
+        expect(list_pane).to_be_visible()
+        expect(detail_pane).to_be_visible()
+        list_box = list_pane.bounding_box()
+        detail_box = detail_pane.bounding_box()
+        assert list_box is not None and detail_box is not None
+        assert list_box["x"] + list_box["width"] <= detail_box["x"] + 2
+    else:
+        expect(list_pane).to_be_hidden()
+        expect(detail_pane).to_be_visible()
+    create_metrics = _assert_settings_compact_geometry(
+        page,
+        main,
+        width=width,
+        surface=f"lay010-s5-create-{lang}-{width}",
+        output=shot_dir,
+        min_grids=1,
+    )
+    (shot_dir / f"lay010-s5-create-{lang}-{width}.metrics.json").write_text(
+        json.dumps(create_metrics, indent=2) + "\n"
+    )
+    page.screenshot(
+        path=str(shot_dir / f"lay010-s5-create-{lang}-{width}.png"),
+        full_page=True,
+    )

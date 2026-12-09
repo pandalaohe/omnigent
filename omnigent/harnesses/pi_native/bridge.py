@@ -21,8 +21,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from omnigent.native import native_bridge_common
-from omnigent.permission_tiers import PI_BUILTIN_TOOLS, PermissionTier, plan_visible_tool_names
+from omnigent.permission_tiers import PI_BUILTIN_TOOLS, PermissionTier
 from omnigent.permission_tiers.host import HOST_PERMISSION_STATE_FILE, read_host_permission_state
+from omnigent.permission_tiers.pi_light import plan_visible_tool_names
 from omnigent.permission_tiers.pi_tools import pi_permission_control_path
 from omnigent.tools.exposure import CORE_TOOLS
 from omnigent.util.json_types import JsonObject as _JsonObject
@@ -902,6 +903,8 @@ def write_extension_files(
         "grep",
         "find",
         "ls",
+        "bash",
+        "powershell",
         "manage_todo_list",
         *(["tool_search"] if defer_non_core else ()),
         *tool_names,

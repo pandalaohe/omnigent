@@ -20,6 +20,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, TypedDict, TypeVar
 
+from sqlalchemy.orm import Session
+
 from omnigent.entities import Project
 
 #: ``projects.config`` key reserved for the Factory module's per-project settings.
@@ -45,6 +47,21 @@ def project_config_revision(config: dict[str, Any]) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def preserve_project_attention(
+    replacement: dict[str, Any], current: dict[str, Any]
+) -> dict[str, Any]:
+    """Apply a generic config replacement while keeping the dedicated attention leaf."""
+    prior = current.get("orchestration")
+    supplied = replacement.get("orchestration")
+    if not isinstance(supplied, dict) and not (isinstance(prior, dict) and "attention" in prior):
+        return replacement
+    orchestration = {**supplied} if isinstance(supplied, dict) else {}
+    orchestration.pop("attention", None)
+    if isinstance(prior, dict) and "attention" in prior:
+        orchestration["attention"] = prior["attention"]
+    return {**replacement, "orchestration": orchestration}
+
+
 class ProjectStore(ABC):
     """
     Abstract base for project persistence.
@@ -67,8 +84,9 @@ class ProjectStore(ABC):
         project_id: str,
         *,
         user_id: str | None,
-        expected_revision: str,
+        expected_revision: str | None,
         transform: Callable[[dict[str, Any]], dict[str, Any]],
+        on_change: Callable[[Session, Project, Project], None] | None = None,
     ) -> Project | None:
         """Transform config only while its observed revision still matches."""
         raise NotImplementedError("Project store does not support configuration transforms")

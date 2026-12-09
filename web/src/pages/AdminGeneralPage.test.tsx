@@ -4,6 +4,13 @@ import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useSharing, useSetSharing } from "@/hooks/useSharing";
+import type * as SessionArchiveApi from "@/lib/sessionArchiveApi";
+import {
+  useInitializeSessionArchive,
+  usePreviewSessionArchive,
+  useSessionArchive,
+  useUpdateSessionArchiveMonths,
+} from "@/lib/sessionArchiveApi";
 import { AdminGeneralPage } from "./AdminGeneralPage";
 
 /** Settings rows read shell support through queries, as under the app. */
@@ -17,6 +24,7 @@ const mocks = vi.hoisted(() => ({
   advisor: undefined as { can_manage_workspace: boolean } | undefined,
   attachmentLimits: undefined as { file_bytes?: number | null } | undefined,
   attachmentOversizeToFilesystem: false,
+  sessionArchiveAvailable: false,
 }));
 vi.mock("@/hooks/useIsAdmin", () => ({ useIsAdmin: () => mocks.isAdmin }));
 vi.mock("@/lib/CapabilitiesContext", () => ({
@@ -25,9 +33,20 @@ vi.mock("@/lib/CapabilitiesContext", () => ({
     sibling_sessions: mocks.nestedAgents,
     attachment_limits: mocks.attachmentLimits,
     attachment_oversize_to_filesystem: mocks.attachmentOversizeToFilesystem,
+    session_archive_available: mocks.sessionArchiveAvailable,
   }),
 }));
 vi.mock("@/hooks/useSharing", () => ({ useSharing: vi.fn(), useSetSharing: vi.fn() }));
+vi.mock("@/lib/sessionArchiveApi", async (importOriginal) => {
+  const actual = await importOriginal<typeof SessionArchiveApi>();
+  return {
+    ...actual,
+    useSessionArchive: vi.fn(),
+    useUpdateSessionArchiveMonths: vi.fn(),
+    useInitializeSessionArchive: vi.fn(),
+    usePreviewSessionArchive: vi.fn(),
+  };
+});
 vi.mock("@/hooks/useProactiveAgentSettings", () => ({
   useProactiveAgentSettings: () => ({
     available: mocks.advisorAvailable || mocks.advisor !== undefined,
@@ -43,6 +62,9 @@ vi.mock("@/components/ProactiveAgentSettingControl", () => ({
   ),
 }));
 const mutate = vi.fn();
+const mutateMonths = vi.fn();
+const mutateInit = vi.fn();
+const mutatePreview = vi.fn();
 
 function renderPage() {
   return render(
@@ -63,6 +85,7 @@ beforeEach(() => {
   mocks.advisor = undefined;
   mocks.attachmentLimits = undefined;
   mocks.attachmentOversizeToFilesystem = false;
+  mocks.sessionArchiveAvailable = false;
   vi.mocked(useSharing).mockReturnValue({
     data: {
       sibling_session_destinations: "any_host",
@@ -77,6 +100,19 @@ beforeEach(() => {
     },
   } as never);
   vi.mocked(useSetSharing).mockReturnValue({ mutate, isPending: false } as never);
+  vi.mocked(useSessionArchive).mockReturnValue({ data: undefined, isLoading: false } as never);
+  vi.mocked(useUpdateSessionArchiveMonths).mockReturnValue({
+    mutate: mutateMonths,
+    isPending: false,
+  } as never);
+  vi.mocked(useInitializeSessionArchive).mockReturnValue({
+    mutate: mutateInit,
+    isPending: false,
+  } as never);
+  vi.mocked(usePreviewSessionArchive).mockReturnValue({
+    mutate: mutatePreview,
+    isPending: false,
+  } as never);
 });
 afterEach(cleanup);
 
@@ -233,5 +269,80 @@ describe("AdminGeneralPage", () => {
     expect(input).toHaveValue(1);
     fireEvent.keyDown(input, { key: "Enter" });
     expect(mutate).not.toHaveBeenCalled();
+  });
+
+  it("renders the Session archive card independently of unrelated features and handles init, save, and preview", () => {
+    mocks.nestedAgents = false;
+    mocks.advisorAvailable = false;
+    mocks.attachmentOversizeToFilesystem = false;
+    mocks.sessionArchiveAvailable = true;
+    vi.mocked(useSessionArchive).mockReturnValue({
+      data: {
+        object: "session_archive",
+        archive_dir: "/opt/work/omnigent/cold",
+        retention_months: 2,
+        retention_months_config_default: 2,
+        retention_months_override: null,
+        retention_months_max: 120,
+        dry_run: true,
+        state: "blocked",
+        folder_ready: false,
+        blocked_reason: "not_initialized",
+        blocked_detail: "Archive folder has not been initialized yet.",
+        archive_id: null,
+        free_bytes: 10 * 1024 ** 3,
+        can_initialize: true,
+        cutoff: 1790812800,
+        cutoff_iso: "2026-10-01T00:00:00Z",
+        last_run: { mode: "dry-run", trees_packed: 0, sessions_deleted: 0, errors: 0 },
+        months: [
+          {
+            month: "2026-09",
+            tree_count: 2,
+            session_count: 5,
+            size_bytes: 2048,
+            restorable_tree_count: 2,
+            restored_tree_count: 0,
+          },
+        ],
+      },
+      isLoading: false,
+    } as never);
+    mutateMonths.mockImplementationOnce((_val, { onSuccess }) => onSuccess());
+    mutatePreview.mockImplementationOnce((_val, { onSuccess }) =>
+      onSuccess({
+        workspace_id: 0,
+        months: 3,
+        cutoff: 1788220800,
+        cutoff_iso: "2026-09-01T00:00:00Z",
+        tree_count: 4,
+        session_count: 11,
+        trees: [],
+      }),
+    );
+
+    renderPage();
+    expect(screen.getByTestId("settings-group-admin-session-archive")).toBeInTheDocument();
+    expect(screen.getByTestId("session-archive-state-badge")).toHaveTextContent("Blocked");
+    expect(screen.getByText("/opt/work/omnigent/cold")).toBeInTheDocument();
+    expect(screen.getByText("2026-10-01T00:00:00Z")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Initialize" }));
+    expect(mutateInit).toHaveBeenCalledTimes(1);
+
+    const input = screen.getByRole("spinbutton", { name: "Cold archive retention" });
+    expect(input).toHaveValue(2);
+    fireEvent.change(input, { target: { value: "3" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(mutateMonths).toHaveBeenCalledWith(3, expect.anything());
+
+    fireEvent.click(screen.getByRole("button", { name: "Preview" }));
+    expect(screen.getByTestId("session-archive-preview-result")).toHaveTextContent(
+      "4 trees (11 sessions) eligible before 2026-09-01 UTC",
+    );
+    expect(screen.getByRole("link", { name: /Browse cold archive/ })).toHaveAttribute(
+      "href",
+      "/settings/cold-archive",
+    );
   });
 });

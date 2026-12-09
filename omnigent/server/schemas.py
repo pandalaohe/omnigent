@@ -32,7 +32,6 @@ from omnigent.codex_approval_modes import CodexPermissionObservation
 from omnigent.entities import (
     DEFAULT_GENERATED_TITLE_MAX_CHARS,
     USER_SESSION_TITLE_MAX_CHARS,
-    AutoRetryMetadata,
     CompactionData,
     ConversationItem,
     ErrorData,
@@ -45,12 +44,10 @@ from omnigent.entities import (
     TerminalCommandData,
 )
 from omnigent.entities.conversation import StartupInputOptions
-from omnigent.entities.session_startup import SessionStartupStatus
-from omnigent.entities.subagent_retry import InputExecutionClaim, RetryExecutionGuard
+from omnigent.entities.subagent_retry import InputExecutionClaim
 from omnigent.inner.native_attachments import reject_authored_framework_notices
 from omnigent.onboarding.sandboxes.profiles import SandboxProfileSummary
 from omnigent.server.session_reply_state import ReplyState
-from omnigent.startup_protocol import StartupAttemptRef, StartupObservation
 
 # ── Shared ──────────────────────────────────────────────────────
 
@@ -147,6 +144,7 @@ UserPreferenceNamespace = Literal[
     "session_collab",
     "host_colors",
     "task_board",
+    "attention",
     "instruction_grid",
     "keep_warm",
     "child_idle",
@@ -190,6 +188,8 @@ class UserPreferenceNamespacePatchRequest(BaseModel):
     usage_board_bands: dict[str, JsonValue] | None = None
     task_board_import: dict[str, JsonValue] | None = None
     task_board_host_aliases: dict[str, str | None] | None = None
+    attention_digest_upsert: dict[str, JsonValue] | None = None
+    attention_digest_delete: str | None = None
 
 
 class CurrentUserResponse(BaseModel):
@@ -1572,15 +1572,9 @@ class CreateResponseRequest(BaseModel):
         default=None, exclude_if=lambda value: value is None
     )
     # Trusted runner control metadata; excluded from the public request schema.
-    startup_attempt: SkipJsonSchema[StartupAttemptRef | None] = None
-    startup_required: SkipJsonSchema[bool] = False
     input_admission_required: SkipJsonSchema[bool] = False
     pending_input_claim_required: SkipJsonSchema[bool] = False
     input_id: SkipJsonSchema[str | None] = None
-    retry_guard: SkipJsonSchema[RetryExecutionGuard | None] = None
-    auto_retry: SkipJsonSchema[AutoRetryMetadata | None] = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
     input_admission_deadline: SkipJsonSchema[float | None] = None
     # Server-side identity of the native web input, independent of native transcript matching.
     input_stable_id: str | None = None
@@ -1617,16 +1611,6 @@ class CreateResponseRequest(BaseModel):
     parallel_tool_calls: bool | None = None
     max_tool_calls: int | None = None
     top_logprobs: int | None = None
-
-    @model_validator(mode="after")
-    def _validate_retry_marker(self) -> CreateResponseRequest:
-        if self.auto_retry is not None and (
-            self.retry_guard is None
-            or self.input_id != self.retry_guard.input_id
-            or self.auto_retry != self.retry_guard.metadata
-        ):
-            raise ValueError("Automatic retry marker requires its matching execution guard")
-        return self
 
     @model_validator(mode="after")
     def _require_model_for_new_conversations(self) -> CreateResponseRequest:
@@ -2145,14 +2129,6 @@ class _SessionCreateRequestBase(_SandboxProfileSelection):
     """
 
     inference_configuration_revision: str | None = None
-    session_prompt: str | None = None
-
-    @field_validator("session_prompt")
-    @classmethod
-    def validate_session_prompt(cls, text: str | None) -> str | None:
-        from omnigent.runtime.instruction_layers import validate_session_prompt
-
-        return validate_session_prompt(text)
 
     # Declared here, in the legacy field position, so validation errors keep
     # main's ordering. Concrete public models narrow the wire type below.
@@ -2424,14 +2400,6 @@ class SessionCreateMetadata(_SandboxProfileSelection):
     """
 
     inference_configuration_revision: str | None = None
-    session_prompt: str | None = None
-
-    @field_validator("session_prompt")
-    @classmethod
-    def validate_session_prompt(cls, text: str | None) -> str | None:
-        from omnigent.runtime.instruction_layers import validate_session_prompt
-
-        return validate_session_prompt(text)
 
     mcp_registry_services: list[McpRegistryServiceId] = Field(
         default_factory=list, max_length=MAX_MCP_REGISTRY_SERVICES
@@ -2731,12 +2699,6 @@ class BackgroundTaskInfo(BaseModel):
     status: str | None = Field(default=None, max_length=128)
     description: str | None = Field(default=None, max_length=2048)
     command: str | None = Field(default=None, max_length=8192)
-
-
-class CancelStartupRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    startup_id: str = Field(pattern=r"^[0-9a-f]{32}$")
-    attempt_id: str | None = Field(pattern=r"^[0-9a-f]{32}$")
 
 
 class SessionFamily(BaseModel):
@@ -3111,7 +3073,6 @@ class SessionResponse(BaseModel):
 
     family: SessionFamily | None = None
     id: str
-    session_prompt: str | None = None
     warnings: list[str] = Field(default_factory=list)
     notes: list[dict[str, str]] = Field(default_factory=list)
     agent_id: str
@@ -3202,7 +3163,7 @@ class SessionResponse(BaseModel):
     terminal_pending: bool = False
     sandbox_profile: SandboxProfileSummary | None = None
     sandbox_status: SandboxStatus | None = None
-    startup: SessionStartupStatus | dict[str, Any] | None = None
+    startup: dict[str, Any] | None = None
     startup_hold: dict[str, Any] | None = None
     host_load: dict[str, Any] | None = None
     # Effective source that selected the created session's agent.
@@ -4873,7 +4834,6 @@ class SessionMessageItem(_SessionItemCommon):
     origin: str | None = None
     subagent_return_id: str | None = None
     peer_message_id: str | None = None
-    auto_retry: AutoRetryMetadata | None = None
     interrupted: bool = False
     stream_message_id: str | None = None
     phase: str | None = None
@@ -4881,10 +4841,31 @@ class SessionMessageItem(_SessionItemCommon):
     startup_options: StartupInputOptions | None = None
 
 
+class PermissionReviewBinding(BaseModel):
+    """Call/prompt binding identifiers for a central permission reviewer verdict."""
+
+    call_id: str | None = None
+    tier_revision: int | None = None
+    elicitation_id: str | None = None
+    step_id: str | None = None
+
+
+class PermissionReviewSummary(BaseModel):
+    """Sanitized central auto-reviewer verdict attached to one persisted function call."""
+
+    binding: PermissionReviewBinding | None = None
+    decision: Literal["allow", "block", "ask", "unavailable"]
+    reason: str = ""
+    model: str | None = None
+    latency_ms: int = 0
+    prompt_digest: str = ""
+
+
 class SessionFunctionCallItem(_SessionItemCommon, FunctionCallData):
     """``function_call`` item: common fields plus ``FunctionCallData``."""
 
     type: Literal["function_call"]
+    permission_review: PermissionReviewSummary | None = None
 
 
 class SessionFunctionCallOutputItem(_SessionItemCommon, FunctionCallOutputData):
@@ -5683,12 +5664,6 @@ class SessionSandboxStatusEvent(_SSEEventBase):
     details: str | None = None
 
 
-class SessionStartupEvent(_SSEEventBase):
-    type: Literal["session.startup"]
-    conversation_id: str
-    startup: SessionStartupStatus | None
-
-
 class McpServerStartup(BaseModel):
     """
     One MCP server's startup state within a ``session.mcp_startup`` event.
@@ -6392,6 +6367,7 @@ class ElicitationRequestParams(BaseModel):
     policy_name: str | None = None
     content_preview: str | None = None
     target_session_id: str | None = None
+    reviewer_reason: str | None = None
 
     # MCP's ElicitRequestParams uses ``extra="allow"``; mirror
     # that here so MCP-shaped passthrough (an MCP server's
@@ -6582,6 +6558,20 @@ class PolicyDeniedEvent(_SSEEventBase):
     conversation_id: str
     reason: str = ""
     phase: str = ""
+
+
+class PermissionReviewEvent(_SSEEventBase):
+    """Verdict emitted by the central auto-permission reviewer (never contains arguments)."""
+
+    type: Literal["permission.review"]
+    conversation_id: str
+    binding: PermissionReviewBinding
+    tool: str
+    decision: Literal["allow", "block", "ask", "unavailable"]
+    reason: str = ""
+    model: str | None = None
+    latency_ms: int = 0
+    prompt_digest: str = ""
 
 
 class CreatedEvent(_SSEEventBase):
@@ -7113,7 +7103,6 @@ ServerStreamEvent = Annotated[
     | SessionTodosEvent
     | SessionTerminalPendingEvent
     | SessionSandboxStatusEvent
-    | SessionStartupEvent
     | SessionMcpStartupEvent
     | SessionModelOptionsEvent
     | SessionInputConsumedEvent
@@ -7155,6 +7144,7 @@ ServerStreamEvent = Annotated[
     | UiOpenFileEvent
     # ── Transient (SSE-only) — native policy DENY signal ───────
     | PolicyDeniedEvent
+    | PermissionReviewEvent
     # ── Transient (SSE-only) — Responses-API turn lifecycle ────
     | CreatedEvent
     | QueuedEvent
@@ -7326,22 +7316,6 @@ class SubagentToolCallEvent(_SSEEventBase):
     arguments: str = ""
 
 
-class StartupProofEvent(_SSEEventBase):
-    """Harness-to-runner startup proof; never part of the public event union."""
-
-    type: Literal["startup.proof"] = "startup.proof"
-    observation: StartupObservation
-
-
-class StartupClaimRequestEvent(_SSEEventBase):
-    """Harness asks the runner to authorize its actual cold executor boundary."""
-
-    type: Literal["startup.claim.requested"] = "startup.claim.requested"
-    claim_id: str = Field(min_length=1, max_length=128)
-    attempt: StartupAttemptRef
-    boundary: Literal["executor_construct", "executor_prepare"]
-
-
 class InputExecutionClaimEvent(_SSEEventBase):
     """Final harness input admission; consumed by the owning runner only."""
 
@@ -7375,8 +7349,6 @@ HarnessStreamEvent = (
     | SubagentStartedEvent
     | SubagentCompletedEvent
     | SubagentToolCallEvent
-    | StartupProofEvent
-    | StartupClaimRequestEvent
     | InputExecutionClaimEvent
     | SessionAcpSessionIdEvent
     | SessionAutoTitleEvent

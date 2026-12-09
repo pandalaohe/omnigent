@@ -56,6 +56,8 @@ from omnigent.host.frames import (
     HostCloneRepositoryResultFrame,
     HostCodexRateLimitsFrame,
     HostConnectionErrorFrame,
+    HostContextInventoryV2Frame,
+    HostContextInventoryV2ResultFrame,
     HostCreateDirFrame,
     HostCreateDirResultFrame,
     HostCreateWorktreeFrame,
@@ -65,6 +67,7 @@ from omnigent.host.frames import (
     HostFolderFactsFrame,
     HostFolderFactsResultFrame,
     HostFsRequestFrame,
+    HostHarnessAdmissionFrame,
     HostHarnessLoginCancelFrame,
     HostHarnessLoginCancelResultFrame,
     HostHarnessLoginFrame,
@@ -2768,6 +2771,42 @@ async def test_periodic_readiness_refresh_reports_native_cli_loss(
         _cleanup_host(host)
 
 
+async def test_live_host_relays_launcher_admission_and_clears_it_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A report goes out each refresh; when the command stops answering, one empty frame."""
+    from omnigent.host import harness_admission
+    from omnigent.host.frames import HarnessAdmission
+
+    full = {"ag-acp": HarnessAdmission(default=False, models={"gemini-": False})}
+    reports = [full, {}, {}]
+    probed = asyncio.Event()
+
+    def _probe(_cfg: object) -> dict[str, HarnessAdmission]:
+        if len(reports) == 1:
+            probed.set()
+        return reports.pop(0) if len(reports) > 1 else reports[0]
+
+    monkeypatch.setattr(harness_admission, "probe_harness_admission", _probe)
+    monkeypatch.setattr("omnigent.config.load_effective_config", lambda **_kwargs: {})
+    monkeypatch.setattr("omnigent.host.connect.HARNESS_ADMISSION_REFRESH_S", 0)
+    host = _make_host_process()
+    ws = _RecordingWS()
+
+    task = asyncio.create_task(host._harness_admission_loop(ws))
+    try:
+        await asyncio.wait_for(probed.wait(), timeout=2.0)
+        await asyncio.sleep(0.05)
+    finally:
+        await _cancel(task)
+
+    assert [decode_host_frame(sent) for sent in ws.sent] == [
+        HostHarnessAdmissionFrame(full),
+        HostHarnessAdmissionFrame({}),
+    ]
+    _cleanup_host(host)
+
+
 async def test_live_host_publishes_sanitized_codex_rate_limits(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3179,11 +3218,11 @@ async def test_resource_snapshot_loop_sends_a_decodable_frame(
 
     assert fake_sampler.calls[0]["runner_sessions"] == {runner_proc.pid: "conv_x"}
     assert fake_sampler.calls[0]["zygote_pid"] == 7777
-    assert fake_sampler.calls[0]["interval_s"] == 60
+    assert fake_sampler.calls[0]["interval_s"] == 120
     assert fake_sampler.last_cpu_ms > 0.0
     frame = decode_host_frame(ws.sent[0])
     assert isinstance(frame, HostResourceSnapshotFrame)
-    assert frame.interval_s == 60
+    assert frame.interval_s == 120
     # The frame carries the PREVIOUS sample's cost, measured after encode.
     assert frame.sampler_cpu_ms == 0.0
     assert frame.runner_count == 1
@@ -3191,20 +3230,26 @@ async def test_resource_snapshot_loop_sends_a_decodable_frame(
 
 
 async def test_resource_sampling_frame_sets_fast_mode_and_wakes_the_loop() -> None:
-    """A sampling lease holds the fast cadence and wakes the waiting loop."""
+    """A sampling lease holds fast snapshot + GPU cadences and wakes both loops."""
     host = _make_host_process()
     ws = _RecordingWS()
     try:
+        assert host._resource_interval() == 120.0
+        assert host._gpu_poll_interval() == 15.0
         await host._dispatch_host_frame(ws, HostResourceSamplingFrame(interval_s=10, lease_s=40))
 
         assert host._resource_wake.is_set()
+        assert host._gpu_wake.is_set()
         assert host._resource_fast_interval_s == 10.0
         assert host._resource_interval() == 10.0
+        assert host._gpu_poll_interval() == 5.0
 
         # A renewal while already fast must not add a sample on top of the timer.
         host._resource_wake.clear()
+        host._gpu_wake.clear()
         await host._dispatch_host_frame(ws, HostResourceSamplingFrame(interval_s=10, lease_s=40))
         assert not host._resource_wake.is_set()
+        assert not host._gpu_wake.is_set()
     finally:
         _cleanup_host(host)
 
@@ -3212,7 +3257,7 @@ async def test_resource_sampling_frame_sets_fast_mode_and_wakes_the_loop() -> No
 async def test_resource_sampling_lease_expiry_returns_to_idle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """After the lease lapses the sampler returns to the 60 s cadence."""
+    """After the lease lapses snapshot and GPU cadences return to idle."""
     import omnigent.host.connect as connect_mod
 
     clock = SimpleNamespace(value=1000.0)
@@ -3230,11 +3275,336 @@ async def test_resource_sampling_lease_expiry_returns_to_idle(
     try:
         await host._dispatch_host_frame(ws, HostResourceSamplingFrame(interval_s=10, lease_s=40))
         assert host._resource_interval() == 10.0
+        assert host._gpu_poll_interval() == 5.0
 
         clock.value = 1040.5
-        assert host._resource_interval() == 60.0
+        assert host._resource_interval() == 120.0
+        assert host._gpu_poll_interval() == 15.0
     finally:
         _cleanup_host(host)
+
+
+async def test_gpu_poll_loop_wakes_immediately_on_viewer_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A viewer lease wakes _gpu_poll_loop from its 15 s idle sleep immediately."""
+    from omnigent.host import connect as connect_mod
+    from omnigent.host.host_telemetry import GpuSnapshot
+    from tests._helpers.polling import poll_until_async
+
+    host = _make_host_process()
+    ws = _RecordingWS()
+    first_done = asyncio.Event()
+    second_done = asyncio.Event()
+    calls = 0
+    loop = asyncio.get_running_loop()
+
+    def fake_probe(_binary: str) -> tuple[GpuSnapshot, bool]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            loop.call_soon_threadsafe(first_done.set)
+        elif calls == 2:
+            loop.call_soon_threadsafe(second_done.set)
+        return GpuSnapshot(util_pct=25.0 * calls, vram_used_mb=1024.0, vram_total_mb=8192.0), False
+
+    monkeypatch.setattr(connect_mod.shutil, "which", lambda _name: "/usr/bin/nvidia-smi")
+    monkeypatch.setattr(connect_mod, "probe_nvidia_smi_sync", fake_probe)
+
+    task = asyncio.create_task(host._gpu_poll_loop())
+    try:
+        await asyncio.wait_for(first_done.wait(), timeout=2.0)
+        # Wait until sample 1 is recorded and the loop enters its 15 s idle wait.
+        await poll_until_async(
+            lambda: host._telemetry.snapshot(time.monotonic()).gpu is not None, timeout_s=2.0
+        )
+        assert calls == 1
+        started = time.monotonic()
+        await host._dispatch_host_frame(ws, HostResourceSamplingFrame(interval_s=10, lease_s=40))
+        await asyncio.wait_for(second_done.wait(), timeout=2.0)
+        assert time.monotonic() - started < 2.0
+        assert host._gpu_poll_interval() == 5.0
+    finally:
+        await _cancel(task)
+        _cleanup_host(host)
+
+
+async def test_gpu_poll_transient_failure_retry_wakes_on_viewer_lease(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A viewer lease interrupts a single transient GPU failure retry immediately."""
+    from omnigent.host import connect as connect_mod
+    from omnigent.host.host_telemetry import GpuSnapshot
+    from tests._helpers.polling import poll_until_async
+
+    host = _make_host_process()
+    ws = _RecordingWS()
+    first_failed = asyncio.Event()
+    second_ok = asyncio.Event()
+    calls = 0
+    loop = asyncio.get_running_loop()
+
+    def flaky_probe(_binary: str) -> tuple[GpuSnapshot | None, bool]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            loop.call_soon_threadsafe(first_failed.set)
+            return None, False
+        loop.call_soon_threadsafe(second_ok.set)
+        return GpuSnapshot(util_pct=42.0, vram_used_mb=2048.0, vram_total_mb=8192.0), False
+
+    monkeypatch.setattr(connect_mod.shutil, "which", lambda _name: "/usr/bin/nvidia-smi")
+    monkeypatch.setattr(connect_mod, "probe_nvidia_smi_sync", flaky_probe)
+
+    task = asyncio.create_task(host._gpu_poll_loop())
+    try:
+        await asyncio.wait_for(first_failed.wait(), timeout=2.0)
+        await poll_until_async(lambda: host._gpu_consecutive_failures == 1, timeout_s=2.0)
+        assert calls == 1
+        started = time.monotonic()
+        await host._dispatch_host_frame(ws, HostResourceSamplingFrame(interval_s=10, lease_s=40))
+        await asyncio.wait_for(second_ok.wait(), timeout=2.0)
+        assert time.monotonic() - started < 2.0
+        await poll_until_async(
+            lambda: host._telemetry.snapshot(time.monotonic()).gpu is not None, timeout_s=2.0
+        )
+        snap = host._telemetry.snapshot(time.monotonic())
+        assert snap.gpu is not None and snap.gpu.util_pct == 42.0
+    finally:
+        await _cancel(task)
+        _cleanup_host(host)
+
+
+async def test_failed_local_publish_and_snapshot_retry_within_freshness_budgets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One write or snapshot failure retries quickly instead of waiting a full idle interval."""
+    from collections import namedtuple
+
+    from omnigent.host import connect as connect_mod
+    from omnigent.host import host_telemetry as telemetry_mod
+    from omnigent.util.atomic_json import atomic_write_json
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(connect_mod, "IS_POSIX", False)
+    monkeypatch.setattr(connect_mod.shutil, "which", lambda _name: None)
+    host = _make_host_process()
+    sampler = _FakeResourceSampler()
+    orig_sample = sampler.sample
+    snap_attempts = 0
+    snap_times: list[float] = []
+
+    def flaky_sample(**kwargs: Any) -> HostResourceSnapshotFrame:
+        nonlocal snap_attempts
+        snap_attempts += 1
+        # Attempt 1 is startup (t=1000), attempt 2 is the warmup level-change push (t=1010);
+        # fail attempt 3 (the first 120 s periodic idle snapshot) to test the 15 s retry.
+        if snap_attempts == 3:
+            raise RuntimeError("transient sampler error")
+        snap_times.append(clock.value)
+        return orig_sample(**kwargs)
+
+    monkeypatch.setattr(sampler, "sample", flaky_sample)
+    host._resource_sampler = sampler
+    clock = SimpleNamespace(value=1000.0, busy=0.0, idle=0.0)
+    monkeypatch.setattr(
+        connect_mod,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: clock.value,
+            time=lambda: clock.value,
+            thread_time=time.thread_time,
+        ),
+    )
+    times_type = namedtuple("scputimes", "user system idle interrupt dpc")
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "cpu_times",
+        lambda: times_type(clock.busy, 0.0, clock.idle, 0.0, 0.0),
+    )
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=500),
+    )
+    monkeypatch.setattr(telemetry_mod, "read_user_idle_seconds", lambda: 12.0)
+
+    write_attempts = 0
+    write_times: list[float] = []
+    done_evt = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    real_wait_for = asyncio.wait_for
+
+    def flaky_write(path: Path, payload: dict[str, Any]) -> None:
+        nonlocal write_attempts
+        write_attempts += 1
+        # Fail attempt 3 (steady-state non-transition publish at t=1020) so we prove
+        # the ordinary retry cadence (2 s) rather than the 1 s level-transition retry.
+        if write_attempts == 3:
+            raise OSError("transient disk error")
+        atomic_write_json(path, payload)
+        write_times.append(clock.value)
+        if len(snap_times) >= 3 and len(write_times) >= 4:
+            loop.call_soon_threadsafe(done_evt.set)
+
+    async def fake_wait_for(coro: Any, timeout: float | None = None) -> Any:
+        frame = getattr(coro, "cr_frame", None)
+        if frame is not None and frame.f_locals.get("self") is host._resource_wake:
+            if host._resource_wake.is_set():
+                return await coro
+            coro.close()
+            if timeout is not None and timeout > 0:
+                clock.value += timeout
+                clock.busy += timeout * 1.0
+                clock.idle += timeout * 9.0
+            await asyncio.sleep(0)
+            raise TimeoutError
+        return await real_wait_for(coro, timeout=timeout)
+
+    monkeypatch.setattr(connect_mod, "atomic_write_json", flaky_write)
+    monkeypatch.setattr(asyncio, "wait_for", fake_wait_for)
+
+    task = asyncio.create_task(host._resource_publisher_loop())
+    try:
+        await real_wait_for(done_evt.wait(), timeout=5.0)
+    finally:
+        await _cancel(task)
+        host._resource_executor_for().shutdown(wait=True)
+        _cleanup_host(host)
+
+    # Write 1 at t=1000, write 2 at t=1010, attempt 3 fails at t=1020, retry at t=1022 (< 15 s).
+    assert write_times[1] - write_times[0] == pytest.approx(10.0)
+    assert write_times[2] - write_times[1] == pytest.approx(12.0)
+    # Periodic idle snapshot fails 120 s after snap_times[1], then retries ~15 s later (< 180 s),
+    # never waiting another 120 s (240 s total). Allow a few ticks while the executor thread runs.
+    assert 135.0 <= snap_times[2] - snap_times[1] <= 145.0
+
+
+async def test_wait_gpu_delay_propagates_outer_cancellation_during_child_cleanup() -> None:
+    """Cancelling _wait_gpu_delay while it awaits a cancelled child still raises CancelledError."""
+    host = _make_host_process()
+    child_cancelling = asyncio.Event()
+    release_child = asyncio.Event()
+    orig_sleep = asyncio.sleep
+
+    async def slow_cancel_sleep(_delay: float) -> None:
+        try:
+            await orig_sleep(60.0)
+        except asyncio.CancelledError:
+            child_cancelling.set()
+            await release_child.wait()
+            raise
+
+    import omnigent.host.connect as connect_mod
+
+    old_sleep = connect_mod.asyncio.sleep
+    connect_mod.asyncio.sleep = slow_cancel_sleep  # type: ignore[assignment]
+    try:
+        wait_task = asyncio.create_task(host._wait_gpu_delay(15.0, wakeable=True))
+        await orig_sleep(0.02)
+        # Wake the event so sleep_task becomes the losing pending child being cancelled.
+        host._gpu_wake.set()
+        await asyncio.wait_for(child_cancelling.wait(), timeout=2.0)
+        # Cancel the outer waiter while it is awaiting the losing child's cancellation.
+        wait_task.cancel()
+        await orig_sleep(0.02)
+        release_child.set()
+        with pytest.raises(asyncio.CancelledError):
+            await wait_task
+    finally:
+        connect_mod.asyncio.sleep = old_sleep
+        _cleanup_host(host)
+
+
+async def test_real_resource_sampler_internal_error_triggers_15s_retry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caught internal error inside ResourceSampler.sample still triggers the 15 s retry."""
+    from collections import namedtuple
+
+    from omnigent.host import connect as connect_mod
+    from omnigent.host import host_telemetry as telemetry_mod
+    from omnigent.host.resource_sampler import ResourceSampler
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(connect_mod, "IS_POSIX", False)
+    monkeypatch.setattr(connect_mod.shutil, "which", lambda _name: None)
+    host = _make_host_process()
+    sampler = ResourceSampler(data_dir=tmp_path, daemon_pid=os.getpid(), telemetry=host._telemetry)
+    orig_metrics = sampler._machine_metrics
+    failed_once = False
+    ok_times: list[float] = []
+    clock = SimpleNamespace(value=1000.0, busy=0.0, idle=0.0)
+    done_evt = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def flaky_metrics(*, interval_s: int = 60) -> Any:
+        nonlocal failed_once
+        # Fail once on the first periodic 120 s idle snapshot (after startup + warmup).
+        if not failed_once and clock.value >= 1100.0:
+            failed_once = True
+            raise RuntimeError("transient metrics failure")
+        res = orig_metrics(interval_s=interval_s)
+        ok_times.append(clock.value)
+        if failed_once:
+            loop.call_soon_threadsafe(done_evt.set)
+        return res
+
+    monkeypatch.setattr(sampler, "_machine_metrics", flaky_metrics)
+    host._resource_sampler = sampler
+    monkeypatch.setattr(
+        connect_mod,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: clock.value,
+            time=lambda: clock.value,
+            thread_time=time.thread_time,
+        ),
+    )
+    times_type = namedtuple("scputimes", "user system idle interrupt dpc")
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "cpu_times",
+        lambda: times_type(clock.busy, 0.0, clock.idle, 0.0, 0.0),
+    )
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=500),
+    )
+    monkeypatch.setattr(telemetry_mod, "read_user_idle_seconds", lambda: 12.0)
+
+    real_wait_for = asyncio.wait_for
+
+    async def fake_wait_for(coro: Any, timeout: float | None = None) -> Any:
+        frame = getattr(coro, "cr_frame", None)
+        if frame is not None and frame.f_locals.get("self") is host._resource_wake:
+            if host._resource_wake.is_set():
+                return await coro
+            coro.close()
+            if timeout is not None and timeout > 0:
+                clock.value += timeout
+                clock.busy += timeout * 1.0
+                clock.idle += timeout * 9.0
+            await asyncio.sleep(0)
+            raise TimeoutError
+        return await real_wait_for(coro, timeout=timeout)
+
+    monkeypatch.setattr(asyncio, "wait_for", fake_wait_for)
+
+    task = asyncio.create_task(host._resource_publisher_loop())
+    try:
+        await real_wait_for(done_evt.wait(), timeout=5.0)
+    finally:
+        await _cancel(task)
+        host._resource_executor_for().shutdown(wait=True)
+        _cleanup_host(host)
+
+    assert failed_once
+    # Retry runs ~15 s after the failed 120 s periodic snapshot (never 240 s).
+    assert 135.0 <= ok_times[-1] - ok_times[-2] <= 160.0
 
 
 @pytest.mark.parametrize("sample_first", [True, False])
@@ -6792,6 +7162,7 @@ def test_build_runner_env_allowlists_host_env_and_strips_secrets(tmp_path: Path)
         "OMNIGENT_DATABRICKS_EXTRA_HEADERS": '{"x-databricks-route-hint": "instance-abc"}',
         "OMNIGENT_LOG_LEVEL": "DEBUG",
         "OMNIGENT_LOG_TO_STDERR": "1",
+        "OMNIGENT_NATIVE_INPUT_TIMING": "1",
         "OMNIGENT_LOG_TTY_FD": "9",
         "OMNIGENT_WRAPPER_COMMAND": "isaac omni",
         "OMNIGENT_DEBUG_LOG_CLIENT_SECRET_COMMAND": "credential-helper --format raw",
@@ -6818,6 +7189,7 @@ def test_build_runner_env_allowlists_host_env_and_strips_secrets(tmp_path: Path)
     assert env["HOME"] == "/opt/work"
     assert env["LANG"] == "en_US.UTF-8"
     assert env["LC_CTYPE"] == "UTF-8"
+    assert env["OMNIGENT_NATIVE_INPUT_TIMING"] == "1"
     # Databricks config selectors are allowlisted ambient passthrough —
     # the ambient value reaches the runner unmodified (no flag override).
     assert env["DATABRICKS_CONFIG_PROFILE"] == "ambient"
@@ -8202,7 +8574,9 @@ async def test_failed_codex_login_start_closes_app_server(
 
     sessions: list[_FailingLoginSession] = []
     monkeypatch.setattr(connect, "CodexLoginSession", _FailingLoginSession)
-    monkeypatch.setattr(connect, "HARNESS_LOGIN_START_TIMEOUT_S", 0.01)
+    # Long enough for the child to spawn on a loaded host; a shorter budget can
+    # cancel the start before ``self.child`` is set, which this test cannot judge.
+    monkeypatch.setattr(connect, "HARNESS_LOGIN_START_TIMEOUT_S", 1.0)
     host = _make_host_process()
 
     result = await host._handle_harness_login(  # type: ignore[arg-type]
@@ -12840,8 +13214,6 @@ async def test_handle_launch_supersedes_previous_runner_for_same_session(
     variables.
     """
     host = _make_host_process()
-    startup_claim = AsyncMock(return_value=True)
-    host._claim_startup = startup_claim  # type: ignore[method-assign]
     maintenance_reasons: list[str] = []
     host._maintenance_janitor = SimpleNamespace(trigger=maintenance_reasons.append)  # type: ignore[assignment]
     host._auth_token_factory = lambda: "host-bootstrap-bearer"
@@ -12885,7 +13257,6 @@ async def test_handle_launch_supersedes_previous_runner_for_same_session(
                 superseded_runner_ids=(),
             )
         )
-        assert startup_claim.await_count == 2
         assert retry.status == "exists"
         assert retry.runner_id == first.runner_id
         assert host._runners[first.runner_id] is first_handle
@@ -14987,7 +15358,7 @@ async def test_load_publisher_keeps_writing_without_a_tunnel(
         _cleanup_host(host)
     assert len(writes) >= 5
     instants = [datetime.fromisoformat(str(p["sampled_at"])).timestamp() for p in writes[:5]]
-    assert all(b - a == 5.0 for a, b in itertools.pairwise(instants))
+    assert all(b - a == 10.0 for a, b in itertools.pairwise(instants))
     payload = json.loads((tmp_path / "run" / "host-load.json").read_text())
     assert payload["schema_version"] == 2
     assert payload["level_basis"] == "cpu"
@@ -16178,3 +16549,53 @@ async def test_host_recovery_loop_uses_opt_in_and_current_inventory(
     assert all(isinstance(frame, HostRecoverSessionsFrame) for frame in sent)
     assert sent[0].runners == ["surviving"]
     assert sent[-1].runners == []
+
+
+class _LiveProcess:
+    """A resident runner process stand-in: alive, no output, never reaped here."""
+
+    returncode = None
+
+    def poll(self) -> None:
+        return None
+
+
+async def test_host_answers_context_inventory_v2_only_on_its_connection(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A read for another connection gets neither the owner inventory nor evidence."""
+    host = _make_host_process()
+    ws = object()
+    host._ws = ws  # type: ignore[assignment]
+    host._startup_generation = "connection"
+    host._runners["runner-one"] = _RunnerHandle(
+        proc=_LiveProcess(),  # type: ignore[arg-type]
+        log_path=tmp_path / "runner-one.log",
+        session_id="session-one",
+    )
+    replies = []
+
+    async def reply(connection: object, raw: str) -> None:
+        assert connection is ws
+        replies.append(decode_host_frame(raw))
+
+    monkeypatch.setattr(host, "_send_text", reply)
+    await host._dispatch_host_frame(
+        ws,  # type: ignore[arg-type]
+        HostContextInventoryV2Frame(
+            "read-one", "connection", "connection", "read-one", "session-one"
+        ),
+    )
+    result = replies[0]
+    assert isinstance(result, HostContextInventoryV2ResultFrame)
+    assert result.evidence is not None and result.inventory is not None
+    assert result.inventory.runners[0].session_id == "session-one"
+    assert result.evidence["sources"][0]["coverage"] == "unsupported"
+
+    await host._dispatch_host_frame(
+        ws,  # type: ignore[arg-type]
+        HostContextInventoryV2Frame(
+            "read-two", "replacement", "replacement", "read", "session-one"
+        ),
+    )
+    assert replies[1].evidence is None and replies[1].inventory is None

@@ -277,7 +277,7 @@ import {
 import { callingLastContext, resolveCallingSeed } from "@/lib/callingDefaultsSeed";
 import { readCallingLast, recordCallingLast, callingDefaultHasModels } from "@/lib/callingDefaults";
 import { HelpTip } from "@/components/HelpTip";
-import { SESSION_PROMPT_MAX_BYTES, SessionPromptField } from "@/components/SessionPromptField";
+import { PromptNotSent } from "@/components/PromptNotSent";
 import { listCallingDefaultCatalogs, type CallingDefaultsProblem } from "@/lib/callingDefaultsApi";
 import { callingDefaultCatalogQueryKey } from "@/lib/callingDefaultCatalogQuery";
 import { getCliServerUrl, getOmnigentHostConfig, getOmnigentServerIdentity } from "@/lib/host";
@@ -381,6 +381,8 @@ import {
   normalizeAgyPermissionTier,
   AGY_NATIVE_PERMISSION_TIERS,
   AGY_NATIVE_FULL_PERMISSION_TIER,
+  PI_PERMISSION_TIERS,
+  normalizePiPermissionTier,
   AUTO_PERMISSION_MODE,
   CODEX_NATIVE_APPROVAL_MODES,
   CODEX_NATIVE_BYPASS_APPROVAL_OPTION,
@@ -2619,7 +2621,6 @@ export interface LandingDraft {
   // project's stored defaults win (the prefill writes are fill-empty-only).
   project: string;
   message: string;
-  sessionPrompt?: string;
   files: File[];
   /** Files and sessions tagged with "@" in ``message``. */
   mentions?: TaggedMentions;
@@ -3364,7 +3365,6 @@ function NewChatLandingContent({
     setTextareaNode(element);
   }, []);
   const composerEngine = useRequestedComposerEngine();
-  const [sessionPrompt, setSessionPrompt] = useState(restoredDraft?.sessionPrompt ?? "");
   const [tailCaret, setTailCaret] = useState<number | null>(null);
   const [hoveredFileIndex, setHoveredFileIndex] = useState<number | null>(null);
   // Caret a state-spliced token insertion could not set in the DOM, and
@@ -3945,7 +3945,6 @@ function NewChatLandingContent({
     mcpRegistryServices: mcpRegistryDraftSelection,
     project: projectParam,
     message,
-    sessionPrompt,
     files,
     pickedAgentId,
     selectedHostId,
@@ -3992,7 +3991,6 @@ function NewChatLandingContent({
     if (
       landingDrafts.get(confirmedKey)?.draft &&
       !message &&
-      !sessionPrompt &&
       files.length === 0 &&
       !syncsParkedDraftRef.current
     ) {
@@ -4010,7 +4008,6 @@ function NewChatLandingContent({
     draftViewer,
     files,
     message,
-    sessionPrompt,
     siblingSourceId,
   ]);
   useEffect(() => {
@@ -5125,15 +5122,17 @@ function NewChatLandingContent({
       return [{ label: "Mode", value: modeValue }, ...routingRow];
     }
     if (supportsAgyPermissionTier) {
+      const isPiSelection = selectionHarness === "pi" || selectionHarness === "pi-native";
+      const fallbackTierOptions = isPiSelection ? PI_PERMISSION_TIERS : AGY_NATIVE_PERMISSION_TIERS;
       const agyOptions = effectivePermissionOptions(
         selectionHarness ?? "antigravity-native",
         agentControls,
-        AGY_NATIVE_PERMISSION_TIERS,
+        fallbackTierOptions,
         "create",
       );
       const skipValue =
         agyOptions.find((m) => m.value === agySkipMode)?.label ??
-        AGY_NATIVE_PERMISSION_TIERS.find((m) => m.value === agySkipMode)?.label ??
+        fallbackTierOptions.find((m) => m.value === agySkipMode)?.label ??
         agySkipMode;
       const modelOptions =
         sdkHarness === "pi"
@@ -6099,7 +6098,9 @@ function NewChatLandingContent({
             : supportsCursorMode
               ? CURSOR_NATIVE_EXEC_MODES
               : supportsAgyPermissionTier
-                ? AGY_NATIVE_PERMISSION_TIERS
+                ? selectionHarness === "pi" || selectionHarness === "pi-native"
+                  ? PI_PERMISSION_TIERS
+                  : AGY_NATIVE_PERMISSION_TIERS
                 : supportsDevinPermission
                   ? DEVIN_NATIVE_PERMISSION_MODES
                   : [];
@@ -6365,11 +6366,14 @@ function NewChatLandingContent({
     } else if (supportsCursorMode) {
       setCursorExecMode(resolve(CURSOR_NATIVE_EXEC_MODES, CURSOR_NATIVE_DEFAULT_EXEC_MODE));
     } else if (supportsAgyPermissionTier) {
-      const savedTier = normalizeAgyPermissionTier(seededPermission ?? stored.mode);
+      const isPiSelection = selectionHarness === "pi" || selectionHarness === "pi-native";
+      const savedTier = isPiSelection
+        ? normalizePiPermissionTier(seededPermission ?? stored.mode)
+        : normalizeAgyPermissionTier(seededPermission ?? stored.mode);
       const validTiers = effectivePermissionOptions(
         selectionHarness,
         agentControls,
-        AGY_NATIVE_PERMISSION_TIERS,
+        isPiSelection ? PI_PERMISSION_TIERS : AGY_NATIVE_PERMISSION_TIERS,
         "create",
       );
       setAgySkipMode(
@@ -8164,12 +8168,6 @@ function NewChatLandingContent({
 
   async function handleCreate() {
     if (siblingSource && draftState.nestedProvisional !== nestedProvisional) return;
-    if (new TextEncoder().encode(sessionPrompt).length > SESSION_PROMPT_MAX_BYTES) {
-      setCreateError(
-        `Shorten the prompt for this chat to ${SESSION_PROMPT_MAX_BYTES / 1024} KiB or less.`,
-      );
-      return;
-    }
     // Captured before any await: a newer prompt link can replace the kept record
     // while an earlier submit is still waiting on a pre-create check.
     const submittedLinkedPrompt = keptLinkedRef.current;
@@ -8484,7 +8482,6 @@ function NewChatLandingContent({
             ...(customTemplate ? { [AGENT_TEMPLATE_LABEL]: customTemplate.id } : {}),
           },
         };
-        if (sessionPrompt) metadata.session_prompt = sessionPrompt;
         if (siblingSourceId) metadata.sibling_source_id = siblingSourceId;
         // The new sandbox's host id, minted client-side as the JSON create does.
         const managedBundleHostId = sandboxSelected ? await managedSandboxHostId(info) : undefined;
@@ -8736,7 +8733,6 @@ function NewChatLandingContent({
               : (pickedHarness ?? undefined),
           smart_routing_message:
             smartRoutingHarnessSelected || pinnedNativeRoutes ? initialPrompt : undefined,
-          session_prompt: sessionPrompt || undefined,
         });
         const createForm =
           serverOwnsInitialInput && submittedFiles.length > 0 ? new FormData() : null;
@@ -9734,18 +9730,15 @@ function NewChatLandingContent({
             }}
             className={cn("relative z-30", floating && "flex min-h-0 flex-1 flex-col")}
           >
-            <div className="mb-2">
-              <SessionPromptField
-                value={sessionPrompt}
-                onChange={setSessionPrompt}
-                name={selectedAgent?.display_name ?? selectedAgent?.name ?? "This agent"}
-                injectsPrompt={
-                  callingCatalogs?.find(
-                    (row) => row.host_id === selectedHostId && row.harness === acpHarness,
-                  )?.injects_prompt
-                }
-              />
-            </div>
+            {callingCatalogs?.find(
+              (row) => row.host_id === selectedHostId && row.harness === acpHarness,
+            )?.injects_prompt === false && (
+              <div className="mb-2">
+                <PromptNotSent
+                  name={selectedAgent?.display_name ?? selectedAgent?.name ?? "This agent"}
+                />
+              </div>
+            )}
             <ChatComposer
               engine={composerEngine}
               dictating={dictation.hasInterim}

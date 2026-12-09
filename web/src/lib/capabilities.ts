@@ -66,7 +66,6 @@ export type FeatureKey =
   | "usage_page"
   | "harness_install"
   | "canvas"
-  | "project_assignments"
   | "session_peer_messaging"
   | "import_review"
   | "sidebar_grouping_ui"
@@ -473,6 +472,8 @@ export interface ServerInfo {
    */
   usage_board_enabled?: boolean;
   task_board_enabled?: boolean;
+  task_board_native_attention_enabled?: boolean;
+  attention_hub_enabled?: boolean;
   /** Latest sessionless automation failures can be listed for Inbox. */
   scheduled_task_inbox?: boolean;
   /**
@@ -533,6 +534,8 @@ export interface ServerInfo {
   attachment_limits?: AttachmentLimits;
   /** True when the server routes oversized inline uploads to workspace files and allows editing the limit. */
   attachment_oversize_to_filesystem?: boolean;
+  /** True when the server mounts the monthly cold-archive retention and restore APIs. */
+  session_archive_available?: boolean;
   /**
    * How the deployment curates the New Chat picker. Display only: it narrows
    * what the picker offers, never what exists, so a session already bound to
@@ -748,6 +751,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   session_fork_workspaces: false,
   move_to_managed_sandbox: false,
   comment_anchor_metadata: false,
+  session_archive_available: false,
   branding: null,
   picker: UNRESTRICTED_PICKER,
 };
@@ -808,7 +812,8 @@ export function adminGeneralSettingsAvailable(info: ServerInfo | "loading"): boo
     info !== "loading" &&
     (info.sibling_sessions === true ||
       info.proactive_agent_available === true ||
-      info.attachment_oversize_to_filesystem === true)
+      info.attachment_oversize_to_filesystem === true ||
+      info.session_archive_available === true)
   );
 }
 
@@ -974,6 +979,8 @@ async function fetchServerInfo(): Promise<ServerInfo | null> {
       session_search_scope: data.session_search_scope === true,
       usage_board_enabled: data.usage_board_enabled === true,
       task_board_enabled: data.task_board_enabled === true,
+      task_board_native_attention_enabled: data.task_board_native_attention_enabled === true,
+      attention_hub_enabled: data.attention_hub_enabled === true,
       session_mute: data.session_mute === true,
       project_mute: data.project_mute === true,
       scheduled_task_session_modes: data.scheduled_task_session_modes === true,
@@ -1047,6 +1054,7 @@ async function fetchServerInfo(): Promise<ServerInfo | null> {
       scheduled_task_approval_skipping_modes: data.scheduled_task_approval_skipping_modes === true,
       branding: parseBranding(data.branding),
       attachment_oversize_to_filesystem: data.attachment_oversize_to_filesystem === true,
+      session_archive_available: data.session_archive_available === true,
       attachment_limits: parseAttachmentLimits(
         data.attachment_limits,
         data.attachment_oversize_to_filesystem === true,
@@ -1150,6 +1158,18 @@ export function usageBoardAvailable(info: ServerInfo | "loading"): boolean {
 
 export function taskBoardAvailable(info: ServerInfo | "loading"): boolean {
   return info !== "loading" && info.task_board_enabled === true;
+}
+
+export function taskBoardNativeAttentionAvailable(
+  info: ServerInfo | "loading" | undefined,
+): boolean {
+  return (
+    typeof info === "object" && info !== null && info.task_board_native_attention_enabled === true
+  );
+}
+
+export function attentionHubAvailable(info: ServerInfo | "loading" | undefined): boolean {
+  return typeof info === "object" && info !== null && info.attention_hub_enabled === true;
 }
 
 /** Why Share controls are disabled while the server turns sharing off. */

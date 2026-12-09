@@ -14,7 +14,7 @@ export function SettingsAgentsSection() {
     if (!viewingDetail) setOverviewVisited(true);
   }, [viewingDetail]);
   return (
-    <div className="mx-auto flex w-full min-w-0 max-w-[720px] flex-col gap-8">
+    <div className="flex w-full min-w-0 flex-col gap-8">
       {(!viewingDetail || overviewVisited) && (
         <section
           id="agent-settings-table"

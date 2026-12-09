@@ -247,6 +247,7 @@ describe("createSession", () => {
     expect(session).toEqual({
       id: "conv_abc",
       permissionTier: null,
+      permissionEntry: null,
       permissionTierRevision: null,
       permissionTierState: null,
       permissionTiersCapability: false,
@@ -288,7 +289,6 @@ describe("createSession", () => {
       pendingElicitations: [],
       pendingInputs: [],
       failedInputs: [],
-      permissionEntry: null,
       permissionLevel: null,
       parentSessionId: null,
       family: undefined,
@@ -298,7 +298,6 @@ describe("createSession", () => {
       backgroundTaskCount: undefined,
       backgroundTasks: undefined,
       backgroundAgents: undefined,
-      startup: null,
       todos: [],
       codexModelOptions: [],
       sideChatSettingsSupported: false,

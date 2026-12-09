@@ -80,6 +80,12 @@ export interface AnnotatePickedScreenshot {
   height: number;
 }
 
+function withoutSurface(raw: unknown): unknown {
+  if (typeof raw !== "object" || raw === null || !("surface" in raw)) return raw;
+  const { surface: _ignored, ...rest } = raw as Record<string, unknown>;
+  return rest;
+}
+
 /** The picked rect (or region box) in the frame's viewport CSS px at pick time. */
 export interface AnnotateViewportRect {
   x: number;
@@ -200,7 +206,8 @@ export function parseAnnotateMessage(data: unknown, nonce: string): InboundAnnot
       return { type: ANNOTATE_MSG.resolved, items };
     }
     case ANNOTATE_MSG.picked: {
-      const anchor = clampElementAnchor(d.anchor);
+      // A page never names a file surface; only the image/PDF viewers set it.
+      const anchor = clampElementAnchor(withoutSurface(d.anchor));
       if (!anchor) return null;
       const viewportRect = parseViewportRect(d.viewportRect);
       if (!viewportRect) return null;

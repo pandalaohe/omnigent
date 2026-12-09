@@ -13,7 +13,7 @@ import math
 import os
 import sys
 import threading
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from time import monotonic
 from typing import Literal
@@ -58,12 +58,14 @@ def monitor_event_loop(
     stall_threshold_s: float = 5.0,
     sample_interval_s: float = 1.0,
     report_interval_s: float = 60.0,
+    on_delay: Callable[[float], None] | None = None,
 ) -> Iterator[None]:
     """Watch the current loop from a dedicated thread until the context exits.
 
     A timer acknowledges progress; the watchdog needs neither the loop nor its
     executor to capture a stack. Reports are rate limited across all stalls in
     this context. A native extension holding the GIL can also delay this thread.
+    *on_delay* receives, on the loop, how many seconds late each heartbeat fired.
     """
     if process_role not in {"server", "runner"}:
         raise ValueError("Watchdog process role must be server or runner")
@@ -82,9 +84,16 @@ def monitor_event_loop(
 
     def heartbeat() -> None:
         nonlocal last_heartbeat, heartbeat_handle
+        now = loop.time()
+        fired = heartbeat_handle
         with lock:
             last_heartbeat = monotonic()
         heartbeat_handle = loop.call_later(sample_interval_s, heartbeat)
+        if on_delay is not None and fired is not None:
+            try:
+                on_delay(max(0.0, now - fired.when()))
+            except Exception:
+                _logger.debug("Event-loop delay callback failed", exc_info=True)
 
     def watch() -> None:
         last_report = -math.inf

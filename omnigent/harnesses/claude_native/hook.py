@@ -302,18 +302,10 @@ def record_hook_payload(
     ):
         from omnigent.native.auto_retry import admit_prompt
 
-        try:
+        with contextlib.suppress(Exception):  # An unreadable counter must not block a prompt.
             input_admission = admit_prompt(
-                bridge_dir,
-                active,
-                str(payload.get("prompt", "")),
-                turn_id=f"claude_turn_{secrets.token_hex(16)}",
+                bridge_dir, active, turn_id=f"claude_turn_{secrets.token_hex(16)}"
             )
-        except Exception:  # noqa: BLE001 - an unreadable gate cannot authorize automatic input.
-            if payload.get("prompt") == "retry":
-                return {"decision": "block", "reason": "native_retry_admission_unavailable"}
-        if input_admission and input_admission.block:
-            return {"decision": "block", "reason": input_admission.reason}
     try:
         if input_admission is None:
             record_hook_event(bridge_dir, payload)

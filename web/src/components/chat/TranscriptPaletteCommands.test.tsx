@@ -305,7 +305,6 @@ describe("TranscriptPaletteCommands in the transcript", () => {
           <FlagOn>
             <Transcript
               conversationId="c1"
-              hostId={null}
               setConversationEl={vi.fn()}
               containerEl={null}
               scroller={null}

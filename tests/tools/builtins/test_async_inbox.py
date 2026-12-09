@@ -227,6 +227,8 @@ def test_cancel_async_schema_uses_handle_id(
 ) -> None:
     """
     Schema accepts the canonical handle and its legacy alias, but no extras.
+
+    Neither key is schema-required: the dispatch handler rejects a call with neither.
     """
     schema = cancel_tool.get_schema()["function"]["parameters"]
     assert schema["additionalProperties"] is False
@@ -234,8 +236,6 @@ def test_cancel_async_schema_uses_handle_id(
     validate({"handle_id": "handle_example"}, schema)
     validate({"task_id": "handle_example"}, schema)
     validate({"handle_id": "handle_example", "task_id": "handle_example"}, schema)
-    with pytest.raises(ValidationError):
-        validate({}, schema)
     with pytest.raises(ValidationError):
         validate({"handle_id": "handle_example", "unknown": "typo"}, schema)
     handle_desc = schema["properties"]["handle_id"]["description"]

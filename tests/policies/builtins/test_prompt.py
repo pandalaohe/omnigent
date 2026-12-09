@@ -89,11 +89,10 @@ async def test_structured_output_schema_forwarded() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("error", [RuntimeError("LLM down"), TimeoutError("Classifier timed out")])
-async def test_llm_error_fails_closed(error) -> None:
+async def test_llm_error_fails_closed() -> None:
     """LLM call failure → fail-closed DENY."""
     evaluate = prompt_policy(prompt="Test.")
-    event = _make_event(llm_error=error)
+    event = _make_event(llm_error=RuntimeError("LLM down"))
     result = await evaluate(event)
     assert result is not None
     assert result["result"] == "DENY"

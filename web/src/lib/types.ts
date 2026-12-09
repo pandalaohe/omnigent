@@ -681,7 +681,6 @@ export interface Session {
    * sees the current stage.
    */
   sandboxStatus?: SandboxStatus | null;
-  startup?: SessionStartupStatus | null;
   /**
    * Present while the session waits to start because its host is above its
    * new-session line; absent once it starts or is cancelled.
@@ -751,44 +750,6 @@ export interface SandboxStatus {
   provider?: string | null;
   /** What the user needs to do when `stage === "action_required"`; `null` otherwise. */
   details?: string | null;
-}
-
-/** Durable startup state; readiness flags come from correlated runtime receipts. */
-export interface SessionStartupStatus {
-  id: string;
-  hostId?: string | null;
-  attemptId: string | null;
-  inputId: string | null;
-  state:
-    | "queued"
-    | "starting"
-    | "verifying"
-    | "uncertain"
-    | "blocked"
-    | "cancelling"
-    | "ready_empty"
-    | "waiting_input"
-    | "working"
-    | "opened"
-    | "operator_released"
-    | "cancelled"
-    | "stopped"
-    | "command_completed";
-  reason: string | null;
-  elapsedSeconds: number;
-  /** Fixed time since host admission, when known. */
-  admittedElapsedSeconds?: number | null;
-  /** Fixed time since the first input was dispatched, when known. */
-  inputElapsedSeconds?: number | null;
-  unconfirmedStartups?: number;
-  queuePositionEstimate: number | null;
-  canCancel: boolean;
-  evidence: {
-    runtimeReady: boolean;
-    toolsReady: boolean;
-    inputAccepted: boolean;
-    workStarted: boolean;
-  };
 }
 
 /** Host-discovered menu metadata. Invocation resolves the full skill on the runner. */

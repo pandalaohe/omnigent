@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import logging
+import math
 import os
 import re
 import sys
@@ -26,6 +27,9 @@ from uvicorn.logging import AccessFormatter
 from omnigent.process_logging import log_record_display_fields
 
 _DEFAULT_WINDOWS_SECONDS = (1.0, 10.0, 30.0)
+# Event-loop delay samples (one per watchdog heartbeat, ~1 s) kept for the 60 s window.
+_LOOP_DELAY_WINDOW_S = 60.0
+_LOOP_DELAY_MAX_SAMPLES = 120
 _BYTES_PER_MIB = 1024 * 1024
 _OTEL_METER_NAME = "omnigent.server.performance"
 _REQUEST_DURATION_CONTEXT: contextvars.ContextVar[float | None] = contextvars.ContextVar(
@@ -501,6 +505,11 @@ class ServerMetricsSnapshot:
     :param rss_bytes: Resident set size in bytes. On Linux this is
         current RSS from ``/proc/self/status``; elsewhere it falls
         back to ``resource.getrusage().ru_maxrss``.
+    :param loop_delay_p95_ms: 95th percentile of how late the event-loop
+        heartbeat fired over the last 60 s, in milliseconds; ``None``
+        without samples in that window.
+    :param loop_delay_max_ms: Largest heartbeat delay over the last 60 s,
+        in milliseconds; ``None`` without samples in that window.
     """
 
     in_flight: int
@@ -521,6 +530,8 @@ class ServerMetricsSnapshot:
     load_average_5m: float | None
     load_average_15m: float | None
     rss_bytes: int
+    loop_delay_p95_ms: float | None = None
+    loop_delay_max_ms: float | None = None
 
     @property
     def rss_mib(self) -> float:
@@ -586,6 +597,7 @@ class ServerPerformanceMetrics:
         self._total_processing_seconds = 0.0
         self._max_processing_seconds = 0.0
         self._route_counts: dict[str, int] = {}
+        self._loop_delays: deque[tuple[float, float]] = deque(maxlen=_LOOP_DELAY_MAX_SAMPLES)
         self._last_snapshot_wall = clock()
         self._last_snapshot_cpu = process_time_fn()
         # Most recent snapshot, written by the metrics publisher only. Other
@@ -666,6 +678,24 @@ class ServerPerformanceMetrics:
         with self._lock:
             return dict(self._route_counts)
 
+    def record_loop_delay(self, delay_seconds: float) -> None:
+        """
+        Record how late one event-loop heartbeat fired.
+
+        :param delay_seconds: Heartbeat lateness in seconds, e.g. ``0.002``.
+        """
+        now = self._clock()
+        with self._lock:
+            self._loop_delays.append((now, max(0.0, delay_seconds)))
+
+    def _loop_delay_locked(self, now: float) -> tuple[float | None, float | None]:
+        cutoff = now - _LOOP_DELAY_WINDOW_S
+        delays = sorted(delay for at, delay in self._loop_delays if at >= cutoff)
+        if not delays:
+            return None, None
+        p95 = delays[max(0, math.ceil(0.95 * len(delays)) - 1)]
+        return p95 * 1000.0, delays[-1] * 1000.0
+
     def websocket_connected(self) -> None:
         """
         Record that one WebSocket connection was accepted.
@@ -691,6 +721,7 @@ class ServerPerformanceMetrics:
         with self._lock:
             self._prune_locked(now)
             request_values = self._request_metric_values_locked(now, process_cpu)
+            loop_delay_p95_ms, loop_delay_max_ms = self._loop_delay_locked(now)
 
         load = self._load_avg_fn()
         if load is None:
@@ -720,6 +751,8 @@ class ServerPerformanceMetrics:
             load_average_5m=load_average_5m,
             load_average_15m=load_average_15m,
             rss_bytes=self._rss_bytes_fn(),
+            loop_delay_p95_ms=loop_delay_p95_ms,
+            loop_delay_max_ms=loop_delay_max_ms,
         )
 
     def _request_metric_values_locked(

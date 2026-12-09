@@ -1,12 +1,28 @@
 // The owner-UI composer that collects the note for a picked element: position
 // (below the pick, flipped near the bottom, clamped inside the preview) and the
 // keyboard contract (Enter send, Cmd/Ctrl+Enter stack, Shift+Enter newline,
-// Escape cancel).
+// Escape cancel), the narrow-preview dock and the dictation hand-off.
 
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { createRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
 import { AnnotationComposer, type AnnotationComposerProps } from "./AnnotationComposer";
+
+const dictation = vi.hoisted(() => ({
+  props: null as null | {
+    questionCard?: boolean;
+    onListeningChange?: (listening: boolean) => void;
+    getSelection: () => { start: number; end: number };
+    onChange: (text: string, caret: number) => void;
+  },
+}));
+
+vi.mock("@/components/QuestionDictationControls", () => ({
+  QuestionDictationControls: (props: NonNullable<typeof dictation.props>) => {
+    dictation.props = props;
+    return <button type="button" aria-label="Voice dictation" />;
+  },
+}));
 
 function rect(x: number, y: number, w: number, h: number): DOMRect {
   return {
@@ -27,12 +43,15 @@ const IFRAME_RECT = rect(100, 50, 600, 400);
 const COMPOSER_RECT = rect(0, 0, 320, 120);
 
 let rectSpy: MockInstance;
+let previewRect = PREVIEW_RECT;
 
 beforeEach(() => {
+  previewRect = PREVIEW_RECT;
+  dictation.props = null;
   rectSpy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
     this: HTMLElement,
   ) {
-    if (this.getAttribute("data-testid") === "preview") return PREVIEW_RECT;
+    if (this.getAttribute("data-testid") === "preview") return previewRect;
     if (this.tagName === "IFRAME") return IFRAME_RECT;
     if (this.getAttribute("data-testid") === "annotation-composer") return COMPOSER_RECT;
     return rect(0, 0, 0, 0);
@@ -138,6 +157,14 @@ describe("AnnotationComposer content and keys", () => {
     expect(onSubmit).not.toHaveBeenCalled();
   });
 
+  it("claims Escape from its buttons too, so the panel never closes the tab", () => {
+    const { onCancel } = renderComposer();
+    const escape = new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+    screen.getByRole("button", { name: "Stack ⌘↵" }).dispatchEvent(escape);
+    expect(onCancel).toHaveBeenCalledTimes(1);
+    expect(escape.defaultPrevented).toBe(true);
+  });
+
   it("submits through the Stack and Send buttons", () => {
     const { textarea, onSubmit } = renderComposer();
     fireEvent.change(textarea, { target: { value: "via button" } });
@@ -147,5 +174,86 @@ describe("AnnotationComposer content and keys", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Send ↵" }));
     expect(onSubmit).toHaveBeenLastCalledWith("via button", "send");
+  });
+});
+
+describe("AnnotationComposer narrow dock", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("docks to the bottom as a full-width bar in a window under 640 px", () => {
+    vi.stubGlobal("innerWidth", 390);
+    previewRect = rect(0, 0, 390, 700);
+    const { composer, textarea } = renderComposer();
+
+    expect(composer.dataset.docked).toBe("true");
+    expect(composer.className).toContain("inset-x-0");
+    expect(composer.className).toContain("bottom-0");
+    expect(composer.className).not.toContain("w-80");
+    expect(composer.style.left).toBe("");
+    expect(composer.style.visibility).toBe("");
+    expect(screen.getByRole("button", { name: "Send ↵" }).className).toContain("min-h-9");
+    expect(textarea).toHaveFocus();
+  });
+
+  it("keeps floating in a desktop side panel that fits it", () => {
+    vi.stubGlobal("innerWidth", 1280);
+    previewRect = rect(0, 0, 420, 600);
+    const { composer } = renderComposer();
+    expect(composer.dataset.docked).toBeUndefined();
+    expect(composer.className).toContain("w-80");
+  });
+
+  it("docks in a desktop side panel too narrow for the floating box", () => {
+    vi.stubGlobal("innerWidth", 1280);
+    previewRect = rect(0, 0, 300, 600);
+    const { composer } = renderComposer();
+    expect(composer.dataset.docked).toBe("true");
+  });
+});
+
+describe("AnnotationComposer dictation", () => {
+  it("uses the plain-box dictation mode and writes the take into the note", () => {
+    const { textarea, onSubmit } = renderComposer();
+    expect(screen.getByRole("button", { name: "Voice dictation" })).toBeInTheDocument();
+    expect(dictation.props?.questionCard).toBe(false);
+
+    fireEvent.change(textarea, { target: { value: "make it " } });
+    act(() => dictation.props!.onChange("make it blue", 12));
+    expect(textarea).toHaveValue("make it blue");
+
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    expect(onSubmit).toHaveBeenCalledWith("make it blue", "send");
+  });
+
+  it("holds Stack, Send and the box keys while a take is listening", () => {
+    const { textarea, onSubmit, onCancel } = renderComposer();
+    fireEvent.change(textarea, { target: { value: "draft" } });
+    act(() => dictation.props!.onListeningChange!(true));
+
+    expect(screen.getByRole("button", { name: "Stack ⌘↵" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Send ↵" })).toBeDisabled();
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    fireEvent.keyDown(textarea, { key: "Enter", metaKey: true });
+    fireEvent.keyDown(textarea, { key: "Escape" });
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(onCancel).not.toHaveBeenCalled();
+
+    // A held or modified Escape the take ignores is still kept from the panel.
+    const held = new KeyboardEvent("keydown", {
+      key: "Escape",
+      repeat: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    screen.getByRole("button", { name: "Voice dictation" }).dispatchEvent(held);
+    expect(held.defaultPrevented).toBe(true);
+    expect(onCancel).not.toHaveBeenCalled();
+
+    act(() => dictation.props!.onListeningChange!(false));
+    expect(screen.getByRole("button", { name: "Send ↵" })).toBeEnabled();
+    fireEvent.keyDown(textarea, { key: "Enter", metaKey: true });
+    expect(onSubmit).toHaveBeenCalledWith("draft", "stack");
   });
 });

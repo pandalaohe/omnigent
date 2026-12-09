@@ -76,6 +76,7 @@ from omnigent.models.model_override import (
     normalize_model_for_provider,
     validate_model_override,
 )
+from omnigent.native.input_diagnostics import log_native_input_timing, native_input_timing_start
 from omnigent.native.native_coding_agents import public_agent_name
 from omnigent.policies.builtins.safety import scheduled_task_review_error
 from omnigent.runner import flows
@@ -88,6 +89,11 @@ from omnigent.runner.journal_tools import (
 )
 from omnigent.runner.session_requests import remember_session_host
 from omnigent.runner.space_tools import SPACE_TOOL_NAMES, execute_space_tool
+from omnigent.runner.task_board_tools import (
+    execute_attention_tool,
+    execute_digest_tool,
+    execute_task_tool,
+)
 from omnigent.runtime.mcp_tool_result import encode_mcp_image_result, native_image_payload
 from omnigent.server.session_open_rate import (
     CREATE_ORIGIN_AGENT,
@@ -107,6 +113,7 @@ from omnigent.tools.builtins.async_inbox import (
     SysReadInboxTool,
 )
 from omnigent.tools.builtins.browser import BROWSER_TOOL_NAMES
+from omnigent.tools.builtins.digest import SysDigestTool
 from omnigent.tools.builtins.download_file import DownloadFileTool
 from omnigent.tools.builtins.flow import validate_flow_start_args
 from omnigent.tools.builtins.list_comments import ListCommentsTool
@@ -168,6 +175,11 @@ from omnigent.tools.builtins.sys_terminal import (
     SysTerminalReadTool,
     SysTerminalRequestAccessTool,
     SysTerminalSendTool,
+)
+from omnigent.tools.builtins.task_board import (
+    TASK_BOARD_TOOL_NAMES,
+    SysAttentionTool,
+    SysTaskTool,
 )
 from omnigent.tools.builtins.timer import (
     # Shared with the in-process tool and the server's timer route, so every
@@ -383,6 +395,7 @@ _TURN_ACTOR_LABEL = "omnigent.turn_actor"
 _SESSION_CREATE_TOOLS = frozenset({"sys_session_create"})
 _CHILD_CAP_TOOLS = frozenset({"sys_child_cap"})
 _CHILD_CHECKIN_TOOLS = frozenset({"sys_child_checkin"})
+_SCHEDULE_TOOLS = frozenset({"sys_schedule"})
 _HOST_LOAD_TOOLS = frozenset({"sys_host_load"})
 _HOST_RESTART_TOOLS = frozenset({"sys_host_restart"})
 
@@ -722,6 +735,7 @@ _SPACE_TOOLS = SPACE_TOOL_NAMES
 # Priority 5l.2: Owner Inbox — the runner proxies /v1/inbox/items. Registered
 # only for agents that opt into ``tool_groups.user_inbox``.
 _USER_INBOX_TOOLS = frozenset({"sys_user_inbox_post", "sys_user_inbox_list"})
+_TASK_BOARD_TOOLS = TASK_BOARD_TOOL_NAMES | frozenset({SysDigestTool.name()})
 
 # Priority 5l.3: Long-term memory — proxied to the server's /v1/memory routes, which
 # decide whose memory it is. Proxy them only for memory-enabled specs; otherwise
@@ -803,6 +817,7 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
     | _SESSION_CREATE_TOOLS
     | _CHILD_CAP_TOOLS
     | _CHILD_CHECKIN_TOOLS
+    | _SCHEDULE_TOOLS
     | _HOST_LOAD_TOOLS
     | _HOST_RESTART_TOOLS
     | _SESSION_OPEN_TOOLS
@@ -819,6 +834,7 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
     | _JOURNAL_TOOLS
     | _SPACE_TOOLS
     | _USER_INBOX_TOOLS
+    | _TASK_BOARD_TOOLS
     | _MEMORY_TOOLS
     | _TERMINAL_TOOLS
     # A timer's wake reaches a native session as a message does, and a saved one
@@ -1018,6 +1034,9 @@ def build_native_relay_tool_schemas(
             SysPolicyRegistryTool,
             OpenInPanelTool,
             AskUserAsyncTool,
+            SysTaskTool,
+            SysAttentionTool,
+            SysDigestTool,
         ):
             if _cls is SysSessionMessageTool and not peer_session_messaging_enabled():
                 continue
@@ -1049,9 +1068,10 @@ def build_native_relay_tool_schemas(
                 function = _string_object_dict(fallback_schema.get("function"))
                 if function is not None:
                     _append(function)
+        from omnigent.tools.builtins.schedule import SysScheduleTool
         from omnigent.tools.builtins.timer import SysTimerCancelTool, SysTimerSetTool
 
-        for timer_cls in (SysTimerSetTool, SysTimerCancelTool):
+        for timer_cls in (SysTimerSetTool, SysTimerCancelTool, SysScheduleTool):
             function = _string_object_dict(timer_cls().get_schema().get("function"))
             if function is not None:
                 _append(function)
@@ -1429,6 +1449,7 @@ _ALL_LOCAL_TOOLS = (
     | _SESSION_CREATE_TOOLS
     | _CHILD_CAP_TOOLS
     | _CHILD_CHECKIN_TOOLS
+    | _SCHEDULE_TOOLS
     | _HOST_LOAD_TOOLS
     | _HOST_RESTART_TOOLS
     | _SESSION_OPEN_TOOLS
@@ -1466,6 +1487,7 @@ _ALL_LOCAL_TOOLS = (
     | _JOURNAL_TOOLS
     | _SPACE_TOOLS
     | _USER_INBOX_TOOLS
+    | _TASK_BOARD_TOOLS
     | _MEMORY_TOOLS
 )
 _PLACEHOLDER_CWDS = (None, "", ".", "./")
@@ -2511,7 +2533,7 @@ async def _send_to_in_flight_child(
     placement_label: str | None = None,
     delivery: Literal["queue", "steer"] | None = None,
 ) -> str:
-    """Steer a message into a sub-agent whose turn is already in flight.
+    """Send a message to a child believed to be in flight.
 
     The message is **posted first**; work tracking is decided only *after* the
     post succeeds, from the child's post-settled work state, under a per-child
@@ -2522,9 +2544,8 @@ async def _send_to_in_flight_child(
     * post fails — nothing was registered or stamped, so the still-running
       turn's tracking is untouched and there is nothing to roll back (the child
       is never torn down);
-    * post succeeds and the child's tracked turn is **still active** — the
-      message was buffered into it, so its single existing work entry is reused
-      verbatim (no re-stamp) and that one completion delivers under it;
+    * post succeeds and the child's tracked turn is **still active** — reuse
+      its existing work entry so its completion still arrives through it;
     * post succeeds and no tracked turn is active — the old turn already ended
       and the server started a new one, or the child was in-flight but untracked
       locally (e.g. after a runner restart). Either way a fresh entry is
@@ -2538,13 +2559,8 @@ async def _send_to_in_flight_child(
     event loop the runner shares with its sub-agent turns, that makes those two
     inseparable, so a turn that had ended by the time we classify is already
     terminal in the registry — we register fresh for the new turn and never
-    reuse a drained entry. The one residual is benign: if a *buffered* turn
-    completes during the post's response round-trip, we register a fresh
-    ``running`` entry that no turn will complete — a harmless phantom (the real
-    result already delivered under the original entry) that is cleaned up with
-    the rest of the child's work on teardown. Eliminating even that would take
-    the server surfacing its own buffered-vs-accepted disposition back through
-    the message response; delivery is already loss-safe without it.
+    reuse a drained entry. The tool's reply follows the runner's delivery
+    outcome independently of the work entry used to track completion.
 
     Concurrent sends to one child are serialized by the per-child lock so they
     can't install divergent entries; the lock is cleaned up with the child's
@@ -2667,26 +2683,29 @@ async def _send_to_in_flight_child(
                     stamp_error,
                 )
 
-    if delivery == "queue":
-        resolved_outcome = delivery_outcome or "queued"
-        return json.dumps(
-            {
-                "task_id": child_session_id,
-                "handle_id": child_session_id,
-                "conversation_id": child_session_id,
-                "kind": "sub_agent",
-                "agent": agent,
-                "title": title,
-                "delivery": "queue",
-                "delivery_outcome": resolved_outcome,
-                "status": "queued" if resolved_outcome == "queued" else "running",
-                "message": (
-                    f"Queued for the next turn of sub-agent {agent!r} title {title!r}: the "
-                    "message will wait for the running turn to finish and will not be injected "
-                    "mid-turn. The result arrives via sys_read_inbox — don't resend to await it."
-                ),
-            }
+    if delivery == "steer" and delivery_outcome != "steered":
+        return _steer_ambiguous_json(
+            "steer_unconfirmed",
+            "Server did not positively confirm mid-turn steering.",
+            conversation_id=child_session_id,
         )
+    resolved_outcome = delivery_outcome or ("queued" if delivery == "queue" else "unconfirmed")
+    child = f"sub-agent {agent!r} title {title!r}"
+    status = "running"
+    if resolved_outcome == "queued":
+        status = "queued"
+        result = (
+            f"Queued for the next turn of {child}."
+            if delivery == "queue"
+            else f"The runner queued the message for {child}."
+        )
+    elif resolved_outcome == "steered":
+        result = f"Steered the in-flight turn of {child}."
+    elif resolved_outcome == "started":
+        result = f"The runner accepted the message to start a new turn of {child}."
+    else:
+        status = "unconfirmed"
+        result = f"The runner accepted the message for {child}. Turn delivery is unconfirmed."
     handle_payload: _JsonObject = {
         "task_id": child_session_id,
         "handle_id": child_session_id,
@@ -2694,23 +2713,12 @@ async def _send_to_in_flight_child(
         "kind": "sub_agent",
         "agent": agent,
         "title": title,
-        "status": "running",
-        "message": (
-            f"Steered the in-flight turn of sub-agent {agent!r} title {title!r}: the "
-            "message was injected into the running turn, which picks it up as it yields. "
-            "The turn's single result still arrives via sys_read_inbox — don't resend to "
-            "await it."
-        ),
+        "status": status,
+        "delivery_outcome": resolved_outcome,
+        "message": f"{result} Use sys_read_inbox for the result.",
     }
-    if delivery == "steer":
-        if delivery_outcome != "steered":
-            return _steer_ambiguous_json(
-                "steer_unconfirmed",
-                "Server did not positively confirm mid-turn steering.",
-                conversation_id=child_session_id,
-            )
-        handle_payload["delivery"] = "steer"
-        handle_payload["delivery_outcome"] = "steered"
+    if delivery is not None:
+        handle_payload["delivery"] = delivery
     return json.dumps(handle_payload)
 
 
@@ -6170,6 +6178,8 @@ async def _post_created_child_message(
     message: str,
     *,
     remote: bool,
+    input_id: str | None = None,
+    record_timing: Callable[[str], None] | None = None,
 ) -> str | None:
     """Post a newly created child's first message, waiting out a remote launch.
 
@@ -6186,7 +6196,9 @@ async def _post_created_child_message(
     :returns: ``None`` on success; a short error description otherwise.
     """
     content: list[_JsonObject] = [{"type": "input_text", "text": message}]
-    input_id = uuid.uuid4().hex
+    input_id = input_id or uuid.uuid4().hex
+    if record_timing is not None:
+        record_timing("post_started")
     try:
         resp = await _post_child_message_event(
             server_client,
@@ -6711,8 +6723,22 @@ async def _finalize_created_session(
     message: object = None,
     placement: _CreatePlacement | None = None,
     inherited_host_id: str | None = None,
-    metadata_required_for_registration: bool = False,
+    timing_started_ns: int | None = None,
 ) -> str:
+    initial_input_id = uuid.uuid4().hex if timing_started_ns is not None else None
+
+    def record_timing(stage: str) -> None:
+        log_native_input_timing(
+            _logger,
+            "child_first_input_submit",
+            str(data.get("id", "")),
+            initial_input_id,
+            timing_started_ns,
+            stage,
+        )
+
+    record_timing("finalization_started")
+
     async def deliver() -> str:
         try:
             if isinstance(message, str) and message:
@@ -6722,6 +6748,7 @@ async def _finalize_created_session(
                     _INITIAL_MESSAGE_LABEL,
                     json.dumps({"status": "pending"}),
                 )
+                record_timing("pending_stamp_finished")
             result = await _complete_created_session(
                 data,
                 server_client=server_client,
@@ -6732,7 +6759,8 @@ async def _finalize_created_session(
                 message=message,
                 placement=placement,
                 inherited_host_id=inherited_host_id,
-                metadata_required_for_registration=metadata_required_for_registration,
+                initial_input_id=initial_input_id,
+                record_timing=record_timing if timing_started_ns is not None else None,
             )
         except Exception as exc:  # noqa: BLE001 - creation succeeded; retain its handle.
             _logger.warning("Created child finalization unsettled: %s", type(exc).__name__)
@@ -6772,7 +6800,8 @@ async def _complete_created_session(
     message: object = None,
     placement: _CreatePlacement | None = None,
     inherited_host_id: str | None = None,
-    metadata_required_for_registration: bool = False,
+    initial_input_id: str | None = None,
+    record_timing: Callable[[str], None] | None = None,
 ) -> str:
     """
     Register the created child, post its first message, and build the handle.
@@ -6820,35 +6849,8 @@ async def _complete_created_session(
     )
 
     meta = await _fetch_session_metadata(server_client, child_id)
-    from omnigent.server.startup_registration import (
-        STARTUP_REGISTRATION_LABEL_KEY,
-        STARTUP_REGISTRATION_PENDING,
-    )
-
-    create_labels = data.get("labels")
-    meta_labels = meta.get("labels") if meta is not None else None
-    registration_pending = any(
-        isinstance(labels, dict)
-        and labels.get(STARTUP_REGISTRATION_LABEL_KEY) == STARTUP_REGISTRATION_PENDING
-        for labels in (create_labels, meta_labels)
-    )
-    registration_unknown = meta is None and metadata_required_for_registration
-
-    async def clear_registration_barrier() -> str | None:
-        if registration_unknown:
-            return "child metadata unavailable; registration state unknown"
-        if not registration_pending:
-            return None
-        try:
-            response = await server_client.post(
-                f"{_session_url(child_id)}/startup/registered", timeout=30.0
-            )
-        except (httpx.HTTPError, RuntimeError) as exc:
-            return f"{type(exc).__name__}: {exc}"
-        if response.status_code >= 400:
-            return f"{response.status_code} {response.text}"
-        return None
-
+    if record_timing is not None:
+        record_timing("metadata_read_finished")
     meta_host = _optional_string(meta.get("host_id")) if meta is not None else None
     workspace = _optional_string(meta.get("workspace")) if meta is not None else None
     if workspace is None and placement is not None:
@@ -6859,6 +6861,8 @@ async def _complete_created_session(
     host_name = placement.host_name if placement is not None else None
     if host_name is None and host_id is not None:
         host_name = await _host_name_for(server_client, host_id)
+    if record_timing is not None:
+        record_timing("host_lookup_finished")
     placement_label = _placement_label(host_name, workspace)
     remote = (
         placement is not None
@@ -6877,6 +6881,8 @@ async def _complete_created_session(
         stamp_error = await _patch_subagent_label(
             server_client, child_id, _subagent_work.SUBAGENT_DISPATCH_ID_LABEL_KEY, work_id
         )
+        if record_timing is not None:
+            record_timing("dispatch_stamp_finished")
         if stamp_error is not None:
             initial_message = {
                 "status": "failed",
@@ -6895,15 +6901,17 @@ async def _complete_created_session(
                 placement_label=placement_label,
                 registered_by="sys_session_create",
             )
-            registration_error = await clear_registration_barrier()
+            if record_timing is not None:
+                record_timing("registration_finished")
             delivery_unknown = None
             try:
-                post_error = (
-                    registration_error
-                    if registration_error is not None
-                    else await _post_created_child_message(
-                        server_client, child_id, message, remote=remote
-                    )
+                post_error = await _post_created_child_message(
+                    server_client,
+                    child_id,
+                    message,
+                    remote=remote,
+                    input_id=initial_input_id,
+                    record_timing=record_timing,
                 )
             except _ChildMessageDeliveryUnknown as exc:
                 delivery_unknown = exc
@@ -6929,21 +6937,12 @@ async def _complete_created_session(
                         parent_id=conversation_id,
                         event_kind="dispatch_failed",
                         status="failed",
-                        error={
-                            "code": "child_registration_failed"
-                            if registration_error is not None
-                            else "child_not_ready",
-                            "message": post_error,
-                        },
+                        error={"code": "child_not_ready", "message": post_error},
                     ),
                 )
                 initial_message = {
                     "status": "failed",
-                    "error": (
-                        "child_registration_failed"
-                        if registration_error is not None
-                        else "child_not_ready"
-                    ),
+                    "error": "child_not_ready",
                     "detail": post_error,
                 }
             else:
@@ -6960,14 +6959,6 @@ async def _complete_created_session(
                 )
                 if remote and not held:
                     _subagent_work.mark_subagent_work_started(child_id)
-    else:
-        registration_error = await clear_registration_barrier()
-        if registration_error is not None:
-            initial_message = {
-                "status": "failed",
-                "error": "child_registration_failed",
-                "detail": registration_error,
-            }
 
     if initial_message is not None and initial_message.get("status") in {"failed", "pending"}:
         initial_message["guidance"] = _UNCONFIRMED_FIRST_TASK_GUIDANCE
@@ -7782,6 +7773,9 @@ async def _execute_session_create_impl(
         if placement_mode != "child":
             return json.dumps(unconfirmed_creation)
         return json.dumps({"error": "server did not return a child session id"})
+    timing_started_ns = (
+        native_input_timing_start() if placement_mode == "child" and args.get("message") else None
+    )
     progress.data = data
     # A managed create is addressed to host_id; the session stays there, so cache it now.
     remember_session_host(data["id"], _optional_string(data.get("host_id")) or host_id)
@@ -7848,6 +7842,7 @@ async def _execute_session_create_impl(
         publish_event=publish_event,
         placement=placement,
         inherited_host_id=placement.caller_host_id,
+        timing_started_ns=timing_started_ns,
     )
 
 
@@ -8285,6 +8280,7 @@ async def _session_create_from_config_path(
     )
     if isinstance(data, str):
         return data
+    timing_started_ns = native_input_timing_start() if args.get("message") else None
     child_session_id = data.get("session_id")
     if not isinstance(child_session_id, str) or not child_session_id:
         return json.dumps({"error": "server did not return a child session id"})
@@ -8321,7 +8317,7 @@ async def _session_create_from_config_path(
         inherited_host_id=await _effective_host_id(
             server_client, conversation_id, metadata_only=True
         ),
-        metadata_required_for_registration=True,
+        timing_started_ns=timing_started_ns,
     )
 
 
@@ -12325,6 +12321,76 @@ async def _execute_child_checkin(
         return json.dumps({"error": f"sys_child_checkin failed: {exc}"})
 
 
+async def _execute_schedule(
+    args: _JsonObject, client: httpx.AsyncClient | None, conversation_id: str | None
+) -> str:
+    from omnigent.tools.builtins.schedule import validate_schedule_arguments
+
+    if client is None:
+        return json.dumps({"error": "sys_schedule requires server access"})
+    try:
+        action = validate_schedule_arguments(args)
+        headers = {ORCHESTRATION_SOURCE_HEADER: conversation_id} if conversation_id else None
+        if action == "list":
+            params = {"target": str(args["target"])} if "target" in args else None
+            response = await client.get("/v1/me/schedule", params=params, timeout=30)
+        elif action == "add":
+            target = args.get("target")
+            if target is None:
+                if not conversation_id:
+                    return json.dumps(
+                        {"error": "sys_schedule add requires target or a session id"}
+                    )
+                target = f"session:{conversation_id}"
+            body: _JsonObject = {
+                "target": target,
+                "text": args["text"],
+                "when": args["when"],
+            }
+            if "ref" in args:
+                body["ref"] = args["ref"]
+            response = await client.post(
+                "/v1/me/schedule/reminders", json=body, headers=headers, timeout=30
+            )
+        elif action == "update":
+            rid = str(args["id"])
+            body = {key: value for key, value in args.items() if key not in {"action", "id"}}
+            response = await client.patch(
+                "/v1/me/schedule/reminders",
+                params={"id": rid},
+                json=body,
+                headers=headers,
+                timeout=30,
+            )
+        elif action == "cancel":
+            rid = str(args["id"])
+            response = await client.delete(
+                "/v1/me/schedule/reminders", params={"id": rid}, headers=headers, timeout=30
+            )
+        elif action == "suggest":
+            body = {"target": args["target"]} if "target" in args else {}
+            response = await client.post(
+                "/v1/me/schedule/suggest", json=body, headers=headers, timeout=30
+            )
+        else:
+            raw_ids = args["ids"]
+            response = await client.post(
+                "/v1/me/schedule/merge",
+                json={"ids": list(raw_ids) if isinstance(raw_ids, list) else []},
+                headers=headers,
+                timeout=30,
+            )
+        if response.is_error:
+            try:
+                detail: object = response.json()
+            except ValueError:
+                detail = response.text
+            return json.dumps({"error": detail, "status_code": response.status_code})
+        return json.dumps(response.json())
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"error": f"sys_schedule failed: {exc}"})
+
+
 async def _execute_host_load(args: _JsonObject, client: httpx.AsyncClient | None) -> str:
     if args:
         return json.dumps({"error": "sys_host_load takes no arguments"})
@@ -12365,6 +12431,7 @@ async def _execute_host_load(args: _JsonObject, client: httpx.AsyncClient | None
         "status_entries",
         "presence",
         "active_cpu_share",
+        "busiest_process",
         "queued_children",
         "sampled_at",
         "level_since",
@@ -14272,6 +14339,8 @@ async def execute_tool(
             output = await _execute_child_cap(args, server_client, conversation_id)
         elif tool_name in _CHILD_CHECKIN_TOOLS:
             output = await _execute_child_checkin(args, server_client, conversation_id)
+        elif tool_name in _SCHEDULE_TOOLS:
+            output = await _execute_schedule(args, server_client, conversation_id)
         elif tool_name in _HOST_LOAD_TOOLS:
             output = await _execute_host_load(args, server_client)
         elif tool_name in _HOST_RESTART_TOOLS:
@@ -14539,6 +14608,19 @@ async def execute_tool(
                 server_client=server_client,
                 conversation_id=conversation_id,
             )
+        elif tool_name in _TASK_BOARD_TOOLS:
+            if tool_name == SysTaskTool.name():
+                output = await execute_task_tool(
+                    args, server_client=server_client, conversation_id=conversation_id
+                )
+            elif tool_name == SysDigestTool.name():
+                output = await execute_digest_tool(
+                    args, server_client=server_client, conversation_id=conversation_id
+                )
+            else:
+                output = await execute_attention_tool(
+                    args, server_client=server_client, conversation_id=conversation_id
+                )
         elif tool_name in _MEMORY_TOOLS and _memory_tool_on(agent_spec, tool_name):
             output = await _execute_memory_tool(
                 tool_name,
@@ -16091,12 +16173,6 @@ def _format_async_task_item(payload: _JsonObject) -> str:
         placement_label = payload.get("placement_label")
         if isinstance(placement_label, str) and placement_label:
             target = f"{target} [{placement_label}]"
-        retry = payload.get("auto_retry")
-        if isinstance(retry, dict):
-            target += (
-                f" (automatic retries {retry.get('attempts')}/{retry.get('of')}: "
-                f"{retry.get('reason')})"
-            )
         if status == "completed":
             # A confirmed completion can overturn an optimistic cancellation the
             # parent was already told about; note the correction so the earlier
@@ -16375,7 +16451,7 @@ async def _cleanup_drained_subagent_work(
     :param payload: Drained inbox payload.
     :param server_client: HTTP client pointed at the Omnigent server, or
         ``None`` when the drain runs without server access.
-    :returns: Whether cleanup completed; pending final receipts keep the payload queued.
+    :returns: Whether cleanup completed.
     """
     if payload.get("type") != "sub_agent":
         return True
@@ -16387,25 +16463,6 @@ async def _cleanup_drained_subagent_work(
     work_id = payload.get("work_id")
     if not isinstance(work_id, str) or not work_id:
         return True
-    reference = payload.get("retry_final")
-    if isinstance(reference, dict):
-        if server_client is None:
-            return False
-        from omnigent.entities.subagent_retry import InboxOwnerFence
-
-        try:
-            owner = InboxOwnerFence.model_validate(reference.get("owner"))
-            response = await server_client.post(
-                f"/v1/sessions/{owner.parent_id}/retry-chains/{reference['chain_id']}/drain",
-                json={"owner": owner.model_dump(mode="json"), "result_id": reference["result_id"]},
-                timeout=5,
-            )
-            response.raise_for_status()
-            if response.json() is not True:
-                return False
-        except (httpx.HTTPError, ValueError, KeyError):
-            _logger.warning("Final sub-agent drain receipt pending; child=%s", child_id)
-            return False
     from omnigent.runner import subagent_work as _subagent_work
 
     entry = _subagent_work.get_subagent_work(child_id)

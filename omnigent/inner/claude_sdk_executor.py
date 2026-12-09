@@ -95,12 +95,6 @@ from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
 from omnigent.sdk_peer_delivery import ReportPeerOutcome, SDKPeerInput, SDKPeerOutcome
 from omnigent.session_default_modes import CLAUDE_FAST_MODE_SETTINGS
 from omnigent.spec.types import RetryPolicy
-from omnigent.startup_evidence import (
-    ClaudeTurnEvidence,
-    StartupPermissionUnavailable,
-    claim_startup_boundary,
-    opening_settled,
-)
 from omnigent.startup_protocol import (
     ContextEvidenceV2,
     ContextKeyV2,
@@ -2902,6 +2896,7 @@ class ClaudeSDKExecutor(Executor):
         api_key_helper: str | None = None,
         system_prompt_preset: str | None = None,
         context_window: int | None = None,
+        auto_mode: Mapping[str, list[str]] | None = None,
     ) -> None:
         """Create a ClaudeSDKExecutor.
 
@@ -2955,6 +2950,8 @@ class ClaudeSDKExecutor(Executor):
                 ``<plugin>/skills/<dir>/``). ``None`` for agents
                 without a bundled-skill directory — the harness skips
                 the plugin-dir wiring.
+            auto_mode: The owner's Claude ``autoMode`` lists, merged into the
+                launch settings; ``None`` leaves Claude's own configuration alone.
             agent_name: Optional agent display name. When *bundle_dir*
                 is set, used to write a one-line ``.claude-plugin/
                 plugin.json`` manifest so bundled skills get clean
@@ -3009,6 +3006,7 @@ class ClaudeSDKExecutor(Executor):
         self._bundle_dir = bundle_dir
         self._agent_name = agent_name
         self._skills_filter = skills_filter
+        self._auto_mode = auto_mode
         # Write the bundle's plugin manifest now (idempotent) so that
         # ``--plugin-dir <bundle>`` produces clean
         # ``<agent-name>:<skill-name>`` labels in Claude's skill
@@ -3042,7 +3040,6 @@ class ClaudeSDKExecutor(Executor):
         # Per-session query slots serializing real turns and keep-warm pings.
         self._query_slots: dict[str, _QuerySlot] = {}
         self._active_turns: dict[str, int] = {}
-        self._startup_turns: set[str] = set()
         self._pending_framework_context: dict[str, str] = {}
         self._peer_pending: dict[str, list[_ClaudePeerPending]] = {}
         self._peer_late: dict[str, list[_ClaudePeerPending]] = {}
@@ -3318,7 +3315,10 @@ class ClaudeSDKExecutor(Executor):
                     if helper is None:
                         raise RuntimeError("Claude SDK helper interpreter is unavailable")
                     settings["apiKeyHelper"] = helper
-                    options.settings = json.dumps(settings, separators=(",", ":"))
+                    # Unescaped text keeps the inline --settings within Windows' command line.
+                    options.settings = json.dumps(
+                        settings, separators=(",", ":"), ensure_ascii=False
+                    )
                 client = (
                     sdk.ClaudeSDKClient(
                         options, transport=compaction_transport(options, transcript)
@@ -5311,15 +5311,9 @@ class ClaudeSDKExecutor(Executor):
         system_prompt: str,
         config: ExecutorConfig | None = None,
     ) -> AsyncIterator[ExecutorEvent]:
-        """Reserve startup streams without changing warm-turn recovery."""
+        """Count the turn as active for its session while it streams."""
         session_key = self._session_key(messages)
-        startup_turn = ClaudeTurnEvidence("").enabled
-        active_count = self._active_turns.get(session_key, 0)
-        if session_key in self._startup_turns or (startup_turn and active_count):
-            raise StartupPermissionUnavailable("Claude SDK query already active")
-        self._active_turns[session_key] = active_count + 1
-        if startup_turn:
-            self._startup_turns.add(session_key)
+        self._active_turns[session_key] = self._active_turns.get(session_key, 0) + 1
         turn = self._run_turn_impl(messages, tools, system_prompt, config)
         try:
             async for event in turn:
@@ -5328,8 +5322,6 @@ class ClaudeSDKExecutor(Executor):
             try:
                 await turn.aclose()
             finally:
-                if startup_turn:
-                    self._startup_turns.remove(session_key)
                 remaining = self._active_turns[session_key] - 1
                 if remaining:
                     self._active_turns[session_key] = remaining
@@ -5407,7 +5399,6 @@ class ClaudeSDKExecutor(Executor):
             )
         )
         if replacing_client:
-            await claim_startup_boundary("executor_prepare")
             await self._close_live_client(session_key)
         resume_session = session_key in self._clients
         prompt = (
@@ -5442,25 +5433,10 @@ class ClaudeSDKExecutor(Executor):
                     self._evict_client_on_cancel(session_key, expected_client=state.client)
                     raise
             if rebuild:
-                await claim_startup_boundary("executor_prepare")
-                replacing_client = True
                 await self._close_live_client(session_key, expected_client=state.client)
                 resume_session = False
                 prompt = await self._fresh_session_prompt(messages, cfg)
 
-        startup_evidence = ClaudeTurnEvidence(
-            prompt if isinstance(prompt, str) else "",
-            tool_bridge_installed=not tools
-            or (omnigent_tools_reachable and self._tool_executor is not None),
-        )
-        if startup_evidence.enabled and (
-            resume_session
-            or not isinstance(prompt, str)
-            or not callable(getattr(sdk, "HookMatcher", None))
-        ):
-            raise StartupPermissionUnavailable("Claude SDK startup proof unavailable")
-        if not resume_session and not replacing_client:
-            await claim_startup_boundary("executor_prepare")
         # Create MCP server config for Omnigent tools. The SDK's
         # ``McpServerConfig`` union is opaque to us — we pass through
         # whatever ``create_sdk_mcp_server`` returns.
@@ -5637,6 +5613,10 @@ class ClaudeSDKExecutor(Executor):
                 else ("user", "project")
             ),
         )
+        if settings_payload is not None:
+            from omnigent.official_permission_rules import merge_claude_auto_mode_json
+
+            settings_payload = merge_claude_auto_mode_json(settings_payload, self._auto_mode)
         options_kwargs: dict[str, Any] = {  # type: ignore[explicit-any]  # ClaudeAgentOptions accepts mixed-typed kwargs (str / list / dict / callable / etc.)
             "tools": base_tools,
             "system_prompt": system_prompt or None,
@@ -5717,21 +5697,6 @@ class ClaudeSDKExecutor(Executor):
         self._install_subagent_router_hook(sdk, options, model, session_key)
         self._install_framework_context_hook(sdk, options, session_key)
         self._install_keep_warm_maintenance_hook(sdk, options, session_key)
-        if startup_evidence.enabled:
-            hook_matcher = sdk.HookMatcher
-
-            async def observe_startup_prompt(
-                payload: object, _tool_use_id: str | None, _context: object
-            ) -> _JsonObject:
-                if isinstance(payload, dict):
-                    startup_evidence.prompt_submitted(payload)
-                return {}
-
-            hooks = dict(getattr(options, "hooks", None) or {})
-            hooks.setdefault("UserPromptSubmit", []).append(
-                hook_matcher(hooks=[observe_startup_prompt])
-            )
-            options.hooks = hooks
         if claude_peer_receipts_supported() and getattr(sdk, "HookMatcher", None) is not None:
             options.session_store = _ClaudePeerReceiptStore(self, session_key)
             options.session_store_flush = "eager"
@@ -5891,7 +5856,6 @@ class ClaudeSDKExecutor(Executor):
         slot = self._query_slot(session_key)
         slot.busy += 1
         was_maintenance = slot.maintenance
-        replacement_admitted = False
         try:
             if slot.maintenance:
                 # A keep-warm ping owns the client: ask it to yield, then
@@ -5902,8 +5866,6 @@ class ClaudeSDKExecutor(Executor):
                         slot.ping_done.wait(), timeout=_KEEP_WARM_PREEMPT_WAIT_S
                     )
                 except TimeoutError:
-                    await claim_startup_boundary("executor_prepare")
-                    replacement_admitted = True
                     logger.warning(
                         "Claude SDK keep-warm ping did not yield for session %s; "
                         "closing the live client so the turn starts fresh",
@@ -5920,8 +5882,6 @@ class ClaudeSDKExecutor(Executor):
             # the retired client it already prepared.
             live_state = self._clients.get(session_key)
             if live_state is None or (was_maintenance and live_state.client is not client):
-                if not replacement_admitted:
-                    await claim_startup_boundary("executor_prepare")
                 client_state = await self._get_or_create_client_state(
                     sdk,
                     session_key=session_key,
@@ -5959,7 +5919,6 @@ class ClaudeSDKExecutor(Executor):
                 raise TimeoutError(
                     f"Claude SDK query start timed out after {int(_QUERY_START_TIMEOUT_SECONDS)}s"
                 ) from exc
-            opening_settled()
             if resident_owner is not None and not resident_owner.interrupted:
                 resident_owner.interruption_marker_pending = False
             message_stream = client.receive_response()
@@ -5995,10 +5954,6 @@ class ClaudeSDKExecutor(Executor):
                     self._observe_resident_context(
                         session_key, client, resident_owner, message, sdk
                     )
-                    if isinstance(
-                        message, (_StreamEvent, sdk.AssistantMessage, sdk.ResultMessage)
-                    ):
-                        startup_evidence.message(message)
                     if isinstance(message, _StreamEvent):
                         got_stream_events = True
                         stream_evt = cast(_StreamEventObj, message)
@@ -6415,8 +6370,6 @@ class ClaudeSDKExecutor(Executor):
                 if aclose is not None:
                     await aclose()
 
-        except StartupPermissionUnavailable:
-            raise
         except asyncio.CancelledError:
             # CancelledError is a BaseException, so a watchdog-cancelled turn
             # skips the boundary below. Evict the wedged client (no crash

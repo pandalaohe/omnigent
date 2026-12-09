@@ -28,13 +28,15 @@ import {
 const rowClass = "grid min-w-0 grid-cols-[7rem_minmax(0,1fr)] items-center gap-x-3 gap-y-2 text-ui";
 const controlClass = "w-full min-w-0 max-w-64";
 
-function SettingsSelect({
+export function SettingsSelect({
   label,
   name = label,
   value,
   onChange,
   options,
   disabled = false,
+  rowClassName = rowClass,
+  controlClassName = controlClass,
 }: {
   label: string;
   name?: string;
@@ -42,13 +44,17 @@ function SettingsSelect({
   onChange: (value: string) => void;
   options: { value: string; label: string; disabled?: boolean }[];
   disabled?: boolean;
+  rowClassName?: string;
+  controlClassName?: string;
 }) {
   const id = useId();
   return (
-    <div className={rowClass}>
-      <label htmlFor={id}>{label}</label>
+    <div className={rowClassName}>
+      <label htmlFor={id} className="min-w-0">
+        {label}
+      </label>
       {options.length > COMBOBOX_OPTION_THRESHOLD ? (
-        <fieldset disabled={disabled} className={controlClass}>
+        <fieldset disabled={disabled} className={controlClassName}>
           <Combobox
             mode="select"
             options={options.map((option) => ({
@@ -58,7 +64,7 @@ function SettingsSelect({
             }))}
             value={value || "__empty"}
             aria-label={name}
-            className={controlClass}
+            className={controlClassName}
             onValueChange={(next) => onChange(next === "__empty" ? "" : next)}
           />
         </fieldset>
@@ -70,7 +76,7 @@ function SettingsSelect({
           }
           disabled={disabled}
         >
-          <SelectTrigger id={id} aria-label={name} className={controlClass}>
+          <SelectTrigger id={id} aria-label={name} className={controlClassName}>
             <SelectValue />
           </SelectTrigger>
           <SelectContent position="popper" align="start">
@@ -90,7 +96,7 @@ function SettingsSelect({
   );
 }
 
-function ModelPicker({
+export function ModelPicker({
   label,
   name,
   value,
@@ -99,6 +105,10 @@ function ModelPicker({
   onChange,
   disabled,
   previous,
+  emptyLabel = "Select model",
+  rowClassName,
+  wrapperClassName = "flex min-w-0 flex-col gap-2",
+  warningClassName = "text-sm text-amber-600",
 }: {
   label: string;
   name: string;
@@ -108,20 +118,25 @@ function ModelPicker({
   previous?: Record<string, string[]>;
   onChange: (value: string, key: string) => void;
   disabled: boolean;
+  emptyLabel?: string;
+  rowClassName?: string;
+  wrapperClassName?: string;
+  warningClassName?: string;
 }) {
   const selected = rowKey
     ? models.find((row) => row.key === rowKey)
     : (models.find((row) => row.model_id === value) ??
       models.find((row) => previous?.[row.key]?.includes(value)));
   return (
-    <div className="flex min-w-0 flex-col gap-2">
+    <div className={wrapperClassName}>
       <SettingsSelect
         label={label}
         name={name}
         disabled={disabled}
         value={selected?.key ?? "none"}
+        rowClassName={rowClassName}
         options={[
-          { value: "none", label: "Select model" },
+          { value: "none", label: emptyLabel },
           ...models.map((row) => ({ value: row.key, label: row.display_name })),
         ]}
         onChange={(selectedKey) => {
@@ -130,12 +145,12 @@ function ModelPicker({
         }}
       />
       {!selected && !!value && (
-        <p className="text-sm text-amber-600">
+        <p className={warningClassName}>
           Pick the model again. The saved model is no longer in this provider's table.
         </p>
       )}
       {selected?.status === "gone" && (
-        <p className="text-sm text-amber-600">
+        <p className={warningClassName}>
           {selected.model_id} is no longer listed by this provider. Pick another model or ask an
           administrator.
         </p>

@@ -5,7 +5,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import secrets
+import uuid
 from collections.abc import Callable
+from contextlib import AbstractContextManager, suppress
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, TypeVar
@@ -17,6 +20,8 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import (
+    SqlTaskBoardAttention,
+    SqlTaskBoardAttentionEvent,
     SqlTaskBoardHistory,
     SqlTaskBoardItem,
     SqlTaskBoardSource,
@@ -28,17 +33,20 @@ from omnigent.db.utils import (
     run_write_transaction,
 )
 from omnigent.server.task_board.models import (
+    NATIVE_SOURCE,
     OPEN_PROGRESS,
-    SOURCE_ID_RE,
     Report,
     ReportError,
     TaskBoardLimits,
     WriteOutcome,
+    reject_reserved_source,
     task_progress,
     utc_sort_key,
     utc_text,
     utc_timestamp,
+    validate_native_task,
 )
+from omnigent.server.task_board.references import ItemRef, SessionRef, parse_ref
 from omnigent.stores.task_board_snapshots import (
     apply_snapshot,
     digest,
@@ -46,6 +54,7 @@ from omnigent.stores.task_board_snapshots import (
     is_shadow,
     source_pin,
 )
+from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 _T = TypeVar("_T")
 
@@ -132,13 +141,34 @@ def _keyset(keys: Any, values: Any, *, descending: bool = False) -> Any:
     )
 
 
-def _qualified_target(key: str) -> tuple[str, str] | None:
-    if "/" not in key:
+def _relation_ref(key: str) -> ItemRef | SessionRef | None:
+    try:
+        ref = parse_ref(key)
+    except ReportError:
         return None
-    target_source, target_uid = key.split("/", 1)
-    if not target_uid or SOURCE_ID_RE.fullmatch(target_source) is None:
-        return None
-    return target_source, target_uid
+    return ref if isinstance(ref, (ItemRef, SessionRef)) else None
+
+
+def _work_span_end(start: str, archived_at: float) -> str:
+    return max(start, utc_text(archived_at), key=utc_sort_key)
+
+
+_NATIVE_FIELDS = {
+    "title",
+    "description",
+    "progress",
+    "keywords",
+    "relatedTo",
+    "links",
+    "omnigent.ai:group",
+    "omnigent.ai:owner",
+}
+
+
+def _native_uid(timestamp: float) -> str:
+    number = (int(timestamp * 1000) << 80) | int.from_bytes(secrets.token_bytes(10), "big")
+    alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+    return "n-" + "".join(alphabet[(number >> shift) & 31] for shift in range(125, -1, -5))
 
 
 def _in_time_window(value: str | None, after: str | None, before: str | None) -> bool:
@@ -153,6 +183,10 @@ class TaskBoardStore:
     def __init__(self, storage_location: str, limits: TaskBoardLimits | None = None) -> None:
         engine = get_or_create_engine(storage_location)
         self.limits = limits or TaskBoardLimits()
+        self.session_lookup: Callable[[Session, str, set[str]], dict[str, int | None]] | None = (
+            None
+        )
+        self.session_fence: Callable[[Session, str], AbstractContextManager[bool]] | None = None
         self._reads = make_named_managed_session_maker(
             engine, query_name_prefix="omnigent.task_board"
         )
@@ -194,24 +228,30 @@ class TaskBoardStore:
         )
         source = session.scalar(select(SqlTaskBoardSource).where(*scope).with_for_update())
         if source is not None:
+            if source_id == NATIVE_SOURCE and not (source.snapshot_state or {}).get("native"):
+                raise ReportError(
+                    "reserved_source", "source", "Rename the legacy native source", status=409
+                )
             return source
         count = session.scalar(
             select(func.count())
             .select_from(SqlTaskBoardSource)
             .where(
                 *self._scope(SqlTaskBoardSource, owner),
-                SqlTaskBoardSource.source_id != "",
+                SqlTaskBoardSource.source_id.not_in(("", NATIVE_SOURCE)),
             )
         )
-        if count is not None and count >= self.limits.max_sources:
+        if source_id != NATIVE_SOURCE and count is not None and count >= self.limits.max_sources:
             raise ReportError("source_limit", "", "Source limit reached", status=409)
-        values = {
+        values: dict[str, Any] = {
             "workspace_id": current_workspace_id(),
             "owner_id": owner,
             "source_id": source_id,
             "created_at": now if now is not None else datetime.now(UTC).timestamp(),
             "issues": [],
         }
+        if source_id == NATIVE_SOURCE:
+            values["snapshot_state"] = {"native": True}
         self._insert_source(session, values)
         return session.scalars(select(SqlTaskBoardSource).where(*scope).with_for_update()).one()
 
@@ -254,6 +294,8 @@ class TaskBoardStore:
     def write(
         self, owner: str, source_id: str, report: Report, now: datetime | None = None
     ) -> WriteOutcome:
+
+        reject_reserved_source(source_id)
 
         def apply(session: Session) -> WriteOutcome:
             self._lock_owner(session, owner)
@@ -405,6 +447,515 @@ class TaskBoardStore:
                 outcome.complete = "applied"
         source.last_write = {"time": utc_text(timestamp), **asdict(outcome)}
         return outcome
+
+    def read_committed(
+        self,
+        owner: str,
+        sources: set[str] | None = None,
+        *,
+        group: str | None = None,
+        uid: str | None = None,
+        refs: set[tuple[str, str]] | None = None,
+        progress: set[str] | None = None,
+        closed_after: float | None = None,
+        changed_after: float | None = None,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """Read the available published sources in one consistent transaction."""
+
+        def read(session: Session) -> tuple[list[dict[str, Any]], list[str]]:
+            visible, partial = [], []
+            for source in session.scalars(
+                select(SqlTaskBoardSource).where(
+                    *self._scope(SqlTaskBoardSource, owner), SqlTaskBoardSource.source_id != ""
+                )
+            ):
+                if sources is not None and source.source_id not in sources:
+                    continue
+                if is_shadow(source) and sources is None:
+                    continue
+                if source_pin(source)["phase"] == "staging":
+                    partial.append(source.source_id)
+                else:
+                    visible.append(source.source_id)
+            statement = select(SqlTaskBoardItem).where(
+                *self._scope(SqlTaskBoardItem, owner), SqlTaskBoardItem.source_id.in_(visible)
+            )
+            if group is not None:
+                statement = statement.where(SqlTaskBoardItem.group_id == group)
+            if uid is not None:
+                statement = statement.where(SqlTaskBoardItem.uid == uid)
+            if progress is not None:
+                statement = statement.where(SqlTaskBoardItem.progress.in_(progress))
+            if closed_after is not None:
+                statement = statement.where(SqlTaskBoardItem.closed_at >= closed_after)
+            if changed_after is not None:
+                statement = statement.where(SqlTaskBoardItem.changed_at >= changed_after)
+            if refs is None:
+                rows = list(session.scalars(statement))
+            else:
+                rows = []
+                identities = sorted(refs)
+                for offset in range(0, len(identities), 250):
+                    rows.extend(
+                        session.scalars(
+                            statement.where(
+                                or_(
+                                    *(
+                                        and_(
+                                            SqlTaskBoardItem.source_id == source_id,
+                                            SqlTaskBoardItem.uid == item_uid,
+                                        )
+                                        for source_id, item_uid in identities[
+                                            offset : offset + 250
+                                        ]
+                                    )
+                                )
+                            )
+                        )
+                    )
+            return self._entries(session, owner, rows, history=False), sorted(partial)
+
+        return self._read("read_committed_tasks", read)
+
+    def native_create(
+        self,
+        owner: str,
+        actor: str,
+        fields: dict[str, Any],
+        *,
+        label: str | None = None,
+        host: str | None = None,
+        auto_watch: bool = False,
+    ) -> dict[str, Any]:
+        return self._native_write(
+            owner,
+            actor,
+            None,
+            "created",
+            fields=fields,
+            label=label,
+            host=host,
+            watch_reason="created" if auto_watch else None,
+        )
+
+    def native_patch(
+        self,
+        owner: str,
+        actor: str,
+        uid: str,
+        fields: dict[str, Any],
+        expected_sequence: int | None = None,
+        *,
+        label: str | None = None,
+        host: str | None = None,
+        auto_watch: bool = False,
+    ) -> dict[str, Any]:
+        return self._native_write(
+            owner,
+            actor,
+            uid,
+            "field",
+            fields=fields,
+            expected_sequence=expected_sequence,
+            label=label,
+            host=host,
+            watch_reason="dispatched" if auto_watch else None,
+        )
+
+    def native_comment(
+        self,
+        owner: str,
+        actor: str,
+        uid: str,
+        text: str,
+        *,
+        label: str | None = None,
+        host: str | None = None,
+        auto_watch: bool = False,
+    ) -> dict[str, Any]:
+        if not isinstance(text, str) or not text.strip() or len(text) > 2000:
+            raise ReportError("bad_value", "text", "Comment must contain 1–2000 characters")
+        return self._native_write(
+            owner,
+            actor,
+            uid,
+            "comment",
+            note=text,
+            label=label,
+            host=host,
+            watch_reason="replied" if auto_watch else None,
+        )
+
+    def native_close(
+        self,
+        owner: str,
+        actor: str,
+        uid: str,
+        disposition: str,
+        reason: str | None = None,
+        *,
+        close_gate: str = "remind",
+        expected_sequence: int | None = None,
+        label: str | None = None,
+        host: str | None = None,
+    ) -> dict[str, Any]:
+        if disposition not in {"done", "cancelled", "duplicate"}:
+            raise ReportError("bad_value", "disposition", "Invalid disposition")
+        if close_gate not in {"off", "remind", "block"}:
+            raise ReportError("bad_value", "close_gate", "Invalid close gate")
+        if reason is not None and (not isinstance(reason, str) or len(reason) > 2000):
+            raise ReportError("bad_value", "reason", "Reason exceeds the length limit")
+        return self._native_write(
+            owner,
+            actor,
+            uid,
+            "closed",
+            disposition=disposition,
+            note=reason,
+            close_gate=close_gate,
+            expected_sequence=expected_sequence,
+            label=label,
+            host=host,
+        )
+
+    def native_reopen(
+        self,
+        owner: str,
+        actor: str,
+        uid: str,
+        *,
+        label: str | None = None,
+        host: str | None = None,
+    ) -> dict[str, Any]:
+        return self._native_write(owner, actor, uid, "reopened", label=label, host=host)
+
+    def close_worked_by(
+        self,
+        owner: str,
+        session_ids: set[str],
+        archived_at: float,
+        *,
+        transaction: Session | None = None,
+    ) -> int:
+        """End open workedBy spans when their sessions archive."""
+
+        def write(session: Session) -> int:
+            self._lock_owner(session, owner)
+            source = session.get(
+                SqlTaskBoardSource,
+                (current_workspace_id(), owner, NATIVE_SOURCE),
+                with_for_update=True,
+                populate_existing=True,
+            )
+            if source is None or not (source.snapshot_state or {}).get("native"):
+                return 0
+            rows = session.scalars(
+                select(SqlTaskBoardItem)
+                .where(
+                    *self._scope(SqlTaskBoardItem, owner),
+                    SqlTaskBoardItem.source_id == NATIVE_SOURCE,
+                )
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+            count = 0
+            now = datetime.now(UTC).timestamp()
+            if source.last_write:
+                now = max(now, utc_timestamp(source.last_write["time"]) + 0.000001)
+            for row in rows:
+                spans = [dict(span) for span in row.body.get("omnigent.ai:workedBy", [])]
+                active = [
+                    span for span in spans if span["session"] in session_ids and "to" not in span
+                ]
+                if not active:
+                    continue
+                now = max(now, row.changed_at + 0.000001)
+                stamp = utc_text(now)
+                for span in active:
+                    span["to"] = _work_span_end(span["from"], archived_at)
+                row.sequence += 1
+                row.body = {
+                    **row.body,
+                    "omnigent.ai:workedBy": spans,
+                    "updated": stamp,
+                    "sequence": row.sequence,
+                }
+                row.changed_at = row.source_updated = now
+                history_count = len(
+                    list(
+                        session.scalars(
+                            select(SqlTaskBoardHistory.entry_id)
+                            .where(
+                                *self._scope(SqlTaskBoardHistory, owner),
+                                SqlTaskBoardHistory.source_id == NATIVE_SOURCE,
+                                SqlTaskBoardHistory.uid == row.uid,
+                            )
+                            .limit(self.limits.max_history_per_task)
+                            .with_for_update()
+                        )
+                    )
+                )
+                if history_count < self.limits.max_history_per_task:
+                    entry_id = uuid.uuid4().hex
+                    entry = {
+                        "id": entry_id,
+                        "time": stamp,
+                        "kind": "field",
+                        "actor": f"session:{active[0]['session']}",
+                        "field": "omnigent.ai:workedBy",
+                        "note": "Work span archived",
+                    }
+                    session.add(
+                        SqlTaskBoardHistory(
+                            owner_id=owner,
+                            source_id=NATIVE_SOURCE,
+                            uid=row.uid,
+                            entry_id=entry_id,
+                            time=now,
+                            kind="field",
+                            entry=entry,
+                        )
+                    )
+                count += 1
+            if count:
+                source.last_write = {"time": utc_text(now), **asdict(WriteOutcome(applied=count))}
+            return count
+
+        if transaction is not None:
+            return write(transaction)
+        return run_write_transaction(self._writes, "close_native_work_spans", write)
+
+    def _native_write(
+        self,
+        owner: str,
+        actor: str,
+        uid: str | None,
+        kind: str,
+        *,
+        fields: dict[str, Any] | None = None,
+        expected_sequence: int | None = None,
+        note: str | None = None,
+        disposition: str | None = None,
+        close_gate: str = "remind",
+        label: str | None = None,
+        host: str | None = None,
+        watch_reason: str | None = None,
+    ) -> dict[str, Any]:
+        changes = dict(fields or {})
+        for alias, key in (("group", "omnigent.ai:group"), ("owner", "omnigent.ai:owner")):
+            if alias in changes:
+                changes[key] = changes.pop(alias)
+        if changes.keys() - _NATIVE_FIELDS:
+            raise ReportError("bad_value", "fields", "Unknown native task field")
+        if "progress" in changes and (
+            not isinstance(changes["progress"], str) or changes["progress"] not in OPEN_PROGRESS
+        ):
+            raise ReportError("bad_value", "progress", "Use the close action to close a task")
+
+        def write(session: Session) -> dict[str, Any]:
+            now = datetime.now(UTC).timestamp()
+            source = self._source(session, owner, NATIVE_SOURCE, now)
+            if source.last_write:
+                now = max(now, utc_timestamp(source.last_write["time"]) + 0.000001)
+            item_id = uid or _native_uid(now)
+            item_scope = (
+                *self._scope(SqlTaskBoardItem, owner),
+                SqlTaskBoardItem.source_id == NATIVE_SOURCE,
+                SqlTaskBoardItem.uid == item_id,
+            )
+            row = session.scalar(select(SqlTaskBoardItem).where(*item_scope))
+            creating = kind == "created"
+            if creating:
+                count = (
+                    session.scalar(
+                        select(func.count())
+                        .select_from(SqlTaskBoardItem)
+                        .where(
+                            *self._scope(SqlTaskBoardItem, owner),
+                            SqlTaskBoardItem.source_id == NATIVE_SOURCE,
+                        )
+                    )
+                    or 0
+                )
+                if count >= self.limits.max_entries:
+                    raise ReportError("item_limit", "", "Native task limit reached", status=409)
+                body: dict[str, Any] = {
+                    "@type": "Task",
+                    "uid": item_id,
+                    "created": utc_text(now),
+                    "sequence": 0,
+                    "progress": "needs-action",
+                }
+                row = SqlTaskBoardItem(owner_id=owner, source_id=NATIVE_SOURCE, uid=item_id)
+            else:
+                if row is None:
+                    raise ReportError("not_found", "uid", "Task not found", status=404)
+                if expected_sequence is not None and row.sequence != expected_sequence:
+                    raise ReportError(
+                        "sequence_conflict", "expected_sequence", "Task changed", status=409
+                    )
+                now = max(now, row.changed_at + 0.000001)
+                body = dict(row.body)
+                body["sequence"] = row.sequence + 1
+                history_count = (
+                    session.scalar(
+                        select(func.count())
+                        .select_from(SqlTaskBoardHistory)
+                        .where(
+                            *self._scope(SqlTaskBoardHistory, owner),
+                            SqlTaskBoardHistory.source_id == NATIVE_SOURCE,
+                            SqlTaskBoardHistory.uid == item_id,
+                        )
+                    )
+                    or 0
+                )
+                if history_count >= self.limits.max_history_per_task:
+                    raise ReportError(
+                        "history_limit", "", "Task history limit reached", status=409
+                    )
+
+            ref = f"{NATIVE_SOURCE}/{item_id}"
+            attention = session.get(SqlTaskBoardAttention, (current_workspace_id(), owner, ref))
+            previous_owner = body.get("omnigent.ai:owner")
+            previous_progress = body["progress"]
+            for key, value in changes.items():
+                if value is None:
+                    body.pop(key, None)
+                else:
+                    body[key] = value
+            if not isinstance(body.get("title"), str) or not body["title"].strip():
+                raise ReportError("bad_value", "title", "Task title is required")
+            if kind == "closed":
+                unticked = attention is not None and any(
+                    not line["done"] for line in attention.checklist
+                )
+                if unticked and (
+                    close_gate == "block" or (close_gate == "remind" and not (note or "").strip())
+                ):
+                    raise ReportError(
+                        "checklist_incomplete",
+                        "reason",
+                        "Checklist has unticked lines",
+                        status=409,
+                    )
+                if unticked and close_gate == "remind":
+                    session.add(
+                        SqlTaskBoardAttentionEvent(
+                            owner_id=owner,
+                            ref=ref,
+                            event_id=uuid.uuid4().hex,
+                            time=now,
+                            actor=actor,
+                            kind="close_reason",
+                            payload={"reason": note},
+                        )
+                    )
+                body["progress"] = "completed" if disposition == "done" else "cancelled"
+                if disposition == "done":
+                    body.pop("omnigent.ai:resolution", None)
+                else:
+                    assert disposition is not None
+                    body["omnigent.ai:resolution"] = disposition
+            elif kind == "reopened":
+                body["progress"] = "in-process"
+                body.pop("omnigent.ai:resolution", None)
+            elif previous_progress not in OPEN_PROGRESS and "progress" in changes:
+                raise ReportError("bad_value", "progress", "Use reopen to reopen a closed task")
+
+            stamp = utc_text(now)
+            body["updated"] = stamp
+            if body.get("progress") != previous_progress:
+                body["progressUpdated"] = stamp
+            if previous_owner != body.get("omnigent.ai:owner") or actor.startswith("session:"):
+                spans = [dict(span) for span in body.get("omnigent.ai:workedBy", [])]
+                if previous_owner != body.get("omnigent.ai:owner"):
+                    for span in spans:
+                        if previous_owner == f"session:{span['session']}" and "to" not in span:
+                            span["to"] = stamp
+                if actor.startswith("session:") and not (
+                    previous_owner == actor and previous_owner != body.get("omnigent.ai:owner")
+                ):
+                    actor_session = actor.removeprefix("session:")
+                    if not any(
+                        span["session"] == actor_session and "to" not in span for span in spans
+                    ):
+                        span = {"session": actor_session, "from": stamp}
+                        if label:
+                            span["agent"] = label
+                        if host:
+                            span["host"] = host
+                        spans.append(span)
+                if spans:
+                    body["omnigent.ai:workedBy"] = spans
+            validate_native_task(body)
+            progress = task_progress(body)
+            row.body, row.progress = body, progress
+            row.sequence, row.source_updated, row.changed_at = body["sequence"], now, now
+            row.group_id = body.get("omnigent.ai:group", {}).get("id", "")
+            row.closed_at = row.closed_seen_at = (
+                None if progress in OPEN_PROGRESS else (row.closed_at or now)
+            )
+            if creating:
+                session.add(row)
+            entry_id = uuid.uuid4().hex
+            entry = {"id": entry_id, "kind": kind, "time": stamp, "actor": actor}
+            if label:
+                entry["label"] = label
+            if note:
+                entry["note"] = note
+            session.add(
+                SqlTaskBoardHistory(
+                    owner_id=owner,
+                    source_id=NATIVE_SOURCE,
+                    uid=item_id,
+                    entry_id=entry_id,
+                    time=now,
+                    kind=kind,
+                    entry=entry,
+                )
+            )
+            if watch_reason and (
+                watch_reason != "dispatched"
+                or (
+                    previous_owner != body.get("omnigent.ai:owner")
+                    and body.get("omnigent.ai:owner", "").startswith("session:")
+                )
+            ):
+                if attention is None:
+                    attention = SqlTaskBoardAttention(owner_id=owner, ref=ref, updated_at=now)
+                    session.add(attention)
+                if not attention.watch:
+                    attention.watch, attention.watch_reason, attention.updated_at = (
+                        True,
+                        watch_reason,
+                        now,
+                    )
+                    session.add(
+                        SqlTaskBoardAttentionEvent(
+                            owner_id=owner,
+                            ref=ref,
+                            event_id=uuid.uuid4().hex,
+                            time=now,
+                            actor=actor,
+                            kind="watch",
+                            payload={"watch": True, "watch_reason": watch_reason},
+                        )
+                    )
+            source.last_write = {"time": stamp, **asdict(WriteOutcome(applied=1, history_added=1))}
+            session.flush()
+            return self._entries(session, owner, [row], history=True)[0]
+
+        def fenced_write(session: Session) -> dict[str, Any]:
+            if self.session_fence is None or not actor.startswith("session:"):
+                return write(session)
+            with self.session_fence(session, actor.removeprefix("session:")) as split:
+                result = write(session)
+                if split:
+                    # The separate conversation row lock must outlast the task commit.
+                    session.commit()
+                return result
+
+        return run_write_transaction(self._writes, "write_native_task", fenced_write)
 
     def list_items(self, owner: str, query: ItemQuery) -> tuple[list[dict[str, Any]], str | None]:
         changes = query.changed_after is not None
@@ -590,6 +1141,7 @@ class TaskBoardStore:
                 entries.sort(key=lambda entry: (utc_sort_key(entry["time"]), entry["id"]))
         related_keys = {key for row in rows for key in row.body.get("relatedTo", {})}
         qualified_by_key: dict[str, tuple[str, str]] = {}
+        sessions_by_key: dict[str, str] = {}
         shadow_sources: set[str] = set()
         staging_sources: set[str] = set()
         found_qualified: set[tuple[str, str]] = set()
@@ -610,9 +1162,11 @@ class TaskBoardStore:
                 if phase == "staging":
                     staging_sources.add(source_id)
             for key in related_keys:
-                qualified = _qualified_target(key)
-                if qualified is not None:
-                    qualified_by_key[key] = qualified
+                reference = _relation_ref(key)
+                if isinstance(reference, ItemRef):
+                    qualified_by_key[key] = (reference.source_id, reference.uid)
+                elif isinstance(reference, SessionRef):
+                    sessions_by_key[key] = reference.session_id
 
             qualified_list = sorted(
                 {
@@ -642,7 +1196,8 @@ class TaskBoardStore:
             literal_list = sorted(
                 key
                 for key in related_keys
-                if key not in qualified_by_key or qualified_by_key[key] not in found_qualified
+                if key not in sessions_by_key
+                and (key not in qualified_by_key or qualified_by_key[key] not in found_qualified)
             )
             not_staging = (
                 ~select(SqlTaskBoardSource.source_id)
@@ -664,6 +1219,24 @@ class TaskBoardStore:
                     literal_stmt = literal_stmt.where(not_staging)
                 for target_source, target_uid in session.execute(literal_stmt):
                     bare_sources_by_uid.setdefault(target_uid, set()).add(target_source)
+
+        session_ids = set(sessions_by_key.values())
+        for row in rows:
+            if row.source_id == NATIVE_SOURCE:
+                session_ids.update(
+                    span["session"]
+                    for span in row.body.get("omnigent.ai:workedBy", [])
+                    if "to" not in span
+                )
+        valid_ids = set()
+        for session_id in session_ids:
+            with suppress(InvalidUuidError):
+                valid_ids.add(uuid_to_bytes(session_id).hex())
+        sessions = (
+            self.session_lookup(session, owner, valid_ids)
+            if self.session_lookup is not None and valid_ids
+            else {}
+        )
 
         def is_resolved(row_source: str, key: str) -> bool:
             qualified = qualified_by_key.get(key)
@@ -691,14 +1264,32 @@ class TaskBoardStore:
         result = []
         for row in rows:
             item = {**row.body, "progress": row.progress, "omnigent.ai:source": row.source_id}
+            item.pop("omnigent.ai:relatedSessions", None)
+            work_spans = row.body.get("omnigent.ai:workedBy")
+            if row.source_id == NATIVE_SOURCE and work_spans:
+                spans = [
+                    {**span, "to": _work_span_end(span["from"], archived_at)}
+                    if "to" not in span
+                    and (archived_at := sessions.get(span["session"])) is not None
+                    else span
+                    for span in work_spans
+                ]
+                item["omnigent.ai:workedBy"] = spans
             if row.gone_at is not None:
                 item["omnigent.ai:gone"] = {"at": utc_text(row.gone_at)}
             if row.closed_seen_at is not None and "progressUpdated" not in row.body:
                 item["omnigent.ai:closedSeen"] = utc_text(row.closed_seen_at)
             unresolved: list[str] = []
             related_targets: dict[str, dict[str, str]] = {}
+            related_sessions: dict[str, str] = {}
             for key in row.body.get("relatedTo", {}):
-                if not is_resolved(row.source_id, key):
+                if key in sessions_by_key:
+                    session_id = sessions_by_key.get(key)
+                    if session_id is not None and session_id in sessions:
+                        related_sessions[key] = session_id
+                    else:
+                        unresolved.append(key)
+                elif not is_resolved(row.source_id, key):
                     unresolved.append(key)
                 elif (target := resolve_target(row.source_id, key)) is not None:
                     related_targets[key] = {"source": target[0], "uid": target[1]}
@@ -706,6 +1297,8 @@ class TaskBoardStore:
                 item["omnigent.ai:unresolved"] = unresolved
             if related_targets:
                 item["omnigent.ai:relatedTargets"] = related_targets
+            if related_sessions:
+                item["omnigent.ai:relatedSessions"] = related_sessions
             if history:
                 item["omnigent.ai:history"] = histories.get((row.source_id, row.uid), [])
             result.append(item)
@@ -873,6 +1466,7 @@ class TaskBoardStore:
         return self._read("count_closed_tasks", read)
 
     def delete_source(self, owner: str, source_id: str) -> bool:
+        reject_reserved_source(source_id)
         if not source_id:
             return False
 
@@ -1051,6 +1645,8 @@ class TaskBoardStore:
         return self._read("read_source_display", read)
 
     def record_issue(self, owner: str, source_id: str, error: ReportError, now: datetime) -> None:
+        reject_reserved_source(source_id)
+
         def record(session: Session) -> None:
             source = self._source(session, owner, source_id, now.timestamp())
             source.issues = [

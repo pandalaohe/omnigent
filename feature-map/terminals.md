@@ -262,7 +262,7 @@ verify-env run -- python -m pytest <test> --ui-skip-build --video=on \
 - **`standalone-host-terminal` (own environment, no vendor model):**
   `tests/server/integration/test_host_terminals.py` drives the full server with
   a fake host tunnel and real runner/tmux transport: cold concurrent opens,
-  full startup admission queue, session archival, server reconstruction and
+  session churn, session archival, server reconstruction and
   two-replica HTTP/WS re-addressing. `tests/server/test_host_terminal_bindings.py`
   checks current host/account authority, token purposes and auth-mode restart
   boundaries. `tests/runner/test_host_terminals.py` exercises terminal-only

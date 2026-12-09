@@ -112,6 +112,9 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         # list and update review comments without the spec opting in.
         "list_comments",
         "update_comment",
+        "sys_task",
+        "sys_attention",
+        "sys_digest",
         # Read-only session discovery tools are registered for every
         # agent (a user-added agent that declares no sub-agents still
         # needs to list/peek/get-info on its session-mates); the
@@ -174,6 +177,7 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_timer_set",
         "sys_timer_cancel",
         "sys_reminder_set",
+        "sys_schedule",
         # The session journal's tools are always auto-registered so every
         # agent can keep a plan, step statuses and notes, and ask about a
         # task; runner-dispatched.
@@ -2093,6 +2097,7 @@ _TOOL_GROUP_MEMBERS: dict[str, frozenset[str]] = {
     ),
     "files": frozenset({"sys_files_upload", "sys_files_list", "sys_files_download"}),
     "spaces": SPACE_TOOL_NAMES,
+    "task_board": frozenset({"sys_task", "sys_attention", "sys_schedule", "sys_digest"}),
 }
 
 
@@ -2129,13 +2134,13 @@ def test_tool_groups_false_drops_only_that_group(group: str) -> None:
 
 def test_tool_groups_all_false_keeps_the_load_bearing_tools() -> None:
     """
-    With every group off, the 37 gated tools are gone but the session
+    With every group off, the 41 gated tools are gone but the session
     reads, ``sys_session_rename`` and ``sys_cancel_task`` stay: multi-agent
     participation and async handles depend on them, so they have no key.
     """
     names = _tool_names(_grouped_spec(**dict.fromkeys(_TOOL_GROUP_MEMBERS, False)))
     gated = frozenset().union(*_TOOL_GROUP_MEMBERS.values())
-    assert len(gated) == 37
+    assert len(gated) == 41
     assert not (gated & names)
     assert {
         "sys_session_list",

@@ -764,9 +764,11 @@ export function InboxPage() {
           dataKind={item.kind}
           tile={<KindTile icon={LightbulbIcon} tone="gray" />}
           kindLabel={
-            fromAdvisor
-              ? `${PROACTIVE_AGENT_DISPLAY_NAME} · ${suggestionKindLabel(item.kind)}`
-              : suggestionKindLabel(item.kind)
+            item.origin === "system"
+              ? `System · ${suggestionKindLabel(item.kind)}`
+              : fromAdvisor
+                ? `${PROACTIVE_AGENT_DISPLAY_NAME} · ${suggestionKindLabel(item.kind)}`
+                : suggestionKindLabel(item.kind)
           }
           title={item.title}
           preview={suggestionPreview(item.bodyMd)}
@@ -783,7 +785,7 @@ export function InboxPage() {
           <SuggestionMedia media={item.media} />
           <SuggestionLinks item={item} />
           {/* Omni Advisor runs in hidden sessions; any other agent's session is the source. */}
-          {!fromAdvisor && (
+          {!fromAdvisor && item.sourceSessionId && item.origin !== "system" && (
             <SuggestionOrigin
               sessionId={item.sourceSessionId}
               row={rowsById.get(item.sourceSessionId)}
@@ -920,6 +922,7 @@ export function InboxPage() {
           />
           <ApprovalCard
             triage={item.elicitation.triage}
+            reviewerReason={item.elicitation.reviewerReason}
             elicitationId={elicitationId}
             message={item.elicitation.message}
             phase={item.elicitation.phase}

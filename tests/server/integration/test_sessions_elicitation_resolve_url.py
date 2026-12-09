@@ -514,9 +514,11 @@ async def test_child_codex_elicitation_bubbles_to_parent_stream(
         )
         await parent_resolved_subscribed.wait()
 
+        # The card answers with the request fingerprint it displayed.
+        fingerprint = event["params"]["approval_request_fingerprint"]
         verdict = await client.post(
             f"/v1/sessions/{child_id}/elicitations/{elicitation_id}/resolve",
-            json={"action": "accept"},
+            json={"action": "accept", "content": {"request_fingerprint": fingerprint}},
         )
         assert verdict.status_code == 202, verdict.text
 

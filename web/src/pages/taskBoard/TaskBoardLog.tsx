@@ -27,7 +27,7 @@ import { eventMother, localDay, type BoardEvent } from "./taskBoardActivityData"
 import { boardSourceColors } from "./taskBoardVisual";
 import { BoardIdentityMark } from "./BoardIdentityMark";
 import { TaskBoardFoldText } from "./TaskBoardFoldText";
-import { activityHistoryValue, activityName } from "./taskBoardPresentation";
+import { activityHistoryValue, activityName, boardMoment } from "./taskBoardPresentation";
 import type { TaskDisplay } from "./taskBoardDisplay";
 import { t } from "./taskBoardText";
 import {
@@ -41,7 +41,6 @@ import {
   ActivityPages,
   ActivitySegments,
   activityDuration,
-  activityStamp,
 } from "./TaskBoardActivityParts";
 
 const kinds: Record<string, string> = {
@@ -63,7 +62,7 @@ const icons = {
   test: FlaskConical,
   commit: GitBranch,
 };
-type LogCategory = "created" | "done" | "relation" | "changes" | "activity";
+type LogCategory = "created" | "done" | "relation" | "changes" | "activity" | "reminder";
 type RichEvent = NonNullable<TaskDisplay["events"]>[number];
 interface LogEvent extends BoardEvent {
   rich?: { task: BoardTask; event: RichEvent };
@@ -91,6 +90,7 @@ function filterOptions(choices: [string | undefined, string | undefined][]) {
   return [...seen].map(([value, label]) => ({ value, label }));
 }
 const logCategory = (kind: string): LogCategory => {
+  if (kind.startsWith("reminder")) return "reminder";
   if (["field", "assignee", "other"].includes(kind)) return "changes";
   if (["open", "created"].includes(kind)) return "created";
   if (["outcome", "done", "closed"].includes(kind)) return "done";
@@ -134,8 +134,8 @@ function RichEventDetail({
       )}
       {event?.from && (
         <div className="dc-tiles">
-          <div>{activityStamp(Date.parse(event.from))}</div>
-          <div>{activityStamp(Date.parse(time))}</div>
+          <div>{boardMoment(Date.parse(event.from))}</div>
+          <div>{boardMoment(Date.parse(time))}</div>
           <div>
             {activityNumber(commits.length)} {t("g6.commits")}
           </div>
@@ -145,7 +145,7 @@ function RichEventDetail({
         {commits.slice(0, 4).map((commit) => (
           <li key={commit.id}>
             <code>{commit.sha}</code>
-            <em>{activityStamp(Date.parse(commit.at), true)}</em>
+            <em>{boardMoment(Date.parse(commit.at), true)}</em>
             <span>{commit.subject}</span>
           </li>
         ))}
@@ -162,6 +162,7 @@ export function TaskBoardLog({
   filters = EMPTY_FILTERS,
   onFilterChange,
   savedFilters,
+  showReminderKind = false,
 }: {
   tasks: BoardTask[];
   sessions: BoardSession[];
@@ -173,6 +174,7 @@ export function TaskBoardLog({
   /** Writes the shared filters; without it the bar offers no controls. */
   onFilterChange?: (filters: BoardFilters) => void;
   savedFilters?: SavedBoardFilter[];
+  showReminderKind?: boolean;
 }) {
   const [by, setBy] = useState("time"),
     [kind, setKind] = useState("all"),
@@ -499,10 +501,17 @@ export function TaskBoardLog({
           value={kind}
           small={false}
           onChange={change(setKind)}
-          items={["all", "created", "done", "relation", "changes", "activity"].map((k) => [
-            k,
-            t(`g6.log.kind.${k}`),
-          ])}
+          items={[
+            "all",
+            "created",
+            "done",
+            "relation",
+            "changes",
+            "activity",
+            ...(showReminderKind || rawLive.some((event) => logCategory(event.kind) === "reminder")
+              ? ["reminder"]
+              : []),
+          ].map((k) => [k, t(`g6.log.kind.${k}`)])}
         />
         <button
           type="button"
@@ -598,7 +607,7 @@ export function TaskBoardLog({
                           }
                         }}
                       >
-                        <span className="lr-t">{activityStamp(Date.parse(row.time), true)}</span>
+                        <span className="lr-t">{boardMoment(Date.parse(row.time), true)}</span>
                         <span className="lr-who">
                           <BoardIdentityMark
                             id={actor ?? r?.host ?? row.source}
@@ -680,7 +689,7 @@ export function TaskBoardLog({
                                     const original = event.rich;
                                     return (
                                       <li key={event.id}>
-                                        <time>{activityStamp(Date.parse(event.time), true)}</time>
+                                        <time>{boardMoment(Date.parse(event.time), true)}</time>
                                         {" · "}
                                         <b>{activityFieldName(event.field ?? event.kind, task)}</b>
                                         {event.label && (
@@ -746,13 +755,13 @@ export function TaskBoardLog({
                                   <small>
                                     {activityNumber(other.count)}
                                     {"·"}
-                                    {activityStamp(Date.parse(other.at))}
+                                    {boardMoment(Date.parse(other.at))}
                                   </small>
                                 )}
                               </div>
                               <div>
                                 <small>{t("g6.finishedAt")}</small>
-                                <b>{activityStamp(Date.parse(row.time))}</b>
+                                <b>{boardMoment(Date.parse(row.time))}</b>
                               </div>
                             </div>
                           ) : (

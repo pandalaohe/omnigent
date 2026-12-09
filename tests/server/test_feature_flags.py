@@ -49,8 +49,6 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         "usage_page": False,
         "harness_install": False,
         "canvas": False,
-        # Deprecated no-op: always true for old clients that gate the tab on it.
-        "project_assignments": True,
         "session_peer_messaging": False,
         "import_review": False,
         "sidebar_grouping_ui": True,
@@ -83,15 +81,13 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
     }
 
 
-def test_project_assignments_is_accepted_as_a_deprecated_no_op() -> None:
-    """The name still resolves, reports true, and names its removal release."""
-    flags = resolve_feature_flags({FEATURES_ENV_VAR: "project_assignments"})
+def test_project_assignments_is_ignored_as_retired(caplog: pytest.LogCaptureFixture) -> None:
+    """Leftover ``project_assignments`` names log a warning and are ignored."""
+    with caplog.at_level(logging.WARNING):
+        flags = resolve_feature_flags({FEATURES_ENV_VAR: "project_assignments"})
 
-    assert flags.frontend_dict()["project_assignments"] is True
-    definition = next(
-        item for item in FEATURE_DEFINITIONS if item.feature is Feature.PROJECT_ASSIGNMENTS
-    )
-    assert "0.17.0" in definition.description
+    assert "project_assignments" not in flags.frontend_dict()
+    assert any("project_assignments has been retired" in rec.message for rec in caplog.records)
 
 
 def test_resolves_comma_separated_enabled_set() -> None:
@@ -430,16 +426,11 @@ def test_session_peer_messaging_flag_resolves() -> None:
 
     assert flags.enabled(Feature.SESSION_PEER_MESSAGING)
     assert flags.frontend_dict()["session_peer_messaging"] is True
-    assert flags.enabled_names() == (
-        "claude_osc_status",
-        "codex_plan_at_launch",
-        "custom_agents_settings_ui",
-        "peer_session_messaging",
-        "session_orchestration",
-        "session_peer_messaging",
-        "sibling_sessions",
-        "sidebar_grouping_ui",
-    )
+    # Naming the flag adds it to the defaults; the defaults themselves are
+    # pinned by test_unset_or_empty_uses_feature_defaults.
+    defaults = resolve_feature_flags({}).enabled_names()
+    assert "session_peer_messaging" not in defaults
+    assert flags.enabled_names() == tuple(sorted({*defaults, "session_peer_messaging"}))
 
 
 def test_harness_install_callable_failure_fails_closed(caplog: pytest.LogCaptureFixture) -> None:

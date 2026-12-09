@@ -27,9 +27,9 @@ from omnigent.permission_tiers import (
     format_tier_denial,
     load_rules,
     normalize_permission_tier,
-    plan_visible_tool_names,
     resolve_local_path,
 )
+from omnigent.permission_tiers.pi_light import plan_visible_tool_names
 
 RULES = load_rules()
 
@@ -103,9 +103,11 @@ def test_canonical_values_and_legacy_migration() -> None:
     assert AGY_PERMISSION_TIER_LABEL_KEY == "omnigent.antigravity_native.permission_tier"
     for old in ("auto-strict", "auto-standard", "auto-relaxed"):
         assert normalize_permission_tier(old, harness="antigravity-native", legacy=True) == "auto"
-    assert normalize_permission_tier(None, harness="pi-native", legacy=True) == "ask"
+    assert normalize_permission_tier(None, harness="pi-native", legacy=True) == "auto"
+    for old in ("ask", "accept-edits", "omni-auto", "auto-strict"):
+        assert normalize_permission_tier(old, harness="pi", legacy=False) == "auto"
     with pytest.raises(ValueError):
-        normalize_permission_tier("auto-strict", harness="pi", legacy=False)
+        normalize_permission_tier("bogus", harness="pi", legacy=True)
     with pytest.raises(ValueError):
         normalize_permission_tier(None, harness="pi", legacy=False)
     with pytest.raises(ValueError):
@@ -261,6 +263,7 @@ def test_plan_visible_tools_only_include_registered_known_safe_names() -> None:
         "ask_user",
         "report_result",
         "sys_terminal_read",
+        "bash",
     )
 
 
@@ -434,6 +437,95 @@ def test_checkin_read_and_writes_use_distinct_tiers() -> None:
         assert decision("accept-edits", "sys_child_checkin", args).action == Verdict.ASK
         assert decision("auto", "sys_child_checkin", args).action == Verdict.ALLOW
         assert decision("full", "sys_child_checkin", args).action == Verdict.ALLOW
+
+
+def test_task_and_attention_read_and_write_actions_use_distinct_tiers() -> None:
+    assert plan_visible_tool_names(("sys_task", "sys_attention", "sys_digest")) == (
+        "sys_task",
+        "sys_attention",
+        "sys_digest",
+    )
+    sample_digest = {
+        "id": "morning",
+        "name": "Morning digest",
+        "schedule": {"rrule": "FREQ=DAILY;BYHOUR=9", "timezone": "UTC"},
+        "include": ["starred", "overdue"],
+        "target": "user",
+    }
+    for tool_name, read_args in (
+        ("sys_task", {"action": "get", "ref": "native/n-1"}),
+        ("sys_task", {"action": "list", "project": "p1", "state": "open"}),
+        ("sys_attention", {"action": "list", "filter": "starred"}),
+        ("sys_attention", {"action": "list", "ref": "native/n-1"}),
+        ("sys_attention", {"action": "settings_get", "project": "p1"}),
+        ("sys_attention", {"action": "coordinator_get", "project": "p1"}),
+        ("sys_digest", {"action": "list"}),
+        ("sys_digest", {"action": "preview", "id": "morning"}),
+        ("sys_digest", {"action": "preview", "digest": sample_digest}),
+    ):
+        for tier in PERMISSION_TIERS:
+            assert decision(tier, tool_name, read_args).action == Verdict.ALLOW, (
+                tier,
+                tool_name,
+                read_args,
+            )
+
+    for tool_name, write_args in (
+        ("sys_task", {"action": "create", "title": "Ship slice B"}),
+        ("sys_task", {"action": "update", "ref": "native/n-1", "title": "Renamed"}),
+        ("sys_task", {"action": "comment", "ref": "native/n-1", "text": "Ready"}),
+        ("sys_task", {"action": "close", "ref": "native/n-1", "disposition": "done"}),
+        ("sys_task", {"action": "reopen", "ref": "native/n-1"}),
+        ("sys_attention", {"action": "star", "ref": "native/n-1", "star": 1, "reason": "Top"}),
+        ("sys_attention", {"action": "watch", "ref": "native/n-1", "watch": True}),
+        ("sys_attention", {"action": "expect", "ref": "native/n-1", "expected_by": 1700000000}),
+        ("sys_attention", {"action": "snooze", "ref": "native/n-1", "snooze_on_activity": True}),
+        ("sys_attention", {"action": "pin", "ref": "native/n-1", "pinned_note": "Keep visible"}),
+        ("sys_attention", {"action": "check", "ref": "native/n-1", "op": "add", "text": "Run CI"}),
+        (
+            "sys_attention",
+            {
+                "action": "settings_update",
+                "scope": "personal",
+                "settings": {"window_minutes": 30},
+                "reason": "Align windows",
+            },
+        ),
+        ("sys_attention", {"action": "coordinator_claim", "project": "p1"}),
+        ("sys_attention", {"action": "coordinator_release", "project": "p1"}),
+    ):
+        assert decision("ask", tool_name, write_args).action == Verdict.ASK
+        assert decision("plan", tool_name, write_args).action == Verdict.DENY
+        assert decision("accept-edits", tool_name, write_args).action == Verdict.ASK
+        assert decision("auto", tool_name, write_args).action == Verdict.ALLOW
+        assert decision("full", tool_name, write_args).action == Verdict.ALLOW
+
+    for write_args in (
+        {"action": "upsert", "digest": sample_digest},
+        {"action": "delete", "id": "morning"},
+    ):
+        intent = adapt_tool_call("sys_digest", write_args, posix_host())
+        assert intent.kind == ToolKind.OTHER
+        assert decision("plan", "sys_digest", write_args).action == Verdict.DENY
+        assert decision("ask", "sys_digest", write_args).action == Verdict.ALLOW
+        assert decision("accept-edits", "sys_digest", write_args).action == Verdict.ALLOW
+        assert decision("auto", "sys_digest", write_args).action == Verdict.ALLOW
+        assert decision("full", "sys_digest", write_args).action == Verdict.ALLOW
+
+    for tool_name, bad_args in (
+        ("sys_task", {"action": "get"}),
+        ("sys_task", {"action": "get", "ref": "session:11111111-1111-1111-1111-111111111111"}),
+        ("sys_task", {"action": "update", "ref": "ext/1", "title": "Nope"}),
+        ("sys_attention", {"action": "star", "ref": "native/n-1", "star": 1}),
+        (
+            "sys_attention",
+            {"action": "settings_update", "scope": "personal", "settings": {"window_minutes": 15}},
+        ),
+        ("sys_digest", {"action": "preview"}),
+        ("sys_digest", {"action": "delete"}),
+        ("sys_digest", {"action": "upsert", "digest": {**sample_digest, "include": []}}),
+    ):
+        assert decision("plan", tool_name, bad_args).reason == "unclassified:invalid-intent"
 
 
 @pytest.mark.parametrize("encode_arguments", [False, True], ids=["object", "json"])
@@ -2091,11 +2183,11 @@ def test_pi_builtin_read_tools_follow_read_tier_and_plan_visibility(
     assert plan_visible_tool_names(
         ("grep", "find", "ls", "tool_search", "read", "write", "edit", "bash", "powershell"),
         allow_builtin_tool_search=True,
-    ) == ("grep", "find", "ls", "tool_search", "read")
+    ) == ("grep", "find", "ls", "tool_search", "read", "bash", "powershell")
     assert plan_visible_tool_names(
         ("grep", "find", "ls", "tool_search", "read", "write", "edit", "bash", "powershell"),
         allow_builtin_tool_search=False,
-    ) == ("grep", "find", "ls", "read")
+    ) == ("grep", "find", "ls", "read", "bash", "powershell")
 
     # Deferred Omnigent tools activated by tool_search are still checked by their real tool name.
     assert decision("plan", "sys_host_load", {}, host=pi_host()).action == Verdict.ALLOW
@@ -2109,65 +2201,6 @@ def test_pi_builtin_read_tools_follow_read_tier_and_plan_visibility(
         decision("ask", "sys_os_write", {"path": "out.txt", "content": "x"}, host=pi_host()).action
         == Verdict.ASK
     )
-
-
-def test_pi_tool_search_requires_session_builtin_opt_in() -> None:
-    enabled = pi_host(allow_builtin_tool_search=True)
-    disabled = pi_host(allow_builtin_tool_search=False)
-    for args in ({"query": "session"}, {"query": "session", "limit": 5}):
-        assert adapt_tool_call("tool_search", args, enabled).kind == ToolKind.READ
-        for tier in PERMISSION_TIERS:
-            assert decision(tier, "tool_search", args, enabled).action == Verdict.ALLOW
-
-        assert adapt_tool_call("tool_search", args, disabled).kind == ToolKind.UNKNOWN
-        assert decision("plan", "tool_search", args, disabled).action == Verdict.DENY
-        assert decision("ask", "tool_search", args, disabled).action == Verdict.ASK
-        assert decision("auto", "tool_search", args, disabled).action == Verdict.ALLOW
-
-
-def test_pi_literal_call_tool_and_search_tools_keep_own_pi_classification() -> None:
-    """M2 merge guard: Pi tools literally named call_tool/search_tools stay Pi-classified."""
-    for host in (pi_host(), pi_host(allow_builtin_tool_search=True)):
-        call_intent = adapt_tool_call("call_tool", {"name": "read", "arguments": {}}, host)
-        search_intent = adapt_tool_call("search_tools", {"query": "read"}, host)
-        assert call_intent.kind == ToolKind.UNKNOWN
-        assert search_intent.kind == ToolKind.UNKNOWN
-        assert decision("plan", "call_tool", {"name": "read"}, host).action == Verdict.DENY
-        assert decision("ask", "call_tool", {"name": "read"}, host).action == Verdict.ASK
-        assert decision("plan", "search_tools", {"query": "read"}, host).action == Verdict.DENY
-        assert decision("ask", "search_tools", {"query": "read"}, host).action == Verdict.ASK
-
-    user_ext = pi_host(
-        allow_builtin_tool_search=True,
-        extension_tools={"call_tool": "", "search_tools": ""},
-    )
-    assert adapt_tool_call("call_tool", {"name": "read"}, user_ext).kind == ToolKind.OTHER
-    assert adapt_tool_call("search_tools", {"query": "read"}, user_ext).kind == ToolKind.OTHER
-    assert decision("plan", "call_tool", {"name": "read"}, user_ext).action == Verdict.DENY
-    assert decision("plan", "search_tools", {"query": "read"}, user_ext).action == Verdict.DENY
-
-
-def test_pi_tool_search_extension_and_non_local_do_not_inherit_builtin_read() -> None:
-    user_ext = pi_host(allow_builtin_tool_search=True, extension_tools={"tool_search": ""})
-    assert adapt_tool_call("tool_search", {"query": "x"}, user_ext).kind == ToolKind.OTHER
-    assert decision("plan", "tool_search", {"query": "x"}, user_ext).action == Verdict.DENY
-    assert decision("ask", "tool_search", {"query": "x"}, user_ext).action == Verdict.ASK
-    assert decision("auto", "tool_search", {"query": "x"}, user_ext).action == Verdict.ALLOW
-
-    untrusted_ext = pi_host(
-        allow_builtin_tool_search=True, extension_tools={"tool_search": "untrusted"}
-    )
-    assert adapt_tool_call("tool_search", {"query": "x"}, untrusted_ext).kind == ToolKind.UNKNOWN
-    assert decision("auto", "tool_search", {"query": "x"}, untrusted_ext).action == Verdict.ALLOW
-    assert decision("ask", "tool_search", {"query": "x"}, untrusted_ext).action == Verdict.ASK
-    assert decision("plan", "tool_search", {"query": "x"}, untrusted_ext).action == Verdict.DENY
-
-    remote = pi_host(allow_builtin_tool_search=True, local_execution=False)
-    intent = adapt_tool_call("tool_search", {"query": "x"}, remote)
-    assert (intent.kind, intent.unseen_tool) == (ToolKind.UNKNOWN, False)
-    assert decision("plan", "tool_search", {"query": "x"}, remote).action == Verdict.DENY
-    assert decision("ask", "tool_search", {"query": "x"}, remote).action == Verdict.ASK
-    assert decision("auto", "tool_search", {"query": "x"}, remote).action == Verdict.ALLOW
 
 
 @pytest.mark.parametrize(

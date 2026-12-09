@@ -92,6 +92,53 @@ def test_browser_and_origin_required(client):
     assert client.get(path).status_code == 401
 
 
+def test_tasks_key_writes_native_and_attention_with_key_actor(request, db_uri, monkeypatch):
+    from fastapi import APIRouter, Request
+    from fastapi.responses import JSONResponse
+
+    from omnigent.errors import OmnigentError
+    from omnigent.server.auth import AccountAuthenticationMiddleware
+    from omnigent.server.routes.task_attention import add_attention_settings_routes
+    from omnigent.server.routes.task_board import create_task_board_router
+    from omnigent.stores.task_board_store import TaskBoardStore
+
+    key_store, accounts = request.getfixturevalue("keys")
+    provider = _provider()
+    provider.set_account_check(accounts.accepts_generation)
+    provider.set_api_key_store(key_store.resolve, key_store.touch)
+    key, value = key_store.create(
+        "owner", name="integration", scopes=("tasks",), expires_at=None, now=1
+    )
+    app = FastAPI()
+
+    @app.exception_handler(OmnigentError)
+    async def handle_error(_request: Request, exc: OmnigentError) -> JSONResponse:
+        return JSONResponse(status_code=exc.http_status, content={"code": exc.code})
+
+    app.add_middleware(AccountAuthenticationMiddleware, auth_provider=provider)
+    app.include_router(
+        create_task_board_router(TaskBoardStore(db_uri), auth_provider=provider), prefix="/v1"
+    )
+    router = APIRouter()
+    add_attention_settings_routes(router, provider)
+    app.include_router(router, prefix="/v1")
+    monkeypatch.setenv("OMNIGENT_WS_ALLOWED_ORIGINS", "")
+    with TestClient(
+        app, base_url="https://omni.example.test", headers={"Authorization": "Bearer " + value}
+    ) as client:
+        created = client.post("/v1/me/tasks/native", json={"title": "Integration"})
+        assert created.status_code == 200
+        item = created.json()
+        assert item["omnigent.ai:history"][0]["actor"] == f"key:{key.id}"
+        ref = f"native/{item['uid']}"
+        changed = client.patch(
+            "/v1/me/tasks/attention/item", params={"ref": ref}, json={"star": 1}
+        )
+        assert changed.status_code == 200
+        assert changed.json()["star_actor"] == f"key:{key.id}"
+        assert client.get("/v1/me/attention/settings").status_code in (401, 403)
+
+
 def test_managed_config_environment_and_valid_jwt_coexist(request, monkeypatch):
     import hashlib
     import secrets

@@ -90,7 +90,6 @@ def preview_instructions(
     quota_line: str = "",
     choice_line: str = "",
     standing_approval_line: str = "",
-    session_prompt: str = "",
     browser_tools_advertised: bool | None = None,
     panel_tools_advertised: bool | None = None,
 ) -> dict[str, Any]:
@@ -116,12 +115,6 @@ def preview_instructions(
     global_text = "\n\n".join(
         part for part in (global_text, choice_line, standing_approval_line) if part
     )
-    global_text = compose_session_text(
-        global_text,
-        has_parent=False,
-        spawn=False,
-        session_text=session_prompt,
-    )
     sent_user_parts = [_layer_part(r, sent=True) for r in sent_layers]
     if role == "parent" and role_text.strip() and quota_line:
         sent_user_parts.append(_framework_part(InstructionPart("quota_line", quota_line)))
@@ -131,8 +124,6 @@ def preview_instructions(
         sent_user_parts.append(
             _framework_part(InstructionPart("standing_approval", standing_approval_line))
         )
-    if session_prompt:
-        sent_user_parts.append(_framework_part(InstructionPart("session_prompt", session_prompt)))
     replaced = [_layer_part(r, sent=False) for r in candidates if r not in sent_layers]
     terminal = native_terminal_name(harness)
     canonical = canonicalize_harness(harness)

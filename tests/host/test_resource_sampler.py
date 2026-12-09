@@ -539,3 +539,46 @@ def test_failed_swap_memory_is_cached_for_sixty_seconds(
     retried = sampler._machine_metrics()
     assert (retried.swap_used, retried.swap_total) == (None, None)
     assert calls == 2
+
+
+def test_idle_120s_snapshot_uses_full_120s_cpu_mean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """120 s idle snapshot reports the full 120 s CPU mean while keeping cpu_pct_60s intact."""
+    from collections import namedtuple
+
+    import omnigent.host.host_telemetry as telemetry_mod
+    import omnigent.host.resource_sampler as sampler_mod
+    from omnigent.host.host_telemetry import HostTelemetrySampler
+
+    clock = SimpleNamespace(value=0.0)
+    monkeypatch.setattr(
+        sampler_mod,
+        "time",
+        SimpleNamespace(
+            monotonic=lambda: clock.value,
+            time=lambda: 1000.0 + clock.value,
+        ),
+    )
+    times_type = namedtuple("scputimes", "user system idle")
+    busy = 0.0
+    idle = 0.0
+    monkeypatch.setattr(telemetry_mod.psutil, "cpu_times", lambda: times_type(busy, 0.0, idle))
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=500),
+    )
+    telemetry = HostTelemetrySampler()
+    telemetry.tick_1hz(0.0, 1000.0)
+    for sec in range(1, 121):
+        pct = 30.0 if sec <= 60 else 95.0
+        busy += pct / 100.0
+        idle += (100.0 - pct) / 100.0
+        telemetry.tick_1hz(float(sec), 1000.0 + sec)
+
+    clock.value = 120.0
+    sampler = ResourceSampler(data_dir=tmp_path, daemon_pid=os.getpid(), telemetry=telemetry)
+    frame = sampler.sample(runner_sessions={}, zygote_pid=None, interval_s=120)
+    assert frame.machine.cpu_pct == pytest.approx(62.5)
+    assert frame.machine.cpu_pct_60s == pytest.approx(95.0)

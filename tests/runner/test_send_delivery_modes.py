@@ -881,3 +881,49 @@ async def test_runner_acp_timer_and_runtime_notice_queue_and_drain_in_fifo_turns
         hold.set()
         await turn_task
         await server_client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("active_turn_id", "queued"),
+    [(None, False), ("turn_live", True)],
+    ids=["codex-runs-no-turn", "codex-turn-live"],
+)
+async def test_codex_queue_after_a_lost_terminal_edge_starts_the_turn(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, active_turn_id: str | None, queued: bool
+) -> None:
+    """Queued input waits for a live Codex turn, but a stale running status does not hold it."""
+    from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState, write_bridge_state
+    from tests.runner.conftest import _build_app_for_spec, _runner_client
+    from tests.runner.native_helpers import _harness_spec
+
+    app, _pm = await _build_app_for_spec(_harness_spec("codex-native"))
+    monkeypatch.setattr(
+        "omnigent.harnesses.codex_native.bridge.bridge_dir_for_bridge_id", lambda _bid: tmp_path
+    )
+    write_bridge_state(
+        tmp_path,
+        CodexNativeBridgeState(
+            session_id="conv_codex",
+            socket_path=str(tmp_path / "app-server.sock"),
+            thread_id="thr_main",
+            codex_home=str(tmp_path / "codex-home"),
+            active_turn_id=active_turn_id,
+        ),
+    )
+    app.state.session_harness_names["conv_codex"] = "codex-native"
+    app.state.native_pane_status["conv_codex"] = "running"
+
+    async with _runner_client(app) as client:
+        resp = await client.post(
+            "/v1/sessions/conv_codex/events",
+            json={
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "next step"}],
+                "delivery_mode": "queue",
+            },
+        )
+    assert resp.status_code == 202, resp.text
+    assert resp.json()["status"] == ("queued" if queued else "accepted")
+    assert bool(app.state.session_message_buffers.get("conv_codex")) is queued

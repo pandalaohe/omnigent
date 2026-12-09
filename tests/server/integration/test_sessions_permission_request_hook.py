@@ -214,6 +214,11 @@ async def _post_approval(
     )
 
 
+def _displayed_command_fingerprint(event: dict[str, Any], **content: Any) -> dict[str, Any]:
+    """Answer content bound to the displayed Codex command card's request fingerprint."""
+    return {**content, "request_fingerprint": event["params"]["approval_request_fingerprint"]}
+
+
 async def _claude_permission_payload(tool_name: str = "Bash") -> dict[str, Any]:
     """
     Build a realistic Claude PermissionRequest hook body.
@@ -3785,8 +3790,18 @@ async def test_codex_pending_elicitation_survives_session_snapshot_refresh(
     assert replay["elicitation_id"] == elicitation_id
     assert replay["params"]["command"] == "date"
     assert replay["params"]["cwd"] == "/tmp/workspace"
+    assert (
+        replay["params"]["approval_request_fingerprint"]
+        == event["params"]["approval_request_fingerprint"]
+    )
 
-    verdict = await _post_approval(client, session_id, elicitation_id, "accept")
+    verdict = await _post_approval(
+        client,
+        session_id,
+        elicitation_id,
+        "accept",
+        content=_displayed_command_fingerprint(replay),
+    )
     assert verdict.status_code == 202, verdict.text
     resp = await hook_task
     assert resp.status_code == 200, resp.text
@@ -4661,6 +4676,7 @@ async def test_codex_command_approval_hook_accept_round_trip(
         session_id,
         event["elicitation_id"],
         "accept",
+        content=_displayed_command_fingerprint(event),
     )
     assert verdict.status_code == 202, verdict.text
 
@@ -4790,7 +4806,7 @@ async def test_codex_command_approval_hook_rejects_client_supplied_execpolicy_am
         session_id,
         event["elicitation_id"],
         "accept",
-        content={"execpolicy_amendment": []},
+        content=_displayed_command_fingerprint(event, execpolicy_amendment=[]),
     )
     assert verdict.status_code == 202, verdict.text
 
@@ -4903,6 +4919,7 @@ async def test_codex_legacy_exec_command_approval_uses_legacy_decision_literals(
         session_id,
         event["elicitation_id"],
         "decline",
+        content=_displayed_command_fingerprint(event),
     )
     assert verdict.status_code == 202, verdict.text
 
@@ -6663,7 +6680,13 @@ async def test_codex_command_approval_defers_and_grants(
         assert "has NOT run" in pending
         assert "codex-command-approval" in pending
 
-        accept = await _post_approval(client, session_id, event["elicitation_id"], "accept")
+        accept = await _post_approval(
+            client,
+            session_id,
+            event["elicitation_id"],
+            "accept",
+            content=_displayed_command_fingerprint(event),
+        )
         assert accept.status_code == 202, accept.text
         await _wait_until(lambda: any("granted" in text for _, text in delivered.calls))
         await _drain_until_quiet(collector)
@@ -6717,7 +6740,13 @@ async def test_codex_answer_stops_inflight_pending_notice(
         assert response.status_code == 200
         event = await _next_elicitation(collector)
         await asyncio.wait_for(pending_started.wait(), timeout=3)
-        answer = await _post_approval(client, session_id, event["elicitation_id"], "accept")
+        answer = await _post_approval(
+            client,
+            session_id,
+            event["elicitation_id"],
+            "accept",
+            content=_displayed_command_fingerprint(event),
+        )
         assert answer.status_code == 202
         await asyncio.wait_for(pending_stopped.wait(), timeout=3)
         await _wait_until(lambda: bool(delivered))
@@ -6727,13 +6756,15 @@ async def test_codex_answer_stops_inflight_pending_notice(
         await collector.stop()
 
 
-async def test_codex_command_grant_replays_remembered_amendment(
+async def test_codex_command_grant_replays_a_remembered_answer_as_plain_accept(
     client: httpx.AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
-    A grant stored with an execpolicy amendment re-issues the structured
-    ``acceptWithExecpolicyAmendment`` decision instead of a bare accept.
+    A deferred grant answered with ``remember`` still runs the re-issued command.
+
+    The answer is bound to the card it answered, so the re-issue (a new item)
+    gets a plain accept rather than a policy amendment nobody approved for it.
     """
     await _enable_async_approvals(monkeypatch)
     delivered = _DeliveryRecorder()
@@ -6763,7 +6794,7 @@ async def test_codex_command_grant_replays_remembered_amendment(
             session_id,
             event["elicitation_id"],
             "accept",
-            content={"execpolicy_amendment": amendment},
+            content=_displayed_command_fingerprint(event, remember=True),
         )
         assert accept.status_code == 202, accept.text
         await _wait_until(lambda: any("granted" in text for _, text in delivered.calls))
@@ -6771,13 +6802,7 @@ async def test_codex_command_grant_replays_remembered_amendment(
 
         second = await client.post(url, json=_remember_payload(62))
         assert second.status_code == 200, second.text
-        assert second.json() == {
-            "decision": {
-                "acceptWithExecpolicyAmendment": {
-                    "execpolicy_amendment": amendment,
-                }
-            }
-        }
+        assert second.json() == {"decision": "accept"}
         await collector.assert_no_event(0.2)
     finally:
         await collector.stop()
@@ -6857,7 +6882,13 @@ async def test_codex_argv_grant_key_keeps_boundaries(
         first = await client.post(url, json=granted)
         assert first.json() == {"decision": "decline"}
         event = await _next_elicitation(collector)
-        accept = await _post_approval(client, session_id, event["elicitation_id"], "accept")
+        accept = await _post_approval(
+            client,
+            session_id,
+            event["elicitation_id"],
+            "accept",
+            content=_displayed_command_fingerprint(event),
+        )
         assert accept.status_code == 202, accept.text
         await _wait_until(lambda: any("granted" in text for _, text in delivered.calls))
         await _drain_until_quiet(collector)

@@ -72,11 +72,12 @@ async def test_session_prompt_override_is_per_session_and_refreshed_on_reinit(mo
 
     async def record_spec(current, _harness):
         observed.append(current.instructions)
+        return current
 
     async def resolve(_agent_id, _session_id):
         return spec
 
-    monkeypatch.setattr("omnigent.runner.app._evaluate_agent_start_gate", record_spec)
+    monkeypatch.setattr("omnigent.runner.app._apply_agent_start_gate", record_spec)
     app = create_runner_app(
         process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),
         spec_resolver=resolve,
@@ -744,7 +745,6 @@ def _launch_ctx(**overrides: Any) -> NativeLaunchContext:
                 "agent_spec",
                 "server_client",
                 "session_init",
-                "startup_required",
                 "ensure_comment_relay",
                 "global_instructions",
                 "fallback_permission_args",
@@ -861,22 +861,17 @@ async def test_launch_native_terminal_creates_when_absent(
         called["session_id"] = ctx.session_id
         return object()
 
-    async def settle():
-        assert called["session_id"] == "conv_create"
-        called["settled"] = True
-
     monkeypatch.setattr("omnigent.runner.native._launch_pi", _fake_launch_pi)
     locks: dict[str, Any] = {}
     result = await _launch_native_terminal(
         "pi-native",
-        _launch_ctx(session_id="conv_create", settle_empty=settle),
+        _launch_ctx(session_id="conv_create"),
         ensure_locks=locks,
     )
 
     assert result is True
     assert called["session_id"] == "conv_create"
     assert "conv_create" in locks
-    assert called["settled"] is True
 
 
 @pytest.mark.asyncio

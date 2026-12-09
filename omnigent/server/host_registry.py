@@ -25,7 +25,7 @@ import secrets
 import threading
 import time
 from _thread import LockType
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -47,6 +47,7 @@ from omnigent.harness_availability import HarnessAvailability
 from omnigent.host.frames import (
     CAP_CODEX_SIDE_CHAT,
     CAP_KEEP_WARM,
+    HarnessAdmission,
     HostAgentSettingsResultFrame,
     HostContextInventoryV2ResultFrame,
     HostHelloFrame,
@@ -64,7 +65,6 @@ from omnigent.host.frames import (
 from omnigent.host.harness_startup import HarnessStartup
 from omnigent.runner.transports.ws_tunnel.diagnostics import OutboundFrame, TunnelDiagnostics
 from omnigent.server.feature_flags import FeatureFlags, McpDisabledServersGate, active_harnesses
-from omnigent.startup_protocol import StartupAttemptRef
 
 _logger = logging.getLogger(__name__)
 
@@ -569,6 +569,8 @@ class HostConnection:
     connected_at: float
     last_frame_at: float
     last_frame_monotonic: float = field(default_factory=time.monotonic, kw_only=True)
+    # (monotonic receive time, canonical harness id → launcher admission).
+    harness_admission: tuple[float, dict[str, HarnessAdmission]] | None = None
     diagnostics: TunnelDiagnostics = field(default_factory=TunnelDiagnostics)
     retirement_reason: str | None = None
     sender_end_reason: str | None = None
@@ -732,9 +734,6 @@ class HostRegistry:
         # Keyed by (workspace_id, host_id) to mirror the hosts-table PK:
         # one stable host_id can be live in more than one workspace.
         self._hosts: dict[tuple[int, str], HostConnection] = {}
-        self._startup_registrations: WeakValueDictionary[tuple[int, str], LockType] = (
-            WeakValueDictionary()
-        )
         self._startup_launches: WeakValueDictionary[tuple[int, str], LockType] = (
             WeakValueDictionary()
         )
@@ -750,9 +749,6 @@ class HostRegistry:
         self.launch_authorizer: (
             Callable[[str, str, str | None, str | None, bool, str | None], None] | None
         ) = None
-        self.startup_admitter: (
-            Callable[[HostConnection, str], Awaitable[StartupAttemptRef | None]] | None
-        ) = None
         self.connection_observer: Callable[[HostConnection, bool], None] | None = None
 
     def _note_connection(self, conn: HostConnection, connected: bool) -> None:
@@ -761,23 +757,6 @@ class HostRegistry:
                 self.connection_observer(conn, connected)
             except Exception:
                 _logger.exception("Could not archive host connection change")
-
-    @asynccontextmanager
-    async def startup_registration(self, host_id: str) -> AsyncIterator[None]:
-        """Publish the durable generation and local connection in the same order."""
-        key = (current_workspace_id(), _canonical_host_id(host_id))
-        with self._lock:
-            lock = self._startup_registrations.get(key)
-            if lock is None:
-                lock = threading.Lock()
-                self._startup_registrations[key] = lock
-        # Routes may use different event loops. A cancelled waiter never owns the lock.
-        while not lock.acquire(blocking=False):
-            await asyncio.sleep(0.01)
-        try:
-            yield
-        finally:
-            lock.release()
 
     @asynccontextmanager
     async def startup_launch(self, session_id: str, *, wait: bool = True) -> AsyncIterator[bool]:
@@ -1182,24 +1161,6 @@ class HostRegistry:
         return list(reported) if reported is not None else None
 
     async def admit_launch(
-        self,
-        conn: HostConnection,
-        session_id: str,
-        *,
-        allow_unbound: bool = False,
-        transfer_from_host_id: str | None = None,
-    ) -> StartupAttemptRef | None:
-        await self.authorize_launch(
-            conn,
-            session_id,
-            allow_unbound=allow_unbound,
-            transfer_from_host_id=transfer_from_host_id,
-        )
-        if self.startup_admitter is not None:
-            return await self.startup_admitter(conn, session_id)
-        return None
-
-    async def authorize_launch(
         self,
         conn: HostConnection,
         session_id: str,

@@ -1650,7 +1650,7 @@ async def test_busy_permission_switch_restores_ready_revision(
     response = await client.patch(
         f"/v1/sessions/{session_id}",
         headers={"X-Omnigent-Permission-Tiers": "1"},
-        json={"permission_mode": "ask", "expected_permission_tier_revision": 1},
+        json={"permission_mode": "plan", "expected_permission_tier_revision": 1},
     )
     assert response.status_code == 409, response.text
     conversation = store.get_conversation(session_id)

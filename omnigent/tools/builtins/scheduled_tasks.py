@@ -671,7 +671,9 @@ class SysReminderSetTool(Tool):
             "scheduled_task_id. Works in top-level sessions you own, on a connected "
             "host or in a managed sandbox, not in sub-agent sessions or side chats, "
             "and wakes the session in whatever permission mode it is in then. For "
-            "a shorter wait inside an active turn, use sys_timer_set (when enabled)."
+            "a shorter wait inside an active turn, use sys_timer_set (when enabled). "
+            "For nudges of 30 minutes or more that should respect windows and caps, "
+            "use sys_schedule."
         )
 
     def get_schema(self) -> dict[str, Any]:

@@ -65,14 +65,18 @@ def conversation(**overrides):
 
 
 @pytest.mark.asyncio
-async def test_session_text_is_last_with_and_without_shared_layers(instructions, monkeypatch):
-    conv = conversation(session_prompt="Only this chat")
+async def test_standing_approval_is_last_with_and_without_shared_layers(instructions, monkeypatch):
+    conv = conversation()
     text = await session_instructions_text(conv, standing_approval_resolver=lambda _: "Pass")
-    assert text == "S\n\nA\n\nH\n\nParent\n\nPass\n\nOnly this chat"
+    assert text == "S\n\nA\n\nH\n\nParent\n\nPass"
     monkeypatch.setattr(
         "omnigent.server.instruction_layers.get_global_instructions_store", lambda: None
     )
-    assert await session_instructions_text(conv) == "Only this chat"
+    assert (
+        await session_instructions_text(conv, standing_approval_resolver=lambda _: "Pass")
+        == "Pass"
+    )
+    assert await session_instructions_text(conv) is None
 
 
 @pytest.mark.asyncio
@@ -564,7 +568,11 @@ async def test_bundle_subagent_harness_selects_its_product(instructions, monkeyp
         executor=ExecutorSpec(type="omnigent", config={"harness": "claude-sdk"}),
         sub_agents=[head],
     )
-    cache = SimpleNamespace(load=lambda *args, **kwargs: SimpleNamespace(spec=spec))
+    # The harness resolver reads metadata through ``load_spec``.
+    cache = SimpleNamespace(
+        load=lambda *args, **kwargs: SimpleNamespace(spec=spec),
+        load_spec=lambda *args, **kwargs: spec,
+    )
     agents = SimpleNamespace(
         get=lambda agent_id: SimpleNamespace(
             id=agent_id, bundle_location="bundle", operator_authored=False

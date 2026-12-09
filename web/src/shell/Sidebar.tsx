@@ -1,6 +1,7 @@
 import { AgentBadge } from "@/components/AgentBadge";
 import { t as usageText } from "@/pages/usageBoard/usageText";
 import { WorktreeStatusMark } from "@/components/WorktreeStatusMark";
+import { WORKTREE_LIST_POLL_MS } from "@/hooks/useWorktreeStatus";
 import { copyText } from "@/lib/clipboard";
 import { AGENT_TEMPLATE_LABEL } from "@/lib/customAgentsApi";
 import {
@@ -255,6 +256,7 @@ import {
   isFeatureEnabled,
   isSingleUserMode,
   taskBoardAvailable,
+  taskBoardNativeAttentionAvailable,
   usageBoardAvailable,
   SHARING_OFF_REASON,
 } from "@/lib/capabilities";
@@ -322,6 +324,7 @@ import { useActiveRootSessionId } from "@/hooks/useSession";
 import { ProjectIconGlyph } from "@/lib/tablerIcon";
 import { useSessionNavigationPreferences } from "@/hooks/useSessionNavigationPreferences";
 import { t as taskBoardText } from "@/pages/taskBoard/taskBoardText";
+import { TaskBoardNavBadge } from "@/pages/taskBoard/TaskAttentionGlyphs";
 import { useNewSessionTarget } from "@/hooks/useNewSessionTarget";
 import {
   newSessionRoute,
@@ -2131,6 +2134,11 @@ function SidebarImpl({
                   onClick={onNavClick}
                   componentId="sidebar.task_board"
                   testId="task-board-nav"
+                  trailing={
+                    taskBoardNativeAttentionAvailable(serverInfo) ? (
+                      <TaskBoardNavBadge isTaskBoardPage={isTaskBoardPage} />
+                    ) : undefined
+                  }
                 />
               )}
               {usageBoardOn && (
@@ -9120,7 +9128,9 @@ const DOUBLE_CLICK_PAIR_WINDOW_MS = 750;
 
 function SidebarWorktreeStatusMark({ sessionId }: { sessionId: string }) {
   const enabled = useContext(SidebarWorktreeStatusEnabledContext);
-  return <WorktreeStatusMark sessionId={sessionId} enabled={enabled} />;
+  return (
+    <WorktreeStatusMark sessionId={sessionId} enabled={enabled} pollMs={WORKTREE_LIST_POLL_MS} />
+  );
 }
 
 function ConversationRowImpl({

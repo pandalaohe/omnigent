@@ -14,6 +14,8 @@ import {
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { AgentBadgeEditor } from "@/components/AgentBadgeEditor";
+import { AgentNameTag } from "@/components/AgentNameTag";
+import { ComposerAgentIcon } from "@/shell/NewChatDialog";
 import {
   AgentDetailPin,
   AgentTeamActions,
@@ -55,7 +57,7 @@ import { SettingsItem } from "./search/SettingsItem";
 import { settingsControlProps } from "./search/settingsControl";
 import { SettingsOwner, settingsOverlayProps } from "./search/settingsOwnership";
 import { BackButton } from "./HarnessCatalog";
-import { InstalledAgentPreferences } from "./AgentDetailPreferences";
+import { AgentPickerVisibility, InstalledAgentPreferences } from "./AgentDetailPreferences";
 import { ApiError } from "@/lib/sessionsApi";
 
 export function SettingsCustomAgentsSection() {
@@ -314,7 +316,7 @@ function AgentDetail({
   const canEdit = owned === true && editable;
   const badgeAction = (
     <Button
-      variant="ghost"
+      variant="outline"
       size="sm"
       aria-label={`Edit badge for ${agent.name}`}
       onClick={() => setBadgeEditing(true)}
@@ -322,16 +324,42 @@ function AgentDetail({
       Edit badge
     </Button>
   );
-  const preferences = (
-    <section className="my-6 space-y-3" aria-label={interfaceText("agentDetailThis")}>
-      <h2 className="text-ui font-medium">{interfaceText("agentDetailThis")}</h2>
-      <div className="flex flex-wrap items-center gap-2 text-sm">
-        <span>Badge</span>
+  const headerActions = (
+    <div className="flex min-w-0 flex-wrap items-center gap-x-5 gap-y-2 text-ui">
+      <div className="inline-flex min-w-0 flex-wrap items-center gap-2">
+        <span className="text-muted-foreground">Badge</span>
         {badgeAction}
         <AgentDetailPin id={agent.id} name={agent.name} />
         {team && <AgentTeamActions agent={team} />}
       </div>
-      <InstalledAgentPreferences agentId={agent.id} name={agent.name} harness={agent.harness} />
+      <AgentPickerVisibility id={agent.id} name={agent.name} inline />
+    </div>
+  );
+  const preferences = (
+    <div className="space-y-4">
+      <InstalledAgentPreferences
+        agentId={agent.id}
+        name={agent.name}
+        harness={agent.harness}
+        omitPickerVisibility
+      />
+    </div>
+  );
+  const skillsSection = (
+    <section className="space-y-2.5">
+      <h2 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">Skills</h2>
+      {agent.skills?.length ? (
+        <ul className="space-y-2">
+          {agent.skills.map((skill) => (
+            <li key={skill.name} className="rounded-xl border border-border p-3">
+              <p className="text-ui font-medium">{skill.name}</p>
+              <p className="text-xs text-muted-foreground">{skill.description}</p>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="text-ui text-muted-foreground">No skills listed.</p>
+      )}
     </section>
   );
   async function onRemove() {
@@ -349,25 +377,26 @@ function AgentDetail({
         <CustomAgentConfigForm
           id={agent.id}
           name={agent.name}
+          harness={agent.harness}
+          headerActions={headerActions}
           preferences={preferences}
+          skillsSection={skillsSection}
           returnLabel={returnLabel}
           onBack={() => navigate(returnTo)}
           onDelete={confirmDelete}
         />
       ) : (
-        <>
-          <SettingsOwner entry={CUSTOM_AGENT_DETAIL_ENTRY} part="back">
-            <BackButton
-              label={returnLabel}
-              to={returnTo}
-              componentId="settings.custom_agents.back"
-            />
-          </SettingsOwner>
-          <div className="flex items-start justify-between gap-4">
-            <h1 className="settings-page-title min-w-0 break-words text-2xl font-medium">
-              {agent.name}
-            </h1>
-            <div className="flex shrink-0 items-center gap-2">
+        <div className="space-y-4">
+          <header className="space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <SettingsOwner entry={CUSTOM_AGENT_DETAIL_ENTRY} part="back">
+                <BackButton
+                  label={returnLabel}
+                  to={returnTo}
+                  componentId="settings.custom_agents.back"
+                  className="mb-0"
+                />
+              </SettingsOwner>
               {owned === true && (
                 <Button
                   variant="ghost"
@@ -379,61 +408,54 @@ function AgentDetail({
                 </Button>
               )}
             </div>
-          </div>
-          {agent.description && (
-            <p className="mt-3 text-sm text-muted-foreground">{agent.description}</p>
-          )}
-        </>
+            <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
+              <div className="flex min-w-0 items-center gap-3">
+                <div className="flex size-10 shrink-0 items-center justify-center rounded-lg border border-border [&_img]:size-5 [&_svg]:size-5">
+                  <ComposerAgentIcon agent={{ name: agent.name, harness: agent.harness }} />
+                </div>
+                <div className="min-w-0">
+                  <h1 className="settings-page-title min-w-0 break-words text-xl font-medium leading-tight">
+                    <AgentNameTag agentId={agent.id} name={agent.name} harness={agent.harness} />
+                  </h1>
+                  {agent.description && (
+                    <p className="mt-1 text-sm text-muted-foreground">{agent.description}</p>
+                  )}
+                </div>
+              </div>
+              {headerActions}
+            </div>
+          </header>
+          {preferences}
+          <section className="space-y-2.5">
+            <h2 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+              MCP servers
+            </h2>
+            {agent.mcp_servers?.length ? (
+              <ul className="space-y-2">
+                {agent.mcp_servers.map((server) => (
+                  <li key={server.name} className="rounded-xl border border-border p-3">
+                    <p className="text-ui font-medium">{server.name}</p>
+                    <p className="text-xs text-muted-foreground">
+                      {server.transport}
+                      {server.description ? ` · ${server.description}` : ""}
+                    </p>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="text-ui text-muted-foreground">No MCP servers listed.</p>
+            )}
+          </section>
+          {skillsSection}
+          <p className="text-xs text-muted-foreground">
+            {owned === true
+              ? "Update the server to enable configuration editing."
+              : owned === false
+                ? "Server-provided agents are read-only."
+                : "Update the server to enable agent deletion. Ownership information is unavailable."}
+          </p>
+        </div>
       )}
-      {!canEdit && preferences}
-      {!canEdit && (
-        <section className="mb-6">
-          <h2 className="mb-3 text-xs font-medium uppercase tracking-wide text-muted-foreground">
-            MCP servers
-          </h2>
-          {agent.mcp_servers?.length ? (
-            <ul className="space-y-2">
-              {agent.mcp_servers.map((server) => (
-                <li key={server.name} className="rounded-xl border border-border p-3">
-                  <p className="text-ui font-medium">{server.name}</p>
-                  <p className="text-xs text-muted-foreground">
-                    {server.transport}
-                    {server.description ? ` · ${server.description}` : ""}
-                  </p>
-                </li>
-              ))}
-            </ul>
-          ) : (
-            <p className="text-ui text-muted-foreground">No MCP servers listed.</p>
-          )}
-        </section>
-      )}
-      <section className="mb-6">
-        <h2 className="mb-3 text-xs font-medium uppercase tracking-wide text-muted-foreground">
-          Skills
-        </h2>
-        {agent.skills?.length ? (
-          <ul className="space-y-2">
-            {agent.skills.map((skill) => (
-              <li key={skill.name} className="rounded-xl border border-border p-3">
-                <p className="text-ui font-medium">{skill.name}</p>
-                <p className="text-xs text-muted-foreground">{skill.description}</p>
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <p className="text-ui text-muted-foreground">No skills listed.</p>
-        )}
-      </section>
-      <p className="text-xs text-muted-foreground">
-        {owned === true
-          ? editable
-            ? "Changes apply to sessions on their next turn."
-            : "Update the server to enable configuration editing."
-          : owned === false
-            ? "Server-provided agents are read-only."
-            : "Update the server to enable agent deletion. Ownership information is unavailable."}
-      </p>
       {badgeEditing && (
         <AgentSettingsEditor
           agent={{ id: agent.id, name: agent.name, harness: agent.harness }}

@@ -110,7 +110,6 @@ function renderTranscript(overrides: Partial<TranscriptProps> = {}) {
   const scrollerEl = document.createElement("div");
   document.body.appendChild(scrollerEl);
   const props: TranscriptProps = {
-    hostId: null,
     setConversationEl: () => {},
     containerEl: null,
     scroller: {
@@ -527,7 +526,6 @@ describe("Transcript Find integration", () => {
       sessionStatus: "idle",
       status: "idle",
       todos: [],
-      startup: null,
       hasMoreHistory: false,
       loadingMoreHistory: false,
     });

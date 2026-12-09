@@ -105,7 +105,11 @@ function focusableCandidates(row: HTMLElement, entry: SettingsEntry, part?: stri
   if (part === undefined) {
     const named = entry.focus === undefined ? null : partControl(row, entry, entry.focus);
     const first = named ?? ownedControls(row)[0] ?? null;
-    return first ? [first] : [];
+    if (first) return [first];
+    // Shortcut rows without a catalog-owned control can receive focus as a whole.
+    return entry.shortcutId && row.hasAttribute("tabindex") && !row.closest(HIDDEN_FROM_FOCUS)
+      ? [row]
+      : [];
   }
   const main = partControl(row, entry, "");
   if (part === "") return main ? [main] : [];
@@ -154,10 +158,10 @@ function choiceTab(row: HTMLElement, entry: SettingsEntry, choice: TabChoice): H
   const list = partControl(row, entry, choice.part);
   if (list?.getAttribute("role") !== "tablist") return null;
   const tab = selectedTab(list);
-  // Named exactly as the audit names it, so a tab it accepts is one reveal finds.
-  return tab && settingsChoiceNamed(entry, choice.part, choice.name, computeAccessibleName(tab))
-    ? tab
-    : null;
+  // Named by its canonical catalog choice when localized, else by its accessible name.
+  const choiceName =
+    tab?.getAttribute("data-settings-choice") ?? (tab ? computeAccessibleName(tab) : "");
+  return tab && settingsChoiceNamed(entry, choice.part, choice.name, choiceName) ? tab : null;
 }
 
 /** A tab list's selected tab, when it's this list's own, in its row, and can take focus. */

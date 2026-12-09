@@ -299,6 +299,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _model_options_stale,
     _native_ask_gate_locks,
     _pending_policy_ask_writes,
+    _PendingPolicyAskWrites,
     _pushed_model_options_cache,
     _read_explicit_unread,
     _read_last_seen,
@@ -363,7 +364,6 @@ from omnigent.server.schemas import (
     SessionResourcePaginatedList,
     SessionSandboxStatusEvent,
     SessionSpeedTierEvent,
-    SessionStartupEvent,
     SessionStatusEvent,
     SessionSupersededEvent,
     SessionTerminalPendingEvent,
@@ -5414,11 +5414,11 @@ def _parse_external_conversation_item(
             code=ErrorCode.INVALID_INPUT,
         )
     if item_type == "message":
-        # Admission receipts, the handover route and pending notices own these markers.
+        # The handover route and pending notices own these markers.
         item_data = {
             key: value
             for key, value in item_data.items()
-            if key not in {"auto_retry", "is_handover_note", "runtime_notice"}
+            if key not in {"is_handover_note", "runtime_notice"}
         }
     response_id = body.data.get("response_id")
     if response_id is None:
@@ -8929,7 +8929,7 @@ async def _launch_runner_on_host_locked(
     retained = await asyncio.to_thread(
         retained_runner_ids, conversation_store, host_conn.host_id, conv.id
     )
-    startup = await host_registry.admit_launch(host_conn, conv.id)
+    await host_registry.admit_launch(host_conn, conv.id)
     if caller == "card_answer":
         fresh = await asyncio.to_thread(conversation_store.get_conversation, conv.id)
         if fresh is None or not _can_wake_for_card_answer(fresh):
@@ -9069,8 +9069,6 @@ async def _launch_runner_on_host_locked(
                 scheduled_run=current_scheduled_run(),
                 workspace=conv.workspace,
                 session_id=conv.id,
-                startup=startup,
-                startup_required=startup is not None,
                 # Canonical harness (see _resolve_harness) so the host runs the
                 # same configuration check it does at create-time launch. None
                 # (agent not resolvable) skips the host-side check — fail open.
@@ -12524,49 +12522,13 @@ async def _apply_pending_policy_ask_writes(
     """
     elicitation_id = data.get("elicitation_id", "")
     pending = _pending_policy_ask_writes.get(elicitation_id)
-    if pending is None:
+    if pending is None or pending.mcp_approval is not None:
         return
-    identity = pending.mcp_call_identity
-    if (
-        data.get("action") == "accept"
-        and not pending.standing_approval_approval_recorded
-        and identity is not None
-        and identity[0] == session_id
-        and identity[1].removeprefix("mcp__omnigent__")
-        in {"sys_standing_approval", "sys_standing_pass"}
-        and pending.reviewed_arguments is not None
-        and pending.transformed_arguments in (None, pending.reviewed_arguments)
-    ):
-        from omnigent.server.standing_approval import remember_grant_approval
-
-        remember_grant_approval(session_id, pending.reviewed_arguments, elicitation_id)
-        from dataclasses import replace
-
-        _pending_policy_ask_writes[elicitation_id] = replace(
-            pending, standing_approval_approval_recorded=True
-        )
-    if pending.from_mcp:
-        # MCP entries: the retry path (POST /mcp with requestState)
-        # pops and applies the writes itself. Applying here too would
-        # double-apply non-idempotent ops (e.g. INCREMENT state
-        # updates for cost-budget counters). Leave the entry for the
-        # retry path (it owns cleanup), dropping it only on decline.
-        if data.get("action") != "accept":
-            # Declined — remove the stashed writes (POLICIES.md §7.2:
-            # a denied ASK leaves no trace).
-            _pending_policy_ask_writes.pop(elicitation_id, None)
-        return
-    # Non-MCP relay path: claim the entry atomically (no await between
-    # the get above and this pop, so duplicate verdicts — a client
-    # transport retry racing its original POST, or a second client —
-    # can never both apply the same non-idempotent writes).
-    pending = _pending_policy_ask_writes.pop(elicitation_id, None)
-    if pending is None:
-        # A concurrent duplicate verdict already claimed the writes.
-        return
+    if data.get("action") == "accept":
+        _remember_policy_ask_grant(session_id, elicitation_id, pending)
+    # Non-MCP relay path: claim the entry atomically before applying writes.
+    pending = _pending_policy_ask_writes.pop(elicitation_id)
     if data.get("action") != "accept":
-        # Declined — the claim already removed the stashed writes
-        # (POLICIES.md §7.2: a denied ASK leaves no trace).
         return
     # Resolve the agent spec + build the engine off the event loop: the
     # lookup, cold-cache bundle fetch, and engine construction are all
@@ -12592,6 +12554,23 @@ async def _apply_pending_policy_ask_writes(
             await asyncio.to_thread(
                 engine.apply_state_updates, pending.state_updates, approved=True
             )
+
+
+def _remember_policy_ask_grant(
+    session_id: str, elicitation_id: str, pending: _PendingPolicyAskWrites
+) -> None:
+    identity = pending.mcp_call_identity
+    if (
+        identity is not None
+        and identity[0] == session_id
+        and identity[1].removeprefix("mcp__omnigent__")
+        in {"sys_standing_approval", "sys_standing_pass"}
+        and pending.reviewed_arguments is not None
+        and pending.transformed_arguments in (None, pending.reviewed_arguments)
+    ):
+        from omnigent.server.standing_approval import remember_grant_approval
+
+        remember_grant_approval(session_id, pending.reviewed_arguments, elicitation_id)
 
 
 def _build_actor(user_id: str | None) -> dict[str, str] | None:
@@ -13035,7 +13014,6 @@ async def _stream_live_events(
     viewer_user_id: str | None = None,
     viewer_idle: bool = False,
     presence_root_id: str | None = None,
-    startup_can_cancel: bool = False,
 ) -> AsyncIterator[str]:
     """
     Yield SSE-formatted events from the conversation's live stream.
@@ -13141,17 +13119,6 @@ async def _stream_live_events(
                         f"session stream event missing string ``type`` field: {event!r}",
                     )
                 validated = _SERVER_STREAM_EVENT_ADAPTER.validate_python(event)
-                if isinstance(validated, SessionStartupEvent) and validated.startup is not None:
-                    validated = validated.model_copy(
-                        update={
-                            "startup": validated.startup.model_copy(
-                                update={
-                                    "can_cancel": startup_can_cancel
-                                    and validated.startup.can_cancel
-                                }
-                            )
-                        }
-                    )
                 if event_type == "session.child_session.updated":
                     try:
                         await require_session_scope(request, event["child_session_id"], "read")
@@ -14745,17 +14712,12 @@ def _reject_server_reserved_label_seed(
             "permission observation labels are server-internal and cannot be set by clients",
             code=ErrorCode.INVALID_INPUT,
         )
-    from omnigent.server.startup_registration import (
-        STARTUP_CREATE_PREPARATION_LABEL_KEY,
-        STARTUP_REGISTRATION_LABEL_KEY,
-    )
-
     reserved_startup_key = next(
         (
             key
             for key in (
-                STARTUP_REGISTRATION_LABEL_KEY,
-                STARTUP_CREATE_PREPARATION_LABEL_KEY,
+                "omnigent.startup.registration",
+                "omnigent.startup.create_preparation",
                 "omnigent.startup.host_load",
                 "omnigent.startup.session_choice",
             )
@@ -15602,7 +15564,6 @@ def _persist_stored_session_bundle(
             worktree=worktree,
             git_branch=git_branch,
             terminal_launch_args=metadata.terminal_launch_args,
-            session_prompt=metadata.session_prompt,
             parent_conversation_id=metadata.parent_session_id,
             runner_id=runner_id,
             project_id=metadata.project_id,
@@ -15696,7 +15657,6 @@ def _persist_session_for_uploaded_agent(
             worktree=worktree,
             git_branch=git_branch,
             terminal_launch_args=metadata.terminal_launch_args,
-            session_prompt=metadata.session_prompt,
             project_id=metadata.project_id,
             inference_snapshot=inference_snapshot,
             **project_owner_kwargs,
@@ -16683,6 +16643,8 @@ def _mcp_input_required_response(
     message: str,
     request_state: str,
     session_id: str | None = None,
+    *,
+    ask_timeout_s: float | None = None,
 ) -> Response:
     """
     Return an MCP ``InputRequiredResult`` asking the runner to collect
@@ -16702,11 +16664,11 @@ def _mcp_input_required_response(
     :param message: Human-readable prompt shown to the user,
         e.g. ``"Allow tool sys_os_shell?"``.
     :param request_state: Opaque state blob the client echoes on retry.
-        Contains the ``elicitation_id`` and ``session_id`` so the server
-        can verify authenticity on retry without server-side storage.
+        Contains the elicitation and session ids for the server's lookup.
     :param session_id: Session/conversation id for constructing the
         approval page URL, e.g. ``"conv_abc123"``. ``None`` omits the
         URL (form mode).
+    :param ask_timeout_s: Advertises verdict recovery for server-owned policy cards.
     :returns: A :class:`Response` carrying the JSON-RPC 2.0
         ``InputRequiredResult`` envelope.
     """
@@ -16738,6 +16700,11 @@ def _mcp_input_required_response(
                     }
                 },
                 "requestState": request_state,
+                **(
+                    {"_meta": {"omnigent/policyApprovalTimeout": ask_timeout_s}}
+                    if ask_timeout_s is not None
+                    else {}
+                ),
             },
         }
     )

@@ -91,6 +91,7 @@ def resolve_agent_origin(
     auth_provider: AuthProvider | None,
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None,
+    private: bool = False,
 ) -> AgentOrigin:
     """Verify the session and runner an agent's request claims to come from.
 
@@ -114,6 +115,7 @@ def resolve_agent_origin(
     :param auth_provider: The server's auth provider; ``None`` when auth is off.
     :param conversation_store: Store the sessions are loaded from.
     :param permission_store: Store used to confirm the caller owns them.
+    :param private: Reject a named source with inherited edit sharing in authenticated mode.
     :returns: The verified origin. Without runner headers, it isn't an agent's and
         nothing is read.
     """
@@ -121,7 +123,9 @@ def resolve_agent_origin(
         return AgentOrigin(is_agent=False)
     auth_off = auth_provider is None or owner == RESERVED_USER_LOCAL
 
-    def owned(session_id: str, *, allow_inactive: bool = False) -> Conversation | None:
+    def owned(
+        session_id: str, *, allow_inactive: bool = False, private: bool = False
+    ) -> Conversation | None:
         if owner is None or permission_store is None:
             return None
         try:
@@ -132,6 +136,7 @@ def resolve_agent_origin(
                 permission_store,
                 allow_inactive=allow_inactive,
                 label_keys=(),
+                private=private,
             )
         except OmnigentError:
             return None
@@ -167,7 +172,7 @@ def resolve_agent_origin(
     source = (
         conversation_store.get_conversation(normalize_uuid(source_id) or source_id, label_keys=())
         if auth_off
-        else owned(source_id)
+        else owned(source_id, private=private)
     )
     if source is None:
         missing = "a source session" if auth_off else "an owned source session"
@@ -270,6 +275,7 @@ def require_agent_origin(
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None,
     required: bool = False,
+    private: bool = False,
 ) -> str | None:
     """Bind a runner-marked request to the owner's source session and runner.
 
@@ -282,6 +288,7 @@ def require_agent_origin(
     :param required: Reject requests without a verified source session,
         including on servers without auth. Otherwise UI/API callers and older
         runners, which never send the header, skip verification.
+    :param private: Reject sources with inherited edit sharing in authenticated mode.
     :returns: The source session's canonical id, or ``None`` when verification
         was skipped.
     :raises OmnigentError: 403 when verification fails.
@@ -298,6 +305,7 @@ def require_agent_origin(
         auth_provider=auth_provider,
         conversation_store=conversation_store,
         permission_store=permission_store,
+        private=private,
     )
     if origin.missing is not None:
         raise OmnigentError(f"{action} require {origin.missing}", code=ErrorCode.FORBIDDEN)

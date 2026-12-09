@@ -95,7 +95,7 @@ def require_owned_session(
             current = get(current.parent_conversation_id)
             continue
         grant = permissions.get(user_id, current.id)
-        if grant is None or grant.level != LEVEL_OWNER:
+        if grant is None or grant.user_id != user_id or grant.level != LEVEL_OWNER:
             break
         if private:
             # Child access comes from the root. Read-only viewers, including the

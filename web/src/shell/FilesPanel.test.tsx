@@ -2382,3 +2382,35 @@ describe("FilesPanel typed location path", () => {
     expect(screen.queryByRole("button", { name: "Browse folders" })).toBeNull();
   });
 });
+
+describe("FilesPanel activeFilePath highlighting", () => {
+  it.each([
+    ["workspace-relative", "src/App.tsx", "conv_active_rel"],
+    ["host-absolute", "/opt/work/omnigent/fork/demo/src/App.tsx", "conv_active_abs"],
+  ])(
+    "highlights the active %s file at workspace root and inside a subfolder",
+    (_label, openPath, conversationId) => {
+      const root = "/opt/work/omnigent/fork/demo";
+      useAllFilesMock.mockImplementation((_id, _opts, location) =>
+        location === "src"
+          ? allFilesResult([file("App.tsx"), file("other.ts")])
+          : allFilesResult([dir("src"), file("src/App.tsx"), file("README.md")]),
+      );
+      useChangedFilesMock.mockReturnValue(changedFilesResult([]));
+      useDirectoryMock.mockReturnValue(directoryResult());
+      useEnvironmentMock.mockReturnValue(environmentResult(root));
+      useSearchMock.mockReturnValue(searchResult([]));
+
+      render(panelAt(conversationId, { activeFilePath: openPath }));
+      fireEvent.click(screen.getByRole("button", { name: "src/" }));
+      const appRowAtRoot = screen.getByRole("button", { name: "App.tsx" });
+      expect(appRowAtRoot).toHaveAttribute("aria-current", "page");
+      expect(appRowAtRoot.closest("[data-active]")).toHaveAttribute("data-active", "true");
+
+      act(() => revealFolderInFilesPanel(conversationId, `${root}/src`));
+      const appRowInSubfolder = screen.getByRole("button", { name: "App.tsx" });
+      expect(appRowInSubfolder).toHaveAttribute("aria-current", "page");
+      expect(screen.getByRole("button", { name: "other.ts" })).not.toHaveAttribute("aria-current");
+    },
+  );
+});

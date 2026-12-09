@@ -1,8 +1,8 @@
 """Tests for the project-collaboration config routes.
 
 The collaboration router is mounted when ``create_app`` receives the
-project store plus both config stores; the former ``project_assignments``
-flag is a deprecated no-op and gates nothing. Binding PUT/verify validate
+project store plus both config stores; the retired ``project_assignments``
+flag is ignored and gates nothing. Binding PUT/verify validate
 the path live on the host over the tunnel, so those tests connect a fake
 host that answers ``host.stat`` frames (the ``test_hosts_worktrees.py``
 pattern) against the full app.

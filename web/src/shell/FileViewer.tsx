@@ -499,6 +499,8 @@ interface FileViewerProps {
   }) => void;
   /** Reports content-derived preferred panel width for fitted renderers (PDF, image, HTML). */
   onContentFitWidth?: (width: number | null) => void;
+  /** Extra undocked width (e.g. a docked file tree) added to HTML fit overflow checks. */
+  contentFitBaselineOffsetPx?: number;
   /**
    * Sort order for the prev/next navigation. Must match the order the
    * Changes list (`FilesPanel` → `FlatFileList`) is sorted by, or the
@@ -573,6 +575,7 @@ function FileViewerBody({
   onUnsafeToUnmountChange,
   onFilePresentationChange,
   onContentFitWidth,
+  contentFitBaselineOffsetPx = 0,
   sort = DEFAULT_FILES_PANEL_PREFERENCES.sort,
 }: FileViewerProps) {
   // null = single-user mode (no enforcement); undefined = prop not provided (treat as unrestricted).
@@ -843,6 +846,11 @@ function FileViewerBody({
   const updateComment = useUpdateComment(conversationId);
   const deleteComment = useDeleteComment(conversationId);
   const commentsInitializedRef = useRef(false);
+  // A stacked annotation opens the comments list so the user sees the pile.
+  const handleAnnotationStacked = useCallback(() => {
+    commentsInitializedRef.current = true;
+    if (!commentsOpenRef.current) changeCommentsOpen(true);
+  }, [changeCommentsOpen]);
   const linkedCommentAppliedRef = useRef(false);
   // Last (path, viewMode) the mode-change effect saw, so it can tell an explicit
   // mode switch from a mode that only changed because the viewed file did.
@@ -2662,14 +2670,14 @@ function FileViewerBody({
           <div
             ref={toolbarMeasureRef}
             aria-hidden
-            className="pointer-events-none absolute left-[-9999px] top-0 flex flex-nowrap items-center gap-1"
+            className="invisible pointer-events-none absolute left-[-9999px] top-0 flex flex-nowrap items-center gap-1"
           >
             {renderActionButtons(false)}
           </div>
           <span
             ref={toolbarPathMeasureRef}
             aria-hidden
-            className="pointer-events-none absolute left-[-9999px] top-0 font-mono text-sm whitespace-nowrap"
+            className="invisible pointer-events-none absolute left-[-9999px] top-0 font-mono text-sm whitespace-nowrap"
           >
             {path}
           </span>
@@ -2836,7 +2844,9 @@ function FileViewerBody({
                   onFrameChange={setFrame}
                   onAnnotationOrphansChange={setOrphanIds}
                   onAnnotateControlChange={setAnnotateControl}
+                  onAnnotationStacked={handleAnnotationStacked}
                   onContentFitWidth={onContentFitWidth}
+                  contentFitBaselineOffsetPx={contentFitBaselineOffsetPx}
                   previewKey={previewKey}
                   attachToAgent={attachToAgent}
                 />

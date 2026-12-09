@@ -61,6 +61,9 @@ function formatPct(value: number, digits = 1): string {
   return `${value.toFixed(digits)}%`;
 }
 
+// A process at this share of one core is at its single-thread ceiling (as the server's flag).
+const ONE_CORE_LIMIT_PCT = 90;
+
 function formatLoad(load1: number | null): string {
   return load1 === null ? "No reading" : load1.toFixed(1);
 }
@@ -566,9 +569,10 @@ function ServerCard({
               label="CPU"
               value={formatPct(point.cpu / cpuScale)}
               detail={
-                coreLabel === undefined
+                (coreLabel === undefined
                   ? "of one core"
-                  : `${(point.cpu / 100).toFixed(1)} of ${coreLabel}`
+                  : `${(point.cpu / 100).toFixed(1)} of ${coreLabel}`) +
+                (cpuCount !== null && point.cpu >= ONE_CORE_LIMIT_PCT ? " · one core's limit" : "")
               }
               alert={
                 settings !== null ? (
@@ -1288,6 +1292,7 @@ function HostLoad({
       : Number.NaN;
   const showSince =
     Number.isFinite(levelSinceMs) && host.state !== "needs_update" && !readingExpired;
+  const busiest = fresh ? (host.busiest_process ?? null) : null;
   return (
     <div className="mt-3" data-testid={`host-load-${host.host_id}`}>
       <div className="text-xs text-muted-foreground">Load</div>
@@ -1342,6 +1347,20 @@ function HostLoad({
           </span>
         )}
       </div>
+      {busiest !== null && (
+        <p
+          className={cn(
+            "mt-0.5 text-xs tabular-nums",
+            busiest.saturated ? "text-amber-700 dark:text-amber-400" : "text-muted-foreground",
+          )}
+          data-testid="host-load-busiest"
+          data-saturated={busiest.saturated ? "true" : "false"}
+          title="CPU of the busiest Omnigent process, where 100% is one full core. A whole-machine average hides one process at its core's limit."
+        >
+          Busiest process {busiest.name} {formatPct(busiest.cpu_pct, 0)} of one core
+          {busiest.saturated ? " · at its limit" : ""}
+        </p>
+      )}
       {lines !== undefined && (
         <>
           <LoadRuler

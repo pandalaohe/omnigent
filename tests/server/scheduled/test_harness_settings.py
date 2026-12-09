@@ -650,7 +650,8 @@ def test_codex_session_info_requires_the_observed_runner(runner_id: str | None) 
         ("ag-acp", {}, None),
         ("pi", {"omnigent.pi.permission_tier": "auto"}, "auto"),
         ("pi", {"omnigent.pi.permission_tier": "full"}, "full"),
-        ("pi", {"omnigent.pi.permission_tier": "accept-edits"}, "accept-edits"),
+        # Older stored Pi values read as auto (Pi offers plan / auto / full).
+        ("pi", {"omnigent.pi.permission_tier": "accept-edits"}, "auto"),
         (
             "pi",
             {
@@ -671,9 +672,9 @@ def test_codex_session_info_requires_the_observed_runner(runner_id: str | None) 
             },
             "unknown",
         ),
-        ("pi", {}, "ask"),
+        ("pi", {}, "auto"),
         ("pi-native", {"omnigent.pi.permission_tier": "plan"}, "plan"),
-        ("native-pi", {"omnigent.pi.permission_tier": "ask"}, "ask"),
+        ("native-pi", {"omnigent.pi.permission_tier": "ask"}, "auto"),
         ("codex", {"omnigent.codex_sdk.approval_mode": "approve-for-me"}, "approve-for-me"),
         ("codex", {"omnigent.codex_sdk.approval_mode": "ask-for-approval"}, "ask-for-approval"),
         ("codex", {"omnigent.codex_sdk.approval_mode": "full-access"}, "full-access"),

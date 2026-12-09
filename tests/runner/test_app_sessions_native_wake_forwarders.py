@@ -1205,6 +1205,7 @@ async def test_auto_create_codex_terminal_recovers_without_restarting_healthy_se
 ) -> None:
     """A lost TUI preserves a healthy backend; stale backends get one replacement."""
     import omnigent.harnesses.codex_native.app_server as codex_app_mod
+    from omnigent.runner.native import orchestration
 
     session_id = "a3f4361a350851cfb9eb3db2bf2b0380"
     thread_id = "019e96aa-0be2-7343-8d3b-6f914d60936b"
@@ -1216,6 +1217,8 @@ async def test_auto_create_codex_terminal_recovers_without_restarting_healthy_se
     monkeypatch.setenv("RUNNER_SERVER_URL", "http://ap.example")
     monkeypatch.delenv("DATABRICKS_CONFIG_PROFILE", raising=False)
     monkeypatch.setattr("omnigent.runner._entry._make_auth_token_factory", lambda: None)
+
+    patches: list[tuple[str, Any]] = []
 
     class _SnapshotServerClient:
         """Server client returning a persisted resume thread + one item."""
@@ -1265,6 +1268,11 @@ async def test_auto_create_codex_terminal_recovers_without_restarting_healthy_se
                 json={"external_session_id": thread_id},
                 request=httpx.Request("GET", url),
             )
+
+        async def patch(self, url: str, **kwargs: Any) -> httpx.Response:
+            """Accept session label updates emitted by bridge collision recovery."""
+            patches.append((url, kwargs.get("json")))
+            return httpx.Response(200, json={}, request=httpx.Request("PATCH", url))
 
     class _FakeCodexAppServer:
         """Minimal app-server object used by ``codex_terminal_env``."""
@@ -1482,13 +1490,37 @@ async def test_auto_create_codex_terminal_recovers_without_restarting_healthy_se
             assert runs[1].cancelled is False
         recovered_thread_id = rotated_thread_id if rotated else thread_id
         assert len(launched_specs) == 2
-        for spec, launched_thread_id in zip(
-            launched_specs, [thread_id, recovered_thread_id], strict=True
+        bridge_patches = [
+            (url, body)
+            for url, body in patches
+            if isinstance(body, dict)
+            and codex_native_bridge.CODEX_NATIVE_BRIDGE_ID_LABEL_KEY in body.get("labels", {})
+        ]
+        if recovery_state == "rotated_exited":
+            assert app_servers[1].codex_home != original_server.codex_home
+            expected_servers = [original_server, app_servers[1]]
+            assert bridge_patches == [
+                (
+                    f"/v1/sessions/{rotated_session_id}",
+                    {
+                        "labels": {
+                            codex_native_bridge.CODEX_NATIVE_BRIDGE_ID_LABEL_KEY: (
+                                f"{rotated_session_id}-cleared"
+                            )
+                        }
+                    },
+                )
+            ]
+        else:
+            expected_servers = [original_server, original_server]
+            assert bridge_patches == []
+        for spec, launched_thread_id, expected_server in zip(
+            launched_specs, [thread_id, recovered_thread_id], expected_servers, strict=True
         ):
             assert spec.keep_alive_after_exit is True
             assert launched_thread_id in spec.args
             assert "check_for_update_on_startup=false" in spec.args
-            assert spec.env["CODEX_HOME"] == str(original_server.codex_home)
+            assert spec.env["CODEX_HOME"] == str(expected_server.codex_home)
         live_runs = [run for run in runs if not run.cancelled]
         # Exactly one live forwarder mirrors the thread for the session.
         assert len(live_runs) == 1
@@ -1502,6 +1534,7 @@ async def test_auto_create_codex_terminal_recovers_without_restarting_healthy_se
         for registered_session_id in (session_id, rotated_session_id):
             runner_app_mod._AUTO_FORWARDER_TASKS.pop(registered_session_id, None)
             runner_app_mod._AUTO_CODEX_APP_SERVERS.pop(registered_session_id, None)
+            orchestration._AUTO_CODEX_BRIDGE_DIRS.pop(registered_session_id, None)
         await _drain_forwarder_runs(runs)
 
 

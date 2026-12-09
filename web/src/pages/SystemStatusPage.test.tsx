@@ -630,6 +630,20 @@ describe("SystemStatusPage", () => {
     expect(within(serverCard).getByTestId("freshness")).toHaveTextContent("Updated 23 s ago");
   });
 
+  it("marks server CPU at one core's limit without a responsiveness verdict", () => {
+    const view = makeView({ server: true, cpuCount: 32 });
+    if (view.server === null) throw new Error("the server card is expected");
+    // One core busy reads as ~3.6 % of 32 cores; the one-core mark shows it.
+    view.server.last_point.cpu = 115;
+    mocks.status.current = { data: view, isLoading: false, isError: false, error: null };
+    renderPage();
+
+    const serverCard = screen.getByTestId("system-status-server-card");
+    expect(within(serverCard).getByText("1.1 of 32 cores · one core's limit")).toBeInTheDocument();
+    expect(within(serverCard).queryByTestId("system-status-server-verdict")).toBeNull();
+    expect(within(serverCard).queryByText("Event-loop delay")).toBeNull();
+  });
+
   it("labels the host sparkline axis from its first history point", () => {
     vi.useFakeTimers({ now: new Date("2026-09-30T12:00:00Z") });
     const nowMs = Date.now();
@@ -693,6 +707,7 @@ type LoadFields = Partial<
     | "gpu"
     | "user_idle_s"
     | "status_entries"
+    | "busiest_process"
   >
 >;
 
@@ -727,6 +742,27 @@ function renderLoad(fields: LoadFields) {
 }
 
 describe("SystemStatusPage host load", () => {
+  it("flags the busiest process at one core's limit under a low machine average", () => {
+    const row = renderLoad({
+      busiest_process: {
+        pid: 20,
+        name: "node",
+        role: "harness",
+        session_id: "conv_a",
+        cpu_pct: 99,
+        saturated: true,
+      },
+    });
+    const busiest = within(row).getByTestId("host-load-busiest");
+    expect(busiest).toHaveTextContent("Busiest process node 99% of one core · at its limit");
+    expect(busiest).toHaveAttribute("data-saturated", "true");
+  });
+
+  it("omits the busiest process without a fresh snapshot", () => {
+    const row = renderLoad({ busiest_process: null });
+    expect(within(row).queryByTestId("host-load-busiest")).toBeNull();
+  });
+
   it.each([
     ["spare", 0.4, "Spare capacity"],
     ["normal", 2.1, "Normal"],
@@ -1173,7 +1209,7 @@ describe("SystemStatusPage chart and panel entry", () => {
 
     const card = within(screen.getByTestId("system-status-server-card"));
     expect(card.getByText("3.4%")).toBeInTheDocument();
-    expect(card.getByText("1.1 of 32 cores")).toBeInTheDocument();
+    expect(card.getByText("1.1 of 32 cores · one core's limit")).toBeInTheDocument();
     expect(card.getByText("32 cores")).toBeInTheDocument();
     // A stored 110% point is about 4% of the distance from zero to the 85% line.
     const chart = card.getByRole("img", { name: /Server CPU.*Alert line 85%/ });

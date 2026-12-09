@@ -54,6 +54,7 @@ vi.mock("./CodeViewer", () => ({
     onSetActiveSelection,
     onFrameChange,
     onAnnotateControlChange,
+    onAnnotationStacked,
     largeText,
     largeTextLoading,
     largeBinary,
@@ -74,6 +75,7 @@ vi.mock("./CodeViewer", () => ({
     }) => void;
     onFrameChange?: (frame: { path: string; source: string } | null) => void;
     onAnnotateControlChange?: (control: { on: boolean; toggle: () => void } | null) => void;
+    onAnnotationStacked?: () => void;
     largeText?: {
       source: { totalBytes: number; initialText: string };
       onOpenInEditor: () => void;
@@ -139,6 +141,11 @@ vi.mock("./CodeViewer", () => ({
           type="button"
           aria-label="withdraw annotate"
           onClick={() => onAnnotateControlChange?.(null)}
+        />
+        <button
+          type="button"
+          aria-label="stack annotation"
+          onClick={() => onAnnotationStacked?.()}
         />
         {viewMode === "editor" && (
           <textarea aria-label="Draft text" onChange={() => onDirtyChange?.(true)} />
@@ -836,6 +843,16 @@ describe("FileViewer annotate toolbar button", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "withdraw annotate" }));
     expect(screen.queryByRole("button", { name: "Annotate" })).toBeNull();
+  });
+
+  it("opens the comments panel when the preview stacks an annotation", () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    renderViewer({ open: true, path: "page.html" });
+    expect(screen.queryByTestId("comments-panel")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "stack annotation" }));
+    expect(screen.getByTestId("comments-panel")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "stack annotation" }));
+    expect(screen.getByTestId("comments-panel")).toBeInTheDocument();
   });
 });
 

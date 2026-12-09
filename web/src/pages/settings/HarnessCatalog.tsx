@@ -5,6 +5,7 @@ import * as AccordionPrimitive from "radix-ui/accordion";
 import { useMcpServerTools, type McpServerTools } from "@/hooks/useMcpServerTools";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowLeftIcon, ChevronRightIcon, PlugIcon, SparkleIcon } from "lucide-react";
+import { agentDetailInnerCatalogTab } from "./agentDetailTabs";
 import { Link, useLocation, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { mcpServerDisplayName } from "@/lib/mcpServerName";
@@ -78,16 +79,18 @@ export function BackButton({
   to,
   onClick,
   componentId = "settings.harnesses.back",
+  className: extraClassName,
 }: {
   label: string;
   to?: string;
   onClick?: () => void;
   componentId?: string;
+  className?: string;
 }) {
   // Inside a Settings owner, named and found as its part, around its label where the part is
   // named by a template; elsewhere, by its visible label.
   const owned = useSettingsOwnership();
-  const className = "mb-4 -ml-2.5 font-normal";
+  const className = cn("mb-4 -ml-2.5 font-normal", extraClassName);
   // A link renders as the button when it goes somewhere; otherwise the button acts itself.
   return to !== undefined ? (
     <Button asChild variant="ghost" size="sm" className={className} onClick={onClick}>
@@ -115,31 +118,33 @@ export function BackButton({
 }
 
 /**
- * MCP servers / Skills / Plugins tabs of a harness, listed from the host, plus a
- * Settings tab showing `settings`. Opening a plugin replaces the page (header
- * included) with its skills and MCP servers; Back returns to the Plugins tab.
+ * Inner inventory tabs (MCP servers / Skills / Plugins) of a harness, placed
+ * inside the Prompt & connections section by `renderLayout`. Opening a plugin
+ * or skill replaces the detail page (header and outer tabs included); Back
+ * returns to the inventory tab it came from.
  */
 export function HarnessCatalog({
   header,
   footer,
+  renderLayout,
   host,
   entries,
   defaultTab = "mcps",
 }: {
-  header: ReactNode;
+  header?: ReactNode;
   footer?: ReactNode;
+  renderLayout?: (catalog: ReactNode) => ReactNode;
   host: Host;
   entries: InventoryPageEntries;
   defaultTab?: CatalogKind;
 }) {
   const family = entries.family;
-  // `?tab=settings` (the grid card's gear) opens on Settings, and a revealed row on its own tab;
+  // `?tab=mcps|skills|plugins` or a revealed row opens on that inner tab;
   // otherwise the page's default.
   const [searchParams] = useSearchParams();
   const location = useLocation();
   const detailEntryId = HARNESS_DETAIL_ENTRIES.entry(entries.harness).id;
-  const requestedTab = searchParams.get("tab");
-  const explicitTab = KINDS.find((kind) => kind.id === requestedTab)?.id;
+  const explicitTab = agentDetailInnerCatalogTab(searchParams);
   const [tab, setTab] = useState<CatalogKind>(
     () => revealedTab(location.hash, detailEntryId) ?? explicitTab ?? defaultTab,
   );
@@ -147,20 +152,27 @@ export function HarnessCatalog({
   const [selectedSkill, setSelectedSkill] = useState<{ name: string; sourceId?: string } | null>(
     null,
   );
-  // A later navigation to a row on one of the tabs, such as a search result picked while this
-  // page is open, shows that tab; clicking a tab doesn't navigate, so it's left alone.
+  // A later navigation closes any open plugin/skill page unless the hash
+  // targets that open page itself, and aligns the inner tab when the URL names
+  // a revealed inventory entry, a legacy `?tab=mcps|skills|plugins` alias, or
+  // a plain `?tab=connections` return.
   const handledNavigation = useRef(location.key);
   const pageOpen = selectedSkill !== null ? entries.skill?.id : open ? entries.plugin.id : null;
   useEffect(() => {
     if (location.key === handledNavigation.current) return;
     handledNavigation.current = location.key;
-    const kind = revealedTab(location.hash, detailEntryId);
-    // The open plugin or skill page is the row itself, which reveals itself.
-    if (kind === undefined || parseSettingsHash(location.hash)?.id === pageOpen) return;
+    const hashTarget = parseSettingsHash(location.hash);
+    if (pageOpen !== null && hashTarget?.id === pageOpen) return;
     setSelectedSkill(null);
     setOpen(null);
-    setTab(kind);
-  }, [location.key, location.hash, detailEntryId, pageOpen]);
+    const params = new URLSearchParams(location.search);
+    const kind = revealedTab(location.hash, detailEntryId) ?? agentDetailInnerCatalogTab(params);
+    if (kind !== undefined) {
+      setTab(kind);
+    } else if (params.get("tab") === "connections") {
+      setTab(defaultTab);
+    }
+  }, [location.key, location.hash, location.search, detailEntryId, pageOpen, defaultTab]);
   const [contentSupported, setContentSupported] = useState(DETAILED_HARNESSES.has(family));
   const families = useMemo(() => [family], [family]);
   const inventory = useHarnessInventory(host, {
@@ -264,19 +276,18 @@ export function HarnessCatalog({
     return list;
   };
 
-  return (
-    <>
-      {header}
-      <h2 className="mt-6 text-ui font-medium">Connections</h2>
+  const catalog = (
+    <section aria-label="Connections">
+      <h2 className={cn("text-ui font-medium", !renderLayout && "mt-6")}>Connections</h2>
       <Tabs
         value={tab}
         onValueChange={(v) => setTab(v as CatalogKind)}
         componentId="settings.harnesses.tab"
-        className="mt-3 gap-4"
+        className="mt-2 gap-3"
       >
         <TabsList
           variant="line"
-          className="w-full justify-start border-b border-border px-0"
+          className="flex w-full max-w-full justify-start overflow-x-auto border-b border-border px-0"
           {...settingsControlProps(HARNESS_DETAIL_ENTRIES.entry(entries.harness), "tab")}
         >
           {KINDS.map((k) => (
@@ -349,6 +360,15 @@ export function HarnessCatalog({
           )}
         </TabsContent>
       </Tabs>
+    </section>
+  );
+
+  if (renderLayout) return <>{renderLayout(catalog)}</>;
+
+  return (
+    <>
+      {header}
+      {catalog}
       {footer}
     </>
   );

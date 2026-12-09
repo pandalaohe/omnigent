@@ -162,6 +162,18 @@ export interface SystemStatusHost {
   user_idle_s?: number | null;
   /** Unexpired generic status hook entries reported by the host. */
   status_entries?: SystemHostStatusEntry[];
+  /** The busiest Omnigent process in the latest fresh snapshot; absent from older servers. */
+  busiest_process?: SystemBusiestProcess | null;
+}
+
+/** One process's CPU, where 100 % is one full core; `saturated` at 90 % or more. */
+export interface SystemBusiestProcess {
+  pid: number;
+  name: string;
+  role: string;
+  session_id: string | null;
+  cpu_pct: number;
+  saturated: boolean;
 }
 
 /** One server process point; `req` / `err` are deltas since the prior tick. */
@@ -175,6 +187,18 @@ export interface SystemServerPoint {
   err: number;
   load1: number | null;
   disk_pct: number;
+  /** Event-loop delay over the 60 s before the point; absent from older servers. */
+  loop_p95_ms?: number | null;
+  loop_max_ms?: number | null;
+}
+
+/** The server's event-loop delay and process CPU (last 60 s). */
+export interface SystemServerResponsiveness {
+  loop_delay_p95_ms: number | null;
+  loop_delay_max_ms: number | null;
+  /** Process CPU where 100 % is one full core. */
+  cpu_one_core_pct: number | null;
+  cpu_saturated: boolean;
 }
 
 /** The server card; `null` for non-admins. */
@@ -184,6 +208,8 @@ export interface SystemServerStatus {
   /** Logical CPUs on the server machine; older servers omit this field. */
   cpu_count?: number | null;
   last_point: SystemServerPoint | null;
+  /** Older servers omit this field. */
+  responsiveness?: SystemServerResponsiveness;
 }
 
 /** The monitor's own measured cost, shown in the page footer. */
@@ -226,6 +252,9 @@ export interface SystemServerHistoryPoint {
   err: number;
   load1: number | null;
   disk_pct: number;
+  /** Event-loop delay over the 60 s before the point; absent from older servers. */
+  loop_p95_ms?: number | null;
+  loop_max_ms?: number | null;
 }
 
 /** The history endpoint returns target-specific points (see the two above). */

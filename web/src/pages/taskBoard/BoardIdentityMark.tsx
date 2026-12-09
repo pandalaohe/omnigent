@@ -2,25 +2,12 @@ import Claude from "@lobehub/icons/es/Claude/components/Mono";
 import Codex from "@lobehub/icons/es/Codex/components/Mono";
 import Antigravity from "@lobehub/icons/es/Antigravity/components/Mono";
 import Pi from "@lobehub/icons/es/Pi/components/Mono";
+import { boardColors } from "./taskBoardVisual";
 
-const colours = [
-  "#ee352e",
-  "#0091c8",
-  "#00933c",
-  "#b933ad",
-  "#ff6319",
-  "#2f7fd4",
-  "#d4972a",
-  "#00a1a7",
-  "#7c5cdb",
-  "#df3c85",
-  "#6cbe45",
-  "#996633",
-];
 export function boardIdentityColor(id: string) {
   let hash = 0;
   for (let index = 0; index < id.length; index++) hash = (hash * 31 + id.charCodeAt(index)) >>> 0;
-  return colours[hash % colours.length];
+  return boardColors[hash % boardColors.length];
 }
 function agentIcon(product?: string | null) {
   return product === "claude"
@@ -98,7 +85,7 @@ export function BoardProjectBullet({ label, index }: { label: string; index: num
     <span
       className="tb-project-bullet"
       aria-hidden="true"
-      style={{ background: colours[index % colours.length] }}
+      style={{ background: boardColors[index % boardColors.length] }}
     >
       {label.slice(0, 1).toUpperCase()}
     </span>

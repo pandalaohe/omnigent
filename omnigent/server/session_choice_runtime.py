@@ -1046,6 +1046,8 @@ async def context_request(
     options["project_config"] = project_config
     options["load_controls"] = load_controls
     options["prune_exclusions"] = prune_exclusions
+    # A managed sandbox or an inherited binding does not launch through this host.
+    options["check_launcher_admission"] = not managed and inherited_snapshot is None
     if settings.schema_version == 2:
         options["master"] = await load_master(owner, app.state.user_preferences_store)
 
@@ -1215,8 +1217,11 @@ def _context_request(
     catalog_harness_override: str | None = None,
     catalog_override_agent: str | None = None,
     prune_exclusions: bool = True,
+    check_launcher_admission: bool = True,
 ) -> ChoiceRequest:
     from omnigent.harness_availability import harness_launch_availability
+    from omnigent.host.frames import HARNESS_ADMISSION_MAX_AGE_S, HarnessAdmission
+    from omnigent.server.auth import RESERVED_USER_LOCAL
     from omnigent.server.routes._sessions.helpers import _resolve_harness_impl, _resolve_llm_model
     from omnigent.server.session_choice import model_family
 
@@ -1237,6 +1242,21 @@ def _context_request(
         if connection is not None
         else getattr(host_row, "configured_harnesses", None)
     )
+    # Only the owner's own host steers its choices; the report is read, never probed.
+    admission_sample = (
+        getattr(connection, "harness_admission", None)
+        if check_launcher_admission
+        and catalog_harness_override is None
+        and (getattr(connection, "owner", None) or RESERVED_USER_LOCAL) == owner
+        else None
+    )
+    harness_admission = (
+        admission_sample[1]
+        if admission_sample is not None
+        and time.monotonic() - admission_sample[0] < HARNESS_ADMISSION_MAX_AGE_S
+        else {}
+    )
+    launcher_admission: dict[str, tuple[HarnessAdmission, str | None]] = {}
     for agent_id in dict.fromkeys(
         [*(link.agent_id for link in ordered_links(settings)), *additional_agents]
     ):
@@ -1252,6 +1272,9 @@ def _context_request(
         )
         harnesses[agent_id] = harness
         products[agent_id] = agent_key_for_harness(canonicalize_harness(harness) or harness)
+        admission = harness_admission.get(canonicalize_harness(harness) or harness or "")
+        if admission is not None:
+            launcher_admission[agent_id] = (admission, _launch_default_model(cache, agent))
         if agent_id in default_agents:
             default_models[agent_id] = _resolve_llm_model(
                 probe, agent_store=agents, agent_cache=cache
@@ -1405,6 +1428,7 @@ def _context_request(
         controls=controls_doc,
         managed_models=managed_models,
         routing_host_unready=frozenset(routing_host_unready),
+        launcher_admission=launcher_admission,
     )
     return replace(
         request,
@@ -1412,6 +1436,39 @@ def _context_request(
             app, settings, request, time.time(), prune=prune_exclusions
         ),
     )
+
+
+def _launch_default_model(cache: Any, agent: Any) -> str | None:
+    """The spec model a launch with no picked model starts on, read from the metadata cache.
+
+    Harness resolution has just loaded the spec, so this reads memory. It applies
+    the ACP spawn's rule (``HARNESS_ACP_MODEL``): stripped, and a Databricks
+    serving-endpoint id launches with no model.
+    """
+    from omnigent.errors import OmnigentError
+
+    if cache is None:
+        return None
+    try:
+        spec = cache.load_spec(agent.id, agent.bundle_location, expand_env=agent.operator_authored)
+    except (
+        KeyError,
+        AttributeError,
+        ImportError,
+        OSError,
+        RuntimeError,
+        ValueError,
+        OmnigentError,
+    ):
+        return None
+    model = spec.executor.model
+    if (
+        isinstance(model, str)
+        and model.strip()
+        and not model.startswith(("databricks-", "databricks/"))
+    ):
+        return model.strip()
+    return None
 
 
 def _quota_candidate_periods(

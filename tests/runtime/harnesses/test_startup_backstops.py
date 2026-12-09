@@ -9,10 +9,8 @@ import httpx
 import pytest
 
 from omnigent.entities.subagent_retry import InputExecutionReceipt
-from omnigent.runner import startup_admission
 from omnigent.runtime.harnesses import _scaffold, process_manager
 from omnigent.server.schemas import CreateResponseRequest
-from omnigent.startup_protocol import StartupAttemptRef
 
 
 @pytest.mark.asyncio
@@ -77,93 +75,6 @@ async def test_spawn_backstop_preserves_slow_live_process(monkeypatch, outcome):
         with pytest.raises(asyncio.CancelledError):
             await process_manager._wait_for_bind(process, endpoint, "test", "session")
         assert now < 1
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("outcome", ["ready", "hang", "stop"])
-async def test_startup_claim_allows_both_control_plane_steps(monkeypatch, outcome):
-    budgets = []
-
-    async def scaled_wait(future, *, timeout):
-        budgets.append(timeout)
-        return await asyncio.wait_for(future, timeout=timeout / 100)
-
-    monkeypatch.setattr(
-        _scaffold,
-        "asyncio",
-        SimpleNamespace(**{**vars(asyncio), "wait_for": scaled_wait}),
-    )
-    inner_budgets = []
-
-    def scaled_timeout(seconds):
-        inner_budgets.append(seconds)
-        return asyncio.timeout(seconds / 100)
-
-    monkeypatch.setattr(startup_admission, "asyncio", SimpleNamespace(timeout=scaled_timeout))
-    ctx = _scaffold.TurnContext("response", asyncio.Queue(), asyncio.Event(), "session")
-    attempt = StartupAttemptRef(
-        startup_id="a" * 32,
-        attempt_id="b" * 32,
-        runtime_id="runtime",
-        host_generation="generation",
-        input_id=None,
-        mode="startup_only",
-    )
-    started = asyncio.Event()
-    paths = []
-    errors = []
-
-    async def handle(request):
-        paths.append(request.url.path)
-        started.set()
-        if outcome != "ready":
-            await asyncio.Future()
-        # Each control-plane step takes 20 virtual seconds, beyond the old limits.
-        await asyncio.sleep(0.2)
-        body = (
-            {"exempt": False}
-            if request.url.path.endswith("recreate-exemption")
-            else {"granted": True}
-        )
-        return httpx.Response(200, json=body)
-
-    async with httpx.AsyncClient(
-        transport=httpx.MockTransport(handle), base_url="http://ap"
-    ) as client:
-        admission = startup_admission.StartupAdmission(
-            client, root_session_id="session", root_attempt=attempt
-        )
-        waiting = asyncio.create_task(ctx.claim_startup(attempt, "executor_prepare"))
-        event = await ctx._event_queue.get()
-
-        async def answer():
-            try:
-                await admission.native_admitter("session")()
-            except RuntimeError as exc:
-                errors.append(str(exc))
-                ctx._complete_startup_claim(event.claim_id, False)
-            else:
-                ctx._complete_startup_claim(event.claim_id, True)
-
-        replying = asyncio.create_task(answer())
-        try:
-            await started.wait()
-            if outcome == "stop":
-                ctx.cancelled.set()
-                ctx._cancel_pending()
-                with pytest.raises(asyncio.CancelledError):
-                    await waiting
-            else:
-                assert await waiting is (outcome == "ready")
-                assert len(paths) == 2
-                assert sum(inner_budgets) < budgets[0]
-                if outcome == "hang":
-                    assert errors == ["Startup permission unavailable"]
-        finally:
-            waiting.cancel()
-            replying.cancel()
-            await asyncio.gather(waiting, replying, return_exceptions=True)
-    assert not ctx._pending_startup_claims
 
 
 @pytest.mark.asyncio

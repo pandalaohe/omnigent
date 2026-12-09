@@ -40,6 +40,7 @@ from omnigent.stores.project_store import (
     ArchiveOp,
     ProjectOrderPreference,
     ProjectStore,
+    preserve_project_attention,
     project_config_revision,
 )
 from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
@@ -628,15 +629,17 @@ class SqlAlchemyProjectStore(ProjectStore):
                     )
                 row.name = name
                 changed = True
+            current_config = decode_config(row.config)
             if client_config is not None:
-                stored_factory = decode_config(row.config).get(FACTORY_CONFIG_KEY)
+                replacement = preserve_project_attention(client_config, current_config)
+                stored_factory = current_config.get(FACTORY_CONFIG_KEY)
                 next_config = encode_config(
-                    client_config
+                    replacement
                     if stored_factory is None
-                    else {**client_config, FACTORY_CONFIG_KEY: stored_factory}
+                    else {**replacement, FACTORY_CONFIG_KEY: stored_factory}
                 )
             else:
-                next_config = encode_config(decode_config(row.config))
+                next_config = encode_config(current_config)
             if row.config != next_config:
                 row.config = next_config
                 changed = True
@@ -723,8 +726,9 @@ class SqlAlchemyProjectStore(ProjectStore):
         project_id: str,
         *,
         user_id: str | None,
-        expected_revision: str,
+        expected_revision: str | None,
         transform: Callable[[dict[str, Any]], dict[str, Any]],
+        on_change: Callable[[Session, Project, Project], None] | None = None,
     ) -> Project | None:
         """Compare and transform the current config without losing sibling edits."""
 
@@ -736,17 +740,26 @@ class SqlAlchemyProjectStore(ProjectStore):
             if row is None or row.user_id != user_id:
                 return None
             config = _decode_config(row.config)
-            if project_config_revision(config) != expected_revision:
+            if (
+                expected_revision is not None
+                and project_config_revision(config) != expected_revision
+            ):
                 raise OmnigentError(
                     "Project settings changed; reload before replacing models",
                     code=ErrorCode.CONFLICT,
                 )
             updated = transform(deepcopy(config))
+            if updated == config:
+                return project_entity(row)
             if "calling_defaults" in updated:
                 validate_project_calling_defaults(updated["calling_defaults"])
+            previous = project_entity(row) if on_change is not None else None
             row.config = _encode_config(updated)
             row.updated_at = now_epoch()
-            return project_entity(row)
+            result = project_entity(row)
+            if on_change is not None and previous is not None:
+                on_change(session, previous, result)
+            return result
 
         return run_write_transaction(self._session_immediate, "transform_project_config", write)
 

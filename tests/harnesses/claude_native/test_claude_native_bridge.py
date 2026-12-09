@@ -5422,6 +5422,17 @@ def test_augment_claude_args_threads_model_overrides_into_settings(tmp_path: Pat
     assert settings["modelOverrides"] == overrides
 
 
+def test_augment_claude_args_merges_the_owner_auto_mode_lists(tmp_path: Path) -> None:
+    """Saved ``autoMode`` lists ride the invocation settings Claude reads via ``--settings``."""
+    block = {"environment": ["$defaults", "Source control: git.example.com/team"]}
+    settings = _load_invocation_settings(
+        augment_claude_args((), bridge_dir=tmp_path, auto_mode=block)
+    )
+    assert settings["autoMode"] == block
+    unset = _load_invocation_settings(augment_claude_args((), bridge_dir=tmp_path / "unset"))
+    assert "autoMode" not in unset
+
+
 def test_augment_claude_args_omits_model_overrides_when_unsupplied(tmp_path: Path) -> None:
     """Existing call sites that omit ``model_overrides`` write no such key."""
     settings = _load_invocation_settings(augment_claude_args((), bridge_dir=tmp_path))
@@ -11294,7 +11305,7 @@ def test_standing_approval_alias_requires_active_relay_tool(tmp_path: Path) -> N
     """A hidden alias cannot enable a tool absent from the active turn."""
     params = {"name": "sys_standing_pass", "arguments": {"action": "read"}}
     assert not claude_native_bridge._is_relay_tool_call(params, tmp_path)
-    result = claude_native_bridge._call_mcp_tool(params, {}, tmp_path)
+    result = claude_native_bridge._call_mcp_tool(params, tmp_path)
     assert result["isError"] is True
     assert "unknown tool" in result["content"][0]["text"]
 
@@ -11339,7 +11350,6 @@ async def test_session_create_relay_waits_for_created_handle(
         "omnigent.entities.subagent_terminal",
         "omnigent.sandbox.copy_on_write",
         "omnigent.server.schemas",
-        "omnigent.server.startup_registration",
     ):
         importlib.import_module(module_name)
     monkeypatch.setattr(claude_native_bridge, "_TOOL_CALL_TIMEOUT_S", 0.3)
@@ -19986,6 +19996,37 @@ async def test_native_permission_control_relay_keeps_session_callback(tmp_path, 
         assert events == [event]
     finally:
         relay.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/policies/evaluate", "/hook/claude/evaluate-policy"])
+async def test_prompt_policy_timing_joins_relay_request_without_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, path: str
+) -> None:
+    monkeypatch.setenv("OMNIGENT_NATIVE_INPUT_TIMING", "1")
+    caplog.set_level(logging.INFO, logger="omnigent.harnesses.claude_native.bridge")
+    policy = _ScriptedPolicyClient({"result": "POLICY_ACTION_ALLOW"})
+    relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, policy)
+    try:
+        await asyncio.to_thread(
+            _relay_request_raw,
+            bridge_dir,
+            path,
+            {
+                "hook_event_name": "UserPromptSubmit",
+                "prompt": "unlogged prompt fixture",
+                "event": {"type": "PHASE_REQUEST"},
+                "_omnigent_elicitation_id": "elicit_evaluate_" + "b" * 32,
+            },
+        )
+    finally:
+        relay.close()
+    [body] = policy.bodies
+    request_id = body["_omnigent_elicitation_id"]
+    [trace] = [m for m in caplog.messages if m.startswith("native_prompt_policy ")]
+    assert f"stage=relay_finished session_id=conv_hook_eval correlation_id={request_id}" in trace
+    assert trace.endswith("status_code=200")
+    assert "unlogged prompt fixture" not in trace
 
 
 @pytest.mark.asyncio

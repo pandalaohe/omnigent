@@ -23,6 +23,7 @@ import base64
 import importlib.util
 import json
 import math
+import re
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field, fields, replace
 from enum import Enum
@@ -73,7 +74,6 @@ from omnigent.startup_protocol import (
     ContextAuthorityV2,
     ContextEvidenceV2,
     SourceEvidenceV2,
-    StartupAttemptRef,
     UnresolvedContextV2,
     host_context_scope_v2,
 )
@@ -165,7 +165,6 @@ CAP_AGY_ACP_PERMISSIONS_PREFIX = "agy_acp_permissions:"
 # Every capability THIS build supports; reported verbatim in the hello frame.
 HOST_CAPABILITIES: list[str] = [
     CAP_CACHED_MODEL_OPTIONS,
-    "startup_queue_v1",
     CAP_CODEX_SIDE_CHAT,
     CAP_CODEX_SIDE_CHAT_RESUME,
     CAP_CODEX_PLAN_AT_LAUNCH,
@@ -209,7 +208,17 @@ SERVER_CAPABILITIES_HEADER = "X-Omnigent-Server-Capabilities"
 # The server accepts ``"tmux-unavailable"`` readiness. An older server's live
 # readiness decoder rejects the whole frame for it, so hosts down-map it to True.
 SERVER_CAP_TMUX_READINESS = "tmux_readiness"
-SERVER_CAPABILITIES: list[str] = [SERVER_CAP_TMUX_READINESS]
+# The server stores ``host.harness_admission`` reports; older servers reject the kind.
+SERVER_CAP_HARNESS_ADMISSION = "harness_admission"
+SERVER_CAPABILITIES: list[str] = [SERVER_CAP_TMUX_READINESS, SERVER_CAP_HARNESS_ADMISSION]
+
+# Hosts refresh launcher admission reports this often; the server ignores a
+# report older than the max age, so a stalled probe stops steering choices.
+HARNESS_ADMISSION_REFRESH_S = 60
+HARNESS_ADMISSION_MAX_AGE_S = 150
+ADMISSION_MAX_HARNESSES = 16
+_ADMISSION_MAX_PREFIXES = 64
+_ADMISSION_MAX_PREFIX_LEN = 128
 
 
 def parse_server_capabilities(header_value: str | None) -> frozenset[str]:
@@ -314,12 +323,11 @@ class HostFrameKind(str, Enum):
     HOST_RESTART_RESULT = "host_restart_result"
     CONNECTION_ERROR = "host.connection_error"
     HARNESS_READINESS = "host.harness_readiness"
+    HARNESS_ADMISSION = "host.harness_admission"
     CODEX_RATE_LIMITS = "host.codex_rate_limits"
     CLAUDE_USAGE = "host.claude_usage"
     LAUNCH_RUNNER = "host.launch_runner"
     LAUNCH_RUNNER_RESULT = "host.launch_runner_result"
-    STARTUP_CLAIM = "host.startup_claim"
-    STARTUP_CLAIM_RESULT = "host.startup_claim_result"
     STOP_RUNNER = "host.stop_runner"
     STOP_RUNNER_RESULT = "host.stop_runner_result"
     RUNNER_EXITED = "host.runner_exited"
@@ -546,6 +554,52 @@ class HostHarnessReadinessFrame:
     gateway_inference: dict[str, bool] | None = None
 
 
+@dataclass(frozen=True)
+class HarnessAdmission:
+    """Which launch models a launcher in front of a harness CLI admits now.
+
+    ``models`` maps model-id prefixes to admission; the longest matching prefix
+    decides. ``default`` covers a launch with no model or an unmatched one.
+    """
+
+    default: bool
+    models: dict[str, bool]
+
+    @classmethod
+    def from_payload(cls, payload: object) -> HarnessAdmission:
+        if not isinstance(payload, dict):
+            raise ValueError("admission report must be an object")
+        default = payload.get("default")
+        models = payload.get("models", {})
+        if (
+            not isinstance(default, bool)
+            or not isinstance(models, dict)
+            or len(models) > _ADMISSION_MAX_PREFIXES
+            or not all(
+                isinstance(prefix, str)
+                and 0 < len(prefix) <= _ADMISSION_MAX_PREFIX_LEN
+                and isinstance(admitted, bool)
+                for prefix, admitted in models.items()
+            )
+        ):
+            raise ValueError("invalid admission report")
+        return cls(default, dict(models))
+
+    def admits(self, model: str | None) -> bool:
+        best = ""
+        for prefix in self.models:
+            if model and len(prefix) > len(best) and model.startswith(prefix):
+                best = prefix
+        return self.models[best] if best else self.default
+
+
+@dataclass
+class HostHarnessAdmissionFrame:
+    """Latest admission per harness; a harness left out has no current report."""
+
+    admission: dict[str, HarnessAdmission]
+
+
 @dataclass
 class HostCodexRateLimitsFrame:
     """Host's latest sanitized Codex subscription rate-limit snapshot."""
@@ -602,8 +656,6 @@ class HostLaunchRunnerFrame:
     session_id: str | None = None
     harness: str | None = None
     inference_config: dict[str, Any] | None = None
-    startup: StartupAttemptRef | None = None
-    startup_required: bool = False
     retain_runner_ids: list[str] | None = None
     superseded_runner_ids: tuple[str, ...] | None = None
     scheduled_run: ScheduledRunLogContext | None = None
@@ -611,21 +663,6 @@ class HostLaunchRunnerFrame:
     session_env_handoff_id: str | None = None
     recovery: bool = False
     purpose: Literal["host_terminals"] | None = None
-
-
-@dataclass
-class HostStartupClaimFrame:
-    request_id: str
-    session_id: str
-    runner_id: str
-    attempt: StartupAttemptRef
-    boundary: Literal["runner_prepare", "runner_spawn"] = "runner_prepare"
-
-
-@dataclass
-class HostStartupClaimResultFrame:
-    request_id: str
-    granted: bool
 
 
 @dataclass
@@ -2317,12 +2354,11 @@ HostFrame = (
     | HostRestartResultFrame
     | HostConnectionErrorFrame
     | HostHarnessReadinessFrame
+    | HostHarnessAdmissionFrame
     | HostCodexRateLimitsFrame
     | HostClaudeUsageFrame
     | HostLaunchRunnerFrame
     | HostLaunchRunnerResultFrame
-    | HostStartupClaimFrame
-    | HostStartupClaimResultFrame
     | HostStopRunnerFrame
     | HostStopRunnerResultFrame
     | HostRunnerExitedFrame
@@ -2542,6 +2578,8 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "gateway_inference": frame.gateway_inference,
             }
         )
+    if isinstance(frame, HostHarnessAdmissionFrame):
+        return _encode_payload({"kind": HostFrameKind.HARNESS_ADMISSION.value, **asdict(frame)})
     if isinstance(frame, HostCodexRateLimitsFrame):
         return _encode_payload(
             {
@@ -2565,8 +2603,6 @@ def encode_host_frame(frame: HostFrame) -> str:
             "session_id": frame.session_id,
             "harness": frame.harness,
             "inference_config": frame.inference_config,
-            "startup": frame.startup.model_dump() if frame.startup else None,
-            "startup_required": frame.startup_required,
             **({"purpose": frame.purpose} if frame.purpose is not None else {}),
             "session_env_handoff_id": frame.session_env_handoff_id,
         }
@@ -2583,25 +2619,6 @@ def encode_host_frame(frame: HostFrame) -> str:
         if frame.superseded_runner_ids is not None:
             payload["superseded_runner_ids"] = list(frame.superseded_runner_ids)
         return _encode_payload(payload)
-    if isinstance(frame, HostStartupClaimFrame):
-        return _encode_payload(
-            {
-                "kind": HostFrameKind.STARTUP_CLAIM.value,
-                "request_id": frame.request_id,
-                "session_id": frame.session_id,
-                "runner_id": frame.runner_id,
-                "attempt": frame.attempt.model_dump(),
-                "boundary": frame.boundary,
-            }
-        )
-    if isinstance(frame, HostStartupClaimResultFrame):
-        return _encode_payload(
-            {
-                "kind": HostFrameKind.STARTUP_CLAIM_RESULT.value,
-                "request_id": frame.request_id,
-                "granted": frame.granted,
-            }
-        )
     if isinstance(frame, HostLaunchRunnerResultFrame):
         return _encode_payload(
             {
@@ -3627,7 +3644,11 @@ def decode_host_frame(text: str) -> HostFrame:
     :raises ValueError: On malformed JSON, missing ``kind``, unknown
         kind, or missing required fields.
     """
-    lexical_kind, evidence_span, evidence_over_budget = _scan_context_inventory_v2_wire(text)
+    lexical_kind, evidence_span, evidence_over_budget = (
+        _scan_context_inventory_v2_wire(text)
+        if _may_name_context_inventory_v2(text)
+        else (None, None, False)
+    )
     if lexical_kind in _CONTEXT_INVENTORY_V2_VALUES and evidence_over_budget:
         # Every evidence copy is bounded before parsing; v1 keeps last-kind semantics.
         raise ValueError("context inventory evidence exceeds its wire byte budget")
@@ -3666,18 +3687,25 @@ _CONTEXT_INVENTORY_V2_KINDS = frozenset(
 _CONTEXT_INVENTORY_V2_VALUES = frozenset(kind.value for kind in _CONTEXT_INVENTORY_V2_KINDS)
 
 
+# Both v2 kind values contain this; a kind can only hide its letters, digits and
+# underscore behind ``\\u00XX`` escapes, so text with neither cannot name one.
+_CONTEXT_INVENTORY_V2_MARKER = "context_inventory_v2"
+_ESCAPED_ASCII_WORD_CHAR = re.compile(r"\\u00[3-7][0-9a-fA-F]")
+# Rest of a JSON string after its opening quote, through the closing quote.
+_JSON_STRING_REST = re.compile(r'[^"\\]*+(?:\\.[^"\\]*+)*+"', re.DOTALL)
+_JSON_STRUCTURE = re.compile(r'["\[\]{}]')
+_JSON_SCALAR_END = re.compile(r"[,}\] \t\r\n]")
+
+
+def _may_name_context_inventory_v2(text: str) -> bool:
+    """Whether *text* could carry a v2 kind; the lexical scan runs only then."""
+    return _CONTEXT_INVENTORY_V2_MARKER in text or bool(_ESCAPED_ASCII_WORD_CHAR.search(text))
+
+
 def _skip_json_string(text: str, start: int) -> int:
     """Return the index just past the string that opens at *start*, or -1."""
-    index = start + 1
-    while index < len(text):
-        char = text[index]
-        if char == "\\":
-            index += 2
-            continue
-        if char == '"':
-            return index + 1
-        index += 1
-    return -1
+    match = _JSON_STRING_REST.match(text, start + 1)
+    return match.end() if match is not None else -1
 
 
 def _lexical_string_value(text: str, start: int) -> tuple[str | None, int]:
@@ -3701,7 +3729,8 @@ def _lexical_value_end(text: str, start: int) -> int | None:
     if text[start] in "[{":
         depth = 0
         index = start
-        while index < len(text):
+        while (match := _JSON_STRUCTURE.search(text, index)) is not None:
+            index = match.start()
             char = text[index]
             if char == '"':
                 index = _skip_json_string(text, index)
@@ -3710,16 +3739,14 @@ def _lexical_value_end(text: str, start: int) -> int | None:
                 continue
             if char in "[{":
                 depth += 1
-            elif char in "]}":
+            else:
                 depth -= 1
                 if depth == 0:
                     return index + 1
             index += 1
         return None
-    index = start
-    while index < len(text) and text[index] not in ",}] \t\r\n":
-        index += 1
-    return index
+    match = _JSON_SCALAR_END.search(text, start)
+    return match.start() if match is not None else len(text)
 
 
 def _scan_context_inventory_v2_wire(
@@ -3735,7 +3762,8 @@ def _scan_context_inventory_v2_wire(
     kind: str | None = None
     evidence_span: tuple[int, int] | None = None
     evidence_over_budget = False
-    while index < len(text):
+    while (match := _JSON_STRUCTURE.search(text, index)) is not None:
+        index = match.start()
         char = text[index]
         if char == '"':
             end = _skip_json_string(text, index)
@@ -3776,15 +3804,14 @@ def _scan_context_inventory_v2_wire(
 
 
 def _utf8_size_exceeds(text: str, span: tuple[int, int], limit: int) -> bool:
-    """Whether the span's UTF-8 size passes *limit*, without copying it."""
+    """Whether the span's UTF-8 size passes *limit*; copies at most *limit* characters."""
     start, end = span
-    total = 0
-    for index in range(start, end):
-        code = ord(text[index])
-        total += 1 if code < 0x80 else 2 if code < 0x800 else 3 if code < 0x10000 else 4
-        if total > limit:
-            return True
-    return False
+    # Every character takes one to four bytes; only the middle band is encoded.
+    if end - start > limit:
+        return True
+    if 4 * (end - start) <= limit:
+        return False
+    return len(text[start:end].encode("utf-8", "surrogatepass")) > limit
 
 
 def _has_repeated_json_fields(text: str) -> bool:
@@ -3888,6 +3915,8 @@ def _decode_known_host_frame(
             )
         case HostFrameKind.HARNESS_READINESS:
             return _decode_harness_readiness(msg)
+        case HostFrameKind.HARNESS_ADMISSION:
+            return _decode_harness_admission(msg.get("admission"))
         case HostFrameKind.CODEX_RATE_LIMITS:
             return HostCodexRateLimitsFrame(
                 codex_rate_limits=validate_codex_rate_limits_snapshot(msg.get("codex_rate_limits"))
@@ -3901,22 +3930,6 @@ def _decode_known_host_frame(
             return _decode_launch_runner(msg)
         case HostFrameKind.LAUNCH_RUNNER_RESULT:
             return _decode_launch_runner_result(msg)
-        case HostFrameKind.STARTUP_CLAIM:
-            boundary = msg.get("boundary", "runner_prepare")
-            if boundary not in ("runner_prepare", "runner_spawn"):
-                raise ValueError("Unsupported startup claim boundary")
-            return HostStartupClaimFrame(
-                request_id=_required_str(msg, "request_id"),
-                session_id=_required_str(msg, "session_id"),
-                runner_id=_required_str(msg, "runner_id"),
-                attempt=StartupAttemptRef.model_validate(msg.get("attempt")),
-                boundary="runner_spawn" if boundary == "runner_spawn" else "runner_prepare",
-            )
-        case HostFrameKind.STARTUP_CLAIM_RESULT:
-            return HostStartupClaimResultFrame(
-                request_id=_required_str(msg, "request_id"),
-                granted=_required_bool(msg, "granted"),
-            )
         case HostFrameKind.STOP_RUNNER:
             return _decode_stop_runner(msg)
         case HostFrameKind.STOP_RUNNER_RESULT:
@@ -4303,6 +4316,17 @@ def _optional_codex_rate_limits_snapshot(msg: _JsonObject) -> _JsonObject | None
         return None
 
 
+def _decode_harness_admission(raw: object) -> HostHarnessAdmissionFrame:
+    if not isinstance(raw, dict) or len(raw) > ADMISSION_MAX_HARNESSES:
+        raise ValueError("invalid harness admission frame")
+    admission: dict[str, HarnessAdmission] = {}
+    for harness, report in raw.items():
+        if not isinstance(harness, str) or not harness:
+            raise ValueError("invalid harness admission frame")
+        admission[harness] = HarnessAdmission.from_payload(report)
+    return HostHarnessAdmissionFrame(admission)
+
+
 def _decode_harness_readiness(msg: _JsonObject) -> HostHarnessReadinessFrame:
     """Decode a live harness-readiness refresh frame."""
     raw = msg.get("configured_harnesses")
@@ -4339,14 +4363,6 @@ def _decode_launch_runner(msg: _JsonObject) -> HostLaunchRunnerFrame:
         session_id=_optional_nullable_str(msg, "session_id"),
         harness=_optional_nullable_str(msg, "harness"),
         inference_config=inference_config,
-        startup=(
-            StartupAttemptRef.model_validate(msg["startup"])
-            if msg.get("startup") is not None
-            else None
-        ),
-        startup_required=(
-            _required_bool(msg, "startup_required") if "startup_required" in msg else False
-        ),
         retain_runner_ids=(
             _optional_str_list(msg, "retain_runner_ids")
             if msg.get("retain_runner_ids") is not None

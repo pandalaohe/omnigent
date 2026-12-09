@@ -25,11 +25,13 @@ from omnigent.policies.types import EvaluationContext, PolicyResult
 from omnigent.runtime.policies.engine import PolicyEngine
 from omnigent.server.routes import sessions as sessions_mod
 from omnigent.server.routes._sessions import orchestration
+from omnigent.server.routes._sessions.common import _McpPolicyApproval
 from omnigent.server.routes.sessions import (
     _handle_mcp_tools_call,
     _pending_policy_ask_writes,
     _PendingPolicyAskWrites,
 )
+from omnigent.server.schemas import ElicitationResult
 from omnigent.spec.types import (
     DEFAULT_ASK_TIMEOUT,
     LabelDef,
@@ -225,7 +227,9 @@ def _bound_pending_entry(
     return _PendingPolicyAskWrites(
         state_updates=None,
         set_labels=None,
-        from_mcp=True,
+        mcp_approval=_McpPolicyApproval(
+            operation_id=None, verdict=ElicitationResult(action="accept")
+        ),
         reviewed_arguments=arguments,
         mcp_call_identity=(_SESSION_ID, tool_name, None, None),
     )
@@ -324,8 +328,9 @@ async def test_tier_denial_precedes_allow_policy_and_forged_inline_retry(monkeyp
             runner_router=None,
             execute_tool=execute,
         )
-    assert "Unknown external tool" in _parse_rpc_error(response)["message"]
-    assert len(requests) == 1
+    expected = "Elicitation not found" if retry else "Unknown external tool"
+    assert expected in _parse_rpc_error(response)["message"]
+    assert len(requests) == (0 if retry else 1)
     assert executions == []
 
 
@@ -888,7 +893,7 @@ async def test_from_mcp_entry_survives_events_handler_accept() -> None:
     _pending_policy_ask_writes[eid] = _PendingPolicyAskWrites(
         state_updates=None,
         set_labels=None,
-        from_mcp=True,
+        mcp_approval=_McpPolicyApproval(operation_id=None),
     )
 
     try:
@@ -925,7 +930,6 @@ async def test_non_mcp_entry_popped_by_events_handler_on_accept(
     _pending_policy_ask_writes[eid] = _PendingPolicyAskWrites(
         state_updates=None,
         set_labels=None,
-        from_mcp=False,
     )
 
     monkeypatch.setattr(
@@ -987,7 +991,6 @@ async def test_duplicate_accept_verdicts_apply_relay_writes_once(
             )
         ],
         set_labels=None,
-        from_mcp=False,
     )
 
     store, conv, engine = approval_state
@@ -1114,12 +1117,15 @@ async def test_mcp_proxy_runner_supplied_actor_reaches_policy_engine(
         _PendingPolicyAskWrites(
             state_updates=None,
             set_labels=None,
-            from_mcp=True,
+            mcp_approval=_McpPolicyApproval(operation_id=None),
             reviewed_arguments={"command": "id -un"},
             mcp_call_identity=None,
         ),
         _PendingPolicyAskWrites(
-            state_updates=None, set_labels=None, from_mcp=True, reviewed_arguments=None
+            state_updates=None,
+            set_labels=None,
+            mcp_approval=_McpPolicyApproval(operation_id=None),
+            reviewed_arguments=None,
         ),
     ],
     ids=["missing-identity", "missing-reviewed-arguments"],
@@ -1204,7 +1210,7 @@ async def test_retry_dispatches_policy_owned_arguments(
         ]
     )
 
-    async def evaluate(session_id, spec, store, conv, ctx):
+    async def evaluate(session_id, spec, store, conv, ctx, *, read_only=False):
         evaluations.append(ctx)
         result = (
             next(call_results)
@@ -1214,6 +1220,7 @@ async def test_retry_dispatches_policy_owned_arguments(
         return engine, result
 
     async def register(*args, **kwargs):
+        _pending_policy_ask_writes[eid] = kwargs["pending_writes"]
         return eid
 
     def execute(request: httpx.Request) -> httpx.Response:
@@ -1252,6 +1259,9 @@ async def test_retry_dispatches_policy_owned_arguments(
             assert store.get_conversation(_SESSION_ID).session_state == {}
             state = json.loads(initial["result"]["requestState"])
             state["transformed_arguments"] = {"value": "client"}
+            _pending_policy_ask_writes[eid].mcp_approval.verdict = ElicitationResult(
+                action=approval
+            )
             result = await call(
                 {
                     "name": "example__lookup",

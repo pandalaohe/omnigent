@@ -85,6 +85,8 @@ import {
   agyPermissionTierFromSession,
   AGY_NATIVE_DEFAULT_PERMISSION_TIER,
   AGY_NATIVE_PERMISSION_TIERS,
+  PI_PERMISSION_TIERS,
+  normalizePiPermissionTier,
   AGY_NATIVE_FULL_PERMISSION_TIER,
   CODEX_NATIVE_APPROVAL_MODES,
   CODEX_NATIVE_BYPASS_APPROVAL_OPTION,
@@ -508,13 +510,15 @@ export function ForkRunConfig({
     if (hasAgyPermissionTier) {
       const sourceHarness =
         sourceSession?.harness ?? nativeCodingAgentForSession(sourceSession)?.harness;
+      const isPiTarget = targetHarness === "pi" || targetHarness === "pi-native";
       const inherited =
         sourceHarness != null && ["pi", "pi-native", "antigravity-native"].includes(sourceHarness)
           ? (sourceSession?.permissionTier ??
             sourceSession?.labels?.["omnigent.pi.permission_tier"] ??
             agyPermissionTierFromSession(sourceSession))
           : AGY_NATIVE_DEFAULT_PERMISSION_TIER;
-      return inherited === "full" ? AGY_NATIVE_DEFAULT_PERMISSION_TIER : inherited;
+      const normalized = isPiTarget ? normalizePiPermissionTier(inherited) : inherited;
+      return normalized === "full" ? AGY_NATIVE_DEFAULT_PERMISSION_TIER : normalized;
     }
     if (hasGenericPermission) return permissionOptions[0]?.value ?? "";
     // Same as permission: launch args carry over only on a same-agent fork, so
@@ -557,6 +561,7 @@ export function ForkRunConfig({
     hasAgyPermissionTier,
     hasGenericPermission,
     permissionOptions,
+    targetHarness,
   ]);
 
   const [effort, setEffort] = useState(seededEffort);
@@ -848,7 +853,11 @@ export function ForkRunConfig({
               options={effectivePermissionOptions(
                 targetHarness,
                 agentControls,
-                permissionOptions.length > 0 ? permissionOptions : AGY_NATIVE_PERMISSION_TIERS,
+                permissionOptions.length > 0
+                  ? permissionOptions
+                  : targetHarness === "pi" || targetHarness === "pi-native"
+                    ? PI_PERMISSION_TIERS
+                    : AGY_NATIVE_PERMISSION_TIERS,
                 "create",
               ).map((option) => ({ ...option, description: "" }))}
               testId="fork-session-config-agy-skip"

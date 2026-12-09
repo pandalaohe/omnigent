@@ -215,32 +215,19 @@ class HostLoadQueue:
             _launch_runner_on_host,
             _wait_for_runner_client,
         )
-        from omnigent.server.startup_admission import StartupQueued
 
         client = await _get_runner_client(conv.id, app.state.runner_router, conversation=conv)
         assert conv.parent_conversation_id is not None
         inherited = await asyncio.to_thread(
             _inherited_placement, self.conversations, conv.parent_conversation_id
         )
-        admission = getattr(app.state, "startup_admission", None)
-        if admission is not None and conv.host_id is None:
-            # Admission's durable dispatcher requires the resolved host on its row.
-            workspace = conv.workspace or inherited.cwd
-            if inherited.host_id != host or workspace is None:
-                raise OmnigentError("Queued session placement changed", code=ErrorCode.CONFLICT)
-            conv = await asyncio.to_thread(
-                self.conversations.set_host_id, conv.id, host, workspace
-            )
-        if admission is not None or (
-            client is None
-            and (conv.runner_id is None or (was_queued and inherited.host_id != host))
+        if client is None and (
+            conv.runner_id is None or (was_queued and inherited.host_id != host)
         ):
             conn = app.state.host_registry.get(host)
             attempt = await _launch_runner_on_host(
                 conv, self.conversations, app.state.host_registry, conn
             )
-            if isinstance(attempt, StartupQueued):
-                raise attempt
             if attempt.error or attempt.error_code:
                 raise OmnigentError(
                     attempt.error or attempt.error_code or "Host launch failed",
@@ -266,8 +253,6 @@ class HostLoadQueue:
         response.raise_for_status()
 
     async def release(self, app: Any, session_id: str, host: str) -> bool:
-        from omnigent.server.startup_admission import StartupQueued
-
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
         if conv is None or held_host(conv) != host:
             return False
@@ -346,28 +331,6 @@ class HostLoadQueue:
                                 raw,
                                 json.dumps({"status": "sent"}),
                             )
-            except StartupQueued as exc:
-                # A durable admission row owns both launch and pending input from now on.
-                if exc.startup_id is not None:
-                    await asyncio.to_thread(
-                        self.conversations.compare_and_set_label,
-                        session_id,
-                        queue_label,
-                        releasing,
-                        None,
-                    )
-                    app.state.startup_inputs.host_changed(app, host)
-                else:
-                    await asyncio.to_thread(
-                        self.conversations.compare_and_set_label,
-                        session_id,
-                        queue_label,
-                        releasing,
-                        f"queued@{host}",
-                    )
-                    _logger.warning(
-                        "Admission handoff unavailable for session %s; will retry", session_id
-                    )
             except (TimeoutError, httpx.TimeoutException, httpx.TransportError, ConnectionError):
                 _logger.warning(
                     "Host-load release outcome uncertain for session %s", session_id, exc_info=True

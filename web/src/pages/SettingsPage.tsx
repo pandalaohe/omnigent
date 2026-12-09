@@ -154,6 +154,7 @@ import {
 import {
   ADMIN_VIEW_ENTRY,
   ALWAYS_STEER_ENTRY,
+  AUTO_REVIEWER_ENTRY,
   BACKGROUND_SESSION_TITLES_ENTRY,
   HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY,
   OPEN_IN_DESKTOP_APP_ENTRY,
@@ -211,6 +212,7 @@ import {
 import { SessionTitleInstructionsControl } from "@/components/SessionTitleInstructionsControl";
 import { ModelProvidersSection } from "@/pages/settings/ModelProvidersSection";
 import { VoiceInputSettings } from "@/components/VoiceInputSettings";
+import { PermissionReviewerSettings } from "@/components/PermissionReviewerSettings";
 import { McpRegistryConnections } from "@/components/McpRegistry";
 import { ThemeColorPicker } from "@/components/theme/ThemeColorPicker";
 import { CardRadioGroup } from "@/components/theme/CardRadioGroup";
@@ -250,7 +252,6 @@ import { KeepWarmSettings } from "@/components/KeepWarmSettings";
 import { SettingRow } from "@/components/SettingsFields";
 import { ChildSessionsPanel } from "@/pages/instructions/ChildSessionsPanel";
 import { SessionChoiceSettings } from "@/pages/settings/sessionChoice/SessionChoiceSettings";
-import { MobileAssistantSettings } from "@/components/MobileAssistantSettings";
 import { HostColorsSettings, SessionCollabSettings } from "@/components/SessionCollabSettings";
 import { SoundAlertSettings } from "@/components/SoundAlertSettings";
 import {
@@ -294,6 +295,7 @@ import { archiveDateRangeBounds } from "@/lib/archiveDateRange";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { usageBoardAvailable, taskBoardAvailable, isFeatureEnabled } from "@/lib/capabilities";
 import { TaskBoardSettings, TaskBoardSourceSettings } from "@/pages/taskBoard/TaskBoardSettings";
+import { PersonalAttentionSettingsSection } from "@/pages/taskBoard/TaskAttentionSettings";
 import { t as taskBoardText } from "@/pages/taskBoard/taskBoardText";
 import { t as usageText } from "@/pages/usageBoard/usageText";
 import { ParentSessionsSettings } from "@/components/ParentSessionsSettings";
@@ -557,6 +559,9 @@ const UsageBoardSettingsLazy = lazy(() =>
 const AdminGeneralPage = lazy(() =>
   import("@/pages/AdminGeneralPage").then((m) => ({ default: m.AdminGeneralPage })),
 );
+const ColdArchivePage = lazy(() =>
+  import("@/pages/ColdArchivePage").then((m) => ({ default: m.ColdArchivePage })),
+);
 
 /**
  * Settings content panel. The section nav lives in the sidebar card
@@ -615,6 +620,7 @@ export function SettingsPage() {
   // read-only under OIDC (no password actions).
   if (
     section === "admin" ||
+    section === "cold-archive" ||
     section === "members" ||
     section === "policies" ||
     section === "instructions" ||
@@ -624,6 +630,8 @@ export function SettingsPage() {
       <Suspense fallback={null}>
         {section === "admin" ? (
           <AdminGeneralPage />
+        ) : section === "cold-archive" ? (
+          <ColdArchivePage />
         ) : section === "members" ? (
           <MembersPage />
         ) : section === "policies" ? (
@@ -639,10 +647,17 @@ export function SettingsPage() {
 
   if (section === "archived") return <ArchivedSection />;
 
+  const wideSection =
+    section === "agents" ||
+    section === "appearance" ||
+    section === "general" ||
+    section === "shortcuts" ||
+    section === "model-providers";
+
   return (
     <PageScroll
-      maxWidthClassName="max-w-4xl"
-      contentClassName="px-4 md:px-8"
+      maxWidthClassName={wideSection ? "max-w-6xl" : "max-w-4xl"}
+      contentClassName="@container/settings px-4 md:px-8"
       extraBottom="2.5rem"
       // Reserve the scrollbar's width so the centered column doesn't shift when
       // switching between a page or tab that scrolls and one that doesn't.
@@ -2798,6 +2813,9 @@ function GeneralSection() {
         )}
         <SettingsGroup title="Approvals & Questions" testId="settings-group-approvals">
           <ApprovalTimeoutSettings />
+          <SettingsItem entry={AUTO_REVIEWER_ENTRY} className="mt-5 border-t border-border pt-5">
+            <PermissionReviewerSettings />
+          </SettingsItem>
         </SettingsGroup>
         <SettingsGroup title="Sound alerts" testId="settings-group-sound-alerts">
           <SoundAlertSettings />
@@ -2891,6 +2909,7 @@ function GeneralSection() {
             <ExpandableSettings id="task-board-settings" title={taskBoardText("board.title")}>
               <TaskBoardSettings />
               <TaskBoardSourceSettings />
+              <PersonalAttentionSettingsSection />
             </ExpandableSettings>
           </SettingsGroup>
         )}
@@ -3601,18 +3620,7 @@ function StepperButton({
 function ShortcutsSection() {
   return (
     <Section title="Keyboard shortcuts">
-      <div className="flex flex-col gap-8">
-        <KeyboardShortcutEditor />
-        <div className="border-t border-border pt-6">
-          <h2 className="text-ui font-medium">Mobile controls</h2>
-          <p className="mt-1 text-sm text-muted-foreground">
-            Customize the terminal key bar in the phone layout.
-          </p>
-          <div className="mt-5">
-            <MobileAssistantSettings />
-          </div>
-        </div>
-      </div>
+      <KeyboardShortcutEditor />
     </Section>
   );
 }

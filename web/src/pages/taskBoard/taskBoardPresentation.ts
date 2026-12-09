@@ -1,5 +1,5 @@
 import type { BoardTask } from "./taskBoardData";
-import { t } from "./taskBoardText";
+import { formatDate, t } from "./taskBoardText";
 
 const looksInternal = (value: string) =>
   /^kit[-_]\S+$/i.test(value) ||
@@ -79,3 +79,40 @@ export const activityHistoryValue = (value: string) =>
       /\b[0-9a-f]{16,}\b|\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b/gi,
       t("g6.recordedReference"),
     );
+
+/** Elapsed seconds as `Nm`, `Hh Mm` or `Dd Hh`, never below one minute. */
+export const boardDuration = (seconds: number) => {
+  const hours = Math.floor(seconds / 3600),
+    minutes = Math.max(1, Math.round(seconds / 60)),
+    rest = Math.round((seconds % 3600) / 60);
+  return hours < 1
+    ? `${minutes}m`
+    : hours >= 24
+      ? `${Math.floor(hours / 24)}d ${hours % 24}h`
+      : `${hours}h${rest ? ` ${rest}m` : ""}`;
+};
+
+const localDay = (date: Date) =>
+  `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+const shiftedDay = (now: number, days: number) => {
+  const date = new Date(now);
+  date.setDate(date.getDate() + days);
+  return localDay(date);
+};
+
+/** A moment as the board stamps it: the time today, else yesterday, tomorrow, MM-DD or, past 300 days, the full date. */
+export function boardMoment(at: number, timeOnly = false) {
+  const now = Date.now(),
+    key = localDay(new Date(at)),
+    time = formatDate(at, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  if (timeOnly || key === shiftedDay(now, 0)) return time;
+  const prefix =
+    key === shiftedDay(now, -1)
+      ? t("routes.yesterday")
+      : key === shiftedDay(now, 1)
+        ? t("routes.tomorrow")
+        : now - at > 300 * 86_400_000
+          ? key
+          : key.slice(5);
+  return `${prefix} ${time}`;
+}

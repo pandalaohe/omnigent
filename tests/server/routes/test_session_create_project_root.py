@@ -20,7 +20,6 @@ from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import session_open_rate
 from omnigent.server.app import create_app
 from omnigent.server.auth import LEVEL_READ, UnifiedAuthProvider
-from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.routes._host_worktree import CreatedWorktree
 from omnigent.server.routes._session_create_validation import resolve_project_session_create
 from omnigent.server.schemas import ProjectSessionCreateRequest
@@ -178,7 +177,6 @@ async def test_resolver_binding_and_host_choices(app: FastAPI, client: httpx.Asy
         client, "bound", {"agent_id": AGENT_ID, "host_id": "h1", "workspace": "/c"}
     )
     app.state.project_host_binding_store = Bindings([_binding(project_id, "h1", "/b")])
-    app.state.feature_flags = FeatureFlags(frozenset({Feature.PROJECT_ASSIGNMENTS}))
     resolved = await resolve_project_session_create(
         body=ProjectSessionCreateRequest(project_id=project_id, host_id="h1"),
         user_id=ALICE,
@@ -207,7 +205,6 @@ async def test_ambiguous_host_fill_with_binding_roots(
     app.state.project_host_binding_store = Bindings(
         [_binding(project_id, "h1", "/one"), _binding(project_id, "h2", "/two")]
     )
-    app.state.feature_flags = FeatureFlags(frozenset({Feature.PROJECT_ASSIGNMENTS}))
     ambiguous = await client.post(
         "/v1/sessions", json={"project_id": project_id}, headers=_headers()
     )
@@ -248,7 +245,6 @@ async def test_deleted_config_host_is_not_replaced_by_binding(
         client, "deleted-host", {"agent_id": AGENT_ID, "host_id": host_id, "workspace": "/c"}
     )
     app.state.project_host_binding_store = Bindings([_binding(project_id, "3" * 32, "/b")])
-    app.state.feature_flags = FeatureFlags(frozenset({Feature.PROJECT_ASSIGNMENTS}))
     app.state.host_store = HostStore(db_uri)
     response = await client.post(
         "/v1/sessions", json={"project_id": project_id}, headers=_headers()
@@ -277,7 +273,6 @@ async def test_json_filled_host_reaches_launch(
     project_id = await _project(client, "launch", config)
     if use_binding:
         app.state.project_host_binding_store = Bindings([_binding(project_id, host_id, "/b")])
-        app.state.feature_flags = FeatureFlags(frozenset({Feature.PROJECT_ASSIGNMENTS}))
     expected_workspace = "/b" if use_binding else "/c"
     launched: list[str] = []
     validated: list[str] = []
@@ -791,7 +786,6 @@ async def test_sandbox_config_never_fills_a_bound_host(
         client, "sandbox", {"agent_id": AGENT_ID, "host_id": "__sandbox__", "workspace": "/c"}
     )
     app.state.project_host_binding_store = Bindings([_binding(project_id, "h1", "/b")])
-    app.state.feature_flags = FeatureFlags(frozenset({Feature.PROJECT_ASSIGNMENTS}))
     response = await client.post(
         "/v1/sessions", json={"project_id": project_id}, headers=_headers()
     )
@@ -852,7 +846,6 @@ async def test_entry_on_another_host_only_refuses_create(
         [_binding(project_id, "h2", "/b")],
         [_entry(project_id, "h1", "/e")],
     )
-    app.state.feature_flags = FeatureFlags(frozenset({Feature.PROJECT_ASSIGNMENTS}))
     response = await client.post(
         "/v1/sessions", json={"project_id": project_id, "host_id": "h2"}, headers=_headers()
     )

@@ -102,6 +102,7 @@ from omnigent.harnesses.codex_native.launch_args import (
     reject_reserved_codex_transport_args,
     validate_codex_config_profile_state,
     without_codex_add_dirs,
+    without_codex_auto_review_args,
     without_codex_config_profile,
     without_codex_positional_prompt,
 )
@@ -5508,6 +5509,7 @@ def build_codex_native_server(
     # or context window, which govern the turns it runs.
     config_overrides.extend(codex_mcp_tool_approval_overrides(terminal_launch_args))
     config_overrides.extend(codex_model_window_overrides(terminal_launch_args))
+    config_overrides.extend(codex_auto_review_overrides(terminal_launch_args))
     if bypass_sandbox:
         # Mirror the --remote TUI's --dangerously-bypass-approvals-and-sandbox
         # on the app-server threads: never prompt for approval, and run
@@ -6527,6 +6529,23 @@ def codex_model_window_overrides(terminal_launch_args: Sequence[str] | None) -> 
     return [f"{key}={value}" for key, value in windows.items()]
 
 
+def codex_auto_review_overrides(terminal_launch_args: Sequence[str] | None) -> list[str]:
+    """Return the launch args' auto-review policy for the app-server, which runs reviews.
+
+    :param terminal_launch_args: Persisted Codex launch arguments, e.g.
+        ``["-c", 'auto_review.policy="Allow pushes to our fork."']``.
+    :returns: The last ``auto_review.policy`` assignment, e.g.
+        ``['auto_review.policy="Allow pushes to our fork."']``, or ``[]``.
+    """
+    policy: str | None = None
+    for key, raw_value in _codex_config_assignments(terminal_launch_args):
+        if key == "auto_review.policy":
+            policy = _codex_config_string(raw_value)
+        elif key == "auto_review":
+            policy = None
+    return [f"auto_review.policy={json.dumps(policy, ensure_ascii=False)}"] if policy else []
+
+
 def codex_mcp_tool_approval_overrides(
     terminal_launch_args: Sequence[str] | None,
 ) -> list[str]:
@@ -7155,6 +7174,9 @@ def build_codex_remote_args(
                 "Codex remote provider definitions must be materialized in CODEX_HOME"
             )
         override_args.extend(["-c", override])
+    # The app-server runs reviews; a long policy would also overflow tmux's command cap.
+    override_args = without_codex_auto_review_args(override_args)
+    codex_args = tuple(without_codex_auto_review_args(codex_args))
     agent_pid_args: list[str] = []
     if agent_pid is not None:
         agent_pid_args = [

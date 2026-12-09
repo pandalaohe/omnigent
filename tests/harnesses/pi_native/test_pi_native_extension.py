@@ -2611,12 +2611,13 @@ require(extensionPath)(pi);
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def test_input_required_approve_round_trips_then_executes(tmp_path: Path) -> None:
+@pytest.mark.parametrize("approval", ["legacy", "recorded", "transient", "expired"])
+def test_input_required_approve_round_trips_then_executes(tmp_path: Path, approval: str) -> None:
     """An ASK-gated bridged tool resolves the elicitation and retries once.
 
     On the initial ``tools/call`` the /mcp proxy returns an MCP ``input_required``
     (MRTR) envelope instead of executing. The extension must:
-      1. long-poll ``/policies/evaluate`` for the human verdict (ALLOW here),
+      1. read the original card's verdict, or evaluate separately on older servers,
       2. retry ``tools/call`` ONCE with ``requestState`` + ``inputResponses``
          carrying the proxy's elicitation id and ``{action: "accept"}``,
       3. surface the executed output to Pi with ``isError: false``.
@@ -2641,6 +2642,8 @@ const path = require("path");
 
 const extensionPath = process.argv[1];
 const tmpDir = process.argv[2];
+const approval = process.argv[3];
+const serverRecordsVerdict = approval !== "legacy";
 const inboxDir = path.join(tmpDir, "inbox");
 const configPath = path.join(tmpDir, "config.json");
 
@@ -2669,8 +2672,28 @@ const REQUEST_STATE = JSON.stringify({ elicitation_id: ELICIT_ID, session_id: "c
 
 const mcpCalls = [];
 let mcpCallCount = 0;
+let verdictReads = 0;
+let cancellations = 0;
+const started = Date.now();
 global.fetch = async (url, request) => {
+  if (url.endsWith("/elicitations/" + ELICIT_ID + "/resolve")) {
+    assert.equal(request.method, "POST");
+    assert.deepEqual(JSON.parse(request.body), { action: "cancel" });
+    cancellations += 1;
+    return { ok: true };
+  }
+  if (typeof url === "string" && url.endsWith("/elicitations/" + ELICIT_ID)) {
+    assert.equal(serverRecordsVerdict, true);
+    verdictReads += 1;
+    if (approval === "transient" && verdictReads === 1) return { ok: false, status: 503 };
+    if (approval === "expired") {
+      Date.now = () => started + 31_000;
+      return { ok: true, json: async () => ({ status: "pending" }) };
+    }
+    return { ok: true, json: async () => ({ status: "resolved", approval_action: "accept" }) };
+  }
   if (typeof url === "string" && url.indexOf("/policies/evaluate") !== -1) {
+    assert.equal(serverRecordsVerdict, false);
     // The server-side ASK park collapses to a hard ALLOW after the human approves.
     return { ok: true, json: async () => ({ result: "POLICY_ACTION_ALLOW" }) };
   }
@@ -2689,6 +2712,7 @@ global.fetch = async (url, request) => {
             resultType: "input_required",
             inputRequests: { [ELICIT_ID]: { method: "elicitation/create", params: {} } },
             requestState: REQUEST_STATE,
+            ...(serverRecordsVerdict ? { _meta: { "omnigent/policyApprovalTimeout": 30 } } : {}),
           },
         };
       },
@@ -2716,9 +2740,17 @@ require(extensionPath)(pi);
 
 (async () => {
   const result = await registered.sys_os_shell.execute("call-1", {});
+  if (approval === "expired") {
+    assert.equal(mcpCallCount, 1);
+    assert.equal(cancellations, 1);
+    assert.equal(result.isError, true);
+    return;
+  }
 
   // Exactly two /mcp calls: the initial ASK and ONE approval retry.
   assert.equal(mcpCallCount, 2, JSON.stringify(mcpCalls));
+  assert.equal(verdictReads, approval === "transient" ? 2 : serverRecordsVerdict ? 1 : 0);
+  assert.equal(cancellations, 0);
   const retry = mcpCalls[1].body;
   assert.equal(retry.id, 2, "retry must use a different JSON-RPC id");
   assert.equal(retry.params.requestState, REQUEST_STATE);
@@ -2738,7 +2770,14 @@ require(extensionPath)(pi);
 
     _ready_permission_state(tmp_path, "conv_abc")
     result = subprocess.run(
-        [node, "-e", script, str(extension_path), str(tmp_path)],
+        [
+            node,
+            "-e",
+            script,
+            str(extension_path),
+            str(tmp_path),
+            approval,
+        ],
         capture_output=True,
         check=False,
         text=True,

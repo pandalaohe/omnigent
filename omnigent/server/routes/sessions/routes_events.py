@@ -51,9 +51,6 @@ from omnigent.entities.subagent_retry import (
     ControlInputReference,
     ControlInputResolution,
     InputExecutionClaim,
-    InputExecutionReceipt,
-    RetryExecutionGuard,
-    retry_identity,
 )
 from omnigent.entities.subagent_terminal import (
     EMPTY_SUBAGENT_RESULT_ITEM,
@@ -84,7 +81,11 @@ from omnigent.host.frames import (
 )
 from omnigent.inner.native_attachments import parse_data_uri
 from omnigent.mcp_selection import mcp_selection_revision, selected_mcp_spec
-from omnigent.native.input_diagnostics import input_attributes
+from omnigent.native.input_diagnostics import (
+    input_attributes,
+    log_native_input_timing,
+    native_input_timing_start,
+)
 from omnigent.native_subagent_snapshot import parse_native_subagent_snapshot
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
@@ -231,6 +232,7 @@ from omnigent.server.routes._sessions.common import (
     _HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S,
     _INTERRUPT_TYPE,
     _MCP_ELICITATION_TYPE,
+    _RETIRED_SERVER_OWNED_EVENT_KEYS,
     _RETRY_SESSION_TYPE,
     _SLASH_COMMAND_TYPE,
     _SNAPSHOT_RUNNER_TIMEOUT_S,
@@ -417,22 +419,11 @@ from omnigent.server.subagent_activity import (
 from omnigent.server.subagent_retry_admission import (
     ControlDeliveryRefused,
     ControlDispatch,
-    RetryChainPage,
-    RetryDispatchRefused,
-    RetryFinalizeRequest,
-    RetryInputControl,
-    RetryReplacement,
-    RetryResultReceipt,
-    RetryTerminalRequest,
     SubagentRetryAdmission,
-    active_final_dispatch,
-    active_retry_dispatch,
     control_dispatch_scope,
     control_not_sent,
     control_transport_event,
     control_was_not_sent,
-    final_dispatch_scope,
-    retry_dispatch_scope,
 )
 from omnigent.server.user_preferences_store import read_keep_warm_settings
 from omnigent.session_event_batch import (
@@ -813,7 +804,7 @@ def _is_batchable_external_item(event: SessionEventInput) -> bool:
         or event.tools
         # A child-history recovery item keeps its per-entry replay-cursor checks.
         or "recovery_after" in event.data
-        or any(key in event.data for key in ("startup_attempt", "startup_required"))
+        or any(key in event.data for key in _RETIRED_SERVER_OWNED_EVENT_KEYS)
         or any(
             key in event.data
             for key in ("peer_message_id", "peer_delivery", "peer_delivery_start")
@@ -1815,10 +1806,13 @@ def register_events_routes(
                 return user_id, conv
             if _has_bound_runner_authority(request, conv):
                 return user_id, conv
+        require_owner = external_transcript or (
+            isinstance(request, Request) and getattr(request.state, "require_owner", False)
+        )
         access = await _require_access_and_level(
             user_id,
             session_id,
-            LEVEL_OWNER if external_transcript else LEVEL_EDIT,
+            LEVEL_OWNER if require_owner else LEVEL_EDIT,
             permission_store,
             conversation_store,
         )
@@ -1906,7 +1900,6 @@ def register_events_routes(
         """
         from omnigent.server.subtree_cancel import strip_http_cancel_stamp
 
-        user_id = _get_user_id(request, auth_provider)
         if isinstance(body, list):
             if not body:
                 raise OmnigentError(
@@ -1919,6 +1912,12 @@ def register_events_routes(
                     code=ErrorCode.INVALID_INPUT,
                 )
         events = body if isinstance(body, list) else [body]
+        timing_started_ns = (
+            native_input_timing_start()
+            if any(event.type == "message" for event in events)
+            else None
+        )
+        user_id = _get_user_id(request, auth_provider)
         for event in events:
             event.data.pop("_input_approval_wait_seconds", None)
             strip_http_cancel_stamp(event.data)
@@ -1967,6 +1966,7 @@ def register_events_routes(
                                     if event.type in _IN_FLIGHT_EVENT_TYPES
                                     else None,
                                     scope_checked=True,
+                                    timing_started_ns=timing_started_ns,
                                 )
                                 acks.append(ack)
                                 touched = touched or _event_touches_recent(event, ack)
@@ -1994,6 +1994,7 @@ def register_events_routes(
                     session_id,
                     body,
                     in_flight=in_flight if body.type in _IN_FLIGHT_EVENT_TYPES else None,
+                    timing_started_ns=timing_started_ns,
                 )
             except SteerRefusedError as exc:
                 from fastapi.responses import JSONResponse
@@ -2384,6 +2385,7 @@ def register_events_routes(
         require_init_success: bool = False,
         trusted_peer: bool = False,
         scope_checked: bool = False,
+        timing_started_ns: int | None = None,
     ) -> dict[str, bool | str | None]:
         """
         Submit a session event (input message, tool output,
@@ -2482,6 +2484,7 @@ def register_events_routes(
             control and internal transient events.
         :raises OmnigentError: 404 if no session exists.
         """
+        input_timing: Callable[[str], None] | None = None
         successor_id = await _subagent_wake_successor(request, session_id, body)
         if successor_id is None:
             return {"queued": False}
@@ -2572,6 +2575,7 @@ def register_events_routes(
                 isinstance(request, Request) and getattr(request.state, "runtime_notice", False)
             ):
                 body.data["runtime_notice"] = True
+            # Retired retry keys stay scrubbed so an older runner never sees caller values.
             for key in (
                 "auto_retry",
                 "retry_guard",
@@ -2586,9 +2590,6 @@ def register_events_routes(
                 "workflow_answer_digest",
             ):
                 body.data.pop(key, None)
-            retry_guard = active_retry_dispatch()
-            if retry_guard is not None:
-                body.data["auto_retry"] = retry_guard.metadata.model_dump(mode="json")
             service = getattr(request.app.state, "subagent_retry_admission", None)
             stable_input = body.data.get("stable_id")
             workflow_answer = (
@@ -2601,19 +2602,9 @@ def register_events_routes(
             )
             if workflow_answer:
                 body.data["workflow_answer"] = True
-            if service is not None and isinstance(stable_input, str):
-                receipt = await asyncio.to_thread(service.journal.get_input, stable_input)
-                final_input = active_final_dispatch()
-                trusted_input = (
-                    retry_guard is not None and retry_guard.input_id == stable_input
-                ) or (final_input is not None and final_input.input_id == stable_input)
-                if receipt is not None and receipt.kind in {"retry", "wake"} and not trusted_input:
-                    raise HTTPException(409, "Input identity is reserved for system delivery")
-            if service is not None and (
-                conv.parent_conversation_id
-                or active_final_dispatch() is not None
-                or workflow_answer
-            ):
+                if service is not None:
+                    receipt = await asyncio.to_thread(service.journal.get_input, stable_input)
+            if service is not None and (conv.parent_conversation_id or workflow_answer):
                 body.data["_input_admission_required"] = True
             raw_content = body.data.get("content")
             notice_text = (
@@ -2624,7 +2615,6 @@ def register_events_routes(
             runner_runtime_notice = (
                 _has_runner_created_by_authority(request, conv)
                 and not workflow_answer
-                and retry_guard is None
                 and AGENT_SESSION_HEADER not in request.headers
                 and ORCHESTRATION_SOURCE_HEADER not in request.headers
                 and (
@@ -2637,7 +2627,6 @@ def register_events_routes(
             )
             if not body.data.get("peer_message_id") and (
                 (isinstance(request, Request) and getattr(request.state, "runtime_notice", False))
-                or active_final_dispatch() is not None
                 or runner_runtime_notice
             ):
                 body.data["_runtime_notice"] = True
@@ -2672,6 +2661,7 @@ def register_events_routes(
         # A person writing to the session, not an agent, workflow or runner.
         human_input = (
             isinstance(request, Request)
+            and not getattr(request.state, "runtime_notice", False)
             and not peer_message
             and body.workflow_run_id is None
             and not request.headers.get(ORCHESTRATION_SOURCE_HEADER)
@@ -2841,6 +2831,7 @@ def register_events_routes(
                     acting_user_id=acting_user_id,
                     require_init_success=require_init_success,
                     trusted_peer=trusted_peer or peer_message,
+                    timing_started_ns=timing_started_ns,
                 )
                 return {**ack, "redirected_to": ack.get("redirected_to") or target_id}
         native_shell_authorized = False
@@ -2855,6 +2846,16 @@ def register_events_routes(
             )
             native_shell_authorized = True
         if body.type == "message" and _is_native_terminal_session(conv):
+            if timing_started_ns is not None:
+                input_timing = partial(
+                    log_native_input_timing,
+                    _logger,
+                    "native_first_input_dispatch",
+                    session_id,
+                    body.data.get("stable_id"),
+                    timing_started_ns,
+                )
+                input_timing("authorized_ingress")
             _logger.info(
                 "Native input received before runner initialization",
                 extra=debug_event(
@@ -2884,7 +2885,7 @@ def register_events_routes(
                 "SDK peer terminal metadata requires the current bound runner",
                 code=ErrorCode.FORBIDDEN,
             )
-        if any(key in body.data for key in ("startup_attempt", "startup_required")):
+        if any(key in body.data for key in _RETIRED_SERVER_OWNED_EVENT_KEYS):
             raise OmnigentError("Startup metadata is server-owned", code=ErrorCode.FORBIDDEN)
         if not trusted_peer and (
             any(
@@ -3269,7 +3270,10 @@ def register_events_routes(
         if (
             (body.type == "message" and body.data.get("role", "user") == "user")
             or body.type in (_INTERRUPT_TYPE, _STOP_SESSION_TYPE, _CLEAR_TYPE)
-        ) and not (isinstance(request, StartupInputContext) and request.recovery_id is not None):
+        ) and not (
+            (isinstance(request, Request) and getattr(request.state, "runtime_notice", False))
+            or (isinstance(request, StartupInputContext) and request.recovery_id is not None)
+        ):
             from omnigent.server.turn_recovery import cancel_turn_recovery
 
             await cancel_turn_recovery(conversation_store, session_id)
@@ -3288,6 +3292,10 @@ def register_events_routes(
                         headers=request.headers,
                         first=False,
                         while_label=LABEL,
+                        runtime_notice=(
+                            isinstance(request, Request)
+                            and getattr(request.state, "runtime_notice", False)
+                        ),
                     )
                 except ConversationLabelConditionFailed:
                     refreshed = await asyncio.to_thread(
@@ -3410,6 +3418,10 @@ def register_events_routes(
                 headers=request.headers,
                 first=False,
                 held_runner_id=current.runner_id,
+                runtime_notice=(
+                    isinstance(request, Request)
+                    and getattr(request.state, "runtime_notice", False)
+                ),
             )
             await startup.deliver_pending(request.app, session_id, current)
             return {
@@ -3570,8 +3582,10 @@ def register_events_routes(
                 else:
                     return _output_verdict
         elif body.type == "function_call" and body.data.get("evaluate_policy"):
+            from omnigent.server.permission_reviewer import DEFAULT_CARD_WAIT_S
             from omnigent.server.session_collab import require_session_tool_allowed
 
+            eval_started = time.monotonic()
             arguments = body.data.get("arguments")
             if isinstance(arguments, str):
                 with contextlib.suppress(ValueError):
@@ -3596,6 +3610,11 @@ def register_events_routes(
                 agent_store,
                 runner_router,
                 actor=_actor,
+                permission_store=permission_store,
+                user_preferences_store=getattr(request.app.state, "user_preferences_store", None),
+                host_registry=getattr(request.app.state, "host_registry", None),
+                user_id=user_id,
+                caller_deadline=eval_started + DEFAULT_CARD_WAIT_S,
             )
             if _tool_verdict is not None:
                 return _tool_verdict
@@ -4507,6 +4526,14 @@ def register_events_routes(
                         type="session.compaction_count.changed"
                     ).model_dump(exclude_none=True),
                 )
+                if getattr(request.app.state, "attention_hub", None) is not None:
+                    from omnigent.server.attention.star import maybe_enqueue_star_list_for_app
+
+                    await asyncio.to_thread(
+                        maybe_enqueue_star_list_for_app,
+                        request.app.state,
+                        conv,
+                    )
             return {
                 "queued": True,
                 "item_id": persisted[0].id,
@@ -6699,6 +6726,8 @@ def register_events_routes(
                         else None
                     ),
                 )
+        if input_timing is not None:
+            input_timing("runner_resolved")
         # A flipped collaboration or terminal-tools setting re-sends the
         # session-init envelope before this forward.
         if not _runner_needs_session_init and body.type in ("message", _SLASH_COMMAND_TYPE):
@@ -6724,6 +6753,8 @@ def register_events_routes(
             # Idle reconnects defer initialization until the next interaction.
             # The initializer coalesces completed handshakes for this generation.
             # Input is already persisted; only this forward should start its turn.
+            if input_timing is not None:
+                input_timing("runner_init_started")
             native_terminal_ready = await _ensure_runner_session_initialized(
                 session_id,
                 conv,
@@ -6734,15 +6765,10 @@ def register_events_routes(
                 require_success=require_init_success,
                 trigger="web_message",
             )
-        # A legacy receiver cannot enforce the final execution fence.
-        if (active_retry_dispatch() is not None or active_final_dispatch() is not None) and (
-            runner_router is None
-            or not conv.runner_id
-            or not runner_router.runner_has_capability(
-                conv.runner_id, "subagent_retry_admission_v1"
-            )
-        ):
-            raise RetryDispatchRefused("runner_admission_unsupported")
+            if input_timing is not None:
+                input_timing("runner_init_finished")
+        if input_timing is not None:
+            input_timing("relay_check_started")
         await _ensure_runner_relay_ready(
             session_id,
             conv.runner_id,
@@ -6750,7 +6776,9 @@ def register_events_routes(
             conversation_store,
             conversation=conv,
         )
-        _agent = agent_store.get(conv.agent_id) if conv.agent_id else None
+        if input_timing is not None:
+            input_timing("relay_check_finished")
+        _agent = await asyncio.to_thread(agent_store.get, conv.agent_id) if conv.agent_id else None
         # Determine whether the agent has MCP servers so the runner's
         # proxy_stream handler knows to initialise ProxyMcpManager.
         # agent_cache.load() is O(1) on a warm in-memory cache; the
@@ -6909,6 +6937,7 @@ def register_events_routes(
             host_registry=getattr(request.app.state, "host_registry", None),
             startup_input=request if isinstance(request, StartupInputContext) else None,
             allow_terminals=turn_allow_terminals,
+            input_timing=input_timing,
         )
         if not dispatch.forwarded and (
             comment_ids
@@ -6966,6 +6995,7 @@ def register_events_routes(
         require_init_success: bool = False,
         trusted_peer: bool = False,
         scope_checked: bool = False,
+        timing_started_ns: int | None = None,
     ) -> dict[str, bool | str | None]:
         service = getattr(request.app.state, "subagent_retry_admission", None)
         control_id = None
@@ -7005,6 +7035,7 @@ def register_events_routes(
                         require_init_success=require_init_success,
                         trusted_peer=trusted_peer,
                         scope_checked=scope_checked,
+                        timing_started_ns=timing_started_ns,
                     )
             except asyncio.CancelledError:
                 # An interrupted waiter cannot prove an in-flight control failed.
@@ -7060,454 +7091,6 @@ def register_events_routes(
             raise HTTPException(503, "Retry admission is unavailable")
         return service
 
-    async def _retry_parent(request: Request, parent_id: str):
-        service = _retry_admission(request)
-        parent = await asyncio.to_thread(conversation_store.get_conversation, parent_id)
-        if parent is None or not _has_bound_runner_authority(request, parent):
-            raise HTTPException(403, "Current inbox runner authority required")
-        return service, parent
-
-    @event_router.post("/sessions/{parent_id}/retry-owner", include_in_schema=False)
-    async def retry_claim_owner(request: Request, parent_id: str):
-        service, parent = await _retry_parent(request, parent_id)
-        assert parent.runner_id is not None
-        owner = await asyncio.to_thread(service.journal.get_owner, parent_id)
-        if owner is not None and owner.runner_id == parent.runner_id:
-            return owner
-        owner = await asyncio.to_thread(
-            service.journal.claim_owner,
-            parent_id,
-            parent.runner_id,
-            expected_epoch=owner.epoch if owner else 0,
-        )
-        if owner is None:
-            raise HTTPException(409, "Inbox owner changed")
-        return owner
-
-    @event_router.post("/sessions/{parent_id}/retry-terminals", include_in_schema=False)
-    async def retry_record_terminal(request: Request, parent_id: str, body: RetryTerminalRequest):
-        service, parent = await _retry_parent(request, parent_id)
-        if body.owner.parent_id != parent.id or body.owner.runner_id != parent.runner_id:
-            raise HTTPException(409, "Inbox owner changed")
-        child = await asyncio.to_thread(
-            conversation_store.get_conversation, body.terminal.child_id
-        )
-        if (
-            child is None
-            or child.parent_conversation_id != parent_id
-            or body.terminal.parent_id != parent_id
-        ):
-            raise HTTPException(400, "Terminal belongs to another parent")
-        if (
-            body.terminal.identity_diagnostic
-            or body.terminal.input_generation is None
-            or body.terminal.event_kind != "turn_terminal"
-        ):
-            return None
-        assert body.terminal.input_id is not None
-        receipt = await asyncio.to_thread(service.journal.get_input, body.terminal.input_id)
-        chain_id = (
-            receipt.chain_id
-            if receipt and receipt.chain_id
-            else retry_identity(
-                "subagent-chain", body.terminal.child_id, body.terminal.turn_id or ""
-            )
-        )
-        chain = await asyncio.to_thread(service.journal.get_chain, chain_id)
-        if chain is not None:
-            current_owner = await asyncio.to_thread(service.journal.get_owner, parent_id)
-            recovery_owner = (
-                body.terminal.recovered
-                and chain.parent_id == parent_id
-                and current_owner == body.owner
-            )
-            if not recovery_owner and not await asyncio.to_thread(
-                service._owns, chain, body.owner
-            ):
-                raise HTTPException(409, "Inbox owner changed")
-            return await asyncio.to_thread(
-                service.journal.record_terminal,
-                chain_id,
-                body.terminal,
-                owner=body.owner,
-                observed_at=body.observed_at,
-            )
-        if body.limit == 0 or body.terminal.recovered or body.terminal.status != "failed":
-            return None
-        return await asyncio.to_thread(
-            service.journal.open_chain,
-            body.terminal,
-            owner=body.owner,
-            limit=body.limit,
-            observed_at=body.observed_at,
-        )
-
-    async def _retry_chain_owner(
-        request: Request, parent_id: str, chain_id: str, body: RetryInputControl
-    ):
-        service, _ = await _retry_parent(request, parent_id)
-        chain = await asyncio.to_thread(service.journal.get_chain, chain_id)
-        if chain is None:
-            raise HTTPException(404, "Retry chain not found")
-        if chain.parent_id != parent_id or not await asyncio.to_thread(
-            service._owns, chain, body.owner
-        ):
-            raise HTTPException(409, "Inbox owner changed")
-        return service, chain
-
-    @event_router.post("/sessions/{parent_id}/retry-chains", include_in_schema=False)
-    async def retry_list_chains(request: Request, parent_id: str, body: RetryChainPage):
-        service, parent = await _retry_parent(request, parent_id)
-        if body.owner.parent_id != parent.id or body.owner.runner_id != parent.runner_id:
-            raise HTTPException(409, "Inbox owner changed")
-        return await asyncio.to_thread(
-            service.journal.list_chains, owner=body.owner, after=body.after
-        )
-
-    @event_router.post(
-        "/sessions/{parent_id}/retry-chains/{chain_id}/recover", include_in_schema=False
-    )
-    async def retry_recover_chain(
-        request: Request, parent_id: str, chain_id: str, body: RetryInputControl
-    ):
-        service, parent = await _retry_parent(request, parent_id)
-        if (
-            body.owner.parent_id != parent.id
-            or body.owner.runner_id != parent.runner_id
-            or body.expected_version is None
-        ):
-            raise HTTPException(409, "Current owner and chain version required")
-        chain = await asyncio.to_thread(
-            service.journal.take_over,
-            chain_id,
-            owner=body.owner,
-            expected_version=body.expected_version,
-        )
-        if chain is None:
-            raise HTTPException(409, "Retry chain changed")
-        return chain
-
-    @event_router.post(
-        "/sessions/{parent_id}/retry-chains/{chain_id}/adopt", include_in_schema=False
-    )
-    async def retry_adopt_chain(
-        request: Request, parent_id: str, chain_id: str, body: RetryInputControl
-    ):
-        service, parent = await _retry_parent(request, parent_id)
-        if (
-            body.owner.parent_id != parent.id
-            or body.owner.runner_id != parent.runner_id
-            or body.expected_version is None
-        ):
-            raise HTTPException(409, "Current successor and chain version required")
-        chain = await asyncio.to_thread(
-            service.journal.adopt_parent,
-            chain_id,
-            successor=body.owner,
-            expected_version=body.expected_version,
-        )
-        if chain is None:
-            raise HTTPException(409, "Recorded succession required")
-        return chain
-
-    @event_router.post(
-        "/sessions/{parent_id}/retry-chains/{chain_id}/control", include_in_schema=False
-    )
-    async def retry_chain_control(
-        request: Request, parent_id: str, chain_id: str, body: RetryInputControl
-    ):
-        service, chain = await _retry_chain_owner(request, parent_id, chain_id, body)
-        return await asyncio.to_thread(service.journal.get_control, chain.child_id)
-
-    @event_router.post(
-        "/sessions/{parent_id}/retry-chains/{chain_id}/supersede", include_in_schema=False
-    )
-    async def retry_supersede_chain(
-        request: Request, parent_id: str, chain_id: str, body: RetryReplacement
-    ):
-        service, chain = await _retry_chain_owner(request, parent_id, chain_id, body)
-        if body.expected_version != chain.version:
-            raise HTTPException(409, "Retry chain changed")
-        return await asyncio.to_thread(
-            service.journal.supersede,
-            chain_id,
-            owner=body.owner,
-            expected_version=chain.version,
-            replacement_input_id=body.input_id,
-        )
-
-    @event_router.post(
-        "/sessions/{parent_id}/retry-chains/{chain_id}/final", include_in_schema=False
-    )
-    async def retry_read_final(
-        request: Request, parent_id: str, chain_id: str, body: RetryInputControl
-    ):
-        service, _chain = await _retry_chain_owner(request, parent_id, chain_id, body)
-        return await asyncio.to_thread(service.journal.get_final, chain_id)
-
-    @event_router.post(
-        "/sessions/{parent_id}/retry-chains/{chain_id}/inbox", include_in_schema=False
-    )
-    async def retry_record_inbox(
-        request: Request, parent_id: str, chain_id: str, body: RetryResultReceipt
-    ):
-        service, _chain = await _retry_chain_owner(request, parent_id, chain_id, body)
-        return await asyncio.to_thread(
-            service.journal.record_inbox, chain_id, owner=body.owner, result_id=body.result_id
-        )
-
-    @event_router.post(
-        "/sessions/{parent_id}/retry-chains/{chain_id}/drain", include_in_schema=False
-    )
-    async def retry_record_drain(
-        request: Request, parent_id: str, chain_id: str, body: RetryResultReceipt
-    ):
-        service, _chain = await _retry_chain_owner(request, parent_id, chain_id, body)
-        return await asyncio.to_thread(
-            service.journal.record_drain, chain_id, owner=body.owner, result_id=body.result_id
-        )
-
-    @event_router.post(
-        "/sessions/{parent_id}/retry-chains/{chain_id}/wake", include_in_schema=False
-    )
-    async def retry_dispatch_final_wake(
-        request: Request, parent_id: str, chain_id: str, body: RetryInputControl
-    ):
-        service, _chain = await _retry_chain_owner(request, parent_id, chain_id, body)
-        final = await asyncio.to_thread(service.journal.get_final, chain_id)
-        if final is None:
-            raise HTTPException(409, "Retry final not committed")
-        receipt = await asyncio.to_thread(service.journal.get_input, final.notice_id)
-        if receipt is None:
-            raise HTTPException(409, "Final input missing")
-        if final.drain_receipt or receipt.state in {"accepted", "closed", "rejected"}:
-            return {"state": receipt.state, "receipt": receipt}
-        if final.inbox_parent_id != parent_id:
-            return {"state": "pending", "reason": "inbox_not_confirmed"}
-        if receipt.state == "prepared":
-            claimed = await asyncio.to_thread(
-                service.journal.claim_input, receipt.input_id, owner=body.owner
-            )
-            if claimed is None or not claimed.claimed:
-                return {"state": "pending", "reason": "input_claim_changed"}
-            receipt = claimed.receipt
-        reason = None
-        try:
-            with final_dispatch_scope(service, body.owner, receipt):
-                result = await _post_event_impl(
-                    request, parent_id, SessionEventInput.model_validate(receipt.payload)
-                )
-            if result.get("reason") == "subtree_cancelled":
-                await asyncio.to_thread(
-                    service.journal.close_input,
-                    receipt.input_id,
-                    owner=body.owner,
-                    expected_version=receipt.version,
-                    reason={"code": "subtree_cancelled"},
-                )
-                reason = {"code": "subtree_cancelled"}
-            elif result.get("denied"):
-                reason = {"code": "admission_denied", "detail": result.get("reason")}
-            elif result.get("forwarded") is False or result.get("queued") is False:
-                reason = {"code": "not_forwarded", "detail": result}
-        except (RetryDispatchRefused, OmnigentError, HTTPException) as exc:
-            reason = {"code": getattr(exc, "reason", "routing_error"), "detail": str(exc)}
-        current = await asyncio.to_thread(service.journal.get_input, final.notice_id)
-        return {
-            "state": current.state if current else "pending",
-            "receipt": current,
-            "reason": reason,
-        }
-
-    @event_router.post(
-        "/sessions/{parent_id}/retry-chains/{chain_id}/read", include_in_schema=False
-    )
-    async def retry_read_chain(
-        request: Request, parent_id: str, chain_id: str, body: RetryInputControl
-    ):
-        _, chain = await _retry_chain_owner(request, parent_id, chain_id, body)
-        return chain
-
-    @event_router.post(
-        "/sessions/{parent_id}/retry-chains/{chain_id}/check", include_in_schema=False
-    )
-    async def retry_check_chain(
-        request: Request, parent_id: str, chain_id: str, body: RetryInputControl
-    ):
-        service, chain = await _retry_chain_owner(request, parent_id, chain_id, body)
-        return await service.check_before_retry(chain)
-
-    @event_router.post(
-        "/sessions/{parent_id}/retry-chains/{chain_id}/prepare", include_in_schema=False
-    )
-    async def retry_prepare_chain(
-        request: Request, parent_id: str, chain_id: str, body: RetryInputControl
-    ):
-        service, chain = await _retry_chain_owner(request, parent_id, chain_id, body)
-        if body.expected_version != chain.version:
-            raise HTTPException(409, "Retry chain changed")
-        return await asyncio.to_thread(
-            service.journal.prepare_attempt,
-            chain_id,
-            owner=body.owner,
-            expected_version=chain.version,
-            now=service.clock(),
-        )
-
-    @event_router.post(
-        "/sessions/{parent_id}/retry-chains/{chain_id}/finalize", include_in_schema=False
-    )
-    async def retry_finalize_chain(
-        request: Request, parent_id: str, chain_id: str, body: RetryFinalizeRequest
-    ):
-        service, _chain = await _retry_chain_owner(request, parent_id, chain_id, body)
-        if body.expected_version is None:
-            raise HTTPException(400, "Expected chain version required")
-        return await asyncio.to_thread(
-            service.journal.finalize,
-            chain_id,
-            owner=body.owner,
-            expected_version=body.expected_version,
-            outcome=body.outcome,
-            wake_payload=body.wake_payload,
-        )
-
-    async def _retry_input_owner(
-        request: Request, session_id: str, input_id: str, control: RetryInputControl
-    ):
-        service = _retry_admission(request)
-        # Receipt controls belong to the current parent inbox runner; user edit
-        # permission alone cannot mint execution or close another runner's input.
-        parent = await asyncio.to_thread(
-            conversation_store.get_conversation, control.owner.parent_id
-        )
-        if parent is None or not _has_bound_runner_authority(request, parent):
-            raise HTTPException(403, "Current inbox runner authority required")
-        receipt = await asyncio.to_thread(service.journal.get_input, input_id)
-        chain = (
-            await asyncio.to_thread(service.journal.get_chain, receipt.chain_id)
-            if receipt and receipt.chain_id
-            else None
-        )
-        if chain is None or receipt is None or receipt.target_id != session_id:
-            raise HTTPException(404, "Retry input not found")
-        if not await asyncio.to_thread(service._owns, chain, control.owner):
-            raise HTTPException(409, "Inbox owner changed")
-        return service, chain, receipt
-
-    @event_router.post(
-        "/sessions/{session_id}/retry-inputs/{input_id}/lookup", include_in_schema=False
-    )
-    async def retry_input_lookup(
-        request: Request, session_id: str, input_id: str, body: RetryInputControl
-    ):
-        service, _, _ = await _retry_input_owner(request, session_id, input_id, body)
-        return await service.lookup_or_close_input(
-            input_id, owner=body.owner, expected_version=body.expected_version, reason=body.reason
-        )
-
-    @event_router.post(
-        "/sessions/{session_id}/retry-inputs/{input_id}/dispatch", include_in_schema=False
-    )
-    async def retry_input_dispatch(
-        request: Request, session_id: str, input_id: str, body: RetryInputControl
-    ):
-        service, chain, receipt = await _retry_input_owner(request, session_id, input_id, body)
-        if receipt.kind != "retry":
-            raise HTTPException(409, "Input is not a child retry")
-        if receipt.state != "prepared":
-            return await service.lookup_or_close_input(input_id, owner=body.owner)
-        checked = await service.check_before_retry(chain)
-        if not checked.ready:
-            return await service.lookup_or_close_input(
-                input_id,
-                owner=body.owner,
-                expected_version=receipt.version,
-                reason={"code": checked.reason},
-            )
-        from omnigent.runner.policy_proxy import _ASK_GATE_DELIVERY_TIMEOUT
-
-        claimed = await asyncio.to_thread(
-            service.journal.claim_input,
-            input_id,
-            owner=body.owner,
-            admission_deadline=service.clock() + _ASK_GATE_DELIVERY_TIMEOUT.read,
-        )
-        if claimed is None or not claimed.claimed:
-            return await service.lookup_or_close_input(input_id, owner=body.owner)
-        guard = RetryExecutionGuard(
-            chain_id=chain.chain_id,
-            input_id=input_id,
-            owner=body.owner,
-            expected_turn_id=chain.expected_turn_id,
-            expected_input_generation=chain.expected_input_generation,
-            attempt=receipt.attempt,
-            of=chain.limit,
-        )
-        reason = None
-        try:
-            with retry_dispatch_scope(service, guard, claimed_version=claimed.receipt.version):
-                result = await _post_event_impl(
-                    request, session_id, SessionEventInput.model_validate(receipt.payload)
-                )
-            if result.get("reason") == "subtree_cancelled":
-                await asyncio.to_thread(
-                    service.journal.close_input,
-                    receipt.input_id,
-                    owner=body.owner,
-                    expected_version=receipt.version,
-                    reason={"code": "subtree_cancelled"},
-                )
-                reason = {"code": "subtree_cancelled"}
-            elif result.get("denied"):
-                reason = {"code": "admission_denied", "detail": result.get("reason")}
-            elif result.get("forwarded") is False or result.get("queued") is False:
-                reason = {"code": "not_forwarded", "detail": result}
-        except RetryDispatchRefused as exc:
-            reason = None if exc.reason == "input_already_claimed" else {"code": exc.reason}
-        except OmnigentError as exc:
-            reason = {"code": str(exc.code), "detail": exc.message}
-        except HTTPException as exc:
-            reason = {"code": "routing_error", "detail": exc.detail}
-        # A successful POST, including an SSE transport, is still only pending
-        # until the authenticated final consumer writes its execution receipt.
-        current = await asyncio.to_thread(service.journal.get_input, input_id)
-        return await service.lookup_or_close_input(
-            input_id,
-            owner=body.owner,
-            expected_version=current.version if current and reason else None,
-            reason=reason,
-        )
-
-    async def _persist_admitted_input(
-        session_id: str,
-        conv: Conversation,
-        body: InputExecutionClaim,
-        result: InputExecutionReceipt,
-    ) -> None:
-        receipt = result.receipt
-        if not result.accepted or receipt is None or receipt.kind not in {"retry", "wake"}:
-            return
-        harness = await asyncio.to_thread(
-            _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache
-        )
-        if harness in {"claude-native", "codex-native", "pi-native"}:
-            return
-        persisted = await asyncio.to_thread(
-            conversation_store.append,
-            session_id,
-            [
-                NewConversationItem(
-                    type="message",
-                    response_id=body.turn_id or "",
-                    stable_id=receipt.input_id,
-                    data=parse_item_data("message", receipt.payload["data"]),
-                )
-            ],
-        )
-        if not persisted[0].deduplicated:
-            _publish_input_consumed(session_id, persisted[0])
-
     @event_router.post("/sessions/{session_id}/input-admission", include_in_schema=False)
     async def input_execution_admission(
         request: Request, session_id: str, body: InputExecutionClaim
@@ -7527,21 +7110,11 @@ def register_events_routes(
             and saved_input.data.startup_options.recovery_id == body.input_id
         ):
             body = body.model_copy(update={"kind": "recovery"})
-        harness = await asyncio.to_thread(
-            _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache
-        )
-        if (
-            body.retry is not None
-            and harness in {"claude-native", "codex-native", "pi-native"}
-            and body.boundary == "receiver"
-        ):
-            return InputExecutionReceipt(reason="native_reservation_required")
         result = await service.admit_execution(session_id, body, runner_id=conv.runner_id)
         if result.accepted and body.kind == "recovery":
             from omnigent.server.turn_recovery import reconcile_turn_recovery
 
             await reconcile_turn_recovery(conversation_store, conv)
-        await _persist_admitted_input(session_id, conv, body, result)
         return result
 
     @event_router.post("/sessions/{session_id}/input-admission/resolve", include_in_schema=False)
@@ -7553,21 +7126,13 @@ def register_events_routes(
         if conv is None or not _has_bound_runner_authority(request, conv):
             raise HTTPException(403, "Bound receiver authority required")
         assert conv.runner_id is not None
-        if body.boundary in {"native_accept", "native_refuse"} or (
-            not close and body.boundary == "native_reserve"
-        ):
-            # Reconcile the exact outcome or reservation through the admission
-            # fences; a read-only lookup cannot revalidate its owner.
-            return await service.admit_execution(session_id, body, runner_id=conv.runner_id)
-        result = await asyncio.to_thread(
+        return await asyncio.to_thread(
             service.journal.resolve_execution,
             session_id,
             body,
             runner_id=conv.runner_id,
             close=close,
         )
-        await _persist_admitted_input(session_id, conv, body, result)
-        return result
 
     async def _control_receiver(request: Request, session_id: str):
         conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
@@ -7876,7 +7441,6 @@ def register_events_routes(
                 # the CHILD conversation's stream, and per-conversation
                 # scoping would hide co-viewers on other agents.
                 presence_root_id=conv.root_conversation_id,
-                startup_can_cancel=access.level is None or access.level >= LEVEL_OWNER,
             ),
             media_type="text/event-stream",
             headers={
@@ -7976,6 +7540,7 @@ def register_events_routes(
         delete_branch: bool = False,
         capture_logs: bool = False,
         user_id: str | None = None,
+        retention_guard: Any | None = None,
     ) -> ConversationDeleted:
         """Delete after caller authorization; also used by the retention job."""
         claim_token = secrets.token_hex(16)
@@ -7984,12 +7549,17 @@ def register_events_routes(
         if current_task is not None:
             current_task.add_done_callback(lambda _task: delete_lease.schedule_release())
         claim_now = int(time.time())
+        claim_kwargs: dict[str, Any] = {
+            "claimed_at": claim_now,
+            "stale_before": claim_now - DELETION_CLAIM_STALE_AFTER_S,
+        }
+        if retention_guard is not None:
+            claim_kwargs["retention_guard"] = retention_guard
         claim_result = await delete_lease.to_thread(
             conversation_store.claim_conversation_deletion,
             session_id,
             claim_token,
-            claimed_at=claim_now,
-            stale_before=claim_now - DELETION_CLAIM_STALE_AFTER_S,
+            **claim_kwargs,
         )
         if claim_result == "not_found":
             await delete_lease.release()
@@ -8100,7 +7670,12 @@ def register_events_routes(
                 conversation_store, session_id
             )
             try:
-                deleted = await conversation_store.delete_conversation(session_id)
+                if retention_guard is not None:
+                    deleted = await conversation_store.delete_conversation(
+                        session_id, retention_guard=retention_guard
+                    )
+                else:
+                    deleted = await conversation_store.delete_conversation(session_id)
             except Exception:  # The store commits the conversation before cleaning metadata.
                 if await asyncio.to_thread(conversation_store.get_conversation, session_id):
                     raise
@@ -8119,7 +7694,38 @@ def register_events_routes(
             for deleted_id in (session_id, *owners):
                 forget_live_status(deleted_id)
             if file_store is not None and artifact_store is not None:
-                await _delete_session_tree_files(file_store, artifact_store, session_id, owners)
+                if retention_guard is not None:
+                    # File rows were already removed atomically inside delete_conversation;
+                    # serialize orphan blob cleanup with ColdArchive.restore_tree.
+                    blob_keys = sorted(retention_guard.deleted_blob_keys)
+                    lock_factory = retention_guard.io_lock_factory
+                    if blob_keys:
+
+                        def _cleanup_orphaned_blobs() -> None:
+                            ctx = (
+                                lock_factory()
+                                if lock_factory is not None
+                                else contextlib.nullcontext()
+                            )
+                            with ctx:
+                                for blob_key in blob_keys:
+                                    try:
+                                        if not file_store.is_blob_key_orphaned(blob_key):
+                                            continue
+                                        artifact_store.delete(blob_key)
+                                    except Exception as exc:
+                                        _logger.warning(
+                                            "Failed to clean cold-archived blob %s for %s: %s",
+                                            blob_key,
+                                            session_id,
+                                            type(exc).__name__,
+                                        )
+
+                        await asyncio.to_thread(_cleanup_orphaned_blobs)
+                else:
+                    await _delete_session_tree_files(
+                        file_store, artifact_store, session_id, owners
+                    )
             # The session is gone, so is its launch-progress state. Failed
             # launches are retained in the cache for reload visibility while
             # the session exists; without this eviction every deleted

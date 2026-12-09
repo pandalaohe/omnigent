@@ -37,6 +37,7 @@ export const SECTION_CATALOGS: Readonly<Record<SettingsSectionId, readonly Setti
   "api-keys": [],
   account: ACCOUNT_SETTINGS,
   admin: ADMIN_SETTINGS,
+  "cold-archive": [],
   members: MEMBERS_SETTINGS,
   policies: POLICIES_SETTINGS,
   sharing: SHARING_SETTINGS,

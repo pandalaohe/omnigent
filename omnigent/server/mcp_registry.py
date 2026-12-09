@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import functools
 import hashlib
 import logging
 import math
 import os
 import re
 import secrets
+import ssl
 import time
 from builtins import ExceptionGroup
 from collections.abc import Iterator
@@ -34,6 +36,21 @@ from omnigent.stores.credential_store.secret_cipher import SecretTooLargeError, 
 from omnigent.stores.credential_store.sqlalchemy_store import CredentialStore
 
 _logger = logging.getLogger(__name__)
+
+
+@functools.cache
+def _bundled_tls_context(trust_env: bool) -> ssl.SSLContext:
+    """The bundled CA store changes only with the package, so one context serves every client."""
+    return httpx.create_ssl_context(trust_env=trust_env)
+
+
+async def _tls_context(trust_env: bool) -> ssl.SSLContext:
+    """A verifying context; an operator CA override is reread per client, off the event loop."""
+    if trust_env and (os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR")):
+        return await asyncio.to_thread(httpx.create_ssl_context, trust_env=True)
+    return _bundled_tls_context(trust_env)
+
+
 _ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
 _BEARER_VALUE = re.compile(r"[!-~]{16,}")
 _ENV_REQUEST = ContextVar("mcp_env_request", default=False)
@@ -439,6 +456,7 @@ class McpRegistry:
         deadline = clock() + service.timeout
         completed_app_call: CallToolResult | None = None
         try:
+            tls = await _tls_context(trust_env)
             with log_scope:
                 async with (
                     asyncio.timeout_at(deadline),
@@ -446,6 +464,7 @@ class McpRegistry:
                         headers=headers,
                         follow_redirects=False,
                         timeout=service.timeout,
+                        verify=tls,
                         trust_env=trust_env,
                         **redirect_options,
                     ) as client,

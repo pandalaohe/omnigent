@@ -48,7 +48,7 @@ def test_downgrade_drops_assignment_tables_and_columns(tmp_path: Path) -> None:
     uri = f"sqlite:///{tmp_path / 'assignments-migration.db'}"
     engine = sa.create_engine(uri)
 
-    _upgrade(uri, engine, "head")
+    _upgrade(uri, engine, "a12c20260913")
     inspector = sa.inspect(engine)
     tables = set(inspector.get_table_names())
     assert set(_ASSIGNMENT_TABLES) <= tables
@@ -127,3 +127,169 @@ def test_downgrade_drops_assignment_tables_and_columns(tmp_path: Path) -> None:
 
     engine.dispose()
     clear_engine_cache()
+
+
+def test_drop_project_assignments_tables_upgrade_and_downgrade(tmp_path: Path) -> None:
+    """Migration ``a83c20261207`` drops assignment tables while keeping code locations."""
+    previous = "a82c20261207"
+    target = "a83c20261207"
+    retired_tables = {"assignments", "assignment_attempts", "assignment_messages"}
+    kept_tables = {"project_repositories", "project_host_bindings"}
+    uri = f"sqlite:///{tmp_path / 'drop-assignments.db'}"
+    engine = sa.create_engine(uri)
+
+    _upgrade(uri, engine, previous)
+    inspector = sa.inspect(engine)
+    assert retired_tables <= set(inspector.get_table_names())
+    assert kept_tables <= set(inspector.get_table_names())
+    assert {"collaboration_enabled", "collaboration_revision"} <= {
+        c["name"] for c in inspector.get_columns("projects")
+    }
+
+    _upgrade(uri, engine, target)
+    inspector = sa.inspect(engine)
+    tables_after = set(inspector.get_table_names())
+    assert not (retired_tables & tables_after)
+    assert kept_tables <= tables_after
+    project_cols_after = {c["name"] for c in inspector.get_columns("projects")}
+    assert not ({"collaboration_enabled", "collaboration_revision"} & project_cols_after)
+
+    _downgrade(uri, engine, previous)
+    inspector = sa.inspect(engine)
+    tables_restored = set(inspector.get_table_names())
+    assert retired_tables <= tables_restored
+    assert kept_tables <= tables_restored
+    assert {"collaboration_enabled", "collaboration_revision"} <= {
+        c["name"] for c in inspector.get_columns("projects")
+    }
+    assignment_cols = {c["name"]: c for c in inspector.get_columns("assignments")}
+    assert assignment_cols["target_agent_id"]["nullable"] is True
+    assert "reasoning_effort" in assignment_cols
+    assert "explicit_null_fields" in assignment_cols
+
+    engine.dispose()
+    clear_engine_cache()
+
+
+def test_drop_project_assignments_migration_resumes_after_partial_drop(tmp_path: Path) -> None:
+    """Migration ``a83c20261207`` resumes cleanly if a prior attempt dropped part of its DDL."""
+    previous = "a82c20261207"
+    target = "a83c20261207"
+    uri = f"sqlite:///{tmp_path / 'drop-assignments-resume.db'}"
+    engine = sa.create_engine(uri)
+    try:
+        _upgrade(uri, engine, previous)
+        # Simulate an interrupted upgrade that dropped assignment_messages and one index
+        # before failing while alembic_version remained at a82c20261207.
+        with engine.begin() as conn:
+            conn.execute(sa.text("DROP TABLE assignment_messages"))
+            conn.execute(sa.text("DROP INDEX ix_assignments_host"))
+
+        _upgrade(uri, engine, target)
+        inspector = sa.inspect(engine)
+        tables = set(inspector.get_table_names())
+        assert not ({"assignments", "assignment_attempts", "assignment_messages"} & tables)
+        assert {"project_repositories", "project_host_bindings"} <= tables
+        project_cols = {c["name"] for c in inspector.get_columns("projects")}
+        assert not ({"collaboration_enabled", "collaboration_revision"} & project_cols)
+
+        # Simulate an interrupted downgrade that recreated assignments without ix_assignments_host.
+        _downgrade(uri, engine, previous)
+        with engine.begin() as conn:
+            conn.execute(sa.text("DROP INDEX ix_assignments_host"))
+            conn.execute(sa.text("DROP TABLE assignment_messages"))
+            conn.execute(sa.text("UPDATE alembic_version SET version_num = :rev"), {"rev": target})
+        _downgrade(uri, engine, previous)
+        inspector = sa.inspect(engine)
+        assert {"assignments", "assignment_attempts", "assignment_messages"} <= set(
+            inspector.get_table_names()
+        )
+        assignment_indexes = {
+            idx["name"] for idx in inspector.get_indexes("assignments") if idx.get("name")
+        }
+        assert {"ix_assignments_due", "ix_assignments_host"} <= assignment_indexes
+    finally:
+        engine.dispose()
+        clear_engine_cache()
+
+
+def test_drop_project_assignments_sqlite_rename_failure_rolls_back_and_retries(
+    tmp_path: Path,
+) -> None:
+    """Interrupted SQLite rename in ``a83c20261207`` upgrade/downgrade leaves no temp table."""
+    import pytest
+
+    previous = "a82c20261207"
+    target = "a83c20261207"
+    uri = f"sqlite:///{tmp_path / 'drop-assignments-rename-retry.db'}"
+    config = _build_alembic_config(uri)
+    engine = sa.create_engine(uri)
+    try:
+        command.upgrade(config, previous)
+
+        triggered_up = False
+
+        def fail_upgrade_rename(_conn, _cursor, statement, _params, _ctx, _execmany) -> None:
+            nonlocal triggered_up
+            upper = statement.upper()
+            if not triggered_up and "RENAME TO" in upper and "PROJECTS" in upper:
+                triggered_up = True
+                raise RuntimeError("injected projects upgrade rename failure")
+
+        sa.event.listen(sa.Engine, "before_cursor_execute", fail_upgrade_rename)
+        try:
+            with pytest.raises(RuntimeError, match="injected projects upgrade rename failure"):
+                command.upgrade(config, target)
+        finally:
+            sa.event.remove(sa.Engine, "before_cursor_execute", fail_upgrade_rename)
+
+        assert triggered_up
+        with engine.connect() as conn:
+            assert conn.scalar(sa.text("SELECT version_num FROM alembic_version")) == previous
+        inspector = sa.inspect(engine)
+        tables = set(inspector.get_table_names())
+        assert not [t for t in tables if t.startswith("_alembic_tmp_")]
+        assert {"assignments", "assignment_attempts", "assignment_messages"} <= tables
+        assert {"collaboration_enabled", "collaboration_revision"} <= {
+            c["name"] for c in inspector.get_columns("projects")
+        }
+
+        command.upgrade(config, target)
+        with engine.connect() as conn:
+            assert conn.scalar(sa.text("SELECT version_num FROM alembic_version")) == target
+
+        triggered_down = False
+
+        def fail_downgrade_rename(_conn, _cursor, statement, _params, _ctx, _execmany) -> None:
+            nonlocal triggered_down
+            upper = statement.upper()
+            if not triggered_down and "RENAME TO" in upper and "PROJECTS" in upper:
+                triggered_down = True
+                raise RuntimeError("injected projects downgrade rename failure")
+
+        sa.event.listen(sa.Engine, "before_cursor_execute", fail_downgrade_rename)
+        try:
+            with pytest.raises(RuntimeError, match="injected projects downgrade rename failure"):
+                command.downgrade(config, previous)
+        finally:
+            sa.event.remove(sa.Engine, "before_cursor_execute", fail_downgrade_rename)
+
+        assert triggered_down
+        with engine.connect() as conn:
+            assert conn.scalar(sa.text("SELECT version_num FROM alembic_version")) == target
+        inspector = sa.inspect(engine)
+        assert not [t for t in inspector.get_table_names() if t.startswith("_alembic_tmp_")]
+
+        command.downgrade(config, previous)
+        with engine.connect() as conn:
+            assert conn.scalar(sa.text("SELECT version_num FROM alembic_version")) == previous
+        inspector = sa.inspect(engine)
+        assert {"assignments", "assignment_attempts", "assignment_messages"} <= set(
+            inspector.get_table_names()
+        )
+        assert {"collaboration_enabled", "collaboration_revision"} <= {
+            c["name"] for c in inspector.get_columns("projects")
+        }
+    finally:
+        engine.dispose()
+        clear_engine_cache()

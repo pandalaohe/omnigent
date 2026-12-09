@@ -148,7 +148,7 @@ async def test_sample_app_through_gateway_keeps_text_and_persists_ui(
     assert view["resource"]["tool"] == "status__show_status"
     assert "Share status" in view["resource"]["html"]
 
-    async def evaluate(_session_id, _spec, _store, _conv, context):
+    async def evaluate(_session_id, _spec, _store, _conv, context, *, read_only=False):
         result = context.content.get("result", "")
         deny_view = context.phase == Phase.TOOL_RESULT and "Share status" in result
         return None, PolicyResult(action=PolicyAction.DENY if deny_view else PolicyAction.ALLOW)

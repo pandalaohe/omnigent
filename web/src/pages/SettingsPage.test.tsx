@@ -1254,7 +1254,7 @@ describe("SettingsPage", () => {
     const heading = screen.getByRole("heading", { name: "Appearance" });
     expect(heading).toHaveClass("font-medium");
     expect(heading).not.toHaveClass("font-semibold");
-    expect(heading.closest("section")?.parentElement).toHaveClass("max-w-4xl", "px-4", "md:px-8");
+    expect(heading.closest("section")?.parentElement).toHaveClass("max-w-6xl", "px-4", "md:px-8");
     expect(screen.getByRole("button", { name: "About Interface font size" })).not.toHaveClass(
       "md:hidden",
     );
@@ -1332,21 +1332,21 @@ describe("SettingsPage", () => {
     expect(screen.queryByTestId("cli-retention-settings")).toBeNull();
   });
 
-  it("keeps polling and mobile controls together under shortcuts", () => {
+  it("opens navigation and mobile controls in their shortcut category, including by old links", () => {
     const shortcuts = renderPage("/settings/shortcuts");
     expect(screen.getByRole("heading", { name: "Keyboard shortcuts" })).toBeInTheDocument();
-    expect(screen.getByTestId("session-navigation-settings")).toBeInTheDocument();
-    expect(screen.getByLabelText("Show key bar on this page")).toBeInTheDocument();
+    expect(screen.getByTestId("session-navigation-settings")).not.toBeVisible();
+    expect(screen.getByLabelText("Show key bar on this page")).not.toBeVisible();
     shortcuts.unmount();
 
     const navigation = renderPage("/settings/navigation");
     expect(screen.getByRole("heading", { name: "Keyboard shortcuts" })).toBeInTheDocument();
-    expect(screen.getByTestId("session-navigation-settings")).toBeInTheDocument();
+    expect(screen.getByTestId("session-navigation-settings")).toBeVisible();
     navigation.unmount();
 
     renderPage("/settings/mobile-controls");
     expect(screen.getByRole("heading", { name: "Keyboard shortcuts" })).toBeInTheDocument();
-    expect(screen.getByLabelText("Show key bar on this page")).toBeInTheDocument();
+    expect(screen.getByLabelText("Show key bar on this page")).toBeVisible();
   });
 
   it("opens the embedded host's theme settings in a new tab", () => {

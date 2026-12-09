@@ -1,5 +1,5 @@
 import { Segmented } from "@/components/ui/segmented";
-import { useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useId, useRef, useState, type ReactNode, type Ref } from "react";
 import {
   ArrowLeftIcon,
   CheckIcon,
@@ -13,7 +13,10 @@ import {
   UsersIcon,
 } from "lucide-react";
 import { useLocation, useNavigate } from "@/lib/routing";
+import { interfaceText } from "@/lib/interfaceText";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { SettingsFormGrid, SettingsFormRow } from "@/components/SettingsFields";
+import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Combobox, COMBOBOX_OPTION_THRESHOLD } from "@/components/ui/combobox";
@@ -66,6 +69,7 @@ const empty: ConnectionDraft = {
   base_url: "",
   wire_api: "chat",
   models: {},
+  model_display_names: {},
 };
 function slug(value: string) {
   return value
@@ -80,21 +84,27 @@ function IconAction({
   children,
   onClick,
   disabled = false,
+  active = false,
+  buttonRef,
 }: {
   label: string;
   children: ReactNode;
   onClick: () => void;
   disabled?: boolean;
+  active?: boolean;
+  buttonRef?: Ref<HTMLButtonElement>;
 }) {
   return (
     <Tooltip>
       <TooltipTrigger asChild>
         <span className="inline-flex">
           <Button
+            ref={buttonRef}
             type="button"
-            variant="ghost"
+            variant={active ? "secondary" : "ghost"}
             size="icon-sm"
             aria-label={label}
+            aria-pressed={active || undefined}
             disabled={disabled}
             onClick={onClick}
           >
@@ -107,11 +117,33 @@ function IconAction({
   );
 }
 
+function formatUsageFeature(feature: string): string {
+  if (feature === "Permission reviewer") {
+    return interfaceText("modelUsageFeaturePermissionReviewer");
+  }
+  if (feature === "Voice input") {
+    return interfaceText("modelUsageFeatureVoiceInput");
+  }
+  return feature;
+}
+
+function formatUsageSlotName(slot: string): string {
+  if (slot === "Model") return interfaceText("modelUsageSlotModel");
+  if (slot === "Fallback") return interfaceText("modelUsageSlotFallback");
+  if (slot === "Cleanup") return interfaceText("modelUsageSlotCleanup");
+  if (slot === "Speech to text") return interfaceText("modelUsageSlotSpeechToText");
+  return slot;
+}
+
+function formatUsageSlot(slot: { feature: string; slot: string }): string {
+  return `${formatUsageFeature(slot.feature)} · ${formatUsageSlotName(slot.slot)}`;
+}
+
 function Usage({ usage }: { usage?: ModelUsage }) {
   const mobile = useIsMobileViewport();
   const [open, setOpen] = useState(false);
   if (!usage?.users) return <span className="text-muted-foreground">—</span>;
-  const title = `Used by ${usage.users} users · ${usage.slots.map((slot) => `${slot.slot} (${slot.users})`).join("; ")}`;
+  const title = `Used by ${usage.users} users · ${usage.slots.map((slot) => `${formatUsageSlot(slot)} (${slot.users})`).join("; ")}`;
   const trigger = (
     <Button
       type="button"
@@ -125,8 +157,8 @@ function Usage({ usage }: { usage?: ModelUsage }) {
     </Button>
   );
   const details = usage.slots.map((slot) => (
-    <p key={slot.slot} className="text-sm">
-      {slot.feature} · {slot.slot}: {slot.users} users
+    <p key={`${slot.feature}:${slot.slot}`} className="text-sm">
+      {formatUsageSlot(slot)}: {slot.users} users
     </p>
   ));
   if (mobile)
@@ -183,11 +215,15 @@ function Choice({
   options: [string, string][];
   onChange: (value: string) => void;
 }) {
+  const triggerId = useId();
   return (
-    <label className="grid grid-cols-[9rem_minmax(0,1fr)] items-center gap-3 text-ui">
-      <span>{label}</span>
+    <SettingsFormRow label={label} htmlFor={triggerId} kind="inline">
       <Select value={value} onValueChange={onChange}>
-        <SelectTrigger aria-label={label} className="max-w-80">
+        <SelectTrigger
+          id={triggerId}
+          aria-label={label}
+          className="w-auto max-w-full @[40rem]/settings:w-80"
+        >
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
@@ -198,7 +234,7 @@ function Choice({
           ))}
         </SelectContent>
       </Select>
-    </label>
+    </SettingsFormRow>
   );
 }
 
@@ -208,13 +244,29 @@ function ProviderEditor({
   onRefreshed,
   onRemoved,
   onBack,
+  onCancelCreate,
+  onDirtyChange,
 }: {
   provider?: ModelConnection;
-  onSaved: (row: ModelConnection) => void;
+  onSaved: (row: ModelConnection, stillActive: boolean) => void;
   onRefreshed: (row: ModelConnection) => void;
-  onRemoved: () => void;
-  onBack: () => void;
+  onRemoved: (removedName: string, stillActive: boolean) => void;
+  onBack: (opener?: HTMLElement | null) => void;
+  onCancelCreate: () => void;
+  onDirtyChange?: (dirty: boolean) => void;
 }) {
+  const displayNameId = useId();
+  const providerIdFieldId = useId();
+  const endpointId = useId();
+  const keyInputId = useId();
+  const backButtonRef = useRef<HTMLButtonElement>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const [draft, setDraft] = useState<ConnectionDraft>(
     provider
       ? {
@@ -287,21 +339,26 @@ function ProviderEditor({
     setModels((rows) => rows.map((row) => (row.key === rowKey ? { ...row, ...change } : row)));
   }
   const dirty =
+    (!provider && name !== "") ||
     JSON.stringify(value()) !==
-    JSON.stringify(
-      provider
-        ? {
-            display_name: provider.display_name,
-            kind: provider.kind,
-            base_url: provider.base_url,
-            wire_api: provider.wire_api,
-            models: Object.fromEntries(provider.models.map((row) => [row.key, row.model_id])),
-            model_display_names: Object.fromEntries(
-              provider.models.map((row) => [row.key, row.display_name]),
-            ),
-          }
-        : empty,
-    );
+      JSON.stringify(
+        provider
+          ? {
+              display_name: provider.display_name,
+              kind: provider.kind,
+              base_url: provider.base_url,
+              wire_api: provider.wire_api,
+              models: Object.fromEntries(provider.models.map((row) => [row.key, row.model_id])),
+              model_display_names: Object.fromEntries(
+                provider.models.map((row) => [row.key, row.display_name]),
+              ),
+            }
+          : empty,
+      );
+  useEffect(() => {
+    onDirtyChange?.(dirty);
+  }, [dirty, onDirtyChange]);
+  useEffect(() => () => onDirtyChange?.(false), [onDirtyChange]);
   const visible = models.filter(
     (row) =>
       `${row.display_name} ${row.model_id}`.toLowerCase().includes(filter.toLowerCase()) &&
@@ -313,94 +370,108 @@ function ProviderEditor({
 
   return (
     <div className="flex min-w-0 flex-col gap-5">
-      <div className="flex items-center gap-2">
-        <IconAction label="Back to model providers" onClick={onBack}>
-          <ArrowLeftIcon />
-        </IconAction>
-        <h1 className="text-xl font-semibold">{provider?.display_name ?? "New model provider"}</h1>
+      <div className="flex min-w-0 items-center gap-2">
+        <span className="shrink-0 @[48rem]/settings:hidden">
+          <IconAction
+            label="Back to model providers"
+            buttonRef={backButtonRef}
+            onClick={() => onBack(backButtonRef.current)}
+          >
+            <ArrowLeftIcon />
+          </IconAction>
+        </span>
+        <h2 className="min-w-0 truncate text-xl font-semibold">
+          {provider?.display_name ?? "New model provider"}
+        </h2>
       </div>
       <fieldset disabled={busy || !editable} className="flex min-w-0 flex-col gap-3">
-        <label className="grid grid-cols-[9rem_minmax(0,1fr)] items-center gap-3 text-ui">
-          Display name
-          <Input
-            aria-label="Provider display name"
-            className="max-w-80"
-            value={draft.display_name}
-            maxLength={100}
-            onChange={(event) => {
-              setDraft({ ...draft, display_name: event.target.value });
-              if (!provider && !idEdited) setName(slug(event.target.value));
+        <SettingsFormGrid>
+          <SettingsFormRow label="Display name" htmlFor={displayNameId} kind="block">
+            <Input
+              id={displayNameId}
+              aria-label="Provider display name"
+              className="w-full max-w-80"
+              value={draft.display_name}
+              maxLength={100}
+              onChange={(event) => {
+                setDraft({ ...draft, display_name: event.target.value });
+                if (!provider && !idEdited) setName(slug(event.target.value));
+              }}
+            />
+          </SettingsFormRow>
+          <SettingsFormRow label="Provider id" htmlFor={providerIdFieldId} kind="block">
+            <Input
+              id={providerIdFieldId}
+              aria-label="Provider id"
+              className="w-full max-w-80"
+              value={name}
+              maxLength={48}
+              readOnly={!!provider}
+              onChange={(event) => {
+                setIdEdited(true);
+                setName(event.target.value);
+              }}
+            />
+          </SettingsFormRow>
+          <Choice
+            label="Kind"
+            value={draft.kind}
+            options={[
+              ["key", "API key"],
+              ["gateway", "Gateway"],
+              ["local", "Local"],
+            ]}
+            onChange={(kind) => setDraft({ ...draft, kind: kind as ConnectionDraft["kind"] })}
+          />
+          <SettingsFormRow label="Endpoint" htmlFor={endpointId} kind="block">
+            <Input
+              id={endpointId}
+              aria-label="Endpoint"
+              className="w-full max-w-xl"
+              value={draft.base_url}
+              onChange={(event) => setDraft({ ...draft, base_url: event.target.value })}
+            />
+          </SettingsFormRow>
+          <Choice
+            label="API type"
+            value={draft.wire_api}
+            options={[
+              ["chat", "OpenAI-compatible chat"],
+              ["responses", "OpenAI Responses"],
+            ]}
+            onChange={(wire_api) =>
+              setDraft({ ...draft, wire_api: wire_api as ConnectionDraft["wire_api"] })
+            }
+          />
+          <Choice
+            label="Key source"
+            value={keySource}
+            options={[
+              ["stored", "Stored key"],
+              ["env", "Environment variable"],
+            ]}
+            onChange={(source) => {
+              setKeySource(source);
+              setKey("");
             }}
           />
-        </label>
-        <label className="grid grid-cols-[9rem_minmax(0,1fr)] items-center gap-3 text-ui">
-          Provider id
-          <Input
-            aria-label="Provider id"
-            className="max-w-80"
-            value={name}
-            maxLength={48}
-            readOnly={!!provider}
-            onChange={(event) => {
-              setIdEdited(true);
-              setName(event.target.value);
-            }}
-          />
-        </label>
-        <Choice
-          label="Kind"
-          value={draft.kind}
-          options={[
-            ["key", "API key"],
-            ["gateway", "Gateway"],
-            ["local", "Local"],
-          ]}
-          onChange={(kind) => setDraft({ ...draft, kind: kind as ConnectionDraft["kind"] })}
-        />
-        <label className="grid grid-cols-[9rem_minmax(0,1fr)] items-center gap-3 text-ui">
-          Endpoint
-          <Input
-            aria-label="Endpoint"
-            className="max-w-xl"
-            value={draft.base_url}
-            onChange={(event) => setDraft({ ...draft, base_url: event.target.value })}
-          />
-        </label>
-        <Choice
-          label="API type"
-          value={draft.wire_api}
-          options={[
-            ["chat", "OpenAI-compatible chat"],
-            ["responses", "OpenAI Responses"],
-          ]}
-          onChange={(wire_api) =>
-            setDraft({ ...draft, wire_api: wire_api as ConnectionDraft["wire_api"] })
-          }
-        />
-        <Choice
-          label="Key source"
-          value={keySource}
-          options={[
-            ["stored", "Stored key"],
-            ["env", "Environment variable"],
-          ]}
-          onChange={(source) => {
-            setKeySource(source);
-            setKey("");
-          }}
-        />
-        <label className="grid grid-cols-[9rem_minmax(0,1fr)] items-center gap-3 text-ui">
-          {keySource === "env" ? "Variable name" : "API key"}
-          <Input
-            aria-label={keySource === "env" ? "Environment variable name" : "API key"}
-            className="max-w-80"
-            type={keySource === "env" ? "text" : "password"}
-            autoComplete="off"
-            value={key}
-            placeholder={provider ? "Leave empty to keep current key" : "Required"}
-            onChange={(event) => setKey(event.target.value)}
-          />
-        </label>
+          <SettingsFormRow
+            label={keySource === "env" ? "Variable name" : "API key"}
+            htmlFor={keyInputId}
+            kind="block"
+          >
+            <Input
+              id={keyInputId}
+              aria-label={keySource === "env" ? "Environment variable name" : "API key"}
+              className="w-full max-w-80"
+              type={keySource === "env" ? "text" : "password"}
+              autoComplete="off"
+              value={key}
+              placeholder={provider ? "Leave empty to keep current key" : "Required"}
+              onChange={(event) => setKey(event.target.value)}
+            />
+          </SettingsFormRow>
+        </SettingsFormGrid>
         <p className="text-sm text-muted-foreground">
           For an endpoint without authentication, enter a placeholder key.
         </p>
@@ -501,7 +572,12 @@ function ProviderEditor({
           ]}
         />
       </div>
-      <div className="max-h-[430px] overflow-auto rounded-lg border">
+      <div
+        role="region"
+        aria-label={interfaceText("modelProvidersModelsRegion")}
+        tabIndex={0}
+        className="max-h-[430px] overflow-x-auto overflow-y-auto rounded-lg border outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      >
         <table className="w-full min-w-[560px] table-fixed text-ui">
           <colgroup>
             <col className="w-[28%]" />
@@ -610,7 +686,13 @@ function ProviderEditor({
                       <IconAction
                         label={
                           locked?.users
-                            ? `In use: ${locked.slots.map((slot) => `${slot.slot}, ${slot.users} users`).join("; ")}`
+                            ? `In use: ${locked.slots
+                                .map((slot) =>
+                                  slot.feature === "Voice input"
+                                    ? `${formatUsageSlotName(slot.slot)}, ${slot.users} users`
+                                    : `${formatUsageSlot(slot)}, ${slot.users} users`,
+                                )
+                                .join("; ")}`
                             : "Remove model"
                         }
                         disabled={busy || !!locked?.users}
@@ -642,17 +724,20 @@ function ProviderEditor({
             onClick={() =>
               void run(async () => {
                 const saved = await saveModelConnection(name, value(), !provider);
-                setKey("");
-                setLocks({});
-                setModels(saved.models);
-                setDraft({
-                  ...saved,
-                  models: Object.fromEntries(saved.models.map((row) => [row.key, row.model_id])),
-                });
-                setCatalog(saved.catalog ?? { fetched_at: null, ids: [] });
-                onSaved(saved);
+                if (mountedRef.current) {
+                  setKeySource(saved.key_source === "env" ? "env" : "stored");
+                  setKey("");
+                  setLocks({});
+                  setModels(saved.models);
+                  setDraft({
+                    ...saved,
+                    models: Object.fromEntries(saved.models.map((row) => [row.key, row.model_id])),
+                  });
+                  setCatalog(saved.catalog ?? { fetched_at: null, ids: [] });
+                  setNotice("Provider saved");
+                }
+                onSaved(saved, mountedRef.current);
                 window.dispatchEvent(new Event(MODEL_CONNECTIONS_CHANGED));
-                setNotice("Provider saved");
               })
             }
           >
@@ -664,7 +749,7 @@ function ProviderEditor({
             disabled={busy || !dirty}
             onClick={() => {
               if (!provider) {
-                onBack();
+                onCancelCreate();
                 return;
               }
               setDraft({
@@ -728,7 +813,7 @@ function ProviderEditor({
                 void run(async () => {
                   await deleteModelConnection(name);
                   window.dispatchEvent(new Event(MODEL_CONNECTIONS_CHANGED));
-                  onRemoved();
+                  onRemoved(name, mountedRef.current);
                 })
               }
             >
@@ -747,6 +832,17 @@ export function ModelProvidersSection() {
   const [connections, setConnections] = useState<ModelConnection[]>([]);
   const [admin, setAdmin] = useState<boolean>();
   const [notice, setNotice] = useState("");
+  const [editorDirty, setEditorDirty] = useState(false);
+  const [pendingTarget, setPendingTarget] = useState<string | null>(null);
+  const rowRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const addButtonRef = useRef<HTMLButtonElement>(null);
+  const lastDetailRef = useRef<{ kind: "provider"; name: string } | { kind: "create" } | null>(
+    null,
+  );
+  const prevHasDetailRef = useRef(false);
+  const discardingToListRef = useRef(false);
+  const discardOpenerRef = useRef<HTMLElement | null>(null);
+
   const refresh = () =>
     listModelConnections().then((result) => {
       setConnections(result.connections);
@@ -757,79 +853,252 @@ export function ModelProvidersSection() {
       setNotice("Couldn't load model providers. Reopen this page to retry."),
     );
   }, []);
+
   const routeName = location.pathname.split("/model-providers/")[1];
   const name = routeName ? decodeURIComponent(routeName) : undefined;
   const create = new URLSearchParams(location.search).has("create");
   const provider = connections.find((row) => row.name === name);
+  const editorKey = create ? "mode:create" : provider ? `provider:${provider.name}` : null;
+  const hasDetail = create || Boolean(name);
+  const currentTarget = create
+    ? "/settings/model-providers?create"
+    : name
+      ? `/settings/model-providers/${encodeURIComponent(name)}`
+      : "/settings/model-providers";
+
+  useEffect(() => {
+    setPendingTarget(null);
+  }, [location.key]);
+
+  useEffect(() => {
+    if (create) {
+      lastDetailRef.current = { kind: "create" };
+    } else if (name) {
+      lastDetailRef.current = { kind: "provider", name };
+    }
+  }, [create, name]);
+
+  useEffect(() => {
+    const wasDetail = prevHasDetailRef.current;
+    prevHasDetailRef.current = hasDetail;
+    if (!wasDetail || hasDetail || admin !== true) return;
+    const origin = lastDetailRef.current;
+    const focusTarget =
+      origin?.kind === "create"
+        ? addButtonRef.current
+        : origin?.kind === "provider"
+          ? (rowRefs.current.get(origin.name) ??
+            (connections[0] ? rowRefs.current.get(connections[0].name) : null) ??
+            addButtonRef.current)
+          : null;
+    focusTarget?.focus();
+  }, [hasDetail, admin, connections]);
+
+  const requestNavigate = useCallback(
+    (target: string, opener?: HTMLElement | null) => {
+      if (target === currentTarget) return;
+      if (editorDirty) {
+        discardOpenerRef.current =
+          opener ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+        setPendingTarget(target);
+        return;
+      }
+      navigate(target);
+    },
+    [currentTarget, editorDirty, navigate],
+  );
+
+  const setRowRef = useCallback((rowName: string, element: HTMLButtonElement | null) => {
+    if (element) rowRefs.current.set(rowName, element);
+    else rowRefs.current.delete(rowName);
+  }, []);
+
   if (admin === false) return <p>Administrator access required.</p>;
   if (admin === undefined) return <p role="status">{notice || "Loading model providers…"}</p>;
-  const back = () => navigate("/settings/model-providers");
+
+  const backDirect = () => {
+    setEditorDirty(false);
+    navigate("/settings/model-providers");
+  };
+
   return (
     <TooltipProvider>
-      <div className="mx-auto flex w-full max-w-4xl flex-col gap-5 p-6">
-        {create || provider ? (
-          <ProviderEditor
-            key={create ? "create" : provider?.name}
-            provider={create ? undefined : provider}
-            onBack={back}
-            onRefreshed={(fresh) => {
-              setConnections((rows) =>
-                rows.map((row) =>
-                  row.name === fresh.name
-                    ? {
-                        ...row,
-                        used_by: fresh.used_by,
-                        models: row.models.map((model) => ({
-                          ...model,
-                          used_by: fresh.models.find((saved) => saved.key === model.key)?.used_by,
-                        })),
-                      }
-                    : row,
-                ),
-              );
-            }}
-            onSaved={(saved) => {
-              setConnections((rows) => [...rows.filter((row) => row.name !== saved.name), saved]);
-              navigate(`/settings/model-providers/${encodeURIComponent(saved.name)}`);
-            }}
-            onRemoved={() => {
-              void refresh();
-              back();
-            }}
-          />
-        ) : name ? (
-          <>
-            <p>Provider not found.</p>
-            <Button type="button" onClick={back}>
-              Back to model providers
-            </Button>
-          </>
-        ) : (
+      <div
+        data-slot="model-providers-split"
+        data-view-mode={hasDetail ? "detail" : "list"}
+        className="grid w-full min-w-0 grid-cols-1 gap-6 @[48rem]/settings:grid-cols-[minmax(15rem,18rem)_minmax(0,1fr)] @[48rem]/settings:items-start"
+      >
+        <section
+          aria-label={interfaceText("modelProvidersListLabel")}
+          data-slot="model-providers-list-pane"
+          className={cn(
+            "min-w-0 flex-col gap-3",
+            hasDetail ? "hidden @[48rem]/settings:flex" : "flex",
+          )}
+        >
           <ProviderList
             rows={connections}
-            onCreate={() => navigate("/settings/model-providers?create")}
-            onPick={(id) => navigate(`/settings/model-providers/${encodeURIComponent(id)}`)}
+            selectedName={create ? undefined : provider?.name}
+            creating={create}
+            addButtonRef={addButtonRef}
+            setRowRef={setRowRef}
+            onCreate={() =>
+              requestNavigate("/settings/model-providers?create", addButtonRef.current)
+            }
+            onPick={(id, opener) =>
+              requestNavigate(`/settings/model-providers/${encodeURIComponent(id)}`, opener)
+            }
           />
-        )}
+        </section>
+        <section
+          aria-label={interfaceText("modelProvidersDetailLabel")}
+          data-slot="model-providers-detail-pane"
+          className={cn(
+            "min-w-0 flex-col gap-5",
+            hasDetail ? "flex" : "hidden @[48rem]/settings:flex",
+          )}
+        >
+          {editorKey !== null ? (
+            <div className="min-w-0 rounded-xl border border-border bg-card p-4 @[48rem]/settings:p-5">
+              <ProviderEditor
+                key={editorKey}
+                provider={create ? undefined : provider}
+                onDirtyChange={setEditorDirty}
+                onBack={(opener) => requestNavigate("/settings/model-providers", opener)}
+                onCancelCreate={backDirect}
+                onRefreshed={(fresh) => {
+                  setConnections((rows) =>
+                    rows.map((row) =>
+                      row.name === fresh.name
+                        ? {
+                            ...row,
+                            used_by: fresh.used_by,
+                            models: row.models.map((model) => ({
+                              ...model,
+                              used_by: fresh.models.find((saved) => saved.key === model.key)
+                                ?.used_by,
+                            })),
+                          }
+                        : row,
+                    ),
+                  );
+                }}
+                onSaved={(saved, stillActive) => {
+                  setConnections((rows) =>
+                    rows.some((row) => row.name === saved.name)
+                      ? rows.map((row) => (row.name === saved.name ? saved : row))
+                      : [...rows, saved],
+                  );
+                  if (stillActive) {
+                    setEditorDirty(false);
+                    navigate(`/settings/model-providers/${encodeURIComponent(saved.name)}`);
+                  }
+                }}
+                onRemoved={(removedName, stillActive) => {
+                  setConnections((rows) => rows.filter((row) => row.name !== removedName));
+                  void refresh();
+                  if (stillActive) {
+                    setEditorDirty(false);
+                    navigate("/settings/model-providers");
+                  }
+                }}
+              />
+            </div>
+          ) : name ? (
+            <div className="flex min-w-0 flex-col items-start gap-3 rounded-xl border border-border bg-card p-5">
+              <p className="text-ui text-muted-foreground">Provider not found.</p>
+              <Button type="button" variant="outline" onClick={backDirect}>
+                Back to model providers
+              </Button>
+            </div>
+          ) : (
+            <div className="flex min-h-48 min-w-0 flex-col items-center justify-center rounded-xl border border-dashed border-border bg-card/40 p-6 text-center">
+              <p className="max-w-sm text-ui text-muted-foreground">
+                {connections.length > 0
+                  ? interfaceText("modelProvidersEmptySelection")
+                  : interfaceText("modelProvidersEmptyPane")}
+              </p>
+            </div>
+          )}
+        </section>
       </div>
+      <Dialog
+        open={pendingTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setPendingTarget(null);
+        }}
+      >
+        <DialogContent
+          onCloseAutoFocus={(event) => {
+            event.preventDefault();
+            const opener = discardOpenerRef.current;
+            discardOpenerRef.current = null;
+            if (discardingToListRef.current) {
+              discardingToListRef.current = false;
+              return;
+            }
+            if (opener?.isConnected) opener.focus();
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle>{interfaceText("modelProvidersDiscardTitle")}</DialogTitle>
+            <DialogDescription>
+              {interfaceText("modelProvidersDiscardDescription")}
+            </DialogDescription>
+          </DialogHeader>
+          <div className="flex justify-end gap-2">
+            <Button type="button" variant="outline" onClick={() => setPendingTarget(null)}>
+              {interfaceText("modelProvidersKeepEditing")}
+            </Button>
+            <Button
+              type="button"
+              onClick={() => {
+                const target = pendingTarget;
+                if (target === "/settings/model-providers") {
+                  discardingToListRef.current = true;
+                }
+                setPendingTarget(null);
+                setEditorDirty(false);
+                if (target) navigate(target);
+              }}
+            >
+              {interfaceText("modelProvidersDiscardConfirm")}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
     </TooltipProvider>
   );
 }
 
 function ProviderList({
   rows,
+  selectedName,
+  creating,
+  addButtonRef,
+  setRowRef,
   onCreate,
   onPick,
 }: {
   rows: ModelConnection[];
+  selectedName?: string;
+  creating: boolean;
+  addButtonRef: Ref<HTMLButtonElement>;
+  setRowRef: (name: string, element: HTMLButtonElement | null) => void;
   onCreate: () => void;
-  onPick: (name: string) => void;
+  onPick: (name: string, opener: HTMLElement | null) => void;
 }) {
+  const findBoxRef = useRef<HTMLDivElement>(null);
   return (
     <>
       <div className="flex items-center justify-between gap-3">
         <h1 className="text-xl font-semibold">Model providers</h1>
-        <IconAction label="Add provider" onClick={onCreate}>
+        <IconAction
+          label="Add provider"
+          active={creating}
+          buttonRef={addButtonRef}
+          onClick={onCreate}
+        >
           <PlusIcon />
         </IconAction>
       </div>
@@ -837,36 +1106,60 @@ function ProviderList({
         Connect models once. Choose and test them in each feature's settings.
       </p>
       {rows.length > COMBOBOX_OPTION_THRESHOLD && (
-        <Combobox
-          mode="select"
-          options={rows.map((row) => ({
-            key: row.name,
-            label: row.display_name,
-            description: row.base_url,
-          }))}
-          value=""
-          onValueChange={onPick}
-          aria-label="Find provider"
-          placeholder="Find provider"
-        />
+        <div ref={findBoxRef}>
+          <Combobox
+            mode="select"
+            options={rows.map((row) => ({
+              key: row.name,
+              label: row.display_name,
+              description: row.base_url,
+            }))}
+            value=""
+            onValueChange={(id) =>
+              onPick(
+                id,
+                findBoxRef.current?.querySelector<HTMLElement>('input[role="combobox"]') ?? null,
+              )
+            }
+            aria-label="Find provider"
+            placeholder="Find provider"
+          />
+        </div>
       )}
-      <div className="flex max-h-[400px] flex-col gap-2 overflow-auto">
-        {rows.map((row) => (
-          <button
-            type="button"
-            key={row.name}
-            className="flex min-w-0 items-center justify-between gap-3 rounded-xl border p-4 text-left hover:bg-muted/50"
-            onClick={() => onPick(row.name)}
-          >
-            <span className="min-w-0">
-              <span className="block truncate font-medium">{row.display_name}</span>
-              <span className="block truncate text-sm text-muted-foreground">{row.base_url}</span>
-            </span>
-            <span className="shrink-0 text-sm text-muted-foreground">
-              {row.models.length} models
-            </span>
-          </button>
-        ))}
+      <div className="flex max-h-[400px] flex-col gap-2 overflow-y-auto @[48rem]/settings:max-h-[calc(100vh-14rem)]">
+        {rows.map((row) => {
+          const selected = row.name === selectedName;
+          return (
+            <button
+              type="button"
+              key={row.name}
+              ref={(element) => setRowRef(row.name, element)}
+              aria-current={selected ? "true" : undefined}
+              className={cn(
+                "flex w-full min-w-0 flex-col items-start gap-0.5 rounded-xl border px-3.5 py-3 text-left transition-colors outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50",
+                selected
+                  ? "border-primary bg-accent/60 text-accent-foreground"
+                  : "border-border bg-card hover:bg-muted/50",
+              )}
+              onClick={(event) => onPick(row.name, event.currentTarget)}
+            >
+              <span className="flex w-full min-w-0 items-baseline justify-between gap-2">
+                <span className="min-w-0 truncate text-ui font-medium" title={row.display_name}>
+                  {row.display_name}
+                </span>
+                <span className="shrink-0 text-xs text-muted-foreground">
+                  {row.models.length} models
+                </span>
+              </span>
+              <span
+                className="block w-full truncate text-xs text-muted-foreground"
+                title={row.base_url}
+              >
+                {row.base_url}
+              </span>
+            </button>
+          );
+        })}
       </div>
       {!rows.length && (
         <p className="text-muted-foreground">

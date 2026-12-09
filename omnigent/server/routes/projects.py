@@ -52,6 +52,7 @@ from omnigent.stores.project_store import (
     ProjectOrderPreference,
     ProjectStore,
     apply_project_order,
+    preserve_project_attention,
     project_config_revision,
 )
 from omnigent.stores.scheduled_task_store import ScheduledTaskStore
@@ -207,7 +208,7 @@ def create_projects_router(
         """
         user_id = require_user(request, auth_provider)
         await _require_private_source(request, user_id)
-        validated_config = _validate_config(body.config)
+        validated_config = _validate_config(preserve_project_attention(body.config, {}))
         project = await asyncio.to_thread(
             project_store.create,
             uuid.uuid4().hex,
@@ -389,7 +390,7 @@ def create_projects_router(
         validated_config: dict[str, Any] | None = None
         project: Project | None = None
         if body.config is not None:
-            validated_config = _validate_config(body.config)
+            validated_config = _validate_config(preserve_project_attention(body.config, {}))
             if is_agent_caller:
                 existing = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
                 if existing is None:
@@ -413,6 +414,7 @@ def create_projects_router(
 
                 def _guarded_config_write(live_config: dict[str, Any]) -> dict[str, Any]:
                     assert validated_config is not None
+                    replacement = preserve_project_attention(validated_config, live_config)
                     live_blocked = live_config.get("blocked_agents")
                     norm_live_blocked = (
                         validate_blocked_agents(live_blocked)
@@ -420,14 +422,14 @@ def create_projects_router(
                         else {}
                     )
                     if _normalized_orchestration(live_config) != _normalized_orchestration(
-                        validated_config
+                        replacement
                     ) or norm_live_blocked != (validated_config.get("blocked_agents") or {}):
                         raise OmnigentError(
                             "Agent tools cannot change project orchestration or blocked agents "
                             "through PATCH /v1/projects/{id}.",
                             code=ErrorCode.FORBIDDEN,
                         )
-                    return validated_config
+                    return replacement
 
                 project = await asyncio.to_thread(
                     project_store.transform_config,

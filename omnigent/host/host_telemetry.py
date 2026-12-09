@@ -33,15 +33,19 @@ import psutil
 
 from omnigent.host.load_level import MAX_READING_AGE_S
 from omnigent.host.presence import LIVE_PLAY_MAX_TTL_S
+from omnigent.host.windows_idle import read_windows_input_idle as _read_windows_input_idle
 
 _logger = logging.getLogger(__name__)
 
 _CPU_WINDOW_SHORT_S = 10.0
 _CPU_WINDOW_LONG_S = 60.0
-_CPU_PRUNE_AGE_S = 60.5
+_CPU_WINDOW_MAX_S = 120.0
+_CPU_PRUNE_AGE_S = 120.5
 
 _GPU_WINDOW_S = 12.5
-_GPU_MAX_AGE_S = 15.0
+# Keep the latest GPU sample fresh across the 15 s idle poll interval plus
+# probe timeout and scheduling jitter; stale after ~2 missed idle polls.
+_GPU_MAX_AGE_S = 35.0
 _GPU_QUERY_ARGS = (
     "--query-gpu=utilization.gpu,memory.used,memory.total",
     "--format=csv,noheader,nounits",
@@ -124,7 +128,7 @@ class HostTelemetrySampler:
         self._prev_cpu: tuple[float, float] | None = None
         self._last_cpu_mono: float | None = None
         # Each item is ``(end_mono, cpu_pct, dt_s)``; weighted by interval overlap.
-        self._cpu_samples: deque[tuple[float, float, float]] = deque(maxlen=120)
+        self._cpu_samples: deque[tuple[float, float, float]] = deque(maxlen=240)
         self._reading_at: float | None = None
         self._mem_used = 0
         self._mem_total = 0
@@ -202,14 +206,30 @@ class HostTelemetrySampler:
             self._mem_total = mem_total
             self._mem_pct = mem_pct
 
-    def record_gpu_sample(self, now_mono: float, sample: GpuSnapshot | None) -> None:
-        """Append one GPU reading (or prune stale readings when *sample* is ``None``)."""
+    def record_gpu_sample(
+        self, now_mono: float, sample: GpuSnapshot | None, *, clear: bool = False
+    ) -> None:
+        """Append one GPU reading, or retain the latest reading across transient failures."""
         with self._gpu_lock:
+            if clear:
+                self._gpu_samples.clear()
+                return
             if sample is not None:
                 self._gpu_samples.append((now_mono, sample))
-            cutoff = now_mono - _GPU_WINDOW_S
+                cutoff = now_mono - _GPU_WINDOW_S
+            else:
+                # Transient probe failure: keep the latest good reading through _GPU_MAX_AGE_S.
+                cutoff = now_mono - _GPU_MAX_AGE_S
             while self._gpu_samples and self._gpu_samples[0][0] < cutoff:
                 self._gpu_samples.popleft()
+
+    def cpu_window_mean(self, now_mono: float, window_s: float) -> float | None:
+        """Return the duration-weighted CPU % mean over ``min(window_s, 120 s)``."""
+        bounded = min(_CPU_WINDOW_MAX_S, max(1.0, window_s))
+        with self._lock:
+            self._prune_cpu(now_mono)
+            mean, _ = self._window_mean(now_mono, bounded)
+        return mean
 
     def refresh_user_idle(self) -> float | None:
         """Refresh and return seconds since last user keyboard/mouse input."""
@@ -357,10 +377,6 @@ def probe_nvidia_smi_sync(
     return parse_nvidia_smi_csv(result.stdout), False
 
 
-class _LastInputInfo(ctypes.Structure):
-    _fields_ = [("cbSize", ctypes.c_uint32), ("dwTime", ctypes.c_uint32)]
-
-
 class _UserObjectFlags(ctypes.Structure):
     _fields_ = [
         ("fInherit", ctypes.c_int),
@@ -369,8 +385,7 @@ class _UserObjectFlags(ctypes.Structure):
     ]
 
 
-def _windows_idle_raw() -> tuple[int, bool, int, int] | None:
-    """Return ``(session_id, wsf_visible, last_input_tick32, now_tick32)`` on Win32."""
+def _windows_idle_seconds() -> float | None:
     windll = getattr(ctypes, "windll", None)
     if windll is None:
         return None
@@ -378,8 +393,11 @@ def _windows_idle_raw() -> tuple[int, bool, int, int] | None:
         kernel32 = windll.kernel32
         user32 = windll.user32
         session_id = ctypes.c_uint32(0)
-        if not kernel32.ProcessIdToSessionId(
-            kernel32.GetCurrentProcessId(), ctypes.byref(session_id)
+        if (
+            not kernel32.ProcessIdToSessionId(
+                kernel32.GetCurrentProcessId(), ctypes.byref(session_id)
+            )
+            or session_id.value == 0
         ):
             return None
         user32.GetProcessWindowStation.restype = ctypes.c_void_p
@@ -397,15 +415,9 @@ def _windows_idle_raw() -> tuple[int, bool, int, int] | None:
             ctypes.byref(needed),
         ):
             return None
-        wsf_visible = bool(flags.dwFlags & 0x0001)
-        if session_id.value == 0 or not wsf_visible:
-            return (int(session_id.value), wsf_visible, 0, 0)
-        lii = _LastInputInfo()
-        lii.cbSize = ctypes.sizeof(_LastInputInfo)
-        if not user32.GetLastInputInfo(ctypes.byref(lii)):
+        if not flags.dwFlags & 0x0001:
             return None
-        tick32 = int(kernel32.GetTickCount()) & 0xFFFFFFFF
-        return (int(session_id.value), wsf_visible, int(lii.dwTime) & 0xFFFFFFFF, tick32)
+        return _read_windows_input_idle()
     except Exception:
         _logger.debug("Win32 user idle probe failed", exc_info=True)
         return None
@@ -519,20 +531,12 @@ def _macos_idle_seconds() -> float | None:
 def read_user_idle_seconds() -> float | None:
     """Return seconds since last keyboard/mouse input, or ``None`` where unreadable.
 
-    Windows uses ``GetLastInputInfo`` only when the host process runs in an
-    interactive session (``SessionId != 0`` and ``WSF_VISIBLE`` set on the
-    process window station); Session 0 or non-interactive sessions return ``None``.
+    Windows listens for mouse and keyboard Raw Input in interactive sessions.
+    Session 0 and non-interactive window stations return ``None``.
     macOS reads IOKit ``IOHIDSystem`` ``HIDIdleTime``; other platforms return ``None``.
     """
     if sys.platform == "win32":
-        raw = _windows_idle_raw()
-        if raw is None:
-            return None
-        session_id, wsf_visible, dw_time, tick32 = raw
-        if session_id == 0 or not wsf_visible or dw_time == 0:
-            return None
-        idle_ms = (tick32 - dw_time) & 0xFFFFFFFF
-        return round(idle_ms / 1000.0, 1)
+        return _windows_idle_seconds()
     if sys.platform == "darwin":
         return _macos_idle_seconds()
     return None

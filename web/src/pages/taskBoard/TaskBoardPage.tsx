@@ -1,10 +1,11 @@
 import { Segmented } from "@/components/ui/segmented";
-import { boardAttention } from "./boardAttentionData";
+import { boardAttention, countWaitingRows } from "./boardAttentionData";
 import { TaskBoardAttention } from "./TaskBoardAttention";
 import { boardExitProps } from "@/lib/boardFrame";
-import { useRef, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import {
   ActivityIcon,
+  CheckIcon,
   CircleAlertIcon,
   HandIcon,
   ListTreeIcon,
@@ -14,6 +15,8 @@ import {
   ScrollTextIcon,
   SettingsIcon,
 } from "lucide-react";
+import { attentionHubAvailable, taskBoardNativeAttentionAvailable } from "@/lib/capabilities";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { Button } from "@/components/ui/button";
 import { Link } from "@/lib/routing";
 import { Spinner } from "@/components/ui/spinner";
@@ -51,6 +54,9 @@ import { TaskBoardActivity } from "./TaskBoardActivity";
 import { useBoardFilters } from "./BoardFilterBar";
 import { SidePanel, useBoardSidePanel } from "./SidePanel";
 import { BoardLegend } from "./boardTags";
+import { useAttentionList, useUnifiedSchedule, type AttentionRowRecord } from "./taskAttentionApi";
+
+const EMPTY_ATTENTION_ITEMS: AttentionRowRecord[] = [];
 
 function ReadFailure({ label, retry }: { label: string; retry: () => void }) {
   return (
@@ -94,33 +100,66 @@ function TaskBoardContent({
   const sidePanel = useBoardSidePanel(detailReturnTarget);
   const boardControls = { ...boardFilters, sidePanel, preferences, updatePreferences };
   const [selectedTask, setSelectedTask] = useState<BoardTask | null>(null);
+  const [sidePanelContextTasks, setSidePanelContextTasks] = useState<BoardTask[]>([]);
   const [taskSelection, setTaskSelection] = useState<string[]>([]);
   const [panel, setPanel] = useState<
     "waiting" | "exceptions" | "running" | "quota" | "hosts" | null
   >(null);
   const quotaCosts = useBoardQuotaCosts(panel === "quota");
-  const tasks = tasksQuery.data?.tasks ?? [],
+  const liveTasks = tasksQuery.data?.tasks;
+  const tasks = liveTasks ?? [],
     sources = tasksQuery.data?.sources ?? [],
     sessions = sessionsQuery.data ?? [];
+  const sidePanelTasks = useMemo(() => {
+    const base = liveTasks ?? [];
+    if (!sidePanelContextTasks.length) return base;
+    const byId = new Map(base.map((task) => [taskIdentity(task), task]));
+    for (const extra of sidePanelContextTasks) {
+      const id = taskIdentity(extra);
+      if (!byId.has(id)) byId.set(id, extra);
+    }
+    return [...byId.values()];
+  }, [liveTasks, sidePanelContextTasks]);
   const selected =
     selectedTask && tasks.find((task) => taskIdentity(task) === taskIdentity(selectedTask));
   const linkedIndex =
-    sidePanel.item === null ? -1 : tasks.findIndex((task) => taskIdentity(task) === sidePanel.item);
-  const linkedTask = tasks[linkedIndex];
+    sidePanel.item === null
+      ? -1
+      : sidePanelTasks.findIndex((task) => taskIdentity(task) === sidePanel.item);
+  const linkedTask = sidePanelTasks[linkedIndex];
   const panelSessionId = sessionIdForPanel(sidePanel.item);
   const silentSessions = useBoardSilentSessions(sessions);
   const silentIds = new Set(silentSessions.map((session) => session.id));
   const prompts = useBoardPromptSessions(sessions);
+  const info = useServerInfo();
+  const nativeAttentionOn = taskBoardNativeAttentionAvailable(info);
+  const hubEnabled = attentionHubAvailable(info);
+  const attentionList = useAttentionList(undefined, undefined, nativeAttentionOn);
+  const hubSchedule = useUnifiedSchedule(undefined, hubEnabled);
+  const attentionItems = nativeAttentionOn
+    ? (attentionList.data?.items ?? EMPTY_ATTENTION_ITEMS)
+    : EMPTY_ATTENTION_ITEMS;
+  const attentionByRef = useMemo(
+    () => new Map<string, AttentionRowRecord>(attentionItems.map((row) => [row.ref, row])),
+    [attentionItems],
+  );
+  const reminderCountsByRef = useMemo(() => {
+    const counts = new Map<string, number>();
+    if (!hubEnabled) return counts;
+    for (const rem of hubSchedule.data?.reminders ?? []) {
+      if (rem.active && rem.ref) counts.set(rem.ref, (counts.get(rem.ref) ?? 0) + 1);
+    }
+    return counts;
+  }, [hubEnabled, hubSchedule.data?.reminders]);
   const attention = boardAttention(
     tasks,
     prompts.sessions,
     silentIds,
     undefined,
     preferences.replyTier,
+    attentionItems,
   );
-  const waiting = attention.waiting.filter(
-      (row) => !row.placeholder && row.state !== "forReview",
-    ).length,
+  const waiting = countWaitingRows(attention.waiting),
     exceptions = attention.anomalies.length;
   const running = attention.running;
   const selectedRows =
@@ -249,6 +288,11 @@ function TaskBoardContent({
                     })}
                   </strong>
                   <small title={preview}>{preview}</small>
+                  {id === "waiting" && attention.watchedCount > 0 && (
+                    <small className="tb-watched-sub">
+                      {t("attn.band.watchedSummary", { count: attention.watchedCount })}
+                    </small>
+                  )}
                 </button>
               );
             })}
@@ -270,6 +314,36 @@ function TaskBoardContent({
           retry={() => void system.refetch()}
         />
       </div>
+      {nativeAttentionOn && attention.clearedSinceYesterday > 0 && (
+        <p className="tb-cleared-summary">
+          <CheckIcon size={13} aria-hidden="true" />
+          {t("attn.band.cleared", { count: attention.clearedSinceYesterday })}
+        </p>
+      )}
+      {nativeAttentionOn && attentionList.isError && (
+        <ReadFailure
+          label={t("attn.error.loadAttention")}
+          retry={() => void attentionList.refetch()}
+        />
+      )}
+      {nativeAttentionOn && (attentionList.data?.partial?.length ?? 0) > 0 && (
+        <p role="status" className="tb-band-empty">
+          {t("attn.partialNotice")}
+        </p>
+      )}
+      {nativeAttentionOn && attentionList.hasMore && (
+        <div className="mb-2 flex justify-end">
+          <Button
+            size="sm"
+            variant="ghost"
+            type="button"
+            disabled={attentionList.loadingMore}
+            onClick={attentionList.loadMore}
+          >
+            {t("attn.loadMore")}
+          </Button>
+        </div>
+      )}
       {(panel === "quota" || panel === "hosts") && (
         <section className="tb-attention" aria-label={t(`band.${panel}`)}>
           <header>
@@ -306,6 +380,7 @@ function TaskBoardContent({
             rows={selectedRows}
             sidePanel={sidePanel}
             orderable={panel === "waiting"}
+            clearedCount={panel === "waiting" ? attention.clearedSinceYesterday : undefined}
           />
         </section>
       )}
@@ -338,9 +413,11 @@ function TaskBoardContent({
       {(["log", "history", "today"] as const).map((view) =>
         preferences.view === view && tasksQuery.data ? (
           <TaskBoardActivity
-            inlineDetail={panel ? undefined : inlineDetail}
+            inlineDetail={nativeAttentionOn || panel ? undefined : inlineDetail}
             detailSelection={
-              panel || selected ? undefined : { task: selectedTask, close: closeDetail }
+              nativeAttentionOn || panel || selected
+                ? undefined
+                : { task: selectedTask, close: closeDetail }
             }
             key={view}
             view={view}
@@ -350,7 +427,20 @@ function TaskBoardContent({
             sources={tasksQuery.data?.sources}
             tasks={tasks}
             sessions={sessions}
-            onSelect={select}
+            onSelect={(task, contextTasks) => {
+              if (nativeAttentionOn) {
+                setSidePanelContextTasks(contextTasks?.length ? contextTasks : [task]);
+                sidePanel.open(
+                  taskIdentity(task),
+                  document.activeElement instanceof HTMLElement
+                    ? document.activeElement
+                    : undefined,
+                );
+              } else {
+                select(task);
+              }
+            }}
+            attentionByRef={attentionByRef}
           />
         ) : null,
       )}
@@ -402,6 +492,9 @@ function TaskBoardContent({
             onFocus={(focus) => updatePreferences({ focus })}
             onSelect={select}
             scheduled={schedule.data?.scheduled_tasks ?? []}
+            attentionByRef={attentionByRef}
+            reminderCountsByRef={reminderCountsByRef}
+            silentIds={silentIds}
           />
         ))}
       {preferences.view === "routes" &&
@@ -470,7 +563,7 @@ function TaskBoardContent({
             inSidePanel
             task={linkedTask}
             sourceCache={tasksQuery.data?.sourceCaches?.[linkedTask["omnigent.ai:source"]]}
-            tasks={tasks}
+            tasks={sidePanelTasks}
             sessions={prompts.sessions}
             onSelect={(task) => sidePanel.open(taskIdentity(task))}
             onClose={sidePanel.close}

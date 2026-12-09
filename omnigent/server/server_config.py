@@ -40,7 +40,7 @@ from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path, PurePath
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any
 
 import yaml
 from PIL import Image, ImageSequence, UnidentifiedImageError
@@ -203,6 +203,23 @@ def task_board_enabled(config: Mapping[str, Any]) -> bool:
     return not isinstance(raw, Mapping) or raw.get("enabled", True) is not False
 
 
+def task_board_native_attention_enabled(config: Mapping[str, Any]) -> bool:
+    raw = config.get("task_board")
+    return task_board_enabled(config) and (
+        not isinstance(raw, Mapping) or raw.get("native_attention", True) is not False
+    )
+
+
+def attention_hub_enabled(config: Mapping[str, Any]) -> bool:
+    """Deployment gate for the attention schedule hub, reminders, and dispatcher."""
+    if not task_board_native_attention_enabled(config):
+        return False
+    raw = config.get("attention_hub")
+    if isinstance(raw, Mapping):
+        return raw.get("enabled", True) is not False
+    return raw is not False
+
+
 def usage_evidence_retention_days(config: Mapping[str, Any]) -> int:
     """Keep evidence intake and the daily prune on the same configured horizon."""
     raw: Any = config
@@ -226,6 +243,16 @@ def usage_evidence_body_limit(config: Mapping[str, Any]) -> int:
     if type(limit) is not int or limit <= 0:
         raise ValueError("usage.ingest.max_body_bytes.evidence requires a positive integer")
     return limit
+
+
+def usage_otlp_body_limit(config: Mapping[str, Any]) -> int:
+    """The OTLP door's byte cap, read once at startup; an unusable value keeps 4 MiB."""
+    default = 4 * 1024 * 1024
+    raw: Any = config
+    for name in ("usage", "ingest", "max_body_bytes"):
+        raw = raw.get(name) if isinstance(raw, Mapping) else None
+    limit = raw.get("otlp", default) if isinstance(raw, Mapping) else default
+    return limit if type(limit) is int and limit > 0 else default
 
 
 def usage_import_body_limit(config: Mapping[str, Any]) -> int:
@@ -401,60 +428,6 @@ def usage_request_source(config: Mapping[str, Any]) -> UsageRequestSource | None
         owners=frozenset(owners),
         account_ids=account_ids,
     )
-
-
-@dataclass(frozen=True)
-class StartupAdmissionPolicy:
-    host_resident_limit: int | None
-    deployment_resident_limit: int | None
-    startup_limit: int | None
-    mode: Literal["guarded", "startup_only"] = "guarded"
-    observation_timeout_seconds: int = 180
-    stuck_release: Literal["manual"] = "manual"
-
-
-def startup_admission_policy(config: Mapping[str, Any]) -> StartupAdmissionPolicy | None:
-    """Enabling admission requires explicit capacity; invalid enabled policy is fatal."""
-    raw = config.get("startup_admission")
-    if raw is None:
-        return None
-    if not isinstance(raw, Mapping) or type(raw.get("enabled", False)) is not bool:
-        raise ValueError("startup_admission requires a boolean enabled setting")
-    if not raw.get("enabled", False):
-        return None
-    mode = raw.get("mode", "guarded")
-    if mode not in ("guarded", "startup_only"):
-        raise ValueError("startup_admission mode must be guarded or startup_only")
-    timeout = raw.get("observation_timeout_seconds", 180)
-    if (
-        type(timeout) is not int
-        or timeout != 180
-        or raw.get("stuck_release", "manual") != "manual"
-    ):
-        raise ValueError("startup_admission requires a 180 second marker and manual release")
-    host = raw.get("host_resident_limit")
-    deployment = raw.get("deployment_resident_limit")
-    starts = raw.get("startup_limit", None if mode == "startup_only" else 2)
-    if mode == "startup_only":
-        if (
-            (starts is not None and (type(starts) is not int or starts < 1))
-            or host is not None
-            or deployment is not None
-        ):
-            raise ValueError(
-                "startup_admission startup_only requires positive starts and no resident limits"
-            )
-        return StartupAdmissionPolicy(None, None, starts, mode="startup_only")
-    if (
-        type(host) is not int
-        or host < 1
-        or type(deployment) is not int
-        or deployment < 1
-        or type(starts) is not int
-        or starts not in (1, 2)
-    ):
-        raise ValueError("startup_admission requires positive resident limits and 1–2 starts")
-    return StartupAdmissionPolicy(host, deployment, starts)
 
 
 def resolve_config_path() -> Path | None:
@@ -936,9 +909,75 @@ def attachment_upload_request_limit() -> int | None:
 ATTACHMENT_ARCHIVE_CLEANUP_MIN_BYTES_DEFAULT = 10 * 1024**2
 
 
-def session_retention_days() -> int:
-    """Idle/archive age before whole session trees expire; zero disables it."""
-    return _config_limit("session_retention_days", 0) or 0
+# Hard upper bound for admin-configured session retention months (10 years).
+MAX_SESSION_RETENTION_MONTHS = 120
+
+
+def session_retention_months_config_default() -> int:
+    """Whole UTC months kept in the live DB from ``config.yaml``; zero disables it.
+
+    Logs a warning when the retired ``session_retention_days`` key is present
+    and treats that key as off.
+    """
+    config = load_server_config()
+    if "session_retention_days" in config:
+        logger.warning(
+            "server config key session_retention_days has been removed and is treated as off; "
+            "use session_retention_months with session_archive_dir instead"
+        )
+    if "session_retention_months" not in config:
+        return 0
+    raw = config["session_retention_months"]
+    if raw is None:
+        return 0
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        logger.warning(
+            "server config session_retention_months=%r is not an integer — treating as off (0)",
+            raw,
+        )
+        return 0
+    if raw < 0:
+        logger.warning(
+            "server config session_retention_months=%d is negative — treating as off (0)",
+            raw,
+        )
+        return 0
+    return raw
+
+
+def session_retention_months() -> int:
+    """Effective whole UTC months kept in the live DB besides the current month.
+
+    Checks the persistent admin override (``<data_dir>/session_retention_months``)
+    first, falling back to ``session_retention_months`` in ``config.yaml``.
+    Zero disables the sweep.
+    """
+    from omnigent.server.sharing_settings import read_session_retention_months_override
+
+    override = read_session_retention_months_override()
+    if override is not None:
+        return override
+    return session_retention_months_config_default()
+
+
+def session_archive_dir() -> Path | None:
+    """Configured cold-archive directory from ``config.yaml`` (never web-editable)."""
+    config = load_server_config()
+    if "session_archive_dir" not in config:
+        return None
+    raw = config["session_archive_dir"]
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        logger.warning(
+            "server config session_archive_dir=%r is not a string — ignoring",
+            raw,
+        )
+        return None
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    return Path(stripped).expanduser()
 
 
 def session_retention_dry_run() -> bool:

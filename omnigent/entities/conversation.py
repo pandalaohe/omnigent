@@ -4,9 +4,9 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from typing import Any, Literal, Self
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic.json_schema import SkipJsonSchema
 
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
@@ -326,7 +326,6 @@ class Conversation:
     cost_control_mode_override: str | None = None
     subagent_routing_override: str | None = None
     harness_override: str | None = None
-    session_prompt: str | None = None
     share_workspace_files: bool = False
     sub_agent_name: str | None = None
     task_summary: str | None = None
@@ -410,23 +409,6 @@ def message_label(label: object) -> str | None:
     return None
 
 
-class AutoRetryMetadata(BaseModel):
-    """Visible input correlation; execution still requires a trusted admission receipt."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    chain_id: str = Field(pattern=r"^[0-9a-f]{32}$")
-    input_id: str = Field(pattern=r"^[0-9a-f]{32}$")
-    attempt: int = Field(strict=True, ge=1)
-    of: int = Field(strict=True, ge=1)
-
-    @model_validator(mode="after")
-    def validate_attempt_limit(self) -> Self:
-        if self.attempt > self.of:
-            raise ValueError("Retry attempt exceeds the chain limit")
-        return self
-
-
 class MessageData(BaseModel):
     """
     Data for a message item (user or assistant).
@@ -479,9 +461,6 @@ class MessageData(BaseModel):
     # Peer inputs remain context after restart, never an executable recovery trigger.
     peer_message_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
     workflow_run_id: str | None = Field(default=None, exclude_if=lambda value: value is None)
-    auto_retry: AutoRetryMetadata | None = Field(
-        default=None, exclude_if=lambda value: value is None
-    )
     interrupted: bool = Field(default=False, exclude_if=lambda value: value is False)
     stream_message_id: str | None = None
     phase: str | None = Field(default=None, exclude_if=lambda value: value is None)

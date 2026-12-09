@@ -24,8 +24,6 @@ import { browserAgentToolsRequestHeaders } from "@/components/BrowserPane/agentT
 import { timezoneRequestHeaders } from "./timezones";
 import { parseBackgroundTasks } from "./sse";
 import { providerUsageLimitsFromWire } from "./providerUsageLimits";
-import { sessionStartupFromWire } from "./sessionStartup";
-import { z } from "zod";
 import { muteReadMarker, reconcileMuteLabel } from "./sessionMute";
 import type {
   BackgroundTaskInfo,
@@ -40,63 +38,9 @@ import type {
   SessionItem,
   SessionStatus,
   SessionStartupHold,
-  SessionStartupStatus,
 } from "./types";
 
 export { PERMISSION_TIERS_PROTOCOL_HEADERS } from "./permissionTierProtocol";
-
-const startupReleaseTarget = z.object({
-  startup_id: z.string().regex(/^[0-9a-f]{32}$/),
-  session_id: z.string().regex(/^[0-9a-f]{32}$/),
-  attempt_id: z.string().regex(/^[0-9a-f]{32}$/),
-  input_id: z
-    .string()
-    .regex(/^[0-9a-f]{32}$/)
-    .nullable(),
-  runtime_id: z.string().max(128).nullable(),
-  host_generation: z.string().max(128).nullable(),
-  runner_id: z.string().max(128).nullable(),
-});
-const startupReleasePreview = z.object({
-  current_host_generation: z.string().min(1).max(128).nullable(),
-  targets: z
-    .array(
-      z.object({
-        target: startupReleaseTarget,
-        title: z.string().nullable(),
-        work_hint: z.enum(["working", "unknown"]),
-      }),
-    )
-    .max(2),
-});
-export type StartupReleasePreview = z.infer<typeof startupReleasePreview>;
-export interface StartupReleaseRequest {
-  current_host_generation: string;
-  targets: z.infer<typeof startupReleaseTarget>[];
-}
-
-export async function getStartupReleasePreview(hostId: string): Promise<StartupReleasePreview> {
-  const response = await authenticatedFetch(
-    `/v1/hosts/${encodeURIComponent(hostId)}/startup-releases`,
-  );
-  if (!response.ok) throw await apiErrorFromResponse(response);
-  return startupReleasePreview.parse(await response.json());
-}
-
-export async function releaseStartupSlots(
-  hostId: string,
-  request: StartupReleaseRequest,
-): Promise<void> {
-  const response = await authenticatedFetch(
-    `/v1/hosts/${encodeURIComponent(hostId)}/startup-releases`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(request),
-    },
-  );
-  if (!response.ok) throw await apiErrorFromResponse(response);
-}
 
 /**
  * Broadcast when the user's own interaction (a user message or an approval)
@@ -412,7 +356,6 @@ interface SessionResponseWire {
    * `omnigent.server.schemas.SandboxStatus`.
    */
   sandbox_status?: SandboxStatus | null;
-  startup?: unknown;
   /** Present while the session waits for its host to drop below its new-session line. */
   startup_hold?: SessionStartupHold | null;
   mcp_startup?: Record<string, McpServerStartup> | null;
@@ -601,7 +544,6 @@ function sessionFromWire(wire: SessionResponseWire): Session {
       : {}),
     terminalPending: wire.terminal_pending ?? false,
     sandboxStatus: wire.sandbox_status ?? null,
-    startup: sessionStartupFromWire(wire.startup),
     startupHold: wire.startup_hold ?? null,
     sandboxProfile: wire.sandbox_profile ?? null,
     mcpStartup: wire.mcp_startup ?? null,
@@ -630,12 +572,24 @@ export class ApiError extends Error {
   readonly code: string | null;
   readonly successorId?: string;
   readonly redirectedTo?: string;
+  readonly path?: string;
+  readonly reason?: string;
+  readonly params?: Record<string, unknown>;
   readonly retryAfterMs: number | null;
   constructor(
     message: string,
     status: number,
     code: string | null,
-    targets: { successorId?: string; redirectedTo?: string } | number | null = {},
+    targets:
+      | {
+          successorId?: string;
+          redirectedTo?: string;
+          path?: string;
+          reason?: string;
+          params?: Record<string, unknown>;
+        }
+      | number
+      | null = {},
     retryAfterMs: number | null = null,
   ) {
     super(message);
@@ -644,6 +598,9 @@ export class ApiError extends Error {
     this.code = code;
     this.successorId = typeof targets === "object" && targets ? targets.successorId : undefined;
     this.redirectedTo = typeof targets === "object" && targets ? targets.redirectedTo : undefined;
+    this.path = typeof targets === "object" && targets ? targets.path : undefined;
+    this.reason = typeof targets === "object" && targets ? targets.reason : undefined;
+    this.params = typeof targets === "object" && targets ? targets.params : undefined;
     this.retryAfterMs = typeof targets === "number" ? targets : retryAfterMs;
   }
 }
@@ -691,8 +648,15 @@ export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
   let code: string | null = null;
   let successorId: string | undefined;
   let redirectedTo: string | undefined;
+  let path: string | undefined;
+  let reason: string | undefined;
+  let params: Record<string, unknown> | undefined;
   try {
     const body = (await res.json()) as {
+      code?: unknown;
+      path?: unknown;
+      reason?: unknown;
+      params?: unknown;
       error?: { code?: string; message?: string; successor_id?: unknown; redirected_to?: unknown };
       successor_id?: unknown;
       redirected_to?: unknown;
@@ -703,7 +667,10 @@ export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
     // FastAPI's validation errors put a list in `detail`; only a plain
     // string is a message meant for the user.
     if (body.error?.message) message = body.error.message;
-    else if (typeof body.detail === "string" && body.detail) message = body.detail;
+    else if (typeof body.reason === "string" && body.reason) {
+      message = body.reason;
+      reason = body.reason;
+    } else if (typeof body.detail === "string" && body.detail) message = body.detail;
     else if (
       body.detail &&
       typeof body.detail === "object" &&
@@ -711,8 +678,17 @@ export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
       typeof body.detail.message === "string"
     )
       message = body.detail.message;
-    else if (typeof body.message === "string" && body.message) message = body.message;
+    else if (
+      body.detail &&
+      typeof body.detail === "object" &&
+      "reason" in body.detail &&
+      typeof body.detail.reason === "string"
+    ) {
+      message = body.detail.reason;
+      reason = body.detail.reason;
+    } else if (typeof body.message === "string" && body.message) message = body.message;
     if (body.error?.code) code = body.error.code;
+    else if (typeof body.code === "string" && body.code) code = body.code;
     else if (
       body.detail &&
       typeof body.detail === "object" &&
@@ -725,6 +701,12 @@ export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
       body.detail && typeof body.detail === "object"
         ? (body.detail as Record<string, unknown>)
         : undefined;
+    const rawPath = body.path ?? detail?.path;
+    if (typeof rawPath === "string") path = rawPath;
+    const rawParams = body.params ?? detail?.params;
+    if (rawParams && typeof rawParams === "object" && !Array.isArray(rawParams)) {
+      params = rawParams as Record<string, unknown>;
+    }
     const successor = body.error?.successor_id ?? detail?.successor_id ?? body.successor_id;
     const redirected = body.error?.redirected_to ?? detail?.redirected_to ?? body.redirected_to;
     if (typeof successor === "string" && successor) successorId = successor;
@@ -734,7 +716,13 @@ export async function apiErrorFromResponse(res: Response): Promise<ApiError> {
   }
   // `headers` is optional on hand-built Response stand-ins.
   const retryAfterMs = parseRetryAfterMs(res.headers?.get("Retry-After") ?? null);
-  return new ApiError(message, res.status, code, { successorId, redirectedTo }, retryAfterMs);
+  return new ApiError(
+    message,
+    res.status,
+    code,
+    { successorId, redirectedTo, path, reason, params },
+    retryAfterMs,
+  );
 }
 
 function postEventResponseFromWire(wire: {
@@ -1215,7 +1203,6 @@ export async function createBundledSession(
     terminal_launch_args?: string[];
     git?: { branch_name: string; base_branch?: string; existing_worktree?: boolean } | null;
     mcp_registry_services?: string[];
-    session_prompt?: string;
   } = {},
   initialFiles: File[] = [],
 ): Promise<{ id: string; agentId?: string; warnings?: string[] }> {
@@ -2426,26 +2413,6 @@ export function interrupt(sessionId: string, responseId?: string): Promise<PostE
  */
 export function stopSession(sessionId: string): Promise<PostEventResponse> {
   return postEvent(sessionId, { type: "stop_session", data: {} });
-}
-
-/** Fence only the selected startup attempt; never stop a shared runner. */
-export async function cancelStartup(
-  sessionId: string,
-  startupId: string,
-  attemptId: string | null,
-): Promise<SessionStartupStatus> {
-  const response = await authenticatedFetch(
-    `/v1/sessions/${encodeURIComponent(sessionId)}/startup/cancel`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...PERMISSION_TIERS_PROTOCOL_HEADERS },
-      body: JSON.stringify({ startup_id: startupId, attempt_id: attemptId }),
-    },
-  );
-  if (!response.ok) throw await apiErrorFromResponse(response);
-  const status = sessionStartupFromWire(await response.json());
-  if (status === null) throw new Error("Startup cancellation could not be confirmed");
-  return status;
 }
 
 /** Send *text* to a session as a plain user message, e.g. from a page other than its chat. */

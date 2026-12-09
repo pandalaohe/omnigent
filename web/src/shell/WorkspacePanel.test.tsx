@@ -58,6 +58,13 @@ import {
 } from "@/lib/workspaceTabPreferences";
 import { resetDesktopCommandsForTests, useDesktopCommand } from "@/lib/desktopCommands";
 import { clearCommentDraft } from "./commentDrafts";
+import { resetRememberedPaneWidthForTesting } from "@/hooks/useRememberedPaneWidth";
+import { readPanelSizePreference, writePanelSizePreference } from "@/lib/panelSizePreferences";
+import {
+  DOCKED_FILE_TREE_DEFAULT_WIDTH_PX,
+  DOCKED_FILE_TREE_WIDTH_SPEC,
+  DOCKED_FILE_VIEW_MIN_WIDTH_PX,
+} from "./workspaceDockedFileTree";
 import { WorkspacePanel } from "./WorkspacePanel";
 
 // The rail's content children are exercised by their own suites; stub them so
@@ -137,14 +144,35 @@ vi.mock("./MonacoDiffViewer", () => ({
 vi.mock("./FilesPanel", () => ({
   // Echo the fixed scope so tests can prove the Files tab renders the tree
   // (flatView=false) and the Changes tab the changed-only list (flatView=true).
-  FilesPanel: ({ flatView, conversationId }: { flatView: boolean; conversationId: string }) => {
+  FilesPanel: ({
+    flatView,
+    conversationId,
+    activeFilePath,
+    onFileSelect,
+  }: {
+    flatView: boolean;
+    conversationId: string;
+    activeFilePath?: string | null;
+    onFileSelect?: (path: string) => void;
+  }) => {
     paneRenders("files");
     return (
       <div
         data-testid="files-panel-stub"
         data-session={conversationId}
         data-flat-view={String(flatView)}
-      />
+        data-active-file={activeFilePath ?? ""}
+      >
+        {onFileSelect && (
+          <button
+            type="button"
+            data-testid="files-panel-stub-pick"
+            onClick={() => onFileSelect("src/other.ts")}
+          >
+            Pick src/other.ts
+          </button>
+        )}
+      </div>
     );
   },
 }));
@@ -271,6 +299,8 @@ const useCreateTerminalMock = vi.mocked(useCreateTerminal);
 const useSessionAgentMock = vi.mocked(useSessionAgent);
 
 beforeEach(() => {
+  localStorage.clear();
+  resetRememberedPaneWidthForTesting(DOCKED_FILE_TREE_WIDTH_SPEC);
   terminalAccess.canCreateElevated = false;
   vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
 });
@@ -4857,5 +4887,343 @@ describe("WorkspacePanel priority collapse and icons", () => {
     const descId = picker.getAttribute("aria-describedby");
     expect(descId).toBeTruthy();
     expect(document.getElementById(descId!)?.textContent).toMatch(/\d+.*hidden/i);
+  });
+});
+
+describe("WorkspacePanel docked file list", () => {
+  const defaultThreshold = DOCKED_FILE_VIEW_MIN_WIDTH_PX + DOCKED_FILE_TREE_DEFAULT_WIDTH_PX;
+
+  it("docks at the threshold, stays fixed as the panel widens, and undocks below it without remounting", () => {
+    const onContentChange = vi.fn();
+    const { openFileViewer, rerender } = renderWorkspace({
+      width: defaultThreshold - 1,
+      rightRailTab: "files",
+      openFiles: ["src/App.tsx"],
+      selectedFilePath: "src/App.tsx",
+      onContentChange,
+    });
+
+    const filesStub = screen.getByTestId("files-panel-stub");
+    expect(screen.queryByTestId("workspace-docked-file-tree")).toBeNull();
+    expect(filesStub.parentElement).toHaveClass("invisible");
+    const narrowReport = onContentChange.mock.calls.at(-1)?.[0] as InlinePanelContent;
+
+    // Crossing the threshold docks the tree at its default width without changing content reports.
+    rerender({ width: defaultThreshold });
+    const docked = screen.getByTestId("workspace-docked-file-tree");
+    expect(docked).toHaveStyle({ width: `${DOCKED_FILE_TREE_DEFAULT_WIDTH_PX}px` });
+    expect(screen.getByTestId("files-panel-stub")).toBe(filesStub);
+    expect(filesStub).toHaveAttribute("data-flat-view", "false");
+    expect(filesStub).toHaveAttribute("data-active-file", "src/App.tsx");
+    expect(filesStub.parentElement).not.toHaveClass("invisible");
+    expect(screen.getByTestId("workspace-docked-file-tree-resize-handle")).toBeInTheDocument();
+    const wideReport = onContentChange.mock.calls.at(-1)?.[0] as InlinePanelContent;
+    expect(wideReport.minimumWidth).toBe(narrowReport.minimumWidth);
+    expect(wideReport.fitWidth).toBe(narrowReport.fitWidth);
+
+    // Clicking a file in the docked list opens it on the right.
+    fireEvent.click(screen.getByTestId("files-panel-stub-pick"));
+    expect(openFileViewer).toHaveBeenCalledWith("src/other.ts");
+
+    // Widening the panel further keeps the tree column fixed so only the file view widens.
+    rerender({ width: defaultThreshold + 400 });
+    expect(screen.getByTestId("workspace-docked-file-tree")).toHaveStyle({
+      width: `${DOCKED_FILE_TREE_DEFAULT_WIDTH_PX}px`,
+    });
+
+    // Shrinking back below the threshold undocks cleanly and keeps the same FilesPanel node.
+    rerender({ width: defaultThreshold - 1 });
+    expect(screen.queryByTestId("workspace-docked-file-tree")).toBeNull();
+    expect(screen.getByTestId("files-panel-stub")).toBe(filesStub);
+    expect(filesStub.parentElement).toHaveClass("invisible");
+  });
+
+  it("remembers a dragged tree width across reloads and uses it for the docking threshold", () => {
+    const contentRectSpy = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockReturnValue({ left: 100, right: 1500, width: 1400 } as DOMRect);
+    const { rerender } = renderWorkspace({
+      width: 1400,
+      rightRailTab: "subagents",
+      rootSessionId: "root_1",
+      openFiles: ["src/App.tsx"],
+      selectedFilePath: "src/App.tsx",
+    });
+
+    // Even when opened from Agents (with a real agent tree underneath), the docked list shows
+    // the full file tree and stays mounted across undock/re-dock while the file stays open.
+    const dockedFilesStub = screen.getByTestId("files-panel-stub");
+    expect(dockedFilesStub).toHaveAttribute("data-flat-view", "false");
+    const handle = screen.getByTestId("workspace-docked-file-tree-resize-handle");
+    fireEvent.pointerDown(handle, { clientX: 400 });
+    fireEvent.pointerMove(window, { clientX: 520 });
+    fireEvent.pointerUp(window);
+
+    expect(screen.getByTestId("workspace-docked-file-tree")).toHaveStyle({ width: "420px" });
+    expect(readPanelSizePreference("dockedFileTreeWidthPx")).toBe(420);
+
+    // Threshold now follows the remembered width: 800 + 420 = 1220.
+    // Undocking under Agents keeps the same FilesPanel node hidden so tree state survives.
+    const nextThreshold = DOCKED_FILE_VIEW_MIN_WIDTH_PX + 420;
+    rerender({ width: nextThreshold - 1 });
+    expect(screen.queryByTestId("workspace-docked-file-tree")).toBeNull();
+    expect(screen.getByTestId("files-panel-stub")).toBe(dockedFilesStub);
+    expect(dockedFilesStub.parentElement).toHaveClass("invisible");
+    rerender({ width: nextThreshold });
+    expect(screen.getByTestId("workspace-docked-file-tree")).toHaveStyle({ width: "420px" });
+    expect(screen.getByTestId("files-panel-stub")).toBe(dockedFilesStub);
+
+    // Simulate reload: clear in-memory store and remount from localStorage.
+    cleanup();
+    contentRectSpy.mockRestore();
+    resetRememberedPaneWidthForTesting(DOCKED_FILE_TREE_WIDTH_SPEC);
+    renderWorkspace({
+      width: nextThreshold,
+      rightRailTab: "files",
+      openFiles: ["src/App.tsx"],
+      selectedFilePath: "src/App.tsx",
+    });
+    expect(screen.getByTestId("workspace-docked-file-tree")).toHaveStyle({ width: "420px" });
+  });
+
+  it("preserves Changes list and docked tree nodes independently across undock", () => {
+    const { rerender } = renderWorkspace({
+      width: defaultThreshold,
+      rightRailTab: "changes",
+      openFiles: ["src/App.tsx"],
+      selectedFilePath: null,
+    });
+    const changesStub = screen.getByTestId("files-panel-stub");
+    expect(changesStub).toHaveAttribute("data-flat-view", "true");
+
+    // Opening a file at wide width docks a full folder tree while keeping Changes mounted.
+    rerender({ selectedFilePath: "src/App.tsx" });
+    const dockedTree = screen.getByTestId("workspace-docked-file-tree");
+    const treeStub = within(dockedTree).getByTestId("files-panel-stub");
+    expect(treeStub).toHaveAttribute("data-flat-view", "false");
+    expect(changesStub.parentElement).toHaveClass("invisible");
+
+    // Undocking keeps both the full tree and Changes mounted without flipping flatView.
+    rerender({ width: defaultThreshold - 1 });
+    expect(screen.queryByTestId("workspace-docked-file-tree")).toBeNull();
+    const stubs = screen.getAllByTestId("files-panel-stub");
+    expect(stubs).toContain(changesStub);
+    expect(stubs).toContain(treeStub);
+    expect(changesStub).toHaveAttribute("data-flat-view", "true");
+    expect(treeStub).toHaveAttribute("data-flat-view", "false");
+
+    // Closing the file returns to the original Changes node and unmounts the docked tree.
+    rerender({ selectedFilePath: null });
+    expect(screen.getByTestId("files-panel-stub")).toBe(changesStub);
+    expect(changesStub.parentElement).not.toHaveClass("invisible");
+  });
+
+  it("guards unsaved file edits when selecting the Files toolbar tab", () => {
+    useRealFileViewer.current = true;
+    let registeredGuard: FileNavigationGuard | undefined;
+    const registerNavigationGuard = (next: FileNavigationGuard) => {
+      registeredGuard = next;
+      return () => {
+        if (registeredGuard === next) registeredGuard = undefined;
+      };
+    };
+    const fileGuard: FileNavigationGuard = (path, options, commit) => {
+      if (registeredGuard) registeredGuard(path, options, commit);
+      else commit();
+    };
+    const { onRightRailTabChange } = renderWorkspace({
+      width: defaultThreshold,
+      rightRailTab: "files",
+      openFiles: ["notes.md"],
+      selectedFilePath: "notes.md",
+      fileGuard,
+      registerNavigationGuard,
+    });
+
+    const draft = screen.getByRole("textbox", { name: "File draft", hidden: true });
+    fireEvent.change(draft, { target: { value: "Unsaved draft" } });
+
+    const filesTab = screen.getByRole("tab", { name: "Files" });
+    fireEvent.mouseDown(filesTab, { button: 0, ctrlKey: false });
+    expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+    expect(onRightRailTabChange).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+    expect(draft).toHaveValue("Unsaved draft");
+    expect(onRightRailTabChange).not.toHaveBeenCalled();
+
+    fireEvent.mouseDown(filesTab, { button: 0, ctrlKey: false });
+    fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
+    expect(onRightRailTabChange).toHaveBeenCalledWith("files");
+  });
+
+  it("guards unsaved file edits on Content Search shortcut and adjacent permanent-tab navigation", () => {
+    type CommandListener = (event: { command: string; browserViewId: string | null }) => void;
+    let sendDesktopCommand: CommandListener = () => {};
+    const prevDesktop = (window as { omnigentDesktop?: unknown }).omnigentDesktop;
+    resetDesktopCommandsForTests();
+    Object.assign(window, {
+      omnigentDesktop: {
+        kind: "electron",
+        onDesktopCommand: (callback: CommandListener) => {
+          sendDesktopCommand = callback;
+          return () => {};
+        },
+        setDesktopCommandState: () => {},
+      },
+    });
+    try {
+      writePinnedWorkspaceTabs(["files"]);
+      const allow: (() => void)[] = [];
+      const fileGuard = vi.fn<FileNavigationGuard>((_path, _options, commit) => {
+        allow.push(commit);
+      });
+      const { onRightRailTabChange, onReveal } = renderWorkspace({
+        open: false,
+        showContentSearch: true,
+        openFiles: ["src/a.ts"],
+        selectedFilePath: "src/a.ts",
+        fileGuard,
+      });
+
+      // Content Search shortcut must route switch, reveal, and focus through the file guard.
+      fireEvent.keyDown(window, { code: "KeyF", ctrlKey: true, shiftKey: true });
+      expect(fileGuard).toHaveBeenCalledTimes(1);
+      expect(onRightRailTabChange).not.toHaveBeenCalled();
+      expect(onReveal).not.toHaveBeenCalled();
+
+      act(() => allow[0]!());
+      expect(onRightRailTabChange).toHaveBeenCalledWith("content-search");
+      expect(onReveal).toHaveBeenCalledTimes(1);
+
+      // Adjacent-tab navigation to a permanent tab must not reveal a collapsed rail before the guard approves.
+      onRightRailTabChange.mockClear();
+      onReveal.mockClear();
+      sendDesktopCommand({ command: "next-tab", browserViewId: null });
+      expect(fileGuard).toHaveBeenCalledTimes(2);
+      expect(onRightRailTabChange).not.toHaveBeenCalled();
+      expect(onReveal).not.toHaveBeenCalled();
+
+      act(() => allow[1]!());
+      expect(onRightRailTabChange).toHaveBeenCalledWith("files");
+      expect(onReveal).toHaveBeenCalledTimes(1);
+    } finally {
+      resetDesktopCommandsForTests();
+      if (prevDesktop === undefined) {
+        delete (window as { omnigentDesktop?: unknown }).omnigentDesktop;
+      } else {
+        Object.assign(window, { omnigentDesktop: prevDesktop });
+      }
+    }
+  });
+
+  it("preserves fractional maximized width on drag and undocks if the rail shrinks below minimum fit mid-drag", () => {
+    const fractionalWidth = defaultThreshold + 0.625;
+    const clientWidthSpy = vi
+      .spyOn(HTMLElement.prototype, "clientWidth", "get")
+      .mockReturnValue(Math.round(fractionalWidth));
+    const offsetWidthSpy = vi
+      .spyOn(HTMLElement.prototype, "offsetWidth", "get")
+      .mockReturnValue(Math.round(fractionalWidth));
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockReturnValue({ left: 0, right: fractionalWidth, width: fractionalWidth } as DOMRect);
+    try {
+      const { rerender } = renderWorkspace({
+        width: 480,
+        maximized: true,
+        rightRailTab: "files",
+        openFiles: ["src/App.tsx"],
+        selectedFilePath: "src/App.tsx",
+      });
+      const handle = screen.getByTestId("workspace-docked-file-tree-resize-handle");
+      fireEvent.pointerDown(handle, { clientX: 300 });
+      fireEvent.pointerMove(window, { clientX: 400 });
+      expect(screen.getByTestId("workspace-docked-file-tree")).toHaveStyle({ width: "300px" });
+      fireEvent.pointerUp(window);
+      expect(readPanelSizePreference("dockedFileTreeWidthPx")).toBe(300);
+
+      // Start dragging in non-maximized mode, then shrink below 800 + 220 = 1020px mid-drag:
+      // the drag latch must release instead of squeezing the file viewer below 800px.
+      rerender({ maximized: false, width: defaultThreshold });
+      const activeHandle = screen.getByTestId("workspace-docked-file-tree-resize-handle");
+      fireEvent.pointerDown(activeHandle, { clientX: 300 });
+      rerender({ maximized: false, width: DOCKED_FILE_VIEW_MIN_WIDTH_PX + 219 });
+      expect(screen.queryByTestId("workspace-docked-file-tree")).toBeNull();
+      fireEvent.pointerUp(window);
+    } finally {
+      rectSpy.mockRestore();
+      offsetWidthSpy.mockRestore();
+      clientWidthSpy.mockRestore();
+    }
+  });
+
+  it("measures maximized content width synchronously even when ResizeObserver never fires", () => {
+    const savedRO = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+    const clientWidthSpy = vi
+      .spyOn(HTMLElement.prototype, "clientWidth", "get")
+      .mockReturnValue(defaultThreshold);
+    try {
+      renderWorkspace({
+        width: 480,
+        maximized: true,
+        rightRailTab: "files",
+        openFiles: ["src/App.tsx"],
+        selectedFilePath: "src/App.tsx",
+      });
+      expect(screen.getByTestId("workspace-docked-file-tree")).toBeInTheDocument();
+    } finally {
+      clientWidthSpy.mockRestore();
+      globalThis.ResizeObserver = savedRO;
+    }
+  });
+
+  it("keeps the docked handle latched while dragging at a fractional panel width", () => {
+    const fractionalWidth = defaultThreshold + 0.625;
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockReturnValue({ left: 0, right: fractionalWidth, width: fractionalWidth } as DOMRect);
+    try {
+      renderWorkspace({
+        width: fractionalWidth,
+        rightRailTab: "files",
+        openFiles: ["src/App.tsx"],
+        selectedFilePath: "src/App.tsx",
+      });
+      const handle = screen.getByTestId("workspace-docked-file-tree-resize-handle");
+      fireEvent.pointerDown(handle, { clientX: 300 });
+      fireEvent.pointerMove(window, { clientX: 400 });
+      expect(screen.getByTestId("workspace-docked-file-tree-resize-handle")).toBe(handle);
+      expect(screen.getByTestId("workspace-docked-file-tree")).toHaveStyle({ width: "300px" });
+      fireEvent.pointerUp(window);
+      expect(screen.getByTestId("workspace-docked-file-tree")).toHaveStyle({ width: "300px" });
+    } finally {
+      rectSpy.mockRestore();
+    }
+  });
+
+  it("never docks on phone viewports and restores pre-seeded preference on mount", () => {
+    writePanelSizePreference("dockedFileTreeWidthPx", 360);
+    resetRememberedPaneWidthForTesting(DOCKED_FILE_TREE_WIDTH_SPEC);
+    isMobileMock.mockReturnValue(true);
+    const mobileTarget = document.createElement("div");
+    document.body.appendChild(mobileTarget);
+    try {
+      renderWorkspace({
+        width: 1600,
+        rightRailTab: "files",
+        openFiles: ["src/App.tsx"],
+        selectedFilePath: "src/App.tsx",
+        mobileFileTarget: mobileTarget,
+      });
+      expect(screen.queryByTestId("workspace-docked-file-tree")).toBeNull();
+    } finally {
+      mobileTarget.remove();
+    }
   });
 });

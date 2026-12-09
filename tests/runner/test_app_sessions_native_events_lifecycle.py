@@ -3612,8 +3612,10 @@ async def test_events_interrupt_on_codex_native_before_its_thread_cancels_the_he
     bridge_id = "0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f" if accepted_in_flight else conv_id
     if accepted_in_flight:
 
-        async def _labels(*, server_client: Any, session_id: str) -> dict[str, str]:
-            del server_client, session_id
+        async def _labels(
+            *, server_client: Any, session_id: str, required: bool = False
+        ) -> dict[str, str]:
+            del server_client, session_id, required
             return {codex_native_bridge.CODEX_NATIVE_BRIDGE_ID_LABEL_KEY: bridge_id}
 
         monkeypatch.setattr(runner_app_module, "_session_labels_for_runner_spawn", _labels)
@@ -7181,7 +7183,16 @@ async def test_antigravity_live_permission_mode_change_drives_auto_pane_switch(
         assert "toolPermission" not in auto_settings
 
 
-@pytest.mark.parametrize("previous,target", [("auto", "ask"), ("ask", "full"), ("full", "ask")])
+@pytest.mark.parametrize(
+    "previous,target",
+    [
+        ("auto", "ask"),
+        ("ask", "full"),
+        ("full", "ask"),
+        ("full", "accept-edits"),
+        ("auto", "plan"),
+    ],
+)
 async def test_pi_tier_transaction_settles_ready_after_live_switch(
     monkeypatch, tmp_path, previous, target
 ):
@@ -7236,6 +7247,8 @@ async def test_pi_tier_transaction_settles_ready_after_live_switch(
             json={"type": "permission_tier_prepare", **transaction},
         )
         assert prepared.status_code == 200, prepared.text
+        # An older server may still send ask / accept-edits: acks echo it, state is canonical.
+        assert prepared.json()["permission_tier"] == target
         assert app.state.permission_tiers.state(session_id).status == "switching"
         server_labels.clear()
         server_labels.update(
@@ -7249,9 +7262,17 @@ async def test_pi_tier_transaction_settles_ready_after_live_switch(
             json={"type": "permission_tier_commit", "revision": 2, **transaction},
         )
         assert committed.status_code == 200, committed.text
+        assert committed.json()["permission_tier"] == target
+        canonical = "auto" if target in ("ask", "accept-edits") else target
         state = app.state.permission_tiers.state(session_id)
-        assert (state.tier, state.revision, state.status) == (target, 2, "ready")
-    assert applied == [(session_id, "pi-native", target)]
+        assert (state.tier, state.revision, state.status) == (canonical, 2, "ready")
+        repeated = await client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={"type": "permission_tier_commit", "revision": 2, **transaction},
+        )
+        assert repeated.status_code == 200, repeated.text
+        assert repeated.json()["permission_tier"] == target
+    assert applied == [(session_id, "pi-native", canonical)]
 
 
 @pytest.mark.parametrize(

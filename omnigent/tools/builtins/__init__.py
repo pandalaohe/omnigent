@@ -36,6 +36,7 @@ from omnigent.tools.builtins.async_inbox import (
     SysCancelAsyncTool,
     SysReadInboxTool,
 )
+from omnigent.tools.builtins.digest import SysDigestTool
 from omnigent.tools.builtins.journal import (
     SysJournalReadTool,
     SysJournalWriteNoteTool,
@@ -91,6 +92,10 @@ from omnigent.tools.builtins.spawn import (
     SysSessionSendTool,
     SysSessionShareTool,
 )
+from omnigent.tools.builtins.task_board import (
+    SysAttentionTool,
+    SysTaskTool,
+)
 from omnigent.tools.builtins.timer import (
     SysTimerCancelTool,
     SysTimerSetTool,
@@ -118,8 +123,10 @@ __all__ = [
     "SysAgentDownloadTool",
     "SysAgentGetTool",
     "SysAgentListTool",
+    "SysAttentionTool",
     "SysCallAsyncTool",
     "SysCancelAsyncTool",
+    "SysDigestTool",
     "SysJournalReadTool",
     "SysJournalWriteNoteTool",
     "SysJournalWritePlanTool",
@@ -148,6 +155,7 @@ __all__ = [
     "SysSessionShareTool",
     "SysSessionUnarchiveTool",
     "SysSessionUpdateTool",
+    "SysTaskTool",
     "SysTimerCancelTool",
     "SysTimerSetTool",
     "SysUserInboxListTool",
@@ -286,6 +294,7 @@ _BUILTIN_REGISTRY: dict[str, _BuiltinFactory | None] = {
     "sys_project_settings_update": None,
     "sys_keep_warm_read": None,
     "sys_keep_warm_update": None,
+    "sys_schedule": None,
     "sys_standing_approval": None,
     "sys_standing_approval_read": None,
     "sys_standing_pass": None,
@@ -332,6 +341,9 @@ _BUILTIN_REGISTRY: dict[str, _BuiltinFactory | None] = {
     # here so user specs cannot shadow it. Execution is runner-dispatched.
     "open_in_panel": None,
     "ui_open_file": None,
+    "sys_task": None,
+    "sys_attention": None,
+    "sys_digest": None,
 }
 
 # Hindsight long-term memory (optional ``hindsight`` extra). Registered only

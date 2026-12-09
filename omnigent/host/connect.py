@@ -88,12 +88,15 @@ from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
 from omnigent.host.frames import (
     CAP_HOST_TERMINAL_LINKS,
     CAP_HOST_TERMINALS,
+    HARNESS_ADMISSION_REFRESH_S,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     HOST_CAPABILITIES,
     LAUNCH_HANDLER_FAILED_ERROR_CODE,
     RUNNER_LOG_TAIL_HEADING,
+    SERVER_CAP_HARNESS_ADMISSION,
     SERVER_CAPABILITIES_HEADER,
     WORKSPACE_MISSING_ERROR_CODE,
+    HarnessAdmission,
     HostAgentSettingsFrame,
     HostAgentSettingsResultFrame,
     HostClaudeUsageFrame,
@@ -114,6 +117,7 @@ from omnigent.host.frames import (
     HostFsRequestFrame,
     HostFsResultFrame,
     HostFsWriteFrame,
+    HostHarnessAdmissionFrame,
     HostHarnessLoginCancelFrame,
     HostHarnessLoginCancelResultFrame,
     HostHarnessLoginCompletedFrame,
@@ -172,8 +176,6 @@ from omnigent.host.frames import (
     HostSkillContentResultFrame,
     HostSkillsFrame,
     HostSkillsResultFrame,
-    HostStartupClaimFrame,
-    HostStartupClaimResultFrame,
     HostStatFrame,
     HostStatResultFrame,
     HostStopRunnerFrame,
@@ -507,13 +509,18 @@ _ORPHAN_REAP_INTERVAL_S = 2.0
 _RUNNER_LOG_RUNAWAY_INTERVAL_S = 300.0
 
 # Resource-snapshot cadence: idle, and while the server holds a sampling
-# lease for a viewer.
-_RESOURCE_SNAPSHOT_INTERVAL_S = 60.0
+# lease for a viewer. Idle intervals are lengthened moderately to reduce
+# steady-state host CPU and disk I/O while keeping alerts and local test gates
+# responsive (presence escalation still runs at 1 Hz and publishes <= 2 s).
+_RESOURCE_SNAPSHOT_INTERVAL_S = 120.0
 _RESOURCE_SNAPSHOT_FAST_INTERVAL_S = 10.0
+_RESOURCE_SNAPSHOT_RETRY_INTERVAL_S = 15.0
 _TELEMETRY_TICK_INTERVAL_S = 1.0
-_HOST_LOAD_PUBLISH_INTERVAL_S = 5.0
+_HOST_LOAD_PUBLISH_INTERVAL_S = 10.0
+_HOST_LOAD_PUBLISH_RETRY_INTERVAL_S = 2.0
 _TELEMETRY_SHUTDOWN_DRAIN_S = 2.0
-_GPU_POLL_INTERVAL_S = 5.0
+_GPU_POLL_FAST_INTERVAL_S = 5.0
+_GPU_POLL_IDLE_INTERVAL_S = 15.0
 _GPU_BACKOFF_INTERVAL_S = 60.0
 _GPU_FAILURES_BEFORE_BACKOFF = 3
 _LEVEL_CHANGE_PUSH_MIN_INTERVAL_S = 10.0
@@ -840,6 +847,7 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # Process logging controls. These are diagnostics knobs, not secrets.
         "OMNIGENT_LOG_LEVEL",
         "OMNIGENT_LOG_TO_STDERR",
+        "OMNIGENT_NATIVE_INPUT_TIMING",
         LOG_TTY_FD_ENV_VAR,
         # Debug-log sink config. A secret-provider command is preferred because
         # the uploader invokes it asynchronously and keeps its output in memory.
@@ -1697,6 +1705,7 @@ class HostProcess:
         self._resource_fast_until = 0.0
         self._resource_fast_interval_s = _RESOURCE_SNAPSHOT_FAST_INTERVAL_S
         self._resource_wake = asyncio.Event()
+        self._gpu_wake = asyncio.Event()
         self._resource_updated = asyncio.Event()
         self._resource_latest: str | None = None
         self._load_state = LevelState()
@@ -1765,7 +1774,6 @@ class HostProcess:
         # Status queries wait for this runner's queued launch before deciding
         # that an unregistered runner is unknown.
         self._pending_runner_launches: dict[str, set[asyncio.Future[None]]] = {}
-        self._startup_claims: dict[str, asyncio.Future[bool]] = {}
         self._startup_generation: str | None = None
         # Launch request ids whose runner process has been spawned; a handler
         # fault after that point is not reported as a failed launch.
@@ -2402,8 +2410,8 @@ class HostProcess:
             runner_log_scope(frame.session_id, log_runner_id),
             scheduled_run_scope(frame.scheduled_run, session_id=frame.session_id),
             log_attributes_scope(
-                startup_id=frame.startup.startup_id if frame.startup else frame.request_id,
-                startup_attempt=frame.startup.attempt_id if frame.startup else frame.request_id,
+                startup_id=frame.request_id,
+                startup_attempt=frame.request_id,
                 runner_generation=log_runner_id,
             ),
         ):
@@ -2438,42 +2446,6 @@ class HostProcess:
                     ),
                 )
 
-    async def _claim_startup(self, frame: HostLaunchRunnerFrame, *, spawn: bool = False) -> bool:
-        """Revalidate permission on this authenticated connection before cold work."""
-        if frame.startup is None:
-            return not frame.startup_required
-        ws = self._ws
-        generation = self._startup_generation
-        if (
-            ws is None
-            or not frame.session_id
-            or not frame.binding_token.strip()
-            or generation is None
-        ):
-            return False
-        request_id = uuid.uuid4().hex
-        future: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
-        self._startup_claims[request_id] = future
-        try:
-            await self._send_text(
-                ws,
-                encode_host_frame(
-                    HostStartupClaimFrame(
-                        request_id=request_id,
-                        session_id=frame.session_id,
-                        runner_id=token_bound_runner_id(frame.binding_token),
-                        attempt=frame.startup,
-                        boundary="runner_spawn" if spawn else "runner_prepare",
-                    )
-                ),
-            )
-            granted = await asyncio.wait_for(future, timeout=125)
-            return granted and self._ws is ws and self._startup_generation == generation
-        except (ConnectionError, OSError, TimeoutError):
-            return False
-        finally:
-            self._startup_claims.pop(request_id, None)
-
     async def _handle_launch_impl(
         self,
         frame: HostLaunchRunnerFrame,
@@ -2497,7 +2469,7 @@ class HostProcess:
         terminal_runner = frame.purpose == "host_terminals"
         prepare_started = time.monotonic()
         if terminal_runner:
-            if frame.session_id or frame.harness or frame.inference_config or frame.startup:
+            if frame.session_id or frame.harness or frame.inference_config:
                 return self._launch_failed(frame, "terminal runners cannot host sessions")
             if not self._host_terminals_supported():
                 return self._launch_failed(frame, "host terminals are not supported")
@@ -2515,8 +2487,6 @@ class HostProcess:
         known_runner_id = (
             token_bound_runner_id(frame.binding_token) if frame.binding_token.strip() else None
         )
-        # Reusing the exact live generation performs no cold work and must not
-        # consume the one-shot startup boundary a second time.
         existing = self._runners.get(known_runner_id) if known_runner_id is not None else None
         if existing is not None and await asyncio.to_thread(existing.proc.poll) is None:
             if existing.session_id != (frame.session_id or None):
@@ -2526,10 +2496,6 @@ class HostProcess:
                 status="exists",
                 runner_id=known_runner_id or "",
                 exists=known_runner_id,
-            )
-        if not await self._claim_startup(frame):
-            return self._launch_failed(
-                frame, "Startup permission is no longer current", error_code="startup_not_admitted"
             )
         # Refuse to spawn for a harness this machine can't actually run —
         # otherwise the runner starts, the session looks alive, and the
@@ -2699,8 +2665,6 @@ class HostProcess:
         # pass it so runner-level log records can be attributed to that session.
         if frame.session_id:
             env[PRIMARY_SESSION_ID_ENV_VAR] = frame.session_id
-        if frame.startup is not None:
-            env["OMNIGENT_STARTUP_ATTEMPT"] = frame.startup.model_dump_json()
         # The runner is 1:1 with this host's owner (cross-owner co-location is
         # rejected server-side), so hand it our resolved owner for user_id
         # attribution of runner-level log records.
@@ -2728,10 +2692,6 @@ class HostProcess:
         # abandoned fork would never be watched, stopped, or reaped, and the
         # zygote would retain its exit status forever. On cancellation we let
         # the spawn land and then tear that runner down.
-        if not await self._claim_startup(frame, spawn=True):
-            return self._launch_failed(
-                frame, "Startup permission changed before spawn", error_code="startup_not_admitted"
-            )
         _logger.info(
             "Runner startup preparation finished",
             extra=debug_event(
@@ -7052,6 +7012,11 @@ class HostProcess:
         rate_limits_task = asyncio.create_task(
             self._codex_rate_limits_loop(ws), name="host-codex-rate-limits"
         )
+        admission_task = (
+            asyncio.create_task(self._harness_admission_loop(ws), name="host-harness-admission")
+            if SERVER_CAP_HARNESS_ADMISSION in self._server_capabilities
+            else None
+        )
         claude_usage_task = (
             asyncio.create_task(self._claude_usage_loop(ws), name="host-claude-usage")
             if claude_usage_enabled()
@@ -7106,12 +7071,13 @@ class HostProcess:
                     self._start_frame_task(ws, raw)
         finally:
             self._startup_generation = None
-            for claim in tuple(self._startup_claims.values()):
-                if not claim.done():
-                    claim.set_result(False)
             rate_limits_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await rate_limits_task
+            if admission_task is not None:
+                admission_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await admission_task
             if claude_usage_task is not None:
                 claude_usage_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -7205,6 +7171,32 @@ class HostProcess:
                 )
                 published_configured = configured
                 published_gateway = gateway
+
+    async def _harness_admission_loop(
+        self,
+        ws: websockets.asyncio.client.ClientConnection,
+    ) -> None:
+        """Relay configured launcher admission reports; silent while none is configured."""
+        from omnigent.config import load_effective_config
+        from omnigent.host.harness_admission import probe_harness_admission
+
+        def probe() -> dict[str, HarnessAdmission]:
+            return probe_harness_admission(load_effective_config(ignore_invalid_user_config=True))
+
+        reported = False
+        while True:
+            try:
+                reports = await asyncio.to_thread(probe)
+                # An empty frame clears what this tunnel reported before.
+                if reports or reported:
+                    frame = HostHarnessAdmissionFrame(reports)
+                    await self._send_text(ws, self._encode_frame(frame))
+                    reported = bool(reports)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                _logger.debug("Harness admission probe unavailable", exc_info=True)
+            await asyncio.sleep(HARNESS_ADMISSION_REFRESH_S)
 
     async def _codex_rate_limits_loop(
         self,
@@ -7336,7 +7328,7 @@ class HostProcess:
                 await ws.send(self._resource_latest)
 
     async def _resource_publisher_loop(self) -> None:
-        """Run 1 Hz telemetry, 5 s local load publish, and 10 s/60 s WS snapshots.
+        """Run 1 Hz telemetry, 10 s local load publish, and 10 s/120 s WS snapshots.
 
         Telemetry ticks and local ``host-load.json`` writes run on a dedicated
         single-worker ``_telemetry_executor`` (the sole file-write owner) while
@@ -7375,6 +7367,7 @@ class HostProcess:
         ) -> None:
             nonlocal last_snapshot_at, next_snapshot, snapshot_task
             nonlocal snapshot_urgent, snapshot_lease_woke
+            snapshot_ok = False
             try:
                 latest = await loop.run_in_executor(
                     self._resource_executor_for(),
@@ -7385,15 +7378,18 @@ class HostProcess:
                     False,
                     False,
                 )
-                self._resource_latest = latest
-                self._resource_updated.set()
+                snapshot_ok = bool(getattr(self, "_last_snapshot_ok", True))
+                if snapshot_ok:
+                    self._resource_latest = latest
+                    self._resource_updated.set()
             except asyncio.CancelledError:
                 raise
             except Exception:
                 _logger.debug("Host resource snapshot sampling failed", exc_info=True)
             finally:
                 done_mono = time.monotonic()
-                last_snapshot_at = done_mono
+                if snapshot_ok:
+                    last_snapshot_at = done_mono
                 if snapshot_lease_woke:
                     next_snapshot = done_mono
                     snapshot_lease_woke = False
@@ -7403,6 +7399,10 @@ class HostProcess:
                         done_mono, last_snapshot_at + _LEVEL_CHANGE_PUSH_MIN_INTERVAL_S
                     )
                     snapshot_urgent = False
+                elif not snapshot_ok:
+                    next_snapshot = done_mono + min(
+                        self._resource_interval(), _RESOURCE_SNAPSHOT_RETRY_INTERVAL_S
+                    )
                 else:
                     next_snapshot = done_mono + self._resource_interval()
                 snapshot_task = None
@@ -7439,7 +7439,11 @@ class HostProcess:
                             next_publish = (
                                 next_tick
                                 if pending_transition_publish
-                                else now_mono + _HOST_LOAD_PUBLISH_INTERVAL_S
+                                else now_mono
+                                + min(
+                                    _HOST_LOAD_PUBLISH_INTERVAL_S,
+                                    _HOST_LOAD_PUBLISH_RETRY_INTERVAL_S,
+                                )
                             )
                         if level_changed:
                             if snapshot_task is not None:
@@ -7473,10 +7477,16 @@ class HostProcess:
                         next_publish = (
                             next_tick
                             if pending_transition_publish
-                            else now_mono + _HOST_LOAD_PUBLISH_INTERVAL_S
+                            else now_mono
+                            + min(
+                                _HOST_LOAD_PUBLISH_INTERVAL_S,
+                                _HOST_LOAD_PUBLISH_RETRY_INTERVAL_S,
+                            )
                         )
                     if snapshot_task is None and next_snapshot <= now_mono:
-                        next_snapshot = now_mono + self._resource_interval()
+                        next_snapshot = now_mono + min(
+                            self._resource_interval(), _RESOURCE_SNAPSHOT_RETRY_INTERVAL_S
+                        )
 
                 now_mono = time.monotonic()
                 next_due = (
@@ -7636,6 +7646,38 @@ class HostProcess:
             self._gpu_executor = executor
         return executor
 
+    async def _wait_gpu_delay(self, delay: float, *, wakeable: bool) -> None:
+        """Sleep *delay* seconds; when *wakeable*, a viewer lease interrupts immediately."""
+        if not wakeable:
+            await asyncio.sleep(delay)
+            return
+        self._gpu_wake.clear()
+        sleep_task = asyncio.create_task(asyncio.sleep(delay))
+        wake_task = asyncio.create_task(self._gpu_wake.wait())
+        try:
+            done, pending = await asyncio.wait(
+                (sleep_task, wake_task), return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in pending:
+                task.cancel()
+            for task in pending:
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    current = asyncio.current_task()
+                    if current is not None and current.cancelling():
+                        raise
+            for task in done:
+                task.result()
+        except asyncio.CancelledError:
+            for task in (sleep_task, wake_task):
+                if not task.done():
+                    task.cancel()
+            for task in (sleep_task, wake_task):
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+            raise
+
     async def _gpu_poll_loop(self) -> None:
         """Discover and poll ``nvidia-smi`` independently of the 1 Hz CPU publisher.
 
@@ -7658,12 +7700,9 @@ class HostProcess:
                 except Exception:
                     _logger.debug("nvidia-smi discovery failed", exc_info=True)
                     self._gpu_consecutive_failures += 1
-                    delay = (
-                        _GPU_BACKOFF_INTERVAL_S
-                        if self._gpu_consecutive_failures >= _GPU_FAILURES_BEFORE_BACKOFF
-                        else _GPU_POLL_INTERVAL_S
-                    )
-                    await asyncio.sleep(delay)
+                    in_backoff = self._gpu_consecutive_failures >= _GPU_FAILURES_BEFORE_BACKOFF
+                    delay = _GPU_BACKOFF_INTERVAL_S if in_backoff else self._gpu_poll_interval()
+                    await self._wait_gpu_delay(delay, wakeable=not in_backoff)
                     continue
                 self._gpu_binary_checked = True
                 self._gpu_binary = binary
@@ -7689,20 +7728,17 @@ class HostProcess:
             done_mono = time.monotonic()
             if missing:
                 self._gpu_disabled = True
-                self._telemetry.record_gpu_sample(done_mono, None)
+                self._telemetry.record_gpu_sample(done_mono, None, clear=True)
                 return
             self._telemetry.record_gpu_sample(done_mono, sample)
             if sample is not None:
                 self._gpu_consecutive_failures = 0
-                delay = _GPU_POLL_INTERVAL_S
+                await self._wait_gpu_delay(self._gpu_poll_interval(), wakeable=True)
             else:
                 self._gpu_consecutive_failures += 1
-                delay = (
-                    _GPU_BACKOFF_INTERVAL_S
-                    if self._gpu_consecutive_failures >= _GPU_FAILURES_BEFORE_BACKOFF
-                    else _GPU_POLL_INTERVAL_S
-                )
-            await asyncio.sleep(delay)
+                in_backoff = self._gpu_consecutive_failures >= _GPU_FAILURES_BEFORE_BACKOFF
+                delay = _GPU_BACKOFF_INTERVAL_S if in_backoff else self._gpu_poll_interval()
+                await self._wait_gpu_delay(delay, wakeable=not in_backoff)
 
     def _publish_local_load(self) -> bool:
         """Refresh idle, classify level, and write ``run/host-load.json`` (schema v2)."""
@@ -7945,6 +7981,7 @@ class HostProcess:
             zygote_pid=zygote_pid,
             interval_s=interval_s,
         )
+        self._last_snapshot_ok = bool(getattr(sampler, "last_sample_ok", True))
         if not classify and not publish:
             # Publisher loop already classified from the shared telemetry reading
             # and fed POSIX LevelState buckets; reuse that report unless its
@@ -8101,6 +8138,12 @@ class HostProcess:
         if time.monotonic() < self._resource_fast_until:
             return self._resource_fast_interval_s
         return _RESOURCE_SNAPSHOT_INTERVAL_S
+
+    def _gpu_poll_interval(self) -> float:
+        """Current GPU poll cadence: fast while a viewer lease holds, else idle."""
+        if time.monotonic() < self._resource_fast_until:
+            return _GPU_POLL_FAST_INTERVAL_S
+        return _GPU_POLL_IDLE_INTERVAL_S
 
     def _raise_connection_error(self, frame: HostConnectionErrorFrame) -> None:
         """Raise the lifecycle exception requested by a server error frame."""
@@ -8370,11 +8413,7 @@ class HostProcess:
             # Defensive for direct callers; production handles this inline in
             # _serve_frames so detached request tasks cannot swallow it.
             self._raise_connection_error(frame)
-        if isinstance(frame, HostStartupClaimResultFrame):
-            pending = self._startup_claims.get(frame.request_id)
-            if pending is not None and not pending.done():
-                pending.set_result(frame.granted)
-        elif isinstance(frame, HostLaunchRunnerFrame):
+        if isinstance(frame, HostLaunchRunnerFrame):
             completion: asyncio.Future[None] = asyncio.get_running_loop().create_future()
             if frame.binding_token.strip():
                 self._track_pending_runner_launch(
@@ -8636,6 +8675,7 @@ class HostProcess:
             self._resource_fast_interval_s = float(min(60, max(10, frame.interval_s)))
             if not was_fast:
                 self._resource_wake.set()
+                self._gpu_wake.set()
         elif isinstance(frame, (HostImportLocalFrame, HostImportLocalByIdFrame)):
             # Streams one host.import_local_session per session (reads run off the
             # event loop inside), then a terminal host.import_local_done.

@@ -41,7 +41,8 @@ export interface Suggestion {
   actions: SuggestionAction[];
   /** Rich content drawn on the card, in order. */
   media: SuggestionMediaBlock[];
-  sourceSessionId: string;
+  sourceSessionId: string | null;
+  origin?: "agent" | "system";
   /** Agent of the posting session; Omni Advisor's items carry its agent id. */
   agentId: string;
   status: SuggestionStatus;
@@ -57,8 +58,9 @@ interface SuggestionWire {
   links?: SuggestionLink[];
   actions?: SuggestionAction[];
   media?: unknown;
-  source_session_id: string;
-  agent_id?: string;
+  source_session_id: string | null;
+  origin?: "agent" | "system";
+  agent_id?: string | null;
   status: SuggestionStatus;
   resolution?: SuggestionResolution;
   created_at: number;
@@ -113,6 +115,7 @@ export function suggestionFromWire(wire: SuggestionWire): Suggestion {
         )
       : [],
     sourceSessionId: wire.source_session_id,
+    origin: wire.origin ?? "agent",
     agentId: wire.agent_id ?? "",
     status: wire.status,
     resolution: wire.resolution ?? "none",

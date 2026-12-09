@@ -105,25 +105,8 @@ function readConfig() {
   }
 }
 
-function nativeRetryAdmission(config, request) {
+function nativePromptAdmission(config, request) {
   if (!config?.bridgeDir || !config?.autoRetryPython) return null;
-  if (request.action === "prompt" && request.text !== "retry") {
-    const target = path.join(config.bridgeDir, "auto-retry-intervention.json");
-    const temporary = `${target}.${crypto.randomBytes(8).toString("hex")}.tmp`;
-    const value = JSON.stringify({ id: crypto.randomBytes(16).toString("hex") });
-    try {
-      fs.writeFileSync(temporary, value, { mode: 0o600 });
-      fs.renameSync(temporary, target);
-    } catch (_error) {
-      try {
-        fs.writeFileSync(target, value, { flag: "r+" });
-        fs.truncateSync(target, Buffer.byteLength(value));
-      }
-      catch (_error) { fs.utimesSync(target, new Date(), new Date()); }
-    } finally {
-      try { fs.unlinkSync(temporary); } catch (_error) {}
-    }
-  }
   // -P keeps the child's workspace (possibly an omnigent checkout) off sys.path.
   const result = spawnSync(config.autoRetryPython, [
     "-P", "-m", "omnigent.native.auto_retry", "--bridge-dir", config.bridgeDir,
@@ -131,7 +114,7 @@ function nativeRetryAdmission(config, request) {
     input: JSON.stringify({ ...request, session_id: config.sessionId }),
     encoding: "utf8", timeout: 5000, windowsHide: true,
   });
-  if (result.status !== 0) throw new Error("native_retry_admission_unavailable");
+  if (result.status !== 0) throw new Error("native_prompt_admission_unavailable");
   return JSON.parse(result.stdout);
 }
 
@@ -1047,7 +1030,8 @@ function mcpInputRequired(json) {
   const elicitationId = Object.keys(inputRequests)[0] || "";
   const requestState =
     typeof result.requestState === "string" ? result.requestState : "";
-  return { elicitationId, requestState };
+  const approvalTimeout = result._meta?.["omnigent/policyApprovalTimeout"];
+  return { elicitationId, requestState, approvalTimeout };
 }
 
 /**
@@ -1118,7 +1102,8 @@ async function postMcpToolsCall(config, toolName, args, rpcId, callId, extraPara
     id: rpcId,
     method: "tools/call",
     params: { name: toolName, arguments: args || {},
-      _omnigent_permission_call_id: callId, ...(extraParams || {}) },
+      _omnigent_permission_call_id: callId, _omnigent_pi_policy_approval: true,
+      ...(extraParams || {}) },
   });
   try {
     const resp = await fetch(url, {
@@ -1168,48 +1153,57 @@ async function postMcpToolsCall(config, toolName, args, rpcId, callId, extraPara
   }
 }
 
-/**
- * Execute an Omnigent tool by POSTing a JSON-RPC ``tools/call`` request to the
- * server's per-session MCP proxy endpoint
- * (``POST /v1/sessions/{sessionId}/mcp``).
- *
- * This is the SAME endpoint the runner's ``ProxyMcpManager`` uses: the Omnigent
- * server evaluates TOOL_CALL / TOOL_RESULT policy and then forwards execution
- * to the runner's ``/mcp/execute`` (which dispatches the real ``sys_*`` tool on
- * the correct machine with the session's terminal/workspace). The extension
- * already carries ``serverUrl`` + ``sessionId`` + ``authHeaders`` in its config,
- * so no extra relay process is needed.
- *
- * **ASK policy / elicitation round-trip (MRTR).** When the tool is gated by an
- * ASK policy the proxy returns HTTP 200 with an ``input_required`` result
- * (``{resultType, inputRequests, requestState}``) instead of executing. We must
- * NOT hand that envelope to the model as a result — it neither prompts nor runs
- * the tool. Mirroring ``ProxyMcpManager.dispatch()``, we resolve the human
- * verdict and retry once with the decision in ``inputResponses``:
- *   1. Long-poll ``POST /policies/evaluate`` via ``evalNativePolicyHttp`` — the
- *      SAME server-side ASK park the non-bridged hook uses. It holds the
- *      connection until a human resolves the approval card and collapses to a
- *      hard ALLOW / DENY (the extension has no in-process approval Future like
- *      the runner, so the long-poll IS its park/resolve mechanism).
- *   2. Retry the ``tools/call`` ONCE with ``requestState`` + ``inputResponses:
- *      {elicitationId: {action: "accept" | "decline"}}``. The server re-evaluates
- *      TOOL_CALL policy on the retry (it does not trust the client's claim
- *      blindly), so a still-denied tool stays denied.
- *   3. Cap at one retry; fail CLOSED (``isError: true``, readable message) if the
- *      approval cannot be resolved or the proxy still asks after the retry.
- *
- * (Trade-off: the proxy's ASK already published one approval card, and the
- * evaluate long-poll publishes a second one — the extension cannot re-attach to
- * the proxy-minted elicitation, whose id is in a different namespace. The human
- * resolves the evaluate card to drive the verdict; the proxy card is orphaned.
- * This is a UX wrinkle, not a security gap: the tool only runs on a genuine
- * human accept, and the server re-checks policy on the retry.)
- *
- * Fail-safe: any transport/parse error resolves to a readable tool-result error
- * (``isError: true``) rather than throwing, so a server hiccup never wedges Pi's
- * agent loop.
- */
-async function callOmnigentTool(config, toolName, args, callId) {
+async function waitForMcpPolicyApproval(config, elicitationId, timeoutSeconds, signal) {
+  const url = `${config.serverUrl}/v1/sessions/${encodeURIComponent(config.sessionId)}/elicitations/${encodeURIComponent(elicitationId)}`;
+  const deadline = Date.now() + timeoutSeconds * 1000;
+  let resolved = false;
+  try {
+    while (!signal?.aborted && Date.now() < deadline) {
+      const requestTimeout = AbortSignal.timeout(Math.max(1, Math.min(5000, Math.ceil(deadline - Date.now()))));
+      try {
+        const response = await fetch(url, {
+          headers: freshAuthHeaders(config.authHeaders),
+          signal: signal ? AbortSignal.any([signal, requestTimeout]) : requestTimeout,
+        });
+        if (response.ok) {
+          const status = await response.json();
+          if (signal?.aborted) return null;
+          if (status.status === "resolved") {
+            resolved = true;
+            return status.approval_action;
+          }
+          if (status.status !== "pending") return null;
+        } else if (response.status < 500 && response.status !== 429) {
+          return null;
+        }
+      } catch (_err) {
+        // Retry transport failures for as long as the approval is still awaited.
+      }
+      await sleep(Math.max(0, Math.min(500, deadline - Date.now())), signal);
+    }
+    return null;
+  } finally {
+    if (!resolved) {
+      try {
+        await fetch(`${url}/resolve`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "X-Omnigent-Permission-Tiers": "1",
+            ...freshAuthHeaders(config.authHeaders),
+          },
+          body: JSON.stringify({ action: "cancel" }),
+          signal: AbortSignal.timeout(5000),
+        });
+      } catch (_err) {
+        // Cancellation is best-effort when the server is unreachable.
+      }
+    }
+  }
+}
+
+/** Execute a tool through the session MCP proxy, with at most one approval retry. */
+async function callOmnigentTool(config, toolName, args, callId, signal) {
   if (
     !config ||
     !config.serverUrl ||
@@ -1253,15 +1247,27 @@ async function callOmnigentTool(config, toolName, args, callId) {
     };
   }
 
-  const verdict = await evalNativePolicyHttp(
-    config,
-    toolName,
-    args || {},
-    callId,
-  );
-  const action = verdict.block ? "decline" : "accept";
+  let action;
+  if (Number.isFinite(initial.approvalTimeout)) {
+    action = await waitForMcpPolicyApproval(
+      config, initial.elicitationId, initial.approvalTimeout, signal,
+    );
+    if (!["accept", "decline", "cancel"].includes(action)) {
+      return {
+        content: [{ type: "text", text: "Omnigent tool approval was not resolved" }],
+        isError: true,
+      };
+    }
+  } else {
+    // Older servers provide the verdict through the separate evaluate call.
+    const verdict = await evalNativePolicyHttp(config, toolName, args || {}, callId, signal);
+    action = verdict.block ? "decline" : "accept";
+  }
 
   const current = readPermissionState(config);
+  if (signal?.aborted) {
+    return { content: [{ type: "text", text: "Omnigent tool call was cancelled" }], isError: true };
+  }
   if (!current || current.status !== "ready" ||
       current.revision !== permissionState.revision || current.tier !== permissionState.tier) {
     return { content: [{ type: "text", text: "Permission state changed; the tool was not executed" }], isError: true };
@@ -2741,8 +2747,8 @@ module.exports = function (pi) {
             : {}),
           ...(deferNonCoreTools ? { exposure: isCore ? "direct" : "deferred" } : {}),
           parameters,
-          async execute(toolCallId, params, _signal, _onUpdate, _ctx) {
-            return callOmnigentTool(config, name, params || {}, toolCallId);
+          async execute(toolCallId, params, signal, _onUpdate, _ctx) {
+            return callOmnigentTool(config, name, params || {}, toolCallId, signal);
           },
         };
         pi.registerTool(toolDef);
@@ -3766,7 +3772,7 @@ module.exports = function (pi) {
     streamingMessageOrdinal = 0;
     // Pin the status response_id for this agent loop through agent_end.
     turnStatusResponseId = `pi-${Date.now()}-${++sequence}`;
-    nativeRetryAdmission(config, { action: "status", turn_id: turnStatusResponseId, idle: false });
+    nativePromptAdmission(config, { action: "status", turn_id: turnStatusResponseId, idle: false });
     turnInputId = null;
     await postEvent(config, {
       type: "external_session_status",
@@ -3784,7 +3790,7 @@ module.exports = function (pi) {
     const endResponseId =
       turnStatusResponseId ?? `pi-${Date.now()}-${++sequence}`;
     const endInputId = turnInputId;
-    nativeRetryAdmission(config, { action: "status", turn_id: endResponseId, idle: true });
+    nativePromptAdmission(config, { action: "status", turn_id: endResponseId, idle: true });
     const result = turnResult;
     const drainedHistory = compacting ? Promise.resolve(true) : history.flush();
     clearPendingInterrupt();
@@ -3966,16 +3972,10 @@ module.exports = function (pi) {
   pi.on("input", async (event, ctx) => {
     rememberContext(ctx);
     try {
-      nextInputAdmission = nativeRetryAdmission(config, { action: "prompt", text: event?.text ?? "" });
+      nextInputAdmission = nativePromptAdmission(config, { action: "prompt" });
     } catch (error) {
       ctx?.ui?.notify?.(error.message, "error");
       nextInputAdmission = null;
-      if (event?.text === "retry") return { action: "handled" };
-    }
-    if (nextInputAdmission?.block) {
-      ctx?.ui?.notify?.(nextInputAdmission.reason, "info");
-      nextInputAdmission = null;
-      return { action: "handled" };
     }
     setOmnigentStatus(config, ctx, "running");
     const text = event && typeof event.text === "string" ? event.text : "";
@@ -4020,10 +4020,9 @@ module.exports = function (pi) {
         ? `timestamp:${message.timestamp}` : `callback:${++sequence}`;
       const sourceId = boundedSourceId(`pi:user:${identity}:${fingerprint(text)}`);
       if (postedMessages.has(sourceId)) return;
-      const autoRetry = nextInputAdmission?.auto_retry;
       const nativeGeneration = nextInputAdmission?.native_generation;
       nextInputAdmission = null;
-      turnInputId = autoRetry?.input_id ?? sourceId;
+      turnInputId = sourceId;
       await postEvent(config, {
         type: "external_session_status",
         data: {
@@ -4035,12 +4034,7 @@ module.exports = function (pi) {
         {
           response_id: `pi-consumed-user-${identity}:${fingerprint(text)}`,
           item_type: "message",
-          ...(autoRetry ? { input_id: autoRetry.input_id, input_turn_id: turnStatusResponseId } : {}),
-          item_data: {
-            role: "user",
-            content: [{ type: "input_text", text }],
-            ...(autoRetry ? { stable_id: autoRetry.input_id, auto_retry: autoRetry } : {}),
-          },
+          item_data: { role: "user", content: [{ type: "input_text", text }] },
         },
         sourceId,
         { onAccepted: () => postedMessages.add(sourceId) },

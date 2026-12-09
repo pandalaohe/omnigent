@@ -426,6 +426,11 @@ function createShield() {
   panel.style.inset = "0";
   panel.style.pointerEvents = "auto";
   panel.style.background = "transparent";
+  // Touch drags draw a box instead of scrolling; no long-press callout or selection.
+  panel.style.touchAction = "none";
+  panel.style.userSelect = "none";
+  panel.style.setProperty("-webkit-user-select", "none");
+  panel.style.setProperty("-webkit-touch-callout", "none");
   container.appendChild(panel);
   container.addEventListener("wheel", onShieldWheel, { passive: false });
   (document.body || document.documentElement).appendChild(container);

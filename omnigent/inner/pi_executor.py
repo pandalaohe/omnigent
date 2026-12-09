@@ -110,8 +110,8 @@ from omnigent.models.pi_model_compatibility import (
     unsupported_in_pi,
 )
 from omnigent.onboarding.provider_config import CHAT_WIRE_API, RESPONSES_WIRE_API
-from omnigent.permission_tiers import plan_visible_tool_names
 from omnigent.permission_tiers.host import HOST_PERMISSION_STATE_FILE, read_host_permission_state
+from omnigent.permission_tiers.pi_light import plan_visible_tool_names
 from omnigent.permission_tiers.pi_private import (
     public_pi_value,
     redact_pi_authority,
@@ -1414,6 +1414,8 @@ def _generate_extension_js(
         "grep",
         "find",
         "ls",
+        "bash",
+        "powershell",
         *(["tool_search"] if defer_non_core else ()),
         *(tool["name"] for tool in descriptors),
     ]

@@ -35,6 +35,10 @@ The wrapper chooses which Codex it runs; ``OMNIGENT_CODEX_PATH`` still names the
 binary Omnigent version-checks. Model catalog keys include that binary and,
 when configured, the wrapper command, args and executable identity.
 
+``harness.<id>.admission`` (``command`` plus optional ``args``) names a
+command the host polls to learn which launch models a launcher in front of that
+harness admits right now; see :mod:`omnigent.host.harness_admission`.
+
 Validation is warn+skip: an unknown harness id or a structurally
 malformed entry warns and is ignored, so a bad config never crashes
 ``config list`` / ``doctor`` / every command's config load.
@@ -73,12 +77,14 @@ _LEGACY_PATH_WARNED: set[str] = set()
 _OVERRIDE_KEY_COMMAND = "command"
 _OVERRIDE_KEY_ARGS = "args"
 _OVERRIDE_KEY_APP_SERVER = "app_server"
+_OVERRIDE_KEY_ADMISSION = "admission"
 
 
 class _HarnessOverride(TypedDict, total=False):
     command: str
     args: list[str]
     app_server: list[str]
+    admission: list[str]
 
 
 def _canonicalize(harness: str) -> str:
@@ -290,8 +296,8 @@ def _parse_override_entry(
     """Validate one per-harness override entry; warn+skip on malformed.
 
     :param key: The raw harness id as written in config (for messages).
-    :param value: The entry value — expected ``{command: str, args: list, app_server?}``.
-    :returns: A validated ``{command?, args?, app_server?}`` dict, or ``None``
+    :param value: The entry value — expected ``{command, args, app_server?, admission?}``.
+    :returns: A validated ``{command?, args?, app_server?, admission?}`` dict, or ``None``
         when the entry is structurally invalid (already warned).
     """
     from omnigent.inner import ui
@@ -301,13 +307,15 @@ def _parse_override_entry(
         return parsed
     # Only `command` and `args` are read from the nested entry, so a cyclic YAML
     # anchor there can't recurse.
-    app_server = value.get(_OVERRIDE_KEY_APP_SERVER)
-    if app_server is not None:
-        launch = _parse_launch_fields(f"{key}.{_OVERRIDE_KEY_APP_SERVER}", app_server)
+    for field in (_OVERRIDE_KEY_APP_SERVER, _OVERRIDE_KEY_ADMISSION):
+        nested = value.get(field)
+        if nested is None:
+            continue
+        launch = _parse_launch_fields(f"{key}.{field}", nested)
         if launch is not None and "command" in launch:
-            parsed["app_server"] = [launch["command"], *launch.get("args", [])]
-        elif launch is not None and isinstance(app_server, dict) and "command" not in app_server:
-            ui.warn(f"config `harness.{key}.app_server` needs a `command` — ignoring it.")
+            parsed[field] = [launch["command"], *launch.get("args", [])]
+        elif launch is not None and isinstance(nested, dict) and "command" not in nested:
+            ui.warn(f"config `harness.{key}.{field}` needs a `command` — ignoring it.")
     return parsed
 
 
@@ -320,6 +328,24 @@ def resolve_codex_app_server_command(cfg: Mapping[str, object]) -> tuple[str, ..
     """
     _, overrides = resolve_harness_config(cfg)
     return tuple((overrides.get("codex-native") or {}).get("app_server") or ())
+
+
+def resolve_harness_admission_commands(cfg: Mapping[str, object]) -> dict[str, tuple[str, ...]]:
+    """Return each ``harness.<id>.admission`` command as ``(command, *args)``.
+
+    The command prints which launch models a launcher in front of that harness
+    CLI admits right now (see :class:`omnigent.host.frames.HarnessAdmission`).
+
+    :param cfg: Effective config dict.
+    :returns: Canonical harness id → command, e.g.
+        ``{"ag-acp": ("agy-launcher", "admission", "--json")}``.
+    """
+    _, overrides = resolve_harness_config(cfg)
+    return {
+        harness: tuple(entry["admission"])
+        for harness, entry in overrides.items()
+        if entry.get("admission")
+    }
 
 
 def resolve_harness_command(
@@ -438,6 +464,7 @@ def config_harness_path_override(
 
 __all__ = [
     "config_harness_path_override",
+    "resolve_harness_admission_commands",
     "resolve_harness_args",
     "resolve_harness_command",
     "resolve_harness_config",

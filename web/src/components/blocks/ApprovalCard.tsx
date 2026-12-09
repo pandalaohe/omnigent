@@ -446,6 +446,7 @@ function SubagentRequesterLine({ sessionId, ancestorSessionId }: SubagentRequest
 
 interface ApprovalCardProps {
   triage?: ApprovalTriage;
+  reviewerReason?: string | null;
   terminalAccess?: TerminalAccessRequest | null;
   /** Shown in the open chat, where Esc declines it; not its copy in Inbox. */
   inChat?: boolean;
@@ -638,6 +639,7 @@ function TerminalAccessActions({
 
 export function ApprovalCard({
   triage,
+  reviewerReason,
   terminalAccess,
   inChat = false,
   nativeDelivery,
@@ -1406,6 +1408,18 @@ export function ApprovalCard({
           <p className="text-muted-foreground">{userOnlyReason}</p>
         </div>
       )}
+      {reviewerReason && (
+        <div
+          data-testid="approval-card-reviewer-reason"
+          role="note"
+          className="rounded-md bg-muted/60 px-2.5 py-1.5 text-sm text-foreground"
+        >
+          <span className="font-medium text-muted-foreground">
+            {interfaceText("reviewerCardNoteLabel")}{" "}
+          </span>
+          <span className="break-words whitespace-pre-wrap">{reviewerReason}</span>
+        </div>
+      )}
       <AlertTitle className="flex items-center gap-2 text-ui max-md:flex-wrap max-md:gap-y-0.5">
         {isCodexCommandApproval ? (
           <TerminalIcon className="size-4 text-yellow-600 dark:text-yellow-400" />
@@ -1635,6 +1649,7 @@ export function ElicitationCard({
       inChat
       elicitationId={item.elicitationId}
       triage={item.triage}
+      reviewerReason={item.reviewerReason}
       targetSessionId={item.targetSessionId}
       nativeDelivery={item.nativeDelivery}
       message={item.message}

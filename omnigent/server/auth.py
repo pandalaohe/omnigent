@@ -72,19 +72,46 @@ def scope_allows(scope: str, method: str, path: str) -> bool:
     """Fail closed on paths and methods outside the credential's declared authority."""
     if scope == "tasks":
         return (
-            method == "GET"
-            and path
-            in {
-                "/v1/me/tasks",
-                "/v1/me/tasks/item",
-                "/v1/me/tasks/history",
-                "/v1/me/tasks/closed-counts",
-                "/v1/me/tasks/sources",
-            }
-        ) or (
-            method == "PUT"
-            and re.fullmatch(r"/v1/me/tasks/sources/[A-Za-z0-9][A-Za-z0-9_-]{0,63}", path)
-            is not None
+            (
+                method == "GET"
+                and path
+                in {
+                    "/v1/me/tasks",
+                    "/v1/me/tasks/item",
+                    "/v1/me/tasks/history",
+                    "/v1/me/tasks/closed-counts",
+                    "/v1/me/tasks/sources",
+                    "/v1/me/tasks/attention",
+                    "/v1/me/tasks/attention/item",
+                    "/v1/me/schedule",
+                }
+            )
+            or (
+                method == "PUT"
+                and re.fullmatch(r"/v1/me/tasks/sources/[A-Za-z0-9][A-Za-z0-9_-]{0,63}", path)
+                is not None
+            )
+            or (
+                method == "POST"
+                and path
+                in {
+                    "/v1/me/tasks/native",
+                    "/v1/me/tasks/native/comment",
+                    "/v1/me/tasks/native/close",
+                    "/v1/me/tasks/native/reopen",
+                    "/v1/me/tasks/attention/checklist",
+                }
+            )
+            or (
+                method == "PATCH"
+                and path
+                in {
+                    "/v1/me/tasks/native",
+                    "/v1/me/tasks/attention/item",
+                    "/v1/me/tasks/attention/checklist",
+                }
+            )
+            or (method == "DELETE" and path == "/v1/me/tasks/attention/checklist")
         )
     if method == "GET" and path in {"/v1/usage-events", "/v1/usage-cutover/receipts"}:
         return scope in {"usage", "usage:read"}
@@ -925,6 +952,7 @@ class UnifiedAuthProvider(AuthProvider):
                     ):
                         request.state.usage_read_grant_id = USAGE_READ_TOKEN_PRINCIPAL
                     self._api_key_last_used[key.name] = int(time.time())
+                    request.state.api_key_actor_id = key.name
                     return account
                 if self._source == "accounts" and token.startswith(API_KEY_PREFIX):
                     if (
@@ -957,6 +985,7 @@ class UnifiedAuthProvider(AuthProvider):
                             self._api_key_touch(managed.id, digest.hex(), now)
                         except Exception as exc:  # noqa: BLE001 — usage timestamps are advisory
                             logger.warning("API key usage update failed: %s", type(exc).__name__)
+                    request.state.api_key_actor_id = managed.id
                     return managed.user_id
         if not token:
             return None

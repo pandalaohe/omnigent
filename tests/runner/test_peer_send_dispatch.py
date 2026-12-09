@@ -892,6 +892,7 @@ async def test_sys_session_send_steer_and_queue_to_running_child() -> None:
             },
         ),
         "queue_ok": (202, {"queued": True, "forwarded": True, "delivery_outcome": "queued"}),
+        "unconfirmed": (202, {"queued": True, "forwarded": True}),
     }
     current_case = "steer_ok"
 
@@ -943,6 +944,25 @@ async def test_sys_session_send_steer_and_queue_to_running_child() -> None:
                 session_inbox=inbox,
             )
         )
+        plain_queued = json.loads(
+            await _execute_subagent_tool(
+                {"session_id": _TARGET, "args": "plain follow-up"},
+                server_client=client,
+                conversation_id=_CALLER,
+                agent_spec=spec,
+                session_inbox=inbox,
+            )
+        )
+        current_case = "unconfirmed"
+        plain_unconfirmed = json.loads(
+            await _execute_subagent_tool(
+                {"session_id": _TARGET, "args": "legacy response"},
+                server_client=client,
+                conversation_id=_CALLER,
+                agent_spec=spec,
+                session_inbox=inbox,
+            )
+        )
 
     assert posted_bodies[0]["data"]["delivery_mode"] == "steer"
     assert steered["delivery"] == "steer"
@@ -958,6 +978,11 @@ async def test_sys_session_send_steer_and_queue_to_running_child() -> None:
     assert queued["delivery"] == "queue"
     assert queued["delivery_outcome"] == "queued"
     assert queued["status"] == "queued"
+    assert "delivery_mode" not in posted_bodies[3]["data"]
+    assert plain_queued["status"] == "queued"
+    assert plain_queued["delivery_outcome"] == "queued"
+    assert plain_unconfirmed["delivery_outcome"] == "unconfirmed"
+    assert "injected" not in plain_unconfirmed["message"]
 
 
 @pytest.mark.asyncio

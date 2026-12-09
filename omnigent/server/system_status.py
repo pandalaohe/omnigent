@@ -20,11 +20,12 @@ import contextlib
 import copy
 import json
 import logging
+import math
 import os
 import tempfile
 import time
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -82,6 +83,9 @@ _POINT_INTERVAL_S = 60.0
 _WINDOW_SLACK_S = 90.0
 
 _CPU_SUSTAIN_MIN_RANGE = (1, 1440)
+
+# A process at this share of one core is at its single-thread (GIL) ceiling.
+PROCESS_SATURATED_PCT = 90.0
 
 _DEFAULT_SETTINGS: dict[str, float] = {
     "cpu_pct": 85.0,
@@ -203,6 +207,8 @@ class _HostEntry:
     status_entries: list[dict[str, Any]] = field(default_factory=list)
     presence: dict[str, Any] | None = None
     active_cpu_share: float | None = None
+    # Picked once per snapshot so host_load reads stay constant-time.
+    busiest_process: dict[str, Any] | None = None
     last_runner_count: int = 0
     points: list[dict[str, Any]] = field(default_factory=list)
     minute_buffer: list[dict[str, Any]] = field(default_factory=list)
@@ -240,6 +246,7 @@ class SystemStatusHub:
         self._server_points: list[dict[str, Any]] = []
         self._findings: dict[tuple[int | None, str], dict[str, Any]] = {}
         self._viewer_leases: dict[tuple[int, str], float] = {}
+        self._viewer_event: asyncio.Event | None = None
         self._settings = self._read_settings()
         self._revision = 0
         self._lines_revision = 0
@@ -372,6 +379,7 @@ class SystemStatusHub:
             raw_share = snapshot.pop("active_cpu_share", None)
             entry.active_cpu_share = valid_active_cpu_share(raw_share)
             entry.last_snapshot = snapshot
+            entry.busiest_process = busiest_process(snapshot)
             entry.last_received_at = now
             try:
                 sampled_at = datetime.fromisoformat(frame.sampled_at)
@@ -394,12 +402,15 @@ class SystemStatusHub:
                 now,
             )
             entry.last_runner_count = int(frame.runner_count)
-            entry.minute_buffer.append({"t": now, "snapshot": snapshot, "level": entry.level})
+            obs_t = entry.last_sampled_at if entry.last_sampled_at is not None else now
+            entry.minute_buffer.append(
+                {"t": now, "obs_t": obs_t, "snapshot": snapshot, "level": entry.level}
+            )
             entry.overhead_samples.append(
                 (
                     now,
                     float(frame.sampler_cpu_ms),
-                    int(frame.interval_s),
+                    _clamp_overhead_interval_s(frame.interval_s),
                     int(frame.monitor_rss_delta),
                 )
             )
@@ -466,6 +477,8 @@ class SystemStatusHub:
                 "err": err,
                 "load1": snapshot.load_average_1m,
                 "disk_pct": disk_pct,
+                "loop_p95_ms": snapshot.loop_delay_p95_ms,
+                "loop_max_ms": snapshot.loop_delay_max_ms,
             }
         )
 
@@ -507,9 +520,16 @@ class SystemStatusHub:
                 session_cpu.items(), key=lambda item: item[1], reverse=True
             )[:3]
         ]
+        point_interval_s = int(
+            max(_clamp_interval_s(sample["snapshot"].get("interval_s")) for sample in buffer)
+        )
+        raw_obs_t = buffer[-1].get("obs_t")
+        obs_t = float(raw_obs_t if raw_obs_t is not None else buffer[-1]["t"])
         entry.points.append(
             {
                 "t": now,
+                "obs_t": obs_t,
+                "interval_s": point_interval_s,
                 "cpu_avg": sum(cpu_values) / len(cpu_values),
                 "cpu_max": max(cpu_values),
                 "mem_used": int(last_machine["mem_used"]),
@@ -606,9 +626,11 @@ class SystemStatusHub:
         target = entry.host_id
         cpu_sustain_min = int(self._settings["cpu_sustain_min"])
 
-        if _fresh_window(points, cpu_sustain_min, now) and all(
-            float(point.get("cpu_avg", 0.0)) > self._settings["cpu_pct"]
-            for point in points[-cpu_sustain_min:]
+        if _sustained_window(
+            points,
+            cpu_sustain_min,
+            now,
+            lambda point: float(point.get("cpu_avg", 0.0)) > self._settings["cpu_pct"],
         ):
             findings.append(
                 {
@@ -624,9 +646,11 @@ class SystemStatusHub:
                 }
             )
 
-        recent = points[-_MEM_CONSECUTIVE_POINTS:]
-        if _fresh_window(points, _MEM_CONSECUTIVE_POINTS, now) and all(
-            _mem_pct(point) > self._settings["mem_pct"] for point in recent
+        if _sustained_window(
+            points,
+            _MEM_CONSECUTIVE_POINTS,
+            now,
+            lambda point: _mem_pct(point) > self._settings["mem_pct"],
         ):
             findings.append(
                 {
@@ -643,8 +667,11 @@ class SystemStatusHub:
                 }
             )
 
-        if _fresh_window(points, 1, now) and (
-            float(points[-1].get("disk_pct", 0.0)) > self._settings["disk_pct"]
+        if _sustained_window(
+            points,
+            1,
+            now,
+            lambda point: float(point.get("disk_pct", 0.0)) > self._settings["disk_pct"],
         ):
             findings.append(
                 {
@@ -817,6 +844,9 @@ class SystemStatusHub:
                     "since": self._started_at,
                     "cpu_count": self._server_cpu_count,
                     "last_point": self._server_points[-1] if self._server_points else None,
+                    "responsiveness": server_responsiveness(
+                        self._metrics.last_snapshot if self._metrics is not None else None
+                    ),
                 }
             return {
                 "revision": self._revision,
@@ -970,6 +1000,19 @@ class SystemStatusHub:
         """
         for host_id in host_ids:
             self._viewer_leases[(workspace_id, host_id)] = now
+        if host_ids and self._viewer_event is not None:
+            self._viewer_event.set()
+
+    async def wait_for_viewer(self) -> None:
+        """Sleep with zero polling while no viewer lease is active."""
+        if self._viewer_event is None:
+            self._viewer_event = asyncio.Event()
+        if self._viewer_leases:
+            self._viewer_event.clear()
+            return
+        self._viewer_event.clear()
+        await self._viewer_event.wait()
+        self._viewer_event.clear()
 
     def fast_hosts(self, now: float) -> list[tuple[int, str]]:
         """Return leased ``(workspace_id, host_id)`` pairs, pruning stale ones.
@@ -1002,7 +1045,7 @@ class SystemStatusHub:
             ]
             if samples:
                 mean_cpu_ms = sum(sample[1] for sample in samples) / len(samples)
-                interval_s = samples[-1][2] or 60
+                interval_s = _clamp_overhead_interval_s(samples[-1][2])
                 host_cpu_pct = mean_cpu_ms / (interval_s * 1000.0) * 100.0
                 rss_delta = samples[-1][3]
             else:
@@ -1296,6 +1339,9 @@ class SystemStatusHub:
             "active_cpu_share": (
                 entry.active_cpu_share if fresh_snapshot and entry is not None else None
             ),
+            "busiest_process": (
+                entry.busiest_process if fresh_snapshot and entry is not None else None
+            ),
             "sampled_at": snapshot.get("sampled_at"),
         }
         if include_decision and load["level"] != "unknown":
@@ -1514,6 +1560,7 @@ class SystemStatusHub:
 
     def _reset_telemetry(self, entry: _HostEntry) -> None:
         entry.last_snapshot = None
+        entry.busiest_process = None
         entry.status_entries = []
         entry.presence = None
         entry.active_cpu_share = None
@@ -1531,6 +1578,53 @@ class SystemStatusHub:
             for change in self._level_changes
             if (change.workspace_id, change.host_id) != (entry.workspace_id, entry.host_id)
         ]
+
+
+def server_responsiveness(snapshot: ServerMetricsSnapshot | None) -> dict[str, Any]:
+    """The server's event-loop delay and process CPU from the latest metrics snapshot.
+
+    ``cpu_one_core_pct`` is process CPU where 100 equals one core; it is shown,
+    not judged, because helper threads can pass 100 % while the loop stays prompt.
+    """
+    if snapshot is None:
+        return {
+            "loop_delay_p95_ms": None,
+            "loop_delay_max_ms": None,
+            "cpu_one_core_pct": None,
+            "cpu_saturated": False,
+        }
+    cpu = float(snapshot.process_cpu_percent)
+    return {
+        "loop_delay_p95_ms": snapshot.loop_delay_p95_ms,
+        "loop_delay_max_ms": snapshot.loop_delay_max_ms,
+        "cpu_one_core_pct": cpu,
+        "cpu_saturated": cpu >= PROCESS_SATURATED_PCT,
+    }
+
+
+def busiest_process(snapshot: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The snapshot's busiest real process; its ``cpu_pct`` is 100 per core."""
+    rows = snapshot.get("processes")
+    best: dict[str, Any] | None = None
+    best_cpu = -1.0
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict) or row.get("role") == "folded" or not row.get("pid"):
+            continue
+        cpu = row.get("cpu_pct")
+        if isinstance(cpu, bool) or not isinstance(cpu, (int, float)) or not math.isfinite(cpu):
+            continue
+        if cpu > best_cpu:
+            best, best_cpu = row, float(cpu)
+    if best is None:
+        return None
+    return {
+        "pid": best.get("pid"),
+        "name": best.get("name"),
+        "role": best.get("role"),
+        "session_id": best.get("session_id"),
+        "cpu_pct": best_cpu,
+        "saturated": best_cpu >= PROCESS_SATURATED_PCT,
+    }
 
 
 def write_history(path: Path, payload: dict[str, Any]) -> None:
@@ -1731,13 +1825,16 @@ def _server_brief_lines(points: list[dict[str, Any]]) -> list[str]:
         f"rss {_format_mb(latest.get('rss', 0))} MB | "
         f"in-flight {int(latest.get('in_flight', 0))} | "
         f"websockets {int(latest.get('websockets', 0))} | "
-        f"disk {float(latest.get('disk_pct', 0.0)):.1f}%",
+        f"disk {float(latest.get('disk_pct', 0.0)):.1f}% | "
+        f"loop delay p95 {_format_ms(latest.get('loop_p95_ms'))} "
+        f"max {_format_ms(latest.get('loop_max_ms'))}",
     ]
     first_t = float(points[0].get("t", 0.0))
     max_cpu = (float(points[0].get("cpu", 0.0)), first_t)
     max_rss = (float(points[0].get("rss", 0.0)), first_t)
     max_in_flight = (float(points[0].get("in_flight", 0.0)), first_t)
     max_disk = (float(points[0].get("disk_pct", 0.0)), first_t)
+    max_loop: tuple[float, float] | None = None
     requests = 0
     errors = 0
     minutes: set[int] = set()
@@ -1748,6 +1845,9 @@ def _server_brief_lines(points: list[dict[str, Any]]) -> list[str]:
         max_rss = _keep_max(max_rss, float(point.get("rss", 0.0)), t)
         max_in_flight = _keep_max(max_in_flight, float(point.get("in_flight", 0.0)), t)
         max_disk = _keep_max(max_disk, float(point.get("disk_pct", 0.0)), t)
+        loop_max = point.get("loop_max_ms")
+        if isinstance(loop_max, (int, float)) and not isinstance(loop_max, bool):
+            max_loop = _keep_max(max_loop, float(loop_max), t)
         requests += int(point.get("req", 0))
         errors += int(point.get("err", 0))
     error_pct = errors / requests * 100.0 if requests else 0.0
@@ -1756,7 +1856,12 @@ def _server_brief_lines(points: list[dict[str, Any]]) -> list[str]:
         f"max rss {_format_mb(max_rss[0])} MB at {_format_utc(max_rss[1])} | "
         f"max in-flight {max_in_flight[0]:.0f} at {_format_utc(max_in_flight[1])} | "
         f"max disk {max_disk[0]:.1f}% at {_format_utc(max_disk[1])} | "
-        f"requests {requests} | 5xx {errors} ({error_pct:.1f}%) | "
+        + (
+            f"max loop delay {_format_ms(max_loop[0])} at {_format_utc(max_loop[1])} | "
+            if max_loop is not None
+            else ""
+        )
+        + f"requests {requests} | 5xx {errors} ({error_pct:.1f}%) | "
         f"coverage {len(minutes)}/1440 min"
     )
     lines.append("")
@@ -1941,6 +2046,12 @@ def _format_age(seconds: float) -> str:
     return f"{secs}s"
 
 
+def _format_ms(value: Any) -> str:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return "n/a"
+    return f"{float(value):.0f} ms"
+
+
 def _format_mb(value: Any) -> str:
     return f"{float(value) / (1024.0 * 1024.0):.1f}"
 
@@ -1969,20 +2080,97 @@ def _machine_disk_pct(machine: dict[str, Any]) -> float:
     return float(machine.get("disk_used", 0.0)) / total * 100.0
 
 
-def _fresh_window(points: list[dict[str, Any]], count: int, now: float) -> bool:
-    """Whether the last *count* points are a fresh, contiguous minute window.
+def _clamp_overhead_interval_s(raw: object) -> int:
+    """Normalize a snapshot interval for overhead math to ``[1, MAX_READING_AGE_S]``."""
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw <= 0:
+        return int(_POINT_INTERVAL_S)
+    return min(MAX_READING_AGE_S, raw)
 
-    Empty minutes add no point, so a host sampled hours apart must not read as
-    "above threshold for N minutes".
+
+def _clamp_interval_s(raw: object) -> float:
+    """Normalize a snapshot/point interval to ``[60 s, MAX_READING_AGE_S]`` without overflow."""
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return _POINT_INTERVAL_S
+    if isinstance(raw, int):
+        if raw <= int(_POINT_INTERVAL_S):
+            return _POINT_INTERVAL_S
+        if raw >= MAX_READING_AGE_S:
+            return float(MAX_READING_AGE_S)
+        return float(raw)
+    if not math.isfinite(raw):
+        return _POINT_INTERVAL_S
+    return min(float(MAX_READING_AGE_S), max(_POINT_INTERVAL_S, raw))
+
+
+def _point_interval_s(point: dict[str, Any]) -> float:
+    """Return one history point's covered interval, bounded to ``[60 s, MAX_READING_AGE_S]``."""
+    return _clamp_interval_s(point.get("interval_s"))
+
+
+def _point_obs_t(point: dict[str, Any]) -> float:
+    """Return a point's observation timestamp, falling back to its minute-close timestamp."""
+    raw = point.get("obs_t")
+    if not isinstance(raw, bool) and isinstance(raw, (int, float)):
+        try:
+            value = float(raw)
+        except OverflowError:
+            value = math.nan
+        if math.isfinite(value):
+            return value
+    return float(point.get("t", 0.0))
+
+
+def _sustained_window(
+    points: list[dict[str, Any]],
+    required_min: int,
+    now: float,
+    predicate: Callable[[dict[str, Any]], bool],
+) -> bool:
+    """Whether recent fresh, contiguous points satisfy *predicate* for *required_min* minutes.
+
+    Supports lengthened idle snapshot intervals (e.g. 120 s) by accumulating
+    non-overlapping covered duration from actual observation times while still
+    rejecting gaps, stale tails, and single-sample spikes when ``required_min >= 2``.
     """
-    if len(points) < count:
+    if not points or required_min <= 0:
         return False
-    window = points[-count:]
-    newest = float(window[-1].get("t", 0.0))
-    if now - newest > _FINDING_FRESH_S:
+    newest = points[-1]
+    newest_t = _point_obs_t(newest)
+    newest_interval = _point_interval_s(newest)
+    max_stale_s = max(_FINDING_FRESH_S, newest_interval + _WINDOW_SLACK_S)
+    if now - newest_t > max_stale_s:
         return False
-    oldest = float(window[0].get("t", 0.0))
-    return newest - oldest <= (count - 1) * _POINT_INTERVAL_S + _WINDOW_SLACK_S
+
+    target_s = required_min * _POINT_INTERVAL_S
+    min_points = 1 if required_min == 1 else 2
+    span_s = 0.0
+    uncovered_s = 0.0
+    matched = 0
+    next_t: float | None = None
+    next_interval = newest_interval
+    for point in reversed(points):
+        if not predicate(point):
+            break
+        point_t = _point_obs_t(point)
+        point_interval = _point_interval_s(point)
+        if next_t is not None:
+            gap = next_t - point_t
+            if gap == 0.0:
+                # Replayed cached snapshot resent across a minute close: count once.
+                continue
+            max_gap = max(next_interval, point_interval) + _WINDOW_SLACK_S
+            if gap < 0.0 or gap > max_gap:
+                break
+            uncovered_s += max(0.0, gap - next_interval)
+            if uncovered_s > _WINDOW_SLACK_S:
+                break
+            span_s += min(next_interval, gap)
+        matched += 1
+        if point_interval + span_s >= target_s and matched >= min_points:
+            return True
+        next_t = point_t
+        next_interval = point_interval
+    return False
 
 
 def _top_session(point: dict[str, Any]) -> str | None:

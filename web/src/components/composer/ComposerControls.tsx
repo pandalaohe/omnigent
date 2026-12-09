@@ -290,6 +290,8 @@ export function ComposerPermissionPicker({
   shortcut,
   onSelect,
   onEditTiers,
+  reviewerSummary,
+  onOpenReviewerSettings,
   readback,
   testIdPrefix = "composer",
   openNonce = 0,
@@ -311,6 +313,10 @@ export function ComposerPermissionPicker({
   shortcut?: readonly string[];
   onSelect: (value: string) => void;
   onEditTiers?: () => void;
+  /** Compact reviewer status line shown under any `omni-automatic` option. */
+  reviewerSummary?: string | null;
+  /** Opens Settings → General → Auto reviewer (`#auto-reviewer`). */
+  onOpenReviewerSettings?: () => void;
   readback?: CodexPermissionReadback;
   testIdPrefix?: string;
   /** Opens the menu each time this changes to a new nonzero value. */
@@ -428,35 +434,63 @@ export function ComposerPermissionPicker({
           {options.map((option) => {
             const concept = optionConcept(option.value);
             const ConceptIcon = PERMISSION_CONCEPT_ICONS[concept];
+            const showReviewerLine = concept === "omni-automatic" && Boolean(reviewerSummary);
             return (
-              <DropdownMenuRadioItem
-                key={option.value}
-                value={option.value}
-                data-testid={`${testIdPrefix}-permission-option-${option.value}`}
-                data-permission-concept={concept}
-                disabled={writeDisabled || disabledOptions.includes(option.value)}
-                title={
-                  disabledOptions.includes(option.value)
-                    ? `Start a new ${option.label} session to use this mode`
-                    : option.description
-                }
-                className="whitespace-normal break-words"
-              >
-                {/* The shared menu row paints every svg muted; ! keeps the
-                    full-access glyph danger-coloured despite that rule. */}
-                <ConceptIcon
-                  aria-hidden="true"
-                  className={concept === "full-access" ? "text-destructive!" : undefined}
-                />
-                {option.label}
-                {disabledOptions.includes(option.value) && (
-                  <span className="ml-1 text-xs text-muted-foreground">
-                    {harness === "antigravity-native"
-                      ? "Needs a new session"
-                      : "Start a new session"}
-                  </span>
-                )}
-              </DropdownMenuRadioItem>
+              <div key={option.value}>
+                <DropdownMenuRadioItem
+                  value={option.value}
+                  data-testid={`${testIdPrefix}-permission-option-${option.value}`}
+                  data-permission-concept={concept}
+                  disabled={writeDisabled || disabledOptions.includes(option.value)}
+                  title={
+                    disabledOptions.includes(option.value)
+                      ? `Start a new ${option.label} session to use this mode`
+                      : option.description
+                  }
+                  className="whitespace-normal break-words"
+                >
+                  {/* The shared menu row paints every svg muted; ! keeps the
+                      full-access glyph danger-coloured despite that rule. */}
+                  <ConceptIcon
+                    aria-hidden="true"
+                    className={concept === "full-access" ? "text-destructive!" : undefined}
+                  />
+                  {option.label}
+                  {disabledOptions.includes(option.value) && (
+                    <span className="ml-1 text-xs text-muted-foreground">
+                      {harness === "antigravity-native"
+                        ? "Needs a new session"
+                        : "Start a new session"}
+                    </span>
+                  )}
+                </DropdownMenuRadioItem>
+                {showReviewerLine &&
+                  (onOpenReviewerSettings ? (
+                    <DropdownMenuItem
+                      onSelect={onOpenReviewerSettings}
+                      data-testid={`${testIdPrefix}-permission-reviewer-settings-link`}
+                      className="flex flex-wrap items-center gap-x-1 py-1 pl-8 pr-2.5 text-xs font-normal text-muted-foreground"
+                    >
+                      <span
+                        data-testid={`${testIdPrefix}-permission-reviewer-line`}
+                        className="max-w-52 truncate"
+                      >
+                        {reviewerSummary}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="underline underline-offset-2 text-foreground/80">
+                        {interfaceText("reviewerMenuSettingsLink")}
+                      </span>
+                    </DropdownMenuItem>
+                  ) : (
+                    <div
+                      data-testid={`${testIdPrefix}-permission-reviewer-line`}
+                      className="flex flex-wrap items-center gap-x-1 pb-1.5 pl-8 pr-2.5 text-xs font-normal text-muted-foreground"
+                    >
+                      <span className="max-w-52 truncate">{reviewerSummary}</span>
+                    </div>
+                  ))}
+              </div>
             );
           })}
         </DropdownMenuRadioGroup>

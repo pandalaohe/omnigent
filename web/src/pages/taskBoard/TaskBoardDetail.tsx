@@ -42,6 +42,7 @@ import {
   activityName,
   activityTaskName,
   activityTaskKey,
+  boardDuration,
 } from "./taskBoardPresentation";
 import { BoardIdentityMark, BoardAgentLogo } from "./BoardIdentityMark";
 import { TaskSourceDetails } from "./TaskSourceDetails";
@@ -55,6 +56,7 @@ import {
 import { boardExitProps } from "@/lib/boardFrame";
 import type { SystemStatusView } from "@/hooks/useSystemStatus";
 import { hostLabel, Tag } from "./boardTags";
+import { TaskAttentionBlocks } from "./TaskAttentionBlocks";
 import "./taskBoardDetail.css";
 
 export const taskTitle = (task: BoardTask) => activityTaskName(task);
@@ -105,15 +107,6 @@ const detailStateIcons = {
   blocked: BanIcon,
   queued: ClockIcon,
   held: CircleDotIcon,
-};
-const duration = (seconds: number) => {
-  const hours = Math.floor(seconds / 3600),
-    minutes = Math.max(1, Math.round(seconds / 60));
-  return hours < 1
-    ? `${minutes}m`
-    : hours >= 24
-      ? `${Math.floor(hours / 24)}d ${hours % 24}h`
-      : `${hours}h${Math.round((seconds % 3600) / 60) ? ` ${Math.round((seconds % 3600) / 60)}m` : ""}`;
 };
 const toolDuration = (seconds: number) => {
   const rounded = Math.round(seconds);
@@ -399,7 +392,9 @@ export function TaskBoardDetail({
         )}
         {last && (
           <Tile label={t("detail.lastMovement")} sub={stamp(last)}>
-            {t("detail.ago", { time: duration(Math.max(60, (end - Date.parse(last)) / 1000)) })}
+            {t("detail.ago", {
+              time: boardDuration(Math.max(60, (end - Date.parse(last)) / 1000)),
+            })}
           </Tile>
         )}
         {checks.length > 0 && (
@@ -481,7 +476,7 @@ export function TaskBoardDetail({
                 left: `${((Date.parse(s.from) - start) / span) * 100}%`,
                 width: `${Math.max(0.8, ((Date.parse(to) - Date.parse(s.from)) / span) * 100)}%`,
               }}
-              title={`${activityAgentName(s.agentId, actors.get(s.agentId))} ${stamp(s.from)} → ${liveSegment ? t("detail.now") : stamp(to)} (${duration(Math.max(0, (Date.parse(to) - Date.parse(s.from)) / 1000))})`}
+              title={`${activityAgentName(s.agentId, actors.get(s.agentId))} ${stamp(s.from)} → ${liveSegment ? t("detail.now") : stamp(to)} (${boardDuration(Math.max(0, (Date.parse(to) - Date.parse(s.from)) / 1000))})`}
             />
           );
         })}
@@ -673,6 +668,15 @@ export function TaskBoardDetail({
               </a>
             )}
           </div>
+          <TaskAttentionBlocks
+            task={current}
+            sessions={sessions}
+            silent={Boolean(
+              primary &&
+              sessionObservation(primary.session, primary.native ? new Date().toISOString() : asOf)
+                .state === "stale",
+            )}
+          />
         </>
       )}
       <div className="tb-dc-body">
@@ -848,7 +852,7 @@ export function TaskBoardDetail({
                   </div>
                   <span>
                     {observation.runningSeconds != null ? (
-                      duration(observation.runningSeconds)
+                      boardDuration(observation.runningSeconds)
                     ) : (
                       <BoardDate value={session.createdAt} />
                     )}
@@ -891,6 +895,15 @@ export function TaskBoardDetail({
         </details>
       ) : (
         <>
+          <TaskAttentionBlocks
+            task={current}
+            sessions={sessions}
+            silent={Boolean(
+              primary &&
+              sessionObservation(primary.session, primary.native ? new Date().toISOString() : asOf)
+                .state === "stale",
+            )}
+          />
           {footer}
           {actions}
         </>

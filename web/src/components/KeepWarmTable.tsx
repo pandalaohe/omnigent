@@ -22,7 +22,12 @@ import {
   type LayeredCell,
   type LayeredCellLevel,
 } from "@/components/LayeredTable";
-import { NumericField, SettingRow } from "@/components/SettingsFields";
+import {
+  NumericField,
+  SettingRow,
+  SettingsFormGrid,
+  SettingsFormRow,
+} from "@/components/SettingsFields";
 import { Button } from "@/components/ui/button";
 import { Segmented } from "@/components/ui/segmented";
 import { Switch } from "@/components/ui/switch";
@@ -1279,7 +1284,7 @@ function ScopedKeepWarmTable({
     const item = rowItemFor(detail.row);
     if (!item || !familyForItem(item) || unavailable) return null;
     return (
-      <section className="space-y-2" aria-label="Keep-warm">
+      <section className="space-y-1.5" aria-label="Keep-warm">
         <h3 className="text-ui font-medium">Keep-warm</h3>
         {error && editing === null && (
           <p role="alert" className="text-sm text-destructive">
@@ -1287,33 +1292,33 @@ function ScopedKeepWarmTable({
           </p>
         )}
         {conversion.isPending && <p role="status">Loading keep-warm settings…</p>}
-        {layers &&
-          hosts.map((col) => {
-            const cell = renderCell(detail.row, col);
-            if (cell.unavailable) return null;
-            return (
-              <div
-                key={col}
-                className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-sm"
-              >
-                <span className="min-w-24 wrap-anywhere">{hostName(col)}</span>
-                {detail.readOnly || !editable
-                  ? cell.content
-                  : renderEditor(
-                      { level: "cell", row: detail.row, col },
-                      <Button
-                        variant="outline"
-                        size="sm"
-                        aria-label={interfaceText("agentDetailEditKeepWarm", {
-                          host: hostName(col),
-                        })}
-                      >
-                        {cell.content}
-                      </Button>,
-                    )}
-              </div>
-            );
-          })}
+        {layers && (
+          <SettingsFormGrid className="gap-y-1">
+            {hosts.map((col) => {
+              const cell = renderCell(detail.row, col);
+              if (cell.unavailable) return null;
+              return (
+                <SettingsFormRow key={col} label={hostName(col)} kind="inline">
+                  {detail.readOnly || !editable
+                    ? cell.content
+                    : renderEditor(
+                        { level: "cell", row: detail.row, col },
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          className="h-auto min-h-7 max-w-full py-0.5 text-left whitespace-normal"
+                          aria-label={interfaceText("agentDetailEditKeepWarm", {
+                            host: hostName(col),
+                          })}
+                        >
+                          {cell.content}
+                        </Button>,
+                      )}
+                </SettingsFormRow>
+              );
+            })}
+          </SettingsFormGrid>
+        )}
       </section>
     );
   }

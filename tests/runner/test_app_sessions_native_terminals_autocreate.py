@@ -6526,7 +6526,10 @@ async def test_auto_create_claude_terminal_rebinds_a_moved_bridge(
     else:
         assert label_patches == []
         assert rebinds == []
-        assert requests == []
+        # Only the launch-time read of the owner's official rules reaches the server.
+        assert [request.url.path for request in requests] == [
+            f"/v1/sessions/{_RELAUNCHED_SESSION_ID}/official-permission-rules"
+        ]
 
 
 @pytest.mark.asyncio

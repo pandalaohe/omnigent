@@ -51,6 +51,7 @@ import {
   FIX_DIALOG_PARTS,
   HARNESS_CREDENTIAL_ENTRIES,
   HARNESS_DETAIL_ENTRIES,
+  HARNESS_DETAIL_OTHER_ENTRY,
   HARNESS_TERMINAL_ACCESS_ENTRIES,
   HARNESS_TERMINAL_ACCESS_OTHER_ENTRY,
   HARNESS_PLUGIN_ENTRIES,
@@ -197,6 +198,27 @@ const ROUTES: readonly SettingsRoute[] = [
     body: { data: [], agents: [], order: [], route_sizes: [], size_reminder_chars: 10_000 },
   },
   { url: "/v1/model-connections", body: { connections: [], can_manage: false } },
+  {
+    url: "/v1/me/permission-reviewer",
+    body: {
+      enabled: false,
+      connection: "",
+      row: "",
+      model: "",
+      fallback_row: "",
+      fallback_model: "",
+      effort: "default",
+      policy: "",
+      resolved_model: null,
+      resolved_fallback_model: null,
+      default_policy: "Default reviewer rules.",
+      default_policy_version: "v1",
+      prompt_digest: "digest-default",
+      status: "not_configured",
+      status_label: "未配置",
+      providers: [],
+    },
+  },
   {
     url: "/v1/artifact-sharing",
     body: { external: false, share_code_set: false, allow_comments: false },
@@ -419,6 +441,7 @@ const HARNESS_PAGE_HIDES = Object.fromEntries(
       HARNESS_TERMINAL_ACCESS_ENTRIES.entry(harness).id,
       HARNESS_CREDENTIAL_ENTRIES.entry(harness).id,
     ]),
+    HARNESS_DETAIL_OTHER_ENTRY.id,
     HARNESS_TERMINAL_ACCESS_OTHER_ENTRY.id,
     ...HARNESS_PLUGIN_ENTRIES.members.map((harness) => HARNESS_PLUGIN_ENTRIES.entry(harness).id),
     ...HARNESS_SKILL_ENTRIES.members.map((harness) => HARNESS_SKILL_ENTRIES.entry(harness).id),
@@ -574,6 +597,7 @@ const onHarnessPage = (harness: NativeHarnessId): Record<string, string> => ({
       .flatMap(pageRowIds)
       .map((id) => [id, ON_OTHER_PAGE]),
   ),
+  [HARNESS_DETAIL_OTHER_ENTRY.id]: ON_OTHER_PAGE,
   [HARNESS_TERMINAL_ACCESS_OTHER_ENTRY.id]: ON_OTHER_PAGE,
   ...Object.fromEntries(nestedPageIds(harness).map((id) => [id, NESTED_PAGE_CLOSED])),
 });
@@ -877,7 +901,43 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     section: "admin",
     scenario: "web",
     ready: [{ row: "nested-agent-destinations" }],
+    hides: {
+      "proactive-agent-workspace": OMNI_ADVISOR_OFF,
+      "session-archive-retention": "Server did not advertise session_archive_available.",
+    },
+  },
+  {
+    section: "admin",
+    scenario: "web › Session archive offered",
+    info: { session_archive_available: true },
+    routes: [
+      {
+        url: "/v1/session-archive",
+        body: {
+          object: "session_archive",
+          archive_dir: "/opt/work/omnigent/cold",
+          retention_months: 2,
+          retention_months_config_default: 2,
+          retention_months_override: null,
+          retention_months_max: 120,
+          dry_run: true,
+          state: "blocked",
+          folder_ready: false,
+          blocked_reason: "not_initialized",
+          blocked_detail: "Archive folder has not been initialized yet.",
+          archive_id: null,
+          free_bytes: 10_737_418_240,
+          can_initialize: true,
+          cutoff: 1790812800,
+          cutoff_iso: "2026-10-01T00:00:00Z",
+          last_run: null,
+          months: [],
+        },
+      },
+    ],
+    ready: [{ row: "nested-agent-destinations" }, { row: "session-archive-retention" }],
     hides: { "proactive-agent-workspace": OMNI_ADVISOR_OFF },
+    states: { "session-archive-retention": ["not initialized"] },
   },
   {
     section: "admin",
@@ -885,6 +945,9 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     info: { proactive_agent_available: true },
     routes: [OMNI_ADVISOR_SETTINGS, OMNI_ADVISOR_PROMPT],
     ready: [{ row: "nested-agent-destinations" }],
+    hides: {
+      "session-archive-retention": "Server did not advertise session_archive_available.",
+    },
     states: { "proactive-agent-workspace": ["prompt loaded", "settings loaded"] },
   },
   {
@@ -893,6 +956,9 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     info: { proactive_agent_available: true },
     routes: [OMNI_ADVISOR_SETTINGS_FAIL, OMNI_ADVISOR_PROMPT],
     ready: [{ row: "nested-agent-destinations" }],
+    hides: {
+      "session-archive-retention": "Server did not advertise session_archive_available.",
+    },
     states: { "proactive-agent-workspace": ["load failed", "prompt loaded"] },
   },
   {
@@ -1442,6 +1508,12 @@ const LEFT_OUT_SECTIONS: Partial<Record<SettingsSectionId, string>> = {
     'The mode row\'s visible label is "Import", not its catalog name "What to import", and the run button shares "Import".',
   cli: "Its row needs the desktop shell's CLI bridge.",
   updates: "Its rows need the desktop shell's update bridge.",
+  "cold-archive": "Dedicated cold-archive browser reached from Admin settings.",
+  system: "Its usage-telemetry setting has no catalog row yet.",
+  "api-keys": "Its key list has no catalog rows yet.",
+  instructions: "The startup prompts page has no catalog rows yet.",
+  "model-providers": "The model providers split view has no catalog rows yet.",
+  browser: "Its only row, Open links in app, needs the desktop shell's browser bridge.",
 };
 /**
  * The fix dialog's parts, and the buttons that open it on the harness rows, aren't checked for

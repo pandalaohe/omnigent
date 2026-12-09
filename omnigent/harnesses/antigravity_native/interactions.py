@@ -65,6 +65,9 @@ from omnigent.harnesses.antigravity_native.rpc import (
 )
 from omnigent.harnesses.antigravity_native.steps import PendingInteraction, pending_interaction
 from omnigent.server.routes._antigravity_elicitation import (
+    agy_waiting_step_id,
+    extract_reviewer_target_step_id,
+    is_reviewer_elicitation_result,
     to_elicitation_params,
     to_interaction_payload,
     to_tui_selection_keys,
@@ -398,9 +401,16 @@ async def bridge_interaction(
         all are logged and end the loop so the long-lived caller stays alive.
     """
     current: PendingInteraction = pending
+    echo_waiting_step_id = True
+    require_card = False
     for attempt in range(max_retries):
         eid = agy_elicitation_id(cascade_id, current["trajectory_id"], current["step_index"])
-        params = to_elicitation_params(dict(current))
+        current_step_id = agy_waiting_step_id(current["trajectory_id"], current["step_index"])
+        params = to_elicitation_params(
+            dict(current),
+            echo_waiting_step_id=echo_waiting_step_id,
+            require_card=require_card,
+        )
 
         result = await request_elicitation(eid, params)
         if result is None:
@@ -420,46 +430,101 @@ async def bridge_interaction(
             )
             return
 
-        # Prefer the surfaced step. A timed-out step may have a newer retry,
-        # but being the same kind alone does not make it the same prompt.
-        steps = await get_steps()
-        fresh = _waiting_step_at(
-            steps, trajectory_id=current["trajectory_id"], step_index=current["step_index"]
-        ) or _freshest_waiting(steps, kind=current["kind"])
-        if fresh is None:
-            _logger.warning(
-                "agy elicitation %s resolved but no WAITING step remains to "
-                "deliver to (cascade=%s, kind=%s); the interaction likely timed "
-                "out server-side",
-                eid,
-                cascade_id,
-                current["kind"],
-            )
-            return
+        target_step_id = extract_reviewer_target_step_id(result)
+        is_step_bound = target_step_id is not None or is_reviewer_elicitation_result(result)
 
-        if fresh["kind"] != current["kind"] or fresh["spec"] != current["spec"]:
-            if (fresh["trajectory_id"], fresh["step_index"]) == (
-                current["trajectory_id"],
-                current["step_index"],
-            ):
-                # Reusing this id could replay the old cached verdict.
+        steps = await get_steps()
+        exact = _waiting_step_at(
+            steps, trajectory_id=current["trajectory_id"], step_index=current["step_index"]
+        )
+        if is_step_bound:
+            if current_step_id is None or target_step_id != current_step_id:
                 _logger.warning(
-                    "agy interaction changed under elicitation %s; not delivering", eid
+                    "agy reviewer verdict target_step_id mismatch for surfaced step=%d "
+                    "(cascade=%s); refusing delivery",
+                    current["step_index"],
+                    cascade_id,
+                )
+                replacement = _freshest_waiting(steps, kind=current["kind"])
+                if replacement is not None and (
+                    replacement["trajectory_id"],
+                    replacement["step_index"],
+                ) != (current["trajectory_id"], current["step_index"]):
+                    current = replacement
+                    echo_waiting_step_id = False
+                    require_card = True
+                    continue
+                return
+            if exact is None:
+                replacement = _freshest_waiting(steps, kind=current["kind"])
+                if replacement is not None:
+                    _logger.info(
+                        "agy step %d was replaced by step %d during auto review; "
+                        "not delivering old verdict, surfacing card for new step (cascade=%s)",
+                        current["step_index"],
+                        replacement["step_index"],
+                        cascade_id,
+                    )
+                    current = replacement
+                    echo_waiting_step_id = False
+                    require_card = True
+                    continue
+                _logger.warning(
+                    "agy reviewer elicitation %s resolved for step %d, but that WAITING "
+                    "step is gone (cascade=%s); not delivering",
+                    eid,
+                    current["step_index"],
+                    cascade_id,
                 )
                 return
-            _logger.info(
-                "agy interaction changed after elicitation %s; requesting fresh consent "
-                "(cascade=%s, step=%d)",
-                eid,
-                cascade_id,
-                fresh["step_index"],
-            )
-            current = fresh
-            continue
+            if exact["kind"] != current["kind"] or exact["spec"] != current["spec"]:
+                _logger.warning(
+                    "agy interaction changed under reviewer elicitation %s (step=%d); "
+                    "not delivering",
+                    eid,
+                    current["step_index"],
+                )
+                return
+            fresh = exact
+        else:
+            # Prefer the surfaced step. A timed-out step may have a newer retry,
+            # but being the same kind alone does not make it the same prompt.
+            fresh = exact or _freshest_waiting(steps, kind=current["kind"])
+            if fresh is None:
+                _logger.warning(
+                    "agy elicitation %s resolved but no WAITING step remains to "
+                    "deliver to (cascade=%s, kind=%s); the interaction likely timed "
+                    "out server-side",
+                    eid,
+                    cascade_id,
+                    current["kind"],
+                )
+                return
+
+            if fresh["kind"] != current["kind"] or fresh["spec"] != current["spec"]:
+                if (fresh["trajectory_id"], fresh["step_index"]) == (
+                    current["trajectory_id"],
+                    current["step_index"],
+                ):
+                    # Reusing this id could replay the old cached verdict.
+                    _logger.warning(
+                        "agy interaction changed under elicitation %s; not delivering", eid
+                    )
+                    return
+                _logger.info(
+                    "agy interaction changed after elicitation %s; requesting fresh consent "
+                    "(cascade=%s, step=%d)",
+                    eid,
+                    cascade_id,
+                    fresh["step_index"],
+                )
+                current = fresh
+                continue
 
         keys = to_tui_selection_keys(fresh["kind"], result, fresh["spec"])
         if (
-            fresh["kind"] == "permission"
+            not is_step_bound
+            and fresh["kind"] == "permission"
             and result.action == "accept"
             and result.meta is not None
             and result.meta.get("persist") in ("session", "always")
@@ -487,8 +552,9 @@ async def bridge_interaction(
                 step_index=fresh["step_index"],
                 payload=payload,
             )
-            # Older builds leave a matching menu open even after the RPC marks it done.
-            if keys and await _can_check_for_legacy_menu(get_steps, fresh):
+            # Reviewer verdicts are strictly RPC-only; never type into the TUI pane
+            # where command-text matching lacks step identity.
+            if not is_step_bound and keys and await _can_check_for_legacy_menu(get_steps, fresh):
                 try:
                     await inject_tui(keys, fresh)
                 except Exception as tui_exc:
@@ -540,6 +606,9 @@ async def bridge_interaction(
                 attempt + 1,
             )
             current = retry
+            if is_step_bound:
+                echo_waiting_step_id = False
+                require_card = True
     _logger.warning(
         "agy interaction bridge exhausted %d delivery attempts (cascade=%s); "
         "giving up on the timeout-retry chain",

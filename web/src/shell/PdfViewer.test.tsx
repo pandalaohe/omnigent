@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
+import type { Comment } from "@/hooks/useComments";
 import { encodePdfAnchor } from "./pdfCommentHelpers";
 import { PDF_RANGE_CHUNK_SIZE, type PdfRangeSource } from "./pdfRangeHelpers";
 
@@ -175,6 +176,8 @@ vi.mock("react-pdf", async () => {
 });
 
 import { PdfViewer } from "./PdfViewer";
+import { encodeElementAnchor } from "./annotationAnchor";
+import { buildSurfaceAnchor } from "./annotate/useSurfaceAnnotate";
 import { AuthenticatedPdfRangeTransport } from "./pdfRangeTransport";
 
 function mockScrollContainerMetrics(
@@ -920,6 +923,74 @@ describe("PdfViewer virtualization and range streaming", () => {
     } finally {
       Range.prototype.getClientRects = originalGetClientRects;
       bcrSpy.mockRestore();
+      restore();
+    }
+  });
+
+  it("publishes the box toggle, outlines saved boxes on their page and jumps to a selected one", async () => {
+    pdfjsSpy.viewportHeight = 400;
+    const blob = new Blob(["%PDF-1.4"], { type: "application/pdf" });
+    const anchor = buildSurfaceAnchor({
+      surface: { type: "pdf", page: 150 },
+      box: { x: 0.1, y: 0.5, w: 0.3, h: 0.1 },
+      width: 612,
+      height: 792,
+      text: "",
+    })!;
+    const comment: Comment = {
+      id: "box-1",
+      conversation_id: "conv_1",
+      path: "docs/report.pdf",
+      start_index: 15_049_910,
+      end_index: 15_049_910,
+      body: "tighten this",
+      status: "draft",
+      created_at: 0,
+      updated_at: 0,
+      anchor_content: encodeElementAnchor(anchor),
+      created_by: null,
+    };
+    const onAnnotateControlChange = vi.fn();
+    const { restore } = installScrollToMock();
+    try {
+      const { container } = render(
+        <PdfViewer
+          blob={blob}
+          conversationId="conv_1"
+          path="docs/report.pdf"
+          comments={[comment]}
+          activeSelection={{
+            start_index: comment.start_index,
+            end_index: comment.end_index,
+            anchor_content: comment.anchor_content!,
+            comment_id: comment.id,
+          }}
+          onSetActiveSelection={vi.fn()}
+          onAnnotateControlChange={onAnnotateControlChange}
+        />,
+      );
+      await waitFor(() => expect(screen.getByText("200 pages")).toBeInTheDocument());
+      await waitFor(() =>
+        expect(onAnnotateControlChange).toHaveBeenLastCalledWith(
+          expect.objectContaining({ on: false }),
+        ),
+      );
+      const scroller = container.querySelector(".pdf-viewer") as HTMLElement;
+      act(() => {
+        fireEvent.scroll(scroller);
+      });
+      const page = await screen.findByTestId("pdf-page-150");
+      expect(page.querySelector('[data-testid="region-outline"]')).not.toBeNull();
+      expect(screen.getByRole("button", { name: "Annotation 1" })).toBeInTheDocument();
+
+      act(() => onAnnotateControlChange.mock.lastCall![0].toggle());
+      await waitFor(() =>
+        expect(page.querySelector('[data-testid="region-select-layer"]')).toHaveAttribute(
+          "data-active",
+          "true",
+        ),
+      );
+    } finally {
       restore();
     }
   });

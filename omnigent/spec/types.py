@@ -915,6 +915,10 @@ class ToolGroupsConfig:
         default.
     :param spaces: The ``sys_space_*`` tools (13), which build and run spaces.
         The runner also drops them unless the server enables the ``spaces`` feature.
+    :param task_board: ``sys_task``, ``sys_attention``, ``sys_schedule``, and
+        ``sys_digest`` for native tasks, board queries, attention annotations,
+        checklists, settings, project coordinators, schedule reminders, and
+        digests.
     """
 
     browser: bool = True
@@ -928,6 +932,7 @@ class ToolGroupsConfig:
     memory: bool = True
     files: bool = False
     spaces: bool = True
+    task_board: bool = True
 
 
 @dataclass

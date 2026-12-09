@@ -14,8 +14,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from omnigent.entities import Agent, Conversation
-from omnigent.entities.subagent_retry import InputExecutionClaim, RetryExecutionGuard
-from omnigent.entities.subagent_terminal import TerminalEnvelope
+from omnigent.entities.subagent_retry import InputExecutionClaim
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.child_approvals import OfferTicket
 from omnigent.server.child_session_recovery import _restorable
@@ -30,9 +29,6 @@ from omnigent.server.routes._sessions.orchestration import (
 )
 from omnigent.server.runner_session_init import RunnerSessionInitializer
 from omnigent.server.schemas import SessionEventInput
-from omnigent.server.server_config import StartupAdmissionPolicy
-from omnigent.server.startup_admission import StartupAdmission
-from omnigent.server.subagent_retry_admission import SubagentRetryAdmission
 from omnigent.server.subtree_cancel import (
     parse_wake_generation,
     strip_client_cancel_keys,
@@ -41,7 +37,6 @@ from omnigent.server.subtree_cancel import (
 )
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-from omnigent.stores.session_startup_store import StartupSnapshot
 from omnigent.stores.subagent_retry_store.sqlalchemy_store import SqlAlchemySubagentRetryStore
 
 
@@ -346,71 +341,19 @@ async def test_f7_3_approval_offer_dropped_when_prepared_before_cancel(db_uri: s
     assert delivered is False
 
 
-def test_f7_5_retry_admission_and_execution_write_refuse_fenced_lineage(db_uri: str) -> None:
-    """F-7.5: both SubagentRetryAdmission._check and _execution_write refuse fenced lineage."""
+def test_f7_5_execution_write_refuses_fenced_lineage(db_uri: str) -> None:
+    """F-7.5: the journal's execution write refuses a fenced lineage."""
     conv_store = SqlAlchemyConversationStore(db_uri)
     retry_store = SqlAlchemySubagentRetryStore(db_uri)
     parent = conv_store.create_conversation(title="parent")
     child = conv_store.create_conversation(title="child", parent_conversation_id=parent.id)
     assert conv_store.set_runner_id(parent.id, "r1")
-    owner = retry_store.claim_owner(parent.id, "r1", expected_epoch=0)
-    assert owner is not None
-    input_id = uuid4().hex
-    control = retry_store.record_input(
-        child.id,
-        input_id=input_id,
-        turn_id="turn_1",
-        expected_generation=0,
-        payload={"text": "work"},
-    )
-    assert control is not None
-    terminal = TerminalEnvelope.from_data(
-        child.id,
-        parent_id=parent.id,
-        status="failed",
-        data={
-            "turn_id": "turn_1",
-            "input_id": input_id,
-            "input_generation": control.generation,
-        },
-        error={"code": "capacity", "message": "429"},
-    )
-    opened = retry_store.open_chain(
-        terminal,
-        owner=owner,
-        limit=2,
-        observed_at=100.0,
-    )
-    assert opened is not None and opened.chain is not None
-    chain = opened.chain
 
     # Fence the subtree via install.
     conv_store.install_subtree_cancel(parent.id)
 
-    admission = SubagentRetryAdmission(
-        journal=retry_store,
-        conversations=conv_store,
-        host_store=SimpleNamespace(),  # type: ignore[arg-type]
-        host_registry=SimpleNamespace(),  # type: ignore[arg-type]
-    )
-    check = admission._check(chain)
-    assert check.ready is False
-    assert check.reason == "child_retired"
-
-    retry_input_id = uuid4().hex
     claim = InputExecutionClaim(
-        input_id=retry_input_id,
-        turn_id="turn_retry_1",
-        admission_deadline=9999999999.0,
-        retry=RetryExecutionGuard(
-            chain_id=chain.chain_id,
-            input_id=retry_input_id,
-            owner=owner,
-            expected_turn_id=chain.expected_turn_id,
-            expected_input_generation=chain.expected_input_generation,
-            attempt=1,
-            of=2,
-        ),
+        input_id=uuid4().hex, turn_id="turn_1", admission_deadline=9999999999.0
     )
     receipt = retry_store.admit_execution(child.id, claim, runner_id="r1")
     assert receipt.accepted is False
@@ -418,8 +361,8 @@ def test_f7_5_retry_admission_and_execution_write_refuse_fenced_lineage(db_uri: 
 
 
 @pytest.mark.asyncio
-async def test_f7_6_host_load_release_startup_admission_and_recovery_fenced(db_uri: str) -> None:
-    """F-7.6 + delayed managed launch + recovery: fenced sessions are skipped/cancelled."""
+async def test_f7_6_host_load_release_and_recovery_fenced(db_uri: str) -> None:
+    """F-7.6 + recovery: fenced sessions are skipped/cancelled."""
     store = SqlAlchemyConversationStore(db_uri)
     host_id = uuid4().hex
     conv = store.create_conversation(
@@ -443,49 +386,10 @@ async def test_f7_6_host_load_release_startup_admission_and_recovery_fenced(db_u
     after = store.get_conversation(conv.id)
     assert after is not None and HOST_LOAD_LABEL not in after.labels
 
-    # 2. StartupAdmission._eligible returns False for fenced session.
-    admission = StartupAdmission(
-        startups=SimpleNamespace(),  # type: ignore[arg-type]
-        conversations=store,
-        hosts=SimpleNamespace(get=lambda _h: None),  # type: ignore[arg-type]
-        policy=StartupAdmissionPolicy(
-            host_resident_limit=4,
-            deployment_resident_limit=8,
-            startup_limit=2,
-            mode="startup_only",
-        ),
-    )
-    snap = StartupSnapshot(
-        id="st-1",
-        session_id=conv.id,
-        host_id="h1",
-        input_id=None,
-        state="queued",
-        reason=None,
-        attempt_id="att-1",
-        runtime_id=None,
-        runtime_generation=0,
-        parent_startup_id=None,
-        preparation=None,
-        owner_user_id="user-1",
-        occupied=False,
-        resident=False,
-        cancel_requested=False,
-        cold_claims={},
-        host_generation=None,
-        input_accepted=False,
-        proof_source=None,
-        admitted_at=None,
-        first_dispatch_at=None,
-        admission_mode="startup_only",
-        policy_revision=1,
-    )
-    assert await admission._eligible(snap) is False
-
-    # 3. _restorable returns False for fenced session.
+    # 2. _restorable returns False for fenced session.
     assert _restorable(fenced) is False
 
-    # 4. RunnerSessionInitializer forces suppress_recovery_turn when fenced & keys on cancel_gen.
+    # 3. RunnerSessionInitializer forces suppress_recovery_turn when fenced & keys on cancel_gen.
     posted_payloads: list[dict[str, object]] = []
 
     async def init_handler(request: httpx.Request) -> httpx.Response:
@@ -564,7 +468,7 @@ async def test_sp2_startup_input_preserves_cancel_generation_and_drops_stale(
     store.settle_subtree_cancel_op(conv.id, op.root_generation, now=101)
 
     # Replaying the pre-cancel saved input after settlement MUST drop it, not dispatch it.
-    fake_app = SimpleNamespace(state=SimpleNamespace(startup_admission=None))
+    fake_app = SimpleNamespace(state=SimpleNamespace())
     outcome = await inputs._deliver(
         fake_app,  # type: ignore[arg-type]
         conv.id,
