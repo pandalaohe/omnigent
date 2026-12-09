@@ -6,7 +6,9 @@ import sys
 import pytest
 
 from omnigent.harness_startup_config import resolve_harness_admission_commands
+from omnigent.host import harness_admission
 from omnigent.host.frames import (
+    ADMISSION_MAX_HARNESSES,
     HarnessAdmission,
     HostHarnessAdmissionFrame,
     decode_host_frame,
@@ -44,6 +46,20 @@ def test_probe_keeps_only_valid_reports() -> None:
         }
     }
     assert probe_harness_admission(cfg) == {"ag-acp": HarnessAdmission.from_payload(_REPORT)}
+
+
+def test_probe_polls_no_more_harnesses_than_a_frame_carries(monkeypatch) -> None:
+    commands = {f"harness-{index:02d}": ("launcher",) for index in range(20)}
+    monkeypatch.setattr(
+        harness_admission, "resolve_harness_admission_commands", lambda _: commands
+    )
+    monkeypatch.setattr(
+        harness_admission, "_probe", lambda *_: HarnessAdmission.from_payload(_REPORT)
+    )
+    reports = probe_harness_admission({})
+    assert sorted(reports) == sorted(commands)[:ADMISSION_MAX_HARNESSES]
+    frame = HostHarnessAdmissionFrame(reports)
+    assert decode_host_frame(encode_host_frame(frame)) == frame
 
 
 @pytest.mark.parametrize(

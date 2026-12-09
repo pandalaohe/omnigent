@@ -18,44 +18,62 @@ import json
 import logging
 import subprocess
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 
-from omnigent._platform import resolve_cli_binary
+from omnigent._platform import IS_WINDOWS, resolve_cli_binary
+from omnigent._windows_launcher import merge_shim_env, windows_launch_spec
 from omnigent.harness_startup_config import resolve_harness_admission_commands
-from omnigent.host.frames import HarnessAdmission
-from omnigent.inner._proc import no_window_kwargs
+from omnigent.host.frames import ADMISSION_MAX_HARNESSES, HarnessAdmission
+from omnigent.inner._proc import run_isolated
 
 _logger = logging.getLogger(__name__)
 
 _PROBE_TIMEOUT_S = 10.0
 
 
+def _probe(harness: str, command: tuple[str, ...]) -> HarnessAdmission | None:
+    executable = resolve_cli_binary(command[0])
+    if executable is None:
+        _logger.debug("admission command for %s not found: %s", harness, command[0])
+        return None
+    try:
+        argv, shim_env = windows_launch_spec(executable, is_windows=IS_WINDOWS)
+        result = run_isolated(
+            [*argv, *command[1:]],
+            timeout=_PROBE_TIMEOUT_S,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=merge_shim_env(None, shim_env),
+        )
+        if result.returncode != 0:
+            _logger.debug("admission command for %s exited %d", harness, result.returncode)
+            return None
+        return HarnessAdmission.from_payload(json.loads(result.stdout))
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        _logger.debug("admission command for %s gave no report", harness, exc_info=True)
+        return None
+
+
 def probe_harness_admission(cfg: Mapping[str, object]) -> dict[str, HarnessAdmission]:
-    """Run each configured admission command once; blocking, call off the event loop.
+    """Run every configured admission command once, side by side; call off the event loop.
 
     :param cfg: Effective config dict.
     :returns: Canonical harness id → its launcher's current admission, for the
         commands that answered with a valid report.
     """
-    reports: dict[str, HarnessAdmission] = {}
-    for harness, (command, *args) in resolve_harness_admission_commands(cfg).items():
-        executable = resolve_cli_binary(command)
-        if executable is None:
-            _logger.debug("admission command for %s not found: %s", harness, command)
-            continue
-        try:
-            result = subprocess.run(
-                [executable, *args],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                timeout=_PROBE_TIMEOUT_S,
-                check=False,
-                **no_window_kwargs(),
-            )
-            if result.returncode != 0:
-                _logger.debug("admission command for %s exited %d", harness, result.returncode)
-                continue
-            reports[harness] = HarnessAdmission.from_payload(json.loads(result.stdout))
-        except (OSError, subprocess.TimeoutExpired, ValueError):
-            _logger.debug("admission command for %s gave no report", harness, exc_info=True)
-    return reports
+    commands = sorted(resolve_harness_admission_commands(cfg).items())
+    if len(commands) > ADMISSION_MAX_HARNESSES:
+        _logger.warning(
+            "only the first %d harness admission commands are polled", ADMISSION_MAX_HARNESSES
+        )
+        commands = commands[:ADMISSION_MAX_HARNESSES]
+    if not commands:
+        return {}
+    with ThreadPoolExecutor(max_workers=len(commands)) as pool:
+        reports = pool.map(lambda item: _probe(*item), commands)
+        return {
+            harness: report
+            for (harness, _), report in zip(commands, reports, strict=True)
+            if report is not None
+        }

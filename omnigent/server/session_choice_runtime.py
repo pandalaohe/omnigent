@@ -1274,10 +1274,7 @@ def _context_request(
         products[agent_id] = agent_key_for_harness(canonicalize_harness(harness) or harness)
         admission = harness_admission.get(canonicalize_harness(harness) or harness or "")
         if admission is not None:
-            launch_default = _resolve_llm_model(
-                probe, agent_store=agents, agent_cache=cache, include_executor=True
-            )
-            launcher_admission[agent_id] = (admission, launch_default)
+            launcher_admission[agent_id] = (admission, _launch_default_model(cache, agent))
         if agent_id in default_agents:
             default_models[agent_id] = _resolve_llm_model(
                 probe, agent_store=agents, agent_cache=cache
@@ -1439,6 +1436,33 @@ def _context_request(
             app, settings, request, time.time(), prune=prune_exclusions
         ),
     )
+
+
+def _launch_default_model(cache: Any, agent: Any) -> str | None:
+    """The spec model a launch with no picked model starts on, read from the metadata cache.
+
+    Harness resolution has just loaded the spec, so this reads memory. Like the
+    ACP spawn path, an inherited Databricks gateway id launches with no model.
+    """
+    from omnigent.errors import OmnigentError
+    from omnigent.models.model_override import is_databricks_model_id
+
+    if cache is None:
+        return None
+    try:
+        spec = cache.load_spec(agent.id, agent.bundle_location, expand_env=agent.operator_authored)
+    except (
+        KeyError,
+        AttributeError,
+        ImportError,
+        OSError,
+        RuntimeError,
+        ValueError,
+        OmnigentError,
+    ):
+        return None
+    model = spec.executor.model
+    return model if model and not is_databricks_model_id(model) else None
 
 
 def _quota_candidate_periods(

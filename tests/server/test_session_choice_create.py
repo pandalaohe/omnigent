@@ -1806,20 +1806,28 @@ async def test_create_skips_an_unbindable_agent_before_choosing_next(choice_env,
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("model", "refused"),
-    [("gemini-example", True), (None, True), ("claude-example", False)],
+    ("model", "spec_model", "refused"),
+    [
+        ("gemini-example", None, True),
+        ("claude-example", None, False),
+        (None, None, True),
+        # A link without a model launches on the spec's model; a Databricks
+        # gateway id launches with none, so the launcher's default decides.
+        (None, "claude-example", False),
+        (None, "databricks-claude-example", True),
+    ],
 )
 async def test_work_type_create_passes_over_a_link_its_launcher_cannot_admit(
-    choice_env, model, refused
+    choice_env, model, spec_model, refused
 ):
     from omnigent.host.frames import HARNESS_ADMISSION_MAX_AGE_S, HarnessAdmission, HostHelloFrame
 
     env = choice_env
+    executor = {"type": "omnigent", "config": {"harness": "ag-acp"}}
+    if spec_model is not None:
+        executor["model"] = spec_model
     launched = await create_test_agent(
-        env.client,
-        name="choice-launched",
-        include_llm=False,
-        executor={"type": "omnigent", "config": {"harness": "ag-acp"}},
+        env.client, name="choice-launched", include_llm=False, executor=executor
     )
     link = {"agent": launched["id"], "model": model, "meter": "launcher-budget"}
     env.settings["presets"][0]["links"] = [link]
@@ -1832,7 +1840,9 @@ async def test_work_type_create_passes_over_a_link_its_launcher_cannot_admit(
     conn = env.app.state.host_registry.register(
         HOST, AsyncMock(), HostHelloFrame("test", 1, "sample-host"), RESERVED_USER_LOCAL
     )
-    full = HarnessAdmission(default=False, models={"gemini-": False, "claude-": True})
+    full = HarnessAdmission(
+        default=False, models={"gemini-": False, "claude-": True, "databricks-": True}
+    )
     conn.harness_admission = (time.monotonic(), {"ag-acp": full})
 
     response = await create(env)
@@ -1844,13 +1854,16 @@ async def test_work_type_create_passes_over_a_link_its_launcher_cannot_admit(
     else:
         assert body["agent_id"] == launched["id"], body["session_choice"]
 
-    # A launcher with capacity again, and a report too old to trust, admit the link.
-    for sample in (
-        (time.monotonic(), {"ag-acp": HarnessAdmission(default=True, models={"gemini-": True})}),
-        (time.monotonic() - HARNESS_ADMISSION_MAX_AGE_S, {"ag-acp": full}),
-        (time.monotonic(), {"codex": full}),
+    # A launcher with capacity again, a report too old to trust, a report for
+    # another harness and one from a host another user owns all admit the link.
+    for sample, owner in (
+        ((time.monotonic(), {"ag-acp": HarnessAdmission(default=True, models={})}), None),
+        ((time.monotonic() - HARNESS_ADMISSION_MAX_AGE_S, {"ag-acp": full}), None),
+        ((time.monotonic(), {"codex": full}), None),
+        ((time.monotonic(), {"ag-acp": full}), "another-user"),
     ):
         conn.harness_admission = sample
+        conn.owner = owner or RESERVED_USER_LOCAL
         response = await create(env)
         assert response.status_code == 201, response.text
         assert response.json()["agent_id"] == launched["id"], response.json()["session_choice"]

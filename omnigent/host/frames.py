@@ -216,7 +216,7 @@ SERVER_CAPABILITIES: list[str] = [SERVER_CAP_TMUX_READINESS, SERVER_CAP_HARNESS_
 # report older than the max age, so a stalled probe stops steering choices.
 HARNESS_ADMISSION_REFRESH_S = 60
 HARNESS_ADMISSION_MAX_AGE_S = 150
-_ADMISSION_MAX_HARNESSES = 16
+ADMISSION_MAX_HARNESSES = 16
 _ADMISSION_MAX_PREFIXES = 64
 _ADMISSION_MAX_PREFIX_LEN = 128
 
@@ -4307,7 +4307,7 @@ def _optional_codex_rate_limits_snapshot(msg: _JsonObject) -> _JsonObject | None
 
 
 def _decode_harness_admission(raw: object) -> HostHarnessAdmissionFrame:
-    if not isinstance(raw, dict) or len(raw) > _ADMISSION_MAX_HARNESSES:
+    if not isinstance(raw, dict) or len(raw) > ADMISSION_MAX_HARNESSES:
         raise ValueError("invalid harness admission frame")
     admission: dict[str, HarnessAdmission] = {}
     for harness, report in raw.items():
