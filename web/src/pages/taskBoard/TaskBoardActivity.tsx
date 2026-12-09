@@ -24,6 +24,7 @@ export function TaskBoardActivity({
   sourceCaches,
   sources,
   hiddenSources = EMPTY_HIDDEN,
+  historyScope,
 }: {
   view: "history" | "today";
   tasks: BoardTask[];
@@ -33,6 +34,7 @@ export function TaskBoardActivity({
   sourceCaches?: Record<string, SourceCache>;
   sources?: TaskSource[];
   hiddenSources?: string[];
+  historyScope?: { project?: string; group?: string };
 }) {
   const cadence = useBoardCadence(),
     info = useServerInfo(),
@@ -74,7 +76,13 @@ export function TaskBoardActivity({
         </p>
       )}
       {view === "history" ? (
-        <TaskBoardHistory tasks={visible} sources={sources} now={now} onSelect={select} />
+        <TaskBoardHistory
+          tasks={visible}
+          sources={sources}
+          now={now}
+          onSelect={select}
+          initialScope={historyScope}
+        />
       ) : (
         <TaskBoardToday
           tasks={visible}

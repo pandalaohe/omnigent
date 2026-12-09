@@ -2076,6 +2076,17 @@ def test_task_board_tree_accordion_caps_and_470_done(
 
     closed_requests: list[str] = []
 
+    beta_closed = {
+        "uid": "beta-done-1",
+        "title": "Beta unrelated closed item",
+        "progress": "completed",
+        "progressUpdated": (now - timedelta(hours=3)).isoformat().replace("+00:00", "Z"),
+        "omnigent.ai:source": "omn",
+        "omnigent.ai:project": "proj-beta",
+        "omnigent.ai:key": "BET-99",
+        "omnigent.ai:group": {"id": "GW", "name": "Gateway"},
+    }
+
     def tasks_response(incoming: Request) -> dict[str, object]:
         q = parse_qs(urlparse(incoming.url).query)
         proj = q.get("project", [None])[0]
@@ -2093,18 +2104,21 @@ def test_task_board_tree_accordion_caps_and_470_done(
                 return {"entries": done_page_1, "omnigent.ai:cursor": "cur-p2", "updated": now_iso}
             return {"entries": done_page_2, "updated": now_iso}
         if proj is None:
-            beta_closed = {
-                "uid": "beta-done-1",
-                "title": "Beta unrelated closed item",
-                "progress": "completed",
-                "progressUpdated": (now - timedelta(hours=3)).isoformat().replace("+00:00", "Z"),
-                "omnigent.ai:source": "omn",
-                "omnigent.ai:project": "proj-beta",
-                "omnigent.ai:key": "BET-99",
-                "omnigent.ai:group": {"id": "GW", "name": "Gateway"},
-            }
             return {"entries": [*done_recent_10[:2], beta_closed], "updated": now_iso}
         return {"entries": open_beta if proj == "proj-beta" else open_omn, "updated": now_iso}
+
+    def search_response(incoming: Request) -> dict[str, object]:
+        q = parse_qs(urlparse(incoming.url).query)
+        proj = q.get("project", [None])[0]
+        series = q.get("series", [None])[0]
+        pool = [*done_recent_10[:2], beta_closed]
+        filtered = [
+            item
+            for item in pool
+            if (proj is None or item.get("omnigent.ai:project") == proj)
+            and (series is None or (item.get("omnigent.ai:group") or {}).get("id") == series)
+        ]
+        return {"entries": filtered, "more": False}
 
     overview_requests: list[str] = []
 
@@ -2171,6 +2185,10 @@ def test_task_board_tree_accordion_caps_and_470_done(
         }
 
     browser_contract.json("/v1/me/tasks/follows", {"follows": [], "notices": []})
+    browser_contract.json(
+        "/v1/me/tasks/search/options", {"hosts": [], "agents": [], "series": ["GW", "OMN"]}
+    )
+    browser_contract.json("/v1/me/tasks/search", search_response)
     browser_contract.json("/v1/me/tasks/tree", tree_response)
     browser_contract.json("/v1/me/tasks/overview", overview_response)
     browser_contract.json("/v1/me/tasks", tasks_response)
@@ -2257,21 +2275,20 @@ def test_task_board_tree_accordion_caps_and_470_done(
     earlier_summary.scroll_into_view_if_needed()
     page.screenshot(path=str(output / f"s7-tree-done-{width}.png"), full_page=True)
 
-    # History hand-off navigates to History with project & group prefilled AND actively filtered.
+    # History hand-off opens History Query with project & series prefilled and filtered.
     tasks_region.get_by_role("button", name=re.compile("More in History")).click()
     history_region = page.get_by_role("region", name="History", exact=True)
     expect(history_region).to_be_visible()
     assert "project=proj-omn" in page.url and "group=OMN" in page.url
-    expect(history_region.get_by_text("Scope: proj-omn / OMN")).to_be_visible()
-    # Expand source and series in History: OMN items appear while Beta item stays filtered out.
-    history_region.locator(".h-row.h-p").first.click()
-    history_region.locator(".h-row.h-srow", has_text="Omnigent Core").click()
+    project_select = history_region.get_by_role("combobox", name="Project", exact=True)
+    series_select = history_region.get_by_role("combobox", name="Series", exact=True)
+    expect(project_select).to_have_value("proj-omn")
+    expect(series_select).to_have_value("OMN")
     expect(history_region.get_by_text("Recent finished item 0", exact=True)).to_be_visible()
-    expect(history_region.locator(".h-row.h-srow", has_text="Gateway")).to_have_count(0)
     expect(history_region.get_by_text("Beta unrelated closed item")).to_have_count(0)
-    # Clear scope filter -> Gateway series / Beta unrelated closed item becomes visible.
-    history_region.get_by_role("button", name="Clear scope filter", exact=True).click()
-    expect(history_region.get_by_text("Scope: proj-omn / OMN")).to_have_count(0)
-    history_region.locator(".h-row.h-srow", has_text="Gateway").click()
+    # Clear project & series filters -> search shows Beta unrelated closed item too.
+    project_select.select_option("")
+    series_select.select_option("")
+    history_region.get_by_role("button", name="Search", exact=True).click()
     expect(history_region.get_by_text("Beta unrelated closed item", exact=True)).to_be_visible()
     assert not errors

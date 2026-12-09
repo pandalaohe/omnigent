@@ -701,6 +701,11 @@ function TaskBoardContent({
               key={view}
               view={view}
               hiddenSources={view === "history" ? preferences.hiddenSources : []}
+              historyScope={
+                view === "history" && (boardFilters.filters.project || boardFilters.filters.group)
+                  ? { project: boardFilters.filters.project, group: boardFilters.filters.group }
+                  : undefined
+              }
               sourceCaches={tasksQuery.data?.sourceCaches}
               sources={tasksQuery.data?.sources}
               tasks={tasks}
