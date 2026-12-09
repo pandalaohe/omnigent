@@ -288,6 +288,7 @@ _RUNNER_BINDING_LIMIT = 200
 _RUNNER_HOST_LOOKUP_LIMIT = 10_000
 
 _BindingWrite = TypeVar("_BindingWrite", bound=Callable[..., Any])
+_UsageUpdateResult = TypeVar("_UsageUpdateResult")
 
 
 def _host_binding_admission(method: _BindingWrite) -> _BindingWrite:
@@ -5013,6 +5014,45 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
         return changed
 
+    def increment_session_usage_with_project(
+        self,
+        conversation_id: str,
+        delta: dict[str, Any],
+    ) -> tuple[dict[str, Any], str | None]:
+        """Atomically increment ``session_usage`` and return the locked row's ``project_id``."""
+        import json
+
+        from omnigent.stores.conversation_store import apply_session_usage_delta
+
+        def write(session: Session) -> tuple[dict[str, Any], str | None]:
+            ws_id = current_workspace_id()
+            q = select(SqlConversationMetadata).where(
+                SqlConversationMetadata.workspace_id == ws_id,
+                SqlConversationMetadata.id == conversation_id,
+            )
+            if self._meta_supports_for_update:
+                q = q.with_for_update()
+            meta = session.scalars(q).first()
+            current: dict[str, Any] = (
+                dict(json.loads(meta.session_usage)) if meta and meta.session_usage else {}
+            )
+            apply_session_usage_delta(current, delta)
+            session.execute(
+                update(SqlConversationMetadata)
+                .where(
+                    SqlConversationMetadata.workspace_id == ws_id,
+                    SqlConversationMetadata.id == conversation_id,
+                )
+                .values(session_usage=json.dumps(current))
+            )
+            return current, (meta.project_id if meta is not None else None)
+
+        return run_write_transaction(
+            self._session_immediate,
+            "increment_session_usage",
+            write,
+        )
+
     def increment_session_usage(
         self,
         conversation_id: str,
@@ -5040,35 +5080,47 @@ class SqlAlchemyConversationStore(ConversationStore):
             :meth:`ConversationStore.increment_session_usage`).
         :returns: The updated ``session_usage`` dict.
         """
+        updated, _ = self.increment_session_usage_with_project(conversation_id, delta)
+        return updated
+
+    def update_session_usage_atomic(
+        self,
+        conversation_id: str,
+        updater: Callable[[dict[str, Any]], tuple[dict[str, Any], _UsageUpdateResult]],
+    ) -> tuple[dict[str, Any], str | None, _UsageUpdateResult] | None:
+        """Atomically transform ``session_usage`` under row lock and return ``project_id``."""
         import json
 
-        from omnigent.stores.conversation_store import apply_session_usage_delta
-
-        def write(session: Session) -> dict[str, Any]:
+        def write(
+            session: Session,
+        ) -> tuple[dict[str, Any], str | None, _UsageUpdateResult] | None:
+            ws_id = current_workspace_id()
             q = select(SqlConversationMetadata).where(
-                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.workspace_id == ws_id,
                 SqlConversationMetadata.id == conversation_id,
             )
             if self._meta_supports_for_update:
                 q = q.with_for_update()
             meta = session.scalars(q).first()
-            current: dict[str, Any] = (
-                dict(json.loads(meta.session_usage)) if meta and meta.session_usage else {}
+            if meta is None:
+                return None
+            existing: dict[str, Any] = (
+                dict(json.loads(meta.session_usage)) if meta.session_usage else {}
             )
-            apply_session_usage_delta(current, delta)
+            updated, extra = updater(existing)
             session.execute(
                 update(SqlConversationMetadata)
                 .where(
-                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.workspace_id == ws_id,
                     SqlConversationMetadata.id == conversation_id,
                 )
-                .values(session_usage=json.dumps(current))
+                .values(session_usage=json.dumps(updated))
             )
-            return current
+            return updated, meta.project_id, extra
 
         return run_write_transaction(
             self._session_immediate,
-            "increment_session_usage",
+            "update_session_usage_atomic",
             write,
         )
 

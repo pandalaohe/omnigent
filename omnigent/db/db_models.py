@@ -2260,6 +2260,76 @@ class SqlUsageHourAgent(OmnigentBase):
     )
 
 
+def _usage_key(length: int) -> String:
+    return String(length).with_variant(
+        MySQLVarchar(length, charset="utf8mb4", collation="utf8mb4_0900_bin"), "mysql"
+    )
+
+
+class SqlUsageProjectDay(OmnigentBase):
+    """Per-project, per-UTC-day, per-model LLM usage rollup.
+
+    Updated O(1) at the turn and native usage write seams; ``project_id`` is
+    frozen at write time (empty string for unfiled sessions).
+    """
+
+    __tablename__ = "usage_project_days"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        server_default="0",
+        default=current_workspace_id,
+    )
+    owner_id: Mapped[str] = mapped_column(_usage_key(128), primary_key=True)
+    project_id: Mapped[str] = mapped_column(_usage_key(64), primary_key=True)
+    day_utc: Mapped[str] = mapped_column(_usage_key(10), primary_key=True)
+    model: Mapped[str] = mapped_column(_usage_key(128), primary_key=True)
+    input_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    cached_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    cache_write_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    output_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    total_tokens: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    cost_usd: Mapped[float] = mapped_column(Double, nullable=False)
+    sessions: Mapped[int] = mapped_column(Integer, nullable=False)
+    project_sessions: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        Index(
+            "ix_usage_project_days_owner_day",
+            "workspace_id",
+            "owner_id",
+            "day_utc",
+            "project_id",
+            "model",
+        ),
+    )
+
+
+class SqlUsageProjectDaySession(OmnigentBase):
+    """Distinct-session deduplication set for model and project-day counts."""
+
+    __tablename__ = "usage_project_day_sessions"
+
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger,
+        primary_key=True,
+        nullable=False,
+        server_default="0",
+        default=current_workspace_id,
+    )
+    owner_id: Mapped[str] = mapped_column(_usage_key(128), primary_key=True)
+    project_id: Mapped[str] = mapped_column(_usage_key(64), primary_key=True)
+    day_utc: Mapped[str] = mapped_column(_usage_key(10), primary_key=True)
+    bucket_kind: Mapped[str] = mapped_column(_usage_key(16), primary_key=True)
+    model: Mapped[str] = mapped_column(_usage_key(128), primary_key=True)
+    session_id: Mapped[str] = mapped_column(_usage_key(64), primary_key=True)
+
+
 class SqlUsageAccountRelation(OmnigentBase):
     """
     SQLAlchemy model for the ``usage_account_relations`` table.

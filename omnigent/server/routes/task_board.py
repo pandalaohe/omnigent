@@ -25,6 +25,21 @@ from omnigent.server.task_board.models import (
     utc_timestamp,
 )
 from omnigent.stores.task_board_store import HistoryQuery, ItemQuery, TaskBoardStore
+from omnigent.stores.usage_project_rollup_store import UsageProjectRollupStore
+
+
+def _query_day(value: str | None, path: str) -> str | None:
+    if value is None:
+        return None
+    if len(value) != 10 or not value.isascii():
+        raise ReportError("bad_value", path, "Invalid date; expected YYYY-MM-DD")
+    try:
+        parsed = datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=UTC)
+    except ValueError:
+        raise ReportError("bad_value", path, "Invalid date; expected YYYY-MM-DD") from None
+    if parsed.date().isoformat() != value:
+        raise ReportError("bad_value", path, "Invalid date; expected YYYY-MM-DD")
+    return value
 
 
 def _query_time(value: str | None, path: str) -> str | None:
@@ -85,6 +100,7 @@ def create_task_board_router(
     *,
     auth_provider: AuthProvider | None,
     native_attention: bool = True,
+    project_usage_store: UsageProjectRollupStore | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/me/tasks", route_class=_TaskBoardRoute)
 
@@ -335,6 +351,35 @@ def create_task_board_router(
         owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
         sources = await asyncio.to_thread(store.list_sources, owner, source=source)
         return JSONResponse({"sources": sources}, headers={"Cache-Control": "no-store"})
+
+    if project_usage_store is not None:
+
+        @router.get("/project-usage")
+        async def read_project_usage(
+            request: Request,
+            project: str | None = Query(default=None, max_length=64),
+            from_: str | None = Query(default=None, alias="from"),
+            to: str | None = None,
+            limit: int = Query(default=1000, ge=1, le=5000),
+        ) -> JSONResponse:
+            owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+            from_day = _query_day(from_, "from")
+            to_day = _query_day(to, "to")
+            summaries, truncated = await asyncio.to_thread(
+                project_usage_store.summarize_by_project,
+                owner,
+                project_id=project,
+                from_day=from_day,
+                to_day=to_day,
+                limit=limit,
+            )
+            return JSONResponse(
+                {
+                    "projects": [asdict(summary) for summary in summaries],
+                    "truncated": truncated,
+                },
+                headers={"Cache-Control": "no-store"},
+            )
 
     if native_attention:
         from omnigent.server.routes.task_attention import add_task_attention_routes

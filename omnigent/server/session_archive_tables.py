@@ -236,6 +236,8 @@ SESSION_TABLES: dict[str, TableRule] = {
     "user_daily_cost": TableRule(selectors=(), disposition="stays", base="omnigent"),
     "usage_hours": TableRule(selectors=(), disposition="stays", base="omnigent"),
     "usage_hour_agents": TableRule(selectors=(), disposition="stays", base="omnigent"),
+    "usage_project_days": TableRule(selectors=(), disposition="stays", base="omnigent"),
+    "usage_project_day_sessions": TableRule(selectors=(), disposition="stays", base="omnigent"),
     "usage_account_relations": TableRule(selectors=(), disposition="stays", base="omnigent"),
     "usage_feeds": TableRule(selectors=(), disposition="stays", base="omnigent"),
     "usage_units": TableRule(selectors=(), disposition="stays", base="omnigent"),
