@@ -78,6 +78,7 @@ RECEIPT_EVENT_KIND = "reminder_rcpt"
 RECEIPT_MISSED_EVENT_KIND = "receipt_missed"
 DIGEST_ITEMS_EVENT_KIND = "digest_items"
 UNCONFIRMED_INDEX_REF = "__attention_unconfirmed__"
+RECEIPT_BY_DELIVERY_REF = "__attention_receipt_by_delivery__"
 DIGEST_BATCH_REF_PREFIX = "digest_batch:"
 _META_KEY = "_meta"
 
@@ -831,9 +832,7 @@ class ReminderStore:
             eff_target = row.target if target is _UNSET else target
             eff_action = cur_action if action is _UNSET else action
             if channel is _UNSET:
-                if (not cur_channel_explicit and target is not _UNSET) or (
-                    eff_target == "user" and cur_channel == "session_queue"
-                ):
+                if not cur_channel_explicit and target is not _UNSET:
                     eff_channel = default_channel_for_target(eff_target)
                     eff_channel_explicit = False
                 else:
@@ -1469,6 +1468,7 @@ class ReminderStore:
                     SqlAttentionReminder.workspace_id == workspace_id,
                     SqlAttentionReminder.id.in_(rem_ids),
                 )
+                .order_by(SqlAttentionReminder.id)
                 .with_for_update()
             )
         }
@@ -1533,6 +1533,7 @@ class ReminderStore:
                         SqlAttentionReminder.workspace_id == timeouts[0].workspace_id,
                         SqlAttentionReminder.id.in_(rem_ids),
                     )
+                    .order_by(SqlAttentionReminder.id)
                     .with_for_update()
                 )
             }
@@ -1593,23 +1594,45 @@ class ReminderStore:
                         payload=payload,
                     )
                 )
+            missed_summary = {
+                "event_id": event_id,
+                "reminder_id": deliv.reminder_id,
+                "delivery_id": source_delivery_id,
+                "ref": deliv.ref,
+                "status": "unconfirmed",
+                "time": now,
+                "deadline_at": deliv.due_at,
+                "target": deliv.target,
+                "text": deliv.text,
+            }
+            by_deliv_miss_key = (
+                deliv.workspace_id,
+                deliv.owner_id,
+                RECEIPT_BY_DELIVERY_REF,
+                source_delivery_id[:128],
+            )
+            if session.get(SqlTaskBoardAttentionEvent, by_deliv_miss_key) is None:
+                session.add(
+                    SqlTaskBoardAttentionEvent(
+                        workspace_id=deliv.workspace_id,
+                        owner_id=deliv.owner_id,
+                        ref=RECEIPT_BY_DELIVERY_REF,
+                        event_id=source_delivery_id[:128],
+                        time=now,
+                        actor="system",
+                        kind=RECEIPT_MISSED_EVENT_KIND,
+                        payload=missed_summary,
+                    )
+                )
             if deliv.reminder_id and deliv.reminder_id in rem_rows:
                 rem_row = rem_rows[deliv.reminder_id]
                 cur = _to_reminder(rem_row)
-                if cur.last_receipt is None or float(cur.last_receipt.get("time", 0.0)) < now:
+                if cur.last_delivery_id in (None, source_delivery_id) and (
+                    cur.last_receipt is None or float(cur.last_receipt.get("time", 0.0)) < now
+                ):
                     self._update_reminder_meta_in_session(
                         rem_row,
-                        last_receipt={
-                            "event_id": event_id,
-                            "reminder_id": deliv.reminder_id,
-                            "delivery_id": source_delivery_id,
-                            "ref": deliv.ref,
-                            "status": "unconfirmed",
-                            "time": now,
-                            "deadline_at": deliv.due_at,
-                            "target": deliv.target,
-                            "text": deliv.text,
-                        },
+                        last_receipt=missed_summary,
                         now=now,
                     )
         session.flush()
@@ -1646,14 +1669,31 @@ class ReminderStore:
                 if isinstance(item_id, str) and item_id
             ]
             if folded_ids:
-                folded_rows = session.scalars(
-                    select(SqlAttentionDelivery).where(
-                        SqlAttentionDelivery.workspace_id == deliv.workspace_id,
-                        SqlAttentionDelivery.owner_id == deliv.owner_id,
-                        SqlAttentionDelivery.id.in_(folded_ids),
+                folded_rows = list(
+                    session.scalars(
+                        select(SqlAttentionDelivery)
+                        .where(
+                            SqlAttentionDelivery.workspace_id == deliv.workspace_id,
+                            SqlAttentionDelivery.owner_id == deliv.owner_id,
+                            SqlAttentionDelivery.id.in_(folded_ids),
+                            SqlAttentionDelivery.state == "leased",
+                            SqlAttentionDelivery.lease_owner == "digest_batch",
+                            SqlAttentionDelivery.batch_id == deliv.id,
+                        )
+                        .order_by(SqlAttentionDelivery.id)
+                        .with_for_update()
                     )
                 )
-                expanded.extend(_to_delivery(row) for row in folded_rows)
+                for child in folded_rows:
+                    child.state = "delivered"
+                    child.delivered_at = now
+                    child.lease_owner = None
+                    child.lease_token = None
+                    child.lease_until = None
+                    child.updated_at = now
+                if folded_rows:
+                    session.flush()
+                    expanded.extend(_to_delivery(row) for row in folded_rows)
             session.delete(marker)
         self.schedule_receipt_timeout_in_session(session, expanded, now=now)
         self.record_receipt_missed_in_session(session, expanded, now=now)
@@ -1664,6 +1704,8 @@ class ReminderStore:
         """Read bounded active unconfirmed reminder escalations via PK prefix."""
         workspace_id = current_workspace_id()
         with self._reads("attention_unconfirmed_list") as session:
+            # Order by PK suffix (event_id) so the planner seeks the PK prefix
+            # (workspace_id, owner_id, UNCONFIRMED_INDEX_REF) instead of walking the time index.
             rows = session.scalars(
                 select(SqlTaskBoardAttentionEvent)
                 .where(
@@ -1671,10 +1713,7 @@ class ReminderStore:
                     SqlTaskBoardAttentionEvent.owner_id == owner,
                     SqlTaskBoardAttentionEvent.ref == UNCONFIRMED_INDEX_REF,
                 )
-                .order_by(
-                    SqlTaskBoardAttentionEvent.time.desc(),
-                    SqlTaskBoardAttentionEvent.event_id,
-                )
+                .order_by(SqlTaskBoardAttentionEvent.event_id.desc())
                 .limit(limit)
             )
             result: builtins.list[dict[str, Any]] = []
@@ -1693,6 +1732,7 @@ class ReminderStore:
                         "text": payload.get("text"),
                     }
                 )
+            result.sort(key=lambda item: (-float(item["time"]), str(item["delivery_id"])))
             return result
 
     def record_receipt(
@@ -1753,10 +1793,18 @@ class ReminderStore:
 
         workspace_id = current_workspace_id()
 
+        class _RetryShorthand(Exception):
+            def __init__(self, next_deliv_id: str) -> None:
+                super().__init__(next_deliv_id)
+                self.next_deliv_id = next_deliv_id
+
+        forced_deliv_id: str | None = delivery_id
+
         def write(session: Session) -> dict[str, Any]:
-            # Resolve reminder_id shorthand to its single latest delivered occurrence first,
-            # keeping delivery -> reminder lock order consistent with hub finalization.
-            target_deliv_id = delivery_id
+            # Resolve reminder_id shorthand to its latest delivered occurrence first, then lock
+            # SqlAttentionDelivery (target + timeout, ascending id) BEFORE SqlAttentionReminder
+            # to match hub finalization's lock order and prevent AB-BA deadlocks on PostgreSQL.
+            target_deliv_id = forced_deliv_id
             if target_deliv_id is None:
                 assert reminder_id is not None
                 peek_rem = session.scalar(
@@ -1770,6 +1818,22 @@ class ReminderStore:
                     raise ReportError("not_found", "reminder_id", "Reminder not found", status=404)
                 resolved_last = _to_reminder(peek_rem).last_delivery_id
                 if not resolved_last:
+                    resolved_last = session.scalar(
+                        select(SqlAttentionDelivery.id)
+                        .where(
+                            SqlAttentionDelivery.workspace_id == workspace_id,
+                            SqlAttentionDelivery.owner_id == owner,
+                            SqlAttentionDelivery.reminder_id == reminder_id,
+                            SqlAttentionDelivery.state == "delivered",
+                            SqlAttentionDelivery.kind.in_(("reminder", "condition")),
+                        )
+                        .order_by(
+                            SqlAttentionDelivery.delivered_at.desc(),
+                            SqlAttentionDelivery.id.desc(),
+                        )
+                        .limit(1)
+                    )
+                if not resolved_last:
                     raise ReportError(
                         "invalid_state",
                         "reminder_id",
@@ -1778,14 +1842,25 @@ class ReminderStore:
                     )
                 target_deliv_id = resolved_last
 
-            deliv_row = session.scalar(
-                select(SqlAttentionDelivery)
-                .where(
-                    SqlAttentionDelivery.workspace_id == workspace_id,
-                    SqlAttentionDelivery.owner_id == owner,
-                    SqlAttentionDelivery.id == target_deliv_id,
+            timeout_dedupe = f"receipt_timeout:{target_deliv_id}"
+            locked_deliveries = list(
+                session.scalars(
+                    select(SqlAttentionDelivery)
+                    .where(
+                        SqlAttentionDelivery.workspace_id == workspace_id,
+                        SqlAttentionDelivery.owner_id == owner,
+                        or_(
+                            SqlAttentionDelivery.id == target_deliv_id,
+                            SqlAttentionDelivery.dedupe_key == timeout_dedupe,
+                        ),
+                    )
+                    .order_by(SqlAttentionDelivery.id)
+                    .with_for_update()
                 )
-                .with_for_update()
+            )
+            deliv_row = next((row for row in locked_deliveries if row.id == target_deliv_id), None)
+            timeout_row = next(
+                (row for row in locked_deliveries if row.dedupe_key == timeout_dedupe), None
             )
             if deliv_row is None:
                 raise ReportError("not_found", "delivery_id", "Delivery not found", status=404)
@@ -1823,6 +1898,13 @@ class ReminderStore:
                     raise ReportError("not_found", "reminder_id", "Reminder not found", status=404)
 
             rem = _to_reminder(rem_row) if rem_row is not None else None
+            if (
+                delivery_id is None
+                and rem is not None
+                and rem.last_delivery_id
+                and rem.last_delivery_id != deliv_row.id
+            ):
+                raise _RetryShorthand(rem.last_delivery_id)
             eff_deliv_id = deliv_row.id
             task_ref = deliv_row.ref or (rem.ref if rem is not None else None)
             ref_key = (
@@ -1869,23 +1951,35 @@ class ReminderStore:
                 )
             )
 
-            # Cancel only this occurrence's pending confirmation deadline via unique dedupe key.
-            session.execute(
-                update(SqlAttentionDelivery)
-                .where(
-                    SqlAttentionDelivery.workspace_id == workspace_id,
-                    SqlAttentionDelivery.owner_id == owner,
-                    SqlAttentionDelivery.dedupe_key == f"receipt_timeout:{eff_deliv_id}",
-                    SqlAttentionDelivery.state.in_(("pending", "leased")),
+            # Cancel only this occurrence's already-locked confirmation deadline (same lock order).
+            if timeout_row is not None and timeout_row.state in ("pending", "leased"):
+                timeout_row.state = "cancelled"
+                timeout_row.lease_owner = None
+                timeout_row.lease_token = None
+                timeout_row.lease_until = None
+                timeout_row.updated_at = ts
+
+            # Upsert latest receipt per delivery_id for O(1) schedule history PK lookup.
+            by_deliv_key = (workspace_id, owner, RECEIPT_BY_DELIVERY_REF, eff_deliv_id[:128])
+            by_deliv_row = session.get(SqlTaskBoardAttentionEvent, by_deliv_key)
+            if by_deliv_row is None:
+                session.add(
+                    SqlTaskBoardAttentionEvent(
+                        workspace_id=workspace_id,
+                        owner_id=owner,
+                        ref=RECEIPT_BY_DELIVERY_REF,
+                        event_id=eff_deliv_id[:128],
+                        time=ts,
+                        actor=actor,
+                        kind=RECEIPT_EVENT_KIND,
+                        payload=receipt_summary,
+                    )
                 )
-                .values(
-                    state="cancelled",
-                    lease_owner=None,
-                    lease_token=None,
-                    lease_until=None,
-                    updated_at=ts,
-                )
-            )
+            else:
+                by_deliv_row.time = ts
+                by_deliv_row.actor = actor
+                by_deliv_row.kind = RECEIPT_EVENT_KIND
+                by_deliv_row.payload = receipt_summary
 
             # Clear this occurrence from the active unconfirmed index by primary key.
             idx_row = session.get(
@@ -1895,10 +1989,13 @@ class ReminderStore:
             if idx_row is not None:
                 session.delete(idx_row)
 
-            if rem_row is not None:
+            # Delivery finalization owns last_delivery_id; only refresh last_receipt when
+            # acknowledging the reminder's latest occurrence (or a legacy row without pointer).
+            if rem_row is not None and (
+                rem is None or rem.last_delivery_id in (None, eff_deliv_id)
+            ):
                 self._update_reminder_meta_in_session(
                     rem_row,
-                    last_delivery_id=eff_deliv_id,
                     last_receipt=receipt_summary,
                     now=ts,
                 )
@@ -2010,7 +2107,38 @@ class ReminderStore:
                 "snooze_delivery_id": snooze_delivery_id,
             }
 
+        for _attempt in range(2):
+            try:
+                return run_write_transaction(self._writes, "attention_reminder_receipt", write)
+            except _RetryShorthand as retry:
+                forced_deliv_id = retry.next_deliv_id
         return run_write_transaction(self._writes, "attention_reminder_receipt", write)
+
+    def list_receipts_for_deliveries(
+        self, owner: str, delivery_ids: Sequence[str]
+    ) -> dict[str, dict[str, Any]]:
+        """Batch-load latest receipts for specific delivery IDs via primary-key lookup."""
+        unique_ids = sorted({did[:128] for did in delivery_ids if did})
+        if not unique_ids:
+            return {}
+        workspace_id = current_workspace_id()
+        result: dict[str, dict[str, Any]] = {}
+        with self._reads("attention_receipt_by_delivery") as session:
+            for idx in range(0, len(unique_ids), 200):
+                chunk = unique_ids[idx : idx + 200]
+                rows = session.scalars(
+                    select(SqlTaskBoardAttentionEvent).where(
+                        SqlTaskBoardAttentionEvent.workspace_id == workspace_id,
+                        SqlTaskBoardAttentionEvent.owner_id == owner,
+                        SqlTaskBoardAttentionEvent.ref == RECEIPT_BY_DELIVERY_REF,
+                        SqlTaskBoardAttentionEvent.event_id.in_(chunk),
+                    )
+                )
+                for row in rows:
+                    payload = dict(row.payload or {})
+                    did = str(payload.get("delivery_id") or row.event_id)
+                    result[did] = payload
+        return result
 
     def list_receipts_for_refs(
         self, owner: str, refs: Sequence[str]
@@ -2099,10 +2227,14 @@ def build_unified_schedule(
     target: str | None = None,
     receipt_events: Mapping[str, Sequence[tuple[str, str, float, str, dict[str, Any]]]]
     | None = None,
+    receipt_by_delivery: Mapping[str, Mapping[str, Any]] | None = None,
     unconfirmed_deliveries: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build the unified schedule across reminders, deliveries, scheduled tasks, and check-ins."""
     receipt_by_rem, receipt_by_deliv, ev_unconfirmed = _summarize_receipt_events(receipt_events)
+    if receipt_by_delivery:
+        for did, rcpt in receipt_by_delivery.items():
+            receipt_by_deliv[did] = dict(rcpt)
     unconfirmed = (
         [dict(item) for item in unconfirmed_deliveries]
         if unconfirmed_deliveries is not None

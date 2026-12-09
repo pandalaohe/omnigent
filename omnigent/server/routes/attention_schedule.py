@@ -195,17 +195,11 @@ def add_attention_schedule_routes(
             has_more_history = include_history and len(deliv_rows) > page_limit
             if has_more_history:
                 deliv_rows = deliv_rows[:page_limit]
-            receipt_refs: list[str] = []
-            for deliv in deliv_rows:
-                if deliv.state != "delivered":
-                    continue
-                if deliv.ref:
-                    receipt_refs.append(deliv.ref)
-                if deliv.reminder_id:
-                    receipt_refs.append(f"reminder:{deliv.reminder_id}")
-                receipt_refs.append(f"delivery:{deliv.id}")
-            receipt_events = (
-                reminders.list_receipts_for_refs(owner, receipt_refs) if receipt_refs else {}
+            delivered_ids = [deliv.id for deliv in deliv_rows if deliv.state == "delivered"]
+            receipt_by_delivery = (
+                reminders.list_receipts_for_deliveries(owner, delivered_ids)
+                if delivered_ids
+                else {}
             )
             unconfirmed = reminders.list_unconfirmed_deliveries(owner)
             if resolved_target is not None and resolved_target != "user":
@@ -217,7 +211,7 @@ def add_attention_schedule_routes(
                 scheduled_tasks=scheduled_tasks,
                 conversation=conv,
                 target=resolved_target,
-                receipt_events=receipt_events,
+                receipt_by_delivery=receipt_by_delivery,
                 unconfirmed_deliveries=unconfirmed,
             )
             payload["window_minutes"] = settings.window_minutes

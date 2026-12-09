@@ -298,7 +298,11 @@ function TaskAttentionBlocksBody({
   const taskReminders = (scheduleQuery.data?.reminders ?? []).filter((rem) => rem.ref === ref);
   const latestDeliveryByReminder = new Map<string, string>();
   for (const deliv of scheduleQuery.data?.deliveries ?? []) {
-    if (deliv.reminder_id && deliv.kind !== "receipt" && deliv.kind !== "receipt_timeout") {
+    if (
+      deliv.state === "delivered" &&
+      deliv.reminder_id &&
+      (deliv.kind === "reminder" || deliv.kind === "condition")
+    ) {
       latestDeliveryByReminder.set(deliv.reminder_id, deliv.id);
     }
   }

@@ -474,24 +474,27 @@ class AttentionHub:
         workspace_id = current_workspace_id()
         ts = time.time() if now is None else float(now)
         with self._reads("attention_delivery_list_digest") as session:
-            rows = session.scalars(
-                select(SqlAttentionDelivery)
-                .where(
-                    SqlAttentionDelivery.workspace_id == workspace_id,
-                    SqlAttentionDelivery.owner_id == owner,
-                    SqlAttentionDelivery.target == target,
-                    SqlAttentionDelivery.mode == "digest",
-                    SqlAttentionDelivery.state == "pending",
-                    SqlAttentionDelivery.due_at <= ts,
+            # Align WHERE + ORDER BY with ix_attention_deliveries_caps
+            # (workspace_id, target, mode, state, window_at) so future/wake rows are never scanned.
+            rows = list(
+                session.scalars(
+                    select(SqlAttentionDelivery)
+                    .where(
+                        SqlAttentionDelivery.workspace_id == workspace_id,
+                        SqlAttentionDelivery.target == target,
+                        SqlAttentionDelivery.mode == "digest",
+                        SqlAttentionDelivery.state == "pending",
+                        SqlAttentionDelivery.window_at <= ts,
+                        SqlAttentionDelivery.owner_id == owner,
+                        SqlAttentionDelivery.due_at <= ts,
+                    )
+                    .order_by(SqlAttentionDelivery.window_at)
+                    .limit(limit)
                 )
-                .order_by(
-                    SqlAttentionDelivery.due_at,
-                    SqlAttentionDelivery.created_at,
-                    SqlAttentionDelivery.id,
-                )
-                .limit(limit)
             )
-            return [_to_delivery(row) for row in rows]
+            deliveries = [_to_delivery(row) for row in rows]
+            deliveries.sort(key=lambda d: (d.due_at, d.created_at, d.id))
+            return deliveries
 
     def mark_digest_deliveries_delivered_in_session(
         self,
@@ -516,6 +519,7 @@ class AttentionHub:
                     SqlAttentionDelivery.mode == "digest",
                     SqlAttentionDelivery.state == "pending",
                 )
+                .order_by(SqlAttentionDelivery.id)
                 .with_for_update()
             )
         )
@@ -528,6 +532,97 @@ class AttentionHub:
             row.updated_at = now
         session.flush()
         return [_to_delivery(row) for row in locked]
+
+    def reserve_digest_deliveries_in_session(
+        self,
+        session: Session,
+        owner: str,
+        delivery_ids: Sequence[str],
+        *,
+        batch_id: str,
+        now: float,
+    ) -> list[Delivery]:
+        """Reserve pending digest-mode children until the parent session-digest wake accepts."""
+        if not delivery_ids:
+            return []
+        workspace_id = current_workspace_id()
+        locked = list(
+            session.scalars(
+                select(SqlAttentionDelivery)
+                .where(
+                    SqlAttentionDelivery.workspace_id == workspace_id,
+                    SqlAttentionDelivery.owner_id == owner,
+                    SqlAttentionDelivery.id.in_(list(delivery_ids)),
+                    SqlAttentionDelivery.mode == "digest",
+                    SqlAttentionDelivery.state == "pending",
+                )
+                .order_by(SqlAttentionDelivery.id)
+                .with_for_update()
+            )
+        )
+        if not locked:
+            return []
+        for row in locked:
+            row.state = "leased"
+            row.batch_id = batch_id
+            row.lease_owner = "digest_batch"
+            row.lease_token = batch_id
+            row.lease_until = None
+            row.updated_at = now
+        session.flush()
+        return [_to_delivery(row) for row in locked]
+
+    @staticmethod
+    def _release_digest_batches_in_session(
+        session: Session,
+        digest_rows: Sequence[SqlAttentionDelivery],
+        *,
+        now: float,
+    ) -> int:
+        """Release reserved digest children back to pending when parent digest wakes terminate."""
+        released = 0
+        for parent in digest_rows:
+            if parent.kind != "digest":
+                continue
+            marker = session.get(
+                SqlTaskBoardAttentionEvent,
+                (parent.workspace_id, parent.owner_id, f"digest_batch:{parent.id}", "items"),
+            )
+            if marker is None:
+                continue
+            folded_ids = [
+                str(item_id)
+                for item_id in (marker.payload or {}).get("delivery_ids", [])
+                if isinstance(item_id, str) and item_id
+            ]
+            if folded_ids:
+                res = cast(
+                    CursorResult[Any],
+                    session.execute(
+                        update(SqlAttentionDelivery)
+                        .where(
+                            SqlAttentionDelivery.workspace_id == parent.workspace_id,
+                            SqlAttentionDelivery.owner_id == parent.owner_id,
+                            SqlAttentionDelivery.id.in_(folded_ids),
+                            SqlAttentionDelivery.state == "leased",
+                            SqlAttentionDelivery.lease_owner == "digest_batch",
+                            SqlAttentionDelivery.batch_id == parent.id,
+                        )
+                        .values(
+                            state="pending",
+                            batch_id=None,
+                            lease_owner=None,
+                            lease_token=None,
+                            lease_until=None,
+                            updated_at=now,
+                        )
+                    ),
+                )
+                released += int(res.rowcount or 0)
+            session.delete(marker)
+        if released:
+            session.flush()
+        return released
 
     def ensure_durable_event(
         self,
@@ -845,6 +940,33 @@ class AttentionHub:
     ) -> list[Delivery]:
         workspace_id = current_workspace_id()
         with self._reads("attention_delivery_list") as session:
+            # Stream per state along ix_attention_deliveries_claim (workspace_id, state, window_at)
+            # or ix_attention_deliveries_caps (workspace_id, target, mode, state, window_at) to
+            # avoid sorting the entire backlog into a temp B-tree when listing upcoming rows.
+            if (
+                not newest_first
+                and states is not None
+                and (
+                    (target is None and mode is None) or (target is not None and mode is not None)
+                )
+            ):
+                per_state_limit = offset + limit
+                merged: list[Delivery] = []
+                for state_val in sorted(states):
+                    stmt = select(SqlAttentionDelivery).where(
+                        SqlAttentionDelivery.workspace_id == workspace_id,
+                        SqlAttentionDelivery.state == state_val,
+                        SqlAttentionDelivery.owner_id == owner,
+                    )
+                    if target is not None:
+                        stmt = stmt.where(SqlAttentionDelivery.target == target)
+                    if mode is not None:
+                        stmt = stmt.where(SqlAttentionDelivery.mode == mode)
+                    stmt = stmt.order_by(SqlAttentionDelivery.window_at).limit(per_state_limit)
+                    merged.extend(_to_delivery(row) for row in session.scalars(stmt))
+                merged.sort(key=lambda d: (d.window_at, d.created_at, d.id))
+                return merged[offset : offset + limit]
+
             stmt = select(SqlAttentionDelivery).where(
                 SqlAttentionDelivery.workspace_id == workspace_id,
                 SqlAttentionDelivery.owner_id == owner,
@@ -1398,26 +1520,30 @@ class AttentionHub:
             )
 
         def write(session: Session) -> int:
-            result = cast(
-                CursorResult[Any],
-                session.execute(
-                    update(SqlAttentionDelivery)
+            locked = list(
+                session.scalars(
+                    select(SqlAttentionDelivery)
                     .where(
                         SqlAttentionDelivery.workspace_id == workspace_id,
                         SqlAttentionDelivery.id.in_(list(ids)),
                         SqlAttentionDelivery.state == "leased",
                         SqlAttentionDelivery.lease_token == token,
                     )
-                    .values(
-                        state="failed",
-                        lease_owner=None,
-                        lease_token=None,
-                        lease_until=None,
-                        updated_at=ts,
-                    )
-                ),
+                    .order_by(SqlAttentionDelivery.id)
+                    .with_for_update()
+                )
             )
-            changed = int(result.rowcount or 0)
+            if not locked:
+                return 0
+            for row in locked:
+                row.state = "failed"
+                row.lease_owner = None
+                row.lease_token = None
+                row.lease_until = None
+                row.updated_at = ts
+            session.flush()
+            self._release_digest_batches_in_session(session, locked, now=ts)
+            changed = len(locked)
             if changed > 0 and same_engine is not None:
                 assert inbox_owner_id is not None
                 assert inbox_title is not None
@@ -1532,17 +1658,16 @@ class AttentionHub:
                         SqlAttentionDelivery.state == "leased",
                         SqlAttentionDelivery.lease_token == token,
                     )
-                    .order_by(
-                        SqlAttentionDelivery.due_at,
-                        SqlAttentionDelivery.created_at,
-                        SqlAttentionDelivery.id,
-                    )
+                    .order_by(SqlAttentionDelivery.id)
                     .with_for_update()
                 )
             )
             if not locked:
                 return 0
-            deliveries = [_to_delivery(row) for row in locked]
+            deliveries = sorted(
+                (_to_delivery(row) for row in locked),
+                key=lambda d: (d.due_at, d.created_at, d.id),
+            )
             locked_ids = [row.id for row in locked]
             title, body_md = _format_user_inbox_chunk(deliveries)
             result = cast(
@@ -1643,6 +1768,7 @@ class AttentionHub:
                             SqlAttentionDelivery.state == "leased",
                             SqlAttentionDelivery.lease_token == token,
                         )
+                        .order_by(SqlAttentionDelivery.id)
                         .with_for_update()
                     )
                 )
@@ -1669,6 +1795,7 @@ class AttentionHub:
                         SqlAttentionDelivery.state == "leased",
                         SqlAttentionDelivery.lease_token == token,
                     )
+                    .order_by(SqlAttentionDelivery.id)
                     .with_for_update()
                 )
             )
@@ -1760,7 +1887,10 @@ class AttentionHub:
                         .values(**values)
                     ),
                 )
-                updated += int(res.rowcount or 0)
+                row_changed = int(res.rowcount or 0)
+                updated += row_changed
+                if row_changed > 0 and next_attempts >= MAX_DELIVERY_ATTEMPTS:
+                    self._release_digest_batches_in_session(session, [row], now=ts)
             return updated
 
         return run_write_transaction(self._writes, "attention_delivery_finalize", write)
@@ -1779,6 +1909,22 @@ class AttentionHub:
                     SqlAttentionDelivery.lease_until.is_not(None),
                     SqlAttentionDelivery.lease_until <= ts,
                 ),
+            )
+            expirable_digest_stmt = select(SqlAttentionDelivery).where(
+                expirable_state,
+                SqlAttentionDelivery.kind == "digest",
+                SqlAttentionDelivery.mode == "wake",
+                SqlAttentionDelivery.urgency != "decision",
+                SqlAttentionDelivery.due_at <= cutoff,
+            )
+            if not all_workspaces:
+                expirable_digest_stmt = expirable_digest_stmt.where(
+                    SqlAttentionDelivery.workspace_id == current_workspace_id()
+                )
+            expirable_digests = list(
+                session.scalars(
+                    expirable_digest_stmt.order_by(SqlAttentionDelivery.id).with_for_update()
+                )
             )
             stmt = (
                 update(SqlAttentionDelivery)
@@ -1811,6 +1957,8 @@ class AttentionHub:
             if not all_workspaces:
                 stmt = stmt.where(SqlAttentionDelivery.workspace_id == current_workspace_id())
             result = cast(CursorResult[Any], session.execute(stmt))
+            if expirable_digests:
+                self._release_digest_batches_in_session(session, expirable_digests, now=ts)
             superseded_stmt = (
                 update(SqlAttentionDelivery)
                 .where(

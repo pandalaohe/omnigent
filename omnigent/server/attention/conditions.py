@@ -407,7 +407,7 @@ async def evaluate_tick_conditions(
     inbox_item_store: InboxItemStore | None,
     user_preferences_store: Any | None,
     owned_hosts: Callable[[Sequence[str]], Awaitable[Collection[str]]],
-    target_host_key: Callable[[int, str], str],
+    target_host_key: Callable[..., str],
     now: float,
     all_workspaces: bool = True,
     session_idle_cursor: str | None = None,
@@ -436,7 +436,15 @@ async def evaluate_tick_conditions(
         assert last.next_due_at is not None
         after = (last.next_due_at, last.id)
         key_by_id = await asyncio.to_thread(
-            lambda batch: {rem.id: target_host_key(rem.workspace_id, rem.target) for rem in batch},
+            lambda batch: {
+                rem.id: target_host_key(
+                    rem.workspace_id,
+                    rem.target,
+                    owner_id=rem.owner_id,
+                    channel=rem.channel,
+                )
+                for rem in batch
+            },
             due,
         )
         owned = set(await owned_hosts(sorted(set(key_by_id.values()))))
@@ -510,7 +518,15 @@ async def evaluate_tick_conditions(
             break
         after_id = idle_rems[-1].id
         key_by_id = await asyncio.to_thread(
-            lambda batch: {rem.id: target_host_key(rem.workspace_id, rem.target) for rem in batch},
+            lambda batch: {
+                rem.id: target_host_key(
+                    rem.workspace_id,
+                    rem.target,
+                    owner_id=rem.owner_id,
+                    channel=rem.channel,
+                )
+                for rem in batch
+            },
             idle_rems,
         )
         owned = set(await owned_hosts(sorted(set(key_by_id.values()))))

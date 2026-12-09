@@ -1020,18 +1020,30 @@ def render_digest(
             rem_header = "\n\n### Reminders"
             base_body = body_md
             fitted_lines: list[str] = []
+            included_items: list[Any] = []
             for d in digest_reminders:
-                line = f"- `{d.ref}`: {d.text}" if d.ref else f"- {d.text}"
-                candidate = base_body + rem_header + "\n" + "\n".join([*fitted_lines, line])
-                if len(candidate.encode("utf-8")) > MAX_DIGEST_INBOX_BODY_BYTES:
+                raw_line = f"- `{d.ref}`: {d.text}" if d.ref else f"- {d.text}"
+                prefix_block = (
+                    base_body
+                    + rem_header
+                    + "\n"
+                    + ("\n".join(fitted_lines) + "\n" if fitted_lines else "")
+                )
+                remaining_bytes = MAX_DIGEST_INBOX_BODY_BYTES - len(prefix_block.encode("utf-8"))
+                if remaining_bytes < 24:
                     break
+                line = raw_line
+                if len(line.encode("utf-8")) > remaining_bytes:
+                    if fitted_lines:
+                        continue
+                    line = _truncate_utf8(raw_line, remaining_bytes)
                 fitted_lines.append(line)
+                included_items.append(d)
                 included_reminder_ids.append(d.id)
             if fitted_lines:
                 body_md = base_body + rem_header + "\n" + "\n".join(fitted_lines)
                 rem_summary = " | Reminders: " + "; ".join(
-                    f"{d.ref}: {d.text}" if d.ref else d.text
-                    for d in digest_reminders[: len(fitted_lines)]
+                    f"{d.ref}: {d.text}" if d.ref else d.text for d in included_items
                 )
                 session_text = _truncate_chars(
                     session_text + rem_summary, MAX_DIGEST_SESSION_TEXT_LEN
@@ -1040,18 +1052,31 @@ def render_digest(
             prefix = " | Reminders: "
             base_text = session_text
             fitted_parts: list[str] = []
+            included_items = []
+            max_single_part = 240
             for d in digest_reminders:
-                part = f"{d.ref}: {d.text}" if d.ref else d.text
-                candidate_text = base_text + prefix + "; ".join([*fitted_parts, part])
-                if len(candidate_text) > MAX_DIGEST_SESSION_TEXT_LEN:
+                raw_part = f"{d.ref}: {d.text}" if d.ref else d.text
+                sep = "; " if fitted_parts else ""
+                used = len(base_text) + len(prefix) + len("; ".join(fitted_parts)) + len(sep)
+                remaining = MAX_DIGEST_SESSION_TEXT_LEN - used
+                if remaining < 16:
                     break
+                part = (
+                    _truncate_chars(raw_part, min(remaining, max_single_part))
+                    if len(raw_part) > max_single_part or len(raw_part) > remaining
+                    else raw_part
+                )
+                if len(part) > remaining:
+                    if fitted_parts:
+                        continue
+                    part = _truncate_chars(raw_part, remaining)
                 fitted_parts.append(part)
+                included_items.append(d)
                 included_reminder_ids.append(d.id)
             if fitted_parts:
                 session_text = base_text + prefix + "; ".join(fitted_parts)
                 rem_lines = [
-                    f"- `{d.ref}`: {d.text}" if d.ref else f"- {d.text}"
-                    for d in digest_reminders[: len(fitted_parts)]
+                    f"- `{d.ref}`: {d.text}" if d.ref else f"- {d.text}" for d in included_items
                 ]
                 body_md = _truncate_utf8(
                     body_md + "\n\n### Reminders\n" + "\n".join(rem_lines),
@@ -1490,14 +1515,14 @@ def _run_one_digest(
             now=now,
         )
         if rendered.digest_reminder_ids:
-            delivered = hub.mark_digest_deliveries_delivered_in_session(
+            reserved = hub.reserve_digest_deliveries_in_session(
                 session,
                 owner,
                 rendered.digest_reminder_ids,
-                batch_id=dedupe_key,
+                batch_id=digest_deliv.id,
                 now=now,
             )
-            if delivered:
+            if reserved:
                 from omnigent.server.attention.reminders import ReminderStore
 
                 rem_store = ReminderStore(hub.storage_location, hub=hub)
@@ -1506,7 +1531,7 @@ def _run_one_digest(
                     workspace_id=digest_deliv.workspace_id,
                     owner=owner,
                     digest_delivery_id=digest_deliv.id,
-                    reminder_delivery_ids=[d.id for d in delivered],
+                    reminder_delivery_ids=[d.id for d in reserved],
                     now=now,
                 )
 

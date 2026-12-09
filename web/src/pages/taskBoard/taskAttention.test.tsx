@@ -1803,4 +1803,104 @@ describe("D4 reminders: who/what/when/how and receipts", () => {
       ),
     ).toBe(true);
   });
+
+  it("hides reminder receipt actions when only pending deliveries exist", async () => {
+    mocks.fetch.mockImplementation(async (url: string) => {
+      if (url.startsWith("/v1/me/attention/settings")) {
+        return Response.json({
+          personal: {
+            timezone: "UTC",
+            auto_watch: { created: true, dispatched: true, replied: true },
+            window_minutes: 30,
+            wake_cap_hour: 2,
+            wake_cap_day: 20,
+            quiet_hours: { enabled: false, start: "22:00", end: "08:00" },
+            digests: [],
+          },
+          project: {
+            coordinator_session_id: null,
+            expected_default_hours: 24,
+            stall_after_minutes: 120,
+            max_nudges: 2,
+            close_gate: "remind",
+            done_unticked_nudge: true,
+          },
+        });
+      }
+      if (url.startsWith("/v1/me/tasks/attention/item")) {
+        return Response.json({
+          ref: "native/n-pend",
+          star: 0,
+          star_actor: null,
+          star_at: null,
+          watch: false,
+          watch_reason: null,
+          expected_by: null,
+          snooze_until: null,
+          snooze_on_activity: false,
+          pinned_note: null,
+          pinned_actor: null,
+          checklist: [],
+          updated_at: null,
+          events: [],
+          effective_expected_by: null,
+        });
+      }
+      if (url.startsWith("/v1/me/schedule")) {
+        return Response.json({
+          reminders: [
+            {
+              id: "rem-pending",
+              target: "user",
+              ref: "native/n-pend",
+              text: "Still queued",
+              when: { at: 1900000000 },
+              action: "review_close",
+              channel: "inbox",
+              condition_kind: null,
+              condition_ref: null,
+              next_due_at: 1900000000,
+              active: true,
+              created_actor: "user:local",
+              created_at: 1800000000,
+            },
+          ],
+          deliveries: [
+            {
+              id: "del-pending",
+              target: "user",
+              kind: "reminder",
+              reminder_id: "rem-pending",
+              ref: "native/n-pend",
+              text: "Still queued",
+              due_at: 1900000000,
+              window_at: 1900000000,
+              urgency: "normal",
+              mode: "wake",
+              state: "pending",
+              attempts: 0,
+              delivered_at: null,
+            },
+          ],
+          items: [],
+          unconfirmed_deliveries: [],
+          excluded_sources: ["flows"],
+          notes: "",
+          window_minutes: 30,
+        });
+      }
+      return Response.json({});
+    });
+    const task: BoardTask = {
+      uid: "n-pend",
+      title: "Pending reminder task",
+      progress: "in-process",
+      "omnigent.ai:source": "native",
+    };
+    renderWithQuery(<TaskAttentionBlocks task={task} sessions={[]} />);
+    expect(await screen.findByText(/Still queued/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Mark reminder seen" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Mark reminder done" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Snooze reminder 1 hour" })).toBeNull();
+  });
 });

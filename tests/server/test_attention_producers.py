@@ -4271,6 +4271,88 @@ def test_reminder_fire_and_receipt_cost_flat_with_2000_unrelated_rows(
     large = _measure(2000, 200, "cost_large")
     assert large == small
 
+    # Also verify SQLite query plans and bounded index work for schedule deliveries,
+    # due digests, and unconfirmed lookups (no full-backlog temp B-tree or time-index walk).
+    plan_uri = f"sqlite:///{tmp_path / 'cost_plan.db'}"
+    plan_app = _build_app(plan_uri, tmp_path / "cost_plan")
+    plan_hub: AttentionHub = plan_app.state.attention_hub
+    plan_rem: ReminderStore = plan_app.state.attention_reminders
+    now = _utc(10, 0)
+    with plan_hub._writes("seed_plan") as session:
+        for idx in range(2000):
+            session.add(
+                SqlTaskBoardAttentionEvent(
+                    workspace_id=0,
+                    owner_id=RESERVED_USER_LOCAL,
+                    ref=f"native/plan-ev-{idx}",
+                    event_id=f"pev-{idx}",
+                    time=now - idx,
+                    actor="user:local",
+                    kind="star",
+                    payload={"star": 1},
+                )
+            )
+            session.add(
+                SqlAttentionDelivery(
+                    workspace_id=0,
+                    id=f"dlv-plan-{idx:04d}",
+                    owner_id=RESERVED_USER_LOCAL,
+                    target="user",
+                    kind="reminder",
+                    ref=f"native/plan-{idx}",
+                    dedupe_key=f"plan:{idx}",
+                    text="Queued reminder",
+                    due_at=now + 3600 + idx,
+                    window_at=now + 3600 + idx,
+                    urgency="normal",
+                    mode="digest" if idx % 2 == 0 else "wake",
+                    state="pending",
+                    attempts=0,
+                    next_attempt_at=now + 3600 + idx,
+                    created_actor="user:local",
+                    created_at=now - 60,
+                    updated_at=now - 60,
+                )
+            )
+
+    plans: list[tuple[str, list[str]]] = []
+
+    def _capture_plan(conn: Any, _cursor: Any, stmt: str, params: Any, *_args: Any) -> None:
+        if not stmt.lstrip().upper().startswith("SELECT"):
+            return
+        raw_cur = conn.connection.cursor()
+        try:
+            plan_rows = raw_cur.execute(f"EXPLAIN QUERY PLAN {stmt}", params).fetchall()
+            plans.append((stmt, [str(row[-1]) for row in plan_rows]))
+        finally:
+            raw_cur.close()
+
+    event.listen(plan_hub._engine, "before_cursor_execute", _capture_plan)
+    try:
+        plans.clear()
+        assert plan_hub.list_pending_digest_deliveries(RESERVED_USER_LOCAL, "user", now=now) == []
+        digest_plans = [detail for _s, details in plans for detail in details]
+        assert any("ix_attention_deliveries_caps" in d for d in digest_plans), digest_plans
+        assert not any("TEMP B-TREE" in d for d in digest_plans), digest_plans
+
+        plans.clear()
+        assert plan_rem.list_unconfirmed_deliveries(RESERVED_USER_LOCAL) == []
+        unconf_plans = [detail for _s, details in plans for detail in details]
+        assert not any("ix_task_board_attention_events_time" in d for d in unconf_plans), (
+            unconf_plans
+        )
+        assert not any("TEMP B-TREE" in d for d in unconf_plans), unconf_plans
+
+        plans.clear()
+        got = plan_hub.list_deliveries(
+            RESERVED_USER_LOCAL, states={"pending", "leased", "expired", "failed"}, limit=200
+        )
+        assert len(got) == 200
+        sched_plans = [detail for _s, details in plans for detail in details]
+        assert not any("TEMP B-TREE" in d for d in sched_plans), sched_plans
+    finally:
+        event.remove(plan_hub._engine, "before_cursor_execute", _capture_plan)
+
 
 @pytest.mark.asyncio
 async def test_sys_schedule_receipt_action_validation_and_dispatch(
@@ -4686,3 +4768,309 @@ async def test_r1_review_coordinator_occurrence_receipt_digest_and_channel_patch
     assert sess_dig_to is not None
     assert sess_dig_to.state == "pending"
     assert sess_dig_to.due_at == pytest.approx(_utc(11, 0))
+
+
+@pytest.mark.asyncio
+async def test_r2_review_fixes_receipt_pointer_digest_reservation_patch_and_conditions(
+    db_uri: str, tmp_path: Path
+) -> None:
+    import asyncio
+    from collections.abc import Sequence
+
+    from omnigent.server.attention.conditions import evaluate_tick_conditions
+    from omnigent.server.attention.digests import (
+        MAX_DIGEST_SESSION_TEXT_LEN,
+        _run_one_digest,
+        render_digest,
+    )
+    from omnigent.server.attention.dispatcher import host_ownership_key
+    from omnigent.server.task_board.models import ReportError
+    from omnigent.server.task_board.settings import DigestSettings, PersonalAttentionSettings
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+
+    app = _build_app(db_uri, tmp_path)
+    conv_store: SqlAlchemyConversationStore = app.state.conversation_store
+    proj_store: SqlAlchemyProjectStore = app.state.project_store
+    inbox_store = SqlAlchemyInboxItemStore(db_uri)
+    prefs_store = SqlAlchemyUserPreferencesStore(db_uri)
+    hub: AttentionHub = app.state.attention_hub
+    reminders: ReminderStore = app.state.attention_reminders
+
+    _seed_host(db_uri, _HOST_A, "host-a")
+    sid = "777777777777777777777777777777a7"
+    _make_conv(conv_store, sid, host_id=_HOST_A, runner_id="runner-a")
+    acct_owner = "user:r2-acct"
+    acct_proj = proj_store.create(
+        name="R2AcctProj",
+        project_id="eeee0000000000000000000000000099",
+        config={"orchestration": {"attention": {"coordinator_session_id": sid}}},
+        user_id=acct_owner,
+    )
+
+    # 1. Acknowledging older occurrence D1 after D2 was delivered must NOT rewind last_delivery_id.
+    rec = reminders.create(
+        RESERVED_USER_LOCAL,
+        "user:local",
+        target=f"session:{sid}",
+        ref="native/r2-occ",
+        text="Check occurrences",
+        when={"every_minutes": 60},
+        confirm_after_minutes=90,
+        now=_utc(9, 0),
+    )
+    d1 = reminders.advance_and_enqueue(rec, now=_utc(10, 0))
+    assert d1 is not None
+    t1, _ = hub.claim_group(0, [d1.id], lease_owner="w", lease_seconds=60, now=_utc(10, 0))
+    hub.finalize(
+        [d1.id],
+        t1,
+        True,
+        now=_utc(10, 0),
+        on_delivered=lambda s, rows: reminders.on_deliveries_finalized_in_session(
+            s, rows, now=_utc(10, 0)
+        ),
+    )
+    rec1 = reminders.get(RESERVED_USER_LOCAL, rec.id)
+    assert rec1 is not None
+    d2 = reminders.advance_and_enqueue(rec1, now=_utc(11, 0))
+    assert d2 is not None
+    t2, _ = hub.claim_group(0, [d2.id], lease_owner="w", lease_seconds=60, now=_utc(11, 0))
+    hub.finalize(
+        [d2.id],
+        t2,
+        True,
+        now=_utc(11, 0),
+        on_delivered=lambda s, rows: reminders.on_deliveries_finalized_in_session(
+            s, rows, now=_utc(11, 0)
+        ),
+    )
+    # Ack older D1 explicitly -> last_delivery_id stays D2.
+    reminders.record_receipt(
+        RESERVED_USER_LOCAL, "user:local", delivery_id=d1.id, status="seen", now=_utc(11, 5)
+    )
+    rec_after_d1 = reminders.get(RESERVED_USER_LOCAL, rec.id)
+    assert rec_after_d1 is not None and rec_after_d1.last_delivery_id == d2.id
+    # Subsequent reminder_id shorthand must target D2 and cancel D2's timeout.
+    rcpt_short = reminders.record_receipt(
+        RESERVED_USER_LOCAL, "user:local", reminder_id=rec.id, status="done", now=_utc(11, 6)
+    )
+    assert rcpt_short["delivery_id"] == d2.id
+    to2 = hub.get_by_dedupe_key(RESERVED_USER_LOCAL, f"receipt_timeout:{d2.id}")
+    assert to2 is not None and to2.state == "cancelled"
+
+    # Legacy delivered occurrence without last_delivery_id in _meta still resolves on shorthand.
+    leg_rem = reminders.create(
+        RESERVED_USER_LOCAL,
+        "user:local",
+        target=f"session:{sid}",
+        ref="native/r2-legacy",
+        text="Legacy delivered reminder",
+        when={"at": _utc(10, 0)},
+        now=_utc(9, 0),
+    )
+    leg_d = reminders.advance_and_enqueue(leg_rem, now=_utc(10, 0))
+    assert leg_d is not None
+    tl, _ = hub.claim_group(0, [leg_d.id], lease_owner="w", lease_seconds=60, now=_utc(10, 0))
+    # Finalize without on_delivered callback to simulate a pre-S15 delivered row.
+    hub.finalize([leg_d.id], tl, True, now=_utc(10, 0))
+    leg_after = reminders.get(RESERVED_USER_LOCAL, leg_rem.id)
+    assert leg_after is not None and leg_after.last_delivery_id is None
+    leg_rcpt = reminders.record_receipt(
+        RESERVED_USER_LOCAL, "user:local", reminder_id=leg_rem.id, status="seen", now=_utc(10, 5)
+    )
+    assert leg_rcpt["delivery_id"] == leg_d.id
+
+    # 2. Target-only PATCH to user must reject explicit channel="session_queue" with 422.
+    exp_q = reminders.create(
+        RESERVED_USER_LOCAL,
+        "user:local",
+        target=f"session:{sid}",
+        text="Explicit session queue",
+        when={"at": _utc(16, 0)},
+        channel="session_queue",
+        now=_utc(9, 0),
+    )
+    with pytest.raises(ReportError) as exc_q:
+        reminders.update(RESERVED_USER_LOCAL, exp_q.id, target="user", now=_utc(9, 1))
+    assert exc_q.value.status == 422
+
+    # 3. 1,000-char session digest reminder fits (bounded) and does not block shorter items.
+    long_dig = hub.enqueue(
+        RESERVED_USER_LOCAL,
+        target=f"session:{sid}",
+        kind="reminder",
+        text="L" * 1000,
+        due_at=_utc(9, 0),
+        mode="digest",
+        created_actor="user:local",
+        now=_utc(9, 0),
+    )
+    short_dig = hub.enqueue(
+        RESERVED_USER_LOCAL,
+        target=f"session:{sid}",
+        kind="reminder",
+        text="Short follow-up",
+        due_at=_utc(9, 1),
+        mode="digest",
+        created_actor="user:local",
+        now=_utc(9, 0),
+    )
+    sess_digest = DigestSettings.model_validate(
+        {
+            "id": "r2-sdig",
+            "name": "R2 Session Digest",
+            "schedule": {"rrule": "FREQ=DAILY;BYHOUR=9;BYMINUTE=0", "timezone": "UTC"},
+            "include": ["starred"],
+            "target": f"session:{sid}",
+            "next_run_at": _utc(9, 0),
+            "schedule_anchor_at": _utc(8, 0),
+        }
+    )
+    rendered = render_digest(
+        owner=RESERVED_USER_LOCAL,
+        digest=sess_digest,
+        task_board_store=app.state.task_board_store,
+        conversation_store=conv_store,
+        permission_store=None,
+        project_store=proj_store,
+        hub=hub,
+        now=_utc(9, 5),
+    )
+    assert len(rendered.session_text) <= MAX_DIGEST_SESSION_TEXT_LEN
+    assert long_dig.id in rendered.digest_reminder_ids
+    assert short_dig.id in rendered.digest_reminder_ids
+
+    # 4. Session digest reserves folded children until parent wake accepts, releasing on failure.
+    prefs_store.patch_namespace(
+        RESERVED_USER_LOCAL,
+        "attention",
+        PersonalAttentionSettings(digests=[sess_digest]).model_dump(),
+    )
+    prefs_store.update_digest_runtime(
+        RESERVED_USER_LOCAL, "r2-sdig", next_run_at=_utc(9, 0), schedule_anchor_at=_utc(8, 0)
+    )
+    sdig_rem = reminders.create(
+        RESERVED_USER_LOCAL,
+        "user:local",
+        target=f"session:{sid}",
+        ref="native/r2-sdig",
+        text="Folded confirm reminder",
+        when={"at": _utc(9, 0)},
+        channel="daily_digest",
+        confirm_after_minutes=60,
+        now=_utc(8, 0),
+    )
+    sdig_child = reminders.advance_and_enqueue(sdig_rem, now=_utc(9, 0))
+    assert sdig_child is not None
+    # Cancel the extra long/short test items so only sdig_child is folded.
+    hub.cancel_for_reminder(RESERVED_USER_LOCAL, "nonexistent")
+    with hub._writes("clear_extra_dig") as session:
+        from sqlalchemy import update
+
+        from omnigent.db.db_models import SqlAttentionDelivery
+
+        session.execute(
+            update(SqlAttentionDelivery)
+            .where(SqlAttentionDelivery.id.in_([long_dig.id, short_dig.id]))
+            .values(state="cancelled")
+        )
+    env_p = prefs_store.get(RESERVED_USER_LOCAL)
+    assert env_p is not None
+    pers_p = PersonalAttentionSettings.model_validate(env_p["settings"]["attention"])
+    live_sd = next(d for d in pers_p.digests if d.id == "r2-sdig")
+    assert _run_one_digest(
+        owner=RESERVED_USER_LOCAL,
+        digest=live_sd,
+        personal=pers_p,
+        task_board_store=app.state.task_board_store,
+        conversation_store=conv_store,
+        permission_store=None,
+        project_store=proj_store,
+        inbox_item_store=inbox_store,
+        hub=hub,
+        user_preferences_store=prefs_store,
+        now=_utc(9, 5),
+    )
+    # While parent wake is pending, child must NOT be delivered yet (receipt rejected with 409).
+    with pytest.raises(ReportError) as exc_early:
+        reminders.record_receipt(
+            RESERVED_USER_LOCAL, "user:local", delivery_id=sdig_child.id, status="seen"
+        )
+    assert exc_early.value.status == 409
+
+    # If the parent digest wake expires, the reserved child returns to pending.
+    assert hub.expire_stale(_utc(9, 5) + 48 * 3600) >= 1
+    pending_again = hub.list_pending_digest_deliveries(
+        RESERVED_USER_LOCAL, f"session:{sid}", now=_utc(9, 5) + 48 * 3600
+    )
+    assert any(d.id == sdig_child.id for d in pending_again)
+
+    # 5. Interval & session_idle conditions pass owner_id and channel into target_host_key.
+    reminders.create(
+        acct_owner,
+        acct_owner,
+        target=f"coordinator:{acct_proj.id}",
+        text="Interval coord condition",
+        when={
+            "condition": {"kind": "session_idle", "session": sid, "minutes": 15},
+            "every_minutes": 30,
+        },
+        now=_utc(9, 0),
+    )
+    reminders.create(
+        acct_owner,
+        acct_owner,
+        target=f"session:{sid}",
+        text="Idle inbox condition",
+        when={"condition": {"kind": "session_idle", "session": sid, "minutes": 15}},
+        channel="inbox",
+        now=_utc(9, 0),
+    )
+    seen_host_keys: list[tuple[str, str | None, str | None, str]] = []
+
+    async def fake_owned(keys: Sequence[str]) -> list[str]:
+        return []  # Inspect computed keys without executing evaluation.
+
+    def spy_host_key(
+        ws: int, target: str, *, owner_id: str | None = None, channel: str | None = None
+    ) -> str:
+        from omnigent.server.attention.dispatcher import AttentionDispatcher
+
+        disp = AttentionDispatcher(
+            hub=hub,
+            reminders=reminders,
+            conversation_store=conv_store,
+            permission_store=None,
+            inbox_item_store=inbox_store,
+            user_preferences_store=prefs_store,
+            task_board_store=app.state.task_board_store,
+            project_store=proj_store,
+            true_state=lambda _c: asyncio.sleep(0, result=("idle", True)),
+            post_event=lambda *_a, **_k: asyncio.sleep(0, result={"forwarded": True}),
+        )
+        key = disp._target_host_key(ws, target, owner_id=owner_id, channel=channel)
+        seen_host_keys.append((target, owner_id, channel, key))
+        return key
+
+    await evaluate_tick_conditions(
+        now=_utc(10, 0),
+        reminders=reminders,
+        task_board_store=app.state.task_board_store,
+        conversation_store=conv_store,
+        permission_store=None,
+        inbox_item_store=inbox_store,
+        user_preferences_store=prefs_store,
+        project_store=proj_store,
+        target_host_key=spy_host_key,
+        owned_hosts=fake_owned,
+    )
+    coord_key_calls = [
+        k
+        for t, o, c, k in seen_host_keys
+        if t == f"coordinator:{acct_proj.id}" and o == acct_owner
+    ]
+    assert coord_key_calls == [host_ownership_key(0, _HOST_A)]
+    inbox_key_calls = [
+        k for t, o, c, k in seen_host_keys if t == f"session:{sid}" and c == "inbox"
+    ]
+    assert inbox_key_calls == [host_ownership_key(0, None)]
