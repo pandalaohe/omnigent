@@ -219,6 +219,41 @@ def _preflight_lossless_downgrade(conn: sa.Connection) -> None:
         )
 
 
+def preflight_deeper_downgrade() -> None:
+    """Check this revision's and the inherited refusals before any revision changes the schema.
+
+    A later revision's downgrade calls this first, so a walk below a92s20261209 refuses
+    before any of the later revisions drop their schema.
+    """
+    from omnigent.db.migrations.versions.a91f20261209_add_task_board_follows import (
+        preflight_deeper_downgrade as preflight_follows_downgrade,
+    )
+
+    preflight_follows_downgrade()
+    context = op.get_context()
+    if context.script is None or not {"destination_rev", "starting_heads"} <= context.opts.keys():
+        return
+    steps = {
+        step.revision
+        for step in context.script.iterate_revisions(
+            context.opts["starting_heads"],
+            context.opts["destination_rev"],
+            select_for_downgrade=True,
+        )
+    }
+    if revision not in steps:
+        return
+    if context.as_sql:
+        raise RuntimeError(
+            "Offline SQL downgrade of a92s20261209 is unsupported; run online so the "
+            "running-time preflight can execute."
+        )
+    if "active_seconds" in {
+        column["name"] for column in sa.inspect(op.get_bind()).get_columns("usage_project_days")
+    }:
+        _preflight_lossless_downgrade(op.get_bind())
+
+
 def downgrade() -> None:
     """Preflight downstream downgrade refusals, then drop the column and table."""
     from omnigent.db.migrations.versions import (

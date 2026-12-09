@@ -140,6 +140,7 @@ from omnigent.server.annotation_batch import (
     render_annotation_batch,
 )
 from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
+from omnigent.session_liveness import Liveness, StoredState
 from omnigent.session_recovery import (
     RECOVERY_LABEL_PREFIX,
     SessionRecovery,
@@ -649,6 +650,18 @@ def _to_conversation(
         runner_last_seen=meta.runner_last_seen if meta else None,
         next_position=row.next_position,
         background_work_running=meta.background_work_running if meta else None,
+        task_board_liveness=(
+            Liveness(
+                cast(StoredState, meta.liveness_state),
+                meta.idle_since,
+                meta.next_wake_at,
+                meta.child_idle_until,
+                meta.child_next_wake_at,
+            )
+            if meta is not None and meta.liveness_state is not None
+            else None
+        ),
+        task_board_shell_count=(meta.liveness_shell_count or 0) if meta else 0,
         blocked_on=meta.blocked_on if meta else None,
         project_id=meta.project_id if meta else None,
         side_chat_parent_id=meta.side_chat_parent_id if meta else None,
@@ -9985,6 +9998,11 @@ class SqlAlchemyConversationStore(ConversationStore):
         else:
             meta = self._get_meta(conversation_id)
         conversation = _to_conversation(row, meta, labels)
+        if archived is not None:
+            from omnigent.server.session_live_state import note_liveness_edge
+
+            for session_id in sorted({conversation_id, *archived_ids_committed}):
+                note_liveness_edge(session_id)
         if archived is True and archived_ids_committed and self._post_archive_hook is not None:
             try:
                 self._post_archive_hook(list(archived_ids_committed))
@@ -11070,9 +11088,14 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             return result.rowcount == 1
 
-        return run_write_transaction(
+        changed = run_write_transaction(
             self._session_immediate, "settle_intentionally_stopped_session", write
         )
+        if changed:
+            from omnigent.server.session_live_state import note_liveness_edge
+
+            note_liveness_edge(conversation_id)
+        return changed
 
     def settle_orphaned_live_status(self, conversation_id: str, stale_before: int) -> bool:
         """Settle a stale running row with one conditional update."""
@@ -13697,6 +13720,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         # and only an explicit agent removal deletes one.
 
         from omnigent.server.scheduled.schedule import continued_sandbox_host_id
+        from omnigent.server.session_live_state import liveness_enabled, note_liveness_edge
 
         def subtree_ids_in(session: Session, start_id: str = conversation_id) -> list[str]:
             cte = (
@@ -13719,6 +13743,16 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         with self._conv_session("delete_conversation_subtree") as session:
             expected_ids = subtree_ids_in(session)
+            parent_id = (
+                session.scalar(
+                    select(SqlConversation.parent_conversation_id).where(
+                        SqlConversation.workspace_id == current_workspace_id(),
+                        SqlConversation.id == conversation_id,
+                    )
+                )
+                if expected_ids and liveness_enabled()
+                else None
+            )
         if not expected_ids:
             return False
         with self._session("delete_conversation_hosts") as session:
@@ -14116,6 +14150,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             self._delete_session_journals(subtree_ids)
 
+        if parent_id is not None:
+            note_liveness_edge(parent_id)
         return True
 
     def _delete_session_journals(self, conversation_ids: list[str]) -> None:

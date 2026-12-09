@@ -506,6 +506,7 @@ from omnigent.server.schemas import (
     SessionEventInput,
     SessionFamily,
     SessionListItem,
+    SessionLivenessBackground,
     SessionModelEvent,
     SessionPullRequestSummary,
     SessionResponse,
@@ -539,6 +540,7 @@ from omnigent.session_default_modes import (
     valid_speed_tier,
 )
 from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
+from omnigent.session_liveness import STUCK_SECONDS, Liveness, derive_liveness
 from omnigent.session_recovery import is_native_recovery_echo
 from omnigent.spec.types import (
     AgentSpec,
@@ -3041,6 +3043,7 @@ def _build_session_list_item(
     pull_request: SessionPullRequestSummary | None = None,
     pull_requests_synced: bool | None = None,
     reply_tier_enabled: bool = False,
+    liveness_hosts: set[str] | None = None,
 ) -> SessionListItem:
     """
     Assemble one :class:`SessionListItem` from a conversation row and
@@ -3142,6 +3145,29 @@ def _build_session_list_item(
     # activity rolls up into ``status`` but must not read as busy here.
     busy = own_status in ("running", "waiting")
     now = now_epoch()
+    liveness_snapshot = Liveness("archived") if conv.archived else conv.task_board_liveness
+    liveness = None
+    background = None
+    if liveness_snapshot is not None:
+        liveness = derive_liveness(
+            liveness_snapshot,
+            now=now,
+            online=conv.host_id is None
+            or conv.host_id
+            in (
+                liveness_hosts
+                if liveness_hosts is not None
+                else session_live_state.online_liveness_hosts()
+            ),
+        )
+        pending_work = session_live_state.pending_work_for(conv.id, conv.runner_id)
+        background = SessionLivenessBackground(
+            shells=max(conv.task_board_shell_count, int(bool(conv.background_work_running))),
+            async_calls=pending_work.async_calls if pending_work else 0,
+            sub_agents=pending_work.sub_agents if pending_work else 0,
+            queued_inputs=pending_work.queued_inputs if pending_work else 0,
+            unknown=pending_work is None,
+        )
     warm_harness = (
         keep_warm_harnesses.get((conv.agent_id, conv.harness_override, conv.sub_agent_name))
         if keep_warm_harnesses is not None
@@ -3157,6 +3183,16 @@ def _build_session_list_item(
         agent_template_id=(agent_template_ids or {}).get(conv.agent_id),
         status=derived_status,
         foreground_status=own_status,
+        state=liveness_snapshot.state if liveness_snapshot is not None else None,
+        idle_since=liveness_snapshot.idle_since if liveness_snapshot is not None else None,
+        next_wake_at=liveness_snapshot.next_wake_at if liveness_snapshot is not None else None,
+        liveness=liveness,
+        possibly_stuck=(
+            liveness == "running" and conv.updated_at <= now - STUCK_SECONDS
+            if liveness is not None
+            else None
+        ),
+        background=background,
         reply_state=(
             stored_reply_state(conv.labels)
             if reply_tier_enabled

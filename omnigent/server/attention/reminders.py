@@ -23,6 +23,7 @@ from omnigent.db.db_models import (
     SqlInboxSystemOwner,
     SqlTaskBoardAttentionEvent,
     current_workspace_id,
+    workspace_scope,
 )
 from omnigent.db.utils import (
     get_or_create_engine,
@@ -30,6 +31,7 @@ from omnigent.db.utils import (
     run_write_transaction,
 )
 from omnigent.entities import Conversation, ScheduledTask
+from omnigent.server import session_live_state
 from omnigent.server.attention.hub import (
     MAX_DELIVERY_TEXT_LEN,
     AttentionHub,
@@ -732,7 +734,10 @@ class ReminderStore:
                 now=ts,
             )
 
-        return run_write_transaction(self._writes, "attention_reminder_create", write)
+        result = run_write_transaction(self._writes, "attention_reminder_create", write)
+        if result.next_due_at is not None and result.condition_kind is None:
+            session_live_state.note_reminder_liveness(result.target)
+        return result
 
     def get(self, owner: str, reminder_id: str) -> Reminder | None:
         workspace_id = current_workspace_id()
@@ -796,7 +801,10 @@ class ReminderStore:
         if active is not _UNSET and type(active) is not bool:
             raise ReportError("bad_value", "active", "active must be a boolean")
 
+        previous_schedule: tuple[str, float | None, bool, str | None] | None = None
+
         def write(session: Session) -> Reminder:
+            nonlocal previous_schedule
             # Acquire owner lock before any reminder row lock to match create() and
             # deactivate_dead_target() lock ordering (prevents PostgreSQL AB/BA deadlock).
             if active is True:
@@ -812,6 +820,7 @@ class ReminderStore:
             )
             if row is None:
                 raise ReportError("not_found", "id", "Reminder not found", status=404)
+            previous_schedule = (row.target, row.next_due_at, row.active, row.condition_kind)
             if active is True and not row.active:
                 if self._active_cap_reached(session, workspace_id, owner):
                     raise ReportError(
@@ -909,7 +918,17 @@ class ReminderStore:
             session.flush()
             return _to_reminder(row)
 
-        return run_write_transaction(self._writes, "attention_reminder_update", write)
+        result = run_write_transaction(self._writes, "attention_reminder_update", write)
+        assert previous_schedule is not None
+        if previous_schedule != (
+            result.target,
+            result.next_due_at,
+            result.active,
+            result.condition_kind,
+        ):
+            for affected_target in {previous_schedule[0], result.target}:
+                session_live_state.note_reminder_liveness(affected_target)
+        return result
 
     def cancel(self, owner: str, reminder_id: str, *, now: float | None = None) -> Reminder:
         return self.update(owner, reminder_id, active=False, now=now)
@@ -1008,7 +1027,11 @@ class ReminderStore:
                 now=now,
             )
 
-        return run_write_transaction(self._writes, "attention_reminder_advance", write)
+        result = run_write_transaction(self._writes, "attention_reminder_advance", write)
+        if result is not None:
+            with workspace_scope(reminder.workspace_id):
+                session_live_state.note_reminder_liveness(reminder.target)
+        return result
 
     def list_active_event_conditions(
         self,
@@ -1294,7 +1317,12 @@ class ReminderStore:
             )
             return int(res.rowcount or 0) == 1
 
-        return run_write_transaction(self._writes, "attention_reminder_move_target", write)
+        changed = run_write_transaction(self._writes, "attention_reminder_move_target", write)
+        if changed:
+            with workspace_scope(workspace_id):
+                session_live_state.note_reminder_liveness(old_target)
+                session_live_state.note_reminder_liveness(new_target)
+        return changed
 
     def deactivate_dead_target(
         self,
@@ -1381,7 +1409,11 @@ class ReminderStore:
                 )
             return changed
 
-        return run_write_transaction(self._writes, "attention_reminder_deactivate_dead", write)
+        changed = run_write_transaction(self._writes, "attention_reminder_deactivate_dead", write)
+        if changed:
+            with workspace_scope(workspace_id):
+                session_live_state.note_reminder_liveness(old_target)
+        return changed
 
     def _update_reminder_meta_in_session(
         self,

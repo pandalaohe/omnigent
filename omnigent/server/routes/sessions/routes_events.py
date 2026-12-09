@@ -27,6 +27,7 @@ from fastapi import (
 )
 from fastapi.responses import StreamingResponse
 from fastapi.routing import APIRoute
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from starlette.datastructures import Headers
 from starlette.types import Message, Receive, Scope, Send
 
@@ -226,6 +227,7 @@ from omnigent.server.routes._sessions.common import (
     _HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S,
     _INTERRUPT_TYPE,
     _MCP_ELICITATION_TYPE,
+    _PENDING_WORK_TYPE,
     _RETIRED_SERVER_OWNED_EVENT_KEYS,
     _RETRY_SESSION_TYPE,
     _SLASH_COMMAND_TYPE,
@@ -389,11 +391,13 @@ from omnigent.server.schemas import (
 )
 from omnigent.server.session_collab import AGENT_SESSION_HEADER, collab_owner_for
 from omnigent.server.session_live_state import (
+    PendingWork,
     forget_live_status,
     handoff_count,
     last_liveness_stamp,
     persist_reply_state,
     reply_state_session_eligible,
+    report_pending_work,
 )
 from omnigent.server.session_metadata_logging import log_session_metadata
 from omnigent.server.session_orchestration import require_orchestration_source
@@ -877,6 +881,19 @@ def _compaction_item_id(session_id: str, source_id: str) -> str:
     """
     key = json.dumps([session_id, f"compaction:{source_id}"])
     return hashlib.sha256(key.encode()).hexdigest()[:32]
+
+
+class _PendingWorkReport(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+    session_id: str
+    runner_id: str
+    handoffs: int = Field(ge=0)
+    reported_at: int = Field(ge=0, le=2**63 - 1)
+    async_calls: int = Field(ge=0)
+    sub_agents: int = Field(ge=0)
+    queued_inputs: int = Field(ge=0)
+    next_timer_at: float | None = Field(default=None, ge=0)
 
 
 class _SessionEventBodyLimitRoute(APIRoute):
@@ -3056,6 +3073,7 @@ def register_events_routes(
             _EXTERNAL_SESSION_STATUS_TYPE,
             _EXTERNAL_NATIVE_SUBAGENT_SNAPSHOT_TYPE,
             _EXTERNAL_BACKGROUND_WORK_TYPE,
+            _PENDING_WORK_TYPE,
             _SUBAGENT_STATUS_TYPE,
             _EXTERNAL_SESSION_USAGE_TYPE,
             _EXTERNAL_PULL_REQUESTS_TYPE,
@@ -5583,6 +5601,52 @@ def register_events_routes(
                             "disposition": "held",
                             "chain_id": acknowledgement.get("chain_id"),
                         }
+            return {"queued": False}
+        if body.type == _PENDING_WORK_TYPE:
+            try:
+                report = _PendingWorkReport.model_validate(body.data)
+            except ValidationError:
+                raise OmnigentError(
+                    "Invalid pending-work report", code=ErrorCode.INVALID_INPUT
+                ) from None
+            reporter = _reporting_runner_id(request)
+            if (
+                not reporter
+                or reporter != conv.runner_id
+                or reporter != report.runner_id
+                or report.session_id != session_id
+            ):
+                raise OmnigentError(
+                    "session is not bound to this runner", code=ErrorCode.FORBIDDEN
+                )
+            current_handoffs = handoff_count(session_id)
+            if report.handoffs != current_handoffs or handoffs_at_request != current_handoffs:
+                raise HTTPException(
+                    503,
+                    "Session ownership changed; retry with the current handoff generation",
+                    headers={"X-Omnigent-Session-Handoffs": str(current_handoffs)},
+                )
+            registry = getattr(request.app.state, "tunnel_registry", None)
+            connection = registry.get(reporter) if registry is not None else None
+            future = report_pending_work(
+                session_id,
+                reporter,
+                reported_at=report.reported_at,
+                handoffs=handoffs_at_request,
+                connection_at=connection.connected_at if connection is not None else 0.0,
+                work=PendingWork(
+                    report.async_calls,
+                    report.sub_agents,
+                    report.queued_inputs,
+                    report.next_timer_at,
+                ),
+            )
+            if await asyncio.wrap_future(future) is not True:
+                raise HTTPException(
+                    503,
+                    "Pending work was not stored; retry the report",
+                    headers={"X-Omnigent-Session-Handoffs": str(handoff_count(session_id))},
+                )
             return {"queued": False}
         if body.type == _EXTERNAL_BACKGROUND_WORK_TYPE:
             # Sidebar flag and composer tally: no status edge, so the turn status

@@ -41,8 +41,8 @@ def upgrade() -> None:
     flush_cockroachdb_schema_change()
 
 
-def downgrade() -> None:
-    """Preflight downstream downgrade refusals, then drop index and table."""
+def preflight_deeper_downgrade() -> None:
+    """Check inherited refusal conditions before any revision changes the schema."""
     from omnigent.db.migrations.versions import (
         a86c20261208_join_task_attention_and_retirements as parent_join,
     )
@@ -68,6 +68,10 @@ def downgrade() -> None:
         if "a90c20261209" in steps:
             history_search._preflight_deeper_downgrade()
             history_search._preflight_lossless_downgrade(op.get_bind())
+
+
+def downgrade() -> None:
+    preflight_deeper_downgrade()
     op.drop_index(
         "ix_task_board_attention_events_owner_ref_time",
         table_name="task_board_attention_events",

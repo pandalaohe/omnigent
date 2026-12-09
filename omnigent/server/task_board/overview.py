@@ -6,7 +6,7 @@ import math
 import threading
 import time
 import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
@@ -29,10 +29,12 @@ from omnigent.server.task_board.models import (
     utc_text,
     utc_timestamp,
 )
+from omnigent.session_liveness import MOVING_LIVENESS, SessionLiveness
 from omnigent.stores.task_board_snapshots import is_counter_visible, is_shadow, source_pin
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 if TYPE_CHECKING:
+    from omnigent.stores.session_liveness_store import SessionLivenessStore
     from omnigent.stores.task_board_store import TaskBoardStore
 
 HOUR_SECONDS = 3600.0
@@ -588,6 +590,8 @@ def read_task_board_overview(
     now: float | None = None,
     now_limit: int = 50,
     open_index: OverviewOpenIndex | None = None,
+    liveness_store: SessionLivenessStore | None = None,
+    online_hosts: Collection[str] = (),
 ) -> dict[str, Any]:
     """Read overview counts, waiting lists, timeline buckets, and project progress."""
     index = open_index if open_index is not None else overview_index_for_store(store)
@@ -604,6 +608,8 @@ def read_task_board_overview(
                 project_owner=project_owner,
                 include_unowned_projects=include_unowned_projects,
                 session_lookup=store.session_lookup,
+                liveness_store=liveness_store,
+                online_hosts=online_hosts,
                 now=now,
                 now_limit=now_limit,
             )
@@ -669,6 +675,11 @@ def _item_payload(
         "liveSessions": list(live_sessions),
         "workedSessions": list(item.worked_session_ids),
     }
+    if item.waiting_note:
+        payload["waitingNote"] = item.waiting_note
+        payload["waitingSince"] = (
+            utc_text(item.waiting_since_ts) if item.waiting_since_ts is not None else None
+        )
     if extra:
         payload.update(extra)
     return payload
@@ -692,15 +703,50 @@ def _closed_item_payload(row: SqlTaskBoardItem, closed_ts: float) -> dict[str, A
     }
 
 
+def _linked_liveness(
+    store: SessionLivenessStore | None,
+    owner: str,
+    items: Iterable[_OpenItemSummary],
+    online_hosts: Collection[str],
+    now: float,
+) -> dict[str, SessionLiveness] | None:
+    if store is None:
+        return None
+    ids = {
+        norm
+        for item in items
+        for sid in item.worked_session_ids
+        if (norm := _normalize_session_id(sid)) is not None
+    }
+    return store.get_many(owner, ids, online_hosts, now=now)
+
+
 def _classify(
-    item: _OpenItemSummary, *, has_live_span: bool, activity_ts: float | None, now: float
+    item: _OpenItemSummary,
+    *,
+    has_live_span: bool,
+    activity_ts: float | None,
+    now: float,
+    linked_liveness: Mapping[str, SessionLiveness] | None = None,
 ) -> str:
     if item.shelved:
         return "shelved"
-    if item.waiting_on == "user":
-        return "waiting"
-    if has_live_span:
-        return "running"
+    if linked_liveness is not None:
+        states = {
+            linked_liveness.get(_normalize_session_id(sid) or "")
+            for sid in item.worked_session_ids
+        }
+        if "inbox" in states or MOVING_LIVENESS.intersection(states):
+            return "running"
+        if states.intersection(("stopped", "failed")):
+            return "stopped"
+        if item.future_planned_at(now) is not None:
+            return "scheduled"
+    else:
+        if item.waiting_on == "user":
+            return "waiting"
+        if has_live_span:
+            return "running"
     if item.progress == "in-process":
         if activity_ts is not None and (now - activity_ts) > STALLED_THRESHOLD_SECONDS:
             return "stalled"
@@ -805,6 +851,8 @@ def _build_overview_with_state(
     project_owner: str | None = None,
     include_unowned_projects: bool = False,
     session_lookup: Callable[[Session, str, set[str]], dict[str, int | None]] | None = None,
+    liveness_store: SessionLivenessStore | None = None,
+    online_hosts: Collection[str] = (),
     now: float | None = None,
     now_limit: int = 50,
 ) -> tuple[dict[str, Any], _OwnerOverviewState | None]:
@@ -854,6 +902,9 @@ def _build_overview_with_state(
             if row.progress in OPEN_PROGRESS:
                 planned_window_items[(row.source_id, row.uid)] = _summarize_open_row(row)
 
+    linked_liveness = _linked_liveness(
+        liveness_store, owner, (*open_items, *planned_window_items.values()), online_hosts, as_of
+    )
     # Batched archived-session lookup for unended native workedBy spans (matches store item read).
     archived_sessions: dict[str, int | None] = {}
     if session_lookup is not None:
@@ -1002,7 +1053,13 @@ def _build_overview_with_state(
                 sources_with_planned.add(item.source_id)
 
         has_live, live_ids, activity_ts = _resolve_live_activity(item, archived_sessions)
-        state = _classify(item, has_live_span=has_live, activity_ts=activity_ts, now=as_of)
+        state = _classify(
+            item,
+            has_live_span=has_live,
+            activity_ts=activity_ts,
+            now=as_of,
+            linked_liveness=linked_liveness,
+        )
         proj_bucket = _proj(item.project_key)
 
         if state == "shelved":
@@ -1081,7 +1138,13 @@ def _build_overview_with_state(
         if item_key in future_12h_map:
             continue
         has_live, live_ids, activity_ts = _resolve_live_activity(item, archived_sessions)
-        state = _classify(item, has_live_span=has_live, activity_ts=activity_ts, now=as_of)
+        state = _classify(
+            item,
+            has_live_span=has_live,
+            activity_ts=activity_ts,
+            now=as_of,
+            linked_liveness=linked_liveness,
+        )
         if state == "shelved":
             continue
         future_at = item.future_planned_at(as_of)
