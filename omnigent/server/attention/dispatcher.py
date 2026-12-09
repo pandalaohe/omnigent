@@ -120,6 +120,7 @@ class AttentionDispatcher:
         self._all_workspaces = all_workspaces
         self._last_housekeeping_at: float | None = None
         self._session_idle_cursor: str | None = None
+        self._stall_candidates: Any | None = None
         self._app: Any | None = None
         self._task: asyncio.Task[None] | None = None
 
@@ -307,7 +308,13 @@ class AttentionDispatcher:
             _logger.warning("Digest tick scan failed; continuing with wake scan", exc_info=True)
 
         from omnigent.server.attention.conditions import evaluate_tick_conditions
-        from omnigent.server.attention.stall import evaluate_stalls_and_done_unticked_tick
+        from omnigent.server.attention.stall import (
+            StallCandidateIndex,
+            evaluate_stalls_and_done_unticked_tick,
+        )
+
+        if self._stall_candidates is None:
+            self._stall_candidates = StallCandidateIndex()
 
         try:
             cond_fired, self._session_idle_cursor = await evaluate_tick_conditions(
@@ -340,6 +347,7 @@ class AttentionDispatcher:
                 target_host_key=self._target_host_key,
                 now=ts,
                 all_workspaces=self._all_workspaces,
+                candidate_index=self._stall_candidates,
             )
             stats["stalls_enqueued"] = stall_stats["stalls_enqueued"]
             stats["done_unticked_enqueued"] = stall_stats["done_unticked_enqueued"]
