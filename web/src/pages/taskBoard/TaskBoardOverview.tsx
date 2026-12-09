@@ -14,7 +14,7 @@ import {
 } from "lucide-react";
 import type { SystemStatusHost } from "@/hooks/useSystemStatus";
 import type { UsageAccountView } from "@/pages/usageBoard/usageBoardData";
-import type { BoardPreferences } from "./taskBoardPreferences";
+import type { BoardPreferenceChange, BoardPreferences } from "./taskBoardPreferences";
 import type {
   MergedOverview,
   OverviewProjectStats,
@@ -88,7 +88,8 @@ export function TaskBoardOverview({
   onRetryHosts,
   onNavigateView,
   onOpenWaitingPanel,
-  onOpenQuota,
+  updatePreferences,
+  saveFailed,
   onExpandTimeline,
   onSelectTask,
   onSelectSession,
@@ -103,7 +104,8 @@ export function TaskBoardOverview({
   onRetryHosts: () => void;
   onNavigateView: (view: "sessions" | "routes" | "history") => void;
   onOpenWaitingPanel: (kind: WaitKindId | "all") => void;
-  onOpenQuota: () => void;
+  updatePreferences: (change: BoardPreferenceChange) => boolean | void;
+  saveFailed?: boolean;
   onExpandTimeline: () => void;
   onSelectTask: (target: TimelineTarget) => void;
   onSelectSession: (sessionId: string) => void;
@@ -363,7 +365,8 @@ export function TaskBoardOverview({
         hostsLoading={hostsLoading}
         hostsFailed={hostsFailed}
         onRetryHosts={onRetryHosts}
-        onOpenQuota={onOpenQuota}
+        updatePreferences={updatePreferences}
+        saveFailed={saveFailed}
       />
     </section>
   );
