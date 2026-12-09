@@ -1,12 +1,14 @@
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { useRef, useState } from "react";
-import { MemoryRouter, useNavigate } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { afterEach, expect, it } from "vitest";
 import { resetRememberedPaneWidthForTesting } from "@/hooks/useRememberedPaneWidth";
 import { readPanelSizePreference } from "@/lib/panelSizePreferences";
 import { BoardFilterBar, useBoardFilters } from "./BoardFilterBar";
+import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { FixedPane, PinnedPager } from "./BoardPane";
 import { SidePanel, useBoardSidePanel } from "./SidePanel";
+import { BoardLayers, useBoardModal } from "./taskBoardLayers";
 import { packPages, useBoardPagination, usePackedPages } from "./boardPaging";
 import { hostLabel, Tag } from "./boardTags";
 import { useTaskBoardPaneWidth } from "./useTaskBoardPaneWidth";
@@ -297,6 +299,137 @@ it("replaces page rows, steps back through related items, and skips the panel on
   click("Browser back");
   expect(screen.queryByRole("complementary")).toBeNull();
 });
+
+it("keeps a card dismissible after Forward reaches a closed dialog", async () => {
+  function Relations() {
+    const modal = useBoardModal();
+    const navigate = useNavigate();
+    const [opened, setOpened] = useState(false);
+    return (
+      <>
+        <button
+          type="button"
+          onClick={() => {
+            setOpened(true);
+            modal.open();
+          }}
+        >
+          All relations
+        </button>
+        <Dialog
+          open={opened && modal.visible}
+          onOpenChange={(open) => {
+            if (!open) {
+              setOpened(false);
+              modal.close();
+            }
+          }}
+        >
+          <DialogContent aria-describedby={undefined}>
+            <DialogTitle>Relations</DialogTitle>
+            <button type="button" onClick={() => navigate("/c/example")}>
+              View session
+            </button>
+          </DialogContent>
+        </Dialog>
+      </>
+    );
+  }
+  function Fixture() {
+    const panel = useBoardSidePanel();
+    const navigate = useNavigate();
+    return (
+      <BoardLayers.Provider value={panel}>
+        <button type="button" onClick={() => panel.open("card")}>
+          Open card
+        </button>
+        <button type="button" onClick={() => navigate(1)}>
+          Browser forward
+        </button>
+        <SidePanel controller={panel} title="Details">
+          <Relations />
+        </SidePanel>
+      </BoardLayers.Provider>
+    );
+  }
+  function TestSession() {
+    const navigate = useNavigate();
+    return (
+      <button type="button" onClick={() => navigate(-1)}>
+        Back to board
+      </button>
+    );
+  }
+  render(
+    <MemoryRouter initialEntries={["/task-board"]}>
+      <Routes>
+        <Route path="/task-board" element={<Fixture />} />
+        <Route path="/c/example" element={<TestSession />} />
+      </Routes>
+    </MemoryRouter>,
+  );
+  const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+  click("Open card");
+  click("All relations");
+  fireEvent.keyDown(await screen.findByRole("dialog", { name: "Relations" }), { key: "Escape" });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  click("Browser forward");
+  const dialog = screen.queryByRole("dialog", { name: "Relations" });
+  if (dialog) fireEvent.keyDown(dialog, { key: "Escape" });
+  fireEvent.keyDown(window, { key: "Escape" });
+  expect(screen.queryByRole("complementary")).toBeNull();
+
+  click("Open card");
+  click("All relations");
+  click("View session");
+  click("Back to board");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  click("Browser forward");
+  expect(screen.getByRole("button", { name: "Back to board" })).toBeVisible();
+});
+
+it.each(["Close details panel", "Escape", "Browser back"])(
+  "keeps a page filter after dismissing a card with %s",
+  (dismiss) => {
+    function Fixture() {
+      const filters = useBoardFilters();
+      const panel = useBoardSidePanel(undefined, filters.search);
+      const navigate = useNavigate();
+      const { search } = useLocation();
+      return (
+        <>
+          <button type="button" onClick={() => panel.open("card")}>
+            Open card
+          </button>
+          <button type="button" onClick={() => filters.onFilterChange({ host: "desk" })}>
+            Filter to desk
+          </button>
+          <button type="button" onClick={() => navigate(-1)}>
+            Browser back
+          </button>
+          <output>{filters.filters.host ?? "All hosts"}</output>
+          <output aria-label="Filter URL">{search}</output>
+          <SidePanel controller={panel} title="Details">
+            Card
+          </SidePanel>
+        </>
+      );
+    }
+    render(
+      <MemoryRouter initialEntries={["/task-board#tab=routes"]}>
+        <Fixture />
+      </MemoryRouter>,
+    );
+    const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
+    click("Open card");
+    click("Filter to desk");
+    if (dismiss === "Escape") fireEvent.keyDown(window, { key: "Escape" });
+    else click(dismiss);
+    expect(screen.queryByRole("complementary")).toBeNull();
+    expect(screen.getByText("desk")).toBeVisible();
+    expect(screen.getByRole("status", { name: "Filter URL" })).toHaveTextContent("?host=desk");
+  },
+);
 
 it("replaces a modal with a nested card above the phone sheet", () => {
   function Fixture() {

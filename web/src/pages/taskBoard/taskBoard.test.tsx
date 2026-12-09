@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter } from "react-router-dom";
+import { Link, MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SESSION_NAVIGATION_STORAGE_KEY } from "@/lib/sessionNavigationPreferences";
 import { TASK_BOARD_PREFERENCES_EVENT } from "@/lib/userPreferencesSync";
@@ -1549,6 +1549,86 @@ it("restores the Sessions filter after another tab is opened", async () => {
   expect(await screen.findByRole("radio", { name: "Query" })).toBeChecked();
   fireEvent.click(screen.getByRole("radio", { name: "Sessions" }));
   expect(await screen.findByRole("searchbox", { name: "Search sessions" })).toHaveValue("runner");
+});
+
+it("restores the tab filter and scroll after Back from a real session route", async () => {
+  enableBoard("sessions");
+  mocks.sessions = [{ id: "first", title: "First runner", status: "running" }];
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  clients.push(client);
+  function SessionRoute() {
+    const navigate = useNavigate();
+    return (
+      <button type="button" onClick={() => navigate(-1)}>
+        Return to task board
+      </button>
+    );
+  }
+  render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={["/task-board"]}>
+        <Routes>
+          <Route
+            path="/task-board"
+            element={
+              <>
+                <Link to="/c/first">Open test session</Link>
+                <TaskBoardRoute />
+              </>
+            }
+          />
+          <Route path="/c/:id" element={<SessionRoute />} />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  fireEvent.change(await screen.findByRole("searchbox", { name: "Search sessions" }), {
+    target: { value: "runner" },
+  });
+  fireEvent.scroll(screen.getByTestId("task-board-scroll"), { target: { scrollTop: 120 } });
+  fireEvent.click(screen.getByRole("link", { name: "Open test session" }));
+  expect(screen.queryByRole("searchbox", { name: "Search sessions" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Return to task board" }));
+  expect(await screen.findByRole("searchbox", { name: "Search sessions" })).toHaveValue("runner");
+  expect(screen.getByTestId("task-board-scroll").scrollTop).toBe(120);
+});
+
+it("lists Timeline series whose last task closed today", async () => {
+  enableBoard("timeline");
+  const payload = emptyOverviewPayload();
+  const project = "finished-project";
+  const group = "released";
+  mocks.tasks.mockImplementation(async (path: string) => {
+    const url = new URL(path, "https://example.test");
+    if (url.pathname.endsWith("/overview")) {
+      return Response.json({
+        ...payload,
+        project: url.searchParams.get("project"),
+        timeline: {
+          ...payload.timeline,
+          closedScopes: [{ projectKey: project, groupId: group, name: "Released" }],
+        },
+        projects: [{ key: project, name: "Finished project", done24: 1 }],
+      });
+    }
+    return Response.json({ projects: [] });
+  });
+  renderBoard();
+  const choice = await screen.findByRole("option", { name: "Finished project" });
+  expect(choice).toHaveValue(project);
+  fireEvent.change(screen.getByRole("combobox", { name: "Timeline project" }), {
+    target: { value: project },
+  });
+  const series = await screen.findByRole("option", { name: "Released" });
+  expect(series).toHaveValue(`series:${group}`);
+  fireEvent.change(screen.getByRole("combobox", { name: "Timeline series" }), {
+    target: { value: `series:${group}` },
+  });
+  await waitFor(() =>
+    expect(mocks.tasks).toHaveBeenCalledWith(
+      `/v1/me/tasks/overview?project=${project}&group=${group}`,
+    ),
+  );
 });
 
 it("keeps Timeline navigation available on direct-link failure and avoids infinite detail spinner", async () => {

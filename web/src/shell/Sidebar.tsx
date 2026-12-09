@@ -175,6 +175,7 @@ import {
   useSearchParams,
 } from "@/lib/routing";
 import { SidebarHeaderActions, SidebarSearchButton } from "./SidebarHeaderActions";
+import { stripBasePath } from "@/lib/basePath";
 import omnigentWordmark from "@/assets/omnigent-wordmark.svg";
 import { Button } from "@/components/ui/button";
 import { OmniGlassSurface } from "@/components/OmniGlassSurface";
@@ -1181,7 +1182,7 @@ function SidebarImpl({
     if (replaceOverlayOnNavigate && e.currentTarget.origin === window.location.origin) {
       const { pathname, search, hash } = e.currentTarget;
       e.preventDefault();
-      navigate({ pathname, search, hash }, { replace: true });
+      navigate({ pathname: stripBasePath(pathname), search, hash }, { replace: true });
       return;
     }
     if (isMobileViewport() && !isSideBySideSidebarViewport()) onClose();

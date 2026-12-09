@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import case, func, select
@@ -19,6 +18,7 @@ from omnigent.server.task_board.overview import (
     DAY_SECONDS,
     FUTURE_WINDOW_SECONDS,
     _classify,
+    _group_display_name,
     _is_now,
     _normalize_session_id,
     _resolve_live_activity,
@@ -33,15 +33,6 @@ if TYPE_CHECKING:
 _WEEK_SECONDS = 7.0 * DAY_SECONDS
 _MONTH_SECONDS = 30.0 * DAY_SECONDS
 _DIRECT_PROJECT_OPEN_CAP = 500
-
-
-def _group_display_name(body: Mapping[str, Any]) -> str | None:
-    group = body.get("omnigent.ai:group")
-    if isinstance(group, Mapping):
-        raw = group.get("name")
-        if isinstance(raw, str) and raw.strip():
-            return raw.strip()
-    return None
 
 
 def _load_opened_project_rows(

@@ -55,12 +55,19 @@ export interface OverviewTimelineList<T = OverviewTaskItem> {
   items: T[];
 }
 
+export interface OverviewClosedScope {
+  projectKey: string;
+  groupId: string;
+  name: string | null;
+}
+
 export interface OverviewTimeline {
   pastFrom: string;
   now: string;
   futureTo: string;
   done24Total: number;
   started24Total: number;
+  closedScopes?: OverviewClosedScope[];
   done6h: OverviewTimelineBucket<OverviewClosedItem>[];
   done2h: OverviewTimelineBucket<OverviewClosedItem>[];
   started6h: OverviewTimelineBucket<OverviewTaskItem>[];
@@ -675,6 +682,10 @@ export function buildWideTimelineModel(
 }
 
 /** Fixed-schedule poll of GET /v1/me/tasks/overview (no WS re-list invalidations). */
+export function boardOverviewKey(project?: string | null, series?: string | null) {
+  return ["taskBoard", "overview", project ?? "", series ?? null] as const;
+}
+
 export function useTaskBoardOverview(
   project?: string | null,
   enabled = true,
@@ -682,7 +693,7 @@ export function useTaskBoardOverview(
 ) {
   const cadence = useBoardCadence();
   return useQuery({
-    queryKey: ["taskBoard", "overview", project ?? "", series ?? null],
+    queryKey: boardOverviewKey(project, series),
     enabled,
     queryFn: () => {
       const params = new URLSearchParams();

@@ -86,8 +86,8 @@ import {
 } from "./taskBoardOverviewData";
 import { TaskBoardOverview, TaskBoardOverviewWaitDrawer } from "./TaskBoardOverview";
 import { TaskBoardTimelinePage, type TimelineTarget } from "./TaskBoardTimeline";
-import { BoardTabState } from "./taskBoardTabState";
-import { BoardLayers } from "./taskBoardLayers";
+import { BoardTabState, useBoardTabMemory } from "./taskBoardTabState";
+import { BOARD_OPEN_ITEM_PARAM, BoardLayers } from "./taskBoardLayers";
 import { useBoardKeyboard } from "./boardKeyboard";
 import {
   deleteTaskBoardFollow,
@@ -143,11 +143,13 @@ function ReadFailure({ label, retry }: { label: string; retry: () => void }) {
 
 export function TaskBoardPage() {
   const [preferences, updatePreferences, storage] = useBoardPreferences();
-  const tabState = useRef(new Map<string, unknown>());
+  const { state, owner } = useBoardTabMemory();
   return (
     <BoardRefreshContext.Provider value={preferences.refresh}>
-      <BoardTabState.Provider value={tabState.current}>
+      <BoardTabState.Provider value={state.tabState}>
         <TaskBoardContent
+          key={owner}
+          memory={state}
           preferences={preferences}
           updatePreferences={updatePreferences}
           storage={storage}
@@ -161,10 +163,12 @@ function TaskBoardContent({
   preferences,
   updatePreferences,
   storage,
+  memory,
 }: {
   preferences: ReturnType<typeof useBoardPreferences>[0];
   updatePreferences: ReturnType<typeof useBoardPreferences>[1];
   storage: string;
+  memory: ReturnType<typeof useBoardTabMemory>["state"];
 }) {
   const location = useLocation();
   const mobile = useIsMobileViewport();
@@ -188,28 +192,44 @@ function TaskBoardContent({
   const quota = useBoardQuota();
   const schedule = useBoardSchedule();
   const appearance = useBoardAppearance(preferences);
-  const boardFilters = useBoardFilters();
+  const boardFilters = useBoardFilters(memory.filters);
   const pageHeader = useRef<HTMLElement>(null);
   const detailReturnTarget = useRef<HTMLDivElement>(null);
-  const sidePanel = useBoardSidePanel(detailReturnTarget);
+  const sidePanel = useBoardSidePanel(detailReturnTarget, boardFilters.search);
   const panelOpen = sidePanel.item !== null;
-  const tabRoutes = useRef(new Map<BoardPage, { hash: string; search: string }>());
-  const tabScroll = useRef(new Map<BoardPage, number>());
+  const { tabRoutes, tabScroll } = memory;
   useLayoutEffect(() => {
-    const params = new URLSearchParams(location.search);
-    params.delete("detail");
-    tabRoutes.current.set(view, { hash: location.hash, search: params.toString() });
-  }, [location.hash, location.search, view]);
+    const params = new URLSearchParams(boardFilters.search);
+    params.delete(BOARD_OPEN_ITEM_PARAM);
+    tabRoutes.set(view, { hash: location.hash, search: params.toString() });
+  }, [boardFilters.search, location.hash, tabRoutes, view]);
   useLayoutEffect(() => {
     const scroll = detailReturnTarget.current?.closest<HTMLElement>(
       "[data-testid=task-board-scroll]",
     );
     if (!scroll) return;
-    const save = () => tabScroll.current.set(view, scroll.scrollTop);
-    scroll.scrollTop = tabScroll.current.get(view) ?? 0;
+    const target = tabScroll.get(view) ?? 0;
+    scroll.scrollTop = target;
+    let restore: ResizeObserver | undefined;
+    const content = detailReturnTarget.current;
+    if (content && scroll.scrollTop < target && typeof ResizeObserver !== "undefined") {
+      restore = new ResizeObserver(() => {
+        if (scroll.scrollHeight - scroll.clientHeight < target) return;
+        scroll.scrollTop = target;
+        restore?.disconnect();
+        restore = undefined;
+      });
+      restore.observe(content);
+    }
+    const save = () => {
+      if (!restore) tabScroll.set(view, scroll.scrollTop);
+    };
     scroll.addEventListener("scroll", save, { passive: true });
-    return () => scroll.removeEventListener("scroll", save);
-  }, [view]);
+    return () => {
+      restore?.disconnect();
+      scroll.removeEventListener("scroll", save);
+    };
+  }, [tabScroll, view]);
   useLayoutEffect(() => {
     if (!panelOpen) return;
     const header = pageHeader.current;
@@ -420,7 +440,7 @@ function TaskBoardContent({
   const switchTab = useCallback(
     (nextView: BoardPage, filters?: BoardFilters, timelineHash?: string) => {
       setSidePanelContextTasks([]);
-      const saved = tabRoutes.current.get(nextView);
+      const saved = tabRoutes.get(nextView);
       const search = writeBoardFilters(
         new URLSearchParams(location.search),
         filters ?? readBoardFilters(new URLSearchParams(saved?.search)),
@@ -432,7 +452,7 @@ function TaskBoardContent({
           : saved?.hash || (nextView === "timeline" ? "#tab=tl" : `#tab=${nextView}`));
       sidePanel.changeTab(hash, search, nextView === view);
     },
-    [location.hash, location.search, sidePanel, view],
+    [location.hash, location.search, sidePanel, tabRoutes, view],
   );
 
   const openTimelinePage = useCallback(
@@ -631,6 +651,7 @@ function TaskBoardContent({
       {isTimeline ? (
         <TaskBoardTimelinePage
           timeline={mergedOverview?.timeline ?? null}
+          overview={overviewQuery.data}
           scopeTitle={scopeTitle}
           loading={overviewQuery.isPending && !mergedOverview}
           error={overviewQuery.isError && !mergedOverview}

@@ -18,20 +18,35 @@ interface Layer {
 }
 const EMPTY_LAYERS: Layer[] = [];
 
+export function boardTabEntryKey(location: ReturnType<typeof useLocation>): string {
+  const key = location.state?.taskBoardTabKey;
+  return typeof key === "string" ? key : location.key;
+}
+
 export function isTaskBoardSidebarEntry(state: unknown): boolean {
   return (
     (state as { taskBoardLayers?: Layer[] } | null)?.taskBoardLayers?.at(-1)?.kind === "sidebar"
   );
 }
 
-export function useTaskBoardLayers() {
+export function useTaskBoardLayers(canonicalSearch?: string) {
   const location = useLocation();
   const navigate = useNavigate();
-  const layers: Layer[] = location.state?.taskBoardLayers ?? EMPTY_LAYERS;
+  const historyLayers: Layer[] = location.state?.taskBoardLayers ?? EMPTY_LAYERS;
+  const activeModals = useRef(new Set<string>());
+  const last = historyLayers.at(-1);
+  // A retired modal still occupies a browser entry. Ignore its UI without
+  // moving the browser, so Forward can reach any later destination.
+  const retiredModal = last?.kind === "modal" && !activeModals.current.has(last.id);
+  const layers = retiredModal ? historyLayers.slice(0, -1) : historyLayers;
   const params = new URLSearchParams(location.search);
+  const currentSearch = params.toString();
   const item = params.get(BOARD_OPEN_ITEM_PARAM);
   const panelIndex = layers.findIndex(({ kind }) => kind === "panel");
   const top = layers.at(-1);
+  const forgetModal = useCallback((id: string) => {
+    activeModals.current.delete(id);
+  }, []);
   const pending = useRef<{ from: string | null; finish: () => void } | null>(null);
 
   useEffect(() => {
@@ -39,22 +54,33 @@ export function useTaskBoardLayers() {
     if (transition && transition.from !== location.key) {
       pending.current = null;
       transition.finish();
+      return;
     }
-  }, [location.key]);
+    if (canonicalSearch !== undefined && canonicalSearch !== currentSearch) {
+      navigate(
+        { pathname: location.pathname, hash: location.hash, search: canonicalSearch },
+        {
+          replace: true,
+          state: { ...location.state, taskBoardTabKey: boardTabEntryKey(location) },
+        },
+      );
+    }
+  }, [canonicalSearch, currentSearch, location, navigate]);
 
   function write(
     next: Layer[],
     detail: string | null,
     replace: boolean,
     hash = location.hash,
-    search = location.search,
+    search = canonicalSearch ?? location.search,
+    tabKey: string | null = boardTabEntryKey(location),
   ) {
     const query = new URLSearchParams(search);
     if (detail === null) query.delete(BOARD_OPEN_ITEM_PARAM);
     else query.set(BOARD_OPEN_ITEM_PARAM, detail);
     navigate(
       { pathname: location.pathname, search: query.toString(), hash },
-      { replace, state: { ...location.state, taskBoardLayers: next } },
+      { replace, state: { ...location.state, taskBoardLayers: next, taskBoardTabKey: tabKey } },
     );
   }
 
@@ -75,27 +101,29 @@ export function useTaskBoardLayers() {
     if (top?.kind === "modal") {
       write([...layers.slice(0, -1), entry], id, true);
     } else if (origin === "panel") {
-      write([...layers, entry], id, false);
+      write([...layers, entry], id, retiredModal);
     } else if (panelIndex >= 0) {
       const keep = origin === "replace" ? layers.length : panelIndex + 1;
       entry.fromLinkedPanel = layers[keep - 1].fromLinkedPanel;
-      rewind(layers.length - keep, () => write([...layers.slice(0, keep - 1), entry], id, true));
+      rewind(historyLayers.length - keep, () =>
+        write([...layers.slice(0, keep - 1), entry], id, true),
+      );
     } else if (item !== null) {
       write(layers, id, true);
     } else {
-      write([...layers, entry], id, false);
+      write([...layers, entry], id, retiredModal);
     }
   }
 
   function closePanel() {
     if (panelIndex < 0) {
-      write(layers, null, true);
+      rewind(Number(retiredModal), () => write(layers, null, true));
       return;
     }
     const beforePanel = layers.slice(0, panelIndex);
     const opensFromDeepLink = layers[panelIndex].fromLinkedPanel;
     rewind(
-      layers.length - panelIndex,
+      historyLayers.length - panelIndex,
       opensFromDeepLink ? () => write(beforePanel, null, true) : undefined,
     );
   }
@@ -105,27 +133,28 @@ export function useTaskBoardLayers() {
       hash === location.hash &&
       search.replace(/^\?/, "") === location.search.replace(/^\?/, "") &&
       !item &&
-      layers.length === 0
+      historyLayers.length === 0
     )
       return;
     const linked = layers[0]?.fromLinkedPanel ?? (layers.length === 0 && item !== null);
-    rewind(layers.length, () => {
+    rewind(historyLayers.length, () => {
       if (!replace && linked) {
         // A shared URL may already contain a panel, with no clean entry to rewind to.
-        pending.current = { from: null, finish: () => write([], null, false, hash, search) };
+        pending.current = { from: null, finish: () => write([], null, false, hash, search, null) };
         write([], null, true);
       } else {
-        write([], null, replace, hash, search);
+        write([], null, replace, hash, search, null);
       }
     });
   }
 
   function openLayer(kind: "modal" | "sheet" | "sidebar", id: string) {
     if (layers.some((layer) => layer.kind === kind)) return;
+    if (kind === "modal") activeModals.current.add(id);
     write(
       [...layers, { kind, id, fromLinkedPanel: layers.length === 0 && item !== null }],
       item,
-      false,
+      retiredModal,
     );
   }
 
@@ -136,9 +165,10 @@ export function useTaskBoardLayers() {
       top?.kind === "panel" && (panelIndex < layers.length - 1 || top.fromLinkedPanel === true),
     openPanel,
     closePanel,
-    closeTop: () => rewind(layers.length ? 1 : 0),
+    closeTop: () => rewind(top ? (retiredModal ? 2 : 1) : 0),
     changeTab,
     openLayer,
+    forgetModal,
   };
 }
 
@@ -147,6 +177,8 @@ export const BoardLayers = createContext<ReturnType<typeof useTaskBoardLayers> |
 export function useBoardModal() {
   const layers = useContext(BoardLayers);
   const id = useId();
+  const forgetModal = layers?.forgetModal;
+  useLayoutEffect(() => () => forgetModal?.(id), [forgetModal, id]);
   const current = useRef(layers);
   useLayoutEffect(() => {
     current.current = layers;
@@ -156,7 +188,10 @@ export function useBoardModal() {
   }, [layers]);
   const close = useCallback(() => {
     const active = current.current;
-    if (active?.top?.kind === "modal" && active.top.id === id) active.closeTop();
+    if (active?.top?.kind === "modal" && active.top.id === id) {
+      active.forgetModal(id);
+      active.closeTop();
+    }
   }, [id]);
   const open = useCallback(() => current.current?.openLayer("modal", id), [id]);
   return {

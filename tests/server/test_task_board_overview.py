@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -17,8 +18,13 @@ from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import UnifiedAuthProvider
 from omnigent.server.routes.task_board import create_task_board_router
+from omnigent.server.task_board import overview
 from omnigent.server.task_board.models import TaskBoardLimits, parse_report, utc_text
-from omnigent.server.task_board.overview import read_task_board_overview
+from omnigent.server.task_board.overview import (
+    OverviewOpenIndex,
+    _OpenItemSummary,
+    read_task_board_overview,
+)
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.task_board_store import TaskBoardStore
 
@@ -66,8 +72,9 @@ def project_store(db_uri: str) -> SqlAlchemyProjectStore:
 
 @pytest.fixture
 async def overview_client(
-    store: TaskBoardStore, project_store: SqlAlchemyProjectStore
+    store: TaskBoardStore, project_store: SqlAlchemyProjectStore, monkeypatch: pytest.MonkeyPatch
 ) -> AsyncIterator[httpx.AsyncClient]:
+    monkeypatch.setattr(overview, "time", SimpleNamespace(time=lambda: NOW.timestamp()))
     app = FastAPI()
     app.state.project_store = project_store
     app.include_router(
@@ -312,7 +319,10 @@ async def test_overview_endpoint_now_rule_stalled_waiting_timeline_and_projects(
             updated=NOW - timedelta(hours=5),
             progress="completed",
             progressUpdated=utc_text((NOW - timedelta(hours=5)).timestamp()),
-            **{"omnigent.ai:key": "BET-2"},
+            **{
+                "omnigent.ai:key": "BET-2",
+                "omnigent.ai:group": {"id": "shipped", "name": "Shipped"},
+            },
         ),
     ]
     store.write(
@@ -378,6 +388,11 @@ async def test_overview_endpoint_now_rule_stalled_waiting_timeline_and_projects(
     projects_by_key = {p["key"]: p for p in body["projects"]}
     assert projects_by_key[proj_alpha.id]["name"] == "Alpha Workspace"
     assert projects_by_key[proj_beta.id]["name"] == "Beta Service"
+    assert {
+        "projectKey": proj_beta.id,
+        "groupId": "shipped",
+        "name": "Shipped",
+    } in body["timeline"]["closedScopes"]
 
     scoped = await overview_client.get(
         "/v1/me/tasks/overview", params={"project": proj_alpha.id, "group": "release"}
@@ -394,6 +409,80 @@ async def test_overview_endpoint_now_rule_stalled_waiting_timeline_and_projects(
     scoped_body = scoped.json()
     assert scoped_body["project"] == proj_beta.id
     assert [p["key"] for p in scoped_body["projects"]] == [proj_beta.id]
+
+
+def test_series_overview_does_not_load_unrelated_series(
+    db_uri: str, store: TaskBoardStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    old = NOW - timedelta(days=5)
+    target = _task("target", updated=old, **{"omnigent.ai:group": {"id": "target"}})
+    engine = get_or_create_engine(db_uri)
+    loaded: list[str] = []
+    statements: list[str] = []
+    touched_groups: list[str] = []
+    original_getattribute = _OpenItemSummary.__getattribute__
+
+    def record_access(summary: _OpenItemSummary, name: str) -> Any:
+        value = original_getattribute(summary, name)
+        if name == "group_id":
+            touched_groups.append(value)
+        return value
+
+    monkeypatch.setattr(_OpenItemSummary, "__getattribute__", record_access)
+
+    def record_row(row: SqlTaskBoardItem, _context: Any) -> None:
+        loaded.append(row.uid)
+
+    def record_statement(
+        _conn: Any, _cursor: Any, statement: str, _params: Any, _context: Any, _many: Any
+    ) -> None:
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+
+    def measure(noise_count: int) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
+        noise = [
+            _task(f"noise-{index}", updated=old, **{"omnigent.ai:group": {"id": "other"}})
+            for index in range(noise_count)
+        ]
+        store.write(
+            OWNER,
+            "same-project",
+            _parse(_group(target, *noise)),
+            old + timedelta(seconds=noise_count),
+        )
+        index = OverviewOpenIndex()
+
+        def read_series() -> tuple[int, int, int]:
+            loaded.clear()
+            statements.clear()
+            touched_groups.clear()
+            result = read_task_board_overview(
+                store,
+                OWNER,
+                project="src:same-project",
+                group="target",
+                now=NOW.timestamp(),
+                open_index=index,
+            )
+            assert [item["uid"] for item in result["timeline"]["unplannedTodo"]["items"]] == [
+                "target"
+            ]
+            return len(statements), len(loaded), len(touched_groups)
+
+        cold = read_series()
+        read_task_board_overview(store, OWNER, now=NOW.timestamp(), open_index=index)
+        return cold, read_series()
+
+    event.listen(SqlTaskBoardItem, "load", record_row)
+    event.listen(engine, "before_cursor_execute", record_statement)
+    try:
+        small = measure(2)
+        large = measure(2002)
+        assert large == small
+        assert all(rows <= 1 for _, rows, _ in large)
+    finally:
+        event.remove(SqlTaskBoardItem, "load", record_row)
+        event.remove(engine, "before_cursor_execute", record_statement)
 
 
 def test_overview_cost_per_trigger_and_pg_explain(db_uri: str, store: TaskBoardStore) -> None:
@@ -582,6 +671,7 @@ def test_overview_done24_exact_above_200_closes_and_partial_hours(
                 updated=closed_at,
                 progress="completed",
                 progressUpdated=utc_text(closed_at.timestamp()),
+                **{"omnigent.ai:group": {"id": "outside-window"}},
             )
         )
 
@@ -594,6 +684,7 @@ def test_overview_done24_exact_above_200_closes_and_partial_hours(
                 updated=closed_at,
                 progress="completed",
                 progressUpdated=utc_text(closed_at.timestamp()),
+                **{"omnigent.ai:group": {"id": "outside-detail-cap"}},
             )
         )
 
@@ -646,6 +737,10 @@ def test_overview_done24_exact_above_200_closes_and_partial_hours(
     assert data["timeline"]["done2h"][0]["count"] == 15
     assert data["timeline"]["done2h"][11]["count"] == 15
     assert data["projects"][0]["done24"] == expected_total
+    assert {scope["groupId"] for scope in data["timeline"]["closedScopes"]} == {
+        "",
+        "outside-detail-cap",
+    }
 
     engine = get_or_create_engine(db_uri)
     captured: list[tuple[str, Any]] = []

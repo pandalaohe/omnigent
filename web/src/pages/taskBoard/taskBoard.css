@@ -1321,11 +1321,14 @@
 }
 @container (max-width:620px) {
   .tb-page .tb-page-header {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
     min-height: 54px;
     gap: 6px;
   }
   .tb-page .tb-view-tabs {
     order: 1;
+    grid-column: 1 / -1;
     width: 100%;
     gap: 0;
     border-bottom: 1px solid var(--border);
@@ -1350,6 +1353,8 @@
   }
   .tb-header-controls {
     justify-content: flex-end;
+    min-width: 0;
+    margin-left: 0;
     gap: 5px;
   }
   .tb-header-controls .tb-clock,

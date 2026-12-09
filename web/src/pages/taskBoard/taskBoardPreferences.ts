@@ -44,7 +44,10 @@ export interface SavedBoardView extends SavedBoardFilter {
   foldShelved?: boolean;
   foldedLanes?: string[];
 }
-export type BoardViewControls = ReturnType<typeof useBoardFilters> & {
+export type BoardViewControls = Pick<
+  ReturnType<typeof useBoardFilters>,
+  "filters" | "onFilterChange"
+> & {
   sidePanel: ReturnType<typeof useBoardSidePanel>;
   preferences: BoardPreferences;
   updatePreferences: (change: BoardPreferenceChange) => boolean;

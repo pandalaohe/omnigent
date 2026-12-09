@@ -7,8 +7,8 @@ import { t } from "./taskBoardText";
 
 export const BOARD_SIDE_PANEL_ID = "task-board-side-panel";
 
-export function useBoardSidePanel(returnFocus?: RefObject<HTMLElement | null>) {
-  const layers = useTaskBoardLayers();
+export function useBoardSidePanel(returnFocus?: RefObject<HTMLElement | null>, search?: string) {
+  const layers = useTaskBoardLayers(search);
   const { item, openPanel, closePanel } = layers;
   const opener = useRef<HTMLElement | null>(null);
   const [pinned, setPinned] = useState(false);

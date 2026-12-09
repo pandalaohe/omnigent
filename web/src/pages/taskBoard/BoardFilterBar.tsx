@@ -2,6 +2,7 @@ import { useRef, type ReactNode } from "react";
 import { Combobox, COMBOBOX_OPTION_THRESHOLD } from "@/components/ui/combobox";
 import { useLocation, useNavigate } from "@/lib/routing";
 import { useBoardKeyboard } from "./boardKeyboard";
+import { boardTabEntryKey } from "./taskBoardLayers";
 import { t } from "./taskBoardText";
 
 export const boardFilterFields = [
@@ -54,21 +55,29 @@ export function writeBoardFilters(params: URLSearchParams, filters: BoardFilters
   return next;
 }
 
-export function useBoardFilters() {
+export function useBoardFilters(savedFilters?: Map<string, BoardFilters>) {
   const location = useLocation();
   const navigate = useNavigate();
   const params = new URLSearchParams(location.search);
+  const localFilters = useRef(new Map<string, BoardFilters>());
+  const memory = savedFilters ?? localFilters.current;
+  const tabKey = boardTabEntryKey(location);
+  const filters = memory.get(tabKey) ?? readBoardFilters(params);
   return {
-    filters: readBoardFilters(params),
-    onFilterChange: (filters: BoardFilters) =>
+    filters,
+    search: writeBoardFilters(params, filters).toString(),
+    onFilterChange: (nextFilters: BoardFilters) => {
+      memory.set(tabKey, nextFilters);
+      if (memory.size > 100) memory.delete(memory.keys().next().value!);
       navigate(
         {
           pathname: location.pathname,
           hash: location.hash,
-          search: writeBoardFilters(params, filters).toString(),
+          search: writeBoardFilters(params, nextFilters).toString(),
         },
-        { replace: true, state: location.state },
-      ),
+        { replace: true, state: { ...location.state, taskBoardTabKey: tabKey } },
+      );
+    },
   };
 }
 
@@ -78,7 +87,7 @@ export function BoardFilterBar({
   options,
   savedFilters = EMPTY_SAVED_FILTERS,
   extra,
-}: ReturnType<typeof useBoardFilters> & {
+}: Pick<ReturnType<typeof useBoardFilters>, "filters" | "onFilterChange"> & {
   options: BoardFilterOptions;
   savedFilters?: SavedBoardFilter[];
   extra?: ReactNode;

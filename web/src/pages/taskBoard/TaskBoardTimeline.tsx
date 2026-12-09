@@ -1,11 +1,14 @@
 import { CalendarClockIcon, CheckIcon, ClockIcon, PlayIcon } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import * as PopoverPrimitive from "radix-ui/popover";
+import { useQueryClient } from "@tanstack/react-query";
 import { boardExitProps } from "@/lib/boardFrame";
 import { Link } from "@/lib/routing";
 import {
   buildNarrowTimelineModel,
   buildWideTimelineModel,
+  boardOverviewKey,
+  type OverviewResponse,
   type OverviewClosedItem,
   type OverviewTaskItem,
   type OverviewTimeline,
@@ -710,6 +713,7 @@ export function TaskBoardTimeline({
 
 export function TaskBoardTimelinePage({
   timeline,
+  overview,
   scopeTitle,
   loading,
   error,
@@ -720,6 +724,7 @@ export function TaskBoardTimelinePage({
   onSelectTask,
 }: {
   timeline: OverviewTimeline | null;
+  overview?: OverviewResponse;
   scopeTitle?: string | null;
   loading?: boolean;
   error?: boolean;
@@ -730,15 +735,42 @@ export function TaskBoardTimelinePage({
   onSelectTask: (target: TimelineTarget) => void;
 }) {
   const tree = useTaskBoardTree(project, null);
-  const projects = tree.data?.projects ?? [];
-  const current = projects.find((entry) => entry.key === project);
-  const group = current?.series.find(({ id }) => id === series);
-  const projectLabel = current?.name || scopeTitle || project || t("overview.timeline.allProjects");
+  const client = useQueryClient();
+  const allOverview = client.getQueryData<OverviewResponse>(boardOverviewKey());
+  const projectOverview = project
+    ? client.getQueryData<OverviewResponse>(boardOverviewKey(project))
+    : undefined;
+  const projects = new Map<string, string | null>();
+  const groups = new Map<string, string | null>();
+  // Broader projections may already be cached from before the user narrowed the
+  // scope. Keep their choices available without issuing a broader request.
+  for (const reading of new Set([allOverview, projectOverview, overview])) {
+    for (const { key, name } of reading?.projects ?? []) projects.set(key, name);
+    for (const scope of reading?.timeline?.closedScopes ?? []) {
+      if (!projects.has(scope.projectKey)) projects.set(scope.projectKey, null);
+      if (scope.projectKey === project && (!groups.has(scope.groupId) || scope.name)) {
+        groups.set(scope.groupId, scope.name);
+      }
+    }
+  }
+  for (const entry of tree.data?.projects ?? []) {
+    if (entry.name || !projects.has(entry.key)) projects.set(entry.key, entry.name);
+    if (entry.key !== project) continue;
+    for (const { id, name } of entry.series) {
+      if (name || !groups.has(id)) groups.set(id, name);
+    }
+  }
+  const hasProject = project !== null && projects.has(project);
+  const projectLabel =
+    (project && projects.get(project)) ||
+    scopeTitle ||
+    project ||
+    t("overview.timeline.allProjects");
   const heading = t("overview.timeline.pageTitle", {
     scope:
       series === null
         ? projectLabel
-        : `${projectLabel} › ${group?.name || series || t("tree.ungroupedSeries")}`,
+        : `${projectLabel} › ${groups.get(series) || series || t("tree.ungroupedSeries")}`,
   });
   return (
     <section className="tb-tl-page" aria-label={heading}>
@@ -755,10 +787,10 @@ export function TaskBoardTimelinePage({
           onChange={(event) => onScopeChange(event.target.value || null)}
         >
           <option value="">{t("overview.timeline.allProjects")}</option>
-          {project && !current && <option value={project}>{projectLabel}</option>}
-          {projects
-            .filter(({ key }) => key !== "")
-            .map(({ key, name }) => (
+          {project && !hasProject && <option value={project}>{projectLabel}</option>}
+          {[...projects]
+            .filter(([key]) => key !== "")
+            .map(([key, name]) => (
               <option key={key} value={key}>
                 {name || key}
               </option>
@@ -774,10 +806,10 @@ export function TaskBoardTimelinePage({
             }
           >
             <option value="">{t("overview.timeline.allSeries")}</option>
-            {series !== null && !group && (
+            {series !== null && !groups.has(series) && (
               <option value={`series:${series}`}>{series || t("tree.ungroupedSeries")}</option>
             )}
-            {current?.series.map(({ id, name }) => (
+            {[...groups].map(([id, name]) => (
               <option key={id} value={`series:${id}`}>
                 {name || id || t("tree.ungroupedSeries")}
               </option>
