@@ -47,6 +47,7 @@ from omnigent.harness_availability import HarnessAvailability
 from omnigent.host.frames import (
     CAP_CODEX_SIDE_CHAT,
     CAP_KEEP_WARM,
+    HarnessAdmission,
     HostAgentSettingsResultFrame,
     HostContextInventoryV2ResultFrame,
     HostHelloFrame,
@@ -568,6 +569,8 @@ class HostConnection:
     connected_at: float
     last_frame_at: float
     last_frame_monotonic: float = field(default_factory=time.monotonic, kw_only=True)
+    # (monotonic receive time, canonical harness id → launcher admission).
+    harness_admission: tuple[float, dict[str, HarnessAdmission]] | None = None
     diagnostics: TunnelDiagnostics = field(default_factory=TunnelDiagnostics)
     retirement_reason: str | None = None
     sender_end_reason: str | None = None

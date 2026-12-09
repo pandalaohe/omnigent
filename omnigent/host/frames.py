@@ -208,7 +208,17 @@ SERVER_CAPABILITIES_HEADER = "X-Omnigent-Server-Capabilities"
 # The server accepts ``"tmux-unavailable"`` readiness. An older server's live
 # readiness decoder rejects the whole frame for it, so hosts down-map it to True.
 SERVER_CAP_TMUX_READINESS = "tmux_readiness"
-SERVER_CAPABILITIES: list[str] = [SERVER_CAP_TMUX_READINESS]
+# The server stores ``host.harness_admission`` reports; older servers reject the kind.
+SERVER_CAP_HARNESS_ADMISSION = "harness_admission"
+SERVER_CAPABILITIES: list[str] = [SERVER_CAP_TMUX_READINESS, SERVER_CAP_HARNESS_ADMISSION]
+
+# Hosts refresh launcher admission reports this often; the server ignores a
+# report older than the max age, so a stalled probe stops steering choices.
+HARNESS_ADMISSION_REFRESH_S = 60
+HARNESS_ADMISSION_MAX_AGE_S = 150
+ADMISSION_MAX_HARNESSES = 16
+_ADMISSION_MAX_PREFIXES = 64
+_ADMISSION_MAX_PREFIX_LEN = 128
 
 
 def parse_server_capabilities(header_value: str | None) -> frozenset[str]:
@@ -313,6 +323,7 @@ class HostFrameKind(str, Enum):
     HOST_RESTART_RESULT = "host_restart_result"
     CONNECTION_ERROR = "host.connection_error"
     HARNESS_READINESS = "host.harness_readiness"
+    HARNESS_ADMISSION = "host.harness_admission"
     CODEX_RATE_LIMITS = "host.codex_rate_limits"
     CLAUDE_USAGE = "host.claude_usage"
     LAUNCH_RUNNER = "host.launch_runner"
@@ -541,6 +552,52 @@ class HostHarnessReadinessFrame:
     configured_harnesses: dict[str, HarnessAvailability]
     harness_accounts: HarnessAccounts | None = None
     gateway_inference: dict[str, bool] | None = None
+
+
+@dataclass(frozen=True)
+class HarnessAdmission:
+    """Which launch models a launcher in front of a harness CLI admits now.
+
+    ``models`` maps model-id prefixes to admission; the longest matching prefix
+    decides. ``default`` covers a launch with no model or an unmatched one.
+    """
+
+    default: bool
+    models: dict[str, bool]
+
+    @classmethod
+    def from_payload(cls, payload: object) -> HarnessAdmission:
+        if not isinstance(payload, dict):
+            raise ValueError("admission report must be an object")
+        default = payload.get("default")
+        models = payload.get("models", {})
+        if (
+            not isinstance(default, bool)
+            or not isinstance(models, dict)
+            or len(models) > _ADMISSION_MAX_PREFIXES
+            or not all(
+                isinstance(prefix, str)
+                and 0 < len(prefix) <= _ADMISSION_MAX_PREFIX_LEN
+                and isinstance(admitted, bool)
+                for prefix, admitted in models.items()
+            )
+        ):
+            raise ValueError("invalid admission report")
+        return cls(default, dict(models))
+
+    def admits(self, model: str | None) -> bool:
+        best = ""
+        for prefix in self.models:
+            if model and len(prefix) > len(best) and model.startswith(prefix):
+                best = prefix
+        return self.models[best] if best else self.default
+
+
+@dataclass
+class HostHarnessAdmissionFrame:
+    """Latest admission per harness; a harness left out has no current report."""
+
+    admission: dict[str, HarnessAdmission]
 
 
 @dataclass
@@ -2291,6 +2348,7 @@ HostFrame = (
     | HostRestartResultFrame
     | HostConnectionErrorFrame
     | HostHarnessReadinessFrame
+    | HostHarnessAdmissionFrame
     | HostCodexRateLimitsFrame
     | HostClaudeUsageFrame
     | HostLaunchRunnerFrame
@@ -2514,6 +2572,8 @@ def encode_host_frame(frame: HostFrame) -> str:
                 "gateway_inference": frame.gateway_inference,
             }
         )
+    if isinstance(frame, HostHarnessAdmissionFrame):
+        return _encode_payload({"kind": HostFrameKind.HARNESS_ADMISSION.value, **asdict(frame)})
     if isinstance(frame, HostCodexRateLimitsFrame):
         return _encode_payload(
             {
@@ -3847,6 +3907,8 @@ def _decode_known_host_frame(
             )
         case HostFrameKind.HARNESS_READINESS:
             return _decode_harness_readiness(msg)
+        case HostFrameKind.HARNESS_ADMISSION:
+            return _decode_harness_admission(msg.get("admission"))
         case HostFrameKind.CODEX_RATE_LIMITS:
             return HostCodexRateLimitsFrame(
                 codex_rate_limits=validate_codex_rate_limits_snapshot(msg.get("codex_rate_limits"))
@@ -4242,6 +4304,17 @@ def _optional_codex_rate_limits_snapshot(msg: _JsonObject) -> _JsonObject | None
         return validate_codex_rate_limits_snapshot(msg.get("codex_rate_limits"))
     except ValueError:
         return None
+
+
+def _decode_harness_admission(raw: object) -> HostHarnessAdmissionFrame:
+    if not isinstance(raw, dict) or len(raw) > ADMISSION_MAX_HARNESSES:
+        raise ValueError("invalid harness admission frame")
+    admission: dict[str, HarnessAdmission] = {}
+    for harness, report in raw.items():
+        if not isinstance(harness, str) or not harness:
+            raise ValueError("invalid harness admission frame")
+        admission[harness] = HarnessAdmission.from_payload(report)
+    return HostHarnessAdmissionFrame(admission)
 
 
 def _decode_harness_readiness(msg: _JsonObject) -> HostHarnessReadinessFrame:

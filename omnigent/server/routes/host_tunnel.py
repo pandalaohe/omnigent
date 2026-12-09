@@ -52,6 +52,7 @@ from omnigent.host.frames import (
     HostDetectCredentialsResultFrame,
     HostFolderFactsResultFrame,
     HostFsResultFrame,
+    HostHarnessAdmissionFrame,
     HostHarnessLoginCancelResultFrame,
     HostHarnessLoginCompletedFrame,
     HostHarnessLoginResultFrame,
@@ -1102,6 +1103,12 @@ async def _receive_loop(
                     await on_host_update(host_id, conn.owner)
                 except Exception:
                     _logger.exception("on_host_update callback failed for %s", host_id)
+            continue
+
+        if isinstance(frame, HostHarnessAdmissionFrame):
+            conn.harness_admission = (
+                (time.monotonic(), frame.admission) if frame.admission else None
+            )
             continue
 
         if isinstance(frame, HostCodexRateLimitsFrame):

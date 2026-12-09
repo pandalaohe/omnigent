@@ -24,7 +24,9 @@ from omnigent.host.frames import (
     CAP_SKILL_CONTENT,
     SERVER_CAP_TMUX_READINESS,
     SERVER_CAPABILITIES_HEADER,
+    HarnessAdmission,
     HostConnectionErrorFrame,
+    HostHarnessAdmissionFrame,
     HostHarnessReadinessFrame,
     HostHelloFrame,
     HostImportedLocalSession,
@@ -1154,6 +1156,33 @@ async def test_host_tunnel_refreshes_harness_readiness_without_reconnect(
     assert conn is not None
     assert conn.hello.configured_harnesses == {"pi": True}
     assert updates == [_HOST_ID]
+
+
+async def test_host_tunnel_keeps_the_latest_harness_admission(
+    host_app: tuple[FastAPI, HostRegistry, HostStore],
+) -> None:
+    app, registry, _store = host_app
+    comm = await _connect_route(app, _TUNNEL_PATH)
+    await comm.send_input({"type": "websocket.receive", "text": _make_hello()})
+    await wait_for_tunnel_registration(comm, registry, _HOST_ID)
+    conn = registry.get(_HOST_ID)
+    assert conn is not None
+    assert conn.harness_admission is None
+
+    full = {"ag-acp": HarnessAdmission(default=False, models={"gemini-": False})}
+    for admission in (full, {}):
+        await comm.send_input(
+            {
+                "type": "websocket.receive",
+                "text": encode_host_frame(HostHarnessAdmissionFrame(admission)),
+            }
+        )
+        await poll_until_async(
+            lambda admission=admission: (
+                (conn.harness_admission[1] if conn.harness_admission else {}) == admission
+            ),
+            timeout_s=budget(1.0),
+        )
 
 
 async def test_host_tunnel_sets_offline_on_disconnect(

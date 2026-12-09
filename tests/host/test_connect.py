@@ -67,6 +67,7 @@ from omnigent.host.frames import (
     HostFolderFactsFrame,
     HostFolderFactsResultFrame,
     HostFsRequestFrame,
+    HostHarnessAdmissionFrame,
     HostHarnessLoginCancelFrame,
     HostHarnessLoginCancelResultFrame,
     HostHarnessLoginFrame,
@@ -2763,6 +2764,42 @@ async def test_periodic_readiness_refresh_reports_native_cli_loss(
     finally:
         await _cancel(task)
         _cleanup_host(host)
+
+
+async def test_live_host_relays_launcher_admission_and_clears_it_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A report goes out each refresh; when the command stops answering, one empty frame."""
+    from omnigent.host import harness_admission
+    from omnigent.host.frames import HarnessAdmission
+
+    full = {"ag-acp": HarnessAdmission(default=False, models={"gemini-": False})}
+    reports = [full, {}, {}]
+    probed = asyncio.Event()
+
+    def _probe(_cfg: object) -> dict[str, HarnessAdmission]:
+        if len(reports) == 1:
+            probed.set()
+        return reports.pop(0) if len(reports) > 1 else reports[0]
+
+    monkeypatch.setattr(harness_admission, "probe_harness_admission", _probe)
+    monkeypatch.setattr("omnigent.config.load_effective_config", lambda **_kwargs: {})
+    monkeypatch.setattr("omnigent.host.connect.HARNESS_ADMISSION_REFRESH_S", 0)
+    host = _make_host_process()
+    ws = _RecordingWS()
+
+    task = asyncio.create_task(host._harness_admission_loop(ws))
+    try:
+        await asyncio.wait_for(probed.wait(), timeout=2.0)
+        await asyncio.sleep(0.05)
+    finally:
+        await _cancel(task)
+
+    assert [decode_host_frame(sent) for sent in ws.sent] == [
+        HostHarnessAdmissionFrame(full),
+        HostHarnessAdmissionFrame({}),
+    ]
+    _cleanup_host(host)
 
 
 async def test_live_host_publishes_sanitized_codex_rate_limits(

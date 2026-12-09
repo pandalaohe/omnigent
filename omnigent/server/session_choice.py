@@ -39,6 +39,7 @@ from omnigent.server.session_choice_external import ExternalAdmission, ExternalA
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
+    from omnigent.host.frames import HarnessAdmission
     from omnigent.usage.contract import UsageAccountView, UsageWindowView
 
 CHOICE_LABEL = "omnigent.session_choice"
@@ -1282,6 +1283,11 @@ class ChoiceRequest:
     managed_models: Mapping[str, frozenset[str] | None] | None = None
     # A managed catalog can override routing-host readiness for an individual mapping.
     routing_host_unready: frozenset[str] = frozenset()
+    # Agent id → (its launcher's admission on the routing host, the agent's launch
+    # default model), for agents whose harness has a fresh admission report.
+    launcher_admission: Mapping[str, tuple[HarnessAdmission, str | None]] = field(
+        default_factory=dict
+    )
 
 
 @dataclass(frozen=True)
@@ -2163,6 +2169,16 @@ def _ability(
     return None
 
 
+def _launcher_refuses(settings: SessionChoice, link: Link, request: ChoiceRequest) -> bool:
+    """The routing host's launcher reports it would not admit this link's launch now."""
+    entry = request.launcher_admission.get(link.agent_id)
+    if entry is None:
+        return False
+    admission, launch_default = entry
+    model = _effective_model(settings, link, request) or launch_default
+    return not admission.admits(None if model == "__default__" else model)
+
+
 def _filter_link(
     settings: SessionChoice,
     work_type: WorkType,
@@ -2211,6 +2227,8 @@ def _filter_link(
         and link._model_resolution.outcome in {"missing", "unverified"}
     ):
         return Skipped(link, "model_unavailable")
+    if _launcher_refuses(settings, link, request):
+        return Skipped(link, "launcher_not_ready")
     caller_level = _ability(settings, request.caller_product, request.caller_model, request)
     level = _ability(settings, product, link.model, request)
     if caller_level is not None and level is not None and level < caller_level:
@@ -2266,7 +2284,8 @@ def link_closed(
         settings, link, request.products.get(link.agent_id, link.agent_id), request.provider_groups
     )
     return (
-        (request.link_exclusions or {}).get(link.agent_id, 0) > now
+        _launcher_refuses(settings, link, request)
+        or (request.link_exclusions or {}).get(link.agent_id, 0) > now
         or _paused_skip(settings, link, request) is not None
         or _pool_cooldown(pool, request, cooldowns) > now
         or _quota_failure(settings, work_type, link, request, readings, floor_off, now) is not None

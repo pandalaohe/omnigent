@@ -88,12 +88,15 @@ from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
 from omnigent.host.frames import (
     CAP_HOST_TERMINAL_LINKS,
     CAP_HOST_TERMINALS,
+    HARNESS_ADMISSION_REFRESH_S,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     HOST_CAPABILITIES,
     LAUNCH_HANDLER_FAILED_ERROR_CODE,
     RUNNER_LOG_TAIL_HEADING,
+    SERVER_CAP_HARNESS_ADMISSION,
     SERVER_CAPABILITIES_HEADER,
     WORKSPACE_MISSING_ERROR_CODE,
+    HarnessAdmission,
     HostAgentSettingsFrame,
     HostAgentSettingsResultFrame,
     HostClaudeUsageFrame,
@@ -114,6 +117,7 @@ from omnigent.host.frames import (
     HostFsRequestFrame,
     HostFsResultFrame,
     HostFsWriteFrame,
+    HostHarnessAdmissionFrame,
     HostHarnessLoginCancelFrame,
     HostHarnessLoginCancelResultFrame,
     HostHarnessLoginCompletedFrame,
@@ -6989,6 +6993,11 @@ class HostProcess:
         rate_limits_task = asyncio.create_task(
             self._codex_rate_limits_loop(ws), name="host-codex-rate-limits"
         )
+        admission_task = (
+            asyncio.create_task(self._harness_admission_loop(ws), name="host-harness-admission")
+            if SERVER_CAP_HARNESS_ADMISSION in self._server_capabilities
+            else None
+        )
         claude_usage_task = (
             asyncio.create_task(self._claude_usage_loop(ws), name="host-claude-usage")
             if claude_usage_enabled()
@@ -7046,6 +7055,10 @@ class HostProcess:
             rate_limits_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await rate_limits_task
+            if admission_task is not None:
+                admission_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await admission_task
             if claude_usage_task is not None:
                 claude_usage_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -7139,6 +7152,32 @@ class HostProcess:
                 )
                 published_configured = configured
                 published_gateway = gateway
+
+    async def _harness_admission_loop(
+        self,
+        ws: websockets.asyncio.client.ClientConnection,
+    ) -> None:
+        """Relay configured launcher admission reports; silent while none is configured."""
+        from omnigent.config import load_effective_config
+        from omnigent.host.harness_admission import probe_harness_admission
+
+        def probe() -> dict[str, HarnessAdmission]:
+            return probe_harness_admission(load_effective_config(ignore_invalid_user_config=True))
+
+        reported = False
+        while True:
+            try:
+                reports = await asyncio.to_thread(probe)
+                # An empty frame clears what this tunnel reported before.
+                if reports or reported:
+                    frame = HostHarnessAdmissionFrame(reports)
+                    await self._send_text(ws, self._encode_frame(frame))
+                    reported = bool(reports)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                _logger.debug("Harness admission probe unavailable", exc_info=True)
+            await asyncio.sleep(HARNESS_ADMISSION_REFRESH_S)
 
     async def _codex_rate_limits_loop(
         self,
