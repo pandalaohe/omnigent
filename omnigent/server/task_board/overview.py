@@ -1019,7 +1019,9 @@ def _build_overview_with_state(
         bucket_counts = select(closures.c.project_key, null(), bucket_expr, func.count()).group_by(
             closures.c.project_key, bucket_expr
         )
-        series = select(closures.c.project_key, closures.c.group_id, null(), null()).distinct()
+        # DISTINCT resolves an untyped NULL to text on PostgreSQL; type it to match the counts.
+        no_count = cast(null(), Integer)
+        series = select(closures.c.project_key, closures.c.group_id, no_count, no_count).distinct()
         exact_by_project: dict[str, int] = {}
         exact_done2h_counts = [0] * 12
         for raw_pk, raw_group, raw_idx, raw_cnt in session.execute(
