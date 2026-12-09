@@ -79,6 +79,7 @@ class AttentionPatch(_Body):
 
 class ChecklistAdd(_Body):
     text: str = Field(min_length=1, max_length=300)
+    done: bool = False
 
 
 class ChecklistTick(_Body):
@@ -566,7 +567,18 @@ def add_task_attention_routes(
         request: Request, body: ChecklistAdd, ref: str = Query(max_length=320)
     ) -> dict[str, Any]:
         owner, actor = await mutation(request)
-        return await asyncio.to_thread(attention.checklist_add, owner, actor.id, ref, body.text)
+        updated = await asyncio.to_thread(
+            attention.checklist_add, owner, actor.id, ref, body.text, done=body.done
+        )
+        if body.done:
+            await asyncio.to_thread(
+                _run_item_producers,
+                request,
+                owner,
+                updated["ref"],
+                kinds=("checklist_complete",),
+            )
+        return updated
 
     @router.patch("/attention/checklist")
     async def tick_line(

@@ -1213,6 +1213,13 @@ class TaskBoardStore:
                 raise ReportError("bad_value", "title", "Task title is required")
             close_checklist: list[dict[str, Any]] | None = None
             if kind == "closed":
+                target_progress = "completed" if disposition == "done" else "cancelled"
+                target_resolution = None if disposition == "done" else disposition
+                if (
+                    previous_progress == target_progress
+                    and body.get("omnigent.ai:resolution") == target_resolution
+                ):
+                    return self._entries(session, owner, [row], history=True)[0]
                 unticked = attention is not None and any(
                     not line.get("done") for line in attention.checklist
                 )

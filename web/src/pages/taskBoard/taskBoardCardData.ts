@@ -1,3 +1,6 @@
+import remarkGfm from "remark-gfm";
+import remarkParse from "remark-parse";
+import { unified } from "unified";
 import { isOpenTask, taskIdentity, taskProgress, type BoardTask } from "./taskBoardData";
 import { routeClosureMoment, routeState, type RouteState } from "./taskBoardRouteModel";
 
@@ -317,8 +320,39 @@ export interface CardChecklist {
 }
 
 const CHECKLIST_TEXT_LIMIT = 300;
-const FENCE_RE = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/;
-const DESCRIPTION_CHECKBOX_RE = /^[ \t]*[-*][ \t]+\[([ xX])\][ \t]+(\S.*?)[ \t]*$/;
+const markdownParser = unified().use(remarkParse).use(remarkGfm);
+
+interface MdastNode {
+  type?: string;
+  checked?: boolean | null;
+  value?: string;
+  children?: MdastNode[];
+}
+
+function mdastText(node: MdastNode): string {
+  if (typeof node.value === "string") return node.value;
+  if (!Array.isArray(node.children)) return "";
+  return node.children
+    .filter((child) => child.type !== "list")
+    .map(mdastText)
+    .join("");
+}
+
+function descriptionCheckboxes(markdown: string): { text: string; state: "open" | "done" }[] {
+  const tree = markdownParser.parse(markdown) as MdastNode;
+  const items: { text: string; state: "open" | "done" }[] = [];
+  const walk = (node: MdastNode) => {
+    if (node.type === "listItem" && typeof node.checked === "boolean") {
+      const text = mdastText(node).trim();
+      if (text) items.push({ text, state: node.checked ? "done" : "open" });
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) walk(child);
+    }
+  };
+  walk(tree);
+  return items;
+}
 
 function latestCloseChecklist(task: BoardTask): unknown[] | undefined {
   const history = task["omnigent.ai:history"];
@@ -355,20 +389,24 @@ function parseChecklistEntries(raw: unknown): CardChecklistItem[] {
   });
 }
 
-/** True when a closed task's latest close history entry carries a recorded checklist snapshot. */
+/** True when a closed native task's latest close history entry carries a recorded snapshot. */
 export function hasCloseChecklistSnapshot(task: BoardTask): boolean {
   return (
+    task["omnigent.ai:source"] === "native" &&
     !["needs-action", "in-process"].includes(taskProgress(task)) &&
     latestCloseChecklist(task) !== undefined
   );
 }
 
-/** Reported checklist, or for a closed task without one, the close-time snapshot from history. */
+/** Reported checklist from the source, or for a closed native task, its close history snapshot. */
 export function cardChecklist(task: BoardTask): CardChecklist {
   const atClose = !["needs-action", "in-process"].includes(taskProgress(task));
-  const reported = parseChecklistEntries(task["omnigent.ai:checklist"]);
   const items =
-    reported.length > 0 || !atClose ? reported : parseChecklistEntries(latestCloseChecklist(task));
+    task["omnigent.ai:source"] === "native"
+      ? atClose
+        ? parseChecklistEntries(latestCloseChecklist(task))
+        : []
+      : parseChecklistEntries(task["omnigent.ai:checklist"]);
   return {
     atClose,
     items,
@@ -390,11 +428,15 @@ function normalizeChecklistText(value: string): string {
 
 function clipChecklistText(value: string): string {
   const trimmed = value.trim();
-  if (trimmed.length <= CHECKLIST_TEXT_LIMIT) return trimmed;
-  return `${trimmed.slice(0, CHECKLIST_TEXT_LIMIT - 1).trimEnd()}…`;
+  const chars = Array.from(trimmed);
+  if (chars.length <= CHECKLIST_TEXT_LIMIT) return trimmed;
+  return `${chars
+    .slice(0, CHECKLIST_TEXT_LIMIT - 1)
+    .join("")
+    .trimEnd()}…`;
 }
 
-/** One-click mountable checklist items from a reported feed and markdown checkboxes in description. */
+/** One-click mountable checklist items from a reported feed and GFM checkboxes in description. */
 export function cardChecklistSuggestions(
   task: BoardTask,
   existing: { text: string }[] = [],
@@ -420,25 +462,8 @@ export function cardChecklistSuggestions(
   }
 
   if (typeof task.description === "string" && task.description) {
-    let fence = "";
-    for (const line of task.description.split(/\r?\n/)) {
-      const marker = FENCE_RE.exec(line);
-      if (marker && !fence) {
-        fence = marker[1];
-      } else if (
-        marker &&
-        fence &&
-        marker[1][0] === fence[0] &&
-        marker[1].length >= fence.length &&
-        !marker[2].trim()
-      ) {
-        fence = "";
-      } else if (!fence) {
-        const match = DESCRIPTION_CHECKBOX_RE.exec(line);
-        if (match) {
-          push(match[2], match[1] === " " ? "open" : "done", "description");
-        }
-      }
+    for (const item of descriptionCheckboxes(task.description)) {
+      push(item.text, item.state, "description");
     }
   }
 

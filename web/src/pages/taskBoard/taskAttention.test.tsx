@@ -777,13 +777,13 @@ describe("TaskAttentionBlocks", () => {
         });
       }
       if (url.startsWith("/v1/me/tasks/attention/checklist") && init?.method === "POST") {
-        const body = JSON.parse(String(init.body)) as { text: string };
+        const body = JSON.parse(String(init.body)) as { text: string; done?: boolean };
         detail.checklist = [
           ...detail.checklist,
           {
             id: `ck-new-${nextId++}`,
             text: body.text,
-            done: false,
+            done: Boolean(body.done),
             actor: "user:local",
             at: 1700000100,
             evidence: null,
@@ -823,25 +823,20 @@ describe("TaskAttentionBlocks", () => {
     expect(screen.queryByText("Dropped source item")).toBeNull();
     expect(screen.getByText("Verify close snapshot")).toBeTruthy();
 
-    // One-click mount of a done source item adds and ticks it.
+    // One-click mount of a done source item sends one atomic POST with done=true (no PATCH).
     fireEvent.click(screen.getByRole("button", { name: "Add Source done item to checklist" }));
     await waitFor(() =>
       expect(mocks.fetch).toHaveBeenCalledWith(
         "/v1/me/tasks/attention/checklist?ref=feed%2Frep-9",
         expect.objectContaining({
           method: "POST",
-          body: JSON.stringify({ text: "Source done item" }),
+          body: JSON.stringify({ text: "Source done item", done: true }),
         }),
       ),
     );
-    await waitFor(() =>
-      expect(mocks.fetch).toHaveBeenCalledWith(
-        "/v1/me/tasks/attention/checklist?ref=feed%2Frep-9&line=ck-new-1",
-        expect.objectContaining({
-          method: "PATCH",
-          body: JSON.stringify({ done: true }),
-        }),
-      ),
+    expect(mocks.fetch).not.toHaveBeenCalledWith(
+      expect.stringContaining("/v1/me/tasks/attention/checklist"),
+      expect.objectContaining({ method: "PATCH" }),
     );
 
     // One-click Add all mounts the remaining acceptance items.

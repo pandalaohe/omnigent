@@ -346,10 +346,31 @@ describe("card badge, steps, checklist and sessions", () => {
       "omnigent.ai:history": closedNative["omnigent.ai:history"],
     });
     expect(cardChecklist(reopened)).toEqual({ atClose: false, items: [], done: 0, total: 0 });
+
+    // Reported cards never fall back to unvalidated history properties.
+    const reportedWithHistory = task("rep-hist", {
+      "omnigent.ai:source": "feed",
+      progress: "completed",
+      "omnigent.ai:history": [
+        {
+          id: "h1",
+          time: "2026-12-08T03:00:00Z",
+          kind: "closed",
+          checklist: [{ text: "x".repeat(501), done: true, state: "bogus" }],
+        },
+      ],
+    });
+    expect(hasCloseChecklistSnapshot(reportedWithHistory)).toBe(false);
+    expect(cardChecklist(reportedWithHistory)).toEqual({
+      atClose: true,
+      items: [],
+      done: 0,
+      total: 0,
+    });
   });
 
-  it("extracts one-click checklist suggestions from source items and description outside fences", () => {
-    const longItem = "A".repeat(340);
+  it("extracts one-click checklist suggestions from source items and GFM description safely", () => {
+    const emojiOverflow = `${"A".repeat(298)}😀${"B".repeat(10)}`;
     const sourceTask = task("r-1", {
       "omnigent.ai:checklist": [
         { state: "open", text: "Run DB lanes" },
@@ -359,25 +380,30 @@ describe("card badge, steps, checklist and sessions", () => {
       description: [
         "## Acceptance",
         "- [ ] Run DB lanes",
-        "- [ ] Check API response",
+        "1. [ ] Check ordered task list",
+        "````md",
         "```md",
-        "- [ ] Ignore fenced example",
+        "- [ ] Ignore nested fenced example",
         "```",
-        `* [x] ${longItem}`,
+        "````",
+        `* [x] ${emojiOverflow}`,
       ].join("\n"),
     });
     const suggestions = cardChecklistSuggestions(sourceTask, [{ text: "Run DB lanes" }]);
     expect(suggestions).toEqual([
       { text: "Run DB lanes", state: "open", origin: "source", mounted: true },
       { text: "Update schema", state: "done", origin: "source", mounted: false },
-      { text: "Check API response", state: "open", origin: "description", mounted: false },
+      { text: "Check ordered task list", state: "open", origin: "description", mounted: false },
       {
-        text: `${"A".repeat(299)}…`,
+        text: `${"A".repeat(298)}😀…`,
         state: "done",
         origin: "description",
         mounted: false,
       },
     ]);
+    // Ensure clipping never produces a lone UTF-16 surrogate.
+    const serialized = JSON.stringify(suggestions);
+    expect(serialized).not.toMatch(/\\ud[89ab][0-9a-f]{2}(?!\\ud[c-f][0-9a-f]{2})/i);
   });
 
   it("lists every current session and the five latest past ones", () => {

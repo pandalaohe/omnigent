@@ -6,10 +6,15 @@ import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import httpx
 import pytest
+from fastapi import FastAPI
 from sqlalchemy import event
 
-from omnigent.db.utils import get_or_create_engine
+from omnigent.db.db_models import SqlTaskBoardAttention, current_workspace_id
+from omnigent.db.utils import get_or_create_engine, run_write_transaction
+from omnigent.server.auth import UnifiedAuthProvider
+from omnigent.server.routes.task_board import create_task_board_router
 from omnigent.server.task_board.models import ReportError, TaskBoardLimits, parse_report, utc_text
 from omnigent.stores.task_board_attention_store import AttentionStore
 from omnigent.stores.task_board_store import HistoryQuery, TaskBoardStore
@@ -118,6 +123,70 @@ def test_native_close_empty_checklist_and_reopen_reclose_snapshots(
         (item["text"], item["done"], item["state"], item["evidence"])
         for item in closed_entries[1]["checklist"]
     ] == [("Verify second pass", True, "done", "green")]
+
+
+def test_same_disposition_close_retry_preserves_original_snapshot(
+    store: TaskBoardStore, attention: AttentionStore
+) -> None:
+    created = store.native_create(OWNER, ACTOR, {"title": "Idempotent close retry"})
+    uid = created["uid"]
+    ref = f"native/{uid}"
+    added = attention.checklist_add(OWNER, ACTOR, ref, "Verify after close")
+    line_id = added["checklist"][0]["id"]
+
+    first = store.native_close(OWNER, ACTOR, uid, "done", "Deferred", close_gate="remind")
+    assert len([e for e in first["omnigent.ai:history"] if e["kind"] == "closed"]) == 1
+    assert first["omnigent.ai:history"][-1]["checklist"][0]["done"] is False
+
+    # Mutate live checklist, then retry closing with the same disposition: snapshot stays intact.
+    attention.checklist_tick(OWNER, ACTOR, ref, line_id, "Done later")
+    retried = store.native_close(OWNER, ACTOR, uid, "done", "Retry", close_gate="remind")
+    closed_entries = [e for e in retried["omnigent.ai:history"] if e["kind"] == "closed"]
+    assert len(closed_entries) == 1
+    assert closed_entries[0]["checklist"][0]["done"] is False
+    assert retried["sequence"] == first["sequence"]
+
+    # Changing terminal disposition (done -> cancelled) still records the new close.
+    changed = store.native_close(OWNER, ACTOR, uid, "cancelled", "Actually cancelled")
+    changed_entries = [e for e in changed["omnigent.ai:history"] if e["kind"] == "closed"]
+    assert len(changed_entries) == 2
+    assert changed["progress"] == "cancelled"
+    assert changed["omnigent.ai:resolution"] == "cancelled"
+    assert changed_entries[1]["checklist"][0]["done"] is True
+
+
+async def test_checklist_add_done_is_atomic_in_store_and_route(
+    store: TaskBoardStore, attention: AttentionStore
+) -> None:
+    created = store.native_create(OWNER, ACTOR, {"title": "Atomic done mount"})
+    ref = f"native/{created['uid']}"
+
+    added = attention.checklist_add(OWNER, ACTOR, ref, "Already verified", done=True)
+    assert len(added["checklist"]) == 1
+    assert added["checklist"][0]["text"] == "Already verified"
+    assert added["checklist"][0]["done"] is True
+
+    app = FastAPI()
+    app.include_router(
+        create_task_board_router(
+            store, auth_provider=UnifiedAuthProvider(source="header", local_single_user=False)
+        ),
+        prefix="/v1",
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app),
+        base_url="http://test",
+        headers={"X-Forwarded-Email": OWNER},
+    ) as client:
+        resp = await client.post(
+            "/v1/me/tasks/attention/checklist",
+            params={"ref": ref},
+            json={"text": "Mounted via HTTP", "done": True},
+        )
+        assert resp.status_code == 200
+        lines = resp.json()["checklist"]
+        assert lines[-1]["text"] == "Mounted via HTTP"
+        assert lines[-1]["done"] is True
 
 
 def test_native_close_gate_modes_and_error_paths(
@@ -278,19 +347,42 @@ def test_close_and_card_read_cost_stays_flat_over_unrelated_rows(
             for i in range(2000)
         ]
         store.write(OWNER, "noise", _parse(*noise), NOW)
+        ws = current_workspace_id()
+        now_ts = NOW.timestamp()
+
+        def seed_attention(session: Any) -> None:
+            session.bulk_save_objects(
+                [
+                    SqlTaskBoardAttention(
+                        workspace_id=ws,
+                        owner_id=OWNER,
+                        ref=f"noise/noise-{i:04d}",
+                        star=0,
+                        watch=False,
+                        snooze_on_activity=False,
+                        checklist=[],
+                        updated_at=now_ts,
+                    )
+                    for i in range(2000)
+                ]
+            )
+
+        run_write_transaction(store._writes, "seed_noise_attention", seed_attention)
 
         large = measure_close_and_read(uid_large)
         assert small == large
 
         if engine.dialect.name == "postgresql":
+            uid_explain = make_native("PG explain close")
             with engine.begin() as conn:
                 conn.exec_driver_sql("ANALYZE task_board_items")
                 conn.exec_driver_sql("ANALYZE task_board_history")
                 conn.exec_driver_sql("ANALYZE task_board_attention")
             captured.clear()
-            store.get_item(OWNER, "native", uid_large)
-            attention.get(OWNER, f"native/{uid_large}")
-            selects = [
+            store.native_close(
+                OWNER, ACTOR, uid_explain, "done", "Done with note", close_gate="remind"
+            )
+            close_selects = [
                 (stmt, params)
                 for stmt, params in captured
                 if stmt.lstrip().upper().startswith("SELECT")
@@ -299,10 +391,24 @@ def test_close_and_card_read_cost_stays_flat_over_unrelated_rows(
                     for tbl in ("task_board_items", "task_board_history", "task_board_attention")
                 )
             ]
-            assert selects
+            assert close_selects
+
+            captured.clear()
+            store.get_item(OWNER, "native", uid_explain)
+            attention.get(OWNER, f"native/{uid_explain}")
+            read_selects = [
+                (stmt, params)
+                for stmt, params in captured
+                if stmt.lstrip().upper().startswith("SELECT")
+                and any(
+                    tbl in stmt
+                    for tbl in ("task_board_items", "task_board_history", "task_board_attention")
+                )
+            ]
+            assert read_selects
             with engine.begin() as conn:
                 conn.exec_driver_sql("SET LOCAL random_page_cost = 1.1")
-                for sql, params in selects:
+                for sql, params in [*close_selects, *read_selects]:
                     plan = conn.exec_driver_sql(
                         f"EXPLAIN (FORMAT JSON) {sql}", params
                     ).scalar_one()

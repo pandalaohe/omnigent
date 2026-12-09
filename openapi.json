@@ -3100,6 +3100,11 @@
       "ChecklistAdd": {
         "additionalProperties": false,
         "properties": {
+          "done": {
+            "default": false,
+            "title": "Done",
+            "type": "boolean"
+          },
           "text": {
             "maxLength": 300,
             "minLength": 1,

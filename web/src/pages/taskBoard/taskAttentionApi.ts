@@ -601,10 +601,14 @@ export async function patchAttentionItem(
   );
 }
 
-export async function addChecklistLine(ref: string, text: string): Promise<AttentionRowData> {
+export async function addChecklistLine(
+  ref: string,
+  text: string,
+  done = false,
+): Promise<AttentionRowData> {
   return attentionRequest<AttentionRowData>(
     `/v1/me/tasks/attention/checklist?${new URLSearchParams({ ref })}`,
-    { method: "POST", body: JSON.stringify({ text }) },
+    { method: "POST", body: JSON.stringify(done ? { text, done: true } : { text }) },
   );
 }
 

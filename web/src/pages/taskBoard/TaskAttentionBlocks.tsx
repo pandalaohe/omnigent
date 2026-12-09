@@ -324,21 +324,9 @@ function TaskAttentionBlocksBody({
     });
   };
 
-  const handleMountSuggestion = (item: ChecklistSuggestion) => {
-    void runAction(async () => {
-      const updated = await addChecklistLine(ref, item.text);
-      if (item.state === "done") {
-        const added = [...updated.checklist].reverse().find((line) => line.text === item.text);
-        if (added) {
-          await tickChecklistLine(ref, added.id, true);
-        }
-      }
-    });
-  };
-
-  const handleMountAllSuggestions = async () => {
+  const mountSuggestions = async (items: ChecklistSuggestion[]) => {
     const remainingSlots = Math.max(0, 50 - checklist.length);
-    const pending = unmountedSuggestions.slice(0, remainingSlots);
+    const pending = items.filter((item) => !item.mounted).slice(0, remainingSlots);
     if (!pending.length) {
       setError(t("attn.error.checklistLimit"));
       return;
@@ -349,14 +337,7 @@ function TaskAttentionBlocksBody({
     try {
       for (const item of pending) {
         // eslint-disable-next-line no-await-in-loop
-        const updated = await addChecklistLine(ref, item.text);
-        if (item.state === "done") {
-          const added = [...updated.checklist].reverse().find((line) => line.text === item.text);
-          if (added) {
-            // eslint-disable-next-line no-await-in-loop
-            await tickChecklistLine(ref, added.id, true);
-          }
-        }
+        await addChecklistLine(ref, item.text, item.state === "done");
       }
     } catch (err) {
       setError(formatAttentionError(err));
@@ -365,6 +346,12 @@ function TaskAttentionBlocksBody({
       setBusy(false);
     }
   };
+
+  const handleMountSuggestion = (item: ChecklistSuggestion) => {
+    void mountSuggestions([item]);
+  };
+
+  const handleMountAllSuggestions = () => mountSuggestions(unmountedSuggestions);
 
   const handleCloseNative = () => {
     if (closeGate === "block" && ckSummary.unticked > 0) {
