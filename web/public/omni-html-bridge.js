@@ -784,7 +784,7 @@
   }
 
   /** Measure the document's natural reading width (CSS px + scrollbar), or null if responsive/uncapped. */
-  function measureContentWidth() {
+  function measureContentWidth(overflowBaselineOffset) {
     try {
       var meta = document.querySelector('meta[name="viewport" i]');
       if (meta) {
@@ -834,7 +834,13 @@
       var docEl = document.documentElement;
       var scrollW = Math.max(docEl ? docEl.scrollWidth : 0, body.scrollWidth || 0);
       var clientW = docEl ? docEl.clientWidth : window.innerWidth;
-      var overflowW = scrollW > clientW + 1 ? scrollW : 0;
+      var baselineOffset =
+        typeof overflowBaselineOffset === "number" &&
+        Number.isFinite(overflowBaselineOffset) &&
+        overflowBaselineOffset > 0
+          ? overflowBaselineOffset
+          : 0;
+      var overflowW = scrollW > clientW + baselineOffset + 1 ? scrollW : 0;
       var best = Math.max(maxCap, overflowW);
       return best > 0 ? Math.round(best + 16) : null;
     } catch {
@@ -884,7 +890,11 @@
         }
       };
       if (e.data.restoreScroll && !scrollRestore) startScrollRestore(e.data.restoreScroll);
-      send({ type: T.ready, pathname: documentUrl.pathname, contentWidth: measureContentWidth() });
+      send({
+        type: T.ready,
+        pathname: documentUrl.pathname,
+        contentWidth: measureContentWidth(e.data.overflowBaselineOffset),
+      });
       if (scrollReportMissed) onScroll();
     }
   });

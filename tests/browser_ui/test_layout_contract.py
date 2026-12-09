@@ -1608,6 +1608,13 @@ def test_right_panel_docked_file_tree_desktop_and_phone(
         "- Dragging the tree handle persists the width across reload.\n"
     )
     app_ts_text = "export function describeLayout(): string {\n  return 'docked-file-tree';\n}\n"
+    preview_html = (
+        "<!doctype html><html><body style='margin:0;padding:16px'>"
+        "<div style='width:760px'><h1>Rendered HTML preview</h1>"
+        "<p>Pointer dragging the docked tree handle crosses this iframe.</p></div>"
+        "</body></html>"
+    )
+    html_nonce = "docked-tree-html-nonce"
     chat.set_items(
         [
             message_item(
@@ -1644,6 +1651,12 @@ def test_right_panel_docked_file_tree_desktop_and_phone(
                 },
                 {"path": "notes.md", "name": "notes.md", "type": "file", "bytes": len(notes_text)},
                 {
+                    "path": "preview.html",
+                    "name": "preview.html",
+                    "type": "file",
+                    "bytes": len(preview_html),
+                },
+                {
                     "path": "src/app.ts",
                     "name": "app.ts",
                     "type": "file",
@@ -1655,6 +1668,7 @@ def test_right_panel_docked_file_tree_desktop_and_phone(
     for file_path, content_type, body in (
         ("README.md", "text/markdown", readme_text),
         ("notes.md", "text/markdown", notes_text),
+        ("preview.html", "text/html", preview_html),
         ("src/app.ts", "text/typescript", app_ts_text),
     ):
         chat.contract.json(
@@ -1668,6 +1682,26 @@ def test_right_panel_docked_file_tree_desktop_and_phone(
                 "bytes": len(body),
             },
         )
+    chat.contract.json(
+        f"/v1/sessions/{sid}/artifacts",
+        {
+            "url": "/v1/artifacts/docked-token/preview.html",
+            "nonce": html_nonce,
+            "kind": "bundle",
+            "expires_at": None,
+        },
+        method="POST",
+    )
+
+    def serve_preview_artifact(route: Route) -> None:
+        injected = _inject_in_frame_assets(preview_html.encode(), html_nonce)
+        assert injected is not None
+        route.fulfill(content_type="text/html", body=injected)
+
+    chat.contract.route(
+        chat.contract.base_url + "/v1/artifacts/docked-token/preview.html",
+        serve_preview_artifact,
+    )
     chat.contract.json(f"/v1/sessions/{sid}/comments", {"data": []})
     chat.contract.json(f"/v1/sessions/{sid}/policies", list_payload([]))
     chat.contract.json("/v1/policy-registry", list_payload([]))
@@ -1702,8 +1736,10 @@ def test_right_panel_docked_file_tree_desktop_and_phone(
     expect(rail).to_have_css("width", "1100px", timeout=10_000)
     expect(docked_tree).to_be_visible(timeout=10_000)
     expect(docked_tree).to_have_css("width", "300px", timeout=10_000)
-    expect(docked_tree.get_by_role("button", name="README.md")).to_be_visible(timeout=10_000)
-    expect(docked_tree.get_by_role("button", name="README.md")).to_have_attribute(
+    expect(docked_tree.get_by_role("button", name="README.md", exact=True)).to_be_visible(
+        timeout=10_000
+    )
+    expect(docked_tree.get_by_role("button", name="README.md", exact=True)).to_have_attribute(
         "aria-current", "page", timeout=10_000
     )
     chat_box_docked = chat_surface.bounding_box()
@@ -1720,24 +1756,40 @@ def test_right_panel_docked_file_tree_desktop_and_phone(
     assert_layout(rail, "docked-tree-above-threshold", shot_dir)
     page.screenshot(path=str(shot_dir / "docked-tree-above-threshold.png"))
 
-    # Clicking a file in the docked tree switches the open file on the right.
-    docked_tree.get_by_role("button", name="notes.md").click()
+    # Clicking a file in the docked tree switches the open file and renders its body on the right.
+    file_slot = rail.get_by_test_id("workspace-file-view-slot")
+    docked_tree.get_by_role("button", name="notes.md", exact=True).click()
     expect(page).to_have_url(re.compile(r"file=notes\.md"), timeout=10_000)
-    expect(docked_tree.get_by_role("button", name="notes.md")).to_have_attribute(
+    expect(docked_tree.get_by_role("button", name="notes.md", exact=True)).to_have_attribute(
         "aria-current", "page", timeout=10_000
     )
+    expect(file_slot).to_contain_text("Release notes", timeout=10_000)
 
-    # Resizing the tree handle updates width, persists across reload, and raises the threshold.
+    # Open an HTML preview and pointer-drag the tree handle right across the iframe.
+    docked_tree.get_by_role("button", name="preview.html", exact=True).click()
+    expect(page).to_have_url(re.compile(r"file=preview\.html"), timeout=10_000)
+    expect(file_slot.locator("iframe")).to_be_visible(timeout=10_000)
     tree_handle = rail.get_by_test_id("workspace-docked-file-tree-resize-handle")
-    tree_handle.focus()
-    for _ in range(5):
-        tree_handle.press("ArrowRight")
+    content_box = rail.locator("[data-workspace-panel-content]").bounding_box()
+    handle_box = tree_handle.bounding_box()
+    assert content_box is not None and handle_box is not None
+    start_x = handle_box["x"] + handle_box["width"] / 2
+    start_y = handle_box["y"] + handle_box["height"] / 2
+    target_x = content_box["x"] + 380
+    page.mouse.move(start_x, start_y)
+    page.mouse.down()
+    page.mouse.move(target_x, start_y, steps=8)
+    page.mouse.up()
     expect(docked_tree).to_have_css("width", "380px", timeout=10_000)
 
-    # Reload without reseeding restores the remembered 380px width.
+    # Reload without reseeding restores the remembered 380px width; switch back to README.md
+    # so the docked vs undocked chat-width comparison uses the exact same open file and viewport.
     page.reload()
     expect(docked_tree).to_be_visible(timeout=15_000)
     expect(docked_tree).to_have_css("width", "380px", timeout=10_000)
+    docked_tree.get_by_role("button", name="README.md", exact=True).click()
+    expect(page).to_have_url(re.compile(r"file=README\.md"), timeout=10_000)
+    expect(file_slot).to_contain_text("Workspace overview", timeout=10_000)
 
     # Back at 2263px (1100px rail < 800 + 380 = 1180px): tree undocks, chat width stays identical.
     page.set_viewport_size({"width": 2263, "height": 900})
@@ -1747,11 +1799,11 @@ def test_right_panel_docked_file_tree_desktop_and_phone(
     assert chat_box_undocked is not None
     assert abs(chat_box_docked["width"] - chat_box_undocked["width"]) <= 1
 
-    # Phone 390px: no inline rail and zero horizontal overflow.
+    # Phone 390px: opening a file uses the mobile overlay viewer with no docked tree or overflow.
     page.set_viewport_size({"width": 390, "height": 844})
-    page.goto(chat.url)
-    expect(chat_surface).to_be_visible(timeout=15_000)
-    expect(rail).not_to_be_visible()
+    page.goto(f"{chat.url}?file=README.md")
+    expect(page.get_by_text("Workspace overview")).to_be_visible(timeout=15_000)
+    expect(page.get_by_test_id("workspace-docked-file-tree")).to_have_count(0)
     assert_layout(page.locator("body"), "docked-tree-phone-390", shot_dir)
     page.screenshot(path=str(shot_dir / "docked-tree-phone-390.png"))
 

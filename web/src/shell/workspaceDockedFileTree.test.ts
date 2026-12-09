@@ -8,17 +8,23 @@ import {
   DOCKED_FILE_TREE_WIDTH_SPEC,
   DOCKED_FILE_VIEW_MIN_WIDTH_PX,
   dockedFileTreeThreshold,
-  resolveDockedFileTreeTargetWidth,
   shouldDockFileTree,
 } from "./workspaceDockedFileTree";
 
 describe("workspaceDockedFileTree", () => {
-  it("resolves the default and clamps remembered widths within bounds", () => {
-    expect(resolveDockedFileTreeTargetWidth(null)).toBe(DOCKED_FILE_TREE_DEFAULT_WIDTH_PX);
-    expect(resolveDockedFileTreeTargetWidth(450)).toBe(450);
-    expect(resolveDockedFileTreeTargetWidth(100)).toBe(DOCKED_FILE_TREE_MIN_WIDTH_PX);
-    expect(resolveDockedFileTreeTargetWidth(1200)).toBe(DOCKED_FILE_TREE_MAX_WIDTH_PX);
-    expect(resolveDockedFileTreeTargetWidth(360.6)).toBe(361);
+  it("clamps remembered widths through the pane width spec and floors fractional room", () => {
+    expect(clampPaneWidth(DOCKED_FILE_TREE_WIDTH_SPEC, 450, null)).toBe(450);
+    expect(clampPaneWidth(DOCKED_FILE_TREE_WIDTH_SPEC, 100, null)).toBe(
+      DOCKED_FILE_TREE_MIN_WIDTH_PX,
+    );
+    expect(clampPaneWidth(DOCKED_FILE_TREE_WIDTH_SPEC, 1200, null)).toBe(
+      DOCKED_FILE_TREE_MAX_WIDTH_PX,
+    );
+    expect(clampPaneWidth(DOCKED_FILE_TREE_WIDTH_SPEC, 360.6, null)).toBe(361);
+    // Fractional panel width must floor available room so dragging cannot round above threshold.
+    const fractionalPanel = DOCKED_FILE_VIEW_MIN_WIDTH_PX + 300.625;
+    expect(clampPaneWidth(DOCKED_FILE_TREE_WIDTH_SPEC, 400, fractionalPanel)).toBe(300);
+    expect(shouldDockFileTree(fractionalPanel, 300)).toBe(true);
   });
 
   it("computes the docking threshold from file-view minimum plus target tree width", () => {

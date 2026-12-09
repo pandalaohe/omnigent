@@ -36,7 +36,7 @@ import {
 import { cn } from "@/lib/utils";
 import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 import { PaneResizeHandle } from "@/components/PaneResizeHandle";
-import { useElementWidth } from "@/components/diff-review/reviewLayout";
+import { useElementWidth } from "@/hooks/useElementWidth";
 import { useRememberedPaneWidth } from "@/hooks/useRememberedPaneWidth";
 import {
   CompactShortcutKeys,
@@ -1218,12 +1218,7 @@ function WorkspacePanelImpl({
   const [contentSearchFocusSession, setContentSearchFocusSession] = useState<string | null>(null);
   const railRef = useRef<HTMLElement | null>(null);
   const railContentRef = useRef<HTMLDivElement | null>(null);
-  const [railContentEl, setRailContentEl] = useState<HTMLDivElement | null>(null);
-  const setRailContentNode = useCallback((node: HTMLDivElement | null) => {
-    railContentRef.current = node;
-    setRailContentEl(node);
-  }, []);
-  const measuredContentWidth = useElementWidth(railContentEl);
+  const measuredContentWidth = useElementWidth(railContentRef);
   const browsers = useBrowserTabs(conversationId);
   const browserViewIds = useMemo(
     () => browsers.tabs.map((id) => browserViewId(conversationId, id)),
@@ -1927,7 +1922,7 @@ function WorkspacePanelImpl({
       action && isShortcutActionEnabled(action) ? resolveShortcutBindings(action)[0] : undefined;
     return binding ? shortcutAriaKeys(binding) : undefined;
   };
-  const selectPermanentTab = (
+  const commitPermanentTab = (
     tab: RightRailTab,
     onSelect: (tab: RightRailTab) => void = onRightRailTabChange,
   ) => {
@@ -1937,6 +1932,12 @@ function WorkspacePanelImpl({
       requestSandboxWake(conversationId);
     }
     onSelect(tab);
+  };
+  const selectPermanentTab = (
+    tab: RightRailTab,
+    onSelect: (tab: RightRailTab) => void = onRightRailTabChange,
+  ) => {
+    leaveFileRef.current(null, () => commitPermanentTab(tab, onSelect));
   };
   useWorkspaceTabHotkeys((tabNumber) => {
     const tab = visiblePermanentTabs[tabNumber - 1];
@@ -2082,7 +2083,14 @@ function WorkspacePanelImpl({
   const markPickerKeyboard = useCallback(() => {
     pickerInputRef.current = "keyboard";
   }, []);
-  const panelOptions = [
+  const panelOptions: {
+    key: string;
+    label: string;
+    active: boolean;
+    select: () => void;
+    disabled: boolean;
+    selfGuarded?: boolean;
+  }[] = [
     ...[...visiblePermanentTabs, ...visibleOpenPanels].map((tab) => ({
       key: tab,
       label: WORKSPACE_PANEL_TABS[tab].label,
@@ -2094,6 +2102,7 @@ function WorkspacePanelImpl({
         rightRailTab === tab,
       select: () => selectPermanentTab(tab),
       disabled: false,
+      selfGuarded: true,
     })),
     ...openFiles.map((path) => ({
       key: `file:${path}`,
@@ -2173,7 +2182,7 @@ function WorkspacePanelImpl({
   const effectivePanelWidth = !open
     ? 0
     : maximized
-      ? measuredContentWidth !== null && measuredContentWidth > 0
+      ? measuredContentWidth > 0
         ? measuredContentWidth
         : width
       : width;
@@ -2183,17 +2192,58 @@ function WorkspacePanelImpl({
     effectivePanelWidth > 0 ? effectivePanelWidth : null,
   );
   // Dock the file tree beside the open file only when the right panel already has room for both.
+  // Keep docked during an active drag so fractional widths never drop the handle before release.
+  const canDockFileTree = showFilesPanel && !pending && fileViewerInFront && !isMobile && open;
   const fileTreeDocked =
-    showFilesPanel &&
-    fileViewerInFront &&
-    !isMobile &&
-    open &&
-    shouldDockFileTree(effectivePanelWidth, dockedTreeResize.preferredWidth);
+    canDockFileTree &&
+    (dockedTreeResize.resizing ||
+      shouldDockFileTree(effectivePanelWidth, dockedTreeResize.preferredWidth));
+  // Latch the full tree once shown while a file stays open so undocking preserves expansion,
+  // scroll, and search/filter inputs; Changes stays mounted independently with its own state.
+  const [dockedTreeLatch, setDockedTreeLatch] = useState<{
+    conversationId: string;
+    active: boolean;
+  }>({ conversationId, active: false });
+  useEffect(() => {
+    if (!fileViewerInFront) {
+      setDockedTreeLatch((prev) =>
+        prev.active || prev.conversationId !== conversationId
+          ? { conversationId, active: false }
+          : prev,
+      );
+      return;
+    }
+    if (fileTreeDocked) {
+      setDockedTreeLatch((prev) =>
+        prev.active && prev.conversationId === conversationId
+          ? prev
+          : { conversationId, active: true },
+      );
+      return;
+    }
+    setDockedTreeLatch((prev) =>
+      prev.conversationId !== conversationId ? { conversationId, active: false } : prev,
+    );
+  }, [fileViewerInFront, fileTreeDocked, conversationId]);
+  const dockedTreeLatched =
+    dockedTreeLatch.active &&
+    dockedTreeLatch.conversationId === conversationId &&
+    fileViewerInFront;
+  const changesPanelMounted =
+    showFilesPanel && !pending && scopeView === "files" && activeView.flat;
+  const changesPanelVisible = changesPanelMounted && !terminalShown && selectedFilePath === null;
   // Stays mounted behind a file or shell to keep tree expansion, listing and scroll.
-  const filesPanelMounted = showFilesPanel && !pending && (scopeView === "files" || fileTreeDocked);
-  const filesPanelActive = filesPanelMounted && !terminalShown && selectedFilePath === null;
-  const filesPanelVisible = filesPanelActive || fileTreeDocked;
-  const filesPanelFlatView = fileTreeDocked ? false : activeView.flat;
+  const fullTreeMounted =
+    showFilesPanel &&
+    !pending &&
+    ((scopeView === "files" && !activeView.flat) || fileTreeDocked || dockedTreeLatched);
+  const fullTreeActive =
+    fullTreeMounted &&
+    scopeView === "files" &&
+    !activeView.flat &&
+    !terminalShown &&
+    selectedFilePath === null;
+  const fullTreeVisible = fullTreeActive || fileTreeDocked;
   // Desktop Close (⌘W / Ctrl+W) while the rail, or its embedded browser view,
   // has focus: close the tab on screen. A fixed page consumes Close so
   // only the workspace collapse control and shortcut can hide the rail.
@@ -2262,8 +2312,8 @@ function WorkspacePanelImpl({
       target.select();
       onReveal?.();
     };
-    // Opening a file asks about the one on screen itself; any other tab replaces it here.
-    if (target.key.startsWith("file:")) show();
+    // Opening a file or self-guarded panel asks about the one on screen itself; any other tab replaces it here.
+    if (target.key.startsWith("file:") || target.selfGuarded) show();
     else leaveFileRef.current(null, show);
   };
   // Tabs that "Close other tabs" and "Close all tabs" close, in strip order. Shells
@@ -2429,7 +2479,7 @@ function WorkspacePanelImpl({
       // This reopen is shown now, so an earlier browser reopen still loading stays behind it.
       shownReopenRef.current = reopenId;
       if (closed.kind === "file") openFileViewer(closed.path);
-      else if (closed.kind === "panel") selectPermanentTab(closed.tab);
+      else if (closed.kind === "panel") commitPermanentTab(closed.tab);
       else {
         browsers.add();
         onRightRailTabChange("browser");
@@ -2784,9 +2834,8 @@ function WorkspacePanelImpl({
         </div>
         {/* Content slot: docked file tree + file viewer when wide, else one active view. */}
         <div
-          ref={setRailContentNode}
+          ref={railContentRef}
           data-workspace-panel-content
-          data-file-tree-docked={fileTreeDocked ? "true" : undefined}
           // A click on any part of a tab focuses the rail, so Close (⌘W) closes that tab.
           tabIndex={-1}
           className={cn(
@@ -2843,28 +2892,51 @@ function WorkspacePanelImpl({
                   </RenderErrorBoundary>
                 </div>
               )}
-              {filesPanelMounted && (
+              {changesPanelMounted && (
                 <div
-                  data-testid={fileTreeDocked ? "workspace-docked-file-tree" : undefined}
-                  data-docked={fileTreeDocked ? "true" : undefined}
                   className={cn(
-                    "flex min-h-0 flex-col",
-                    fileTreeDocked ? "relative shrink-0 border-r border-border" : "flex-1",
-                    // Not display:none: hidden rows would measure 0px and collapse
-                    // the virtualized tree's height, losing its scroll position.
-                    !filesPanelVisible && "invisible absolute inset-0",
+                    "flex min-h-0 flex-1 flex-col",
+                    !changesPanelVisible && "invisible absolute inset-0",
                   )}
-                  style={fileTreeDocked ? { width: dockedTreeResize.width } : undefined}
                 >
                   <RenderErrorBoundary
                     name="this workspace pane"
-                    resetKey={JSON.stringify([conversationId, filesPanelFlatView])}
+                    resetKey={JSON.stringify([conversationId, "changes"])}
                   >
                     <FilesPanel
                       conversationId={contained ? conversationId : undefined}
                       frameless
                       onFileSelect={openFileViewer}
-                      flatView={filesPanelFlatView}
+                      flatView
+                      showHidden={filesPanelShowHidden}
+                      onShowHiddenChange={onShowHiddenChange}
+                      sort={filesPanelSort}
+                      onSortChange={onSortChange}
+                    />
+                  </RenderErrorBoundary>
+                </div>
+              )}
+              {fullTreeMounted && (
+                <div
+                  data-testid={fileTreeDocked ? "workspace-docked-file-tree" : undefined}
+                  className={cn(
+                    "flex min-h-0 flex-col",
+                    fileTreeDocked ? "relative shrink-0 border-r border-border" : "flex-1",
+                    // Not display:none: hidden rows would measure 0px and collapse
+                    // the virtualized tree's height, losing its scroll position.
+                    !fullTreeVisible && "invisible absolute inset-0",
+                  )}
+                  style={fileTreeDocked ? { width: dockedTreeResize.width } : undefined}
+                >
+                  <RenderErrorBoundary
+                    name="this workspace pane"
+                    resetKey={JSON.stringify([conversationId, "files"])}
+                  >
+                    <FilesPanel
+                      conversationId={contained ? conversationId : undefined}
+                      frameless
+                      onFileSelect={openFileViewer}
+                      flatView={false}
                       showHidden={filesPanelShowHidden}
                       onShowHiddenChange={onShowHiddenChange}
                       sort={filesPanelSort}
@@ -2927,6 +2999,7 @@ function WorkspacePanelImpl({
                       onUnsafeToUnmountChange={setUnsafeToUnmount}
                       onFilePresentationChange={handleFilePresentationChange}
                       onContentFitWidth={handleFileContentFitWidth}
+                      contentFitBaselineOffsetPx={fileTreeDocked ? dockedTreeResize.width : 0}
                       onShare={onShareFile}
                       shareDisabledReason={shareDisabledReason}
                       sort={filesPanelSort}

@@ -95,6 +95,8 @@ interface HtmlCommentViewerProps {
   onAnnotationStacked?: () => void;
   /** Reports the frame's measured preferred content width once on initial ready. */
   onContentFitWidth?: (width: number | null) => void;
+  /** Extra undocked width (e.g. a docked file tree) added to iframe overflow checks. */
+  contentFitBaselineOffsetPx?: number;
 }
 
 /** Annotation mode state and toggle, rendered by the file panel toolbar. */
@@ -364,6 +366,7 @@ export function HtmlCommentViewer({
   onAnnotateControlChange,
   onAnnotationStacked,
   onContentFitWidth,
+  contentFitBaselineOffsetPx = 0,
 }: HtmlCommentViewerProps) {
   const canEdit = useCanEdit(conversationId);
   const isEmbed = hasOmnigentHostFetcher();
@@ -515,6 +518,8 @@ export function HtmlCommentViewer({
   onAnnotateControlChangeRef.current = onAnnotateControlChange;
   const onContentFitWidthRef = useRef(onContentFitWidth);
   onContentFitWidthRef.current = onContentFitWidth;
+  const contentFitBaselineOffsetRef = useRef(contentFitBaselineOffsetPx);
+  contentFitBaselineOffsetRef.current = contentFitBaselineOffsetPx;
   // One fit per item visit so in-frame navigation does not jump the rail width.
   const reportedFitRef = useRef(false);
   const openFileRef = useRef(openFile);
@@ -830,6 +835,7 @@ export function HtmlCommentViewer({
           source: BRIDGE_SOURCE,
           nonce,
           type: BRIDGE_MSG.init,
+          overflowBaselineOffset: contentFitBaselineOffsetRef.current,
           restoreScroll:
             isEmbed && scrollKey
               ? { top: getSavedScrollTop(scrollKey) ?? 0, budgetMs: SCROLL_RESTORE_BUDGET_MS }

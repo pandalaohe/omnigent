@@ -14,14 +14,6 @@ export const DOCKED_FILE_TREE_MIN_WIDTH_PX = 220;
 /** Widest draggable width of the docked file list. */
 export const DOCKED_FILE_TREE_MAX_WIDTH_PX = 600;
 
-/** Clamp a remembered (or unset) tree width to the docked file list's pixel bounds. */
-export function resolveDockedFileTreeTargetWidth(rememberedWidthPx: number | null): number {
-  const raw = rememberedWidthPx ?? DOCKED_FILE_TREE_DEFAULT_WIDTH_PX;
-  return Math.round(
-    Math.max(DOCKED_FILE_TREE_MIN_WIDTH_PX, Math.min(DOCKED_FILE_TREE_MAX_WIDTH_PX, raw)),
-  );
-}
-
 /** Right-panel width required to dock the file list beside the open file view. */
 export function dockedFileTreeThreshold(
   targetTreeWidthPx: number,
@@ -48,7 +40,7 @@ export const DOCKED_FILE_TREE_WIDTH_SPEC: PaneWidthSpec = {
   defaultWidth: DOCKED_FILE_TREE_DEFAULT_WIDTH_PX,
   minWidth: DOCKED_FILE_TREE_MIN_WIDTH_PX,
   maxWidth: DOCKED_FILE_TREE_MAX_WIDTH_PX,
-  roomIn: (panelWidth) => panelWidth - DOCKED_FILE_VIEW_MIN_WIDTH_PX,
+  roomIn: (panelWidth) => Math.floor(panelWidth - DOCKED_FILE_VIEW_MIN_WIDTH_PX),
   label: "Resize the docked file list",
   keyboardStep: 16,
   largeKeyboardStep: 48,

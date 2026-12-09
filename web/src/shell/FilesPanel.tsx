@@ -48,6 +48,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { type ChangedSort, FlatFileList } from "./FlatFileList";
+import { activeFileTreePath } from "@/shell/fileTree/activeFileTreePath";
 import { FolderTree } from "./FolderTree";
 import { RunnerAsleepHint } from "./RunnerAsleepHint";
 import { useScrollRestore } from "./useScrollRestore";
@@ -371,15 +372,7 @@ export function FilesPanel({
   // absolute path for a subfolder would 403 every collaborator browsing the
   // workspace they can already read.
   const locationParam = relativizeToWorkspace(browseLocation, workspaceRoot);
-  const activeTreePath = (() => {
-    if (!activeFilePath) return null;
-    if (!locationParam) return activeFilePath;
-    if (locationParam === "/") {
-      return activeFilePath.startsWith("/") ? activeFilePath.slice(1) : null;
-    }
-    const prefix = `${locationParam.replace(/\/+$/, "")}/`;
-    return activeFilePath.startsWith(prefix) ? activeFilePath.slice(prefix.length) : null;
-  })();
+  const activeTreePath = activeFileTreePath(activeFilePath, locationParam, workspaceRoot);
 
   const navigateTo = useCallback(
     (absolutePath: string) => {

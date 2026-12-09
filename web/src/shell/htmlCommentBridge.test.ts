@@ -1853,4 +1853,60 @@ describe("omni-html-bridge.js runtime", () => {
     channel.port1.close();
     channel.port2.close();
   });
+
+  it("reports the same overflow fit width with and without a docked tree offset", async () => {
+    const measureAt = async (
+      clientWidth: number,
+      scrollWidth: number,
+      overflowBaselineOffset: number,
+    ) => {
+      const win = startBridge(BUNDLE_URL, NONCE);
+      Object.defineProperty(win.document.documentElement, "clientWidth", {
+        configurable: true,
+        value: clientWidth,
+      });
+      Object.defineProperty(win.document.documentElement, "scrollWidth", {
+        configurable: true,
+        value: scrollWidth,
+      });
+      Object.defineProperty(win.document.body, "scrollWidth", {
+        configurable: true,
+        value: scrollWidth,
+      });
+
+      const readyMessages: unknown[] = [];
+      const channel = new MessageChannel();
+      channel.port1.onmessage = (e: MessageEvent) => readyMessages.push(e.data);
+      win.dispatchEvent(
+        new win.MessageEvent("message", {
+          data: {
+            source: BRIDGE_SOURCE,
+            nonce: NONCE,
+            type: BRIDGE_MSG.init,
+            overflowBaselineOffset,
+          },
+          ports: [channel.port2 as unknown as MessagePort],
+        }),
+      );
+      await new Promise<void>((r) => {
+        setTimeout(r, 20);
+      });
+      const ready = readyMessages.find(
+        (m): m is Record<string, unknown> =>
+          typeof m === "object" &&
+          m !== null &&
+          (m as Record<string, unknown>).type === BRIDGE_MSG.ready,
+      );
+      channel.port1.close();
+      channel.port2.close();
+      return ready?.contentWidth;
+    };
+
+    // 958px content fits inside an undocked 1100px viewer: both undocked and docked report null.
+    expect(await measureAt(1100, 1100, 0)).toBeNull();
+    expect(await measureAt(800, 958, 300)).toBeNull();
+    // 1250px content overflows even the undocked 1100px viewer: both report 1250 + 16 = 1266.
+    expect(await measureAt(1100, 1250, 0)).toBe(1266);
+    expect(await measureAt(800, 1250, 300)).toBe(1266);
+  });
 });

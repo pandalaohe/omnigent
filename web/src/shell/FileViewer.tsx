@@ -460,6 +460,8 @@ interface FileViewerProps {
   }) => void;
   /** Reports content-derived preferred panel width for fitted renderers (PDF, image, HTML). */
   onContentFitWidth?: (width: number | null) => void;
+  /** Extra undocked width (e.g. a docked file tree) added to HTML fit overflow checks. */
+  contentFitBaselineOffsetPx?: number;
   /**
    * Sort order for the prev/next navigation. Must match the order the
    * Changes list (`FilesPanel` → `FlatFileList`) is sorted by, or the
@@ -515,6 +517,7 @@ function FileViewerBody({
   onUnsafeToUnmountChange,
   onFilePresentationChange,
   onContentFitWidth,
+  contentFitBaselineOffsetPx = 0,
   sort = DEFAULT_FILES_PANEL_PREFERENCES.sort,
 }: FileViewerProps) {
   // null = single-user mode (no enforcement); undefined = prop not provided (treat as unrestricted).
@@ -2725,6 +2728,7 @@ function FileViewerBody({
                 onAnnotateControlChange={setAnnotateControl}
                 onAnnotationStacked={handleAnnotationStacked}
                 onContentFitWidth={onContentFitWidth}
+                contentFitBaselineOffsetPx={contentFitBaselineOffsetPx}
                 previewKey={previewKey}
                 attachToAgent={attachToAgent}
               />

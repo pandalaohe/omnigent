@@ -4726,12 +4726,15 @@ describe("WorkspacePanel docked file list", () => {
     const { rerender } = renderWorkspace({
       width: 1400,
       rightRailTab: "subagents",
+      rootSessionId: "root_1",
       openFiles: ["src/App.tsx"],
       selectedFilePath: "src/App.tsx",
     });
 
-    // Even when opened from another tab (Agents), the docked list shows the full file tree.
-    expect(screen.getByTestId("files-panel-stub")).toHaveAttribute("data-flat-view", "false");
+    // Even when opened from Agents (with a real agent tree underneath), the docked list shows
+    // the full file tree and stays mounted across undock/re-dock while the file stays open.
+    const dockedFilesStub = screen.getByTestId("files-panel-stub");
+    expect(dockedFilesStub).toHaveAttribute("data-flat-view", "false");
     const handle = screen.getByTestId("workspace-docked-file-tree-resize-handle");
     fireEvent.pointerDown(handle, { clientX: 400 });
     fireEvent.pointerMove(window, { clientX: 520 });
@@ -4741,11 +4744,15 @@ describe("WorkspacePanel docked file list", () => {
     expect(readPanelSizePreference("dockedFileTreeWidthPx")).toBe(420);
 
     // Threshold now follows the remembered width: 800 + 420 = 1220.
+    // Undocking under Agents keeps the same FilesPanel node hidden so tree state survives.
     const nextThreshold = DOCKED_FILE_VIEW_MIN_WIDTH_PX + 420;
     rerender({ width: nextThreshold - 1 });
     expect(screen.queryByTestId("workspace-docked-file-tree")).toBeNull();
+    expect(screen.getByTestId("files-panel-stub")).toBe(dockedFilesStub);
+    expect(dockedFilesStub.parentElement).toHaveClass("invisible");
     rerender({ width: nextThreshold });
     expect(screen.getByTestId("workspace-docked-file-tree")).toHaveStyle({ width: "420px" });
+    expect(screen.getByTestId("files-panel-stub")).toBe(dockedFilesStub);
 
     // Simulate reload: clear in-memory store and remount from localStorage.
     cleanup();
@@ -4758,6 +4765,126 @@ describe("WorkspacePanel docked file list", () => {
       selectedFilePath: "src/App.tsx",
     });
     expect(screen.getByTestId("workspace-docked-file-tree")).toHaveStyle({ width: "420px" });
+  });
+
+  it("preserves Changes list and docked tree nodes independently across undock", () => {
+    const { rerender } = renderWorkspace({
+      width: defaultThreshold,
+      rightRailTab: "changes",
+      openFiles: ["src/App.tsx"],
+      selectedFilePath: null,
+    });
+    const changesStub = screen.getByTestId("files-panel-stub");
+    expect(changesStub).toHaveAttribute("data-flat-view", "true");
+
+    // Opening a file at wide width docks a full folder tree while keeping Changes mounted.
+    rerender({ selectedFilePath: "src/App.tsx" });
+    const dockedTree = screen.getByTestId("workspace-docked-file-tree");
+    const treeStub = within(dockedTree).getByTestId("files-panel-stub");
+    expect(treeStub).toHaveAttribute("data-flat-view", "false");
+    expect(changesStub.parentElement).toHaveClass("invisible");
+
+    // Undocking keeps both the full tree and Changes mounted without flipping flatView.
+    rerender({ width: defaultThreshold - 1 });
+    expect(screen.queryByTestId("workspace-docked-file-tree")).toBeNull();
+    const stubs = screen.getAllByTestId("files-panel-stub");
+    expect(stubs).toContain(changesStub);
+    expect(stubs).toContain(treeStub);
+    expect(changesStub).toHaveAttribute("data-flat-view", "true");
+    expect(treeStub).toHaveAttribute("data-flat-view", "false");
+
+    // Closing the file returns to the original Changes node and unmounts the docked tree.
+    rerender({ selectedFilePath: null });
+    expect(screen.getByTestId("files-panel-stub")).toBe(changesStub);
+    expect(changesStub.parentElement).not.toHaveClass("invisible");
+  });
+
+  it("guards unsaved file edits when selecting the Files toolbar tab", () => {
+    useRealFileViewer.current = true;
+    let registeredGuard: FileNavigationGuard | undefined;
+    const registerNavigationGuard = (next: FileNavigationGuard) => {
+      registeredGuard = next;
+      return () => {
+        if (registeredGuard === next) registeredGuard = undefined;
+      };
+    };
+    const fileGuard: FileNavigationGuard = (path, options, commit) => {
+      if (registeredGuard) registeredGuard(path, options, commit);
+      else commit();
+    };
+    const { onRightRailTabChange } = renderWorkspace({
+      width: defaultThreshold,
+      rightRailTab: "files",
+      openFiles: ["notes.md"],
+      selectedFilePath: "notes.md",
+      fileGuard,
+      registerNavigationGuard,
+    });
+
+    const draft = screen.getByRole("textbox", { name: "File draft", hidden: true });
+    fireEvent.change(draft, { target: { value: "Unsaved draft" } });
+
+    const filesTab = screen.getByRole("tab", { name: "Files" });
+    fireEvent.mouseDown(filesTab, { button: 0, ctrlKey: false });
+    expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+    expect(onRightRailTabChange).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+    expect(draft).toHaveValue("Unsaved draft");
+    expect(onRightRailTabChange).not.toHaveBeenCalled();
+
+    fireEvent.mouseDown(filesTab, { button: 0, ctrlKey: false });
+    fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
+    expect(onRightRailTabChange).toHaveBeenCalledWith("files");
+  });
+
+  it("measures maximized content width synchronously even when ResizeObserver never fires", () => {
+    const savedRO = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+    const clientWidthSpy = vi
+      .spyOn(HTMLElement.prototype, "clientWidth", "get")
+      .mockReturnValue(defaultThreshold);
+    try {
+      renderWorkspace({
+        width: 480,
+        maximized: true,
+        rightRailTab: "files",
+        openFiles: ["src/App.tsx"],
+        selectedFilePath: "src/App.tsx",
+      });
+      expect(screen.getByTestId("workspace-docked-file-tree")).toBeInTheDocument();
+    } finally {
+      clientWidthSpy.mockRestore();
+      globalThis.ResizeObserver = savedRO;
+    }
+  });
+
+  it("keeps the docked handle latched while dragging at a fractional panel width", () => {
+    const fractionalWidth = defaultThreshold + 0.625;
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockReturnValue({ left: 0, right: fractionalWidth, width: fractionalWidth } as DOMRect);
+    try {
+      renderWorkspace({
+        width: fractionalWidth,
+        rightRailTab: "files",
+        openFiles: ["src/App.tsx"],
+        selectedFilePath: "src/App.tsx",
+      });
+      const handle = screen.getByTestId("workspace-docked-file-tree-resize-handle");
+      fireEvent.pointerDown(handle, { clientX: 300 });
+      fireEvent.pointerMove(window, { clientX: 400 });
+      expect(screen.getByTestId("workspace-docked-file-tree-resize-handle")).toBe(handle);
+      expect(screen.getByTestId("workspace-docked-file-tree")).toHaveStyle({ width: "300px" });
+      fireEvent.pointerUp(window);
+      expect(screen.getByTestId("workspace-docked-file-tree")).toHaveStyle({ width: "300px" });
+    } finally {
+      rectSpy.mockRestore();
+    }
   });
 
   it("never docks on phone viewports and restores pre-seeded preference on mount", () => {
