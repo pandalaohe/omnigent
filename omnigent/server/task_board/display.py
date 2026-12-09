@@ -159,6 +159,7 @@ class FileDisplay(Closed):
     archived: bool | None = None
     versionLabel: Label | None = None
     host: Label | None = None
+    modified: UTCDateTime | None = None
 
 
 class DetailRow(Closed):

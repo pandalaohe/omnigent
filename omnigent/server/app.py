@@ -3673,6 +3673,12 @@ def create_app(
             if native_enabled:
                 task_board_store.session_fence = sqlalchemy_conversations.fence_task_board_session
                 sqlalchemy_conversations.set_task_board_archive_hook(close_task_work_spans)
+        from omnigent.server.routes.task_board_files import create_task_board_files_router
+
+        app.include_router(
+            create_task_board_files_router(task_board_store, auth_provider=auth_provider),
+            prefix="/v1",
+        )
         app.include_router(
             create_task_board_router(
                 task_board_store,
