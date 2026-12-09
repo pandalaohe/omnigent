@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from collections import Counter
 from datetime import UTC, datetime
 from typing import Any
@@ -562,6 +563,37 @@ def test_expanded_task_stays_inside_the_window(db_uri: str, store: TaskBoardStor
     assert [f["name"] for f in within["files"]] == ["new.md"] and within["capped"] is True
     whole = read_task_files(store, OWNER, FileListQuery(source_id="big", uid="mixed"))
     assert len(whole["files"]) == 2
+    # A task outside the named scope lists nothing there, window or not.
+    elsewhere = read_task_files(
+        store,
+        OWNER,
+        FileListQuery(source_id="big", uid="mixed", within="series", project="src:big", group="x"),
+    )
+    assert elsewhere["files"] == []
+    outside = read_file_tasks(
+        store,
+        OWNER,
+        FileTaskQuery(
+            scope="series", project="src:big", group="x", focus_source="big", focus_uid="mixed"
+        ),
+    )
+    assert outside["tasks"] == []
+
+    # A page cursor belongs to the window it was cut from: a new file restarts paging.
+    page = read_file_tasks(
+        store, OWNER, FileTaskQuery(scope="series", project="src:big", group="big")
+    )
+    late_file = {"path": "late.md", "modified": "2026-12-10T00:00:00Z"}
+    _write(store, "big", {**_task("late", group="big"), "omnigent.ai:files": [late_file]})
+    with pytest.raises(ReportError) as stale:
+        read_file_tasks(
+            store,
+            OWNER,
+            FileTaskQuery(
+                scope="series", project="src:big", group="big", cursor=page["next_cursor"]
+            ),
+        )
+    assert stale.value.status == 409
 
 
 def test_tree_projects_series_and_docs_today(
@@ -604,14 +636,29 @@ def test_tree_projects_series_and_docs_today(
     ]
 
     since = datetime.fromisoformat(_later(15).replace("Z", "+00:00")).timestamp()
-    today = read_docs_today(store, OWNER, since)
+    today = read_docs_today(store, OWNER, since, now=NOW.timestamp())
     assert today["n"] == 2
     assert today["by_kind"]["md"] == 1 and today["by_kind"]["html"] == 1
     assert [row["name"] for row in today["rows"]] == ["z.md", "w.html"]
+    # A "since" older than two days counts only the last two days.
+    later = datetime.fromisoformat(_later(45).replace("Z", "+00:00")).timestamp() + 2 * 86400
+    assert read_docs_today(store, OWNER, 0.0, now=later)["n"] == 1
+
+
+def test_row_changes_are_exact_and_sizes_bounded(db_uri: str, store: TaskBoardStore) -> None:
+    files = [{"path": "a.md", "modified": "2026-12-08T06:30:00Z", "size": 2**63}]
+    _write(store, "src", {**_task("t1"), "omnigent.ai:files": files})
+    assert [row.size for row in _rows(db_uri)] == [None]
+    files = [{"path": "a.md", "modified": "2026-12-08T06:30:00.000001Z", "size": 7}]
+    _write(store, "src", {**_task("t1", updated=_later(1)), "omnigent.ai:files": files})
+    (row,) = _rows(db_uri)
+    assert row.size == 7
+    assert row.modified == datetime(2026, 12, 8, 6, 30, 0, 1, tzinfo=UTC).timestamp()
 
 
 async def test_files_routes(db_uri: str, store: TaskBoardStore) -> None:
-    _write(store, "src", _task("t1", "a.md", "b.html"))
+    recent = utc_text(time.time() - 60)
+    _write(store, "src", _task("t1", "a.md", "b.html", updated=recent))
     auth = UnifiedAuthProvider(source="header", local_single_user=False)
     app = FastAPI()
 
@@ -649,7 +696,9 @@ async def test_files_routes(db_uri: str, store: TaskBoardStore) -> None:
         bad = await client.get("/v1/me/tasks/files/tasks", params={"scope": "series"})
         assert bad.status_code == 422
         overview = (
-            await client.get("/v1/me/tasks/overview", params={"since": "2026-12-08T00:00:00Z"})
+            await client.get(
+                "/v1/me/tasks/overview", params={"since": utc_text(time.time() - 3600)}
+            )
         ).json()
         assert overview["docs_today"]["n"] == 2
         other = await client.get(
@@ -722,10 +771,78 @@ def test_cost_flat_with_unrelated_rows(db_uri: str, store: TaskBoardStore) -> No
     assert small == large
     if engine.dialect.name == "postgresql":
         with engine.begin() as conn:
-            conn.exec_driver_sql("SET LOCAL random_page_cost = 1.1")
+            conn.exec_driver_sql("ANALYZE task_board_files")
+        with engine.begin() as conn:
             plan = conn.exec_driver_sql(
                 f"EXPLAIN (ANALYZE, FORMAT JSON) {window_sql[0]}", window_sql[1]
             ).scalar_one()
         text = json.dumps(plan)
         assert "ix_task_board_files_series_modified" in text
         assert "Seq Scan" not in text
+
+
+def _plan_scans(node: dict[str, Any], out: list[tuple[str, str | None, int]]) -> None:
+    if "Scan" in node.get("Node Type", ""):
+        touched = int(node.get("Actual Rows", 0)) + int(node.get("Rows Removed by Filter", 0))
+        out.append((node["Node Type"], node.get("Index Name"), touched))
+    for child in node.get("Plans", []):
+        _plan_scans(child, out)
+
+
+def test_large_tied_series_with_sparse_matches_reads_one_window(
+    db_uri: str, store: TaskBoardStore
+) -> None:
+    """3,000 files at one timestamp in the selected series: one bounded window, exact ties."""
+    engine = get_or_create_engine(db_uri)
+    tasks = [
+        {
+            **_task(f"s{i:05d}", group="wide"),
+            "omnigent.ai:files": [
+                {
+                    "path": f"w/{'match' if i % 1000 == 7 else 'other'}-{i:05d}.md",
+                    "modified": "2026-12-08T05:00:00Z",
+                }
+            ],
+        }
+        for i in range(3000)
+    ]
+    for offset in range(0, 3000, 500):
+        _write(store, "wide", *tasks[offset : offset + 500])
+    statements: list[tuple[str, Any]] = []
+
+    def record(_conn, _cursor, statement, parameters, _context, _many) -> None:
+        statements.append((statement, parameters))
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        listed = read_file_tasks(
+            store,
+            OWNER,
+            FileTaskQuery(scope="series", project="src:wide", group="wide", text="match"),
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+    assert listed["capped"] is True and listed["scope_files"] == 3000
+    # Ties break on file_id, so the window is the same 2,000 rows on every call.
+    again = read_file_tasks(
+        store, OWNER, FileTaskQuery(scope="series", project="src:wide", group="wide", text="match")
+    )
+    assert again["tasks"] == listed["tasks"]
+    assert 0 < listed["matched"]["files"] <= 3
+    window_sql = next(
+        (sql, params)
+        for sql, params in statements
+        if "FROM task_board_files" in sql and "LIMIT" in sql
+    )
+    if engine.dialect.name == "postgresql":
+        with engine.begin() as conn:
+            conn.exec_driver_sql("ANALYZE task_board_files")
+        with engine.begin() as conn:
+            plan = conn.exec_driver_sql(
+                f"EXPLAIN (ANALYZE, FORMAT JSON) {window_sql[0]}", window_sql[1]
+            ).scalar_one()
+        scans: list[tuple[str, str | None, int]] = []
+        _plan_scans(plan[0]["Plan"], scans)
+        assert scans and all(kind != "Seq Scan" for kind, _name, _rows in scans), scans
+        assert any(name == "ix_task_board_files_series_modified" for _k, name, _r in scans), scans
+        assert all(rows <= FILE_WINDOW + 1 for _k, _n, rows in scans), scans

@@ -12,6 +12,7 @@ import fnmatch
 import hashlib
 import math
 import re
+import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -56,6 +57,9 @@ _KIND_BY_EXT = {
 _PATH_ROW_ID = re.compile(r"^path(?:[._-]|$)")
 _BLANK_VALUES = {"", "-", "—"}
 _ITEM_CHUNK = 250
+_MAX_SIZE = 2**53 - 1
+# Overview's "today" starts at the caller's local midnight, never more than this far back.
+TODAY_MAX_SECONDS = 2 * 86400
 
 
 @dataclass(frozen=True)
@@ -143,7 +147,7 @@ def _reported_files(body: Mapping[str, Any]) -> list[dict[str, Any]] | None:
                 "name": entry.get("name") if isinstance(entry.get("name"), str) else None,
                 "host": entry.get("host") if isinstance(entry.get("host"), str) else None,
                 "modified": entry.get("modified"),
-                "size": size if type(size) is int and size >= 0 else None,
+                "size": size if type(size) is int and 0 <= size <= _MAX_SIZE else None,
                 "old": False,
                 "version": None,
             }
@@ -337,7 +341,7 @@ def sync_item_files(session: Session, owner: str, items: Iterable[SqlTaskBoardIt
         uids = sorted(wanted)
         for offset in range(0, len(uids), _ITEM_CHUNK):
             chunk = uids[offset : offset + _ITEM_CHUNK]
-            stored: dict[str, list[tuple[Any, ...]]] = {}
+            stored: dict[str, list[FileRow]] = {}
             for record in session.execute(
                 select(*(getattr(SqlTaskBoardFile, field) for field in _ROW_FIELDS)).where(
                     *_scope(SqlTaskBoardFile, owner),
@@ -345,18 +349,17 @@ def sync_item_files(session: Session, owner: str, items: Iterable[SqlTaskBoardIt
                     SqlTaskBoardFile.uid.in_(chunk),
                 )
             ):
-                stored.setdefault(record.uid, []).append(tuple(record))
+                stored.setdefault(record.uid, []).append(_stored_row(record))
             changed: list[str] = []
             inserts: list[dict[str, Any]] = []
             for uid in chunk:
                 desired = rows_for_item(wanted[uid])
-                old = sorted(stored.get(uid, []), key=lambda r: r[_ROW_FIELDS.index("ord")])
-                new = [tuple(getattr(row, f) for f in _ROW_FIELDS) for row in desired]
-                if _same_rows(old, new):
+                old = sorted(stored.get(uid, []), key=lambda row: row.ord)
+                if old == desired:
                     continue
                 if old:
                     changed.append(uid)
-                deltas.add(((r[3], r[4], r[7]) for r in old), -1)
+                deltas.add(((row.project_key, row.group_id, row.host) for row in old), -1)
                 deltas.add(((row.project_key, row.group_id, row.host) for row in desired), 1)
                 inserts.extend(_row_values(row, owner) for row in desired)
             if changed:
@@ -372,17 +375,15 @@ def sync_item_files(session: Session, owner: str, items: Iterable[SqlTaskBoardIt
     deltas.apply(session, owner)
 
 
-def _same_rows(old: list[tuple[Any, ...]], new: list[tuple[Any, ...]]) -> bool:
-    if len(old) != len(new):
-        return False
-    for left, right in zip(old, new, strict=True):
-        for index, (a, b) in enumerate(zip(left, right, strict=True)):
-            if index == _ROW_FIELDS.index("modified"):
-                if not math.isclose(float(a), float(b), rel_tol=0, abs_tol=1e-6):
-                    return False
-            elif (bool(a) if isinstance(b, bool) else a) != b:
-                return False
-    return True
+def _stored_row(record: Any) -> FileRow:
+    values = dict(zip(_ROW_FIELDS, record, strict=True))
+    values.update(
+        is_open=bool(values["is_open"]),
+        old=bool(values["old"]),
+        modified=float(values["modified"]),
+        size=None if values["size"] is None else int(values["size"]),
+    )
+    return FileRow(**values)
 
 
 def sync_source_files(session: Session, owner: str, source_id: str) -> None:
@@ -787,6 +788,16 @@ def read_file_tasks(store: TaskBoardStore, owner: str, query: FileTaskQuery) -> 
             ),
         )
         capped = len(window) > FILE_WINDOW
+        window_digest = hashlib.sha256(
+            "\n".join(
+                f"{row.source_id}\0{row.uid}\0{row.name}\0{row.modified!r}\0{row.is_open}"
+                for row in window[:FILE_WINDOW]
+            ).encode()
+        ).hexdigest()[:16]
+        if cursor and cursor.get("window") != window_digest:
+            raise ReportError(
+                "stale_cursor", "cursor", "The list changed; start from the first page", status=409
+            )
         tasks: dict[tuple[str, str], dict[str, Any]] = {}
         for row in window[:FILE_WINDOW]:
             if not filters.matches(row.name, row.ext, row.kind):
@@ -820,7 +831,7 @@ def read_file_tasks(store: TaskBoardStore, owner: str, query: FileTaskQuery) -> 
                 entry = tasks[focus]
                 focused = {"n": entry["n"], "last": entry["last"], "outside_window": False}
             else:
-                focused = _focus_outside(session, owner, focus, filters, query.closed)
+                focused = _focus_outside(session, clauses, focus, filters, query.closed)
         refs = ([focus] if focused is not None and focus is not None else []) + [
             (t[1], t[2]) for t in page
         ]
@@ -834,7 +845,9 @@ def read_file_tasks(store: TaskBoardStore, owner: str, query: FileTaskQuery) -> 
         next_cursor = None
         if more and page:
             last, source_id, uid = page[-1]
-            next_cursor = _next_cursor(fingerprint, (repr(last), source_id, uid))
+            next_cursor = _next_cursor(
+                fingerprint, (repr(last), source_id, uid), window=window_digest
+            )
         return {
             "tasks": out,
             "next_cursor": next_cursor,
@@ -849,7 +862,7 @@ def read_file_tasks(store: TaskBoardStore, owner: str, query: FileTaskQuery) -> 
 
 def _focus_outside(
     session: Session,
-    owner: str,
+    clauses: list[Any],
     focus: tuple[str, str],
     filters: FileFilters,
     closed: bool,
@@ -863,7 +876,7 @@ def _focus_outside(
                 SqlTaskBoardFile.modified,
                 SqlTaskBoardFile.is_open,
             ).where(
-                *_scope(SqlTaskBoardFile, owner),
+                *clauses,
                 SqlTaskBoardFile.source_id == focus[0],
                 SqlTaskBoardFile.uid == focus[1],
             )
@@ -946,7 +959,7 @@ def read_task_files(store: TaskBoardStore, owner: str, query: FileListQuery) -> 
             if len(edge) == 2:
                 capped, boundary = True, edge[0]
         stmt = select(SqlTaskBoardFile).where(
-            *_scope(SqlTaskBoardFile, owner),
+            *(window_clauses if window_clauses is not None else _scope(SqlTaskBoardFile, owner)),
             SqlTaskBoardFile.source_id == query.source_id,
             SqlTaskBoardFile.uid == query.uid,
         )
@@ -970,8 +983,16 @@ def read_task_files(store: TaskBoardStore, owner: str, query: FileListQuery) -> 
     return store._read("read_task_files", read)
 
 
-def read_docs_today(store: TaskBoardStore, owner: str, since: float) -> dict[str, Any]:
-    """Files changed since ``since``: total, count per kind and the newest few rows."""
+def read_docs_today(
+    store: TaskBoardStore, owner: str, since: float, *, now: float | None = None
+) -> dict[str, Any]:
+    """Files changed since ``since``: total, count per kind and the newest few rows.
+
+    ``since`` is the caller's local midnight; an older value is raised to
+    ``TODAY_MAX_SECONDS`` ago so the count stays bounded by recent changes.
+    """
+    as_of = time.time() if now is None else now
+    since = max(since, as_of - TODAY_MAX_SECONDS)
 
     def read(session: Session) -> dict[str, Any]:
         clauses = (*_scope(SqlTaskBoardFile, owner), SqlTaskBoardFile.modified >= since)

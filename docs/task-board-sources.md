@@ -342,8 +342,9 @@ Legacy rows with IDs starting with `path-`, `path_`, `path.`, or exactly
 
 A task may also send its full file list as `omnigent.ai:files`: up to 200 entries
 `{path, name, modified, size, host}` (`path` required; `modified` a UTC date-time, `size` bytes).
-When present it replaces the display's file rows in the documents index; send it only when the
-task's file set or a file's time or size changes.
+When present it replaces the display's file rows in the documents index. A task that uses it
+sends it with every report of that task (an empty list clears it); a report without it falls back
+to the display's file rows.
 
 A quote with `showInSummary: false` stays in task details and is skipped in the Today and
 Sessions quote summaries. All eligible quotes appear in summaries by default.
