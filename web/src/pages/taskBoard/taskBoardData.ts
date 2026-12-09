@@ -226,11 +226,12 @@ export async function readTaskBoard(
   return { tasks, sources: [...rows.values()], changedThrough };
 }
 
-export function useTaskBoardData() {
+export function useTaskBoardData(enabled = true) {
   const cadence = useBoardCadence();
   const client = useQueryClient();
   return useQuery({
     queryKey: ["taskBoard", "list"],
+    enabled,
     queryFn: () =>
       readTaskBoard(client.getQueryData<BoardData>(["taskBoard", "list"]), Date.now(), (data) =>
         client.setQueryData(["taskBoard", "list"], data),

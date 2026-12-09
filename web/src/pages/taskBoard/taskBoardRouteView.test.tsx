@@ -75,7 +75,7 @@ const tasks = [
 
 it("gives the Routes layer first claim on Escape when the side panel is open", () => {
   render(board(tasks, "/?detail=item"));
-  const routes = screen.getByRole("region", { name: "Routes" });
+  const routes = screen.getByRole("region", { name: "Tasks" });
   fireEvent.click(routes.querySelector('.rt-stop[data-route-task="1"]')!);
   expect(screen.getByRole("region", { name: "Details: Card 1" })).toBeTruthy();
   fireEvent.keyDown(routes, { key: "Escape" });

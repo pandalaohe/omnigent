@@ -8,6 +8,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { TaskBoardPage } from "./TaskBoardPage";
 import { t } from "./taskBoardText";
 import "./taskBoard.css";
+import "./taskBoardOverview.css";
 
 export { TaskProgressIcon } from "./TaskProgressIcon";
 function TaskBoardContent() {

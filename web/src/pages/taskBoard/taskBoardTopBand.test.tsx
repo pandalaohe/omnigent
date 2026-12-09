@@ -103,7 +103,7 @@ it("keeps the opening default separate from the current tab and resets display o
   render(<Settings />);
   fireEvent.click(screen.getByRole("button", { name: "Restore defaults" }));
   expect(JSON.parse(localStorage.getItem(BOARD_PREFERENCES_KEY)!)).toMatchObject({
-    defaultView: "sessions",
+    defaultView: "overview",
     refresh: 60,
     hiddenSources: [],
   });
@@ -175,7 +175,7 @@ it("falls back from unsupported saved values with a visible storage explanation"
     JSON.stringify({ defaultView: "unknown", refresh: 7 }),
   );
   const hook = renderHook(useBoardPreferences);
-  expect(hook.result.current[0]).toMatchObject({ view: "sessions", refresh: 60 });
+  expect(hook.result.current[0]).toMatchObject({ view: "overview", refresh: 60 });
   expect(hook.result.current[2]).toBe("invalid");
 });
 it("uses pin order then fullest window and excludes expired readings", () => {

@@ -148,6 +148,131 @@ def test_task_board_display_switch_and_source_list(
     browser_contract.websocket("**/v1/sessions/updates*", socket)
     browser_contract.json("/v1/me/usage", {"accounts": []})
     browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
+    now_iso = now.isoformat().replace("+00:00", "Z")
+    past_iso = (now - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
+    future_iso = (now + timedelta(hours=12)).isoformat().replace("+00:00", "Z")
+    browser_contract.json(
+        "/v1/me/tasks/overview",
+        {
+            "asOf": now_iso,
+            "project": None,
+            "tiles": {
+                "done24": 1,
+                "done24Projects": 1,
+                "now": 1,
+                "otherOpen": 0,
+                "shelved": 0,
+                "stalled": 0,
+                "waitingTasks": 1,
+                "runningTasks": 0,
+            },
+            "waiting": {
+                "decide": [
+                    {
+                        "source": "example",
+                        "uid": "retry",
+                        "projectKey": "src:example",
+                        "groupId": "v2",
+                        "key": "ENG-1",
+                        "title": "Retry failed uploads",
+                        "progress": "in-process",
+                        "state": "waiting",
+                        "scheduled": False,
+                        "plannedAt": None,
+                        "waitingNote": "Approve the retry budget",
+                        "at": now_iso,
+                        "stale": False,
+                        "liveSessions": ["parent"],
+                        "workedSessions": ["parent"],
+                    }
+                ],
+                "stalled": [],
+            },
+            "now": {"total": 1, "items": []},
+            "timeline": {
+                "pastFrom": past_iso,
+                "now": now_iso,
+                "futureTo": future_iso,
+                "done24Total": 1,
+                "started24Total": 0,
+                "done6h": [
+                    {
+                        "index": i,
+                        "from": (now - timedelta(hours=24 - i * 6))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "to": (now - timedelta(hours=18 - i * 6))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "count": 1 if i == 3 else 0,
+                        "items": [],
+                    }
+                    for i in range(4)
+                ],
+                "done2h": [
+                    {
+                        "index": i,
+                        "from": (now - timedelta(hours=24 - i * 2))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "to": (now - timedelta(hours=22 - i * 2))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "count": 1 if i == 11 else 0,
+                        "items": [],
+                    }
+                    for i in range(12)
+                ],
+                "started6h": [
+                    {
+                        "index": i,
+                        "from": (now - timedelta(hours=24 - i * 6))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "to": (now - timedelta(hours=18 - i * 6))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "count": 0,
+                        "items": [],
+                    }
+                    for i in range(4)
+                ],
+                "started3h": [
+                    {
+                        "index": i,
+                        "from": (now - timedelta(hours=24 - i * 3))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "to": (now - timedelta(hours=21 - i * 3))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "count": 0,
+                        "items": [],
+                    }
+                    for i in range(8)
+                ],
+                "earlier": {"count": 0, "items": []},
+                "future12h": {"count": 0, "items": []},
+                "later": {"count": 0, "items": []},
+                "unplannedTodo": {"count": 0, "items": []},
+                "sourcesWithoutPlanned": ["example"],
+            },
+            "projects": [
+                {
+                    "key": "src:example",
+                    "name": "Example tracker",
+                    "now": 1,
+                    "wait": 1,
+                    "run": 0,
+                    "rest": 0,
+                    "open": 1,
+                    "shelved": 0,
+                    "done24": 1,
+                    "stalled": 0,
+                }
+            ],
+        },
+    )
     source_name = "Example tracker"
     browser_contract.json(
         "/v1/me/tasks/sources",
@@ -304,6 +429,21 @@ def test_task_board_display_switch_and_source_list(
     if width < 768:
         page.get_by_role("button", name="Open sidebar", exact=True).click()
     page.get_by_role("link", name="Task board", exact=True).click()
+    overview_region = page.get_by_role("region", name="Overview", exact=True)
+    expect(overview_region).to_be_visible()
+    overview_region.get_by_role("button", name="Expand", exact=True).click()
+    tl_page = page.get_by_role("region", name="Timeline · All projects", exact=True)
+    expect(tl_page).to_be_visible()
+    assert "#tab=tl" in page.url
+    page.go_back()
+    expect(overview_region).to_be_visible()
+    overview_region.get_by_role("button", name="Expand", exact=True).click()
+    expect(tl_page).to_be_visible()
+    tl_page.get_by_role("button", name="Close timeline and return", exact=True).click()
+    expect(overview_region).to_be_visible()
+    page.get_by_role("navigation", name="Board views").get_by_role(
+        "radio", name="Sessions", exact=True
+    ).click()
     native = page.get_by_role("region", name="Sessions", exact=True)
     expect(native.get_by_text("Transfer reliability", exact=True)).to_be_visible()
     if width == 390:
@@ -323,6 +463,10 @@ def test_task_board_display_switch_and_source_list(
         expect(sheet.get_by_role("button", name="Close details panel", exact=True)).to_be_focused()
         page.keyboard.press("Escape")
         expect(sheet).to_have_count(0)
+        page.get_by_role("navigation", name="Board views").get_by_role(
+            "radio", name="Sessions", exact=True
+        ).click()
+        expect(native.get_by_text("Transfer reliability", exact=True)).to_be_visible()
     expect(native.locator('a[href="/c/child"]')).to_be_visible()
     if width >= 621:
         native.get_by_role(
@@ -359,9 +503,9 @@ def test_task_board_display_switch_and_source_list(
     side.get_by_role("button", name="Close details panel", exact=True).click()
     waiting.get_by_role("button", name="Close", exact=True).click()
     page.get_by_role("navigation", name="Board views").get_by_role(
-        "radio", name="Routes", exact=True
+        "radio", name="Tasks", exact=True
     ).click()
-    region = page.get_by_role("region", name="Routes", exact=True)
+    region = page.get_by_role("region", name="Tasks", exact=True)
     panel = page.get_by_role("complementary", name="Selected item details", exact=True)
     close_panel = panel.get_by_role("button", name="Close details panel", exact=True)
     expect(region.get_by_role("heading", name="Version two")).to_be_visible()
@@ -512,20 +656,6 @@ def test_task_board_display_switch_and_source_list(
         query["kind"] == ["any"] for query in board_session_queries
     )
     assert watch_frames and all(frame["type"] == "watch" for frame in watch_frames)
-    page.get_by_role("radio", name="Log", exact=True).click()
-    expect(
-        page.get_by_role("region", name="Log").get_by_text("Keep confirmed chunks")
-    ).to_be_visible()
-    log = page.get_by_role("region", name="Log", exact=True)
-    log.get_by_role("radio", name="By root session", exact=True).click()
-    expect(
-        page.get_by_role("region", name="Log").get_by_role("heading", name="Transfer reliability")
-    ).to_be_visible()
-    log.get_by_role("button", name="Retry failed uploads", exact=True).click()
-    log_detail = log.get_by_role("region", name="Details: Retry failed uploads", exact=True)
-    expect(log_detail).to_be_visible()
-    expect(log.get_by_text("Keep confirmed chunks")).to_be_visible()
-    log_detail.get_by_role("button", name="Close", exact=True).click()
     page.get_by_role("radio", name="History", exact=True).click()
     history = page.get_by_role("region", name="History", exact=True)
     history_source = history.locator(".h-list").get_by_role(
@@ -575,11 +705,6 @@ def test_task_board_display_switch_and_source_list(
     assert len(old_requests) == 2 and old_requests[1]["cursor"] == ["second-page"]
     history.get_by_role("button", name="Back to recent", exact=True).click()
     expect(history.get_by_text("Archived first check", exact=True)).to_have_count(0)
-    page.get_by_role("radio", name="Today", exact=True).click()
-    today = page.get_by_role("region", name="Today", exact=True)
-    expect(today.get_by_role("heading", name=re.compile("Who worked today"))).to_be_visible()
-    expect(today.get_by_text("Closed today", exact=True)).to_be_visible()
-    expect(today.get_by_text("Task-linked commits", exact=True)).to_be_visible()
     page.get_by_role("button", name="Settings", exact=True).click()
     display = page.get_by_role("region", name="Settings", exact=True)
     display.get_by_role("radio", name="Dark" if theme == "dark" else "Light", exact=True).click()
@@ -596,7 +721,7 @@ def test_task_board_display_switch_and_source_list(
     display.get_by_label("Board window", exact=True).select_option("72")
     display.get_by_role("button", name=source_name, exact=True).click()
     page.get_by_role("navigation", name="Board views").get_by_role(
-        "radio", name="Routes", exact=True
+        "radio", name="Tasks", exact=True
     ).click()
     expect(page.get_by_role("heading", name="Version two")).to_have_count(0)
     page.get_by_role("button", name="Settings", exact=True).click()
@@ -852,7 +977,7 @@ def test_task_board_display_switch_and_source_list(
             preferences["focus"] = [json.dumps(["example", "group-0"], separators=(",", ":"))]
         board_settings.update(preferences)
         page.goto(appearance_url + "/task-board")
-        routes = page.get_by_role("region", name="Routes", exact=True)
+        routes = page.get_by_role("region", name="Tasks", exact=True)
         trigger = routes.locator(f'button[data-route-task="{first["uid"]}"]')
         target_stop = routes.locator(f'button[data-route-task="{last["uid"]}"]')
         pager = routes.get_by_role("navigation", name="Pages", exact=True)
@@ -944,6 +1069,132 @@ def test_task_board_history_source_names_and_scroll(
     )
     browser_contract.json("/v1/me/usage", {"accounts": []})
     browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
+    now = datetime(2026, 12, 5, 12, tzinfo=UTC)
+    now_iso = now.isoformat().replace("+00:00", "Z")
+    past_iso = (now - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
+    future_iso = (now + timedelta(hours=12)).isoformat().replace("+00:00", "Z")
+    browser_contract.json(
+        "/v1/me/tasks/overview",
+        {
+            "asOf": now_iso,
+            "project": None,
+            "tiles": {
+                "done24": 1,
+                "done24Projects": 1,
+                "now": 1,
+                "otherOpen": 0,
+                "shelved": 0,
+                "stalled": 0,
+                "waitingTasks": 1,
+                "runningTasks": 0,
+            },
+            "waiting": {
+                "decide": [
+                    {
+                        "source": "example",
+                        "uid": "retry",
+                        "projectKey": "src:example",
+                        "groupId": "v2",
+                        "key": "ENG-1",
+                        "title": "Retry failed uploads",
+                        "progress": "in-process",
+                        "state": "waiting",
+                        "scheduled": False,
+                        "plannedAt": None,
+                        "waitingNote": "Approve the retry budget",
+                        "at": now_iso,
+                        "stale": False,
+                        "liveSessions": ["parent"],
+                        "workedSessions": ["parent"],
+                    }
+                ],
+                "stalled": [],
+            },
+            "now": {"total": 1, "items": []},
+            "timeline": {
+                "pastFrom": past_iso,
+                "now": now_iso,
+                "futureTo": future_iso,
+                "done24Total": 1,
+                "started24Total": 0,
+                "done6h": [
+                    {
+                        "index": i,
+                        "from": (now - timedelta(hours=24 - i * 6))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "to": (now - timedelta(hours=18 - i * 6))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "count": 1 if i == 3 else 0,
+                        "items": [],
+                    }
+                    for i in range(4)
+                ],
+                "done2h": [
+                    {
+                        "index": i,
+                        "from": (now - timedelta(hours=24 - i * 2))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "to": (now - timedelta(hours=22 - i * 2))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "count": 1 if i == 11 else 0,
+                        "items": [],
+                    }
+                    for i in range(12)
+                ],
+                "started6h": [
+                    {
+                        "index": i,
+                        "from": (now - timedelta(hours=24 - i * 6))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "to": (now - timedelta(hours=18 - i * 6))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "count": 0,
+                        "items": [],
+                    }
+                    for i in range(4)
+                ],
+                "started3h": [
+                    {
+                        "index": i,
+                        "from": (now - timedelta(hours=24 - i * 3))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "to": (now - timedelta(hours=21 - i * 3))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "count": 0,
+                        "items": [],
+                    }
+                    for i in range(8)
+                ],
+                "earlier": {"count": 0, "items": []},
+                "future12h": {"count": 0, "items": []},
+                "later": {"count": 0, "items": []},
+                "unplannedTodo": {"count": 0, "items": []},
+                "sourcesWithoutPlanned": ["example"],
+            },
+            "projects": [
+                {
+                    "key": "src:example",
+                    "name": "Example tracker",
+                    "now": 1,
+                    "wait": 1,
+                    "run": 0,
+                    "rest": 0,
+                    "open": 1,
+                    "shelved": 0,
+                    "done24": 1,
+                    "stalled": 0,
+                }
+            ],
+        },
+    )
     browser_contract.json("/v1/me/tasks/history", {"entries": []})
     observed = datetime.now(UTC).isoformat()
     errors: list[str] = []
@@ -1051,6 +1302,131 @@ def test_task_board_attention_ui_layout(
     browser_contract.json("/v1/system/status", {"hosts": [], "findings": [], "level": "ok"})
     browser_contract.json("/v1/me/usage", {"accounts": []})
     browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
+    now_iso = now.isoformat().replace("+00:00", "Z")
+    past_iso = (now - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
+    future_iso = (now + timedelta(hours=12)).isoformat().replace("+00:00", "Z")
+    browser_contract.json(
+        "/v1/me/tasks/overview",
+        {
+            "asOf": now_iso,
+            "project": None,
+            "tiles": {
+                "done24": 1,
+                "done24Projects": 1,
+                "now": 1,
+                "otherOpen": 0,
+                "shelved": 0,
+                "stalled": 0,
+                "waitingTasks": 1,
+                "runningTasks": 0,
+            },
+            "waiting": {
+                "decide": [
+                    {
+                        "source": "example",
+                        "uid": "retry",
+                        "projectKey": "src:example",
+                        "groupId": "v2",
+                        "key": "ENG-1",
+                        "title": "Retry failed uploads",
+                        "progress": "in-process",
+                        "state": "waiting",
+                        "scheduled": False,
+                        "plannedAt": None,
+                        "waitingNote": "Approve the retry budget",
+                        "at": now_iso,
+                        "stale": False,
+                        "liveSessions": ["parent"],
+                        "workedSessions": ["parent"],
+                    }
+                ],
+                "stalled": [],
+            },
+            "now": {"total": 1, "items": []},
+            "timeline": {
+                "pastFrom": past_iso,
+                "now": now_iso,
+                "futureTo": future_iso,
+                "done24Total": 1,
+                "started24Total": 0,
+                "done6h": [
+                    {
+                        "index": i,
+                        "from": (now - timedelta(hours=24 - i * 6))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "to": (now - timedelta(hours=18 - i * 6))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "count": 1 if i == 3 else 0,
+                        "items": [],
+                    }
+                    for i in range(4)
+                ],
+                "done2h": [
+                    {
+                        "index": i,
+                        "from": (now - timedelta(hours=24 - i * 2))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "to": (now - timedelta(hours=22 - i * 2))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "count": 1 if i == 11 else 0,
+                        "items": [],
+                    }
+                    for i in range(12)
+                ],
+                "started6h": [
+                    {
+                        "index": i,
+                        "from": (now - timedelta(hours=24 - i * 6))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "to": (now - timedelta(hours=18 - i * 6))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "count": 0,
+                        "items": [],
+                    }
+                    for i in range(4)
+                ],
+                "started3h": [
+                    {
+                        "index": i,
+                        "from": (now - timedelta(hours=24 - i * 3))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "to": (now - timedelta(hours=21 - i * 3))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "count": 0,
+                        "items": [],
+                    }
+                    for i in range(8)
+                ],
+                "earlier": {"count": 0, "items": []},
+                "future12h": {"count": 0, "items": []},
+                "later": {"count": 0, "items": []},
+                "unplannedTodo": {"count": 0, "items": []},
+                "sourcesWithoutPlanned": ["example"],
+            },
+            "projects": [
+                {
+                    "key": "src:example",
+                    "name": "Example tracker",
+                    "now": 1,
+                    "wait": 1,
+                    "run": 0,
+                    "rest": 0,
+                    "open": 1,
+                    "shelved": 0,
+                    "done24": 1,
+                    "stalled": 0,
+                }
+            ],
+        },
+    )
     project_obj = {
         "id": "proj-core",
         "name": "Example Core",
@@ -1316,9 +1692,10 @@ def test_task_board_attention_ui_layout(
     page.set_viewport_size({"width": width, "height": height})
     page.goto(appearance_url + "/frame/task-board")
 
-    band = page.get_by_role("region", name="Status", exact=True)
-    expect(band.get_by_text("+1 watched stalled or overdue")).to_be_visible()
-    assert_layout(band, f"task-board-attention-band-{width}", Path(output_path))
+    header = page.locator(".tb-page-header")
+    expect(header.get_by_role("button", name="1 Waiting on me", exact=True)).to_be_visible()
+    expect(page.get_by_text("+1 watched stalled or overdue")).to_be_visible()
+    assert_layout(header, f"task-board-attention-band-{width}", Path(output_path))
 
     if width < 640:
         page.get_by_role("button", name="Board filters").click()

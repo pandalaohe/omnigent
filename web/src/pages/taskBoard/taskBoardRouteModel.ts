@@ -95,11 +95,47 @@ export interface MapGroup {
   tasks: BoardTask[];
 }
 
+export const STALLED_THRESHOLD_MS = 72 * HOUR;
+export const FUTURE_PLANNED_WINDOW_MS = 12 * HOUR;
+
+function safeTaskLocalTime(value: string, zone?: string): number {
+  try {
+    return taskLocalTime(value, zone);
+  } catch {
+    return Date.parse(value);
+  }
+}
+
+/** Earliest future start/due timestamp (in the task's timeZone) for an open non-shelved task. */
+export function taskPlannedMoment(task: BoardTask, now: number): number | undefined {
+  if (!isOpenTask(task) || task.keywords?.shelved) return undefined;
+  const candidates: number[] = [];
+  for (const raw of [task.start, task.due]) {
+    if (!raw) continue;
+    const moment = safeTaskLocalTime(raw, task.timeZone);
+    if (Number.isFinite(moment) && moment > now) candidates.push(moment);
+  }
+  return candidates.length ? Math.min(...candidates) : undefined;
+}
+
+/** Overlay marker: true when an open non-shelved task has a future start or due time. */
+export function isTaskScheduled(task: BoardTask, now: number): boolean {
+  return taskPlannedMoment(task, now) !== undefined;
+}
+
+/** In-progress with no live session and no activity for more than 72 hours. */
+export function isTaskStalled(task: BoardTask, now: number): boolean {
+  if (routeState(task) !== "held") return false;
+  const activity = routeActivityMoment(task);
+  return activity !== undefined && now - activity > STALLED_THRESHOLD_MS;
+}
+
 export const routeStates = [
   "waiting",
   "failed",
   "running",
   "idle",
+  "stalled",
   "blocked",
   "ready",
   "queued",
@@ -115,10 +151,12 @@ export const routeWindows = [
 ] as const;
 export const unassignedRouteValue = "-";
 
-export function boardRouteState(task: BoardTask): (typeof routeStates)[number] {
+export function boardRouteState(task: BoardTask, now?: number): (typeof routeStates)[number] {
   const state = routeState(task);
-  // In progress with nobody working is still in progress: idle, never shelved.
-  return state === "user" ? "waiting" : state === "held" ? "idle" : state;
+  // In progress with nobody working is still in progress: idle (or stalled after 72h), never shelved.
+  if (state === "user") return "waiting";
+  if (state === "held") return now !== undefined && isTaskStalled(task, now) ? "stalled" : "idle";
+  return state;
 }
 
 export function doneVisible(tasks: BoardTask[], now: number, doneDays: number, doneMin: number) {
@@ -193,8 +231,9 @@ export function routeEntries(
         .sort((a, b) => b.at - a.at);
       const latest = links[0];
       const project =
-        (task["omnigent.ai:source"] === "native" ? task["omnigent.ai:group"]?.id : undefined) ??
-        latest?.session?.project_id ??
+        task["omnigent.ai:project"] ||
+        (task["omnigent.ai:source"] === "native" ? task["omnigent.ai:group"]?.id : undefined) ||
+        latest?.session?.project_id ||
         links.find((link) => link.session?.project_id)?.session?.project_id;
       const reportedHost = latest?.host ?? "";
       const host = latest?.session?.host_id || hostIds.get(reportedHost) || reportedHost;
@@ -235,7 +274,7 @@ export function matchesRouteFilters(
     (!filters.group || entry.group.id === filters.group) &&
     (!filters.host || (entry.host || unassignedRouteValue) === filters.host) &&
     (!filters.agent || entry.agent === filters.agent) &&
-    (!filters.state || boardRouteState(entry.task) === filters.state) &&
+    (!filters.state || boardRouteState(entry.task, now) === filters.state) &&
     (!window || (entry.at !== undefined && entry.at >= now - window.duration && entry.at <= now))
   );
 }
@@ -261,6 +300,7 @@ export function routeLanes(
   pins: RoutePins,
   sort: string | undefined,
   starByRef?: ReadonlyMap<string, number>,
+  now?: number,
 ): RouteLane[] {
   const lanes = new Map<string, RouteLane>();
   for (const entry of entries) {
@@ -295,7 +335,7 @@ export function routeLanes(
     }
     lane.entries.push(entry);
   }
-  const rank = ({ task }: RouteEntry) => routeStates.indexOf(boardRouteState(task));
+  const rank = ({ task }: RouteEntry) => routeStates.indexOf(boardRouteState(task, now));
   const starRank = ({ task }: RouteEntry) => {
     if (!starByRef) return 1;
     const star = starByRef.get(`${task["omnigent.ai:source"]}/${task.uid}`) ?? 0;

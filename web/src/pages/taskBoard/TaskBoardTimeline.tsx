@@ -1,0 +1,765 @@
+import { CalendarClockIcon, CheckIcon, ClockIcon, PlayIcon, XIcon } from "lucide-react";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { boardExitProps } from "@/lib/boardFrame";
+import { Link } from "@/lib/routing";
+import {
+  buildNarrowTimelineModel,
+  buildWideTimelineModel,
+  type OverviewClosedItem,
+  type OverviewTaskItem,
+  type OverviewTimeline,
+} from "./taskBoardOverviewData";
+import { HOUR } from "./taskBoardRouteData";
+import { formatDate, formatNumber, t } from "./taskBoardText";
+
+export interface TimelineTarget {
+  source: string;
+  uid: string;
+}
+
+function shortClock(ms: number): string {
+  return formatDate(ms, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+}
+
+function shortDayClock(ms: number, now: number): string {
+  const d = new Date(ms);
+  const n = new Date(now);
+  if (d.getDate() === n.getDate() && d.getMonth() === n.getMonth()) return shortClock(ms);
+  return formatDate(ms, {
+    month: "numeric",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  });
+}
+
+function itemLabel(item: { key: string | null; title: string }): string {
+  return item.key || item.title;
+}
+
+function BucketPopoverList({
+  doneHeading,
+  doneItems,
+  startedHeading,
+  startedItems,
+  onSelectTask,
+}: {
+  doneHeading?: string;
+  doneItems?: OverviewClosedItem[];
+  startedHeading?: string;
+  startedItems?: OverviewTaskItem[];
+  onSelectTask: (target: TimelineTarget) => void;
+}) {
+  return (
+    <div className="tb-tl-pop">
+      {doneItems && doneItems.length > 0 && (
+        <div className="tb-tl-pop-group">
+          {doneHeading && <h4>{doneHeading}</h4>}
+          <ul>
+            {doneItems.map((item) => (
+              <li key={`${item.source}:${item.uid}`}>
+                <button
+                  type="button"
+                  onClick={() => onSelectTask({ source: item.source, uid: item.uid })}
+                >
+                  {item.key && <span className="tb-ov-key">{item.key}</span>}
+                  <span className="tb-tl-pop-title">{item.title}</span>
+                  <span className="tb-tl-pop-time">{shortClock(Date.parse(item.closedAt))}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {startedItems && startedItems.length > 0 && (
+        <div className="tb-tl-pop-group">
+          {startedHeading && <h4>{startedHeading}</h4>}
+          <ul>
+            {startedItems.map((item) => (
+              <li key={`${item.source}:${item.uid}`}>
+                {item.scheduleId ? (
+                  <Link
+                    {...boardExitProps()}
+                    to={`/tasks/${encodeURIComponent(item.scheduleId)}`}
+                    className="tb-tl-pop-link"
+                  >
+                    <span className="tb-tl-pop-title">{item.title}</span>
+                    {item.plannedAt && (
+                      <span className="tb-tl-pop-time">
+                        {shortClock(Date.parse(item.plannedAt))}
+                      </span>
+                    )}
+                  </Link>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => onSelectTask({ source: item.source, uid: item.uid })}
+                  >
+                    {item.key && <span className="tb-ov-key">{item.key}</span>}
+                    <span className="tb-tl-pop-title">{item.title}</span>
+                    {item.plannedAt && (
+                      <span className="tb-tl-pop-time">
+                        {shortClock(Date.parse(item.plannedAt))}
+                      </span>
+                    )}
+                  </button>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function LaterChip({
+  item,
+  now,
+  onSelectTask,
+}: {
+  item: OverviewTaskItem;
+  now: number;
+  onSelectTask: (target: TimelineTarget) => void;
+}) {
+  const prefix =
+    item.laterKind === "recurring"
+      ? item.recurText || t("overview.timeline.recurLabel")
+      : item.laterKind === "deferred"
+        ? t("overview.timeline.deferredLabel")
+        : item.plannedAt
+          ? shortDayClock(Date.parse(item.plannedAt), now)
+          : "";
+  const label = [prefix, itemLabel(item)].filter(Boolean).join(" ");
+  if (item.scheduleId) {
+    return (
+      <Link
+        {...boardExitProps()}
+        to={`/tasks/${encodeURIComponent(item.scheduleId)}`}
+        className="tb-tl-later-chip"
+        title={item.title}
+      >
+        {label}
+      </Link>
+    );
+  }
+  return (
+    <button
+      type="button"
+      className="tb-tl-later-chip"
+      title={item.title}
+      onClick={() => onSelectTask({ source: item.source, uid: item.uid })}
+    >
+      {label}
+    </button>
+  );
+}
+
+export function TaskBoardTimeline({
+  timeline,
+  mode,
+  onSelectTask,
+}: {
+  timeline: OverviewTimeline;
+  mode: "narrow" | "wide";
+  onSelectTask: (target: TimelineTarget) => void;
+}) {
+  const narrow = mode === "narrow";
+  const narrowModel = narrow ? buildNarrowTimelineModel(timeline) : null;
+  const wideModel = !narrow ? buildWideTimelineModel(timeline) : null;
+  const now = narrowModel?.now ?? wideModel!.now;
+  const pastFrom = narrowModel?.pastFrom ?? wideModel!.pastFrom;
+  const futureShown = narrowModel?.futureShown ?? wideModel!.futureShown;
+  const futureMore = narrowModel?.futureMore ?? wideModel!.futureMore;
+  const futureMoreCount = narrowModel?.futureMoreCount ?? wideModel!.futureMoreCount;
+  const laterShown = narrowModel?.laterShown ?? wideModel!.laterShown;
+  const laterMoreCount = narrowModel?.laterMoreCount ?? wideModel!.laterMoreCount;
+  const hasLater = timeline.later.count > 0;
+  const sourcesWithoutPlanned = timeline.sourcesWithoutPlanned;
+
+  const pastTickHours = narrow ? [0, 12] : [0, 6, 12, 18];
+  const futureTickHours = narrow ? [6] : [4, 8];
+
+  const renderFutureItemTrigger = (item: OverviewTaskItem, text: string) =>
+    item.scheduleId ? (
+      <Link
+        {...boardExitProps()}
+        to={`/tasks/${encodeURIComponent(item.scheduleId)}`}
+        className="tb-tl-node-inner"
+        title={item.title}
+      >
+        <span className="tb-tl-dot" aria-hidden="true" />
+        <span className="tb-tl-lb">{text}</span>
+      </Link>
+    ) : (
+      <button
+        type="button"
+        className="tb-tl-node-inner"
+        title={item.title}
+        onClick={() => onSelectTask({ source: item.source, uid: item.uid })}
+      >
+        <span className="tb-tl-dot" aria-hidden="true" />
+        <span className="tb-tl-lb">{text}</span>
+      </button>
+    );
+
+  return (
+    <div className={`tb-tl ${narrow ? "narrow" : "wide"}`}>
+      <div className={`tb-tl-axis ${narrow ? "narrow" : "wide"} ${hasLater ? "has-later" : ""}`}>
+        <div className="tb-tl-seg tb-tl-seg-earlier">
+          <div className="tb-tl-collapsed">
+            <Popover>
+              <PopoverTrigger asChild>
+                <button
+                  type="button"
+                  className="tb-ov-link tb-tl-earlier-btn"
+                  title={t("overview.timeline.earlierTitle")}
+                >
+                  <span>{t("overview.timeline.earlier")}</span>
+                  <strong>{formatNumber(timeline.earlier.count)}</strong>
+                </button>
+              </PopoverTrigger>
+              <PopoverContent align="start" className="max-h-[60dvh] w-80 overflow-auto p-2">
+                {timeline.earlier.items.length > 0 ? (
+                  <BucketPopoverList
+                    startedHeading={t("overview.timeline.earlierTitle")}
+                    startedItems={timeline.earlier.items}
+                    onSelectTask={onSelectTask}
+                  />
+                ) : (
+                  <p className="tb-ov-empty">{t("overview.timeline.emptyList")}</p>
+                )}
+              </PopoverContent>
+            </Popover>
+          </div>
+        </div>
+
+        <div className="tb-tl-seg tb-tl-seg-past">
+          <div className="tb-tl-seg-head">
+            <span>{t("overview.timeline.past24", { count: timeline.done24Total })}</span>
+            <span>{t("overview.timeline.started24", { count: timeline.started24Total })}</span>
+          </div>
+          {narrowModel &&
+            narrowModel.pastNodes.map((node) => (
+              <Popover key={`q-${node.index}`}>
+                <PopoverTrigger asChild>
+                  <button
+                    type="button"
+                    className={`tb-tl-node tb-tl-done ${node.anchor}`}
+                    style={{ left: `${node.xPct}%`, top: `${node.row === 0 ? 34 : 80}px` }}
+                  >
+                    <span className="tb-tl-dot" aria-hidden="true" />
+                    <span className="tb-tl-lb">
+                      {node.doneCount > 0 && (
+                        <span>{t("overview.timeline.doneNode", { count: node.doneCount })}</span>
+                      )}
+                      {node.startedCount > 0 && (
+                        <strong className="tb-tl-lb-run">
+                          {t("overview.timeline.startedNode", { count: node.startedCount })}
+                        </strong>
+                      )}
+                    </span>
+                  </button>
+                </PopoverTrigger>
+                <PopoverContent align="center" className="max-h-[60dvh] w-80 overflow-auto p-2">
+                  <BucketPopoverList
+                    doneHeading={t("overview.timeline.bucketDone", { count: node.doneCount })}
+                    doneItems={node.doneItems}
+                    startedHeading={t("overview.timeline.bucketStarted", {
+                      count: node.startedCount,
+                    })}
+                    startedItems={node.startedItems}
+                    onSelectTask={onSelectTask}
+                  />
+                </PopoverContent>
+              </Popover>
+            ))}
+          {wideModel && (
+            <>
+              {wideModel.doneNodes.map((node) => (
+                <Popover key={`d-${node.index}`}>
+                  <PopoverTrigger asChild>
+                    <button
+                      type="button"
+                      className={`tb-tl-node tb-tl-done ${node.anchor}`}
+                      style={{ left: `${node.xPct}%`, top: `${34 + node.row * 40}px` }}
+                    >
+                      <span className="tb-tl-dot" aria-hidden="true" />
+                      <span className="tb-tl-lb">
+                        {node.count === 1 && node.items[0]
+                          ? itemLabel(node.items[0])
+                          : t("overview.timeline.doneNode", { count: node.count })}
+                      </span>
+                    </button>
+                  </PopoverTrigger>
+                  <PopoverContent align="center" className="max-h-[60dvh] w-80 overflow-auto p-2">
+                    <BucketPopoverList
+                      doneHeading={t("overview.timeline.bucketDone", { count: node.count })}
+                      doneItems={node.items}
+                      onSelectTask={onSelectTask}
+                    />
+                  </PopoverContent>
+                </Popover>
+              ))}
+              {wideModel.startedNodes.map((node) => (
+                <Popover key={`s-${node.index}`}>
+                  <PopoverTrigger asChild>
+                    <button
+                      type="button"
+                      className={`tb-tl-node tb-tl-run ${node.anchor}`}
+                      style={{ left: `${node.xPct}%`, top: `${118 + node.row * 30}px` }}
+                    >
+                      <span className="tb-tl-dot" aria-hidden="true" />
+                      <span className="tb-tl-lb">
+                        {t("overview.timeline.startedNode", { count: node.count })}
+                      </span>
+                    </button>
+                  </PopoverTrigger>
+                  <PopoverContent align="center" className="max-h-[60dvh] w-80 overflow-auto p-2">
+                    <BucketPopoverList
+                      startedHeading={t("overview.timeline.bucketStarted", { count: node.count })}
+                      startedItems={node.items}
+                      onSelectTask={onSelectTask}
+                    />
+                  </PopoverContent>
+                </Popover>
+              ))}
+            </>
+          )}
+          <div className="tb-tl-ticks">
+            {pastTickHours.map((h) => (
+              <span
+                key={h}
+                style={{ left: `${(h / 24) * 100}%` }}
+                className={h === 0 ? "tb-tl-tick-start" : undefined}
+              >
+                {shortClock(pastFrom + h * HOUR)}
+              </span>
+            ))}
+            <span className="tb-tl-tick-end">{t("overview.timeline.nowTick")}</span>
+          </div>
+        </div>
+
+        <div className="tb-tl-seg tb-tl-seg-future">
+          <div className="tb-tl-seg-head">
+            <span>{t("overview.timeline.next12")}</span>
+            <span>{t("overview.timeline.itemsCount", { count: timeline.future12h.count })}</span>
+          </div>
+          {futureShown.length > 0 ? (
+            <>
+              {futureShown.map((node) => {
+                const top = narrow ? 34 + node.row * 48 : 34 + node.row * 42;
+                const isCluster = node.items.length > 1;
+                const label = isCluster
+                  ? t("overview.timeline.clusterCount", {
+                      time: shortClock(node.at),
+                      count: node.items.length,
+                    })
+                  : `${shortClock(node.at)} ${itemLabel(node.item)}`;
+                return (
+                  <div
+                    key={`${node.item.source}:${node.item.uid}`}
+                    className={`tb-tl-node tb-tl-plan ${node.anchor}`}
+                    style={{ left: `${node.xPct}%`, top: `${top}px` }}
+                  >
+                    {isCluster ? (
+                      <Popover>
+                        <PopoverTrigger asChild>
+                          <button
+                            type="button"
+                            className="tb-tl-pill tb-tl-pill-plan"
+                            title={label}
+                          >
+                            <CalendarClockIcon className="size-3" aria-hidden="true" />
+                            <span>{label}</span>
+                          </button>
+                        </PopoverTrigger>
+                        <PopoverContent
+                          align="center"
+                          className="max-h-[60dvh] w-80 overflow-auto p-2"
+                        >
+                          <BucketPopoverList
+                            startedHeading={t("overview.timeline.next12")}
+                            startedItems={node.items}
+                            onSelectTask={onSelectTask}
+                          />
+                        </PopoverContent>
+                      </Popover>
+                    ) : (
+                      renderFutureItemTrigger(node.item, label)
+                    )}
+                  </div>
+                );
+              })}
+              {futureMoreCount > 0 && (
+                <Popover>
+                  <PopoverTrigger asChild>
+                    <button type="button" className="tb-ov-link tb-tl-fut-more">
+                      {t("overview.timeline.futureMore", { count: futureMoreCount })}
+                    </button>
+                  </PopoverTrigger>
+                  <PopoverContent align="end" className="max-h-[60dvh] w-80 overflow-auto p-2">
+                    <BucketPopoverList
+                      startedHeading={t("overview.timeline.next12")}
+                      startedItems={futureMore}
+                      onSelectTask={onSelectTask}
+                    />
+                  </PopoverContent>
+                </Popover>
+              )}
+            </>
+          ) : (
+            <div className="tb-tl-collapsed tb-tl-empty-future">
+              <span>{t("overview.timeline.futureEmpty")}</span>
+            </div>
+          )}
+          <div className="tb-tl-ticks">
+            {futureTickHours.map((h) => (
+              <span key={h} style={{ left: `${(h / 12) * 100}%` }}>
+                {shortClock(now + h * HOUR)}
+              </span>
+            ))}
+            <span className="tb-tl-tick-end">{t("overview.timeline.plus12h")}</span>
+          </div>
+          {sourcesWithoutPlanned.length > 0 && (
+            <p className="tb-tl-no-planned-note">
+              {t("overview.timeline.sourcesNoPlanned", {
+                sources: sourcesWithoutPlanned.join(", "),
+              })}
+            </p>
+          )}
+        </div>
+
+        {hasLater && (
+          <div className="tb-tl-seg tb-tl-seg-later">
+            <div className="tb-tl-seg-head">
+              <span>{t("overview.timeline.later")}</span>
+            </div>
+            <div className="tb-tl-undated">
+              {laterShown.map((item) => (
+                <LaterChip
+                  key={`${item.source}:${item.uid}`}
+                  item={item}
+                  now={now}
+                  onSelectTask={onSelectTask}
+                />
+              ))}
+              {laterMoreCount > 0 && (
+                <Popover>
+                  <PopoverTrigger asChild>
+                    <button type="button" className="tb-ov-link">
+                      {t("overview.timeline.laterMore", { count: laterMoreCount })}
+                    </button>
+                  </PopoverTrigger>
+                  <PopoverContent align="end" className="max-h-[60dvh] w-80 overflow-auto p-2">
+                    <BucketPopoverList
+                      startedHeading={t("overview.timeline.later")}
+                      startedItems={timeline.later.items}
+                      onSelectTask={onSelectTask}
+                    />
+                  </PopoverContent>
+                </Popover>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Narrow / mobile chronological list (replaces horizontal axis below 720px). */}
+      <div className="tb-tl-list">
+        <div className="tb-tl-list-seg">
+          <h4>
+            <span>{t("overview.timeline.past24", { count: timeline.done24Total })}</span>
+            <Popover>
+              <PopoverTrigger asChild>
+                <button type="button" className="tb-ov-link">
+                  {`${t("overview.timeline.earlier")} ${formatNumber(timeline.earlier.count)}`}
+                </button>
+              </PopoverTrigger>
+              <PopoverContent align="end" className="max-h-[60dvh] w-72 overflow-auto p-2">
+                <BucketPopoverList
+                  startedHeading={t("overview.timeline.earlierTitle")}
+                  startedItems={timeline.earlier.items}
+                  onSelectTask={onSelectTask}
+                />
+              </PopoverContent>
+            </Popover>
+          </h4>
+          <ul>
+            {narrowModel && narrowModel.pastNodes.length > 0 ? (
+              [...narrowModel.pastNodes].reverse().map((node) => (
+                <li key={`m-q-${node.index}`}>
+                  <Popover>
+                    <PopoverTrigger asChild>
+                      <button type="button">
+                        <span className="tb-tl-list-tm">{shortClock(node.from)}</span>
+                        <span className="tb-tl-list-txt">
+                          {[
+                            node.doneCount > 0
+                              ? t("overview.timeline.doneNode", { count: node.doneCount })
+                              : "",
+                            node.startedCount > 0
+                              ? t("overview.timeline.startedNode", { count: node.startedCount })
+                              : "",
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </span>
+                      </button>
+                    </PopoverTrigger>
+                    <PopoverContent align="start" className="max-h-[60dvh] w-72 overflow-auto p-2">
+                      <BucketPopoverList
+                        doneHeading={t("overview.timeline.bucketDone", { count: node.doneCount })}
+                        doneItems={node.doneItems}
+                        startedHeading={t("overview.timeline.bucketStarted", {
+                          count: node.startedCount,
+                        })}
+                        startedItems={node.startedItems}
+                        onSelectTask={onSelectTask}
+                      />
+                    </PopoverContent>
+                  </Popover>
+                </li>
+              ))
+            ) : wideModel &&
+              (wideModel.doneNodes.length > 0 || wideModel.startedNodes.length > 0) ? (
+              [
+                ...wideModel.doneNodes.map((n) => ({ kind: "done" as const, at: n.from, node: n })),
+                ...wideModel.startedNodes.map((n) => ({
+                  kind: "start" as const,
+                  at: n.from,
+                  node: n,
+                })),
+              ]
+                .sort((a, b) => b.at - a.at)
+                .map((entry) => (
+                  <li key={`m-${entry.kind}-${entry.node.index}`}>
+                    <Popover>
+                      <PopoverTrigger asChild>
+                        <button type="button">
+                          <span className="tb-tl-list-tm">{shortClock(entry.at)}</span>
+                          <span className="tb-tl-list-txt">
+                            {entry.kind === "done"
+                              ? t("overview.timeline.doneNode", { count: entry.node.count })
+                              : t("overview.timeline.startedNode", { count: entry.node.count })}
+                          </span>
+                        </button>
+                      </PopoverTrigger>
+                      <PopoverContent
+                        align="start"
+                        className="max-h-[60dvh] w-72 overflow-auto p-2"
+                      >
+                        {entry.kind === "done" ? (
+                          <BucketPopoverList
+                            doneHeading={t("overview.timeline.bucketDone", {
+                              count: entry.node.count,
+                            })}
+                            doneItems={entry.node.items}
+                            onSelectTask={onSelectTask}
+                          />
+                        ) : (
+                          <BucketPopoverList
+                            startedHeading={t("overview.timeline.bucketStarted", {
+                              count: entry.node.count,
+                            })}
+                            startedItems={entry.node.items}
+                            onSelectTask={onSelectTask}
+                          />
+                        )}
+                      </PopoverContent>
+                    </Popover>
+                  </li>
+                ))
+            ) : (
+              <li className="tb-ov-empty">{t("overview.timeline.emptyList")}</li>
+            )}
+          </ul>
+        </div>
+
+        <div className="tb-tl-list-seg">
+          <h4>
+            <span>{t("overview.timeline.next12")}</span>
+            <span>{t("overview.timeline.itemsCount", { count: timeline.future12h.count })}</span>
+          </h4>
+          <ul>
+            {futureShown.length > 0 ? (
+              <>
+                {futureShown.flatMap((node) =>
+                  node.items.map((entry) => {
+                    const entryAt = entry.plannedAt ? Date.parse(entry.plannedAt) : node.at;
+                    return (
+                      <li key={`m-f-${entry.source}:${entry.uid}`}>
+                        {entry.scheduleId ? (
+                          <Link
+                            {...boardExitProps()}
+                            to={`/tasks/${encodeURIComponent(entry.scheduleId)}`}
+                          >
+                            <span className="tb-tl-list-tm">{shortClock(entryAt)}</span>
+                            <span className="tb-tl-list-txt">{entry.title}</span>
+                          </Link>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => onSelectTask({ source: entry.source, uid: entry.uid })}
+                          >
+                            <span className="tb-tl-list-tm">{shortClock(entryAt)}</span>
+                            {entry.key && <span className="tb-ov-key">{entry.key}</span>}
+                            <span className="tb-tl-list-txt">{entry.title}</span>
+                          </button>
+                        )}
+                      </li>
+                    );
+                  }),
+                )}
+                {futureMoreCount > 0 && (
+                  <li>
+                    <Popover>
+                      <PopoverTrigger asChild>
+                        <button type="button" className="tb-ov-link">
+                          {t("overview.timeline.futureMore", { count: futureMoreCount })}
+                        </button>
+                      </PopoverTrigger>
+                      <PopoverContent
+                        align="start"
+                        className="max-h-[60dvh] w-72 overflow-auto p-2"
+                      >
+                        <BucketPopoverList
+                          startedHeading={t("overview.timeline.next12")}
+                          startedItems={futureMore}
+                          onSelectTask={onSelectTask}
+                        />
+                      </PopoverContent>
+                    </Popover>
+                  </li>
+                )}
+              </>
+            ) : (
+              <li className="tb-ov-empty">{t("overview.timeline.futureEmpty")}</li>
+            )}
+          </ul>
+          {sourcesWithoutPlanned.length > 0 && (
+            <p className="tb-tl-no-planned-note tb-tl-list-pad">
+              {t("overview.timeline.sourcesNoPlanned", {
+                sources: sourcesWithoutPlanned.join(", "),
+              })}
+            </p>
+          )}
+        </div>
+
+        {hasLater && (
+          <div className="tb-tl-list-seg">
+            <h4>
+              <span>{t("overview.timeline.later")}</span>
+              <span>{t("overview.timeline.itemsCount", { count: timeline.later.count })}</span>
+            </h4>
+            <div className="tb-tl-undated tb-tl-list-pad">
+              {laterShown.map((item) => (
+                <LaterChip
+                  key={`m-l-${item.source}:${item.uid}`}
+                  item={item}
+                  now={now}
+                  onSelectTask={onSelectTask}
+                />
+              ))}
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className="tb-tl-legend">
+        <span className="tb-tl-leg-done">
+          <CheckIcon className="size-3.5" aria-hidden="true" />
+          {t("overview.timeline.legendDone")}
+        </span>
+        <span className="tb-tl-leg-run">
+          <PlayIcon className="size-3.5" aria-hidden="true" />
+          {t("overview.timeline.legendStarted")}
+        </span>
+        <span className="tb-tl-leg-plan">
+          <CalendarClockIcon className="size-3.5" aria-hidden="true" />
+          {t("overview.timeline.legendScheduled")}
+        </span>
+        <span className="tb-ov-muted">{t("overview.timeline.legendDashed")}</span>
+        {timeline.unplannedTodo.count > 0 && (
+          <Popover>
+            <PopoverTrigger asChild>
+              <button type="button" className="tb-ov-link">
+                {t("overview.timeline.unplannedTodo", { count: timeline.unplannedTodo.count })}
+              </button>
+            </PopoverTrigger>
+            <PopoverContent align="end" className="max-h-[60dvh] w-80 overflow-auto p-2">
+              <BucketPopoverList
+                startedHeading={t("overview.timeline.unplannedTitle")}
+                startedItems={timeline.unplannedTodo.items}
+                onSelectTask={onSelectTask}
+              />
+            </PopoverContent>
+          </Popover>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function TaskBoardTimelinePage({
+  timeline,
+  scopeTitle,
+  loading,
+  error,
+  onRetry,
+  onClose,
+  onSelectTask,
+}: {
+  timeline: OverviewTimeline | null;
+  scopeTitle?: string | null;
+  loading?: boolean;
+  error?: boolean;
+  onRetry?: () => void;
+  onClose: () => void;
+  onSelectTask: (target: TimelineTarget) => void;
+}) {
+  const heading = t("overview.timeline.pageTitle", {
+    scope: scopeTitle || t("overview.timeline.allProjects"),
+  });
+  return (
+    <section className="tb-tl-page" aria-label={heading}>
+      <div className="tb-tl-page-head">
+        <h2>
+          <ClockIcon className="size-4" aria-hidden="true" />
+          {heading}
+        </h2>
+        <span className="tb-ov-muted tb-ov-hide-sm">{t("overview.timeline.wideHint")}</span>
+        <button
+          type="button"
+          className="tb-tl-page-close"
+          aria-label={t("overview.timeline.close")}
+          title={t("overview.timeline.close")}
+          onClick={onClose}
+        >
+          <XIcon className="size-4" aria-hidden="true" />
+        </button>
+      </div>
+      <div className="tb-ov-sect">
+        <div className="tb-ov-sect-body">
+          {timeline ? (
+            <TaskBoardTimeline timeline={timeline} mode="wide" onSelectTask={onSelectTask} />
+          ) : loading ? (
+            <div className="py-10 text-center">
+              <span className="tb-ov-muted">{t("board.loading")}</span>
+            </div>
+          ) : error ? (
+            <div role="alert" className="tb-read-error">
+              <span>{t("overview.loadFailed")}</span>
+              {onRetry && (
+                <button type="button" className="tb-ov-btn" onClick={onRetry}>
+                  {t("board.retry")}
+                </button>
+              )}
+            </div>
+          ) : null}
+        </div>
+      </div>
+    </section>
+  );
+}
