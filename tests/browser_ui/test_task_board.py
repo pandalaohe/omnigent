@@ -2570,9 +2570,11 @@ def test_task_board_ws_session_delta_network_log(
     )
 
     page.set_viewport_size({"width": 1440, "height": 900})
+    page.goto(appearance_url + "/frame/task-board")
+    # Both sessions are idle: the Sessions view lists them under Online, not Running.
     with page.expect_response(lambda res: "/v1/sessions/alpha?" in res.url):
         with page.expect_response(lambda res: "/v1/sessions/beta?" in res.url):
-            page.goto(appearance_url + "/frame/task-board")
+            page.get_by_role("button", name=re.compile(r"^Online")).click()
     expect(page.get_by_role("button", name="Session details: Alpha worker")).to_be_visible()
     expect(page.get_by_role("button", name="Session details: Beta worker")).to_be_visible()
     for _ in range(50):
