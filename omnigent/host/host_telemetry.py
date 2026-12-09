@@ -33,6 +33,7 @@ import psutil
 
 from omnigent.host.load_level import MAX_READING_AGE_S
 from omnigent.host.presence import LIVE_PLAY_MAX_TTL_S
+from omnigent.host.windows_idle import read_windows_input_idle as _read_windows_input_idle
 
 _logger = logging.getLogger(__name__)
 
@@ -376,10 +377,6 @@ def probe_nvidia_smi_sync(
     return parse_nvidia_smi_csv(result.stdout), False
 
 
-class _LastInputInfo(ctypes.Structure):
-    _fields_ = [("cbSize", ctypes.c_uint32), ("dwTime", ctypes.c_uint32)]
-
-
 class _UserObjectFlags(ctypes.Structure):
     _fields_ = [
         ("fInherit", ctypes.c_int),
@@ -388,8 +385,7 @@ class _UserObjectFlags(ctypes.Structure):
     ]
 
 
-def _windows_idle_raw() -> tuple[int, bool, int, int] | None:
-    """Return ``(session_id, wsf_visible, last_input_tick32, now_tick32)`` on Win32."""
+def _windows_idle_seconds() -> float | None:
     windll = getattr(ctypes, "windll", None)
     if windll is None:
         return None
@@ -397,8 +393,11 @@ def _windows_idle_raw() -> tuple[int, bool, int, int] | None:
         kernel32 = windll.kernel32
         user32 = windll.user32
         session_id = ctypes.c_uint32(0)
-        if not kernel32.ProcessIdToSessionId(
-            kernel32.GetCurrentProcessId(), ctypes.byref(session_id)
+        if (
+            not kernel32.ProcessIdToSessionId(
+                kernel32.GetCurrentProcessId(), ctypes.byref(session_id)
+            )
+            or session_id.value == 0
         ):
             return None
         user32.GetProcessWindowStation.restype = ctypes.c_void_p
@@ -416,15 +415,9 @@ def _windows_idle_raw() -> tuple[int, bool, int, int] | None:
             ctypes.byref(needed),
         ):
             return None
-        wsf_visible = bool(flags.dwFlags & 0x0001)
-        if session_id.value == 0 or not wsf_visible:
-            return (int(session_id.value), wsf_visible, 0, 0)
-        lii = _LastInputInfo()
-        lii.cbSize = ctypes.sizeof(_LastInputInfo)
-        if not user32.GetLastInputInfo(ctypes.byref(lii)):
+        if not flags.dwFlags & 0x0001:
             return None
-        tick32 = int(kernel32.GetTickCount()) & 0xFFFFFFFF
-        return (int(session_id.value), wsf_visible, int(lii.dwTime) & 0xFFFFFFFF, tick32)
+        return _read_windows_input_idle()
     except Exception:
         _logger.debug("Win32 user idle probe failed", exc_info=True)
         return None
@@ -538,20 +531,12 @@ def _macos_idle_seconds() -> float | None:
 def read_user_idle_seconds() -> float | None:
     """Return seconds since last keyboard/mouse input, or ``None`` where unreadable.
 
-    Windows uses ``GetLastInputInfo`` only when the host process runs in an
-    interactive session (``SessionId != 0`` and ``WSF_VISIBLE`` set on the
-    process window station); Session 0 or non-interactive sessions return ``None``.
+    Windows listens for mouse and keyboard Raw Input in interactive sessions.
+    Session 0 and non-interactive window stations return ``None``.
     macOS reads IOKit ``IOHIDSystem`` ``HIDIdleTime``; other platforms return ``None``.
     """
     if sys.platform == "win32":
-        raw = _windows_idle_raw()
-        if raw is None:
-            return None
-        session_id, wsf_visible, dw_time, tick32 = raw
-        if session_id == 0 or not wsf_visible or dw_time == 0:
-            return None
-        idle_ms = (tick32 - dw_time) & 0xFFFFFFFF
-        return round(idle_ms / 1000.0, 1)
+        return _windows_idle_seconds()
     if sys.platform == "darwin":
         return _macos_idle_seconds()
     return None
