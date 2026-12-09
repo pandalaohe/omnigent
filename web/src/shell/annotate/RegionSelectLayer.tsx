@@ -22,6 +22,8 @@ export interface RegionSelectLayerProps {
   /** The box waiting for its note, kept visible while the note box is open. */
   pending?: SurfaceBox | null;
   onBox: (box: SurfaceBox, layerRect: DOMRect) => void;
+  /** A press that never travelled far enough to draw a box, at its point in the layer. */
+  onTap?: (point: { x: number; y: number }, layerRect: DOMRect) => void;
   onSelectSaved: (commentId: string) => void;
 }
 
@@ -59,6 +61,7 @@ export function RegionSelectLayer({
   saved,
   pending,
   onBox,
+  onTap,
   onSelectSaved,
 }: RegionSelectLayerProps) {
   const dragRef = useRef<{ pointerId: number; x: number; y: number; moved: boolean } | null>(null);
@@ -102,6 +105,7 @@ export function RegionSelectLayer({
     const box = drag.moved ? dragBox(drag, point, point.rect.width, point.rect.height) : null;
     reset();
     if (box) onBox(box, point.rect);
+    else if (!drag.moved) onTap?.({ x: point.x, y: point.y }, point.rect);
   };
 
   return (

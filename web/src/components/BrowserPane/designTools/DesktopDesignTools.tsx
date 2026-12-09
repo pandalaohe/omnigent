@@ -23,6 +23,7 @@ import { DesignOverlay, type OverlayDocument } from "./desktopOverlay";
 import { Notice, NOTICE_MS, ToolButton, useShownRef, type LayerRect } from "./layerParts";
 import { useOutboxNotices } from "./outboxNotices";
 import { AnnotateLayer, DrawLayer } from "./toolLayers";
+import { BrowserAnnotateLayer } from "./annotateStack/BrowserAnnotateLayer";
 
 const PAGE_CHANGED = "The page changed, so the tool closed.";
 const OPEN_FAILED = "The tool couldn't open on this page. Try again once it has loaded.";
@@ -43,6 +44,13 @@ export interface DesktopDesignToolsProps {
   url: string;
   /** The pane's box that the native view covers. */
   container: RefObject<HTMLDivElement | null>;
+  /**
+   * Annotate as file previews do: click or drag, Stack or Send, kept in the session's
+   * comments for the page. Off: one element, sent at once.
+   */
+  stackAnnotations?: boolean;
+  /** After an annotation is stacked, while the pane still shows its page. */
+  onAnnotationStacked?: () => void;
 }
 
 /**
@@ -148,6 +156,8 @@ export function DesktopDesignTools({
   active = true,
   url,
   container,
+  stackAnnotations = false,
+  onAnnotationStacked,
 }: DesktopDesignToolsProps) {
   const bridge = useMemo(desktopDesignTools, []);
   const overlay = useMemo(
@@ -324,7 +334,12 @@ export function DesktopDesignTools({
         createPortal(
           mode === "tool" ? (
             <>
-              {tool === "annotate" && <AnnotateLayer key={session} {...layer} />}
+              {tool === "annotate" &&
+                (stackAnnotations ? (
+                  <BrowserAnnotateLayer key={session} {...layer} onStacked={onAnnotationStacked} />
+                ) : (
+                  <AnnotateLayer key={session} {...layer} />
+                ))}
               {tool === "draw" && <DrawLayer key={session} {...layer} />}
               {notice && <Notice rect={rect}>{notice}</Notice>}
             </>
