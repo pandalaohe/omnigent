@@ -1263,6 +1263,20 @@ class HostStore:
             if row.status == online_code and row.updated_at >= ref - HOST_LIVENESS_TTL_S
         }
 
+    def workspace_online_host_ids(self) -> set[str]:
+        """Return the workspace's fresh hosts, including tunnels on other replicas."""
+        with self._session("workspace_online_host_ids") as session:
+            return set(
+                session.scalars(
+                    select(SqlHost.host_id).where(
+                        SqlHost.workspace_id == current_workspace_id(),
+                        SqlHost.deleted_at.is_(None),
+                        SqlHost.status == encode_host_status("online"),
+                        SqlHost.updated_at >= now_epoch() - HOST_LIVENESS_TTL_S,
+                    )
+                )
+            )
+
     def list_hosts(self, user_id: str) -> list[Host]:
         """
         List all hosts owned by a specific user.

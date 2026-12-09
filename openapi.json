@@ -18330,6 +18330,16 @@
             ],
             "title": "Archived At"
           },
+          "background": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionLivenessBackground"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "background_activity_count": {
             "description": "Number of active direct sub-agents plus background shells owned by this session. `0` means none are known.",
             "format": "int64",
@@ -18488,6 +18498,18 @@
             "title": "Id",
             "type": "string"
           },
+          "idle_since": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idle Since"
+          },
           "keep_warm": {
             "anyOf": [
               {
@@ -18518,6 +18540,52 @@
             ],
             "description": "Single-line excerpt of the session's newest visible message. Present only when the list request passes `include_preview=true`.",
             "title": "Last Message Preview"
+          },
+          "linked_task": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StoppedSessionTask"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "liveness": {
+            "anyOf": [
+              {
+                "enum": [
+                  "archived",
+                  "inbox",
+                  "parent_wait",
+                  "running",
+                  "children",
+                  "failed",
+                  "background",
+                  "timer",
+                  "settling",
+                  "stopped",
+                  "offline"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Liveness"
+          },
+          "next_wake_at": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Wake At"
           },
           "owner": {
             "anyOf": [
@@ -18588,6 +18656,17 @@
             ],
             "description": "The requesting user's numeric permission level on this session: `1` = read, `2` = edit, `3` = manage. `None` when permissions are disabled.",
             "title": "Permission Level"
+          },
+          "possibly_stuck": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Possibly Stuck"
           },
           "project_id": {
             "anyOf": [
@@ -18710,6 +18789,27 @@
             ],
             "description": "Whether the requesting user owns this session and has granted access to another user (the public link alone doesn't count). `None` when the requester isn't the owner or permissions are disabled, so the grant list never leaks to non-owners.",
             "title": "Shared With Others"
+          },
+          "state": {
+            "anyOf": [
+              {
+                "enum": [
+                  "archived",
+                  "inbox",
+                  "parent_wait",
+                  "running",
+                  "children",
+                  "failed",
+                  "background",
+                  "idle"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "State"
           },
           "status": {
             "description": "Derived session lifecycle status.",
@@ -18886,6 +18986,43 @@
           "live"
         ],
         "title": "SessionLiveMCPServers",
+        "type": "object"
+      },
+      "SessionLivenessBackground": {
+        "properties": {
+          "async_calls": {
+            "format": "int64",
+            "title": "Async Calls",
+            "type": "integer"
+          },
+          "queued_inputs": {
+            "format": "int64",
+            "title": "Queued Inputs",
+            "type": "integer"
+          },
+          "shells": {
+            "format": "int64",
+            "title": "Shells",
+            "type": "integer"
+          },
+          "sub_agents": {
+            "format": "int64",
+            "title": "Sub Agents",
+            "type": "integer"
+          },
+          "unknown": {
+            "title": "Unknown",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "shells",
+          "async_calls",
+          "sub_agents",
+          "queued_inputs",
+          "unknown"
+        ],
+        "title": "SessionLivenessBackground",
         "type": "object"
       },
       "SessionManagedHostRequest": {
@@ -23398,6 +23535,93 @@
           }
         },
         "title": "StartupInputOptions",
+        "type": "object"
+      },
+      "StoppedSessionList": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/SessionListItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "StoppedSessionList",
+        "type": "object"
+      },
+      "StoppedSessionTask": {
+        "properties": {
+          "key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Key"
+          },
+          "source": {
+            "title": "Source",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "uid": {
+            "title": "Uid",
+            "type": "string"
+          },
+          "waitingNote": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Waitingnote"
+          },
+          "waitingSince": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Waitingsince"
+          }
+        },
+        "required": [
+          "source",
+          "uid",
+          "key",
+          "title",
+          "waitingNote",
+          "waitingSince"
+        ],
+        "title": "StoppedSessionTask",
         "type": "object"
       },
       "StoreHarnessCredentialRequest": {
@@ -35245,6 +35469,79 @@
         "summary": "Preview",
         "tags": [
           "session_choice"
+        ]
+      }
+    },
+    "/v1/me/sessions": {
+      "get": {
+        "description": "List the caller's stopped sessions, including failed sessions and children.",
+        "operationId": "list_stopped_sessions_v1_me_sessions_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "liveness",
+            "required": true,
+            "schema": {
+              "const": "stopped",
+              "title": "Liveness",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 96,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StoppedSessionList"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Stopped Sessions",
+        "tags": [
+          "sessions"
         ]
       }
     },

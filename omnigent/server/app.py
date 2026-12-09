@@ -2912,6 +2912,9 @@ def create_app(
         from anyio import to_thread as _to_thread
 
         _to_thread.current_default_thread_limiter().total_tokens = 200
+        liveness = getattr(app_inst.state, "session_liveness_store", None)
+        if liveness is not None:
+            await asyncio.to_thread(liveness.seed_existing_sessions)
 
         # Apply OMNIGENT_LOG_LEVEL to the omnigent namespace after
         # uvicorn's dictConfig runs (dictConfig resets existing handlers,
@@ -3627,6 +3630,7 @@ def create_app(
         prefix="/v1",
     )
     app.state.host_model_catalog_cache_store = host_model_catalog_cache_store
+    session_liveness_store = None
     if isinstance(conversation_store, SqlAlchemyConversationStore):
         conversation_store.set_task_board_archive_hook(None)
         conversation_store.set_post_archive_hook(None)
@@ -3643,8 +3647,10 @@ def create_app(
         native_enabled = task_board_native_attention_enabled(resolved_server_config)
         if isinstance(conversation_store, SqlAlchemyConversationStore):
             from omnigent.server.routes._auth_helpers import get_session_owner_id
+            from omnigent.stores.session_liveness_store import SessionLivenessStore
 
             sqlalchemy_conversations = conversation_store
+            session_liveness_store = SessionLivenessStore(conversation_store)
             owned_task_sessions = build_owned_task_session_lookup(
                 sqlalchemy_conversations, auth_provider, permission_store
             )
@@ -3740,6 +3746,7 @@ def create_app(
                 conversation_store.set_post_archive_hook(_on_sessions_archived)
             app.include_router(attention_router, prefix="/v1")
     app.state.mcp_gateway_backend = mcp_gateway_backend
+    app.state.session_liveness_store = session_liveness_store
     app.state.mcp_registry = mcp_registry
     app.state.mcp_registry_auth = auth_provider
     app.state.runner_tunnel_tokens = runner_tunnel_tokens
@@ -4196,6 +4203,7 @@ def create_app(
         scheduled_task_store,
         host_session_recoverer=host_session_recoverer,
         user_preferences_store=user_preferences_store,
+        liveness_store=session_liveness_store,
     )
     # Extend a managed sandbox while its runner tunnel is live (the managed-path
     # caller for SandboxHostLauncher.keep_alive); no-op without a sandbox config.
@@ -7049,6 +7057,7 @@ def create_app(
                 runner_id,
             )
             return
+        session_live_state.clear_pending_work(runner_id, connection_at=connection.connected_at)
         from omnigent.server.routes.sessions import _note_runner_idle_shutdown
 
         idle_shutdown = connection.peer_close_reason == RUNNER_IDLE_SHUTDOWN_CLOSE_REASON
@@ -7231,6 +7240,11 @@ def create_app(
         )
         # A runner back on this replica is this replica's to reconcile again.
         shutdown_state.clear_runner_handoff(runner_id)
+        pending_cleanup = session_live_state.clear_pending_work(
+            runner_id, connection_at=connection.connected_at, reconnect=True
+        )
+        if pending_cleanup is not None:
+            await asyncio.wrap_future(pending_cleanup)
         # Other replicas must see the runner online before the first liveness sweep.
         session_live_state.touch_runner_liveness([runner_id])
         # The by-runner lookup is read-after-write consistent and includes archived

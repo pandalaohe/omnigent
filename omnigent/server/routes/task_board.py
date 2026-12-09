@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Callable, Coroutine
 from dataclasses import asdict
 from datetime import UTC, datetime
@@ -384,15 +385,35 @@ def create_task_board_router(
     ) -> JSONResponse:
         project_owner = require_user(request, auth_provider)
         owner = project_owner or RESERVED_USER_LOCAL
-        payload = await asyncio.to_thread(
-            read_task_board_overview,
-            store,
-            owner,
-            project=project,
-            project_owner=project_owner,
-            include_unowned_projects=(owner == RESERVED_USER_LOCAL),
-            now_limit=now_limit,
-        )
+        from omnigent.server import session_live_state
+
+        liveness_store = getattr(request.app.state, "session_liveness_store", None)
+        now = time.time()
+
+        def read() -> dict[str, Any]:
+            online_hosts = (
+                session_live_state.online_liveness_hosts(
+                    getattr(request.app.state, "host_store", None)
+                )
+                if liveness_store is not None
+                else set()
+            )
+            payload = read_task_board_overview(
+                store,
+                owner,
+                project=project,
+                project_owner=project_owner,
+                include_unowned_projects=(owner == RESERVED_USER_LOCAL),
+                now=now,
+                now_limit=now_limit,
+                liveness_store=liveness_store,
+                online_hosts=online_hosts,
+            )
+            if liveness_store is not None:
+                payload["sessions"] = liveness_store.overview(owner, online_hosts, now=now)
+            return payload
+
+        payload = await asyncio.to_thread(read)
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
     @router.get("/tree")
@@ -403,6 +424,9 @@ def create_task_board_router(
     ) -> JSONResponse:
         project_owner = require_user(request, auth_provider)
         owner = project_owner or RESERVED_USER_LOCAL
+        from omnigent.server import session_live_state
+
+        liveness_store = getattr(request.app.state, "session_liveness_store", None)
         payload = await asyncio.to_thread(
             read_task_board_tree,
             store,
@@ -411,6 +435,15 @@ def create_task_board_router(
             group=group,
             project_owner=project_owner,
             include_unowned_projects=(owner == RESERVED_USER_LOCAL),
+            liveness_store=liveness_store,
+            online_hosts=(
+                await asyncio.to_thread(
+                    session_live_state.online_liveness_hosts,
+                    getattr(request.app.state, "host_store", None),
+                )
+                if liveness_store is not None
+                else ()
+            ),
         )
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 

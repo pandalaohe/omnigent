@@ -1696,6 +1696,7 @@ def _store_background_task_tally(
     else:
         _session_background_task_count_cache.pop(session_id, None)
         _session_background_tasks_cache.pop(session_id, None)
+    session_live_state.note_shell_count(session_id, count)
 
 
 def _set_background_tasks(
@@ -7523,6 +7524,7 @@ def reconcile_orphaned_running_status(
     )
     if not conversation_store.settle_orphaned_live_status(session_id, stale_before):
         return False
+    session_live_state.note_liveness_edge(session_id)
     if interrupted is not None and host_session_recoverer is not None:
         host_session_recoverer.record_interruption(interrupted)
         if host_session_recoverer.enabled(interrupted.host_id):

@@ -280,6 +280,24 @@ def _is_parent_owned(event: dict[str, Any]) -> bool:
     )
 
 
+def own_liveness_for(conversation_id: str) -> tuple[bool, bool]:
+    """Return whether this session has its own Inbox or parent-owned prompt."""
+    inbox = parent_wait = False
+    with _lock:
+        for event in _pending.get(conversation_id, {}).values():
+            params = event.get("params")
+            if isinstance(params, dict) and params.get("target_session_id") not in (
+                None,
+                conversation_id,
+            ):
+                continue
+            if _is_parent_owned(event):
+                parent_wait = True
+            else:
+                inbox = True
+    return inbox, parent_wait
+
+
 def quiet_count_for(conversation_id: str) -> int:
     """Count indexed cards awaiting their parent's answer, including ancestor mirrors."""
     with _lock:

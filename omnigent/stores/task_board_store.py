@@ -15,7 +15,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, TypeVar
 
-from sqlalchemy import and_, case, delete, func, or_, select, tuple_
+from sqlalchemy import and_, case, delete, func, or_, select, tuple_, union_all
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -2921,6 +2921,69 @@ class TaskBoardStore:
             return entries, next_cursor
 
         return self._read("read_tasks_by_session", read)
+
+    def latest_open_task_by_session(
+        self, owner: str, session_ids: list[str]
+    ) -> dict[str, dict[str, Any]]:
+        """Read the newest visible open task for each session on a stopped page."""
+        if not session_ids:
+            return {}
+
+        def read(session: Session) -> dict[str, dict[str, Any]]:
+            visible_sources = [
+                source.source_id
+                for source in session.scalars(
+                    select(SqlTaskBoardSource).where(*self._scope(SqlTaskBoardSource, owner))
+                )
+                if source.source_id
+                and not is_shadow(source)
+                and source_pin(source)["phase"] != "staging"
+            ]
+            if not visible_sources:
+                return {}
+            link, item = SqlTaskBoardSessionTask, SqlTaskBoardItem
+            candidates = []
+            for sid in session_ids:
+                latest = (
+                    select(link.session_id, item.source_id, item.uid, item.key_text, item.body)
+                    .join(
+                        item,
+                        and_(
+                            item.workspace_id == link.workspace_id,
+                            item.owner_id == link.owner_id,
+                            item.source_id == link.source_id,
+                            item.uid == link.uid,
+                        ),
+                    )
+                    .where(
+                        *self._scope(link, owner),
+                        link.session_id == sid,
+                        link.source_id.in_(visible_sources),
+                        item.gone_at.is_(None),
+                        item.closed_key.is_(None),
+                    )
+                    .order_by(link.last_at.desc(), link.source_id.desc(), link.uid.desc())
+                    .limit(1)
+                    .subquery()
+                )
+                candidates.append(select(latest))
+            output = {}
+            for sid, source, uid, key, body in session.execute(union_all(*candidates)):
+                waiting = body.get("omnigent.ai:waiting")
+                waiting = (
+                    waiting if isinstance(waiting, dict) and waiting.get("on") == "user" else {}
+                )
+                output[sid] = {
+                    "source": source,
+                    "uid": uid,
+                    "key": key,
+                    "title": body.get("title") or uid,
+                    "waitingNote": waiting.get("note"),
+                    "waitingSince": waiting.get("since"),
+                }
+            return output
+
+        return self._read("latest_open_task_by_session", read)
 
     @staticmethod
     def _closed_time(row: SqlTaskBoardItem) -> str | None:

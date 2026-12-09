@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import case, func, select
@@ -20,6 +20,7 @@ from omnigent.server.task_board.overview import (
     FUTURE_WINDOW_SECONDS,
     _classify,
     _is_now,
+    _linked_liveness,
     _normalize_session_id,
     _resolve_live_activity,
     _resolve_project_names,
@@ -28,6 +29,7 @@ from omnigent.server.task_board.overview import (
 from omnigent.stores.task_board_snapshots import is_counter_visible, is_shadow
 
 if TYPE_CHECKING:
+    from omnigent.stores.session_liveness_store import SessionLivenessStore
     from omnigent.stores.task_board_store import TaskBoardStore
 
 _WEEK_SECONDS = 7.0 * DAY_SECONDS
@@ -124,6 +126,8 @@ def read_task_board_tree(
     project_owner: str | None = None,
     include_unowned_projects: bool = False,
     now: float | None = None,
+    liveness_store: SessionLivenessStore | None = None,
+    online_hosts: Collection[str] = (),
 ) -> dict[str, Any]:
     """Read project -> series counts from scope counters; compute now only for opened project."""
     as_of = float(now) if now is not None else time.time()
@@ -190,7 +194,14 @@ def read_task_board_tree(
         # 4. Compute "now" counts and series display names ONLY for the opened project.
         opened_series_stats: dict[str, dict[str, int]] = {}
         opened_group_names: dict[str, str] = {}
-        opened_totals = {"activeOpen": 0, "shelved": 0, "now": 0, "wait": 0, "run": 0}
+        opened_totals = {
+            "activeOpen": 0,
+            "shelved": 0,
+            "now": 0,
+            "wait": 0,
+            "run": 0,
+            "stopped": 0,
+        }
         opened_exact = True
 
         if project is not None and visible_ids:
@@ -224,13 +235,22 @@ def read_task_board_tree(
                 if native_session_ids:
                     archived_sessions = store.session_lookup(session, owner, native_session_ids)
 
+            linked_liveness = _linked_liveness(
+                liveness_store, owner, summaries, online_hosts, as_of
+            )
             for item in summaries:
                 bucket = opened_series_stats.setdefault(
                     item.group_id,
-                    {"activeOpen": 0, "shelved": 0, "now": 0, "wait": 0, "run": 0},
+                    {"activeOpen": 0, "shelved": 0, "now": 0, "wait": 0, "run": 0, "stopped": 0},
                 )
                 has_live, _live_ids, activity_ts = _resolve_live_activity(item, archived_sessions)
-                state = _classify(item, has_live_span=has_live, activity_ts=activity_ts, now=as_of)
+                state = _classify(
+                    item,
+                    has_live_span=has_live,
+                    activity_ts=activity_ts,
+                    now=as_of,
+                    linked_liveness=linked_liveness,
+                )
                 if state == "shelved":
                     bucket["shelved"] += 1
                     opened_totals["shelved"] += 1
@@ -246,6 +266,9 @@ def read_task_board_tree(
                 elif state == "running":
                     bucket["run"] += 1
                     opened_totals["run"] += 1
+                elif state == "stopped":
+                    bucket["stopped"] += 1
+                    opened_totals["stopped"] += 1
 
         # 5. Compute series done counts ONLY when both project and group are selected.
         series_done: dict[str, Any] | None = None
@@ -304,7 +327,14 @@ def read_task_board_tree(
                 if is_opened:
                     stats = opened_series_stats.get(
                         gid,
-                        {"activeOpen": 0, "shelved": 0, "now": 0, "wait": 0, "run": 0},
+                        {
+                            "activeOpen": 0,
+                            "shelved": 0,
+                            "now": 0,
+                            "wait": 0,
+                            "run": 0,
+                            "stopped": 0,
+                        },
                     )
                     active_open = (
                         stats["activeOpen"] if opened_exact else max(0, open_n - stats["shelved"])
@@ -319,6 +349,9 @@ def read_task_board_tree(
                             "now": stats["now"],
                             "wait": stats["wait"],
                             "run": stats["run"],
+                            **(
+                                {"stopped": stats["stopped"]} if liveness_store is not None else {}
+                            ),
                         }
                     )
                 else:
@@ -366,6 +399,11 @@ def read_task_board_tree(
                         "now": opened_totals["now"],
                         "wait": opened_totals["wait"],
                         "run": opened_totals["run"],
+                        **(
+                            {"stopped": opened_totals["stopped"]}
+                            if liveness_store is not None
+                            else {}
+                        ),
                         "nowComputed": True,
                         "series": series_out,
                     }
