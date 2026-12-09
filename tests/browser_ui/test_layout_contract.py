@@ -202,6 +202,50 @@ def test_task_board_status_and_detail_layout(
             break
         next_page.click()
     assert seen == {row["id"] for row in session_rows}
+    long_project = "project-with-an-uncommonly-long-name-for-history-layout"
+    browser_contract.json(
+        "/v1/me/tasks/summary",
+        {
+            "projects": [
+                {
+                    "project": f"src:{long_project}",
+                    "opened": 1208,
+                    "closed": 1065,
+                    "open": 62,
+                    "firstAt": "2026-09-12T00:00:00Z",
+                    "lastClosedAt": task["updated"],
+                }
+            ]
+        },
+    )
+    browser_contract.json("/v1/me/tasks/counts", {"hours": [], "projects": []})
+    browser_contract.json("/v1/me/tasks/search/options", {"hosts": ["alpha"], "agents": ["codex"]})
+    browser_contract.json(
+        "/v1/me/tasks/search",
+        {
+            "entries": [
+                {
+                    **task,
+                    "omnigent.ai:project": f"src:{long_project}",
+                    "omnigent.ai:key": "26KEY-479",
+                    "progress": "completed",
+                    "progressUpdated": task["updated"],
+                }
+            ],
+            "more": False,
+        },
+    )
+    page.get_by_role("navigation", name="Board views").get_by_role(
+        "radio", name="History", exact=True
+    ).click()
+    history = page.get_by_role("region", name="History", exact=True)
+    expect(history.locator(".hq-summary-table")).to_be_visible()
+    assert_layout(history, f"task-board-history-summary-{width}", Path(output_path))
+    history.get_by_role("radio", name="Query", exact=True).click()
+    history.get_by_role("button", name="Done in the last 24 hours", exact=True).click()
+    expect(history.locator(".hq-result-table tbody tr")).to_have_count(1)
+    assert_layout(history, f"task-board-history-query-{width}", Path(output_path))
+    history.screenshot(path=str(Path(output_path) / f"task-board-history-query-{width}.png"))
 
 
 @pytest.mark.parametrize(("width", "height"), _VIEWPORTS)

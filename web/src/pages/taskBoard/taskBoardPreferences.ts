@@ -18,7 +18,7 @@ import type { useBoardSidePanel } from "./SidePanel";
 import { DEFAULT_PAGE_UNITS } from "./boardPaging";
 
 export const BOARD_PREFERENCES_KEY = TASK_BOARD_STORAGE_KEY;
-export const boardViews = ["sessions", "routes", "log", "history", "today"] as const;
+export const boardViews = ["sessions", "routes", "history", "today"] as const;
 export const routeModes = ["group", "project", "host", "time"] as const;
 export type BoardView = (typeof boardViews)[number];
 export interface SavedBoardView extends SavedBoardFilter {
@@ -160,6 +160,8 @@ function readPreferences(): { preferences: BoardPreferences; storage: StorageSta
     )
       return { preferences: boardDefaults, storage: "invalid" };
     const value = { ...record(legacyValue), ...saved };
+    // The former log view is now a history query preset.
+    if (value.defaultView === "log") value.defaultView = "history";
     const defaultView = boardViews.includes(value.defaultView) ? value.defaultView : "sessions";
     const defaultMode = modeOf(value.defaultMode);
     const valid =

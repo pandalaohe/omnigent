@@ -146,188 +146,94 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("keeps an unchanged all-legacy Log incremental through the real task-board page", async () => {
+it("opens the former Log view as History without querying tasks", async () => {
   enableBoard("log");
-  const stamp = new Date().toISOString();
-  let revision = stamp;
-  const row: BoardTask = {
-    uid: "one",
-    title: "Legacy task",
-    progress: "in-process",
+  mocks.tasks.mockImplementation(async (path: string) => {
+    const url = new URL(path, "https://example.test");
+    if (url.pathname.endsWith("/summary")) return Response.json({ projects: [] });
+    if (url.pathname.endsWith("/counts")) return Response.json({ hours: [] });
+    if (url.pathname.endsWith("/project-usage")) return new Response(null, { status: 404 });
+    return Response.json({ entries: [], sources: [] });
+  });
+  renderBoard();
+  expect((await screen.findByRole("radio", { name: "History" })).getAttribute("aria-checked")).toBe(
+    "true",
+  );
+  expect(screen.queryByRole("radio", { name: "Log" })).toBeNull();
+  fireEvent.click(await screen.findByRole("radio", { name: "Query" }));
+  expect(
+    screen.getByText("Nothing is loaded until you search or pick a common query."),
+  ).toBeTruthy();
+  const searches = mocks.tasks.mock.calls
+    .map(([path]) => new URL(path, "https://example.test"))
+    .filter((url) => url.pathname === "/v1/me/tasks/search");
+  expect(searches).toHaveLength(0);
+});
+
+it("queries history through the real page and opens an archived task", async () => {
+  enableBoard("history");
+  const archived: BoardTask = {
+    uid: "archive",
+    title: "Archive recovery",
+    progress: "completed",
     "omnigent.ai:source": "tracker",
+    "omnigent.ai:key": "AR-1",
+    "omnigent.ai:gone": { at: "2020-02-01T00:00:00Z" },
+    progressUpdated: new Date().toISOString(),
   };
   mocks.tasks.mockImplementation(async (path: string) => {
     const url = new URL(path, "https://example.test");
     if (url.pathname.endsWith("/sources"))
-      return Response.json({
-        sources: [
-          {
-            id: "tracker",
-            name: "Tracker",
-            source: null,
-            created: stamp,
-            last_write: { time: revision },
-            snapshot: {
-              sourceGeneration: "legacy-generation",
-              phase: "legacy",
-              id: null,
-              asOf: null,
-            },
-          },
-        ],
-      });
-    if (url.pathname.endsWith("/history"))
-      return Response.json({
-        entries: [{ id: "event", source: "tracker", uid: "one", time: stamp, kind: "comment" }],
-        ...(url.searchParams.has("changed_after") ? {} : { cursor: "more" }),
-        changedThrough: stamp,
-      });
-    return Response.json({
-      entries: url.searchParams.get("state") === "closed" ? [] : [row],
-      "omnigent.ai:changedThrough": stamp,
-    });
+      return Response.json({ sources: [{ id: "tracker", name: "Tracker", source: null }] });
+    if (url.pathname.endsWith("/search/options"))
+      return Response.json({ hosts: ["alpha"], agents: ["claude"] });
+    if (url.pathname.endsWith("/search"))
+      return Response.json(
+        url.searchParams.has("cursor")
+          ? { entries: [{ ...archived, uid: "second", title: "Second page" }], more: false }
+          : { entries: [archived], more: true, cursor: "next" },
+      );
+    if (url.pathname.endsWith("/summary")) return Response.json({ projects: [] });
+    if (url.pathname.endsWith("/counts")) return Response.json({ hours: [] });
+    if (url.pathname.endsWith("/item")) return Response.json(archived);
+    if (url.pathname.endsWith("/history")) return Response.json({ entries: [] });
+    return Response.json({ entries: [], updated: new Date().toISOString() });
   });
-  renderBoard();
-  await screen.findByRole("button", { name: "Legacy task" });
-  const histories = () =>
+  const view = renderBoard();
+  fireEvent.click(await screen.findByRole("radio", { name: "Query" }));
+  fireEvent.change(screen.getByRole("searchbox", { name: "Search tasks" }), {
+    target: { value: "archive" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Search" }));
+  expect(
+    screen.getByText("Add a project, series, host, agent or time range to search text."),
+  ).toBeTruthy();
+  const searches = () =>
     mocks.tasks.mock.calls
       .map(([path]) => new URL(path, "https://example.test"))
-      .filter((url) => url.pathname.endsWith("/history"));
-  expect(histories()).toHaveLength(1);
-  await act(async () => {
-    await clients[0].invalidateQueries({ queryKey: ["taskBoard", "list"] });
-  });
-  expect(histories()).toHaveLength(1);
-  // Refresh the same active query used by the 60-second cadence, without advancing timers.
-  await act(async () => {
-    await clients[0].invalidateQueries({ queryKey: ["taskBoard", "windowedHistory"] });
-  });
-  expect(histories()).toHaveLength(2);
-  expect(histories()[1].searchParams.has("changed_after")).toBe(true);
-  expect(histories()[1].searchParams.has("cursor")).toBe(false);
-  revision = new Date(Date.parse(stamp) + 60_000).toISOString();
-  await act(async () => {
-    await clients[0].invalidateQueries({ queryKey: ["taskBoard", "list"] });
-  });
-  await waitFor(() => expect(histories()).toHaveLength(3));
-  expect(histories()[2].searchParams.get("source")).toBe("tracker");
-  expect(histories()[2].searchParams.get("changed_after")).toBe(
-    new Date(Date.parse(stamp) - 60_000).toISOString(),
-  );
-  expect(histories()[2].searchParams.has("cursor")).toBe(false);
-});
-
-it.each(["none", "recent", "archive"])(
-  "opens one history detail through the real page with %s relation navigation",
-  async (relation) => {
-    enableBoard("history");
-    const old: BoardTask = {
-      uid: "archive",
-      title: "Archive recovery",
-      progress: "completed",
-      "omnigent.ai:source": "tracker",
-      "omnigent.ai:group": { id: "archive", name: "Archive group" },
-      created: "2020-01-01T00:00:00Z",
-      progressUpdated: "2020-01-20T00:00:00Z",
-    };
-    const recent: BoardTask = {
-      ...old,
-      uid: "recent",
-      title: "Recent selection",
-      created: new Date(Date.now() - 3600000).toISOString(),
-      progressUpdated: new Date().toISOString(),
-    };
-    const related: BoardTask = {
-      ...(relation === "recent" ? recent : old),
-      uid: "related",
-      title: "Related task",
-    };
-    const current =
-      relation === "none" ? [] : [recent, ...(relation === "recent" ? [related] : [])];
-    const archived = [old, ...(relation === "archive" ? [related] : [])];
-    if (relation !== "none") old.relatedTo = { related: { relation: { parent: true } } };
-    mocks.tasks.mockImplementation(async (path: string) => {
-      const url = new URL(path, "https://example.test");
-      if (url.pathname.endsWith("/sources"))
-        return Response.json({ sources: [{ id: "tracker", name: "Tracker", source: null }] });
-      if (url.pathname.endsWith("/closed-counts"))
-        return Response.json({
-          days: [{ source: "tracker", day: "2020-01-20", closed: archived.length }],
-        });
-      if (url.pathname.endsWith("/history")) return Response.json({ entries: [] });
-      if (url.pathname.endsWith("/item"))
-        return Response.json(
-          [...current, ...archived].find((task) => task.uid === url.searchParams.get("uid")),
-        );
-      return Response.json({
-        entries: url.searchParams.has("closed_before")
-          ? archived
-          : url.searchParams.get("state") === "closed"
-            ? current
-            : [],
-        updated: new Date().toISOString(),
-      });
-    });
-    const view = renderBoard();
-    if (relation !== "none") {
-      await waitFor(() => expect(view.container.querySelector(".h-p")).toBeTruthy());
-      fireEvent.click(view.container.querySelector(".h-p")!);
-      fireEvent.click(view.container.querySelector(".h-srow")!);
-      fireEvent.click(screen.getByRole("button", { name: /Recent selection.*Completed/ }));
-      const recentTrigger = screen.getByRole("button", { name: "Open task details" });
-      recentTrigger.focus();
-      fireEvent.click(recentTrigger);
-      expect(await screen.findByRole("region", { name: "Details: Recent selection" })).toBeTruthy();
-    }
-    fireEvent.click(await screen.findByRole("button", { name: "Find by month" }));
-    fireEvent.change(view.container.querySelector("input[type=month]")!, {
-      target: { value: "2020-01" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Load month" }));
-    await waitFor(() =>
-      expect(view.container.querySelector(".h-stat>b")?.textContent).toBe(String(archived.length)),
-    );
-    fireEvent.click(view.container.querySelector(".h-p")!);
-    fireEvent.click(view.container.querySelector(".h-srow")!);
-    fireEvent.click(screen.getByRole("button", { name: /Archive recovery.*Completed/ }));
-    const trigger = screen.getByRole("button", { name: "Open task details" });
-    trigger.focus();
-    fireEvent.click(trigger);
-    const detail = await screen.findByRole("region", { name: "Details: Archive recovery" });
-    expect(view.container.querySelectorAll(".tb-dc")).toHaveLength(1);
-    fireEvent.click(within(detail).getByRole("button", { name: "Close" }));
-    expect(view.container.querySelectorAll(".tb-dc")).toHaveLength(0);
-    expect(document.activeElement).toBe(trigger);
-    if (relation === "none") {
-      fireEvent.click(trigger);
-      fireEvent.keyDown(screen.getByRole("slider", { name: "Range start" }), { key: "ArrowRight" });
-      expect(view.container.querySelectorAll(".tb-dc")).toHaveLength(0);
-      fireEvent.click(view.container.querySelector(".h-p")!);
-      fireEvent.click(view.container.querySelector(".h-srow")!);
-      fireEvent.click(screen.getByRole("button", { name: /Archive recovery.*Completed/ }));
-      const sameTask = screen.getByRole("button", { name: "Open task details" });
-      sameTask.focus();
-      fireEvent.click(sameTask);
-      const reopened = await screen.findByRole("region", { name: "Details: Archive recovery" });
-      expect(view.container.querySelectorAll(".tb-dc")).toHaveLength(1);
-      fireEvent.click(within(reopened).getByRole("button", { name: "Close" }));
-      expect(view.container.querySelectorAll(".tb-dc")).toHaveLength(0);
-      expect(document.activeElement).toBe(sameTask);
-    }
-    if (relation !== "none") {
-      fireEvent.click(trigger);
-      const reopened = await screen.findByRole("region", { name: "Details: Archive recovery" });
-      fireEvent.click(within(reopened).getByRole("button", { name: /Related task/ }));
-      const target = await screen.findByRole("region", { name: "Details: Related task" });
-      expect(view.container.querySelectorAll(".tb-dc")).toHaveLength(1);
-      expect(screen.queryByRole("region", { name: "Details: Archive recovery" })).toBeNull();
-      expect(screen.queryByRole("region", { name: "Details: Recent selection" })).toBeNull();
-      fireEvent.click(within(target).getByRole("button", { name: "Close" }));
-      expect(view.container.querySelectorAll(".tb-dc")).toHaveLength(0);
-      expect(document.activeElement).toBe(trigger);
-    }
-  },
-);
+      .filter((url) => url.pathname === "/v1/me/tasks/search");
+  expect(searches()).toHaveLength(0);
+  fireEvent.click(screen.getByRole("button", { name: "Done in the last 24 hours" }));
+  const trigger = await screen.findByRole("button", { name: "Archive recovery" });
+  expect(searches()).toHaveLength(1);
+  expect(searches()[0].searchParams.get("state")).toBe("done");
+  expect(searches()[0].searchParams.get("sort")).toBe("end");
+  expect(searches()[0].searchParams.has("from")).toBe(true);
+  expect(screen.getByText("Archived")).toBeTruthy();
+  expect(screen.getByRole("status").textContent).toContain("more than 1");
+  trigger.focus();
+  fireEvent.click(trigger);
+  const detail = await screen.findByRole("region", { name: "Details: Archive recovery" });
+  expect(view.container.querySelectorAll(".tb-dc")).toHaveLength(1);
+  fireEvent.click(within(detail).getByRole("button", { name: "Close" }));
+  expect(view.container.querySelectorAll(".tb-dc")).toHaveLength(0);
+  fireEvent.click(screen.getByRole("button", { name: "Next" }));
+  expect(await screen.findByRole("button", { name: "Second page" })).toBeTruthy();
+  expect(searches().at(-1)?.searchParams.get("cursor")).toBe("next");
+  fireEvent.click(screen.getByRole("button", { name: /^Key/ }));
+  await waitFor(() => expect(searches().at(-1)?.searchParams.get("sort")).toBe("key"));
+  expect(searches().at(-1)?.searchParams.has("cursor")).toBe(false);
+}, 20_000);
 
 it("keeps deployment and user gates ahead of every read", () => {
   mocks.info = { task_board_enabled: false };

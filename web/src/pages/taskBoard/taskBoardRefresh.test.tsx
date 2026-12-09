@@ -46,7 +46,6 @@ function board(
     display: { version: 1, asOf: new Date(now).toISOString(), timeZone: "UTC" },
     tasks,
     history: [],
-    counts: [],
   };
   return (
     <QueryClientProvider client={client}>
@@ -383,7 +382,6 @@ it("shows scheduled native and source items with no held task and hides them at 
     },
     tasks: [],
     history: [],
-    counts: [],
   };
   const view = render(
     board([], "time", {

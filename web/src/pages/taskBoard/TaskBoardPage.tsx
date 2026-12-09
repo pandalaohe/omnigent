@@ -12,7 +12,6 @@ import {
   RouteIcon,
   HistoryIcon,
   CalendarDaysIcon,
-  ScrollTextIcon,
   SettingsIcon,
 } from "lucide-react";
 import { attentionHubAvailable, taskBoardNativeAttentionAvailable } from "@/lib/capabilities";
@@ -206,7 +205,6 @@ function TaskBoardContent({
               [
                 ["sessions", ListTreeIcon],
                 ["routes", RouteIcon],
-                ["log", ScrollTextIcon],
                 ["history", HistoryIcon],
                 ["today", CalendarDaysIcon],
               ] as const
@@ -410,7 +408,7 @@ function TaskBoardContent({
           {t("board.sourceUpdating")}
         </p>
       )}
-      {(["log", "history", "today"] as const).map((view) =>
+      {(["history", "today"] as const).map((view) =>
         preferences.view === view && tasksQuery.data ? (
           <TaskBoardActivity
             inlineDetail={nativeAttentionOn || panel ? undefined : inlineDetail}
@@ -421,7 +419,6 @@ function TaskBoardContent({
             }
             key={view}
             view={view}
-            boardControls={boardControls}
             hiddenSources={view === "history" ? preferences.hiddenSources : []}
             sourceCaches={tasksQuery.data?.sourceCaches}
             sources={tasksQuery.data?.sources}
@@ -440,7 +437,6 @@ function TaskBoardContent({
                 select(task);
               }
             }}
-            attentionByRef={attentionByRef}
           />
         ) : null,
       )}

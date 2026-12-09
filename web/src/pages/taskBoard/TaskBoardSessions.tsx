@@ -530,7 +530,7 @@ export function TaskBoardSessions({
   replyTier?: boolean;
   sourceCaches?: Record<string, SourceCache>;
   sidePanel: ReturnType<typeof useBoardSidePanel>;
-  onView: (view: "log" | "today") => void;
+  onView: (view: "history" | "today") => void;
 }) {
   const [closed, setClosed] = useState<string[]>([]);
   const [opened, setOpened] = useState<string[]>([]);
@@ -817,7 +817,7 @@ export function TaskBoardSessions({
           <h4>
             <HistoryIcon size={14} />
             {t("sessions.recent")}
-            <button type="button" onClick={() => onView("log")}>
+            <button type="button" onClick={() => onView("history")}>
               {t("sessions.allLog")}
             </button>
           </h4>
