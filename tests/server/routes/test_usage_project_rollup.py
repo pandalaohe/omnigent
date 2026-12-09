@@ -951,12 +951,14 @@ def test_turn_end_adds_running_time_to_the_root_project_day(
 
     submitted: list[tuple[str, tuple[object, ...]]] = []
 
-    def run_now(description: str, fn, *args, on_failure=None):  # type: ignore[no-untyped-def]
+    def run_now(description: str, fn, *args):  # type: ignore[no-untyped-def]
+        # The end time is captured at the edge, not when the queued write runs.
+        assert isinstance(fn.keywords["ended_at"], float)
         submitted.append((description, args))
         fn(*args)
 
     monkeypatch.setattr(session_live_state, "conversation_store", lambda: conv_store)
-    monkeypatch.setattr(session_live_state, "submit", run_now)
+    monkeypatch.setattr(session_live_state, "submit_bookkeeping", run_now)
     helpers._session_running_since_cache[root] = int(datetime.now(UTC).timestamp()) - 90
     helpers._note_running_edge(root, "running", "idle")
     assert root not in helpers._session_running_since_cache

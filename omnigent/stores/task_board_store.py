@@ -11,7 +11,7 @@ import secrets
 import uuid
 from collections.abc import Callable
 from contextlib import AbstractContextManager, suppress
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, TypeVar
 
@@ -441,10 +441,8 @@ class _ProjectDelta:
     removed_first: int | None = None
     added_done: float | None = None
     removed_done: float | None = None
-    touched: bool = field(default=False)
 
     def count(self, state: _ItemCounterState, sign: int) -> None:
-        self.touched = True
         if state.is_open:
             self.open_n += sign
         elif state.done:
@@ -757,8 +755,7 @@ def _apply_counter_deltas(
             row.opened_n = new_opened
 
     for project_key, delta in project_deltas.items():
-        if delta.touched:
-            _apply_project_delta(session, ws, owner, project_key, delta, leaving_source)
+        _apply_project_delta(session, ws, owner, project_key, delta, leaving_source)
 
 
 def _apply_project_delta(
@@ -777,14 +774,24 @@ def _apply_project_delta(
         if row is not None:
             session.delete(row)
         return
+    # An extreme is re-read only when the item holding it leaves and nothing added replaces it
+    # (closing the earliest task keeps its opened hour; a series move keeps its done time).
     first_at = row.first_at if row is not None else None
-    if delta.removed_first is not None and (first_at is None or delta.removed_first <= first_at):
+    if (
+        delta.removed_first is not None
+        and (first_at is None or delta.removed_first <= first_at)
+        and (delta.added_first is None or delta.added_first > delta.removed_first)
+    ):
         first_at = _first_opened_hour(session, ws, owner, project_key)
     elif delta.added_first is not None and (first_at is None or delta.added_first < first_at):
         first_at = delta.added_first
     last_done_at = row.last_done_at if row is not None else None
-    if delta.removed_done is not None and (
-        last_done_at is None or delta.removed_done >= last_done_at
+    if not done_n:
+        last_done_at = None
+    elif (
+        delta.removed_done is not None
+        and (last_done_at is None or delta.removed_done >= last_done_at)
+        and (delta.added_done is None or delta.added_done < delta.removed_done)
     ):
         last_done_at = _last_done_time(session, ws, owner, project_key, leaving_source)
     elif delta.added_done is not None and (
@@ -849,14 +856,14 @@ def _last_done_time(
             .order_by(items.closed_key.desc(), items.uid.desc(), items.source_id.desc())
             .limit(64)
         )
+        if leaving_source is not None:
+            stmt = stmt.where(items.source_id != leaving_source)
         if after is not None:
             stmt = stmt.where(
                 _keyset((items.closed_key, items.uid, items.source_id), after, descending=True)
             )
         batch = session.execute(stmt).all()
         for closed_key, _uid, source_id in batch:
-            if source_id == leaving_source:
-                continue
             if source_id not in visible:
                 source = session.get(SqlTaskBoardSource, (ws, owner, source_id))
                 visible[source_id] = source is not None and is_counter_visible(source)

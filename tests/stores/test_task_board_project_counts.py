@@ -362,3 +362,50 @@ def test_summary_and_progress_write_cost_stay_flat_with_unrelated_rows(
             ).scalar_one()
         )
     assert "Index" in plan and "Seq Scan" not in plan, plan
+
+
+def test_extremes_are_not_reread_when_their_holder_stays_counted(
+    store: TaskBoardStore, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Closing the earliest task or moving the latest done task re-reads no extreme."""
+    from omnigent.stores import task_board_store as module
+
+    _write(
+        store,
+        "feed-e",
+        _group(
+            _task("e-1", created="2026-12-07T10:00:00Z"),
+            _closed("e-2", "2026-12-08T05:00:00Z", created="2026-12-08T03:00:00Z"),
+        ),
+    )
+
+    def fail(*_args: Any) -> None:
+        raise AssertionError("extreme re-read on a write that keeps it")
+
+    monkeypatch.setattr(module, "_first_opened_hour", fail)
+    monkeypatch.setattr(module, "_last_done_time", fail)
+    _write(
+        store,
+        "feed-e",
+        _closed(
+            "e-1",
+            "2026-12-08T04:00:00Z",
+            progress="cancelled",
+            created="2026-12-07T10:00:00Z",
+            updated="2026-12-08T06:40:00Z",
+        ),
+    )
+    _write(
+        store,
+        "feed-e",
+        _closed(
+            "e-2",
+            "2026-12-08T05:00:00Z",
+            created="2026-12-08T03:00:00Z",
+            updated="2026-12-08T06:41:00Z",
+            **{"omnigent.ai:group": {"id": "other-series"}},
+        ),
+    )
+    row = _assert_recount(store, db_uri)["src:feed-e"]
+    assert row["firstAt"] == "2026-12-07T10:00:00Z"
+    assert row["lastDoneAt"] == "2026-12-08T05:00:00Z"

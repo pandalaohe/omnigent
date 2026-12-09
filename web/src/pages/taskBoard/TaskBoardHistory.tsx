@@ -191,17 +191,20 @@ function HistorySummary({
   const usageMissing = usage.isSuccess && usage.data === null;
   const usageTruncated = Boolean(usage.data?.truncated);
   const totals = rows.reduce(
-    (sum, row) => {
-      const spend = usageByProject.get(row.project);
-      return {
-        done: sum.done + row.done,
-        open: sum.open + row.open,
-        cancelled: sum.cancelled + row.cancelled,
-        cost: sum.cost + (spend?.cost_usd ?? 0),
-        seconds: sum.seconds + (spend?.active_seconds ?? 0),
-      };
-    },
-    { done: 0, open: 0, cancelled: 0, cost: 0, seconds: 0 },
+    (sum, row) => ({
+      done: sum.done + row.done,
+      open: sum.open + row.open,
+      cancelled: sum.cancelled + row.cancelled,
+    }),
+    { done: 0, open: 0, cancelled: 0 },
+  );
+  // Cost and running time cover every project with recorded usage, like their labels say.
+  const spent = (usage.data?.projects ?? []).reduce(
+    (sum, row) => ({
+      cost: sum.cost + row.cost_usd,
+      seconds: sum.seconds + (row.active_seconds ?? 0),
+    }),
+    { cost: 0, seconds: 0 },
   );
   const activeSince = (usage.data?.projects ?? [])
     .map((row) => row.active_since)
@@ -209,7 +212,10 @@ function HistorySummary({
     .sort()[0];
   const sinceNote = activeSince
     ? t("hq.activeSince", {
-        date: formatDate(Date.parse(`${activeSince}T00:00:00Z`), { dateStyle: "medium" }),
+        date: formatDate(Date.parse(`${activeSince}T00:00:00Z`), {
+          dateStyle: "medium",
+          timeZone: "UTC",
+        }),
       })
     : "";
   return (
@@ -248,12 +254,12 @@ function HistorySummary({
         />
         <SummaryKpi
           label={t("hq.col.cost")}
-          value={usageReady ? activityMoney(totals.cost) : "—"}
+          value={usageReady ? activityMoney(spent.cost) : "—"}
           note={t("hq.kpi.cost")}
         />
         <SummaryKpi
           label={t("hq.col.time")}
-          value={usageReady ? runningTime(totals.seconds) : "—"}
+          value={usageReady ? runningTime(spent.seconds) : "—"}
           note={sinceNote ? `${t("hq.kpi.time")} · ${sinceNote}` : t("hq.kpi.time")}
         />
       </div>

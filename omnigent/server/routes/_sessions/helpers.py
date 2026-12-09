@@ -7277,9 +7277,9 @@ def _note_running_edge(session_id: str, previous_status: str | None, status: str
             ended = int(time.time())
             store = session_live_state.conversation_store()
             if store is not None and ended > started:
-                session_live_state.submit(
+                session_live_state.submit_bookkeeping(
                     "project_active_time",
-                    _record_project_active_time,
+                    partial(_record_project_active_time, ended_at=float(ended)),
                     session_id,
                     ended - started,
                     store,

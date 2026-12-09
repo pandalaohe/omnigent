@@ -160,6 +160,8 @@ def _backfill_project_counts(conn: sa.Connection) -> None:
         if entry is not None and row[3] is not None:
             entry["first_at"] = int(row[3])
 
+    # A retried upgrade (schema committed, backfill interrupted) starts the recount over.
+    conn.execute(sa.delete(project_counts))
     rows = [
         {"workspace_id": ws, "owner_id": owner, "project_key": project_key, **values}
         for (ws, owner, project_key), values in totals.items()
@@ -170,7 +172,28 @@ def _backfill_project_counts(conn: sa.Connection) -> None:
 
 
 def upgrade() -> None:
-    """Create the project counter table, add running time, then backfill counters."""
+    """Create the project counter table, add running time, then backfill counters.
+
+    MySQL DDL commits on its own, so a retry after an interrupted backfill finds the schema
+    already there and only redoes the backfill.
+    """
+    inspector = sa.inspect(op.get_bind()) if not op.get_context().as_sql else None
+    if inspector is None or not inspector.has_table("task_board_project_counts"):
+        _create_project_counts()
+    if inspector is None or "active_seconds" not in {
+        column["name"] for column in inspector.get_columns("usage_project_days")
+    }:
+        with op.batch_alter_table("usage_project_days") as batch_op:
+            batch_op.add_column(
+                sa.Column("active_seconds", sa.BigInteger(), nullable=False, server_default="0")
+            )
+    flush_cockroachdb_schema_change()
+
+    if not op.get_context().as_sql:
+        _backfill_project_counts(op.get_bind())
+
+
+def _create_project_counts() -> None:
     op.create_table(
         "task_board_project_counts",
         sa.Column("workspace_id", sa.BigInteger(), nullable=False, server_default="0"),
@@ -183,14 +206,17 @@ def upgrade() -> None:
         sa.Column("last_done_at", sa.Double(), nullable=True),
         sa.PrimaryKeyConstraint("workspace_id", "owner_id", "project_key"),
     )
-    with op.batch_alter_table("usage_project_days") as batch_op:
-        batch_op.add_column(
-            sa.Column("active_seconds", sa.BigInteger(), nullable=False, server_default="0")
-        )
-    flush_cockroachdb_schema_change()
 
-    if not op.get_context().as_sql:
-        _backfill_project_counts(op.get_bind())
+
+def _preflight_lossless_downgrade(conn: sa.Connection) -> None:
+    """Refuse to drop recorded running time; the project counters can be rebuilt, it cannot."""
+    if conn.execute(
+        sa.text("SELECT 1 FROM usage_project_days WHERE active_seconds > 0 LIMIT 1")
+    ).first():
+        raise RuntimeError(
+            "usage_project_days holds recorded session running time; downgrading past "
+            "a92s20261209 would drop it. Clear active_seconds first to accept the loss."
+        )
 
 
 def downgrade() -> None:
@@ -204,11 +230,13 @@ def downgrade() -> None:
 
     parent_join.downgrade()
     context = op.get_context()
-    if (
-        not context.as_sql
-        and context.script is not None
-        and {"destination_rev", "starting_heads"} <= context.opts.keys()
-    ):
+    if context.as_sql:
+        raise RuntimeError(
+            "Offline SQL downgrade of a92s20261209 is unsupported; run online so the "
+            "running-time preflight can execute."
+        )
+    _preflight_lossless_downgrade(op.get_bind())
+    if context.script is not None and {"destination_rev", "starting_heads"} <= context.opts.keys():
         steps = {
             step.revision
             for step in context.script.iterate_revisions(
@@ -220,7 +248,12 @@ def downgrade() -> None:
         if "a90c20261209" in steps:
             history_search._preflight_deeper_downgrade()
             history_search._preflight_lossless_downgrade(op.get_bind())
-    with op.batch_alter_table("usage_project_days") as batch_op:
-        batch_op.drop_column("active_seconds")
-    op.drop_table("task_board_project_counts")
+    inspector = sa.inspect(op.get_bind())
+    if "active_seconds" in {
+        column["name"] for column in inspector.get_columns("usage_project_days")
+    }:
+        with op.batch_alter_table("usage_project_days") as batch_op:
+            batch_op.drop_column("active_seconds")
+    if inspector.has_table("task_board_project_counts"):
+        op.drop_table("task_board_project_counts")
     flush_cockroachdb_schema_change()
