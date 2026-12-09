@@ -235,7 +235,13 @@ def downgrade() -> None:
             "Offline SQL downgrade of a92s20261209 is unsupported; run online so the "
             "running-time preflight can execute."
         )
-    _preflight_lossless_downgrade(op.get_bind())
+    # A retried downgrade may find the column already dropped (MySQL DDL commits on its own).
+    inspector = sa.inspect(op.get_bind())
+    has_active_seconds = "active_seconds" in {
+        column["name"] for column in inspector.get_columns("usage_project_days")
+    }
+    if has_active_seconds:
+        _preflight_lossless_downgrade(op.get_bind())
     if context.script is not None and {"destination_rev", "starting_heads"} <= context.opts.keys():
         steps = {
             step.revision
@@ -248,10 +254,7 @@ def downgrade() -> None:
         if "a90c20261209" in steps:
             history_search._preflight_deeper_downgrade()
             history_search._preflight_lossless_downgrade(op.get_bind())
-    inspector = sa.inspect(op.get_bind())
-    if "active_seconds" in {
-        column["name"] for column in inspector.get_columns("usage_project_days")
-    }:
+    if has_active_seconds:
         with op.batch_alter_table("usage_project_days") as batch_op:
             batch_op.drop_column("active_seconds")
     if inspector.has_table("task_board_project_counts"):

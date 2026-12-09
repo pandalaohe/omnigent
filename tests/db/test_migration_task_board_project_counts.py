@@ -257,3 +257,29 @@ def test_project_counts_upgrade_resumes_when_the_schema_is_already_there() -> No
             )
     finally:
         engine.dispose()
+
+
+def test_project_counts_downgrade_resumes_after_the_column_drop_committed() -> None:
+    """A retried downgrade (MySQL dropped the column, then stopped) finishes the table drop."""
+    migration = importlib.import_module(
+        "omnigent.db.migrations.versions.a92s20261209_add_task_board_project_counts"
+    )
+    engine = sa.create_engine("sqlite://")
+    try:
+        OmnigentBase.metadata.create_all(
+            engine, tables=[OmnigentBase.metadata.tables["task_board_project_counts"]]
+        )
+        with engine.begin() as conn:
+            conn.execute(
+                sa.text(
+                    "CREATE TABLE usage_project_days (workspace_id BIGINT NOT NULL, "
+                    "owner_id VARCHAR(128) NOT NULL, project_id VARCHAR(64) NOT NULL, "
+                    "day_utc VARCHAR(10) NOT NULL, model VARCHAR(128) NOT NULL, "
+                    "PRIMARY KEY (workspace_id, owner_id, project_id, day_utc, model))"
+                )
+            )
+            with Operations.context(MigrationContext.configure(conn)):
+                migration.downgrade()
+            assert "task_board_project_counts" not in sa.inspect(conn).get_table_names()
+    finally:
+        engine.dispose()
