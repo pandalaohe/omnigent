@@ -384,7 +384,9 @@ async def test_advertised_tool_parameters_have_no_top_level_combinator(
     catalogs = {
         "manager": manager_schemas,
         "relay": relay,
-        "spec-less relay": tool_dispatch.build_native_relay_tool_schemas(None, skill_registry=[]),
+        "spec-less relay": tool_dispatch.build_native_relay_tool_schemas(
+            None, peer_messaging_enabled=True, session_open_enabled=True, skill_registry=[]
+        ),
         "meta": meta_tool_schemas(relay),
     }
     assert "sys_cancel_async" in {s["name"] for s in manager_schemas}
