@@ -1068,7 +1068,8 @@ def test_session_tasks_cost_per_trigger_and_pg_explain(store: TaskBoardStore, db
 
         large = _measure_round("r2", "close-s-2", NOW + timedelta(hours=4))
         assert large == small, f"statement count grew with data: {small} -> {large}"
-        assert large["report_delta"] <= 15
+        # 16 with the project counters and the documents index both on the report path.
+        assert large["report_delta"] <= 16
         assert large["by_session_p1"] <= 4
         assert large["by_session_p2"] <= 4
 
