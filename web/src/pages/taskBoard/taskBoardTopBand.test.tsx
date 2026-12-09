@@ -591,4 +591,33 @@ it("classifies Windows CPU-basis hosts without showing Unknown and renders verti
   expect(macCard.textContent).toContain("6.9");
   expect(macCard.textContent).toContain("New sessions paused");
   expect(macCard.textContent).toContain("automatically");
+  expect(pane.textContent).not.toContain("Load per core is checked against");
+});
+
+it("explains memory-triggered heavy_hold accurately without claiming running work is paused", () => {
+  const memHold: SystemStatusHost = {
+    host_id: "h-mem",
+    name: "mem-workstation",
+    owner: null,
+    state: "online",
+    since: null,
+    last_snapshot: null,
+    last_runner_count: 2,
+    load_per_core: 1.2,
+    cpu_count: 16,
+    cpu_pct: { "10s": 22, "60s": 25 },
+    level_basis: "load",
+    level: "heavy_hold",
+    reason: "memory",
+    level_since: "2026-11-12T03:58:00Z",
+    lines: { heavy: 4, new_session: 5 },
+    mem_pct: 94,
+    queued_children: 1,
+  };
+  render(<TaskBoardHostsPanel hosts={[memHold]} />);
+  const pane = screen.getByRole("region", { name: "Hosts" });
+  const card = within(pane).getByRole("heading", { name: "mem-work" }).closest("article")!;
+  expect(card.textContent).toContain("Memory");
+  expect(card.textContent).toContain("new heavy runs wait automatically");
+  expect(card.textContent).not.toContain("Heavy work paused");
 });

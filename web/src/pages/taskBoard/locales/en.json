@@ -267,7 +267,7 @@
   "quota.paused": "Account paused",
   "quota.stale": "Reading expired or unavailable",
   "hosts.hover": "{{name}} · Load per core {{load}}, heavy-work line {{heavy}}, memory {{memory}}%",
-  "hosts.panelHint": "{{count}} busy · {{total}} hosts. The heavy-work line is load per core.",
+  "hosts.panelHint": "{{count}} busy · {{total}} hosts.",
   "hosts.perCore": "per core, line {{threshold}}",
   "hosts.resources": "{{cores}} cores · Memory {{memory}}%",
   "sources.openSettings": "Manage task sources in Settings",
@@ -1039,7 +1039,7 @@
   "hosts.hoverCpu": "{{name}} · CPU {{cpu}}%, heavy-work line {{heavy}}%, memory {{memory}}%",
   "hosts.level.spare": "Spare",
   "hosts.level.normal": "Normal",
-  "hosts.level.heavy_hold": "Heavy work paused",
+  "hosts.level.heavy_hold": "Heavy runs waiting",
   "hosts.level.new_session_hold": "New sessions paused",
   "hosts.level.unknown": "No reading",
   "hosts.level.offline": "Offline",
@@ -1053,8 +1053,11 @@
   "hosts.presence.away": "Away {{duration}}",
   "hosts.queuedChildren": "Queued children {{count}}",
   "hosts.sampledAt": "Sampled {{time}}",
-  "hosts.holdNote.newSession": "Load is above the new-session line; new child sessions queue automatically and resume when load drops. No action needed.",
-  "hosts.holdNote.newSessionFor": "Load has been above the new-session line for {{duration}}; new child sessions queue automatically and resume when load drops. No action needed.",
-  "hosts.holdNote.heavy": "Load is above the heavy-work line; heavy runs pause automatically and resume when load drops. No action needed.",
-  "hosts.holdNote.heavyFor": "Load has been above the heavy-work line for {{duration}}; heavy runs pause automatically and resume when load drops. No action needed."
+  "hosts.reason.load": "Load",
+  "hosts.reason.cpu": "CPU",
+  "hosts.reason.memory": "Memory",
+  "hosts.holdNote.newSession": "{{cause}} is above the new-session line; new child sessions queue automatically and resume when pressure drops. No action needed.",
+  "hosts.holdNote.newSessionFor": "{{cause}} has been above the new-session line for {{duration}}; new child sessions queue automatically and resume when pressure drops. No action needed.",
+  "hosts.holdNote.heavy": "{{cause}} is above the heavy-work line; new heavy runs wait automatically and resume when pressure drops. No action needed.",
+  "hosts.holdNote.heavyFor": "{{cause}} has been above the heavy-work line for {{duration}}; new heavy runs wait automatically and resume when pressure drops. No action needed."
 }

@@ -177,15 +177,21 @@ function HostCard({ host, aliases }: { host: SystemStatusHost; aliases: Record<s
     Number.isFinite(levelSinceMs) && Date.now() > levelSinceMs
       ? boardDuration(Math.max(60, Math.round((Date.now() - levelSinceMs) / 1000)))
       : null;
+  const holdCause =
+    host.reason === "memory"
+      ? t("hosts.reason.memory")
+      : host.reason === "cpu" || reading.basis === "cpu"
+        ? t("hosts.reason.cpu")
+        : t("hosts.reason.load");
   const holdNote =
     reading.level === "new_session_hold"
       ? holdDuration
-        ? t("hosts.holdNote.newSessionFor", { duration: holdDuration })
-        : t("hosts.holdNote.newSession")
+        ? t("hosts.holdNote.newSessionFor", { cause: holdCause, duration: holdDuration })
+        : t("hosts.holdNote.newSession", { cause: holdCause })
       : reading.level === "heavy_hold"
         ? holdDuration
-          ? t("hosts.holdNote.heavyFor", { duration: holdDuration })
-          : t("hosts.holdNote.heavy")
+          ? t("hosts.holdNote.heavyFor", { cause: holdCause, duration: holdDuration })
+          : t("hosts.holdNote.heavy", { cause: holdCause })
         : null;
 
   const primaryBarClass =

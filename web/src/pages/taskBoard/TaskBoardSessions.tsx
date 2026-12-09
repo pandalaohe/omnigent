@@ -31,12 +31,13 @@ import { taskTitle } from "./TaskBoardDetail";
 import { TaskScheduleList } from "./TaskScheduleList";
 import { isOpenTask, taskIdentity, type BoardTask } from "./taskBoardData";
 import { sessionObservation, type DisplaySession } from "./taskBoardDisplay";
-import { useBoardSessionDetails, type BoardSession } from "./taskBoardNative";
+import { sessionHostId, useBoardSessionDetails, type BoardSession } from "./taskBoardNative";
 import { activityAgentName, activityTaskKey, boardDuration } from "./taskBoardPresentation";
 import {
   boardSessionRows,
   clipDisplayColumns,
   fetchSessionBoundTasks,
+  isSessionOffline,
   mergeBoardSessionDetail,
   sessionFamilyView,
   sessionPlanSummary,
@@ -53,6 +54,7 @@ import "./taskBoardSessions.css";
 
 const FAMILIES_PER_PAGE = 20;
 const CHILDREN_PER_PAGE = 8;
+const MAX_HYDRATED_ROWS = 24;
 const EMPTY_HOSTS: SystemStatusHost[] = [];
 
 type VisualSessionState =
@@ -66,10 +68,15 @@ function durationText(seconds?: number) {
   return boardDuration(seconds);
 }
 
-function visualSessionState(row: SessionRow, asOf: string, needsMe: boolean): VisualSessionState {
+function visualSessionState(
+  row: SessionRow,
+  asOf: string,
+  needsMe: boolean,
+  offline = false,
+): VisualSessionState {
   const { session, native } = row;
   if (session.status === "archived" || native?.archived) return "archived";
-  if (native?.runner_online === false) return "disconnected";
+  if (offline) return "disconnected";
   if (needsMe) return "waiting";
   const obs = sessionObservation(session, asOf);
   if (obs.state === "failed") return "failed";
@@ -177,6 +184,7 @@ function SessionRowView({
   projectId,
   agentLabel,
   replyTier,
+  offline = false,
 }: {
   row: SessionRow;
   kind: "root" | "child";
@@ -190,10 +198,11 @@ function SessionRowView({
   projectId?: string;
   agentLabel: string;
   replyTier?: ReturnType<typeof sessionReplyTier>;
+  offline?: boolean;
 }) {
   const { session, task } = row;
-  const waiting = sessionWaitingState(row, replyTier);
-  const state = visualSessionState(row, asOf, waiting.needsMe);
+  const waiting = sessionWaitingState(row, replyTier, offline);
+  const state = visualSessionState(row, asOf, waiting.needsMe, offline);
   const plan = sessionPlanSummary(session);
   const preview = sessionPreviewText(row);
   const rawKey = task ? activityTaskKey(task) : undefined;
@@ -368,9 +377,15 @@ export function TaskBoardSessionDetail({
   if (!row) return <p>{t("sidePanel.missing")}</p>;
 
   const asOf = row.asOf ?? new Date().toISOString();
-  const waiting = sessionWaitingState(row, row.native ? sessionReplyTier(row.native) : undefined);
-  const state = visualSessionState(row, asOf, waiting.needsMe);
-  const hostId = row.native?.host_id ?? undefined;
+  const nativeById = new Map(hydrated.map((session) => [session.id, session]));
+  const offline = isSessionOffline(row.native, nativeById);
+  const waiting = sessionWaitingState(
+    row,
+    row.native ? sessionReplyTier(row.native) : undefined,
+    offline,
+  );
+  const state = visualSessionState(row, asOf, waiting.needsMe, offline);
+  const hostId = row.native ? sessionHostId(row.native, nativeById) : undefined;
   const fullHost =
     hosts.find((host) => host.host_id === hostId)?.name ?? row.session.host ?? hostId;
   const shortHost = hostLabel({ id: hostId, name: fullHost }, hostAliases);
@@ -398,7 +413,9 @@ export function TaskBoardSessionDetail({
   }
   addBoundTask(row.task);
 
-  const primaryTask = mergedBoundTasks[0];
+  // Header resume CTA stays tied to the session's explicitly attached task, not historical S9 hits.
+  const explicitTask = row.task;
+  const boundTasksError = boundTasksQuery.isError || boundTasksQuery.isFetchNextPageError;
   const tool = row.session.tool;
   const liveTool =
     tool &&
@@ -463,10 +480,10 @@ export function TaskBoardSessionDetail({
             {t("sessions.detail.openSession")}
           </Link>
         )}
-        {primaryTask && (
+        {explicitTask && (
           <TaskBoardActions
-            actions={taskActions(primaryTask["omnigent.ai:actions"]).slice(0, 1)}
-            fallbackPrompt={taskTitle(primaryTask)}
+            actions={taskActions(explicitTask["omnigent.ai:actions"]).slice(0, 1)}
+            fallbackPrompt={taskTitle(explicitTask)}
             actionLabel={t("actions.continueNew")}
           />
         )}
@@ -571,69 +588,86 @@ export function TaskBoardSessionDetail({
         <div className="tb-sd-block-body">
           {boundTasksQuery.isPending && mergedBoundTasks.length === 0 ? (
             <p className="tb-sd-next">{t("board.loading")}</p>
-          ) : boundTasksQuery.isError && mergedBoundTasks.length === 0 ? (
-            <p className="tb-sd-next">{t("sessions.detail.boundTasksFailed")}</p>
-          ) : mergedBoundTasks.length === 0 ? (
+          ) : mergedBoundTasks.length === 0 && !boundTasksError ? (
             <p className="tb-sd-next">{t("sessions.detail.boundTasksEmpty")}</p>
           ) : (
             <>
-              <ul className="tb-sd-task-list">
-                {mergedBoundTasks.map((entry) => {
-                  const id = taskIdentity(entry);
-                  const key = activityTaskKey(entry);
-                  const clipped = key ? clipDisplayColumns(key, 20) : undefined;
-                  const title = taskTitle(entry);
-                  const glyph = taskStateGlyph(entry);
-                  const workTime = formatWorkRange(entry["omnigent.ai:sessionWork"]);
-                  const inBoard = taskIdsInBoard.has(id);
-                  if (inBoard) {
+              {mergedBoundTasks.length > 0 && (
+                <ul className="tb-sd-task-list">
+                  {mergedBoundTasks.map((entry) => {
+                    const id = taskIdentity(entry);
+                    const key = activityTaskKey(entry);
+                    const clipped = key ? clipDisplayColumns(key, 20) : undefined;
+                    const title = taskTitle(entry);
+                    const glyph = taskStateGlyph(entry);
+                    const workTime = formatWorkRange(entry["omnigent.ai:sessionWork"]);
+                    const inBoard = taskIdsInBoard.has(id);
+                    if (inBoard) {
+                      return (
+                        <li key={id}>
+                          <button
+                            type="button"
+                            className="tb-sd-task-row"
+                            onClick={() => sidePanel.open(id)}
+                          >
+                            <BoardStateGlyph kind="task" state={glyph} />
+                            <span className="tb-sd-task-title">
+                              {clipped && (
+                                <span className="tb-s2-key" title={key}>
+                                  {clipped}
+                                </span>
+                              )}
+                              <span title={title}>{title}</span>
+                            </span>
+                            {workTime && <span className="tb-sd-task-time">{workTime}</span>}
+                          </button>
+                        </li>
+                      );
+                    }
                     return (
                       <li key={id}>
-                        <button
-                          type="button"
-                          className="tb-sd-task-row"
-                          onClick={() => sidePanel.open(id)}
-                        >
-                          <BoardStateGlyph kind="task" state={glyph} />
-                          <span className="tb-sd-task-title">
-                            {clipped && (
-                              <span className="tb-s2-key" title={key}>
-                                {clipped}
-                              </span>
-                            )}
-                            <span title={title}>{title}</span>
-                          </span>
-                          {workTime && <span className="tb-sd-task-time">{workTime}</span>}
-                        </button>
+                        <details className="tb-sd-task-details">
+                          <summary>
+                            <BoardStateGlyph kind="task" state={glyph} />
+                            <span className="tb-sd-task-title">
+                              {clipped && (
+                                <span className="tb-s2-key" title={key}>
+                                  {clipped}
+                                </span>
+                              )}
+                              <span title={title}>{title}</span>
+                            </span>
+                            {workTime && <span className="tb-sd-task-time">{workTime}</span>}
+                          </summary>
+                          <div className="tb-sd-task-extra">
+                            {entry["omnigent.ai:next"] && <span>{entry["omnigent.ai:next"]}</span>}
+                            {entry.description && <span>{entry.description}</span>}
+                            <span>{t("sessions.detail.archivedTaskSummary")}</span>
+                          </div>
+                        </details>
                       </li>
                     );
-                  }
-                  return (
-                    <li key={id}>
-                      <details className="tb-sd-task-details">
-                        <summary>
-                          <BoardStateGlyph kind="task" state={glyph} />
-                          <span className="tb-sd-task-title">
-                            {clipped && (
-                              <span className="tb-s2-key" title={key}>
-                                {clipped}
-                              </span>
-                            )}
-                            <span title={title}>{title}</span>
-                          </span>
-                          {workTime && <span className="tb-sd-task-time">{workTime}</span>}
-                        </summary>
-                        <div className="tb-sd-task-extra">
-                          {entry["omnigent.ai:next"] && <span>{entry["omnigent.ai:next"]}</span>}
-                          {entry.description && <span>{entry.description}</span>}
-                          <span>{t("sessions.detail.archivedTaskSummary")}</span>
-                        </div>
-                      </details>
-                    </li>
-                  );
-                })}
-              </ul>
-              {boundTasksQuery.hasNextPage && (
+                  })}
+                </ul>
+              )}
+              {boundTasksError && (
+                <div className="tb-sd-error" role="alert">
+                  <span>{t("sessions.detail.boundTasksFailed")}</span>
+                  <button
+                    type="button"
+                    className="tb-sd-load-more"
+                    disabled={boundTasksQuery.isFetching || boundTasksQuery.isFetchingNextPage}
+                    onClick={() =>
+                      void (boundTasksQuery.isFetchNextPageError
+                        ? boundTasksQuery.fetchNextPage()
+                        : boundTasksQuery.refetch())
+                    }
+                  >
+                    {t("board.retry")}
+                  </button>
+                </div>
+              )}
+              {boundTasksQuery.hasNextPage && !boundTasksQuery.isFetchNextPageError && (
                 <button
                   type="button"
                   className="tb-sd-load-more"
@@ -658,11 +692,13 @@ export function TaskBoardSessionDetail({
           <div className="tb-sd-block-body">
             <ul className="tb-sd-kid-list">
               {childRows.map((child) => {
-                const childWaiting = sessionWaitingState(child);
+                const childOffline = isSessionOffline(child.native, nativeById);
+                const childWaiting = sessionWaitingState(child, undefined, childOffline);
                 const childState = visualSessionState(
                   child,
                   child.asOf ?? asOf,
                   childWaiting.needsMe,
+                  childOffline,
                 );
                 return (
                   <li key={child.session.id}>
@@ -748,17 +784,20 @@ export function TaskBoardSessions({
     [projects],
   );
 
+  const nativeById = new Map(hydrated.map((session) => [session.id, session]));
   const hostLabels = new Map<string, string>();
   const hostFullNames = new Map<string, string | undefined>();
+  const hostIds = new Map<string, string | undefined>();
   const distinctHostMap = new Map<string, string>();
   for (const row of rows) {
-    const hostId = row.native?.host_id ?? undefined;
+    const hostId = row.native ? sessionHostId(row.native, nativeById) : undefined;
     const fullHost =
       hosts.find((host) => host.host_id === hostId)?.name ?? row.session.host ?? hostId;
     const label = hostLabel({ id: hostId, name: fullHost }, hostAliases);
     hostLabels.set(row.session.id, label);
     hostFullNames.set(row.session.id, fullHost);
     const id = hostId ?? row.session.host ?? "";
+    hostIds.set(row.session.id, id || undefined);
     if (id && label && !distinctHostMap.has(id)) distinctHostMap.set(id, label);
   }
   const hostInfoBySession = { labels: hostLabels, fullNames: hostFullNames };
@@ -771,6 +810,7 @@ export function TaskBoardSessions({
     sort,
     projectNames,
     hostLabels,
+    hostIds,
     replyTiers,
   });
 
@@ -797,7 +837,8 @@ export function TaskBoardSessions({
         )
         .map((child) => child.row),
     ])
-    .flatMap((row) => (row.native ? [row.session.id] : []));
+    .flatMap((row) => (row.native ? [row.session.id] : []))
+    .slice(0, MAX_HYDRATED_ROWS);
 
   // Keep existing per-row detail hydration scoped only to visible native rows (no extra poll).
   const details = useBoardSessionDetails(
@@ -830,6 +871,7 @@ export function TaskBoardSessions({
         projectName={projectId ? projectNames.get(projectId) : undefined}
         agentLabel={activityAgentName(row.session.agentId)}
         replyTier={kind === "root" ? replyTiers?.get(id) : undefined}
+        offline={isSessionOffline(row.native, nativeById)}
       />
     );
   };

@@ -7,11 +7,10 @@ import { SidePanel, useBoardSidePanel } from "./SidePanel";
 import { TaskBoardDetail } from "./TaskBoardDetail";
 import { taskIdentity } from "./taskBoardData";
 import {
-  archivedToday,
   boardSessionRows,
   clipDisplayColumns,
-  recentSessionFacts,
-  sessionGroups,
+  mergeBoardSessionDetail,
+  sessionFamilyView,
   sessionPlanSummary,
   sessionWaitingState,
 } from "./taskBoardSessionData";
@@ -67,11 +66,13 @@ function mount(
     projects?: { id: string; name: string }[];
     replyTier?: boolean;
     bySession?: (path: string) => unknown;
+    bySessionResponse?: (path: string) => Response;
   } = {},
 ) {
   vi.spyOn(Date, "now").mockReturnValue(now);
   fetcher.mockImplementation(async (path: string) => {
     if (path.startsWith("/v1/me/tasks/by-session")) {
+      if (options.bySessionResponse) return options.bySessionResponse(path);
       return Response.json(
         options.bySession ? options.bySession(path) : { session: "", entries: [] },
       );
@@ -398,6 +399,8 @@ it("fetches S9 /v1/me/tasks/by-session only when a session detail is opened and 
   expect(within(side).getByText("APP-1")).toBeTruthy();
   expect(within(side).getByText("Step one")).toBeTruthy();
   expect(within(side).getByText("Step two")).toBeTruthy();
+  // S9 reverse-index tasks alone must not invent a header Resume CTA for an unattached session.
+  expect(within(side).queryByRole("button", { name: "Resume in a new session" })).toBeNull();
   fireEvent.click(within(side).getByRole("button", { name: "Load more tasks" }));
   expect(await within(side).findByText("Second bound task")).toBeTruthy();
 });
@@ -507,7 +510,16 @@ it("keeps source-only tools and durations at the retained snapshot clock while n
     sourceCaches,
   );
   expect(rows[0].asOf).toBeUndefined();
-  expect(sessionGroups(rows, asOf)[0].root.session.tool).toBeUndefined();
+  expect(
+    sessionFamilyView(rows, asOf, {
+      scope: "all",
+      query: "",
+      hostFilter: "",
+      sort: "recent",
+      projectNames: new Map(),
+      hostLabels: new Map(),
+    }).families[0].root.session.tool,
+  ).toBeUndefined();
 });
 
 it("opens session detail card in the side panel, links to in-board tasks, shows hot context, and returns focus on close", async () => {
@@ -587,63 +599,287 @@ it("preserves mother/peer order and ranks children while retaining orphans and c
     session("cycle-a", { role: "child", parentId: "cycle-b" }),
     session("cycle-b", { role: "child", parentId: "cycle-a" }),
   ];
-  const groups = sessionGroups(boardSessionRows([task(sessions)], []), asOf);
-  expect(groups[0].root.session.id).toBe("root");
-  expect(groups[0].children.map(({ row }) => row.session.id)).toEqual([
+  const { families } = sessionFamilyView(boardSessionRows([task(sessions)], []), asOf, {
+    scope: "all",
+    query: "",
+    hostFilter: "",
+    sort: "recent",
+    projectNames: new Map(),
+    hostLabels: new Map(),
+  });
+  expect(families[0].root.session.id).toBe("root");
+  expect(families[0].children.map(({ row }) => row.session.id)).toEqual([
     "waiting",
     "running",
     "idle",
   ]);
   expect(
-    groups
+    families
       .flatMap((group) => [group.root, ...group.children.map(({ row }) => row)])
       .map((row) => row.session.id)
       .sort(),
   ).toEqual(sessions.map((row) => row.id).sort());
 });
 
-it("shows only local-today archives, with no guessed time for unknown archives", () => {
-  const rows = boardSessionRows(
-    [
-      task([
-        session("today", { status: "archived", archivedAt: asOf }),
-        session("old", { status: "archived", archivedAt: "2020-01-01T00:00:00Z" }),
-        session("unknown", { status: "archived" }),
-      ]),
+it("carries offered-to-parent cards from detail when pending_approval_ids is empty without promoting to Waiting on me", async () => {
+  const listRow: BoardSession = {
+    id: "child-offered",
+    title: "Offered child",
+    status: "running",
+    parent_session_id: "mother",
+    updated_at: now / 1000 - 10,
+    pending_approval_ids: [],
+    pending_elicitations_count: 1,
+  };
+  const detailRow: BoardSession = {
+    ...listRow,
+    pending_elicitations: [
+      {
+        elicitation_id: "e-off",
+        params: {
+          message: "Ask mother first",
+          triage: {
+            offer_id: "off-1",
+            root_session_id: "mother",
+            mode: "answer",
+            state: "offered",
+          },
+        },
+      },
     ],
-    [],
+  };
+  const merged = mergeBoardSessionDetail(listRow, detailRow);
+  expect(merged.pending_approval_ids).toEqual([]);
+  const waiting = sessionWaitingState(boardSessionRows([], [merged])[0]);
+  expect(waiting).toMatchObject({ needsMe: false, offeredToParent: true });
+
+  const mother: BoardSession = {
+    id: "mother",
+    title: "Mother session",
+    status: "idle",
+    updated_at: now / 1000 - 20,
+  };
+  const { container } = mount([], [mother, listRow], { details: [mother, detailRow] });
+  await waitFor(() =>
+    expect(container.querySelector('[data-session-id="child-offered"]')?.textContent).toContain(
+      "Parent",
+    ),
   );
-  expect(archivedToday(rows, now).map((row) => row.session.id)).toEqual(["today"]);
+  const scopeGroup = screen.getByRole("group", { name: "Session scope" });
+  expect(within(scopeGroup).getByRole("button", { name: /Waiting on me/ }).textContent).toContain(
+    "0",
+  );
 });
 
-it("selects seven non-commit events and three eligible quotes by their supplied task refs", () => {
-  const source = task([]),
-    display = source["omnigent.ai:sourceDisplay"]!;
-  display.events = Array.from({ length: 10 }, (_, index) => ({
-    id: `event-${index}`,
-    task: { source: "source", uid: "task" },
-    kind: index === 9 ? "commit" : "start",
-    at: new Date(now + index * 1000).toISOString(),
-  }));
-  display.quotes = Array.from({ length: 6 }, (_, index) => ({
-    id: `quote-${index}`,
-    task: { source: "source", uid: "task" },
-    text:
-      index === 4 ? "Recommended decision from external source" : `A decision long enough ${index}`,
-    showInSummary: index === 5 ? false : undefined,
-    date: `2026-11-0${index + 1}`,
-  }));
-  const facts = recentSessionFacts([source]);
-  expect(facts.events.map(({ event }) => event.id)).toEqual([
-    "event-8",
-    "event-7",
-    "event-6",
-    "event-5",
-    "event-4",
-    "event-3",
-    "event-2",
-  ]);
-  expect(facts.quotes.map(({ quote }) => quote.id)).toEqual(["quote-4", "quote-3", "quote-2"]);
+it("excludes disconnected sessions from Running and Waiting on me while keeping offline parents of live children", () => {
+  const native: BoardSession[] = [
+    {
+      id: "idle-parent",
+      title: "Idle parent",
+      status: "idle",
+      host_id: "h-mac",
+      updated_at: now / 1000 - 100,
+    },
+    {
+      id: "offline-child",
+      title: "Offline child",
+      status: "running",
+      parent_session_id: "idle-parent",
+      host_id: "h-mac",
+      runner_online: false,
+      updated_at: now / 1000 - 10,
+    },
+    {
+      id: "offline-wait",
+      title: "Offline waiting",
+      status: "idle",
+      reply_state: "needs_reply",
+      host_id: "h-mac",
+      liveness: { hostId: "h-mac", runnerOnline: false, hostOnline: true },
+      updated_at: now / 1000 - 20,
+    },
+    {
+      id: "offline-parent",
+      title: "Offline parent with live child",
+      status: "idle",
+      host_id: "h-mac",
+      runner_online: false,
+      updated_at: now / 1000 - 50,
+    },
+    {
+      id: "live-child",
+      title: "Live child",
+      status: "running",
+      parent_session_id: "offline-parent",
+      host_id: "h-mac",
+      liveness: { hostId: "h-mac", runnerOnline: true, hostOnline: true },
+      runner_online: false,
+      updated_at: now / 1000 - 5,
+    },
+  ];
+  const { container } = mount([], native);
+  expect(container.querySelector('[data-session-id="idle-parent"]')).toBeNull();
+  expect(container.querySelector('[data-session-id="offline-child"]')).toBeNull();
+  expect(container.querySelector('[data-session-id="offline-wait"]')).toBeNull();
+  expect(
+    container.querySelector('[data-session-id="offline-parent"].state-disconnected'),
+  ).toBeTruthy();
+  expect(container.querySelector('[data-session-id="live-child"].state-running')).toBeTruthy();
+  const scopeGroup = screen.getByRole("group", { name: "Session scope" });
+  expect(within(scopeGroup).getByRole("button", { name: /Waiting on me/ }).textContent).toContain(
+    "0",
+  );
+});
+
+it("bounds recurring detail hydration to at most 24 rows on dense family pages", async () => {
+  const native: BoardSession[] = [];
+  for (let f = 0; f < 20; f++) {
+    native.push({
+      id: `root-${f}`,
+      title: `Root ${f}`,
+      status: "running",
+      updated_at: now / 1000 - f,
+    });
+    for (let c = 0; c < 8; c++) {
+      native.push({
+        id: `child-${f}-${c}`,
+        title: `Child ${f}-${c}`,
+        status: "running",
+        parent_session_id: `root-${f}`,
+        updated_at: now / 1000 - f - c,
+      });
+    }
+  }
+  const { client } = mount([], native);
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  const detailCalls = fetcher.mock.calls.filter(([url]) => String(url).includes("/v1/sessions/"));
+  expect(detailCalls.length).toBeLessThanOrEqual(24);
+});
+
+it("inherits parent host for native child sessions in labels and host filtering", () => {
+  const native: BoardSession[] = [
+    {
+      id: "parent-host",
+      title: "Parent on remote",
+      status: "running",
+      effective_host_id: "h-remote",
+      updated_at: now / 1000 - 20,
+    },
+    {
+      id: "child-no-host",
+      title: "Child inheriting host",
+      status: "running",
+      parent_session_id: "parent-host",
+      updated_at: now / 1000 - 10,
+    },
+    {
+      id: "other-host",
+      title: "Other host session",
+      status: "running",
+      host_id: "h-local",
+      updated_at: now / 1000 - 5,
+    },
+  ];
+  const { container } = mount([], native);
+  const childRow = container.querySelector('[data-session-id="child-no-host"]')!;
+  expect(childRow.textContent).toContain("h-remote");
+  fireEvent.change(screen.getByRole("combobox", { name: "Filter by host" }), {
+    target: { value: "h-remote" },
+  });
+  expect(container.querySelector('[data-session-id="child-no-host"]')).toBeTruthy();
+  expect(container.querySelector('[data-session-id="other-host"]')).toBeNull();
+});
+
+it("keeps header Resume CTA tied to the explicitly attached task and supports S9 error + retry", async () => {
+  const attachedTask: BoardTask = {
+    uid: "attached",
+    title: "Current explicit task",
+    "omnigent.ai:source": "src",
+    "omnigent.ai:key": "CUR-1",
+    "omnigent.ai:actions": [{ kind: "new-session", label: "Resume current", prompt: "resume-cur" }],
+    "omnigent.ai:sourceDisplay": {
+      version: 1,
+      identity: { key: "CUR-1", label: "Current explicit task", groupId: "work" },
+      sessions: [
+        session("sess-err", {
+          task: { source: "src", uid: "attached" },
+          label: "Err session",
+          title: "Err session",
+        }),
+      ],
+    },
+  };
+  const native: BoardSession[] = [
+    {
+      id: "sess-err",
+      title: "Err session",
+      status: "running",
+      updated_at: now / 1000 - 10,
+    },
+  ];
+  let attempt = 0;
+  let page2Attempt = 0;
+  mount([attachedTask], native, {
+    bySessionResponse: (path) => {
+      if (path.includes("cursor=page-2")) {
+        page2Attempt += 1;
+        if (page2Attempt === 1) {
+          return Response.json({ detail: "boom" }, { status: 500 });
+        }
+        return Response.json({
+          session: "sess-err",
+          entries: [
+            {
+              uid: "hist-2",
+              title: "Second historical task",
+              progress: "completed",
+              "omnigent.ai:source": "src",
+            },
+          ],
+        });
+      }
+      attempt += 1;
+      if (attempt === 1) {
+        return Response.json({ detail: "unavailable" }, { status: 503 });
+      }
+      return Response.json({
+        session: "sess-err",
+        entries: [
+          {
+            uid: "hist-1",
+            title: "Earlier historical task",
+            progress: "completed",
+            "omnigent.ai:source": "src",
+            "omnigent.ai:actions": [
+              { kind: "new-session", label: "Resume old", prompt: "resume-old" },
+            ],
+          },
+        ],
+        cursor: "page-2",
+      });
+    },
+  });
+
+  fireEvent.click(screen.getByRole("button", { name: "Session details: Err session" }));
+  const side = screen.getByRole("complementary", { name: "Selected item details" });
+  // First-page failure shows alert + Try again while preserving the fallback attached task.
+  expect(await within(side).findByRole("alert")).toBeTruthy();
+  expect(within(side).getByText("Current explicit task")).toBeTruthy();
+  fireEvent.click(within(side).getByRole("button", { name: "Try again" }));
+  expect(await within(side).findByText("Earlier historical task")).toBeTruthy();
+  expect(within(side).queryByRole("alert")).toBeNull();
+
+  // Header resume CTA still belongs to attachedTask ("Current explicit task"), not hist-1.
+  const resumeBtn = within(side).getByRole("button", { name: "Resume in a new session" });
+  expect(resumeBtn).toBeTruthy();
+
+  // Next-page failure surfaces alert + Try again while keeping page 1 visible.
+  fireEvent.click(within(side).getByRole("button", { name: "Load more tasks" }));
+  expect(await within(side).findByRole("alert")).toBeTruthy();
+  expect(within(side).getByText("Earlier historical task")).toBeTruthy();
+  fireEvent.click(within(side).getByRole("button", { name: "Try again" }));
+  expect(await within(side).findByText("Second historical task")).toBeTruthy();
+  expect(within(side).queryByRole("alert")).toBeNull();
 });
 
 it("pages 20 families per page and 8 children per family", () => {

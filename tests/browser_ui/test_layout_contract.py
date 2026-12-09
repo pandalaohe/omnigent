@@ -226,7 +226,37 @@ def test_task_board_sessions_and_hosts_layout(
         "omnigent.ai:next": "Verify desktop and 390 px layout",
         "omnigent.ai:workedBy": [{"session": "child-1", "from": now_iso}],
     }
-    browser_contract.json("/v1/me/tasks", {"entries": [bound_task], "updated": now_iso})
+    wait_task = {
+        "uid": "sess-task-wait",
+        "title": "Design review for vertical host cards",
+        "updated": now_iso,
+        "progress": "in-process",
+        "omnigent.ai:source": "example",
+        "omnigent.ai:key": "LONG-KEY-1234567890X",
+        "omnigent.ai:sourceDisplay": {
+            "version": 1,
+            "identity": {
+                "key": "LONG-KEY-1234567890X",
+                "label": "Design review for vertical host cards",
+                "groupId": "review",
+                "groupBadge": "R",
+            },
+            "sessions": [
+                {
+                    "id": "wait-1",
+                    "task": {"source": "example", "uid": "sess-task-wait"},
+                    "role": "root",
+                    "agentId": "claude",
+                    "label": "Design review",
+                    "title": "Design review",
+                    "status": "idle",
+                    "createdAt": now_iso,
+                    "lastActivityAt": now_iso,
+                }
+            ],
+        },
+    }
+    browser_contract.json("/v1/me/tasks", {"entries": [bound_task, wait_task], "updated": now_iso})
     browser_contract.json("/v1/me/tasks/item", bound_task)
     browser_contract.json("/v1/me/tasks/history", {"entries": []})
     by_session_calls: list[str] = []
@@ -403,6 +433,13 @@ def test_task_board_sessions_and_hosts_layout(
     expect(region.get_by_role("button", name="Session details: Background helper")).to_have_count(
         0
     )
+    # 20-column key + waiting badge must leave the title readable and non-overlapping at 390 px too
+    wait_row = region.locator('[data-session-id="wait-1"]')
+    expect(wait_row.locator(".tb-s2-key")).to_have_text("LONG-KEY-1234567890X")
+    title_box = wait_row.locator(".tb-s2-title").bounding_box()
+    act_box = wait_row.locator(".tb-s2-act").bounding_box()
+    assert title_box is not None and title_box["width"] >= 40
+    assert act_box is not None and (title_box["x"] + title_box["width"] <= act_box["x"] + 1)
     assert by_session_calls == []
     assert_layout(region, f"tkb-s10-sessions-{width}", Path(output_path))
     assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")

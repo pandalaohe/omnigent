@@ -284,9 +284,9 @@
 }
 .tb-s2-key {
   flex: none;
-  display: inline-flex;
-  align-items: center;
-  max-width: 148px;
+  display: inline-block;
+  vertical-align: middle;
+  max-width: min(176px, 100%);
   padding: 1px 7px;
   border-radius: 6px;
   border: 1px solid color-mix(in srgb, var(--tb-key-color, var(--primary)) 32%, transparent);
@@ -717,6 +717,17 @@
   flex-direction: column;
   gap: 4px;
 }
+.tb-sd-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: color-mix(in srgb, var(--destructive, #b91c1c) 12%, transparent);
+  color: var(--destructive, #b91c1c);
+  font-size: 12.5px;
+}
 .tb-sd-load-more {
   align-self: flex-start;
   font-size: 12.5px;
@@ -724,6 +735,122 @@
   color: var(--link, var(--primary));
   text-decoration: underline;
   padding: 4px 2px;
+}
+
+/* Shared hover tooltip card styles (also used by TaskBoardRoutes) */
+.tb-session-hover {
+  position: fixed;
+  z-index: 80;
+  width: 330px;
+  max-width: calc(100vw - 20px);
+  pointer-events: none;
+  padding: 13px 15px;
+  background: var(--card-solid);
+  border: 1px solid var(--border);
+  box-shadow: 0 8px 28px rgb(0 0 0 / 0.16);
+  border-radius: 11px;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--foreground);
+}
+.tb-session-hover small {
+  display: block;
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+.tb-session-hover:has(.tb-task-hover) {
+  width: 370px;
+}
+.tb-task-hover header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.tb-task-hover header b {
+  display: block;
+  font-weight: 600;
+  font-size: 14.5px;
+}
+.tb-task-hover-state {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  background: var(--secondary);
+}
+.tb-task-hover-state.user,
+.tb-task-hover-state.blocked {
+  background: color-mix(in srgb, var(--warning) 16%, transparent);
+}
+.tb-task-hover-state.failed {
+  background: color-mix(in srgb, var(--destructive) 16%, transparent);
+}
+.tb-task-hover-description {
+  color: var(--muted-foreground);
+}
+.tb-task-hover-relation svg {
+  flex: none;
+}
+.tb-task-hover-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+.tb-task-check {
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+}
+.tb-task-check.passed {
+  color: var(--success);
+}
+.tb-task-check.failed {
+  color: var(--destructive);
+}
+.tb-task-check.flaky {
+  color: var(--warning);
+}
+.tb-session-hover p,
+.tb-session-hover-meta {
+  display: flex;
+  gap: 5.5px;
+  margin-top: 8px;
+  color: var(--muted-foreground);
+}
+.tb-session-hover-meta {
+  flex-wrap: wrap;
+  justify-content: space-between;
+  font-size: 12px;
+}
+.tb-session-context {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--muted-foreground);
+}
+.tb-session-context i {
+  flex: 1;
+  height: 5.5px;
+  background: var(--border);
+  border-radius: 3px;
+  overflow: hidden;
+}
+.tb-session-context b {
+  display: block;
+  height: 100%;
+  background: var(--muted-foreground);
+}
+.tb-session-context b.hot {
+  background: var(--destructive);
+}
+.tb-session-context em {
+  font-style: normal;
 }
 
 /* Medium container (e.g. desktop with side panel open): hide Project column */
@@ -750,6 +877,17 @@
   .tb-s2-col.is-agent {
     display: none;
   }
+  .tb-s2-l1 {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+  .tb-s2-key {
+    max-width: min(148px, 100%);
+  }
+  .tb-s2-title {
+    flex: 1 1 140px;
+    min-width: min(140px, 100%);
+  }
   .tb-s2-mobile-meta {
     display: block;
   }
@@ -771,6 +909,17 @@
   .tb-s2-col.is-act {
     display: flex;
   }
+  .tb-s2-l1 {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+  .tb-s2-key {
+    max-width: min(148px, 100%);
+  }
+  .tb-s2-title {
+    flex: 1 1 140px;
+    min-width: min(140px, 100%);
+  }
   .tb-s2-mobile-meta {
     display: block;
   }
@@ -786,5 +935,8 @@
   .tb-s2-select-wrap select {
     width: 100%;
     max-width: none;
+  }
+  .tb-session-hover {
+    display: none;
   }
 }

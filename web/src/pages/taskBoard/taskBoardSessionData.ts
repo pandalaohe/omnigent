@@ -2,7 +2,6 @@ import { parseEvent } from "@/lib/sse";
 import { readBoardJson, taskIdentity, type BoardTask } from "./taskBoardData";
 import { mergeDisplaySession, sessionObservation, type DisplaySession } from "./taskBoardDisplay";
 import { sessionHostId, sessionTree, type BoardSession } from "./taskBoardNative";
-import { DAY } from "./taskBoardRouteData";
 import type { SourceCache } from "./taskBoardSnapshotData";
 import { boardColors } from "./taskBoardVisual";
 
@@ -39,9 +38,40 @@ export interface SessionBoundTasksPage {
   cursor?: string | null;
 }
 
-/** The session stream and prompt snapshots own liveness and indexed approvals. */
+type ParsedElicitationEvent = Extract<
+  NonNullable<ReturnType<typeof parseEvent>>,
+  { type: "elicitation_request" }
+>;
+
+function parseOfferedRawEvents(rawList?: Record<string, unknown>[]): Record<string, unknown>[] {
+  if (!rawList?.length) return [];
+  return rawList.filter((raw) => {
+    const parsed = parseEvent("response.elicitation_request", raw);
+    return parsed?.type === "elicitation_request" && parsed.triage?.state === "offered";
+  });
+}
+
+/** The session stream and prompt snapshots own liveness and indexed approvals; carry offered-only events from detail. */
 export function mergeBoardSessionDetail(list: BoardSession, detail?: BoardSession): BoardSession {
   if (!detail || (detail.updated_at ?? 0) < (list.updated_at ?? 0)) return list;
+  const listEvents = list.pending_elicitations;
+  const detailOffered = parseOfferedRawEvents(detail.pending_elicitations);
+  let pendingElicitations = listEvents;
+  if (detailOffered.length > 0) {
+    const existingIds = new Set(
+      (listEvents ?? [])
+        .map((raw) => parseEvent("response.elicitation_request", raw))
+        .filter((e): e is ParsedElicitationEvent => e?.type === "elicitation_request")
+        .map((e) => e.elicitationId),
+    );
+    const additions = detailOffered.filter((raw) => {
+      const parsed = parseEvent("response.elicitation_request", raw);
+      return parsed?.type === "elicitation_request" && !existingIds.has(parsed.elicitationId);
+    });
+    if (additions.length > 0) {
+      pendingElicitations = [...(listEvents ?? []), ...additions];
+    }
+  }
   return {
     ...list,
     ...detail,
@@ -52,7 +82,7 @@ export function mergeBoardSessionDetail(list: BoardSession, detail?: BoardSessio
     liveness: list.liveness,
     pending_approval_ids: list.pending_approval_ids,
     pending_elicitation_key: list.pending_elicitation_key,
-    pending_elicitations: list.pending_elicitations,
+    pending_elicitations: pendingElicitations,
   };
 }
 
@@ -68,6 +98,17 @@ export function boardSessionLiveness(
   return observation.runnerOnline === true && (observation.hostOnline === true || !host)
     ? "live"
     : "unknown";
+}
+
+export function isSessionOffline(
+  session: BoardSession | undefined,
+  rows: ReadonlyMap<string, BoardSession>,
+): boolean {
+  if (!session) return false;
+  const live = boardSessionLiveness(session, rows);
+  if (live === "offline") return true;
+  if (live === "live") return false;
+  return session.runner_online === false || session.host_online === false;
 }
 
 export interface SessionRow {
@@ -248,26 +289,29 @@ export function clipDisplayColumns(text: string, maxCols = 20): string {
 }
 
 /** Determine whether a session actually waits on the user vs routed to its parent. */
-export function sessionWaitingState(row: SessionRow, replyTier?: string): SessionWaitingState {
+export function sessionWaitingState(
+  row: SessionRow,
+  replyTier?: string,
+  offline = false,
+): SessionWaitingState {
   const { session, native } = row;
-  if (session.status === "archived" || native?.archived) {
+  if (session.status === "archived" || native?.archived || offline) {
     return { needsMe: false, offeredToParent: false, questions: [] };
   }
   const pendingEvents = (native?.pending_elicitations ?? [])
     .map((raw) => parseEvent("response.elicitation_request", raw))
-    .filter(
-      (
-        event,
-      ): event is Extract<
-        NonNullable<ReturnType<typeof parseEvent>>,
-        { type: "elicitation_request" }
-      > => event?.type === "elicitation_request",
-    );
+    .filter((event): event is ParsedElicitationEvent => event?.type === "elicitation_request");
   const offeredEvents = pendingEvents.filter((event) => event.triage?.state === "offered");
-  const userEvents = pendingEvents.filter((event) => event.triage?.state !== "offered");
 
+  const hasAuthoritativeIndex = native?.pending_approval_ids !== undefined;
   const indexedIds = native?.pending_approval_ids ?? [];
+  const indexedSet = new Set(indexedIds);
   const offeredIds = new Set(offeredEvents.map((event) => event.elicitationId));
+  const userEvents = pendingEvents.filter(
+    (event) =>
+      event.triage?.state !== "offered" &&
+      (!hasAuthoritativeIndex || indexedSet.has(event.elicitationId)),
+  );
   const unresolvedIndexed = indexedIds.filter((id) => !offeredIds.has(id));
 
   const explicitQuestions = [
@@ -282,6 +326,7 @@ export function sessionWaitingState(row: SessionRow, replyTier?: string): Sessio
     dedupQuestions.push(q);
   }
 
+  // Server excludes offered-to-parent cards from pending_approval_ids while keeping them in detail events.
   const allPendingOffered =
     offeredEvents.length > 0 &&
     userEvents.length === 0 &&
@@ -296,9 +341,10 @@ export function sessionWaitingState(row: SessionRow, replyTier?: string): Sessio
     userEvents.length > 0 ||
     unresolvedIndexed.length > 0 ||
     (session.questions?.length ?? 0) > 0 ||
-    (native?.pending_elicitations_count ?? 0) > offeredEvents.length ||
-    Boolean(session.need) ||
-    native?.status === "waiting";
+    (!hasAuthoritativeIndex && (native?.pending_elicitations_count ?? 0) > offeredEvents.length) ||
+    (!hasAuthoritativeIndex && Boolean(session.need)) ||
+    (!hasAuthoritativeIndex && native?.status === "waiting") ||
+    (!native && Boolean(session.need));
 
   if (hasUserCard) {
     return {
@@ -366,6 +412,7 @@ export interface SessionFilterOptions {
   sort: SessionSort;
   projectNames: ReadonlyMap<string, string>;
   hostLabels: ReadonlyMap<string, string>;
+  hostIds?: ReadonlyMap<string, string | undefined>;
   replyTiers?: ReadonlyMap<string, string | undefined>;
 }
 
@@ -375,17 +422,27 @@ export function sessionFamilyView(
   options: SessionFilterOptions,
 ): { families: SessionFamily[]; counts: Record<SessionScope, number> } {
   const byId = new Map(rows.map((row) => [row.session.id, row]));
+  const nativeById = new Map(
+    rows.flatMap((row) => (row.native ? ([[row.native.id, row.native]] as const) : [])),
+  );
+  const offlineIds = new Set(
+    rows.filter((row) => isSessionOffline(row.native, nativeById)).map((row) => row.session.id),
+  );
   const aliveIds = new Set(
     rows.filter((row) => row.session.status !== "archived").map((row) => row.session.id),
   );
   const waitingById = new Map(
     rows.map((row) => [
       row.session.id,
-      sessionWaitingState(row, options.replyTiers?.get(row.session.id)),
+      sessionWaitingState(
+        row,
+        options.replyTiers?.get(row.session.id),
+        offlineIds.has(row.session.id),
+      ),
     ]),
   );
 
-  // Build parent -> children map for running propagation (a parent with a running/waiting descendant stays in Running).
+  // Build parent -> children map for running propagation (an idle/offline parent with a live active child stays visible).
   const childrenByParent = new Map<string, string[]>();
   for (const row of rows) {
     const parentId = row.session.parentId;
@@ -409,7 +466,9 @@ export function sessionFamilyView(
       runningMemo.set(id, false);
       return false;
     }
-    const direct = row.session.status === "running" || Boolean(waitingById.get(id)?.needsMe);
+    const direct =
+      !offlineIds.has(id) &&
+      (row.session.status === "running" || Boolean(waitingById.get(id)?.needsMe));
     let result = direct;
     if (!result) {
       for (const childId of childrenByParent.get(id) ?? []) {
@@ -430,7 +489,7 @@ export function sessionFamilyView(
     run: rows.filter((row) => isRunningSession(row.session.id)).length,
     alive: aliveIds.size,
     me: rows.filter(
-      (row) => aliveIds.has(row.session.id) && waitingById.get(row.session.id)?.needsMe,
+      (row) => aliveIds.has(row.session.id) && Boolean(waitingById.get(row.session.id)?.needsMe),
     ).length,
     all: rows.length,
   };
@@ -462,9 +521,13 @@ export function sessionFamilyView(
 
   const matchesHost = (row: SessionRow) => {
     if (!options.hostFilter) return true;
-    const hostId = row.native?.host_id ?? row.session.host ?? "";
+    const resolvedId =
+      options.hostIds?.get(row.session.id) ??
+      (row.native ? sessionHostId(row.native, nativeById) : undefined) ??
+      row.session.host ??
+      "";
     const label = options.hostLabels.get(row.session.id) ?? "";
-    return hostId === options.hostFilter || label === options.hostFilter;
+    return resolvedId === options.hostFilter || label === options.hostFilter;
   };
 
   const matchesScope = (row: SessionRow) => {
@@ -482,6 +545,7 @@ export function sessionFamilyView(
   const rank = (row: SessionRow) => {
     const waiting = waitingById.get(row.session.id);
     if (waiting?.needsMe) return 0;
+    if (offlineIds.has(row.session.id)) return 3;
     const obs = sessionObservation(row.session, row.asOf ?? asOf).state;
     return { waiting: 0, stale: 1, failed: 1, running: 2, idle: 3, archived: 4 }[obs] ?? 3;
   };
@@ -562,96 +626,4 @@ export async function fetchSessionBoundTasks(
   const params = new URLSearchParams({ session: sessionId, limit: String(limit) });
   if (cursor) params.set("cursor", cursor);
   return readBoardJson<SessionBoundTasksPage>(`/v1/me/tasks/by-session?${params}`);
-}
-
-/** The incumbent cycle-safe tree keeps orphaned and cyclic components reachable. */
-export function sessionGroups(rows: SessionRow[], asOf: string) {
-  const live = rows.filter((row) => row.session.status !== "archived");
-  const cutoff = Date.parse(asOf) - 3 * DAY;
-  const recent = rows.filter(
-    ({ session }) =>
-      session.status === "archived" &&
-      Date.parse(session.archivedAt ?? session.lastActivityAt) >= cutoff,
-  );
-  const liveIds = new Set(live.map((row) => row.session.id));
-  const rank = (row: SessionRow) =>
-    ({ waiting: 0, stale: 1, failed: 1, running: 2, idle: 3, archived: 4 })[
-      sessionObservation(row.session, row.asOf ?? asOf).state
-    ] ?? 3;
-  const retained = [...live, ...recent];
-  const byId = new Map(retained.map((row) => [row.session.id, row]));
-  const ordered = retained
-    .map((row, index) => ({ row, index }))
-    .sort((a, b) => rank(a.row) - rank(b.row) || a.index - b.index);
-  const tree = sessionTree(
-    ordered.map(({ row }) => {
-      const parentId = row.session.parentId;
-      // A live child must remain visible when its parent has been archived.
-      const keepParent = row.session.status === "archived" || (parentId && liveIds.has(parentId));
-      return {
-        id: row.session.id,
-        status: row.session.status,
-        parent_session_id: keepParent ? parentId : undefined,
-      };
-    }),
-  );
-  const groups: { root: SessionRow; children: { row: SessionRow; depth: number }[] }[] = [];
-  let visibleRoot: (typeof groups)[number] | undefined;
-  for (const entry of tree) {
-    const row = byId.get(entry.session.id)!;
-    if (!entry.depth) {
-      visibleRoot = row.session.status === "archived" ? undefined : { root: row, children: [] };
-      if (visibleRoot) groups.push(visibleRoot);
-    } else {
-      visibleRoot?.children.push({ row, depth: entry.depth });
-    }
-  }
-  const order = new Map(live.map((row, index) => [row.session.id, index]));
-  groups.sort(
-    (a, b) =>
-      Number(a.root.session.role !== "root") - Number(b.root.session.role !== "root") ||
-      order.get(a.root.session.id)! - order.get(b.root.session.id)!,
-  );
-  return groups;
-}
-
-export function archivedToday(rows: SessionRow[], now: number) {
-  const day = new Date(now).toDateString();
-  return rows.filter(
-    ({ session }) =>
-      session.status === "archived" &&
-      session.archivedAt &&
-      new Date(session.archivedAt).toDateString() === day,
-  );
-}
-
-export function recentSessionFacts(tasks: BoardTask[]) {
-  const byId = new Map(tasks.map((task) => [taskIdentity(task), task]));
-  const events = tasks.flatMap((task) =>
-    (task["omnigent.ai:sourceDisplay"]?.events ?? [])
-      .filter((event) => event.kind !== "commit")
-      .flatMap((event) => {
-        const linked = byId.get(JSON.stringify([event.task.source, event.task.uid]));
-        return linked ? [{ task: linked, event }] : [];
-      }),
-  );
-  const quotes = tasks.flatMap((task) =>
-    (task["omnigent.ai:sourceDisplay"]?.quotes ?? [])
-      .filter((quote) => quote.text.length > 8 && quote.showInSummary !== false)
-      .flatMap((quote) => {
-        const linked = byId.get(JSON.stringify([quote.task.source, quote.task.uid]));
-        return linked ? [{ task: linked, quote }] : [];
-      }),
-  );
-  events.sort(
-    (a, b) =>
-      b.event.at.replace(/Z$/, "").localeCompare(a.event.at.replace(/Z$/, "")) ||
-      (a.event.rank ?? 0) - (b.event.rank ?? 0),
-  );
-  quotes.sort(
-    (a, b) =>
-      (b.quote.date ?? b.quote.at ?? "").localeCompare(a.quote.date ?? a.quote.at ?? "") ||
-      (a.quote.rank ?? 0) - (b.quote.rank ?? 0),
-  );
-  return { events: events.slice(0, 7), quotes: quotes.slice(0, 3) };
 }
