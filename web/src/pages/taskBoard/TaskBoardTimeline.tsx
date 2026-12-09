@@ -15,6 +15,7 @@ import {
 } from "./taskBoardOverviewData";
 import { HOUR } from "./taskBoardRouteData";
 import { useTaskBoardTree } from "./taskBoardTreeData";
+import { useBoardReadScope } from "./taskBoardRead";
 import { formatDate, formatNumber, t } from "./taskBoardText";
 
 export interface TimelineTarget {
@@ -734,17 +735,20 @@ export function TaskBoardTimelinePage({
   onScopeChange: (project: string | null, series?: string | null) => void;
   onSelectTask: (target: TimelineTarget) => void;
 }) {
-  const tree = useTaskBoardTree(project, null);
+  const viewerScope = useBoardReadScope();
+  const tree = useTaskBoardTree(project, null, true, viewerScope);
   const client = useQueryClient();
-  const allOverview = client.getQueryData<OverviewResponse>(boardOverviewKey());
-  const projectOverview = project
-    ? client.getQueryData<OverviewResponse>(boardOverviewKey(project))
-    : undefined;
   const projects = new Map<string, string | null>();
   const groups = new Map<string, string | null>();
   // Broader projections may already be cached from before the user narrowed the
   // scope. Keep their choices available without issuing a broader request.
-  for (const reading of new Set([allOverview, projectOverview, overview])) {
+  const cached = (key?: string) =>
+    viewerScope === null
+      ? undefined
+      : client.getQueryData<OverviewResponse>(boardOverviewKey(viewerScope, key));
+  const readings =
+    viewerScope === null ? [] : [cached(), project ? cached(project) : undefined, overview];
+  for (const reading of new Set(readings)) {
     for (const { key, name } of reading?.projects ?? []) projects.set(key, name);
     for (const scope of reading?.timeline?.closedScopes ?? []) {
       if (!projects.has(scope.projectKey)) projects.set(scope.projectKey, null);

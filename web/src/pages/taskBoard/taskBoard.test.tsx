@@ -1,10 +1,11 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Link, MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { SESSION_NAVIGATION_STORAGE_KEY } from "@/lib/sessionNavigationPreferences";
 import { TASK_BOARD_PREFERENCES_EVENT } from "@/lib/userPreferencesSync";
 import type * as IdentityModule from "@/lib/identity";
+import type * as HostModule from "@/lib/host";
 import { TaskBoardRoute } from "./TaskBoardRoute";
 import { TaskBoardSettings } from "./TaskBoardSettings";
 import { createTaskBoardText } from "./taskBoardText";
@@ -27,11 +28,24 @@ const mocks = vi.hoisted(() => ({
   promptRevisions: {} as Record<string, string>,
   quota: null as UsageOverview | null,
   hosts: [] as { host_id: string; name: string }[],
+  server: "server-a",
+  viewer: "viewer-a" as string | null,
+  identityListeners: new Set<() => void>(),
 }));
 vi.mock("@/lib/CapabilitiesContext", () => ({ useServerInfo: () => mocks.info }));
 vi.mock("@/lib/identity", async (importOriginal) => ({
   ...(await importOriginal<typeof IdentityModule>()),
   authenticatedFetch: (...args: unknown[]) => mocks.fetch(...args),
+  getCurrentUserId: () => mocks.viewer,
+  resolveIdentity: async () => mocks.viewer,
+  subscribeIdentity: (listener: () => void) => {
+    mocks.identityListeners.add(listener);
+    return () => mocks.identityListeners.delete(listener);
+  },
+}));
+vi.mock("@/lib/host", async (importOriginal) => ({
+  ...(await importOriginal<typeof HostModule>()),
+  getOmnigentServerIdentity: () => mocks.server,
 }));
 const clients: QueryClient[] = [];
 const sockets: { send: ReturnType<typeof vi.fn>; onmessage?: (event: { data: string }) => void }[] =
@@ -211,6 +225,8 @@ function report(
 }
 beforeEach(() => {
   mocks.info = { task_board_enabled: true };
+  mocks.server = "server-a";
+  mocks.viewer = "viewer-a";
   mocks.fetch.mockReset();
   mocks.tasks.mockReset();
   mocks.sessions = [];
@@ -1593,6 +1609,59 @@ it("restores the tab filter and scroll after Back from a real session route", as
   expect(screen.getByTestId("task-board-scroll").scrollTop).toBe(120);
 });
 
+it("keeps a user's new scroll position when a short returned tab grows later", async () => {
+  enableBoard("sessions");
+  mocks.sessions = [{ id: "first", title: "First runner", status: "running" }];
+  let room = 200;
+  const offsets = new WeakMap<HTMLElement, number>();
+  const observers = new Set<() => void>();
+  function TestResizeObserver(callback: () => void) {
+    return {
+      observe: () => observers.add(callback),
+      disconnect: () => observers.delete(callback),
+    };
+  }
+  const height = vi
+    .spyOn(HTMLElement.prototype, "scrollHeight", "get")
+    .mockImplementation(() => room);
+  const top = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop")!;
+  Object.defineProperty(Element.prototype, "scrollTop", {
+    configurable: true,
+    get(this: HTMLElement) {
+      return offsets.get(this) ?? 0;
+    },
+    set(this: HTMLElement, value: number) {
+      offsets.set(this, Math.min(value, room));
+    },
+  });
+  const originalObserver = globalThis.ResizeObserver;
+  globalThis.ResizeObserver = TestResizeObserver as unknown as typeof ResizeObserver;
+  onTestFinished(() => {
+    height.mockRestore();
+    Object.defineProperty(Element.prototype, "scrollTop", top);
+    globalThis.ResizeObserver = originalObserver;
+  });
+
+  renderBoard();
+  await screen.findByRole("searchbox", { name: "Search sessions" });
+  const scroll = screen.getByTestId("task-board-scroll");
+  const clickTab = (name: string) => fireEvent.click(screen.getByRole("radio", { name }));
+  fireEvent.scroll(scroll, { target: { scrollTop: 120 } });
+  clickTab("History");
+  room = 60;
+  clickTab("Sessions");
+  expect(scroll.scrollTop).toBe(60);
+  fireEvent.scroll(scroll, { target: { scrollTop: 20 } });
+  room = 200;
+  act(() => {
+    for (const callback of observers) callback();
+  });
+  expect(scroll.scrollTop).toBe(20);
+  clickTab("History");
+  clickTab("Sessions");
+  expect(scroll.scrollTop).toBe(20);
+});
+
 it("lists Timeline series whose last task closed today", async () => {
   enableBoard("timeline");
   const payload = emptyOverviewPayload();
@@ -1630,6 +1699,75 @@ it("lists Timeline series whose last task closed today", async () => {
     ),
   );
 });
+
+it.each(["server", "viewer"] as const)(
+  "clears the previous Timeline selector data when the %s changes",
+  async (dimension) => {
+    enableBoard("timeline");
+    const payload = emptyOverviewPayload();
+    const changeIdentity = (viewer: string | null) =>
+      act(() => {
+        mocks.viewer = viewer;
+        for (const listener of mocks.identityListeners) listener();
+      });
+    mocks.tasks.mockImplementation(async (path: string) => {
+      const query = new URL(path, "https://example.test");
+      const oldIdentity = mocks.server === "server-a" && mocks.viewer === "viewer-a";
+      if (query.pathname.endsWith("/overview")) {
+        const project = query.searchParams.get("project");
+        return Response.json({
+          ...payload,
+          project,
+          timeline: {
+            ...payload.timeline,
+            closedScopes:
+              oldIdentity && !project
+                ? [{ projectKey: "shared", groupId: "old-series", name: "Previous viewer series" }]
+                : [],
+          },
+          projects:
+            oldIdentity && !project
+              ? [
+                  { key: "previous", name: "Previous viewer project" },
+                  { key: "shared", name: "Shared" },
+                ]
+              : [{ key: "shared", name: "Shared" }],
+        });
+      }
+      return Response.json({
+        projects: [
+          {
+            key: "shared",
+            name: "Shared",
+            series: oldIdentity ? [{ id: "old-open", name: "Previous viewer open series" }] : [],
+          },
+        ],
+      });
+    });
+    renderBoard();
+    expect(await screen.findByRole("option", { name: "Previous viewer project" })).toBeVisible();
+    fireEvent.change(screen.getByRole("combobox", { name: "Timeline project" }), {
+      target: { value: "shared" },
+    });
+    expect(await screen.findByRole("option", { name: "Previous viewer series" })).toBeVisible();
+    expect(
+      await screen.findByRole("option", { name: "Previous viewer open series" }),
+    ).toBeVisible();
+    changeIdentity(null);
+    expect(screen.queryByRole("option", { name: "Previous viewer project" })).toBeNull();
+    expect(screen.queryByRole("option", { name: "Previous viewer series" })).toBeNull();
+    expect(screen.queryByRole("option", { name: "Previous viewer open series" })).toBeNull();
+    mocks.tasks.mockClear();
+    if (dimension === "server") mocks.server = "server-b";
+    changeIdentity(dimension === "server" ? "viewer-a" : "viewer-b");
+    await waitFor(() =>
+      expect(mocks.tasks).toHaveBeenCalledWith("/v1/me/tasks/overview?project=shared"),
+    );
+    expect(screen.queryByRole("option", { name: "Previous viewer project" })).toBeNull();
+    expect(screen.queryByRole("option", { name: "Previous viewer series" })).toBeNull();
+    expect(screen.queryByRole("option", { name: "Previous viewer open series" })).toBeNull();
+  },
+);
 
 it("keeps Timeline navigation available on direct-link failure and avoids infinite detail spinner", async () => {
   localStorage.setItem(SESSION_NAVIGATION_STORAGE_KEY, JSON.stringify({ showTaskBoard: true }));

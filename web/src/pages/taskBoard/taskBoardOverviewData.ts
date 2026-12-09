@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
-import { readBoardJson, type BoardTask, type TaskProgress } from "./taskBoardData";
+import type { BoardTask, TaskProgress } from "./taskBoardData";
+import { readBoardJson, useBoardReadScope } from "./taskBoardRead";
 import type { BoardSchedule, BoardSession } from "./taskBoardNative";
 import { useBoardCadence } from "./taskBoardPreferences";
 import { DAY, HOUR } from "./taskBoardRouteData";
@@ -682,8 +683,12 @@ export function buildWideTimelineModel(
 }
 
 /** Fixed-schedule poll of GET /v1/me/tasks/overview (no WS re-list invalidations). */
-export function boardOverviewKey(project?: string | null, series?: string | null) {
-  return ["taskBoard", "overview", project ?? "", series ?? null] as const;
+export function boardOverviewKey(
+  scope: string | null,
+  project?: string | null,
+  series?: string | null,
+) {
+  return ["taskBoard", "overview", scope, project ?? "", series ?? null] as const;
 }
 
 export function useTaskBoardOverview(
@@ -692,15 +697,17 @@ export function useTaskBoardOverview(
   series?: string | null,
 ) {
   const cadence = useBoardCadence();
+  const scope = useBoardReadScope();
   return useQuery({
-    queryKey: boardOverviewKey(project, series),
-    enabled,
-    queryFn: () => {
+    queryKey: boardOverviewKey(scope, project, series),
+    enabled: enabled && scope !== null,
+    queryFn: ({ signal }) => {
+      if (scope === null) throw new Error("Task board viewer is unresolved");
       const params = new URLSearchParams();
       if (project) params.set("project", project);
       if (project && series != null) params.set("group", series);
       const qs = params.toString();
-      return readBoardJson<OverviewResponse>(`/v1/me/tasks/overview${qs ? `?${qs}` : ""}`);
+      return readBoardJson<OverviewResponse>(`/v1/me/tasks/overview${qs ? `?${qs}` : ""}`, signal);
     },
     refetchInterval: () => {
       const configured = cadence();

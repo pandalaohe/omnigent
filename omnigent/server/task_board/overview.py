@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import Integer, cast, func, or_, select
+from sqlalchemy import Integer, cast, func, null, or_, select
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import (
@@ -947,40 +947,38 @@ def _build_overview_with_state(
 
     exact_done2h_counts: list[int] | None = None
     if closed_truncated and visible_ids:
-        # Single indexed aggregate over [past_from, as_of] on ix_task_board_items_closed_key /
-        # ix_task_board_items_project_closed yields exact 24h totals, per-project totals,
-        # and exact 2h/6h timeline buckets in one query even for non-hour-aligned cutoffs.
-        bucket_expr = cast(
-            func.floor((SqlTaskBoardItem.closed_key - past_from) / 7200.0),
-            Integer,
-        )
-        agg_stmt = (
-            select(
-                SqlTaskBoardItem.project_key, SqlTaskBoardItem.group_id, bucket_expr, func.count()
-            )
-            .where(
-                *scope_fn(SqlTaskBoardItem, owner),
-                SqlTaskBoardItem.closed_key.is_not(None),
-                SqlTaskBoardItem.closed_key >= past_from,
-                SqlTaskBoardItem.closed_key <= as_of,
-                SqlTaskBoardItem.gone_at.is_(None),
-                SqlTaskBoardItem.source_id.in_(visible_ids),
-                SqlTaskBoardItem.progress.notin_(tuple(OPEN_PROGRESS)),
-            )
-            .group_by(SqlTaskBoardItem.project_key, SqlTaskBoardItem.group_id, bucket_expr)
+        # Both summaries share the same indexed 24h range. Keep bucket counts
+        # and distinct series separate so their result sizes do not multiply.
+        recent = select(
+            SqlTaskBoardItem.project_key, SqlTaskBoardItem.group_id, SqlTaskBoardItem.closed_key
+        ).where(
+            *scope_fn(SqlTaskBoardItem, owner),
+            SqlTaskBoardItem.closed_key >= past_from,
+            SqlTaskBoardItem.closed_key <= as_of,
+            SqlTaskBoardItem.gone_at.is_(None),
+            SqlTaskBoardItem.source_id.in_(visible_ids),
+            SqlTaskBoardItem.progress.notin_(tuple(OPEN_PROGRESS)),
         )
         if project is not None:
-            agg_stmt = agg_stmt.where(SqlTaskBoardItem.project_key == project)
+            recent = recent.where(SqlTaskBoardItem.project_key == project)
         if group is not None:
-            agg_stmt = agg_stmt.where(SqlTaskBoardItem.group_id == group)
+            recent = recent.where(SqlTaskBoardItem.group_id == group)
+        closures = recent.cte("recent_closures")
+        bucket_expr = cast(func.floor((closures.c.closed_key - past_from) / 7200.0), Integer)
+        bucket_counts = select(closures.c.project_key, null(), bucket_expr, func.count()).group_by(
+            closures.c.project_key, bucket_expr
+        )
+        series = select(closures.c.project_key, closures.c.group_id, null(), null()).distinct()
         exact_by_project: dict[str, int] = {}
         exact_done2h_counts = [0] * 12
-        for raw_pk, raw_group, raw_idx, raw_cnt in session.execute(agg_stmt):
-            cnt = int(raw_cnt)
-            if cnt <= 0:
-                continue
+        for raw_pk, raw_group, raw_idx, raw_cnt in session.execute(
+            bucket_counts.union_all(series)
+        ):
             pk = str(raw_pk or "")
-            closed_scopes.setdefault((pk, str(raw_group or "")), None)
+            if raw_cnt is None:
+                closed_scopes.setdefault((pk, str(raw_group or "")), None)
+                continue
+            cnt = int(raw_cnt)
             exact_by_project[pk] = exact_by_project.get(pk, 0) + cnt
             if raw_idx is not None:
                 idx2 = max(0, min(11, int(raw_idx)))

@@ -12,6 +12,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 from sqlalchemy import event
+from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlTaskBoardItem, workspace_scope
 from omnigent.db.utils import get_or_create_engine
@@ -653,7 +654,7 @@ def test_overview_cost_per_trigger_and_pg_explain(db_uri: str, store: TaskBoardS
 
 
 def test_overview_done24_exact_above_200_closes_and_partial_hours(
-    db_uri: str, store: TaskBoardStore
+    db_uri: str, store: TaskBoardStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Above 200 closes/24h, totals and 2h/6h buckets stay exact across partial UTC hours."""
     owner = "overview-200plus@example.test"
@@ -726,7 +727,21 @@ def test_overview_done24_exact_above_200_closes_and_partial_hours(
         for i in range(1500)
     ]
     store.write(owner, "hist-src", _parse(_group(*old_history)), old_ts)
-    data = read_task_board_overview(store, owner, now=as_of.timestamp())
+    aggregate_rows: list[int] = []
+    execute = Session.execute
+
+    def count_aggregate_rows(session: Session, statement: Any, *args: Any, **kwargs: Any) -> Any:
+        result = execute(session, statement, *args, **kwargs)
+        sql = str(statement).lower()
+        if "task_board_items" in sql and "group by" in sql and "count(" in sql:
+            frozen = result.freeze()
+            aggregate_rows.append(len(frozen.data))
+            return frozen()
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Session, "execute", count_aggregate_rows)
+        data = read_task_board_overview(store, owner, now=as_of.timestamp())
 
     expected_total = 15 + 200 + 15
     assert data["tiles"]["done24"] == expected_total
@@ -741,12 +756,14 @@ def test_overview_done24_exact_above_200_closes_and_partial_hours(
         "",
         "outside-detail-cap",
     }
+    nonempty_buckets = sum(bucket["count"] > 0 for bucket in data["timeline"]["done2h"])
+    assert sum(aggregate_rows) == nonempty_buckets + len(data["timeline"]["closedScopes"])
 
     engine = get_or_create_engine(db_uri)
     captured: list[tuple[str, Any]] = []
 
     def _rec(_c: Any, _cur: Any, sql: str, params: Any, _ctx: Any, _em: Any) -> None:
-        if sql.lstrip().upper().startswith("SELECT"):
+        if sql.lstrip().upper().startswith(("SELECT", "WITH")):
             captured.append((sql, params))
 
     if engine.dialect.name == "postgresql":

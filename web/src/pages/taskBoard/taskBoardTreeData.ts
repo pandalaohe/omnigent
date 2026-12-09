@@ -51,21 +51,35 @@ interface TaskListPage {
 
 const MAX_SCOPE_PAGES = 2;
 
-export function useTaskBoardTree(project: string | null, group: string | null, enabled = true) {
+export function useTaskBoardTree(
+  project: string | null,
+  group: string | null,
+  enabled = true,
+  viewerScope?: string | null,
+) {
   const cadence = useBoardCadence();
   return useQuery({
-    queryKey: ["taskBoard", "tree", project, group],
-    enabled,
-    queryFn: () => {
+    queryKey: [
+      "taskBoard",
+      "tree",
+      project,
+      group,
+      ...(viewerScope === undefined ? [] : [viewerScope]),
+    ],
+    enabled: enabled && viewerScope !== null,
+    queryFn: (context) => {
+      if (viewerScope === null) throw new Error("Task board viewer is unresolved");
       const params = new URLSearchParams();
       if (project !== null) params.set("project", project);
       if (project !== null && group !== null) params.set("group", group);
       const query = params.toString();
       return readBoardJson<TaskBoardTreePayload>(
         query ? `/v1/me/tasks/tree?${query}` : "/v1/me/tasks/tree",
+        viewerScope === undefined ? undefined : context.signal,
       );
     },
-    placeholderData: (previous) => previous,
+    placeholderData: (previous, query) =>
+      query?.queryKey[4] === viewerScope ? previous : undefined,
     refetchInterval: cadence,
     refetchOnWindowFocus: false,
     retry: false,

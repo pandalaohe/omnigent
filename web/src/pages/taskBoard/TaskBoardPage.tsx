@@ -210,23 +210,34 @@ function TaskBoardContent({
     if (!scroll) return;
     const target = tabScroll.get(view) ?? 0;
     scroll.scrollTop = target;
+    const initial = scroll.scrollTop;
     let restore: ResizeObserver | undefined;
+    const cancelRestore = () => {
+      restore?.disconnect();
+      restore = undefined;
+    };
+    const save = () => {
+      // Assigning the requested offset to a short page can itself emit scroll.
+      if (restore && scroll.scrollTop === initial) return;
+      cancelRestore();
+      tabScroll.set(view, scroll.scrollTop);
+    };
     const content = detailReturnTarget.current;
-    if (content && scroll.scrollTop < target && typeof ResizeObserver !== "undefined") {
+    if (content && initial < target && typeof ResizeObserver !== "undefined") {
       restore = new ResizeObserver(() => {
+        if (scroll.scrollTop !== initial) {
+          save();
+          return;
+        }
         if (scroll.scrollHeight - scroll.clientHeight < target) return;
+        cancelRestore();
         scroll.scrollTop = target;
-        restore?.disconnect();
-        restore = undefined;
       });
       restore.observe(content);
     }
-    const save = () => {
-      if (!restore) tabScroll.set(view, scroll.scrollTop);
-    };
     scroll.addEventListener("scroll", save, { passive: true });
     return () => {
-      restore?.disconnect();
+      cancelRestore();
       scroll.removeEventListener("scroll", save);
     };
   }, [tabScroll, view]);
