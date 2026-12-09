@@ -655,7 +655,8 @@ def test_search_cost_is_flat_and_pg_uses_indexes(db_uri: str, store: TaskBoardSt
             matched_stmts = [
                 (stmt, params)
                 for stmt, params in captured
-                if stmt.lstrip().upper().startswith("SELECT") and "FROM task_board_items" in stmt
+                if stmt.lstrip().upper().startswith("SELECT")
+                and ("FROM task_board_items" in stmt or "JOIN task_board_items" in stmt)
             ]
             assert matched_stmts, label
             for idx, (statement, params) in enumerate(matched_stmts):

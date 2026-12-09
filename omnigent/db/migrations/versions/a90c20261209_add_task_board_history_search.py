@@ -503,5 +503,6 @@ def downgrade() -> None:
         flush_cockroachdb_schema_change()
         item_cols = {col["name"] for col in sa.inspect(bind).get_columns("task_board_items")}
         if "search_text" in item_cols:
-            op.drop_column("task_board_items", "search_text")
+            with op.batch_alter_table("task_board_items") as batch_op:
+                batch_op.drop_column("search_text")
         flush_cockroachdb_schema_change()
