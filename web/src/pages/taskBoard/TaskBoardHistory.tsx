@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { HistoryIcon, SearchIcon } from "lucide-react";
-import { useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Segmented } from "@/components/ui/segmented";
 import { useProjects } from "@/hooks/useConversations";
 import { boardIdentityColor } from "./BoardIdentityMark";
@@ -53,20 +53,46 @@ function useProjectLabels(sources: TaskSource[] | undefined) {
   }, [projects, sources]);
 }
 
+function scopeFilters(scope?: { project?: string; group?: string }): HistoryFilters {
+  return {
+    ...emptyHistoryFilters,
+    project: scope?.project ?? "",
+    series: scope?.group ?? "",
+  };
+}
+
 export function TaskBoardHistory({
   tasks,
   sources,
   now,
   onSelect,
+  initialScope,
 }: {
   tasks: BoardTask[];
   sources?: TaskSource[];
   now: number;
   onSelect: (task: BoardTask, contextTasks?: BoardTask[]) => void;
+  initialScope?: { project?: string; group?: string };
 }) {
+  const scopeKey = `${initialScope?.project ?? ""}\u0000${initialScope?.group ?? ""}`;
+  const hasScope = Boolean(initialScope?.project || initialScope?.group);
   const [mode, setMode] = useState<HistoryMode>("query");
-  const [request, setRequest] = useState<HistoryRequest | null>(null);
-  const [draft, setDraft] = useState<HistoryFilters>(emptyHistoryFilters);
+  const [request, setRequest] = useState<HistoryRequest | null>(() =>
+    hasScope
+      ? { filters: scopeFilters(initialScope), anchoredAt: Date.now(), sort: "end", dir: "desc" }
+      : null,
+  );
+  const [draft, setDraft] = useState<HistoryFilters>(() => scopeFilters(initialScope));
+  const appliedScopeRef = useRef(scopeKey);
+  useEffect(() => {
+    if (appliedScopeRef.current === scopeKey) return;
+    appliedScopeRef.current = scopeKey;
+    if (!hasScope) return;
+    const filters = scopeFilters(initialScope);
+    setDraft(filters);
+    setRequest({ filters, anchoredAt: Date.now(), sort: "end", dir: "desc" });
+    setMode("query");
+  }, [hasScope, initialScope, scopeKey]);
   const projectLabel = useProjectLabels(sources);
   const openProject = (project: string) => {
     const filters = { ...emptyHistoryFilters, project };

@@ -115,6 +115,134 @@
   padding: 10px 8px;
 }
 
+.tb-tree-follows {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border);
+}
+
+.tb-tree-follows-empty {
+  margin: 0;
+  padding: 2px 8px 4px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--muted-foreground);
+}
+
+.tb-tree-node-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+}
+
+.tb-tree-node-row > .tb-tree-node {
+  flex: 1 1 auto;
+  min-width: 0;
+  width: auto;
+}
+
+.tb-tree-star-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--muted-foreground);
+  cursor: pointer;
+  transition:
+    background-color 0.12s ease,
+    color 0.12s ease;
+}
+
+.tb-tree-star-btn:hover {
+  background: var(--muted);
+  color: var(--foreground);
+}
+
+.tb-tree-star-btn.on {
+  color: var(--tb-line-1, #d97706);
+}
+
+.tb-tree-star-btn.on svg {
+  fill: currentColor;
+}
+
+.tb-tree-star-btn:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+
+.tb-tree-unfollow-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--tb-line-0, var(--primary)) 25%, var(--border));
+  background: color-mix(in srgb, var(--tb-line-0, var(--primary)) 7%, var(--card));
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--foreground);
+}
+
+.tb-tree-unfollow-icon {
+  flex: none;
+  margin-top: 2px;
+  color: var(--tb-line-2, #16a34a);
+}
+
+.tb-tree-unfollow-body {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+}
+
+.tb-tree-unfollow-undo {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: var(--tb-line-0, var(--primary));
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.tb-tree-unfollow-undo:hover {
+  opacity: 0.85;
+}
+
+.tb-tree-unfollow-dismiss {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted-foreground);
+  cursor: pointer;
+}
+
+.tb-tree-unfollow-dismiss:hover {
+  background: var(--muted);
+  color: var(--foreground);
+}
+
 .tb-tree-mobile-toggle {
   display: none;
   align-items: center;

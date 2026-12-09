@@ -294,6 +294,7 @@ NOT_SESSION_SCOPED: frozenset[str] = frozenset(
         "inbox_system_owners",
         "task_board_attention",
         "task_board_attention_events",
+        "task_board_follows",
         "attention_reminders",
         "attention_deliveries",
     }

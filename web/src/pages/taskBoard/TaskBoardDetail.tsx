@@ -13,6 +13,7 @@ import {
   CircleDotIcon,
   ArchiveIcon,
   SquareTerminalIcon,
+  StarIcon,
 } from "lucide-react";
 import { Link } from "@/lib/routing";
 import { boardAttention } from "./boardAttentionData";
@@ -141,6 +142,7 @@ export function TaskBoardDetail({
   sourceCache,
   selectedSessionId,
   inSidePanel = false,
+  followSeries,
 }: {
   task: BoardTask;
   tasks: BoardTask[];
@@ -150,6 +152,11 @@ export function TaskBoardDetail({
   sourceCache?: SourceCache;
   selectedSessionId?: string;
   inSidePanel?: boolean;
+  followSeries?: {
+    followed: boolean;
+    pending?: boolean;
+    onToggle: () => void;
+  };
 }) {
   const cadence = useBoardCadence();
   const client = useQueryClient();
@@ -605,12 +612,25 @@ export function TaskBoardDetail({
     </footer>
   );
   // Continuing in a new session is a standard action on every card.
+  const followButton = followSeries && (
+    <button
+      type="button"
+      className={followSeries.followed ? "tb-dc-follow on" : "tb-dc-follow"}
+      aria-pressed={followSeries.followed}
+      disabled={followSeries.pending}
+      onClick={followSeries.onToggle}
+    >
+      <StarIcon size={14} aria-hidden="true" />
+      {t(followSeries.followed ? "detail.followingSeries" : "detail.followSeries")}
+    </button>
+  );
   const actions = (
     <div className="tb-dc-actions">
       <TaskBoardActions
         actions={taskActions(current["omnigent.ai:actions"])}
         fallbackPrompt={taskTitle(current)}
       />
+      {followButton}
       {sourceLink && (
         <a href={sourceLink} target="_blank" rel="noopener noreferrer">
           {t("source.open")}
@@ -745,6 +765,7 @@ export function TaskBoardDetail({
               actions={taskActions(current["omnigent.ai:actions"])}
               fallbackPrompt={taskTitle(current)}
             />
+            {followButton}
             {sourceLink && (
               <a href={sourceLink} target="_blank" rel="noopener noreferrer">
                 {t("actions.openReport")}

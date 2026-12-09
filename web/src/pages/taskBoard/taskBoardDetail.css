@@ -428,10 +428,34 @@
 }
 .tb-dc-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
+  gap: 8px 12px;
   padding: 8px 20px;
   font-size: 12px;
+}
+.tb-dc-follow {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 3px 10px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--foreground);
+  font-size: 12px;
+  cursor: pointer;
+}
+.tb-dc-follow:hover {
+  background: var(--muted);
+}
+.tb-dc-follow.on {
+  border-color: color-mix(in srgb, var(--tb-line-1, #d97706) 45%, var(--border));
+  color: var(--tb-line-1, #d97706);
+}
+.tb-dc-follow.on svg {
+  fill: currentColor;
 }
 .tb-fold-text {
   display: block;

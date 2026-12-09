@@ -2,6 +2,7 @@ import { Segmented } from "@/components/ui/segmented";
 import { boardAttention, countWaitingRows, nextAttentionDeadlineMs } from "./boardAttentionData";
 import { TaskBoardAttention } from "./TaskBoardAttention";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   CheckIcon,
   CircleAlertIcon,
@@ -16,6 +17,7 @@ import {
 import { attentionHubAvailable, taskBoardNativeAttentionAvailable } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { Button } from "@/components/ui/button";
+import { showToast } from "@/components/ui/toast";
 import { useLocation, useNavigate } from "@/lib/routing";
 import { Spinner } from "@/components/ui/spinner";
 import { taskIdentity, useTaskBoardData, type BoardTask, type TaskSource } from "./taskBoardData";
@@ -46,6 +48,7 @@ import { TaskBoardQuotaPanel } from "./TaskBoardQuota";
 import { TaskBoardHostsPanel } from "./TaskBoardHosts";
 import { TaskBoardDetail } from "./TaskBoardDetail";
 import { TaskBoardRoutes } from "./TaskBoardRoutes";
+import { taskScopeGroupId, taskScopeProjectKey } from "./taskBoardTreeModel";
 import {
   sessionPanelId,
   sessionIdForPanel,
@@ -74,6 +77,12 @@ import {
 } from "./taskBoardOverviewData";
 import { TaskBoardOverview, TaskBoardOverviewWaitDrawer } from "./TaskBoardOverview";
 import { TaskBoardTimelinePage, type TimelineTarget } from "./TaskBoardTimeline";
+import {
+  deleteTaskBoardFollow,
+  makeFollowScopeId,
+  putTaskBoardFollow,
+  useTaskBoardFollows,
+} from "./taskBoardFollowsData";
 
 const EMPTY_ATTENTION_ITEMS: AttentionRowRecord[] = [];
 const EMPTY_SESSIONS: BoardSession[] = [];
@@ -142,6 +151,8 @@ function TaskBoardContent({
 }) {
   const location = useLocation();
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const [followToggling, setFollowToggling] = useState(false);
   const timelineRoute = useMemo(() => parseTimelineHash(location.hash), [location.hash]);
   const timelineReturnRef = useRef<{
     view: ReturnType<typeof useBoardPreferences>[0]["view"];
@@ -217,6 +228,45 @@ function TaskBoardContent({
     !panelSessionId && !linkedFromList && Boolean(sidePanelTaskRef),
   );
   const linkedTask = linkedFromList ?? singleItemQuery.data;
+  const activeCardTask = linkedTask ?? selected;
+  const cardFollowsQuery = useTaskBoardFollows(Boolean(activeCardTask));
+  const cardSeriesScopeId = useMemo(() => {
+    if (!activeCardTask) return null;
+    const projectKey = taskScopeProjectKey(activeCardTask);
+    const groupId = taskScopeGroupId(activeCardTask);
+    return makeFollowScopeId("series", projectKey, groupId);
+  }, [activeCardTask]);
+  const cardSeriesFollowed = useMemo(() => {
+    if (!cardSeriesScopeId) return false;
+    return (cardFollowsQuery.data?.follows ?? []).some(
+      (f) => f.scope_kind === "series" && f.scope_id === cardSeriesScopeId,
+    );
+  }, [cardFollowsQuery.data?.follows, cardSeriesScopeId]);
+  const handleToggleCardSeriesFollow = useCallback(async () => {
+    if (!cardSeriesScopeId || followToggling) return;
+    setFollowToggling(true);
+    try {
+      if (cardSeriesFollowed) {
+        await deleteTaskBoardFollow("series", cardSeriesScopeId);
+        showToast(t("tree.unfollowedToast"));
+      } else {
+        await putTaskBoardFollow({ scope_kind: "series", scope_id: cardSeriesScopeId });
+        showToast(t("tree.followedToast"));
+      }
+      await queryClient.invalidateQueries({ queryKey: ["taskBoard", "follows"] });
+    } catch {
+      showToast(t("tree.followFailedToast"));
+    } finally {
+      setFollowToggling(false);
+    }
+  }, [cardSeriesFollowed, cardSeriesScopeId, followToggling, queryClient]);
+  const cardFollowAction = cardSeriesScopeId
+    ? {
+        followed: cardSeriesFollowed,
+        pending: followToggling,
+        onToggle: () => void handleToggleCardSeriesFollow(),
+      }
+    : undefined;
 
   const silentSessions = useBoardSilentSessions(sessions);
   const silentKey = silentSessions.map((session) => session.id).join("\0");
@@ -434,6 +484,7 @@ function TaskBoardContent({
         )
       }
       onClose={closeDetail}
+      followSeries={cardFollowAction}
     />
   );
 
@@ -686,6 +737,11 @@ function TaskBoardContent({
               key={view}
               view={view}
               hiddenSources={view === "history" ? preferences.hiddenSources : []}
+              historyScope={
+                view === "history" && (boardFilters.filters.project || boardFilters.filters.group)
+                  ? { project: boardFilters.filters.project, group: boardFilters.filters.group }
+                  : undefined
+              }
               sourceCaches={tasksQuery.data?.sourceCaches}
               sources={tasksQuery.data?.sources}
               tasks={tasks}
@@ -799,6 +855,7 @@ function TaskBoardContent({
             sourceCache={tasksQuery.data?.sourceCaches?.[linkedTask["omnigent.ai:source"]]}
             tasks={sidePanelTasks.length ? sidePanelTasks : [linkedTask]}
             sessions={prompts.sessions}
+            followSeries={cardFollowAction}
             onSelect={(task) => {
               // A related task the board has not loaded joins the panel's context to open.
               if (isLookupSummary(task))

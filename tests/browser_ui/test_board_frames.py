@@ -137,6 +137,7 @@ def test_signed_in_boards_and_ancestor_boundaries(browser: Browser, frame_origin
         contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
         contract.json("/v1/me/tasks/sources", {"sources": []})
         contract.json("/v1/me/tasks", {"entries": []})
+        contract.json("/v1/me/tasks/follows", {"follows": [], "notices": []})
         contract.json(
             "/v1/me/tasks/tree",
             {

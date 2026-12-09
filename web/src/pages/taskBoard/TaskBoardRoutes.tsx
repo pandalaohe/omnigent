@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   ActivityIcon,
   ArchiveIcon,
@@ -14,11 +15,13 @@ import {
   HandIcon,
   PackageCheckIcon,
   SearchIcon,
+  StarIcon,
   XIcon,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Segmented } from "@/components/ui/segmented";
 import { Spinner } from "@/components/ui/spinner";
+import { showToast } from "@/components/ui/toast";
 import { boardExitProps } from "@/lib/boardFrame";
 import { taskBoardNativeAttentionAvailable } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -69,6 +72,17 @@ import {
   type TreeProjectNode,
   type TreeSeriesNode,
 } from "./taskBoardTreeData";
+import {
+  deleteTaskBoardFollow,
+  dismissTaskBoardFollowNotice,
+  makeFollowScopeId,
+  putTaskBoardFollow,
+  useTaskBoardFollows,
+  type FollowScopeKind,
+  type TaskBoardFollow,
+  type TaskBoardFollowNotice,
+  type TaskBoardFollowsPayload,
+} from "./taskBoardFollowsData";
 import { formatDate, formatNumber, t } from "./taskBoardText";
 import "./taskBoardRoutes.css";
 
@@ -79,6 +93,7 @@ const EMPTY_SESSIONS: BoardSession[] = [];
 const EMPTY_HIDDEN: string[] = [];
 const EMPTY_SCHEDULES: BoardSchedule[] = [];
 const EMPTY_PROJECTS: TreeProjectNode[] = [];
+const EMPTY_FOLLOWS: TaskBoardFollow[] = [];
 const EMPTY_FILTERS: BoardFilters = {};
 
 const stateIcons: Record<RouteState, typeof ActivityIcon> = {
@@ -118,7 +133,10 @@ function relativeTimeLabel(ms: number | undefined, now: number): string {
   return shortDateTime(ms);
 }
 
-function displayProjectName(project: TreeProjectNode | undefined, fallbackKey: string): string {
+function displayProjectName(
+  project: { name?: string | null } | undefined,
+  fallbackKey: string,
+): string {
   if (project?.name) return project.name;
   if (!fallbackKey) return t("tree.unassignedProject");
   return fallbackKey.startsWith("src:") ? fallbackKey.slice(4) : fallbackKey;
@@ -128,6 +146,54 @@ function displaySeriesName(id: string, name?: string | null): string {
   if (name && name.trim()) return name.trim();
   if (id) return id;
   return t("tree.ungroupedSeries");
+}
+
+function FollowNoticeRow({
+  notice,
+  displayName,
+  undoDisabled,
+  dismissDisabled,
+  onUndo,
+  onDismiss,
+  onMounted,
+}: {
+  notice: TaskBoardFollowNotice;
+  displayName: string;
+  undoDisabled: boolean;
+  dismissDisabled: boolean;
+  onUndo: (notice: TaskBoardFollowNotice) => void;
+  onDismiss: (notice: TaskBoardFollowNotice) => void;
+  onMounted: (notice: TaskBoardFollowNotice) => void;
+}) {
+  useEffect(() => {
+    onMounted(notice);
+  }, [notice, onMounted]);
+
+  return (
+    <div role="status" className="tb-tree-unfollow-notice">
+      <CircleCheckIcon className="size-3.5 tb-tree-unfollow-icon" aria-hidden="true" />
+      <span className="tb-tree-unfollow-body">
+        <span>{t("tree.autoUnfollowed", { name: displayName })}</span>
+        <button
+          type="button"
+          className="tb-tree-unfollow-undo"
+          disabled={undoDisabled}
+          onClick={() => onUndo(notice)}
+        >
+          {t("tree.autoUnfollowUndo")}
+        </button>
+      </span>
+      <button
+        type="button"
+        className="tb-tree-unfollow-dismiss"
+        aria-label={t("tree.dismissNotice")}
+        disabled={dismissDisabled}
+        onClick={() => onDismiss(notice)}
+      >
+        <XIcon className="size-3" aria-hidden="true" />
+      </button>
+    </div>
+  );
 }
 
 function TaskTreeRow({
@@ -522,6 +588,7 @@ export function TaskBoardRoutes({
   onExpandTimeline,
   onOpenHistory,
 }: TaskBoardRoutesProps) {
+  const queryClient = useQueryClient();
   const info = useServerInfo();
   const nativeAttentionOn = taskBoardNativeAttentionAvailable(info);
   const filters = boardControls?.filters ?? EMPTY_FILTERS;
@@ -540,6 +607,12 @@ export function TaskBoardRoutes({
   const [watchingOnly, setWatchingOnly] = useState(false);
   const [mobileTreeOpen, setMobileTreeOpen] = useState(false);
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
+  const [displayedNotices, setDisplayedNotices] = useState<TaskBoardFollowNotice[]>([]);
+  const ackedNoticeKeysRef = useRef<Set<string>>(new Set());
+  const serverAckedKeysRef = useRef<Set<string>>(new Set());
+  const [pendingFollowKey, setPendingFollowKey] = useState<string | null>(null);
+  const [dismissingNoticeId, setDismissingNoticeId] = useState<string | null>(null);
+  const userSelectedScopeRef = useRef(filters.project !== undefined);
   const [localDensity, setLocalDensity] = useState<"compact" | "final">(
     preferences?.routeRows ?? "final",
   );
@@ -553,21 +626,76 @@ export function TaskBoardRoutes({
   // Sync URL filter changes (e.g. clicking a project on Overview) into tree selection.
   useEffect(() => {
     if (filters.project !== undefined && filters.project !== selectedProject) {
+      userSelectedScopeRef.current = true;
       setSelectedProject(filters.project);
       setSelectedGroup(filters.group !== undefined ? filters.group : null);
     }
   }, [filters.project, filters.group, selectedProject]);
 
   const treeQuery = useTaskBoardTree(selectedProject, selectedGroup, true);
+  const followsQuery = useTaskBoardFollows(true);
   const projects = treeQuery.data?.projects ?? EMPTY_PROJECTS;
+  const follows = followsQuery.data?.follows ?? EMPTY_FOLLOWS;
 
-  // Default accordion selection to the first project once tree counters arrive.
+  const canRenderFollows =
+    !(treeQuery.isError && !treeQuery.data) && !(treeQuery.isPending && !treeQuery.data);
+
+  // Stage incoming one-shot notices into displayedNotices once the tree surface can render them;
+  // server acknowledgment runs from FollowNoticeRow's post-commit effect after the row mounts.
   useEffect(() => {
-    if (selectedProject === null && projects.length > 0) {
+    if (!canRenderFollows) return;
+    const incoming = followsQuery.data?.notices;
+    if (!incoming || incoming.length === 0) return;
+    const fresh = incoming.filter(
+      (notice) => !ackedNoticeKeysRef.current.has(`${notice.id}@${notice.time}`),
+    );
+    if (fresh.length === 0) return;
+    setDisplayedNotices((prev) => {
+      const existing = new Set(prev.map((n) => `${n.id}@${n.time}`));
+      return [...fresh.filter((n) => !existing.has(`${n.id}@${n.time}`)), ...prev];
+    });
+  }, [canRenderFollows, followsQuery.data?.notices]);
+
+  const handleAckMountedNotice = useCallback(
+    (notice: TaskBoardFollowNotice) => {
+      const key = `${notice.id}@${notice.time}`;
+      if (ackedNoticeKeysRef.current.has(key)) return;
+      ackedNoticeKeysRef.current.add(key);
+      void dismissTaskBoardFollowNotice(notice.id)
+        .then(() => {
+          serverAckedKeysRef.current.add(key);
+          queryClient.setQueryData<TaskBoardFollowsPayload>(["taskBoard", "follows"], (prev) =>
+            prev
+              ? {
+                  ...prev,
+                  notices: prev.notices.filter(
+                    (n) => !(n.id === notice.id && n.time === notice.time),
+                  ),
+                }
+              : prev,
+          );
+        })
+        .catch(() => {
+          ackedNoticeKeysRef.current.delete(key);
+        });
+    },
+    [queryClient],
+  );
+
+  // Default accordion selection to the first followed scope, falling back to the first project.
+  useEffect(() => {
+    if (selectedProject !== null || userSelectedScopeRef.current) return;
+    if (follows.length > 0) {
+      const first = follows[0];
+      setSelectedProject(first.project_key);
+      setSelectedGroup(first.scope_kind === "series" ? (first.group_id ?? "") : null);
+      return;
+    }
+    if (!followsQuery.isPending && projects.length > 0) {
       setSelectedProject(projects[0].key);
       setSelectedGroup(null);
     }
-  }, [selectedProject, projects]);
+  }, [selectedProject, follows, followsQuery.isPending, projects]);
 
   const activeProject = selectedProject ?? projects[0]?.key ?? null;
   const activeProjectNode = useMemo(
@@ -768,6 +896,7 @@ export function TaskBoardRoutes({
 
   const selectProject = useCallback(
     (projectKey: string) => {
+      userSelectedScopeRef.current = true;
       setSelectedProject(projectKey);
       setSelectedGroup(null);
       setMobileTreeOpen(false);
@@ -783,6 +912,7 @@ export function TaskBoardRoutes({
 
   const selectSeries = useCallback(
     (projectKey: string, groupId: string) => {
+      userSelectedScopeRef.current = true;
       setSelectedProject(projectKey);
       setSelectedGroup(groupId);
       setMobileTreeOpen(false);
@@ -794,6 +924,97 @@ export function TaskBoardRoutes({
       });
     },
     [filters, onFilterChange],
+  );
+
+  const followedKeys = useMemo(
+    () => new Set(follows.map((follow) => `${follow.scope_kind}:${follow.scope_id}`)),
+    [follows],
+  );
+
+  const handleToggleFollow = useCallback(
+    async (scopeKind: FollowScopeKind, scopeId: string) => {
+      const key = `${scopeKind}:${scopeId}`;
+      if (pendingFollowKey === key) return;
+      setPendingFollowKey(key);
+      try {
+        if (followedKeys.has(key)) {
+          await deleteTaskBoardFollow(scopeKind, scopeId);
+          showToast(t("tree.unfollowedToast"));
+        } else {
+          await putTaskBoardFollow({ scope_kind: scopeKind, scope_id: scopeId });
+          setDisplayedNotices((prev) =>
+            prev.filter((n) => !(n.scope_kind === scopeKind && n.scope_id === scopeId)),
+          );
+          showToast(t("tree.followedToast"));
+        }
+        await queryClient.invalidateQueries({ queryKey: ["taskBoard", "follows"] });
+      } catch {
+        showToast(t("tree.followFailedToast"));
+      } finally {
+        setPendingFollowKey(null);
+      }
+    },
+    [followedKeys, pendingFollowKey, queryClient],
+  );
+
+  const handleUndoNotice = useCallback(
+    async (notice: TaskBoardFollowNotice) => {
+      const key = `${notice.scope_kind}:${notice.scope_id}`;
+      if (pendingFollowKey === key) return;
+      setPendingFollowKey(key);
+      try {
+        await putTaskBoardFollow({
+          scope_kind: notice.scope_kind,
+          scope_id: notice.scope_id,
+          keep_until_new: true,
+        });
+        setDisplayedNotices((prev) => prev.filter((n) => n.id !== notice.id));
+        showToast(t("tree.followRestoredToast"));
+        await queryClient.invalidateQueries({ queryKey: ["taskBoard", "follows"] });
+      } catch {
+        showToast(t("tree.followFailedToast"));
+      } finally {
+        setPendingFollowKey(null);
+      }
+    },
+    [pendingFollowKey, queryClient],
+  );
+
+  const handleDismissNotice = useCallback(
+    async (notice: TaskBoardFollowNotice) => {
+      const key = `${notice.id}@${notice.time}`;
+      if (serverAckedKeysRef.current.has(key)) {
+        setDisplayedNotices((prev) =>
+          prev.filter((n) => !(n.id === notice.id && n.time === notice.time)),
+        );
+        return;
+      }
+      if (dismissingNoticeId === notice.id) return;
+      setDismissingNoticeId(notice.id);
+      try {
+        await dismissTaskBoardFollowNotice(notice.id);
+        serverAckedKeysRef.current.add(key);
+        ackedNoticeKeysRef.current.add(key);
+        queryClient.setQueryData<TaskBoardFollowsPayload>(["taskBoard", "follows"], (prev) =>
+          prev
+            ? {
+                ...prev,
+                notices: prev.notices.filter(
+                  (n) => !(n.id === notice.id && n.time === notice.time),
+                ),
+              }
+            : prev,
+        );
+        setDisplayedNotices((prev) =>
+          prev.filter((n) => !(n.id === notice.id && n.time === notice.time)),
+        );
+      } catch {
+        showToast(t("tree.followFailedToast"));
+      } finally {
+        setDismissingNoticeId(null);
+      }
+    },
+    [dismissingNoticeId, queryClient],
   );
 
   const toggleExpand = useCallback((id: string) => {
@@ -879,42 +1100,68 @@ export function TaskBoardRoutes({
     filters.host || filters.agent || filters.parent || watchingOnly,
   );
 
+  const renderStarButton = (scopeKind: FollowScopeKind, scopeId: string, name: string) => {
+    const key = `${scopeKind}:${scopeId}`;
+    const followed = followedKeys.has(key);
+    const title = followed ? t("tree.unfollowAction", { name }) : t("tree.followAction", { name });
+    return (
+      <button
+        type="button"
+        className={`tb-tree-star-btn ${followed ? "on" : ""}`}
+        data-follow-scope={key}
+        aria-pressed={followed}
+        aria-label={followed ? t("tree.unfollowLabel") : t("tree.followLabel")}
+        title={title}
+        disabled={pendingFollowKey === key}
+        onClick={(event) => {
+          event.stopPropagation();
+          void handleToggleFollow(scopeKind, scopeId);
+        }}
+      >
+        <StarIcon className="size-3.5" aria-hidden="true" />
+      </button>
+    );
+  };
+
   const renderSeriesTreeButton = (proj: TreeProjectNode, ser: TreeSeriesNode) => {
     const isCurrent = activeProject === proj.key && activeGroup === ser.id;
     const fullName = displaySeriesName(ser.id, ser.name);
     const label = clipDisplayColumns(fullName, 20);
+    const seriesScopeId = makeFollowScopeId("series", proj.key, ser.id);
     return (
-      <button
-        key={ser.id}
-        type="button"
-        className={`tb-tree-node tb-tree-ser-node ${isCurrent ? "current" : ""}`}
-        aria-current={isCurrent ? "page" : undefined}
-        title={fullName}
-        onClick={() => selectSeries(proj.key, ser.id)}
-      >
-        <span className="tb-tree-node-name">{label}</span>
-        <span className="tb-tree-node-counts">
-          {(ser.wait ?? 0) > 0 && (
-            <span className="tb-tree-cnt tone-wait">
-              <HandIcon className="size-3" aria-hidden="true" />
-              {formatNumber(ser.wait!)}
-            </span>
-          )}
-          {(ser.run ?? 0) > 0 && (
-            <span className="tb-tree-cnt tone-run">
-              <ActivityIcon className="size-3" aria-hidden="true" />
-              {formatNumber(ser.run!)}
-            </span>
-          )}
-          {proj.nowComputed && ser.now !== null && ser.activeOpen !== null ? (
-            <span className="tb-tree-cnt-muted" title={t("tree.seriesCountTitle")}>
-              {t("tree.seriesCountRatio", { now: ser.now, open: ser.activeOpen })}
-            </span>
-          ) : (
-            <span className="tb-tree-cnt-muted">{formatNumber(ser.open)}</span>
-          )}
-        </span>
-      </button>
+      <div key={ser.id} className="tb-tree-node-row">
+        <button
+          type="button"
+          className={`tb-tree-node tb-tree-ser-node ${isCurrent ? "current" : ""}`}
+          aria-current={isCurrent ? "page" : undefined}
+          title={fullName}
+          onClick={() => selectSeries(proj.key, ser.id)}
+        >
+          <span className="tb-tree-node-name">{label}</span>
+          <span className="tb-tree-node-counts">
+            {(ser.wait ?? 0) > 0 && (
+              <span className="tb-tree-cnt tone-wait">
+                <HandIcon className="size-3" aria-hidden="true" />
+                {formatNumber(ser.wait!)}
+              </span>
+            )}
+            {(ser.run ?? 0) > 0 && (
+              <span className="tb-tree-cnt tone-run">
+                <ActivityIcon className="size-3" aria-hidden="true" />
+                {formatNumber(ser.run!)}
+              </span>
+            )}
+            {proj.nowComputed && ser.now !== null && ser.activeOpen !== null ? (
+              <span className="tb-tree-cnt-muted" title={t("tree.seriesCountTitle")}>
+                {t("tree.seriesCountRatio", { now: ser.now, open: ser.activeOpen })}
+              </span>
+            ) : (
+              <span className="tb-tree-cnt-muted">{formatNumber(ser.open)}</span>
+            )}
+          </span>
+        </button>
+        {renderStarButton("series", seriesScopeId, fullName)}
+      </div>
     );
   };
 
@@ -1254,7 +1501,7 @@ export function TaskBoardRoutes({
         </div>
       ) : treeQuery.isPending && !treeQuery.data ? (
         <Spinner aria-label={t("board.loading")} className="mx-auto my-12 size-5" />
-      ) : projects.length === 0 ? (
+      ) : projects.length === 0 && follows.length === 0 && displayedNotices.length === 0 ? (
         <section className="tb-empty">
           <h2>{t("board.empty")}</h2>
           <p>{t("sources.empty")}</p>
@@ -1268,7 +1515,112 @@ export function TaskBoardRoutes({
             className={`tb-tree-nav ${mobileTreeOpen ? "mopen" : ""}`}
             aria-label={t("tree.navLabel")}
           >
-            <div className="tb-tree-follows-slot" data-tree-follows-slot="true" />
+            <div className="tb-tree-follows-slot" data-tree-follows-slot="true">
+              <section className="tb-tree-follows" aria-label={t("tree.followsHeading")}>
+                <div className="tb-tree-sec-head">
+                  <StarIcon className="size-3.5" aria-hidden="true" />
+                  <span>{t("tree.followsHeading")}</span>
+                </div>
+                {follows.length > 0 ? (
+                  follows.map((follow) => {
+                    const projNode = projects.find((p) => p.key === follow.project_key);
+                    const serNode =
+                      follow.scope_kind === "series"
+                        ? projNode?.series.find((s) => s.id === (follow.group_id ?? ""))
+                        : undefined;
+                    const fullName =
+                      follow.scope_kind === "project"
+                        ? displayProjectName(
+                            projNode ?? (follow.label ? { name: follow.label } : undefined),
+                            follow.project_key,
+                          )
+                        : displaySeriesName(follow.group_id ?? "", serNode?.name ?? follow.label);
+                    const label =
+                      follow.scope_kind === "series" ? clipDisplayColumns(fullName, 20) : fullName;
+                    const isCurrent =
+                      !parentFilterId &&
+                      activeProject === follow.project_key &&
+                      (follow.scope_kind === "project"
+                        ? activeGroup === null
+                        : activeGroup === (follow.group_id ?? ""));
+                    const waitCount =
+                      follow.scope_kind === "project"
+                        ? (projNode?.wait ?? 0)
+                        : (serNode?.wait ?? 0);
+                    const mainCount =
+                      follow.scope_kind === "project"
+                        ? projNode?.nowComputed && projNode.now !== null
+                          ? projNode.now
+                          : (projNode?.open ?? 0)
+                        : projNode?.nowComputed &&
+                            serNode?.now !== null &&
+                            serNode?.now !== undefined
+                          ? serNode.now
+                          : (serNode?.open ?? 0);
+                    return (
+                      <div
+                        key={`${follow.scope_kind}:${follow.scope_id}`}
+                        className="tb-tree-node-row"
+                      >
+                        <button
+                          type="button"
+                          className={`tb-tree-node tb-tree-follow-node ${isCurrent ? "current" : ""}`}
+                          aria-current={isCurrent ? "page" : undefined}
+                          title={
+                            follow.keep_until_new
+                              ? `${fullName} · ${t("tree.followKeptHint")}`
+                              : fullName
+                          }
+                          style={
+                            { "--pc": projectColor(follow.project_key) } as React.CSSProperties
+                          }
+                          onClick={() =>
+                            follow.scope_kind === "project"
+                              ? selectProject(follow.project_key)
+                              : selectSeries(follow.project_key, follow.group_id ?? "")
+                          }
+                        >
+                          <span className="tb-tree-proj-dot" aria-hidden="true" />
+                          <span className="tb-tree-node-name">{label}</span>
+                          <span className="tb-tree-node-counts">
+                            {waitCount > 0 && (
+                              <span className="tb-tree-cnt tone-wait">
+                                <HandIcon className="size-3" aria-hidden="true" />
+                                {formatNumber(waitCount)}
+                              </span>
+                            )}
+                            <span className="tb-tree-cnt-muted">{formatNumber(mainCount)}</span>
+                          </span>
+                        </button>
+                        {renderStarButton(follow.scope_kind, follow.scope_id, fullName)}
+                      </div>
+                    );
+                  })
+                ) : (
+                  <p className="tb-tree-follows-empty">{t("tree.followsEmpty")}</p>
+                )}
+                {displayedNotices.map((notice) => {
+                  const rawName =
+                    notice.scope_kind === "project"
+                      ? notice.label || displayProjectName(undefined, notice.project_key)
+                      : displaySeriesName(notice.group_id ?? "", notice.label);
+                  const displayName =
+                    notice.scope_kind === "series" ? clipDisplayColumns(rawName, 20) : rawName;
+                  return (
+                    <FollowNoticeRow
+                      key={`${notice.id}@${notice.time}`}
+                      notice={notice}
+                      displayName={displayName}
+                      undoDisabled={pendingFollowKey === `${notice.scope_kind}:${notice.scope_id}`}
+                      dismissDisabled={dismissingNoticeId === notice.id}
+                      onUndo={(n) => void handleUndoNotice(n)}
+                      onDismiss={(n) => void handleDismissNotice(n)}
+                      onMounted={handleAckMountedNotice}
+                    />
+                  );
+                })}
+              </section>
+            </div>
             <button
               type="button"
               className="tb-tree-mobile-toggle"
@@ -1292,6 +1644,8 @@ export function TaskBoardRoutes({
                 <span className="tb-tree-sec-hint">{t("tree.projectsHint")}</span>
               </div>
 
+              {projects.length === 0 && <p className="tb-tree-empty">{t("tree.empty")}</p>}
+
               {projects.map((proj) => {
                 const isOpen = activeProject === proj.key;
                 const isProjSelected = isOpen && activeGroup === null && !parentFilterId;
@@ -1302,42 +1656,45 @@ export function TaskBoardRoutes({
 
                 return (
                   <div key={proj.key} className={`tb-tree-proj ${isOpen ? "open" : ""}`}>
-                    <button
-                      type="button"
-                      className={`tb-tree-node tb-tree-proj-node ${isProjSelected ? "current" : ""}`}
-                      aria-expanded={isOpen}
-                      aria-current={isProjSelected ? "page" : undefined}
-                      style={{ "--pc": projectColor(proj.key) } as React.CSSProperties}
-                      onClick={() => selectProject(proj.key)}
-                    >
-                      <ChevronRightIcon
-                        className={`size-3.5 tb-tree-chev ${isOpen ? "rot" : ""}`}
-                        aria-hidden="true"
-                      />
-                      <span className="tb-tree-proj-dot" aria-hidden="true" />
-                      <span className="tb-tree-node-name" title={name}>
-                        {name}
-                      </span>
-                      <span className="tb-tree-node-counts">
-                        {(proj.wait ?? 0) > 0 && (
-                          <span className="tb-tree-cnt tone-wait">
-                            <HandIcon className="size-3" aria-hidden="true" />
-                            {formatNumber(proj.wait!)}
-                          </span>
-                        )}
-                        {(proj.run ?? 0) > 0 && (
-                          <span className="tb-tree-cnt tone-run">
-                            <ActivityIcon className="size-3" aria-hidden="true" />
-                            {formatNumber(proj.run!)}
-                          </span>
-                        )}
-                        <span className="tb-tree-cnt-muted">
-                          {formatNumber(
-                            proj.nowComputed && proj.now !== null ? proj.now : proj.open,
-                          )}
+                    <div className="tb-tree-node-row">
+                      <button
+                        type="button"
+                        className={`tb-tree-node tb-tree-proj-node ${isProjSelected ? "current" : ""}`}
+                        aria-expanded={isOpen}
+                        aria-current={isProjSelected ? "page" : undefined}
+                        style={{ "--pc": projectColor(proj.key) } as React.CSSProperties}
+                        onClick={() => selectProject(proj.key)}
+                      >
+                        <ChevronRightIcon
+                          className={`size-3.5 tb-tree-chev ${isOpen ? "rot" : ""}`}
+                          aria-hidden="true"
+                        />
+                        <span className="tb-tree-proj-dot" aria-hidden="true" />
+                        <span className="tb-tree-node-name" title={name}>
+                          {name}
                         </span>
-                      </span>
-                    </button>
+                        <span className="tb-tree-node-counts">
+                          {(proj.wait ?? 0) > 0 && (
+                            <span className="tb-tree-cnt tone-wait">
+                              <HandIcon className="size-3" aria-hidden="true" />
+                              {formatNumber(proj.wait!)}
+                            </span>
+                          )}
+                          {(proj.run ?? 0) > 0 && (
+                            <span className="tb-tree-cnt tone-run">
+                              <ActivityIcon className="size-3" aria-hidden="true" />
+                              {formatNumber(proj.run!)}
+                            </span>
+                          )}
+                          <span className="tb-tree-cnt-muted">
+                            {formatNumber(
+                              proj.nowComputed && proj.now !== null ? proj.now : proj.open,
+                            )}
+                          </span>
+                        </span>
+                      </button>
+                      {renderStarButton("project", makeFollowScopeId("project", proj.key), name)}
+                    </div>
 
                     {isOpen && partitioned && (
                       <div className="tb-tree-series-list">
@@ -1362,21 +1719,24 @@ export function TaskBoardRoutes({
                             {partitioned.shelvedOnly.map((ser) => {
                               const fullName = displaySeriesName(ser.id, ser.name);
                               const isCurrent = activeGroup === ser.id;
+                              const seriesScopeId = makeFollowScopeId("series", proj.key, ser.id);
                               return (
-                                <button
-                                  key={ser.id}
-                                  type="button"
-                                  className={`tb-tree-node tb-tree-ser-node ${isCurrent ? "current" : ""}`}
-                                  title={fullName}
-                                  onClick={() => selectSeries(proj.key, ser.id)}
-                                >
-                                  <span className="tb-tree-node-name">
-                                    {clipDisplayColumns(fullName, 20)}
-                                  </span>
-                                  <span className="tb-tree-cnt-muted">
-                                    {t("tree.shelvedCount", { count: ser.shelved ?? ser.open })}
-                                  </span>
-                                </button>
+                                <div key={ser.id} className="tb-tree-node-row">
+                                  <button
+                                    type="button"
+                                    className={`tb-tree-node tb-tree-ser-node ${isCurrent ? "current" : ""}`}
+                                    title={fullName}
+                                    onClick={() => selectSeries(proj.key, ser.id)}
+                                  >
+                                    <span className="tb-tree-node-name">
+                                      {clipDisplayColumns(fullName, 20)}
+                                    </span>
+                                    <span className="tb-tree-cnt-muted">
+                                      {t("tree.shelvedCount", { count: ser.shelved ?? ser.open })}
+                                    </span>
+                                  </button>
+                                  {renderStarButton("series", seriesScopeId, fullName)}
+                                </div>
                               );
                             })}
                           </TaskBoardFold>

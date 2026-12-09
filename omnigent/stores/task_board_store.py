@@ -43,6 +43,7 @@ from omnigent.db.utils import (
     run_write_transaction,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.task_board.follows import reconcile_follows_after_write
 from omnigent.server.task_board.models import (
     MAX_WORKED_BY_SPANS,
     NATIVE_SOURCE,
@@ -324,6 +325,10 @@ def _card_summary(row: Any, archived: dict[str, int | None]) -> dict[str, Any]:
         item["keywords"] = {"shelved": True}
     if row.project_key:
         item["omnigent.ai:project"] = row.project_key
+    raw_group = body.get("omnigent.ai:group")
+    body_group_id = raw_group.get("id", "") if isinstance(raw_group, dict) else ""
+    if row.group_id != body_group_id:
+        item["omnigent.ai:groupId"] = row.group_id
     spans = []
     for span in body.get("omnigent.ai:workedBy", []):
         end = span.get("to")
@@ -445,6 +450,206 @@ def _record_counter_delta(
         elif after.closed_hour is not None:
             c_bucket = hour_deltas.setdefault((after.project_key, after.closed_hour), [0, 0])
             c_bucket[0] += 1
+
+
+def _open_scope(row: SqlTaskBoardItem | None) -> tuple[str, str] | None:
+    if row is None or row.gone_at is not None or row.progress not in OPEN_PROGRESS:
+        return None
+    return (row.project_key, row.group_id)
+
+
+def _group_label(body: dict[str, Any] | None) -> str | None:
+    if not isinstance(body, dict):
+        return None
+    group = body.get("omnigent.ai:group")
+    if isinstance(group, dict):
+        raw = group.get("name")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return None
+
+
+def _record_follow_scope_change(
+    opened_scopes: set[tuple[str, str]],
+    closed_scopes: set[tuple[str, str]],
+    group_labels: dict[tuple[str, str], str],
+    before_scope: tuple[str, str] | None,
+    after_scope: tuple[str, str] | None,
+    label: str | None = None,
+) -> None:
+    if before_scope == after_scope:
+        return
+    if before_scope is not None:
+        closed_scopes.add(before_scope)
+        if label and before_scope not in group_labels:
+            group_labels[before_scope] = label
+    if after_scope is not None:
+        opened_scopes.add(after_scope)
+
+
+_StagedItemTransitions = dict[str, tuple[tuple[str, str] | None, tuple[str, str] | None]]
+
+
+def _record_staged_follow_item(
+    staged_items: _StagedItemTransitions,
+    staged_labels: dict[tuple[str, str], str],
+    uid: str,
+    before_open: tuple[str, str] | None,
+    after_open: tuple[str, str] | None,
+    label: str | None = None,
+) -> None:
+    if before_open == after_open:
+        return
+    if uid in staged_items:
+        first_before, _ = staged_items[uid]
+        staged_items[uid] = (first_before, after_open)
+    else:
+        staged_items[uid] = (before_open, after_open)
+    if label:
+        if before_open is not None:
+            staged_labels[before_open] = label
+        if after_open is not None:
+            staged_labels[after_open] = label
+
+
+def _pair_from_json(raw: Any) -> tuple[str, str] | None:
+    if isinstance(raw, list) and len(raw) == 2:
+        return (str(raw[0]), str(raw[1]))
+    return None
+
+
+def _merge_snapshot_follow_pending(
+    source: SqlTaskBoardSource,
+    staged_items: _StagedItemTransitions,
+    staged_labels: dict[tuple[str, str], str],
+) -> None:
+    if not staged_items:
+        return
+    state = dict(source.snapshot_state or {})
+    existing = state.get("_follow_pending")
+    items: _StagedItemTransitions = {}
+    pending_labels: dict[str, str] = {}
+    reassigned = False
+    if isinstance(existing, dict):
+        reassigned = bool(existing.get("reassigned"))
+        raw_items = existing.get("items")
+        if isinstance(raw_items, dict):
+            for uid, pair in raw_items.items():
+                if isinstance(pair, dict):
+                    items[str(uid)] = (
+                        _pair_from_json(pair.get("before")),
+                        _pair_from_json(pair.get("after")),
+                    )
+        raw_labels = existing.get("labels")
+        if isinstance(raw_labels, dict):
+            pending_labels = {str(k): str(v) for k, v in raw_labels.items()}
+    for uid, (before, after) in staged_items.items():
+        if uid in items:
+            first_before, _ = items[uid]
+            net_before = first_before
+        else:
+            net_before = before
+        if net_before == after:
+            items.pop(uid, None)
+        else:
+            items[uid] = (net_before, after)
+    for (pk, gid), label in staged_labels.items():
+        pending_labels[f"{pk}|{gid}"] = label
+    if items or reassigned:
+        state["_follow_pending"] = {
+            "items": {
+                uid: {
+                    "before": [b[0], b[1]] if b is not None else None,
+                    "after": [a[0], a[1]] if a is not None else None,
+                }
+                for uid, (b, a) in sorted(items.items())
+            },
+            "labels": pending_labels,
+            "reassigned": reassigned,
+        }
+    else:
+        state.pop("_follow_pending", None)
+    source.snapshot_state = state
+
+
+def _reassign_snapshot_follow_pending(
+    source: SqlTaskBoardSource, old_key: str, new_key: str
+) -> None:
+    """Rewrite staged follow tracking after a source changes projects mid-snapshot."""
+    state = source.snapshot_state
+    if not isinstance(state, dict) or state.get("phase") != "staging":
+        return
+    updated = dict(state)
+    raw = state.get("_follow_pending")
+    remapped_items: dict[str, dict[str, list[str] | None]] = {}
+    remapped_labels: dict[str, str] = {}
+    if isinstance(raw, dict):
+        raw_items = raw.get("items")
+        if isinstance(raw_items, dict):
+            for uid, pair in raw_items.items():
+                if not isinstance(pair, dict):
+                    continue
+                before = _pair_from_json(pair.get("before"))
+                after = _pair_from_json(pair.get("after"))
+                # Drop old-project pre-staging state so reassignment never fires a false close.
+                if before is not None and before[0] == old_key:
+                    before = None
+                if after is not None and after[0] == old_key:
+                    after = (new_key, after[1])
+                if before != after:
+                    remapped_items[str(uid)] = {
+                        "before": [before[0], before[1]] if before is not None else None,
+                        "after": [after[0], after[1]] if after is not None else None,
+                    }
+        raw_labels = raw.get("labels")
+        if isinstance(raw_labels, dict):
+            for key, value in raw_labels.items():
+                pk, sep, gid = str(key).partition("|")
+                if sep and isinstance(value, str) and value:
+                    target_pk = new_key if pk == old_key else pk
+                    remapped_labels[f"{target_pk}|{gid}"] = value
+    updated["_follow_pending"] = {
+        "items": remapped_items,
+        "labels": remapped_labels,
+        "reassigned": True,
+    }
+    source.snapshot_state = updated
+
+
+def _pop_snapshot_follow_pending(
+    source: SqlTaskBoardSource,
+) -> tuple[set[tuple[str, str]], set[tuple[str, str]], dict[tuple[str, str], str], bool]:
+    state = source.snapshot_state
+    if not isinstance(state, dict) or "_follow_pending" not in state:
+        return set(), set(), {}, False
+    updated = dict(state)
+    raw = updated.pop("_follow_pending", None)
+    source.snapshot_state = updated or None
+    if not isinstance(raw, dict):
+        return set(), set(), {}, False
+    opened: set[tuple[str, str]] = set()
+    closed: set[tuple[str, str]] = set()
+    raw_items = raw.get("items")
+    if isinstance(raw_items, dict):
+        for pair in raw_items.values():
+            if not isinstance(pair, dict):
+                continue
+            before = _pair_from_json(pair.get("before"))
+            after = _pair_from_json(pair.get("after"))
+            if before == after:
+                continue
+            if before is not None:
+                closed.add(before)
+            if after is not None:
+                opened.add(after)
+    labels: dict[tuple[str, str], str] = {}
+    raw_labels = raw.get("labels")
+    if isinstance(raw_labels, dict):
+        for key, value in raw_labels.items():
+            pk, sep, gid = str(key).partition("|")
+            if sep and isinstance(value, str) and value:
+                labels[(pk, gid)] = value
+    return opened, closed, labels, bool(raw.get("reassigned"))
 
 
 def _apply_counter_deltas(
@@ -821,6 +1026,22 @@ class TaskBoardStore:
             last_uid = batch[-1].uid
         if visible:
             _apply_counter_deltas(session, owner, scope_deltas, hour_deltas)
+            opened_new = {
+                (pk, gid)
+                for (pk, gid), delta in scope_deltas.items()
+                if pk == new_key and delta > 0
+            }
+            if opened_new:
+                reconcile_follows_after_write(
+                    session,
+                    owner,
+                    opened_scopes=opened_new,
+                    closed_scopes=(),
+                    now=datetime.now(UTC).timestamp(),
+                    actor=f"source:{source.source_id}",
+                )
+        else:
+            _reassign_snapshot_follow_pending(source, old_key, new_key)
 
     def _adjust_source_visibility_counters(
         self,
@@ -829,7 +1050,7 @@ class TaskBoardStore:
         source_id: str,
         *,
         add: bool,
-    ) -> None:
+    ) -> dict[tuple[str, str], int]:
         scope_deltas: dict[tuple[str, str], int] = {}
         hour_deltas: dict[tuple[str, int], list[int]] = {}
         last_uid: str | None = None
@@ -857,6 +1078,7 @@ class TaskBoardStore:
                     _record_counter_delta(scope_deltas, hour_deltas, state, None)
             last_uid = batch[-1].uid
         _apply_counter_deltas(session, owner, scope_deltas, hour_deltas)
+        return scope_deltas
 
     def _record_source_work_labels(self, session: Session, owner: str, source_id: str) -> None:
         """Populate the owner's visible option catalog when a shadow/staging source publishes."""
@@ -927,19 +1149,44 @@ class TaskBoardStore:
                             session, owner, source, resolved_project
                         )
             was_visible = is_counter_visible(source)
+            was_shadow = bool((source.snapshot_state or {}).get("shadow"))
             timestamp = now.timestamp() if now is not None else datetime.now(UTC).timestamp()
+            staged_items: _StagedItemTransitions = {}
+            staged_labels: dict[tuple[str, str], str] = {}
 
             def remove_items(rows: list[SqlTaskBoardItem], as_of: float) -> None:
                 scope_deltas: dict[tuple[str, str], int] = {}
                 hour_deltas: dict[tuple[str, int], list[int]] = {}
+                removed_closed: set[tuple[str, str]] = set()
+                removed_labels: dict[tuple[str, str], str] = {}
                 for row in rows:
                     before = _counter_state(row, visible=was_visible)
+                    before_open = _open_scope(row)
+                    label = _group_label(row.body)
                     row.gone_at = row.changed_at = as_of
                     row.planned_key = None
                     after = _counter_state(row, visible=was_visible)
                     _record_counter_delta(scope_deltas, hour_deltas, before, after)
+                    if was_visible:
+                        _record_follow_scope_change(
+                            set(), removed_closed, removed_labels, before_open, None, label
+                        )
+                    else:
+                        _record_staged_follow_item(
+                            staged_items, staged_labels, row.uid, before_open, None, label
+                        )
                 if was_visible:
                     _apply_counter_deltas(session, owner, scope_deltas, hour_deltas)
+                    reconcile_follows_after_write(
+                        session,
+                        owner,
+                        opened_scopes=(),
+                        closed_scopes=removed_closed,
+                        now=as_of,
+                        actor=f"source:{source_id}",
+                        group_labels=removed_labels,
+                        source_label=source.name,
+                    )
 
             pending_work_labels: set[tuple[str, str]] = set()
             outcome = apply_snapshot(
@@ -954,17 +1201,41 @@ class TaskBoardStore:
                     delta,
                     timestamp,
                     visible=was_visible,
+                    staged_follow=(staged_items, staged_labels),
                     work_labels_out=pending_work_labels,
                 ),
                 remove_items=remove_items,
                 timestamp=timestamp,
             )
             now_visible = is_counter_visible(source)
+            now_shadow = bool((source.snapshot_state or {}).get("shadow"))
+            if not now_visible and (source.snapshot_state or {}).get("phase") == "staging":
+                _merge_snapshot_follow_pending(source, staged_items, staged_labels)
             if was_visible != now_visible:
                 session.flush()
-                self._adjust_source_visibility_counters(session, owner, source_id, add=now_visible)
+                vis_deltas = self._adjust_source_visibility_counters(
+                    session, owner, source_id, add=now_visible
+                )
                 if now_visible:
                     self._record_source_work_labels(session, owner, source_id)
+                    pending_open, pending_close, pending_labels, pending_reassigned = (
+                        _pop_snapshot_follow_pending(source)
+                    )
+                    if pending_reassigned or (was_shadow and not now_shadow):
+                        for scope, delta in vis_deltas.items():
+                            if delta > 0:
+                                pending_open.add(scope)
+                    if pending_open or pending_close:
+                        reconcile_follows_after_write(
+                            session,
+                            owner,
+                            opened_scopes=pending_open,
+                            closed_scopes=pending_close,
+                            now=timestamp,
+                            actor=f"source:{source_id}",
+                            group_labels=pending_labels,
+                            source_label=source.name,
+                        )
             elif now_visible and pending_work_labels:
                 _record_work_labels(session, owner, pending_work_labels)
             return outcome
@@ -981,6 +1252,7 @@ class TaskBoardStore:
         timestamp: float,
         *,
         visible: bool = True,
+        staged_follow: tuple[_StagedItemTransitions, dict[tuple[str, str], str]] | None = None,
         work_labels_out: set[tuple[str, str]] | None = None,
     ) -> WriteOutcome:
         if report.group is not None:
@@ -1030,6 +1302,9 @@ class TaskBoardStore:
         session_updates: dict[str, tuple[dict[str, tuple[float, float]], bool]] = {}
         scope_deltas: dict[tuple[str, str], int] = {}
         hour_deltas: dict[tuple[str, int], list[int]] = {}
+        opened_scopes: set[tuple[str, str]] = set()
+        closed_scopes: set[tuple[str, str]] = set()
+        group_labels: dict[tuple[str, str], str] = {}
         work_labels: set[tuple[str, str]] = set()
         item_label_updates: dict[str, tuple[set[tuple[str, str]], bool]] = {}
         outcome = WriteOutcome()
@@ -1039,6 +1314,8 @@ class TaskBoardStore:
             updated, sequence = utc_timestamp(task["updated"]), task.get("sequence", 0)
             item = items.get(uid)
             before_state = _counter_state(item, visible=visible)
+            before_open = _open_scope(item)
+            before_label = _group_label(item.body) if item is not None else None
             incoming_version = (utc_sort_key(task["updated"]), sequence)
             stored_version = (
                 (utc_sort_key(item.body["updated"]), item.sequence) if item else ("", -1)
@@ -1101,6 +1378,21 @@ class TaskBoardStore:
             )
             after_state = _counter_state(item, visible=visible)
             _record_counter_delta(scope_deltas, hour_deltas, before_state, after_state)
+            after_open = _open_scope(item)
+            item_label = _group_label(item.body) or before_label
+            if visible:
+                _record_follow_scope_change(
+                    opened_scopes,
+                    closed_scopes,
+                    group_labels,
+                    before_open,
+                    after_open,
+                    item_label,
+                )
+            elif staged_follow is not None:
+                _record_staged_follow_item(
+                    staged_follow[0], staged_follow[1], uid, before_open, after_open, item_label
+                )
             for entry in task.get("omnigent.ai:history", []):
                 identity = (uid, entry["id"])
                 if identity in history_ids:
@@ -1145,16 +1437,46 @@ class TaskBoardStore:
                         and (complete == "all" or item.progress in OPEN_PROGRESS)
                     ):
                         before_state = _counter_state(item, visible=visible)
+                        before_gone_open = _open_scope(item)
+                        gone_label = _group_label(item.body)
                         item.gone_at = item.changed_at = timestamp
                         item.planned_key = None
                         after_state = _counter_state(item, visible=visible)
                         _record_counter_delta(scope_deltas, hour_deltas, before_state, after_state)
+                        if visible:
+                            _record_follow_scope_change(
+                                opened_scopes,
+                                closed_scopes,
+                                group_labels,
+                                before_gone_open,
+                                None,
+                                gone_label,
+                            )
+                        elif staged_follow is not None:
+                            _record_staged_follow_item(
+                                staged_follow[0],
+                                staged_follow[1],
+                                item.uid,
+                                before_gone_open,
+                                None,
+                                gone_label,
+                            )
                         outcome.gone += 1
                 source.complete_updated = utc_timestamp(version)
                 source.complete_version = version
                 outcome.complete = "applied"
         if visible:
             _apply_counter_deltas(session, owner, scope_deltas, hour_deltas)
+            reconcile_follows_after_write(
+                session,
+                owner,
+                opened_scopes=opened_scopes,
+                closed_scopes=closed_scopes,
+                now=timestamp,
+                actor=f"source:{source_id}",
+                group_labels=group_labels,
+                source_label=source.name,
+            )
         source.last_write = {"time": utc_text(timestamp), **asdict(outcome)}
         return outcome
 
@@ -2106,6 +2428,8 @@ class TaskBoardStore:
                 or "omnigent.ai:group" in changes,
             )
             before_state = None if creating else _counter_state(row, visible=True)
+            before_open = None if creating else _open_scope(row)
+            before_label = None if creating else _group_label(row.body)
             progress = task_progress(body)
             row.body, row.progress = body, progress
             row.sequence, row.source_updated, row.changed_at = body["sequence"], now, now
@@ -2180,6 +2504,26 @@ class TaskBoardStore:
             hour_deltas: dict[tuple[str, int], list[int]] = {}
             _record_counter_delta(scope_deltas, hour_deltas, before_state, after_state)
             _apply_counter_deltas(session, owner, scope_deltas, hour_deltas)
+            native_opened: set[tuple[str, str]] = set()
+            native_closed: set[tuple[str, str]] = set()
+            native_group_labels: dict[tuple[str, str], str] = {}
+            _record_follow_scope_change(
+                native_opened,
+                native_closed,
+                native_group_labels,
+                before_open,
+                _open_scope(row),
+                _group_label(row.body) or before_label,
+            )
+            reconcile_follows_after_write(
+                session,
+                owner,
+                opened_scopes=native_opened,
+                closed_scopes=native_closed,
+                now=now,
+                actor=actor,
+                group_labels=native_group_labels,
+            )
             entry_id = uuid.uuid4().hex
             entry: dict[str, Any] = {"id": entry_id, "kind": kind, "time": stamp, "actor": actor}
             if label:
@@ -2795,6 +3139,8 @@ class TaskBoardStore:
                 if row.project_key in native_project_names:
                     compat_group["name"] = native_project_names[row.project_key]
                 item["omnigent.ai:group"] = compat_group
+                # Preserve canonical empty series scope when compatibility group mirrors project.
+                item["omnigent.ai:groupId"] = row.group_id
             item.pop("omnigent.ai:relatedSessions", None)
             work_spans = row.body.get("omnigent.ai:workedBy")
             if row.source_id == NATIVE_SOURCE and work_spans:
@@ -2898,6 +3244,7 @@ class TaskBoardStore:
                         SqlTaskBoardItem.uid,
                         SqlTaskBoardItem.progress,
                         SqlTaskBoardItem.project_key,
+                        SqlTaskBoardItem.group_id,
                         SqlTaskBoardItem.closed_seen_at,
                         SqlTaskBoardItem.gone_at,
                         SqlTaskBoardItem.body,

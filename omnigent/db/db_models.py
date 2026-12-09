@@ -3426,6 +3426,31 @@ class SqlTaskBoardAttentionEvent(OmnigentBase):
     payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
     __table_args__ = (
         Index("ix_task_board_attention_events_time", "workspace_id", "owner_id", "time"),
+        Index(
+            "ix_task_board_attention_events_owner_ref_time",
+            "workspace_id",
+            "owner_id",
+            "ref",
+            "kind",
+            "time",
+            "event_id",
+        ),
+    )
+
+
+class SqlTaskBoardFollow(OmnigentBase):
+    """Per-user followed project or series scopes on the task board."""
+
+    __tablename__ = "task_board_follows"
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
+    )
+    owner_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    scope_kind: Mapped[str] = mapped_column(_task_board_key(16), primary_key=True)
+    scope_id: Mapped[str] = mapped_column(_task_board_key(160), primary_key=True)
+    created_at: Mapped[float] = mapped_column(Double, nullable=False)
+    keep_until_new: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
     )
 
 

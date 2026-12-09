@@ -126,7 +126,6 @@ def _board(page: Page, browser_contract: BrowserContract) -> list[list[dict[str,
     browser_contract.json("/v1/me/usage", {"accounts": []})
     browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
     browser_contract.json("/v1/me/tasks/history", {"entries": []})
-    browser_contract.json("/v1/me/tasks/closed-counts", {"days": []})
     browser_contract.json(
         "/v1/me/tasks/sources",
         {
@@ -154,6 +153,7 @@ def _board(page: Page, browser_contract: BrowserContract) -> list[list[dict[str,
         *(_child_summary(i) for i in range(3)),
     ]
     browser_contract.json("/v1/me/tasks", {"entries": listed, "updated": _stamp(NOW)})
+    browser_contract.json("/v1/me/tasks/follows", {"follows": [], "notices": []})
     browser_contract.json(
         "/v1/me/tasks/tree",
         {

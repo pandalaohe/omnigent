@@ -17,6 +17,12 @@ from starlette.responses import JSONResponse, Response
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._origin import require_trusted_origin
+from omnigent.server.task_board.follows import (
+    delete_task_board_follow,
+    dismiss_task_board_follow_notice,
+    read_task_board_follows,
+    upsert_task_board_follow,
+)
 from omnigent.server.task_board.models import (
     SOURCE_ID_RE,
     ReportError,
@@ -85,6 +91,13 @@ class _TaskRef(BaseModel):
 class _TaskLookup(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     refs: list[_TaskRef] = Field(max_length=50)
+
+
+class _FollowUpsert(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    scope_kind: Literal["project", "series"]
+    scope_id: str = Field(max_length=160)
+    keep_until_new: bool = False
 
 
 class _TaskBoardRoute(APIRoute):
@@ -400,6 +413,66 @@ def create_task_board_router(
             include_unowned_projects=(owner == RESERVED_USER_LOCAL),
         )
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @router.get("/follows")
+    async def read_follows(request: Request) -> JSONResponse:
+        project_owner = require_user(request, auth_provider)
+        owner = project_owner or RESERVED_USER_LOCAL
+        payload = await asyncio.to_thread(
+            read_task_board_follows,
+            store,
+            owner,
+            project_owner=project_owner,
+            include_unowned_projects=(owner == RESERVED_USER_LOCAL),
+        )
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @router.put("/follows")
+    async def put_follow(request: Request, body: _FollowUpsert) -> JSONResponse:
+        project_owner = require_user(request, auth_provider)
+        owner = project_owner or RESERVED_USER_LOCAL
+        require_trusted_origin(request)
+        payload = await asyncio.to_thread(
+            upsert_task_board_follow,
+            store,
+            owner,
+            body.scope_kind,
+            body.scope_id,
+            keep_until_new=body.keep_until_new,
+            project_owner=project_owner,
+            include_unowned_projects=(owner == RESERVED_USER_LOCAL),
+        )
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @router.delete("/follows", status_code=204)
+    async def delete_follow(
+        request: Request,
+        scope_kind: Literal["project", "series"] | None = None,
+        scope_id: str | None = Query(default=None, max_length=160),
+        notice_id: str | None = Query(default=None, max_length=128),
+    ) -> Response:
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        require_trusted_origin(request)
+        has_scope = scope_kind is not None or scope_id is not None
+        has_notice = notice_id is not None
+        if has_notice == has_scope:
+            raise ReportError(
+                "bad_value",
+                "scope_id",
+                "Supply either (scope_kind, scope_id) or notice_id",
+            )
+        if has_notice:
+            assert notice_id is not None
+            await asyncio.to_thread(dismiss_task_board_follow_notice, store, owner, notice_id)
+        else:
+            if scope_kind is None or scope_id is None:
+                raise ReportError(
+                    "bad_value",
+                    "scope_id",
+                    "Both scope_kind and scope_id are required",
+                )
+            await asyncio.to_thread(delete_task_board_follow, store, owner, scope_kind, scope_id)
+        return Response(status_code=204, headers={"Cache-Control": "no-store"})
 
     @router.get("/search")
     async def search_tasks(

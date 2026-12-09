@@ -132,6 +132,9 @@ describe("TaskBoardRoutes S7 project -> series tree", () => {
 
     mocks.fetch.mockImplementation(async (raw: string) => {
       const url = new URL(raw, "https://example.com");
+      if (url.pathname === "/v1/me/tasks/follows") {
+        return Response.json({ follows: [], notices: [] });
+      }
       if (url.pathname === "/v1/me/tasks/tree") {
         const openProj = url.searchParams.get("project");
         return Response.json({
@@ -260,6 +263,9 @@ describe("TaskBoardRoutes S7 project -> series tree", () => {
     const closedCalls: string[] = [];
     mocks.fetch.mockImplementation(async (raw: string) => {
       const url = new URL(raw, "https://example.com");
+      if (url.pathname === "/v1/me/tasks/follows") {
+        return Response.json({ follows: [], notices: [] });
+      }
       if (url.pathname === "/v1/me/tasks/tree") {
         return Response.json({
           asOf: NOW_ISO,
@@ -381,6 +387,9 @@ describe("TaskBoardRoutes S7 project -> series tree", () => {
     vi.spyOn(Date, "now").mockReturnValue(NOW);
     mocks.fetch.mockImplementation(async (raw: string) => {
       const url = new URL(raw, "https://example.com");
+      if (url.pathname === "/v1/me/tasks/follows") {
+        return Response.json({ follows: [], notices: [] });
+      }
       if (url.pathname === "/v1/me/tasks/tree") {
         return Response.json({
           asOf: currentAsOf,
@@ -503,6 +512,9 @@ describe("TaskBoardRoutes S7 project -> series tree", () => {
 
     mocks.fetch.mockImplementation(async (raw: string) => {
       const url = new URL(raw, "https://example.com");
+      if (url.pathname === "/v1/me/tasks/follows") {
+        return Response.json({ follows: [], notices: [] });
+      }
       if (url.pathname === "/v1/me/tasks/tree") {
         const openProject = url.searchParams.get("project") ?? "proj-cross-a";
         return Response.json({
@@ -631,6 +643,9 @@ describe("TaskBoardRoutes S7 project -> series tree", () => {
     const overviewCalls: string[] = [];
     mocks.fetch.mockImplementation(async (raw: string) => {
       const url = new URL(raw, "https://example.com");
+      if (url.pathname === "/v1/me/tasks/follows") {
+        return Response.json({ follows: [], notices: [] });
+      }
       if (url.pathname === "/v1/me/tasks/tree") {
         return Response.json({
           asOf: NOW_ISO,

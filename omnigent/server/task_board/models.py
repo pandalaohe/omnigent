@@ -318,6 +318,7 @@ class TaskBoardLimits:
     max_history_per_task: int = 5_000
     max_source_fields: int = 32
     max_sources: int = 64
+    max_follows: int = 200
 
     @classmethod
     def from_config(cls, config: Mapping[str, Any]) -> TaskBoardLimits:

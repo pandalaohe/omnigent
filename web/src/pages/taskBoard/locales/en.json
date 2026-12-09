@@ -1461,5 +1461,21 @@
   "hq.listed": "Listed",
   "hq.listedHint": "The source still lists this task",
   "hq.archived": "Archived",
-  "hq.archivedHint": "The source no longer lists this task; the board keeps its last copy"
+  "hq.archivedHint": "The source no longer lists this task; the board keeps its last copy",
+  "tree.followsHeading": "Following",
+  "tree.followsEmpty": "No followed items yet. Star a project or series to pin it here; it unfollows automatically when everything is done.",
+  "tree.followLabel": "Follow",
+  "tree.unfollowLabel": "Unfollow",
+  "tree.followAction": "Follow {{name}}",
+  "tree.unfollowAction": "Unfollow {{name}}",
+  "tree.followedToast": "Following — pinned to the top; unfollows automatically when done.",
+  "tree.unfollowedToast": "Unfollowed.",
+  "tree.followRestoredToast": "Follow restored — stays pinned until new work arrives.",
+  "tree.followFailedToast": "Could not update follow state. Try again.",
+  "tree.autoUnfollowed": "“{{name}}” has no open tasks left — unfollowed automatically",
+  "tree.autoUnfollowUndo": "Undo",
+  "tree.dismissNotice": "Dismiss notice",
+  "tree.followKeptHint": "Kept until new work",
+  "detail.followSeries": "Follow this series",
+  "detail.followingSeries": "Following this series"
 }
