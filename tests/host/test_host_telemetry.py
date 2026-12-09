@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 from omnigent.host import host_telemetry as telemetry_mod
+from omnigent.host import windows_idle
 from omnigent.host.host_telemetry import (
     GpuSnapshot,
     HostTelemetrySampler,
@@ -232,26 +233,128 @@ def test_probe_nvidia_smi_uses_create_no_window_and_handles_missing(
     assert missing2 is True
 
 
-def test_user_idle_windows_interactive_wraparound_and_session0(
+def test_user_idle_windows_ignores_streaming_consumer_control(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Windows returns wraparound-safe seconds in interactive sessions and None in Session 0."""
+    """A continuously reporting DAC cannot make an idle desktop look active."""
     monkeypatch.setattr(telemetry_mod.sys, "platform", "win32")
-    # 32-bit wraparound: dwTime = 0xFFFF_F000, tick = 0x0000_1000 => delta = 0x2000 ms = 8.192 s.
-    monkeypatch.setattr(
-        telemetry_mod,
-        "_windows_idle_raw",
-        lambda: (1, True, 0xFFFFF000, 0x00001000),
+    now = 401.0
+    session = 1
+    station_flags = 1
+
+    def session_id(_pid: int, result: Any) -> bool:
+        result._obj.value = session
+        return True
+
+    def window_station() -> int:
+        return 1
+
+    def window_station_flags(_handle: Any, _index: int, result: Any, *_args: Any) -> bool:
+        result._obj.dwFlags = station_flags
+        return True
+
+    def latest_dac_report(result: Any) -> bool:
+        result._obj.dwTime = int(now * 1000)
+        return True
+
+    native = SimpleNamespace(
+        kernel32=SimpleNamespace(
+            ProcessIdToSessionId=session_id,
+            GetCurrentProcessId=lambda: 1,
+            GetTickCount=lambda: int(now * 1000),
+        ),
+        user32=SimpleNamespace(
+            GetProcessWindowStation=window_station,
+            GetUserObjectInformationW=window_station_flags,
+            GetLastInputInfo=latest_dac_report,
+        ),
     )
-    assert read_user_idle_seconds() == pytest.approx(8.2)
+    monkeypatch.setattr(telemetry_mod.ctypes, "windll", native, raising=False)
+    # Stub the listener's elapsed time once a filtered source is available.
+    monkeypatch.setattr(telemetry_mod, "_read_windows_input_idle", lambda: now - 1, raising=False)
 
-    # Session 0 must return None, never bogus uptime.
-    monkeypatch.setattr(telemetry_mod, "_windows_idle_raw", lambda: (0, False, 0, 500_000))
+    assert read_user_idle_seconds() == 400.0
+    now += 1
+    assert read_user_idle_seconds() == 401.0
+
+    station_flags = 0
+    assert read_user_idle_seconds() is None
+    station_flags = 1
+    session = 0
     assert read_user_idle_seconds() is None
 
-    # Non-visible window station returns None.
-    monkeypatch.setattr(telemetry_mod, "_windows_idle_raw", lambda: (1, False, 1000, 5000))
-    assert read_user_idle_seconds() is None
+
+def test_windows_raw_input_clock_ignores_hid_and_resets_for_mouse_and_keyboard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    listener = windows_idle._WindowsInputIdle()
+    # Run the pump inline with native calls stubbed. Before any real input,
+    # report unknown until observation alone proves the away threshold.
+    listener._retry_at = float("inf")
+    now = 1.0
+    monkeypatch.setattr(windows_idle, "time", SimpleNamespace(monotonic=lambda: now))
+    readings: list[float | None] = []
+    reports = iter([(2.0, 2), (401.0, 2), (402.0, 0), (403.0, 1), (404.0, None)])
+    registered = []
+    destroyed = []
+
+    def create_window(*args: Any) -> int:
+        assert args[3] == 0  # No visible window style.
+        assert args[8].value == windows_idle.wintypes.HWND(-3).value
+        return 22
+
+    def register(devices: Any, count: int, size: int) -> bool:
+        assert size == windows_idle.ctypes.sizeof(devices[0])
+        registered.extend(
+            (
+                devices[index].usage_page,
+                devices[index].usage,
+                devices[index].flags,
+                devices[index].target,
+            )
+            for index in range(count)
+        )
+        return True
+
+    def get_message(result: Any, *_args: Any) -> int:
+        nonlocal now
+        try:
+            now, device_type = next(reports)
+        except StopIteration:
+            return 0
+        result._obj.message = 0x00FF
+        result._obj.lParam = -1 if device_type is None else device_type
+        return 1
+
+    def get_raw_input(handle: int, command: int, header: Any, size: Any, header_size: int) -> int:
+        assert command == 0x10000005  # RID_HEADER, never read payloads.
+        assert size._obj.value == header_size
+        if handle == -1:
+            return 0xFFFFFFFF
+        header._obj.device_type = handle
+        return header_size
+
+    def default_window_proc(*_args: Any) -> int:
+        readings.append(listener.read())
+        return 0
+
+    native = SimpleNamespace(
+        CreateWindowExW=create_window,
+        DestroyWindow=lambda window: destroyed.append(window),
+        RegisterRawInputDevices=register,
+        GetMessageW=get_message,
+        GetRawInputData=get_raw_input,
+        DefWindowProcW=default_window_proc,
+        DispatchMessageW=lambda _: pytest.fail("WM_INPUT must use the default window procedure"),
+    )
+    monkeypatch.setattr(windows_idle.ctypes, "WinDLL", lambda *_a, **_kw: native, raising=False)
+
+    listener._run()
+
+    assert registered == [(0x01, 0x02, 0x0100, 22), (0x01, 0x06, 0x0100, 22)]
+    assert readings == [None, 400.0, 0.0, 0.0, 1.0]
+    assert destroyed == [22]
+    assert listener.read() is None
 
 
 def test_user_idle_linux_returns_none(monkeypatch: pytest.MonkeyPatch) -> None:
