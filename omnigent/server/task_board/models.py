@@ -221,6 +221,11 @@ class _TaskAction(_Object):
     prompt: str = Field(max_length=2_000)
 
 
+class _ChecklistItem(_Object):
+    state: Literal["open", "done", "dropped"]
+    text: Line
+
+
 class _History(_Object):
     id: str = Field(min_length=1, max_length=128)
     time: UTCDateTime
@@ -275,6 +280,7 @@ class _Task(_CalendarObject):
     worked_by: list[_WorkSpan] = Field(
         default_factory=list, max_length=200, alias="omnigent.ai:workedBy"
     )
+    checklist: list[_ChecklistItem] = Field(default_factory=list, alias="omnigent.ai:checklist")
     owner: str | None = Field(default=None, max_length=136, alias="omnigent.ai:owner")
     source_fields: dict[str, _SourceField] = Field(
         default_factory=dict, alias="omnigent.ai:sourceFields"
