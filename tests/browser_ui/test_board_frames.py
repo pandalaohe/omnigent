@@ -138,6 +138,16 @@ def test_signed_in_boards_and_ancestor_boundaries(browser: Browser, frame_origin
         contract.json("/v1/me/tasks/sources", {"sources": []})
         contract.json("/v1/me/tasks", {"entries": []})
         contract.json(
+            "/v1/me/tasks/tree",
+            {
+                "asOf": "2026-12-09T00:00:00Z",
+                "openProject": None,
+                "openGroup": None,
+                "projects": [],
+                "seriesDone": None,
+            },
+        )
+        contract.json(
             "/v1/me/tasks/overview",
             {
                 "asOf": "2026-12-09T00:00:00Z",

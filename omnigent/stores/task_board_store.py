@@ -80,7 +80,7 @@ class ItemQuery:
     source: str | None = None
     group: str | None = None
     project: str | None = None
-    order: Literal["default", "closed"] = "default"
+    order: Literal["default", "closed", "scope"] = "default"
     state: str = "all"
     closed_after: str | None = None
     closed_before: str | None = None
@@ -134,14 +134,16 @@ def _read_cursor(owner: str, kind: str, query: Any) -> tuple[str, dict[str, Any]
         if not isinstance(cursor, dict) or cursor["query"] != fingerprint:
             raise ValueError
         position = cursor["position"]
-        expected = 3 if kind in {"changes", "closed", "session_tasks"} else 4
+        expected = (
+            2 if kind == "scope" else (3 if kind in {"changes", "closed", "session_tasks"} else 4)
+        )
         if (
             not isinstance(position, list)
             or len(position) != expected
             or not all(isinstance(v, str) for v in position)
         ):
             raise ValueError
-        if kind in {"items", "changes", "closed"}:
+        if kind in {"items", "changes", "closed", "scope"}:
             utc_timestamp(cursor["through"])
         if kind in {"history", "changes"}:
             utc_timestamp(position[0] + "Z")
@@ -1985,13 +1987,30 @@ class TaskBoardStore:
 
     def list_items(self, owner: str, query: ItemQuery) -> tuple[list[dict[str, Any]], str | None]:
         changes = query.changed_after is not None
-        if query.order not in {"default", "closed"}:
-            raise ReportError("bad_value", "order", "Expected default or closed")
+        if query.order not in {"default", "closed", "scope"}:
+            raise ReportError("bad_value", "order", "Expected default, closed, or scope")
         if query.order == "closed" and changes:
             raise ReportError(
                 "bad_value", "order", "order=closed cannot be combined with changed_after"
             )
-        cursor_kind = "changes" if changes else ("closed" if query.order == "closed" else "items")
+        if query.order == "scope":
+            if changes:
+                raise ReportError(
+                    "bad_value", "order", "order=scope cannot be combined with changed_after"
+                )
+            if query.project is None:
+                raise ReportError("bad_value", "order", "order=scope requires project")
+            if query.state != "open":
+                raise ReportError("bad_value", "order", "order=scope requires state=open")
+        cursor_kind = (
+            "changes"
+            if changes
+            else (
+                "closed"
+                if query.order == "closed"
+                else ("scope" if query.order == "scope" else "items")
+            )
+        )
         fingerprint, cursor = _read_cursor(owner, cursor_kind, query)
         through = cursor.get(
             "through",
@@ -2100,6 +2119,8 @@ class TaskBoardStore:
                     ~SqlTaskBoardItem.progress.in_(OPEN_PROGRESS),
                     SqlTaskBoardItem.closed_key.is_not(None),
                 )
+            elif query.order == "scope":
+                statement = statement.where(SqlTaskBoardItem.closed_key.is_(None))
             precise_closed = func.replace(
                 SqlTaskBoardItem.body["progressUpdated"].as_string(), "Z", ""
             )
@@ -2144,6 +2165,18 @@ class TaskBoardStore:
                         _keyset(keys, c_values, descending=True),
                     )
                 order_exprs = tuple(key.desc() for key in keys)
+            elif query.order == "scope":
+                keys = (
+                    SqlTaskBoardItem.uid,
+                    SqlTaskBoardItem.source_id,
+                )
+                if cursor:
+                    c_uid = cursor["position"][0]
+                    statement = statement.where(
+                        SqlTaskBoardItem.uid >= c_uid,
+                        _keyset(keys, list(cursor["position"])),
+                    )
+                order_exprs = keys
             else:
                 created = func.coalesce(
                     func.replace(SqlTaskBoardItem.body["created"].as_string(), "Z", ""), ""
@@ -2176,6 +2209,8 @@ class TaskBoardStore:
                 if query.order == "closed":
                     assert row.closed_key is not None
                     return repr(row.closed_key), row.uid, row.source_id
+                if query.order == "scope":
+                    return row.uid, row.source_id
                 return (
                     row.source_id,
                     row.group_id,

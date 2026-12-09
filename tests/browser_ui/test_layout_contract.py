@@ -368,6 +368,40 @@ def test_task_board_status_and_detail_layout(
     browser_contract.json(
         "/v1/me/tasks/sources", {"sources": [{"id": "example", "name": "Example"}]}
     )
+    browser_contract.json(
+        "/v1/me/tasks/tree",
+        {
+            "asOf": now_iso,
+            "openProject": "src:example",
+            "openGroup": None,
+            "projects": [
+                {
+                    "key": "src:example",
+                    "name": "Example",
+                    "open": 1,
+                    "activeOpen": 1,
+                    "shelved": 0,
+                    "now": 1,
+                    "wait": 1,
+                    "run": 0,
+                    "nowComputed": True,
+                    "series": [
+                        {
+                            "id": "transfers",
+                            "name": "File transfers",
+                            "open": 1,
+                            "activeOpen": 1,
+                            "shelved": 0,
+                            "now": 1,
+                            "wait": 1,
+                            "run": 0,
+                        }
+                    ],
+                }
+            ],
+            "seriesDone": None,
+        },
+    )
     browser_contract.json("/v1/me/tasks", {"entries": [task], "updated": task["updated"]})
     browser_contract.json("/v1/me/tasks/item", task)
     browser_contract.json("/v1/me/tasks/history", {"entries": []})
@@ -477,6 +511,16 @@ def test_task_board_status_and_detail_layout(
     close.click()
     expect(detail).to_have_count(0)
     expect(trigger).to_be_focused()
+
+    # Switch to Tasks (S7 project -> series tree) and check layout contract at both widths.
+    page.get_by_role("navigation", name="Board views").get_by_role(
+        "radio", name="Tasks", exact=True
+    ).click()
+    tasks_region = page.get_by_role("region", name="Tasks", exact=True)
+    expect(tasks_region).to_be_visible()
+    expect(tasks_region.get_by_text(title, exact=True)).to_be_visible()
+    assert_layout(tasks_region, f"task-board-tasks-{width}", Path(output_path))
+    page.screenshot(path=str(Path(output_path) / f"task-board-tasks-{width}.png"), full_page=True)
 
     projects = [
         {

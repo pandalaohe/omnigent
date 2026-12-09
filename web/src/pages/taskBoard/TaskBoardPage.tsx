@@ -1,7 +1,6 @@
 import { Segmented } from "@/components/ui/segmented";
 import { boardAttention, countWaitingRows } from "./boardAttentionData";
 import { TaskBoardAttention } from "./TaskBoardAttention";
-import { boardExitProps } from "@/lib/boardFrame";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckIcon,
@@ -14,13 +13,12 @@ import {
   RouteIcon,
   SettingsIcon,
 } from "lucide-react";
-import { attentionHubAvailable, taskBoardNativeAttentionAvailable } from "@/lib/capabilities";
+import { taskBoardNativeAttentionAvailable } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { Button } from "@/components/ui/button";
-import { Link, useLocation, useNavigate } from "@/lib/routing";
+import { useLocation, useNavigate } from "@/lib/routing";
 import { Spinner } from "@/components/ui/spinner";
 import { taskIdentity, useTaskBoardData, type BoardTask, type TaskSource } from "./taskBoardData";
-import { clipDisplayWidth } from "./taskBoardWidth";
 import {
   useBoardQuota,
   useBoardQuotaCosts,
@@ -46,9 +44,8 @@ import {
 } from "./TaskBoardDisplaySettings";
 import { TaskBoardQuotaPanel } from "./TaskBoardQuota";
 import { TaskBoardHostsPanel } from "./TaskBoardHosts";
-import { TaskBoardDetail, BoardDate, taskTitle } from "./TaskBoardDetail";
+import { TaskBoardDetail } from "./TaskBoardDetail";
 import { TaskBoardRoutes } from "./TaskBoardRoutes";
-import { TaskBoardSearch } from "./TaskBoardSearch";
 import {
   sessionPanelId,
   sessionIdForPanel,
@@ -61,7 +58,7 @@ import { useBoardFilters } from "./BoardFilterBar";
 import { SidePanel, useBoardSidePanel } from "./SidePanel";
 import { isLookupSummary } from "./taskBoardCardData";
 import { BoardLegend } from "./boardTags";
-import { useAttentionList, useUnifiedSchedule, type AttentionRowRecord } from "./taskAttentionApi";
+import { useAttentionList, type AttentionRowRecord } from "./taskAttentionApi";
 import {
   formatTimelineHash,
   mergeOverviewWithSessions,
@@ -78,6 +75,13 @@ const EMPTY_SESSIONS: BoardSession[] = [];
 const EMPTY_TASKS: BoardTask[] = [];
 const EMPTY_SOURCES: TaskSource[] = [];
 const EMPTY_SCHEDULES: BoardSchedule[] = [];
+
+const BOARD_VIEW_ICONS: Record<BoardView, typeof LayoutDashboardIcon> = {
+  overview: LayoutDashboardIcon,
+  sessions: ListTreeIcon,
+  routes: RouteIcon,
+  history: HistoryIcon,
+};
 
 function parseTaskIdentityRef(item: string | null): TimelineTarget | null {
   if (!item || sessionIdForPanel(item)) return null;
@@ -150,10 +154,11 @@ function TaskBoardContent({
   }, [timelineRoute.active]);
 
   const isOverviewSurface = timelineRoute.active || preferences.view === "overview";
+  const isTreeSurface = !timelineRoute.active && preferences.view === "routes";
   const overviewScope = timelineRoute.active ? timelineRoute.scope : null;
 
   const overviewQuery = useTaskBoardOverview(overviewScope, isOverviewSurface);
-  const tasksQuery = useTaskBoardData(!isOverviewSurface);
+  const tasksQuery = useTaskBoardData(!isOverviewSurface && !isTreeSurface);
   const sessionsQuery = useBoardSessions();
   const system = useBoardSystem();
   const quota = useBoardQuota();
@@ -165,7 +170,7 @@ function TaskBoardContent({
   const boardControls = { ...boardFilters, sidePanel, preferences, updatePreferences };
   const [selectedTask, setSelectedTask] = useState<BoardTask | null>(null);
   const [sidePanelContextTasks, setSidePanelContextTasks] = useState<BoardTask[]>([]);
-  const [taskSelection, setTaskSelection] = useState<string[]>([]);
+  const [treeScopeTasks, setTreeScopeTasks] = useState<BoardTask[]>([]);
   const [panel, setPanel] = useState<
     "waiting" | "exceptions" | "running" | "quota" | "hosts" | null
   >(null);
@@ -173,12 +178,13 @@ function TaskBoardContent({
   const quotaCosts = useBoardQuotaCosts(panel === "quota");
   const liveTasks = tasksQuery.data?.tasks;
   const tasks = liveTasks ?? EMPTY_TASKS;
+  const activeBoardTasks = isTreeSurface ? treeScopeTasks : tasks;
   const sources = tasksQuery.data?.sources ?? EMPTY_SOURCES;
   const sessions = sessionsQuery.data ?? EMPTY_SESSIONS;
   const scheduledTasks = schedule.data?.scheduled_tasks ?? EMPTY_SCHEDULES;
 
   const sidePanelTasks = useMemo(() => {
-    const base = liveTasks ?? [];
+    const base = isTreeSurface ? treeScopeTasks : (liveTasks ?? []);
     if (!sidePanelContextTasks.length) return base;
     const byId = new Map(base.map((task) => [taskIdentity(task), task]));
     for (const extra of sidePanelContextTasks) {
@@ -186,7 +192,7 @@ function TaskBoardContent({
       if (!byId.has(id)) byId.set(id, extra);
     }
     return [...byId.values()];
-  }, [liveTasks, sidePanelContextTasks]);
+  }, [isTreeSurface, liveTasks, sidePanelContextTasks, treeScopeTasks]);
 
   const selected =
     selectedTask &&
@@ -214,13 +220,11 @@ function TaskBoardContent({
   const prompts = useBoardPromptSessions(sessions);
   const info = useServerInfo();
   const nativeAttentionOn = taskBoardNativeAttentionAvailable(info);
-  const hubEnabled = attentionHubAvailable(info);
   const attentionList = useAttentionList(
     undefined,
     undefined,
     nativeAttentionOn && (!isOverviewSurface || panel !== null),
   );
-  const hubSchedule = useUnifiedSchedule(undefined, hubEnabled);
   const attentionItems = nativeAttentionOn
     ? (attentionList.data?.items ?? EMPTY_ATTENTION_ITEMS)
     : EMPTY_ATTENTION_ITEMS;
@@ -228,14 +232,6 @@ function TaskBoardContent({
     () => new Map<string, AttentionRowRecord>(attentionItems.map((row) => [row.ref, row])),
     [attentionItems],
   );
-  const reminderCountsByRef = useMemo(() => {
-    const counts = new Map<string, number>();
-    if (!hubEnabled) return counts;
-    for (const rem of hubSchedule.data?.reminders ?? []) {
-      if (rem.active && rem.ref) counts.set(rem.ref, (counts.get(rem.ref) ?? 0) + 1);
-    }
-    return counts;
-  }, [hubEnabled, hubSchedule.data?.reminders]);
 
   const mergedOverview = useMemo(() => {
     const raw = overviewQuery.data;
@@ -246,14 +242,14 @@ function TaskBoardContent({
   const attention = useMemo(
     () =>
       boardAttention(
-        tasks,
+        activeBoardTasks,
         prompts.sessions,
         silentIds,
         undefined,
         preferences.replyTier,
         attentionItems,
       ),
-    [tasks, prompts.sessions, silentIds, preferences.replyTier, attentionItems],
+    [activeBoardTasks, prompts.sessions, silentIds, preferences.replyTier, attentionItems],
   );
 
   const waiting =
@@ -363,8 +359,22 @@ function TaskBoardContent({
       boardFilters.onFilterChange({
         ...boardFilters.filters,
         project: projectKey || undefined,
+        group: undefined,
+        parent: undefined,
       });
       switchTab("routes");
+    },
+    [boardFilters, switchTab],
+  );
+
+  const handleOpenHistory = useCallback(
+    (projectKey: string, groupId: string) => {
+      boardFilters.onFilterChange({
+        ...boardFilters.filters,
+        project: projectKey || undefined,
+        group: projectKey ? groupId : groupId || undefined,
+      });
+      switchTab("history");
     },
     [boardFilters, switchTab],
   );
@@ -405,22 +415,18 @@ function TaskBoardContent({
             className="flex-wrap"
             value={navValue as BoardView}
             onChange={(view) => switchTab(view)}
-            options={(
-              [
-                ["overview", LayoutDashboardIcon],
-                ["sessions", ListTreeIcon],
-                ["routes", RouteIcon],
-                ["history", HistoryIcon],
-              ] as const
-            ).map(([value, Icon]) => ({
-              value,
-              label: (
-                <>
-                  <Icon className="size-4" />
-                  {t(`view.${value}`)}
-                </>
-              ),
-            }))}
+            options={boardViews.map((value) => {
+              const Icon = BOARD_VIEW_ICONS[value];
+              return {
+                value,
+                label: (
+                  <>
+                    <Icon className="size-4" />
+                    {t(`view.${value}`)}
+                  </>
+                ),
+              };
+            })}
           />
         </nav>
         <div className="tb-header-controls">
@@ -574,7 +580,7 @@ function TaskBoardContent({
       {isOverviewSurface && !timelineRoute.active && overviewQuery.isError && (
         <ReadFailure label={t("overview.loadFailed")} retry={() => void overviewQuery.refetch()} />
       )}
-      {!isOverviewSurface && tasksQuery.isError && (
+      {!isOverviewSurface && !isTreeSurface && tasksQuery.isError && (
         <ReadFailure label={t("board.loadFailed")} retry={() => void tasksQuery.refetch()} />
       )}
       {sessionsQuery.isError && (
@@ -620,29 +626,13 @@ function TaskBoardContent({
         ) : null
       ) : null}
 
-      {!timelineRoute.active && preferences.view === "routes" && (
-        <div className="mb-3 flex justify-end">
-          <TaskBoardSearch
-            options={tasks.map((task) => ({
-              id: taskIdentity(task),
-              label: taskTitle(task),
-              hint: [
-                task["omnigent.ai:key"] ? clipDisplayWidth(task["omnigent.ai:key"]) : undefined,
-                task["omnigent.ai:source"],
-              ]
-                .filter(Boolean)
-                .join(" · "),
-            }))}
-            selected={taskSelection}
-            onChange={setTaskSelection}
-          />
-        </div>
-      )}
-      {!isOverviewSurface && Object.keys(tasksQuery.data?.sourceStates ?? {}).length > 0 && (
-        <p role="status" className="tb-band-empty">
-          {t("board.sourceUpdating")}
-        </p>
-      )}
+      {!isOverviewSurface &&
+        !isTreeSurface &&
+        Object.keys(tasksQuery.data?.sourceStates ?? {}).length > 0 && (
+          <p role="status" className="tb-band-empty">
+            {t("board.sourceUpdating")}
+          </p>
+        )}
       {!timelineRoute.active &&
         (["log", "history", "today"] as const).map((view) =>
           preferences.view === view && tasksQuery.data ? (
@@ -703,55 +693,24 @@ function TaskBoardContent({
               onView={(view) => switchTab(view as BoardView)}
             />
           )
-        ) : tasksQuery.isPending ||
-          (!tasks.length && Object.keys(tasksQuery.data?.sourceStates ?? {}).length > 0) ? (
-          <Spinner aria-label={t("board.loading")} className="mx-auto my-12 size-5" />
         ) : (
           <TaskBoardRoutes
             boardControls={boardControls}
-            sourceCaches={tasksQuery.data?.sourceCaches}
             sessions={sessions}
-            tasks={tasks.filter(
-              (task) =>
-                !preferences.hiddenSources.includes(task["omnigent.ai:source"]) &&
-                (!taskSelection.length || taskSelection.includes(taskIdentity(task))),
-            )}
             sources={sources.filter((source) => !preferences.hiddenSources.includes(source.id))}
-            aliases={preferences.aliases}
-            boardHours={preferences.boardHours}
-            lodStation={preferences.lodStation}
-            lodPhase={preferences.lodPhase}
-            mode={preferences.mode}
-            onMode={(mode) => updatePreferences({ mode })}
-            focus={preferences.focus}
-            onFocus={(focus) => updatePreferences({ focus })}
-            onSelect={select}
+            hiddenSources={preferences.hiddenSources}
             scheduled={scheduledTasks}
             attentionByRef={attentionByRef}
-            reminderCountsByRef={reminderCountsByRef}
-            silentIds={silentIds}
+            onSelect={(task, contextTasks) => {
+              if (contextTasks?.length) setSidePanelContextTasks(contextTasks);
+              else setSidePanelContextTasks([task]);
+            }}
+            onSelectTaskRef={openTaskRefInPanel}
+            onScopeTasksChange={setTreeScopeTasks}
+            onExpandTimeline={openTimelinePage}
+            onOpenHistory={handleOpenHistory}
           />
         ))}
-      {!timelineRoute.active &&
-        preferences.view === "routes" &&
-        preferences.mode === "time" &&
-        scheduledTasks.some((task) => task.state === "active" && task.next_run_at) && (
-          <section className="tb-scheduled">
-            <h2>{t("schedule.title")}</h2>
-            <ul>
-              {scheduledTasks
-                .filter((task) => task.state === "active" && task.next_run_at)
-                .map((task) => (
-                  <li key={task.id}>
-                    <Link {...boardExitProps()} to={`/tasks/${encodeURIComponent(task.id)}`}>
-                      {task.name}
-                    </Link>
-                    <BoardDate value={task.next_run_at ?? undefined} />
-                  </li>
-                ))}
-            </ul>
-          </section>
-        )}
     </div>
   );
 
@@ -780,7 +739,7 @@ function TaskBoardContent({
             const next = index >= 0 ? visible[index + direction] : undefined;
             if (next) sidePanel.open(sessionPanelId(next));
           } else {
-            const task = tasks[linkedIndex + direction];
+            const task = sidePanelTasks[linkedIndex + direction];
             if (task) sidePanel.open(taskIdentity(task));
           }
         }}
@@ -814,7 +773,7 @@ function TaskBoardContent({
           />
         ) : singleItemQuery.isError ? (
           <ReadFailure label={t("board.loadFailed")} retry={() => void singleItemQuery.refetch()} />
-        ) : (!isOverviewSurface && tasksQuery.isPending) ||
+        ) : (!isOverviewSurface && !isTreeSurface && tasksQuery.isPending) ||
           (singleItemQuery.isPending && singleItemQuery.fetchStatus !== "idle") ? (
           <Spinner aria-label={t("board.loading")} />
         ) : (

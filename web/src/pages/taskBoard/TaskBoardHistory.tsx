@@ -33,6 +33,7 @@ import { BoardAgentLogo, BoardIdentityMark } from "./BoardIdentityMark";
 import { TaskBoardDetail, taskTitle } from "./TaskBoardDetail";
 import { taskRef, type AttentionRowRecord } from "./taskAttentionApi";
 import { HistoryUntickedBadge } from "./TaskAttentionGlyphs";
+import { taskScopeGroupId, taskScopeProjectKey } from "./taskBoardTreeModel";
 import { t, formatDate } from "./taskBoardText";
 import { boardExitProps } from "@/lib/boardFrame";
 import { Link } from "@/lib/routing";
@@ -191,6 +192,9 @@ export function TaskBoardHistory({
   now,
   sourceLabels,
   attentionByRef,
+  scopeProject,
+  scopeGroup,
+  onClearScope,
 }: {
   tasks: BoardTask[];
   sessions: BoardSession[];
@@ -201,6 +205,9 @@ export function TaskBoardHistory({
   now: number;
   sourceLabels?: Record<string, string>;
   attentionByRef?: Map<string, AttentionRowRecord>;
+  scopeProject?: string;
+  scopeGroup?: string;
+  onClearScope?: () => void;
 }) {
   const names = {
     ...Object.fromEntries(
@@ -231,9 +238,11 @@ export function TaskBoardHistory({
       ...counts.map((count) => count.source),
     ]),
   ].sort();
-  const generationKey = JSON.stringify(
+  const generationKey = JSON.stringify([
+    scopeProject ?? null,
+    scopeGroup ?? null,
     monthSources.map((id) => [id, caches[id]?.pin.sourceGeneration, caches[id]?.pin.id]),
-  );
+  ]);
   const currentGeneration = useRef(generationKey);
   currentGeneration.current = generationKey;
   useEffect(() => {
@@ -283,7 +292,10 @@ export function TaskBoardHistory({
   const sourceColor = (source: string) => sourceColors.get(source) ?? "var(--muted-foreground)";
   const all = historyCards([...merged.values()], sessions, now, caches),
     inRange = all.filter((c) => c.end >= from && c.end <= to);
+  const hasScope = Boolean(scopeProject || scopeGroup !== undefined);
   const matches = (c: HistoryCard) =>
+    (!scopeProject || taskScopeProjectKey(c.task) === scopeProject) &&
+    (scopeGroup === undefined || taskScopeGroupId(c.task) === scopeGroup) &&
     (!sets.source.length || sets.source.includes(c.source)) &&
     (!sets.agent.length || c.agents.some((a) => sets.agent.includes(a))) &&
     (!sets.outcome.length || sets.outcome.includes(c.outcome)) &&
@@ -356,8 +368,12 @@ export function TaskBoardHistory({
     setLoading(true);
     setError(false);
     try {
+      const scopedSources =
+        scopeProject && scopeProject.startsWith("src:")
+          ? monthSources.filter((src) => src === scopeProject.slice(4))
+          : monthSources;
       const batches = await Promise.all(
-        monthSources.map(async (source) => {
+        scopedSources.map(async (source) => {
           const cache = caches[source];
           const loaded: BoardTask[] = [];
           const query = new URLSearchParams({
@@ -371,6 +387,8 @@ export function TaskBoardHistory({
               1,
             ).toISOString(),
           });
+          if (scopeProject) query.set("project", scopeProject);
+          if (scopeGroup !== undefined) query.set("group", scopeGroup);
           if (cache?.pin.id) {
             query.set("snapshot", cache.pin.id);
             query.set("source_generation", cache.pin.sourceGeneration);
@@ -506,13 +524,19 @@ export function TaskBoardHistory({
       <TaskBoardHistoryChart
         cards={all.filter(matches)}
         legendSources={[...sourceColors.keys()]}
-        counts={counts.filter((c) => !sets.source.length || sets.source.includes(c.source))}
+        counts={
+          hasScope
+            ? []
+            : counts.filter((c) => !sets.source.length || sets.source.includes(c.source))
+        }
         accounts={daily}
         from={from}
         to={to}
         now={now}
         historyStart={historyStart}
-        capped={hasOldMonths && !sets.agent.length && !sets.outcome.length && cost === "all"}
+        capped={
+          !hasScope && hasOldMonths && !sets.agent.length && !sets.outcome.length && cost === "all"
+        }
         sourceColors={sourceColors}
         selectedSources={sets.source}
         onSource={(source) =>
@@ -522,6 +546,29 @@ export function TaskBoardHistory({
         onRange={setTime}
       />
       <div className="h-filters">
+        {(scopeProject || scopeGroup !== undefined) && (
+          <div className="f-row" role="status">
+            <span className="ftok">
+              {t("history.scopeFilter", {
+                scope: [
+                  scopeProject
+                    ? scopeProject.startsWith("src:")
+                      ? sourceName(scopeProject.slice(4))
+                      : scopeProject
+                    : null,
+                  scopeGroup !== undefined ? scopeGroup || t("tree.ungroupedSeries") : null,
+                ]
+                  .filter(Boolean)
+                  .join(" / "),
+              })}
+              {onClearScope && (
+                <button type="button" aria-label={t("history.clearScope")} onClick={onClearScope}>
+                  <X size={12} />
+                </button>
+              )}
+            </span>
+          </div>
+        )}
         <div className="f-row">
           {["source", "agent", "outcome"].map((key) => {
             const count = new Map<string, number>();

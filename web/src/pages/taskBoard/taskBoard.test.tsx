@@ -111,16 +111,87 @@ function report(
   mocks.tasks.mockImplementation(async (path: string) => {
     const url = new URL(path, "https://example.com");
     if (url.pathname.endsWith("/overview")) return Response.json(emptyOverviewPayload());
+    if (url.pathname.endsWith("/tree")) {
+      const openProject = url.searchParams.get("project");
+      const openGroup = url.searchParams.get("group");
+      const byProj = new Map<string, BoardTask[]>();
+      for (const task of tasks) {
+        if (["completed", "failed", "cancelled"].includes(taskProgress(task))) continue;
+        const pk = task["omnigent.ai:project"] ?? `src:${task["omnigent.ai:source"]}`;
+        byProj.set(pk, [...(byProj.get(pk) ?? []), task]);
+      }
+      const sourceNames = new Map(sources.map((s) => [s.id, s.name ?? s.id]));
+      const projects = [...byProj.entries()].map(([key, list]) => {
+        const computed = openProject === key;
+        const bySer = new Map<string, BoardTask[]>();
+        for (const task of list) {
+          const gid = task["omnigent.ai:group"]?.id ?? "";
+          bySer.set(gid, [...(bySer.get(gid) ?? []), task]);
+        }
+        return {
+          key,
+          name: key.startsWith("src:") ? (sourceNames.get(key.slice(4)) ?? key.slice(4)) : key,
+          open: list.length,
+          activeOpen: computed ? list.length : null,
+          shelved: computed ? 0 : null,
+          now: computed ? list.length : null,
+          wait: computed ? 0 : null,
+          run: computed ? list.length : null,
+          nowComputed: computed,
+          series: [...bySer.entries()].map(([id, items]) => ({
+            id,
+            name:
+              items.find((i) => i["omnigent.ai:group"]?.name)?.["omnigent.ai:group"]?.name ??
+              (id || null),
+            open: items.length,
+            activeOpen: computed ? items.length : null,
+            shelved: computed ? 0 : null,
+            now: computed ? items.length : null,
+            wait: computed ? 0 : null,
+            run: computed ? items.length : null,
+          })),
+        };
+      });
+      const closedInGroup =
+        openProject !== null && openGroup !== null
+          ? tasks.filter(
+              (task) =>
+                ["completed", "failed", "cancelled"].includes(taskProgress(task)) &&
+                (task["omnigent.ai:project"] ?? `src:${task["omnigent.ai:source"]}`) ===
+                  openProject &&
+                (task["omnigent.ai:group"]?.id ?? "") === openGroup,
+            )
+          : [];
+      return Response.json({
+        asOf: new Date().toISOString(),
+        openProject,
+        openGroup,
+        projects,
+        seriesDone:
+          openProject !== null && openGroup !== null
+            ? { within7d: closedInGroup.length, within30d: closedInGroup.length, hasOlder: false }
+            : null,
+      });
+    }
     if (url.pathname.endsWith("/sources")) return Response.json({ sources });
     if (url.pathname.endsWith("/item"))
       return Response.json(tasks.find((task) => task.uid === url.searchParams.get("uid")));
     const state = url.searchParams.get("state");
+    const project = url.searchParams.get("project");
+    const group = url.searchParams.get("group");
     return Response.json({
-      entries: tasks.filter((task) =>
-        state === "closed"
-          ? ["completed", "failed", "cancelled"].includes(taskProgress(task))
-          : !["completed", "failed", "cancelled"].includes(taskProgress(task)),
-      ),
+      entries: tasks.filter((task) => {
+        const closed = ["completed", "failed", "cancelled"].includes(taskProgress(task));
+        if (state === "closed" && !closed) return false;
+        if (state === "open" && closed) return false;
+        if (
+          project !== null &&
+          (task["omnigent.ai:project"] ?? `src:${task["omnigent.ai:source"]}`) !== project
+        )
+          return false;
+        if (group !== null && (task["omnigent.ai:group"]?.id ?? "") !== group) return false;
+        return true;
+      }),
       updated: new Date().toISOString(),
     });
   });
@@ -495,11 +566,13 @@ it("prioritizes quota attention, exposes every account and saves pins locally", 
 });
 it("maps source tasks to routes and keeps unsafe source URLs as text", async () => {
   enableBoard("routes");
+  const nowIso = new Date().toISOString();
   const tasks: BoardTask[] = [
     {
       uid: "one",
       title: "Retry uploads",
       progress: "in-process",
+      updated: nowIso,
       "omnigent.ai:source": "tracker",
       "omnigent.ai:key": "ENG-1",
       "omnigent.ai:group": { id: "v2", name: "Version two" },
@@ -510,20 +583,23 @@ it("maps source tasks to routes and keeps unsafe source URLs as text", async () 
       uid: "two",
       title: "Remove old endpoint",
       progress: "cancelled",
+      progressUpdated: nowIso,
       "omnigent.ai:resolution": "not_planned",
       "omnigent.ai:source": "tracker",
+      "omnigent.ai:group": { id: "v2", name: "Version two" },
       links: { page: { rel: "alternate", href: "javascript:alert(1)" } },
     },
   ];
   report(tasks);
   renderBoard();
-  expect((await screen.findAllByText("2 tasks")).length).toBeGreaterThan(0);
-  expect(screen.getAllByRole("heading", { name: "Version two" }).length).toBeGreaterThan(0);
-  fireEvent.click(screen.getAllByRole("button", { name: "Retry uploads" })[0]);
+  expect(await screen.findByRole("button", { name: /Version two/ })).toBeTruthy();
+  fireEvent.click(await screen.findByRole("button", { name: /Retry uploads/ }));
   const detail = await screen.findByRole("region", { name: "Details: Retry uploads" });
   expect(await within(detail).findByRole("link", { name: "Open report" })).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: "Lane complete (1 task)" }));
-  fireEvent.click(screen.getAllByRole("button", { name: "Remove old endpoint" })[0]);
+  // Select the Version two series in the tree to view its recent completed tasks.
+  const nav = screen.getByRole("navigation", { name: "Projects and series" });
+  fireEvent.click(within(nav).getByRole("button", { name: /Version two/ }));
+  fireEvent.click(await screen.findByRole("button", { name: /Remove old endpoint/ }));
   const noPage = await screen.findByRole("region", { name: "Details: Remove old endpoint" });
   expect(within(noPage).queryByRole("link", { name: "Open report" })).toBeNull();
   expect(await within(noPage).findByText("This task is closed.")).toBeTruthy();

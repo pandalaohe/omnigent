@@ -25,6 +25,7 @@ import {
 } from "./TaskAttentionGlyphs";
 import { TaskAttentionBlocks } from "./TaskAttentionBlocks";
 import { TaskNativeCreate } from "./TaskNativeCreate";
+import { TaskBoardSeriesRename } from "./TaskBoardSeriesRename";
 import { TaskScheduleList } from "./TaskScheduleList";
 import {
   PersonalAttentionSettingsSection,
@@ -1399,45 +1400,76 @@ describe("TaskBoardNavBadge, route star ordering, and real project-lane create",
     expect(lanes[0].id).toBe(JSON.stringify(["project", "proj-2"]));
   });
 
-  it("creates a native task with real project group after clicking a project lane + button", async () => {
-    mocks.fetch.mockResolvedValue(
-      Response.json({
-        uid: "n-proj-1",
-        title: "Grouped from lane",
-        progress: "needs-action",
-        "omnigent.ai:source": "native",
-        "omnigent.ai:group": { id: "proj-1", name: "Omnigent Core" },
-      }),
-    );
+  it("creates a native task scoped to the selected project in the task tree", async () => {
+    const projectId = "proj-1";
     const seedTask: BoardTask = {
       uid: "seed",
       title: "Existing project task",
       progress: "in-process",
       updated: "2026-12-07T08:00:00Z",
       "omnigent.ai:source": "native",
-      "omnigent.ai:group": { id: "proj-1", name: "Omnigent Core" },
+      "omnigent.ai:project": projectId,
+      "omnigent.ai:group": { id: "CORE", name: "Omnigent Core" },
     };
+    mocks.fetch.mockImplementation(async (raw: string, init?: RequestInit) => {
+      const url = new URL(raw, "https://example.com");
+      if (url.pathname === "/v1/me/tasks/tree") {
+        return Response.json({
+          asOf: "2026-12-07T09:00:00Z",
+          openProject: projectId,
+          openGroup: null,
+          projects: [
+            {
+              key: projectId,
+              name: "Omnigent Core",
+              open: 1,
+              activeOpen: 1,
+              shelved: 0,
+              now: 1,
+              wait: 0,
+              run: 0,
+              nowComputed: true,
+              series: [
+                {
+                  id: "CORE",
+                  name: "Omnigent Core",
+                  open: 1,
+                  activeOpen: 1,
+                  shelved: 0,
+                  now: 1,
+                  wait: 0,
+                  run: 0,
+                },
+              ],
+            },
+          ],
+          seriesDone: null,
+        });
+      }
+      if (url.pathname === "/v1/me/tasks") {
+        return Response.json({ entries: [seedTask], updated: "2026-12-07T09:00:00Z" });
+      }
+      if (url.pathname === "/v1/me/tasks/native" && init?.method === "POST") {
+        return Response.json({
+          uid: "n-proj-1",
+          title: "Grouped from tree",
+          progress: "needs-action",
+          "omnigent.ai:source": "native",
+          "omnigent.ai:project": projectId,
+          "omnigent.ai:group": { id: projectId, name: "Omnigent Core" },
+        });
+      }
+      return Response.json({});
+    });
     renderWithQuery(
       <MemoryRouter>
-        <TaskBoardRoutes
-          tasks={[seedTask]}
-          sources={[{ id: "native", name: "Omnigent", source: null }]}
-          sessions={[]}
-          aliases={{}}
-          mode="project"
-          onMode={() => {}}
-          focus={[]}
-          onFocus={() => {}}
-          onSelect={() => {}}
-          scheduled={[]}
-        />
+        <TaskBoardRoutes sessions={[]} onSelect={() => {}} scheduled={[]} />
       </MemoryRouter>,
     );
-    fireEvent.click(await screen.findByRole("button", { name: "New task in Omnigent Core" }));
-    fireEvent.change(screen.getByLabelText("Quick add task"), {
-      target: { value: "Grouped from lane" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Create task" }));
+    expect(await screen.findByText("Existing project task")).toBeTruthy();
+    const input = screen.getByLabelText("Quick add task");
+    fireEvent.change(input, { target: { value: "Grouped from tree" } });
+    fireEvent.submit(input.closest("form")!);
     await waitFor(() =>
       expect(mocks.fetch).toHaveBeenCalledWith(
         "/v1/me/tasks/native",
@@ -1505,7 +1537,7 @@ describe("TaskBoardNavBadge, route star ordering, and real project-lane create",
     });
   });
 
-  it("renames a native series inline with 20-column counter and shows full text for clipped series headers", async () => {
+  it("renames a native series inline with a 20-column counter", async () => {
     let patchBody: Record<string, unknown> | null = null;
     mocks.fetch.mockImplementation(async (url: string, init?: RequestInit) => {
       if (url === "/v1/me/tasks/native/series" && init?.method === "PATCH") {
@@ -1519,124 +1551,38 @@ describe("TaskBoardNavBadge, route star ordering, and real project-lane create",
       }
       return Response.json({});
     });
-
-    const longSeriesName = "任务看板重设计第四步骤扩展";
-    const nativeTask: BoardTask = {
-      uid: "n-ser-1",
-      title: "Task in series",
-      progress: "in-process",
-      updated: "2026-12-08T08:00:00Z",
-      "omnigent.ai:source": "native",
-      "omnigent.ai:project": "proj-1",
-      "omnigent.ai:group": {
-        id: "ser-wide",
-        name: longSeriesName,
-        description: "Series full description",
-      },
-    };
     renderWithQuery(
-      <MemoryRouter>
-        <TaskBoardRoutes
-          tasks={[nativeTask]}
-          sources={[{ id: "native", name: "Omnigent", source: null }]}
-          sessions={[]}
-          aliases={{}}
-          mode="group"
-          onMode={() => {}}
-          focus={[]}
-          onFocus={() => {}}
-          onSelect={() => {}}
-          scheduled={[]}
-        />
-      </MemoryRouter>,
+      <TaskBoardSeriesRename
+        projectId="proj-1"
+        seriesId="ser-wide"
+        name="任务看板重设计第四步骤扩展"
+      />,
     );
-
-    // Header clips heading to <= 20 cols while visibly rendering full series name + description.
-    expect(screen.getByRole("heading", { level: 3 })).toHaveTextContent("任务看板重设计第四…");
-    expect(screen.getByText(longSeriesName)).toBeVisible();
-    expect(screen.getByText("Series full description")).toBeVisible();
-
-    // Open inline series rename: over-limit draft disables Save; valid draft calls PATCH.
+    // The draft starts from the full name; over the limit, Save stays disabled.
     fireEvent.click(screen.getByRole("button", { name: "Rename series" }));
-    const renameInput = screen.getByLabelText("Series name");
+    const renameInput = screen.getByLabelText("Series name") as HTMLInputElement;
+    expect(renameInput.value).toBe("任务看板重设计第四步骤扩展");
     expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
     fireEvent.change(renameInput, { target: { value: "首页改版" } });
     expect(screen.getByRole("button", { name: "Save" })).not.toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() =>
-      expect(patchBody).toEqual({
-        project: "proj-1",
-        series_id: "ser-wide",
-        name: "首页改版",
-      }),
+      expect(patchBody).toEqual({ project: "proj-1", series_id: "ser-wide", name: "首页改版" }),
     );
   });
 
-  it("keeps native series lanes separate across projects with the same series id and preserves colons in header/draft", async () => {
+  it("keeps colons in the rename draft and targets the series' own project", async () => {
     const patches: Record<string, unknown>[] = [];
     mocks.fetch.mockImplementation(async (url: string, init?: RequestInit) => {
       if (url === "/v1/me/tasks/native/series" && init?.method === "PATCH") {
         const body = JSON.parse(String(init.body)) as Record<string, unknown>;
         patches.push(body);
-        return Response.json({
-          project: body.project,
-          series_id: body.series_id,
-          name: body.name,
-          updated: 1,
-        });
+        return Response.json({ ...body, updated: 1 });
       }
       return Response.json({});
     });
-
-    const taskA: BoardTask = {
-      uid: "n-a-1",
-      title: "Alpha design task",
-      progress: "in-process",
-      updated: "2026-12-08T08:00:00Z",
-      "omnigent.ai:source": "native",
-      "omnigent.ai:project": "proj-a",
-      "omnigent.ai:group": { id: "design", name: "Web: API" },
-    };
-    const taskB: BoardTask = {
-      uid: "n-b-1",
-      title: "Beta design task",
-      progress: "in-process",
-      updated: "2026-12-08T09:00:00Z",
-      "omnigent.ai:source": "native",
-      "omnigent.ai:project": "proj-b",
-      "omnigent.ai:group": { id: "design", name: "Mobile: UI" },
-    };
-
-    renderWithQuery(
-      <MemoryRouter>
-        <TaskBoardRoutes
-          tasks={[taskA, taskB]}
-          sources={[{ id: "native", name: "Omnigent", source: null }]}
-          sessions={[]}
-          aliases={{}}
-          mode="group"
-          onMode={() => {}}
-          focus={[]}
-          onFocus={() => {}}
-          onSelect={() => {}}
-          scheduled={[]}
-        />
-      </MemoryRouter>,
-    );
-
-    const headings = screen.getAllByRole("heading", { level: 3 }).map((h) => h.textContent);
-    expect(headings).toHaveLength(2);
-    expect(headings).toContain("Web: API");
-    expect(headings).toContain("Mobile: UI");
-
-    // Open rename on the "Web: API" lane and verify draft keeps full "Web: API" and PATCH targets proj-a.
-    const webHeading = screen.getByRole("heading", { level: 3, name: "Web: API" });
-    const webHeadRow = webHeading.closest(".rt-route-label-head") as HTMLElement;
-    const renameBtn = Array.from(webHeadRow.querySelectorAll("button")).find(
-      (btn) => btn.getAttribute("aria-label") === "Rename series",
-    );
-    expect(renameBtn).toBeDefined();
-    fireEvent.click(renameBtn!);
+    renderWithQuery(<TaskBoardSeriesRename projectId="proj-a" seriesId="design" name="Web: API" />);
+    fireEvent.click(screen.getByRole("button", { name: "Rename series" }));
     const renameInput = screen.getByLabelText("Series name") as HTMLInputElement;
     expect(renameInput.value).toBe("Web: API");
     fireEvent.change(renameInput, { target: { value: "Web: v2" } });
@@ -1730,7 +1676,7 @@ describe("TaskBoardNavBadge, route star ordering, and real project-lane create",
     });
   });
 
-  it("ignores late rename responses after switching to another lane's draft", async () => {
+  it("ignores a late rename response after switching to another series' draft", async () => {
     let resolveFirst!: (resp: Response) => void;
     mocks.fetch.mockImplementation((url: string, init?: RequestInit) => {
       if (url === "/v1/me/tasks/native/series" && init?.method === "PATCH") {
@@ -1740,49 +1686,23 @@ describe("TaskBoardNavBadge, route star ordering, and real project-lane create",
       }
       return Promise.resolve(Response.json({}));
     });
-    const taskA: BoardTask = {
-      uid: "n-late-a",
-      title: "Alpha task",
-      progress: "in-process",
-      updated: "2026-12-08T08:00:00Z",
-      "omnigent.ai:source": "native",
-      "omnigent.ai:project": "proj-a",
-      "omnigent.ai:group": { id: "design", name: "Alpha Series" },
-    };
-    const taskB: BoardTask = {
-      uid: "n-late-b",
-      title: "Beta task",
-      progress: "in-process",
-      updated: "2026-12-08T09:00:00Z",
-      "omnigent.ai:source": "native",
-      "omnigent.ai:project": "proj-b",
-      "omnigent.ai:group": { id: "design", name: "Beta Series" },
-    };
-    renderWithQuery(
-      <MemoryRouter>
-        <TaskBoardRoutes
-          tasks={[taskA, taskB]}
-          sources={[{ id: "native", name: "Omnigent", source: null }]}
-          sessions={[]}
-          aliases={{}}
-          mode="group"
-          onMode={() => {}}
-          focus={[]}
-          onFocus={() => {}}
-          onSelect={() => {}}
-          scheduled={[]}
-        />
-      </MemoryRouter>,
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const view = render(
+      <QueryClientProvider client={client}>
+        <TaskBoardSeriesRename projectId="proj-a" seriesId="design" name="Alpha Series" />
+      </QueryClientProvider>,
     );
-    const renameButtons = screen.getAllByRole("button", { name: "Rename series" });
-    fireEvent.click(renameButtons[0]);
+    fireEvent.click(screen.getByRole("button", { name: "Rename series" }));
     fireEvent.change(screen.getByLabelText("Series name"), { target: { value: "Renamed A" } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    // Switch to lane B while lane A's PATCH is still in flight.
-    fireEvent.click(renameButtons[1]);
-    const laneBInput = screen.getByLabelText("Series name") as HTMLInputElement;
-    fireEvent.change(laneBInput, { target: { value: "Draft B" } });
-    // Now resolve lane A's late response -> lane B's draft must remain intact.
+    // Switch to series B while A's PATCH is still in flight.
+    view.rerender(
+      <QueryClientProvider client={client}>
+        <TaskBoardSeriesRename projectId="proj-b" seriesId="design" name="Beta Series" />
+      </QueryClientProvider>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Rename series" }));
+    fireEvent.change(screen.getByLabelText("Series name"), { target: { value: "Draft B" } });
     resolveFirst(
       Response.json({ project: "proj-a", series_id: "design", name: "Renamed A", updated: 1 }),
     );

@@ -143,6 +143,13 @@ export function TaskBoardActivity({
           sourceLabels={sourceLabels}
           detailSelection={detailSelection}
           attentionByRef={attentionByRef}
+          scopeProject={boardControls?.filters.project}
+          scopeGroup={boardControls?.filters.group}
+          onClearScope={
+            boardControls
+              ? () => boardControls.onFilterChange({ project: undefined, group: undefined })
+              : undefined
+          }
         />
       ) : (
         <TaskBoardToday
