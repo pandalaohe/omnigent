@@ -203,8 +203,38 @@ def upgrade() -> None:
     _backfill(op.get_bind())
 
 
+def _preflight_deeper_downgrade() -> None:
+    """Run the refusals of the revisions below (as a91f20261209 does) before any DDL."""
+    from omnigent.db.migrations.versions import (
+        a86c20261208_join_task_attention_and_retirements as parent_join,
+    )
+    from omnigent.db.migrations.versions import (
+        a90c20261209_add_task_board_history_search as history_search,
+    )
+
+    parent_join.downgrade()
+    context = op.get_context()
+    if (
+        not context.as_sql
+        and context.script is not None
+        and {"destination_rev", "starting_heads"} <= context.opts.keys()
+    ):
+        steps = {
+            step.revision
+            for step in context.script.iterate_revisions(
+                context.opts["starting_heads"],
+                context.opts["destination_rev"],
+                select_for_downgrade=True,
+            )
+        }
+        if "a90c20261209" in steps:
+            history_search._preflight_deeper_downgrade()
+            history_search._preflight_lossless_downgrade(op.get_bind())
+
+
 def downgrade() -> None:
     """Drop the derived index; it is rebuilt from items on the next upgrade."""
+    _preflight_deeper_downgrade()
     op.drop_table("task_board_file_series_counts")
     op.drop_table("task_board_file_counts")
     for name, _columns in reversed(_FILE_INDEXES):

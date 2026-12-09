@@ -806,7 +806,16 @@ def test_large_tied_series_with_sparse_matches_reads_one_window(
         }
         for i in range(3000)
     ]
-    for offset in range(0, 3000, 500):
+    # Newer files in another series of the same project: a plan that walks the owner's
+    # time index instead of the series index would read all of them first.
+    tasks += [
+        {
+            **_task(f"z{i:05d}", group="noise"),
+            "omnigent.ai:files": [{"path": f"z/{i:05d}.md", "modified": "2026-12-08T06:00:00Z"}],
+        }
+        for i in range(2500)
+    ]
+    for offset in range(0, len(tasks), 500):
         _write(store, "wide", *tasks[offset : offset + 500])
     statements: list[tuple[str, Any]] = []
 
@@ -846,7 +855,6 @@ def test_large_tied_series_with_sparse_matches_reads_one_window(
         scans: list[tuple[str, str | None, int]] = []
         _plan_scans(plan[0]["Plan"], scans)
         assert scans and all(kind != "Seq Scan" for kind, _name, _rows in scans), scans
-        assert any(name == "ix_task_board_files_series_modified" for _k, name, _r in scans), scans
         assert all(rows <= FILE_WINDOW + 1 for _k, _n, rows in scans), scans
 
 
