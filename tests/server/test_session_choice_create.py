@@ -1815,6 +1815,8 @@ async def test_create_skips_an_unbindable_agent_before_choosing_next(choice_env,
         # gateway id launches with none, so the launcher's default decides.
         (None, "claude-example", False),
         (None, "databricks-claude-example", True),
+        # The spawn forwards a Unity Catalog id, so its own prefix decides.
+        (None, "system.ai.claude-example", False),
     ],
 )
 async def test_work_type_create_passes_over_a_link_its_launcher_cannot_admit(
@@ -1841,7 +1843,8 @@ async def test_work_type_create_passes_over_a_link_its_launcher_cannot_admit(
         HOST, AsyncMock(), HostHelloFrame("test", 1, "sample-host"), RESERVED_USER_LOCAL
     )
     full = HarnessAdmission(
-        default=False, models={"gemini-": False, "claude-": True, "databricks-": True}
+        default=False,
+        models={"gemini-": False, "claude-": True, "databricks-": True, "system.ai.": True},
     )
     conn.harness_admission = (time.monotonic(), {"ag-acp": full})
 

@@ -1441,11 +1441,11 @@ def _context_request(
 def _launch_default_model(cache: Any, agent: Any) -> str | None:
     """The spec model a launch with no picked model starts on, read from the metadata cache.
 
-    Harness resolution has just loaded the spec, so this reads memory. Like the
-    ACP spawn path, an inherited Databricks gateway id launches with no model.
+    Harness resolution has just loaded the spec, so this reads memory. It applies
+    the ACP spawn's rule (``HARNESS_ACP_MODEL``): stripped, and a Databricks
+    serving-endpoint id launches with no model.
     """
     from omnigent.errors import OmnigentError
-    from omnigent.models.model_override import is_databricks_model_id
 
     if cache is None:
         return None
@@ -1462,7 +1462,13 @@ def _launch_default_model(cache: Any, agent: Any) -> str | None:
     ):
         return None
     model = spec.executor.model
-    return model if model and not is_databricks_model_id(model) else None
+    if (
+        isinstance(model, str)
+        and model.strip()
+        and not model.startswith(("databricks-", "databricks/"))
+    ):
+        return model.strip()
+    return None
 
 
 def _quota_candidate_periods(
