@@ -1,11 +1,86 @@
-import { GaugeIcon, ServerIcon } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { ChevronDownIcon, GaugeIcon, ServerIcon } from "lucide-react";
 import type { SystemStatusHost } from "@/hooks/useSystemStatus";
 import type { UsageAccountView } from "@/pages/usageBoard/usageBoardData";
 import { hostLabel } from "./boardTags";
-import type { BoardPreferences } from "./taskBoardPreferences";
-import { BoardMeter, quotaAccounts, quotaReading } from "./TaskBoardQuota";
+import type { BoardPreferenceChange, BoardPreferences } from "./taskBoardPreferences";
+import {
+  BoardMeter,
+  moveQuotaOrder,
+  QuotaMoveButtons,
+  quotaAccounts,
+  quotaPercent,
+  quotaReading,
+  quotaUnreadable,
+  quotaWindows,
+  resetLabel,
+  windowLabel,
+} from "./TaskBoardQuota";
 import { hostReading } from "./TaskBoardHosts";
 import { formatDate, formatNumber, t } from "./taskBoardText";
+
+/** Hosts shown while the hosts section is folded. */
+export const RAIL_HOSTS = 2;
+/** Usage accounts shown while the usage block is folded. */
+export const RAIL_USAGE = 5;
+/** Which section has the right column to itself; opening one hides the other. */
+export type RailColumn = "none" | "hosts" | "usage";
+
+const heldLevels = new Set(["heavy_hold", "new_session_hold"]);
+const hostHeld = (host: SystemStatusHost) => heldLevels.has(host.level ?? "");
+const hostUnread = (host: SystemStatusHost) =>
+  host.state === "offline" || !host.level || host.level === "unknown";
+
+/** Hosts that need a look (held, offline, no reading) first, then by name: the folded ones are quiet. */
+export function railHosts(hosts: SystemStatusHost[], aliases: Record<string, string>) {
+  const label = (host: SystemStatusHost) =>
+    hostLabel({ id: host.host_id, name: host.name }, aliases);
+  const rank = (host: SystemStatusHost) => (hostHeld(host) || hostUnread(host) ? 0 : 1);
+  return [...hosts].sort((a, b) => rank(a) - rank(b) || label(a).localeCompare(label(b)));
+}
+
+function foldedHostsSummary(hosts: SystemStatusHost[]) {
+  const held = hosts.filter(hostHeld).length,
+    unread = hosts.filter(hostUnread).length;
+  const parts = [
+    held && t("overview.rail.hostsHeld", { count: held }),
+    unread && t("overview.rail.hostsNoReading", { count: unread }),
+  ].filter(Boolean);
+  if (parts.length) return parts.join(" · ");
+  return t(
+    hosts.every((host) => host.level === "spare")
+      ? "overview.rail.hostsAllSpare"
+      : "overview.rail.hostsAllWorking",
+  );
+}
+
+function RailToggle({
+  open,
+  title,
+  detail,
+  onToggle,
+  buttonRef,
+}: {
+  open: boolean;
+  title: string;
+  detail: string;
+  onToggle: () => void;
+  buttonRef: React.RefObject<HTMLButtonElement | null>;
+}) {
+  return (
+    <button
+      type="button"
+      ref={buttonRef}
+      className="tb-ov-rail-toggle"
+      aria-expanded={open}
+      onClick={onToggle}
+    >
+      <b>{title}</b>
+      {detail && <span>{detail}</span>}
+      <ChevronDownIcon className="size-3.5 shrink-0" aria-hidden="true" />
+    </button>
+  );
+}
 
 function hostLevelTone(host: SystemStatusHost): { key: string; tone: string } {
   if (host.state === "offline") return { key: "overview.rail.level.offline", tone: "idle" };
@@ -23,26 +98,228 @@ function hostLevelTone(host: SystemStatusHost): { key: string; tone: string } {
   }
 }
 
+function HostCard({
+  host,
+  preferences,
+}: {
+  host: SystemStatusHost;
+  preferences: BoardPreferences;
+}) {
+  const level = hostLevelTone(host);
+  const reading = hostReading(host);
+  const cpu = host.cpu_pct?.["60s"] ?? host.cpu_pct?.["10s"] ?? host.last_snapshot?.machine.cpu_pct;
+  const mem = host.mem_pct;
+  const gpu = host.gpu ?? host.last_snapshot?.machine.gpu;
+  const cpuBasis = host.level_basis === "cpu";
+  const sampledAt = host.last_snapshot?.sampled_at;
+  const sampledLabel =
+    sampledAt && Number.isFinite(Date.parse(sampledAt))
+      ? formatDate(Date.parse(sampledAt), {
+          hour: "2-digit",
+          minute: "2-digit",
+          hourCycle: "h23",
+        })
+      : null;
+  const label = hostLabel({ id: host.host_id, name: host.name }, preferences.hostAliases);
+  return (
+    <article className="tb-ov-host">
+      <div className="tb-ov-host-top">
+        <ServerIcon className="size-3.5 shrink-0" aria-hidden="true" />
+        <b title={host.name}>{label}</b>
+        {host.cpu_count != null && (
+          <span className="tb-ov-muted">{t("overview.rail.cores", { count: host.cpu_count })}</span>
+        )}
+        <span className={`tb-ov-pill tone-${level.tone}`}>{t(level.key)}</span>
+      </div>
+
+      {cpuBasis ? (
+        <>
+          <div className="tb-ov-meter-row">
+            <span>{t("overview.rail.cpu")}</span>
+            <BoardMeter
+              value={cpu ?? 0}
+              warm={cpu != null && cpu >= (host.cpu_lines?.heavy ?? 85)}
+              hot={cpu != null && cpu >= (host.cpu_lines?.new_session ?? 95)}
+            />
+            <span className="tb-ov-mono">
+              {cpu == null ? t("quota.unknown") : `${Math.round(cpu)}%`}
+            </span>
+          </div>
+          {host.cpu_lines && (
+            <div className="tb-ov-host-lines">
+              {t("overview.rail.cpuLines", {
+                heavy: formatNumber(host.cpu_lines.heavy),
+                newSession: formatNumber(host.cpu_lines.new_session),
+              })}
+            </div>
+          )}
+        </>
+      ) : (
+        <>
+          <div className="tb-ov-meter-row">
+            <span>{t("overview.rail.loadPerCore")}</span>
+            <BoardMeter
+              value={reading.ratio != null ? reading.ratio * 100 : 0}
+              warm={reading.ratio != null && reading.ratio >= 0.7}
+              hot={reading.ratio != null && reading.ratio >= 1}
+            />
+            <span className="tb-ov-mono">
+              {reading.load == null
+                ? t(host.state === "offline" ? "hosts.offline" : "quota.unknown")
+                : formatNumber(reading.load, {
+                    minimumFractionDigits: 1,
+                    maximumFractionDigits: 1,
+                  })}
+            </span>
+          </div>
+          {host.lines && (
+            <div className="tb-ov-host-lines">
+              {t("overview.rail.loadLines", {
+                heavy: formatNumber(host.lines.heavy),
+                newSession: formatNumber(host.lines.new_session),
+              })}
+            </div>
+          )}
+          {cpu != null && (
+            <div className="tb-ov-meter-row">
+              <span>{t("overview.rail.cpu")}</span>
+              <BoardMeter value={cpu} warm={cpu >= 80} hot={cpu >= 95} />
+              <span className="tb-ov-mono">{`${Math.round(cpu)}%`}</span>
+            </div>
+          )}
+        </>
+      )}
+
+      {mem != null && (
+        <div className="tb-ov-meter-row">
+          <span>{t("overview.rail.memory")}</span>
+          <BoardMeter value={mem} warm={mem >= 80} hot={mem >= 90} />
+          <span className="tb-ov-mono">{`${Math.round(mem)}%`}</span>
+        </div>
+      )}
+
+      {gpu != null && (
+        <div className="tb-ov-meter-row">
+          <span>{t("overview.rail.gpu")}</span>
+          <BoardMeter value={gpu.util_pct} warm={gpu.util_pct >= 80} />
+          <span className="tb-ov-mono">{`${Math.round(gpu.util_pct)}%`}</span>
+        </div>
+      )}
+
+      <div className="tb-ov-host-foot">
+        <span>{t("overview.rail.queuedChildren", { count: host.queued_children ?? 0 })}</span>
+        {sampledLabel && <span>{t("overview.rail.sampledAt", { time: sampledLabel })}</span>}
+      </div>
+
+      {host.level === "new_session_hold" && (
+        <div className="tb-ov-host-note">{t("overview.rail.newSessionHoldNote")}</div>
+      )}
+    </article>
+  );
+}
+
+function UsageItem({
+  account,
+  watch,
+  move,
+}: {
+  account: UsageAccountView;
+  watch: number;
+  move?: React.ReactNode;
+}) {
+  const deciding = quotaReading(account)!;
+  const pct = deciding.percent_used!;
+  const reset = resetLabel(deciding);
+  const others = quotaWindows(account)
+    .filter((window) => window !== deciding)
+    .map((window) => `${windowLabel(window)} ${quotaPercent(window)}`);
+  return (
+    <li className={`tb-ov-usage-item${pct >= 90 ? " hot" : pct >= watch ? " warm" : ""}`}>
+      <span className="tb-ov-quota-name" title={account.display_name}>
+        {account.display_name}
+        {account.plan && <small>{account.plan}</small>}
+      </span>
+      <b className="tb-ov-mono">{quotaPercent(deciding)}</b>
+      {move}
+      <BoardMeter value={pct} warm={pct >= watch} hot={pct >= 90} />
+      <small className="tb-ov-usage-sub">
+        {[
+          windowLabel(deciding),
+          reset && t("overview.rail.usageResets", { time: reset }),
+          ...others,
+        ]
+          .filter(Boolean)
+          .join(" · ")}
+      </small>
+    </li>
+  );
+}
+
 export function TaskBoardHostRail({
   hosts,
   accounts,
   preferences,
+  updatePreferences,
+  saveFailed = false,
   hostsLoading,
   hostsFailed,
   onRetryHosts,
-  onOpenQuota,
 }: {
   hosts: SystemStatusHost[];
   accounts: UsageAccountView[];
   preferences: BoardPreferences;
+  updatePreferences: (change: BoardPreferenceChange) => boolean | void;
+  /** The server refused the last preference save (the order may have been rolled back). */
+  saveFailed?: boolean;
   hostsLoading: boolean;
   hostsFailed: boolean;
   onRetryHosts: () => void;
-  onOpenQuota: () => void;
 }) {
-  const shownQuota = quotaAccounts(accounts, preferences.pinnedQuota).slice(0, 4);
-  return (
-    <aside className="tb-ov-rail" aria-label={t("band.hosts")}>
+  const [column, setColumn] = useState<RailColumn>("none");
+  const [ordering, setOrdering] = useState(false);
+  const hostToggle = useRef<HTMLButtonElement>(null);
+  const usageToggle = useRef<HTMLButtonElement>(null);
+  const toggled = useRef<RailColumn | null>(null);
+  // No usage service, no account set up, or nothing read yet: no block at all.
+  const usageShown = accounts.length > 0;
+  const sorted = railHosts(hosts, preferences.hostAliases);
+  const foldedHosts = hostsFailed ? [] : sorted.slice(RAIL_HOSTS);
+  const readable = quotaAccounts(accounts, preferences.quotaOrder);
+  const unreadable = quotaUnreadable(accounts, readable);
+  const foldedUsage = readable.slice(RAIL_USAGE);
+  // A refresh can take away the fold that opened a section; the column then folds back.
+  const available =
+    (column === "hosts" && foldedHosts.length > 0) ||
+    (column === "usage" && usageShown && foldedUsage.length > 0);
+  const open: RailColumn = available ? column : "none";
+  useEffect(() => {
+    if (column !== open) setColumn("none");
+  }, [column, open]);
+  useEffect(() => {
+    const target = toggled.current === "hosts" ? hostToggle : toggled.current ? usageToggle : null;
+    toggled.current = null;
+    target?.current?.focus();
+  }, [open]);
+  const toggle = (section: "hosts" | "usage") => {
+    toggled.current = section;
+    setColumn(open === section ? "none" : section);
+  };
+
+  const shownHosts = open === "hosts" ? sorted : sorted.slice(0, RAIL_HOSTS);
+  const allUsage = open === "usage" || ordering;
+  const shownUsage = allUsage ? readable : readable.slice(0, RAIL_USAGE);
+  const move = (id: string, step: -1 | 1) =>
+    updatePreferences({
+      quotaOrder: moveQuotaOrder(
+        preferences.quotaOrder,
+        readable.map((account) => account.id),
+        id,
+        step,
+      ),
+    });
+
+  const hostSection = open !== "usage" && (
+    <section className="tb-ov-rail-section" aria-label={t("band.hosts")}>
       <div className="tb-ov-rail-head">
         <ServerIcon className="size-3.5" aria-hidden="true" />
         <span>{t("overview.rail.hostsHeading", { count: hosts.length })}</span>
@@ -58,169 +335,132 @@ export function TaskBoardHostRail({
           <p className="tb-ov-empty">{t(hostsLoading ? "board.loading" : "display.noHosts")}</p>
         </div>
       ) : (
-        hosts.map((host) => {
-          const level = hostLevelTone(host);
-          const reading = hostReading(host);
-          const cpu =
-            host.cpu_pct?.["60s"] ?? host.cpu_pct?.["10s"] ?? host.last_snapshot?.machine.cpu_pct;
-          const mem = host.mem_pct;
-          const gpu = host.gpu ?? host.last_snapshot?.machine.gpu;
-          const cpuBasis = host.level_basis === "cpu";
-          const sampledAt = host.last_snapshot?.sampled_at;
-          const sampledLabel =
-            sampledAt && Number.isFinite(Date.parse(sampledAt))
-              ? formatDate(Date.parse(sampledAt), {
-                  hour: "2-digit",
-                  minute: "2-digit",
-                  hourCycle: "h23",
-                })
-              : null;
-          const label = hostLabel({ id: host.host_id, name: host.name }, preferences.hostAliases);
-          return (
-            <article className="tb-ov-host" key={host.host_id}>
-              <div className="tb-ov-host-top">
-                <ServerIcon className="size-3.5 shrink-0" aria-hidden="true" />
-                <b title={host.name}>{label}</b>
-                {host.cpu_count != null && (
-                  <span className="tb-ov-muted">
-                    {t("overview.rail.cores", { count: host.cpu_count })}
-                  </span>
-                )}
-                <span className={`tb-ov-pill tone-${level.tone}`}>{t(level.key)}</span>
-              </div>
-
-              {cpuBasis ? (
-                <>
-                  <div className="tb-ov-meter-row">
-                    <span>{t("overview.rail.cpu")}</span>
-                    <BoardMeter
-                      value={cpu ?? 0}
-                      warm={cpu != null && cpu >= (host.cpu_lines?.heavy ?? 85)}
-                      hot={cpu != null && cpu >= (host.cpu_lines?.new_session ?? 95)}
-                    />
-                    <span className="tb-ov-mono">
-                      {cpu == null ? t("quota.unknown") : `${Math.round(cpu)}%`}
-                    </span>
-                  </div>
-                  {host.cpu_lines && (
-                    <div className="tb-ov-host-lines">
-                      {t("overview.rail.cpuLines", {
-                        heavy: formatNumber(host.cpu_lines.heavy),
-                        newSession: formatNumber(host.cpu_lines.new_session),
-                      })}
-                    </div>
-                  )}
-                </>
-              ) : (
-                <>
-                  <div className="tb-ov-meter-row">
-                    <span>{t("overview.rail.loadPerCore")}</span>
-                    <BoardMeter
-                      value={reading.ratio != null ? reading.ratio * 100 : 0}
-                      warm={reading.ratio != null && reading.ratio >= 0.7}
-                      hot={reading.ratio != null && reading.ratio >= 1}
-                    />
-                    <span className="tb-ov-mono">
-                      {reading.load == null
-                        ? t(host.state === "offline" ? "hosts.offline" : "quota.unknown")
-                        : formatNumber(reading.load, {
-                            minimumFractionDigits: 1,
-                            maximumFractionDigits: 1,
-                          })}
-                    </span>
-                  </div>
-                  {host.lines && (
-                    <div className="tb-ov-host-lines">
-                      {t("overview.rail.loadLines", {
-                        heavy: formatNumber(host.lines.heavy),
-                        newSession: formatNumber(host.lines.new_session),
-                      })}
-                    </div>
-                  )}
-                  {cpu != null && (
-                    <div className="tb-ov-meter-row">
-                      <span>{t("overview.rail.cpu")}</span>
-                      <BoardMeter value={cpu} warm={cpu >= 80} hot={cpu >= 95} />
-                      <span className="tb-ov-mono">{`${Math.round(cpu)}%`}</span>
-                    </div>
-                  )}
-                </>
-              )}
-
-              {mem != null && (
-                <div className="tb-ov-meter-row">
-                  <span>{t("overview.rail.memory")}</span>
-                  <BoardMeter value={mem} warm={mem >= 80} hot={mem >= 90} />
-                  <span className="tb-ov-mono">{`${Math.round(mem)}%`}</span>
-                </div>
-              )}
-
-              {gpu != null && (
-                <div className="tb-ov-meter-row">
-                  <span>{t("overview.rail.gpu")}</span>
-                  <BoardMeter value={gpu.util_pct} warm={gpu.util_pct >= 80} />
-                  <span className="tb-ov-mono">{`${Math.round(gpu.util_pct)}%`}</span>
-                </div>
-              )}
-
-              <div className="tb-ov-host-foot">
-                <span>
-                  {t("overview.rail.queuedChildren", { count: host.queued_children ?? 0 })}
-                </span>
-                {sampledLabel && (
-                  <span>{t("overview.rail.sampledAt", { time: sampledLabel })}</span>
-                )}
-              </div>
-
-              {host.level === "new_session_hold" && (
-                <div className="tb-ov-host-note">{t("overview.rail.newSessionHoldNote")}</div>
-              )}
-            </article>
-          );
-        })
+        shownHosts.map((host) => (
+          <HostCard key={host.host_id} host={host} preferences={preferences} />
+        ))
       )}
+      {foldedHosts.length > 0 && (
+        <RailToggle
+          buttonRef={hostToggle}
+          open={open === "hosts"}
+          title={
+            open === "hosts"
+              ? t("overview.rail.hostsFold")
+              : t("overview.rail.hostsMore", { count: foldedHosts.length })
+          }
+          detail={
+            open === "hosts"
+              ? usageShown
+                ? t("overview.rail.usageReturns")
+                : ""
+              : [foldedHostsSummary(foldedHosts), usageShown && t("overview.rail.usageStepsAside")]
+                  .filter(Boolean)
+                  .join(" · ")
+          }
+          onToggle={() => toggle("hosts")}
+        />
+      )}
+    </section>
+  );
 
-      <section className="tb-ov-host tb-ov-quota-card" aria-label={t("band.quota")}>
-        <div className="tb-ov-host-top">
-          <GaugeIcon className="size-3.5 shrink-0" aria-hidden="true" />
-          <b>{t("band.quota")}</b>
+  const usageSection = usageShown && open !== "hosts" && (
+    <section className="tb-ov-host tb-ov-usage" aria-label={t("band.quota")}>
+      <div className="tb-ov-host-top">
+        <GaugeIcon className="size-3.5 shrink-0" aria-hidden="true" />
+        <b>{t("band.quota")}</b>
+        {readable.length > 1 && (
           <button
             type="button"
             className="tb-ov-link tb-ov-rail-action"
-            aria-label={
-              accounts.length > shownQuota.length
-                ? t("quota.all", { count: accounts.length })
-                : undefined
-            }
-            onClick={onOpenQuota}
+            aria-pressed={ordering}
+            onClick={() => setOrdering((value) => !value)}
           >
-            {t("overview.rail.quotaOpen")}
+            {t(ordering ? "overview.rail.usageOrderDone" : "overview.rail.usageOrder")}
           </button>
-        </div>
-        {shownQuota.length > 0 ? (
-          <div className="tb-ov-quota-list">
-            {shownQuota.map((account) => {
-              const win = quotaReading(account);
-              if (!win || win.percent_used == null) return null;
-              const pct = win.percent_used;
-              return (
-                <button
-                  type="button"
-                  key={account.id}
-                  className="tb-ov-quota-row"
-                  onClick={onOpenQuota}
-                >
-                  <span className="tb-ov-quota-name">{account.display_name}</span>
-                  <BoardMeter value={pct} warm={pct >= preferences.watch} hot={pct >= 90} />
-                  <span className="tb-ov-mono">{`${Math.round(pct)}%`}</span>
-                </button>
-              );
-            })}
-          </div>
-        ) : (
-          <p className="tb-ov-empty">{t("overview.rail.quotaEmpty")}</p>
         )}
-      </section>
+      </div>
+      {readable.length > 0 && (
+        <p className="tb-ov-usage-hint">
+          {ordering
+            ? t("overview.rail.usageOrderHint")
+            : t("overview.rail.usageHint", { warm: preferences.watch, hot: 90 })}
+        </p>
+      )}
+      {shownUsage.length > 0 && (
+        <ul className="tb-ov-usage-list">
+          {shownUsage.map((account, index) => (
+            <UsageItem
+              key={account.id}
+              account={account}
+              watch={preferences.watch}
+              move={
+                ordering && (
+                  <QuotaMoveButtons
+                    name={account.display_name}
+                    first={index === 0}
+                    last={index === shownUsage.length - 1}
+                    onMove={(step) => move(account.id, step)}
+                  />
+                )
+              }
+            />
+          ))}
+        </ul>
+      )}
+      {saveFailed && (
+        <p className="tb-ov-usage-off" role="status">
+          {t("display.storage.failed")}
+        </p>
+      )}
+      {unreadable.length > 0 && (allUsage || !foldedUsage.length) && (
+        <p className="tb-ov-usage-off">
+          {t("overview.rail.usageUnreadable", {
+            accounts: unreadable
+              .map(({ account, reason }) => `${account.display_name} (${reason})`)
+              .join(", "),
+          })}
+        </p>
+      )}
+      {!ordering && foldedUsage.length > 0 && (
+        <RailToggle
+          buttonRef={usageToggle}
+          open={open === "usage"}
+          title={
+            open === "usage"
+              ? t("overview.rail.usageFold")
+              : t("overview.rail.usageMore", { count: foldedUsage.length })
+          }
+          detail={
+            open === "usage"
+              ? hosts.length
+                ? t("overview.rail.hostsReturn")
+                : ""
+              : [
+                  t("overview.rail.usageHighest", {
+                    percent: formatNumber(
+                      Math.max(
+                        ...foldedUsage.map((account) => quotaReading(account)!.percent_used!),
+                      ),
+                      { maximumFractionDigits: 0 },
+                    ),
+                  }),
+                  unreadable.length &&
+                    t("overview.rail.usageNoReading", { count: unreadable.length }),
+                  hosts.length && t("overview.rail.hostsStepAside"),
+                ]
+                  .filter(Boolean)
+                  .join(" · ")
+          }
+          onToggle={() => toggle("usage")}
+        />
+      )}
+    </section>
+  );
+
+  return (
+    <aside className="tb-ov-rail" aria-label={t("overview.rail.label")}>
+      {hostSection}
+      {usageSection}
     </aside>
   );
 }
