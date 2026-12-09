@@ -2206,7 +2206,9 @@ async def test_runner_context_v2_preserves_pi_rpc_pending_and_retired_owner(
 ):
     from omnigent.inner.pi_executor import PiExecutor, PiSubprocessConfig, _PiRpcSession
 
-    monkeypatch.setattr("omnigent.harnesses.pi_native.main.pi_version", lambda _: None)
+    monkeypatch.setattr(
+        "omnigent.harnesses.pi_native.main.pi_version", lambda *_args, **_kwargs: None
+    )
     executor = PiExecutor(pi_path="/opt/work/bin/pi")
     monkeypatch.setattr(executor, "_ensure_tool_server", AsyncMock(return_value=None))
     monkeypatch.setattr(executor, "_load_gateway_model_wire_apis", AsyncMock(return_value={}))
