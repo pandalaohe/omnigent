@@ -7905,6 +7905,13 @@ def create_app(
             prefix="/v1",
             tags=["hosts"],
         )
+        from omnigent.server.routes.host_file_state import create_host_file_state_router
+
+        app.include_router(
+            create_host_file_state_router(host_registry, host_store, auth_provider=auth_provider),
+            prefix="/v1",
+            tags=["hosts"],
+        )
         app.include_router(
             create_skills_router(
                 host_registry,

@@ -4531,8 +4531,11 @@ class HostProcess:
         """
         from pathlib import Path
 
+        from omnigent.host.file_state import FILE_STATE_OP, handle_file_state_request
         from omnigent.workspace_fs import WorkspaceReaderError, read_repository_branches
 
+        if frame.op == FILE_STATE_OP:
+            return handle_file_state_request(frame)
         try:
             expanded = os.path.expanduser(frame.workspace)
         except (TypeError, ValueError) as exc:

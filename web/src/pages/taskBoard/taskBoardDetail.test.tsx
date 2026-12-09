@@ -580,7 +580,7 @@ it("activates artifact copy by keyboard and hides placeholder path actions", asy
   expect(writeText).toHaveBeenCalledTimes(2);
 });
 
-it("offers file-panel navigation only on the matching linked session and copies the full host", async () => {
+it("offers a file check only on a known host and copies the full host", async () => {
   const { TaskSourceDetails } = await import("./TaskSourceDetails");
   const host = "workstation.example.test";
   const writeText = vi.fn().mockResolvedValue(undefined);
@@ -602,8 +602,9 @@ it("offers file-panel navigation only on the matching linked session and copies 
       />
     </MemoryRouter>,
   );
-  const panelLink = screen.getByRole("link", { name: "Open file in panel" });
-  expect(panelLink).toHaveAttribute("href", "/c/linked?file=%2Fworkspace%2Fnotes.md");
+  // The panel link appears only after a click checks the file (taskFileState.test.tsx).
+  expect(screen.queryByRole("link", { name: "Open file in panel" })).toBeNull();
+  expect(screen.getAllByRole("button", { name: "Open" })).toHaveLength(1);
   const matching = screen.getByTitle(`${host}:/workspace/notes.md`);
   expect(within(matching).getByText("bench")).toHaveAttribute("title", host);
   expect(screen.getByTitle("desk.example.test:/workspace/notes.md")).toBeTruthy();
