@@ -350,8 +350,14 @@ def test_context_v2_history_budget_vetoes_instead_of_truncating():
 
 
 async def test_context_v2_missing_parent_does_not_discard_explicit_side_question(
-    context_v2_native,
+    context_v2_native, monkeypatch
 ):
+    from omnigent.harnesses.codex_native import forwarder as fwd
+    from omnigent.native import _native_forwarder_health as health
+
+    monkeypatch.setattr(fwd, "_forward_health", fwd._ForwardHealth())
+    monkeypatch.setattr(health, "_state", {"last_post_failure": None})
+    monkeypatch.setattr(health, "_last_post_at", {"value": None})
     backend, client, websocket = context_v2_native
     methods = []
 
@@ -366,9 +372,11 @@ async def test_context_v2_missing_parent_does_not_discard_explicit_side_question
         client._pending_requests[message["id"]].set_result({"result": result})
 
     def handle_ap(request: httpx.Request) -> httpx.Response:
-        if request.method == "GET":
+        if request.method == "GET" and request.url.path == "/v1/sessions/conversation/items":
             return httpx.Response(200, json={"data": [{"id": "item_parent"}]})
-        return httpx.Response(202, json={"child_session_id": "conv_side"})
+        if request.method == "POST" and request.url.path == "/v1/sessions/conversation/events":
+            return httpx.Response(202, json={"child_session_id": "conv_side"})
+        raise AssertionError(f"Unexpected AP request: {request.method} {request.url.path}")
 
     websocket.send.side_effect = send
     async with httpx.AsyncClient(

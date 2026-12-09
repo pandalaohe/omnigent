@@ -1218,6 +1218,8 @@ async def test_auto_create_codex_terminal_recovers_without_restarting_healthy_se
     monkeypatch.delenv("DATABRICKS_CONFIG_PROFILE", raising=False)
     monkeypatch.setattr("omnigent.runner._entry._make_auth_token_factory", lambda: None)
 
+    patches: list[tuple[str, Any]] = []
+
     class _SnapshotServerClient:
         """Server client returning a persisted resume thread + one item."""
 
@@ -1268,14 +1270,8 @@ async def test_auto_create_codex_terminal_recovers_without_restarting_healthy_se
             )
 
         async def patch(self, url: str, **kwargs: Any) -> httpx.Response:
-            """
-            Accept session label updates emitted by bridge collision recovery.
-
-            :param url: Request path, e.g. ``"/v1/sessions/conv_..."``.
-            :param kwargs: Request keyword arguments (ignored).
-            :returns: HTTP 200 acknowledgement.
-            """
-            del kwargs
+            """Accept session label updates emitted by bridge collision recovery."""
+            patches.append((url, kwargs.get("json")))
             return httpx.Response(200, json={}, request=httpx.Request("PATCH", url))
 
     class _FakeCodexAppServer:
@@ -1493,8 +1489,25 @@ async def test_auto_create_codex_terminal_recovers_without_restarting_healthy_se
             assert runner_app_mod._AUTO_CODEX_APP_SERVERS[recovered_session_id] is app_servers[1]
             assert runs[1].cancelled is False
         recovered_thread_id = rotated_thread_id if rotated else thread_id
-        expected_servers = [original_server, original_server if reused else app_servers[1]]
         assert len(launched_specs) == 2
+        if recovery_state == "rotated_exited":
+            assert app_servers[1].codex_home != original_server.codex_home
+            expected_servers = [original_server, app_servers[1]]
+            assert patches == [
+                (
+                    f"/v1/sessions/{rotated_session_id}",
+                    {
+                        "labels": {
+                            codex_native_bridge.CODEX_NATIVE_BRIDGE_ID_LABEL_KEY: (
+                                f"{rotated_session_id}-cleared"
+                            )
+                        }
+                    },
+                )
+            ]
+        else:
+            expected_servers = [original_server, original_server]
+            assert patches == []
         for spec, launched_thread_id, expected_server in zip(
             launched_specs, [thread_id, recovered_thread_id], expected_servers, strict=True
         ):
