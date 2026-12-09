@@ -74,7 +74,7 @@ def task_work_labels(body: Mapping[str, Any]) -> tuple[list[str], list[str]]:
             continue
         for key, found in (("host", hosts), ("agent", agents)):
             value = span.get(key)
-            if isinstance(value, str) and value.strip() and "\n" not in value:
+            if isinstance(value, str) and value.strip():
                 found.add(value[:WORK_LABEL_MAX])
     return sorted(hosts), sorted(agents)
 

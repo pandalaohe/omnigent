@@ -18,7 +18,9 @@ from sqlalchemy import and_, case, delete, func, or_, select, tuple_
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.orm import Session, aliased
+from sqlalchemy.sql.selectable import Join
 
 from omnigent.db.db_models import (
     SqlProject,
@@ -122,7 +124,25 @@ SEARCH_STATES = ("closed", "done", "cancelled", "open")
 SEARCH_SORTS = ("relevance", "end", "key", "project")
 _SEARCH_DEFAULT_DIRECTION = {"relevance": "asc", "end": "desc", "key": "asc", "project": "desc"}
 SEARCH_TEXT_LIMIT = 200
-_RELEVANCE_CANDIDATE_CAP = 2000
+
+
+class _SqliteCrossJoin(Join):
+    """Force SQLite to keep the left table outer while compiling to a plain JOIN elsewhere."""
+
+    inherit_cache = True
+
+
+@compiles(_SqliteCrossJoin, "sqlite")
+def _compile_sqlite_cross_join(element: _SqliteCrossJoin, compiler: Any, **kw: Any) -> str:
+    from_kw = {**kw, "asfrom": True}
+    on_kw = {k: v for k, v in kw.items() if k != "asfrom"}
+    return (
+        compiler.process(element.left, **from_kw)
+        + " CROSS JOIN "
+        + compiler.process(element.right, **from_kw)
+        + " ON "
+        + compiler.process(element.onclause, **on_kw)
+    )
 
 
 @dataclass(frozen=True)
@@ -396,9 +416,13 @@ def _upsert_session_task(
 
 
 def _set_search_fields(
-    row: SqlTaskBoardItem, body: dict[str, Any], labels: set[tuple[str, str]]
+    row: SqlTaskBoardItem,
+    body: dict[str, Any],
+    labels: set[tuple[str, str]],
+    *,
+    label_source: dict[str, Any] | None = None,
 ) -> set[tuple[str, str]]:
-    hosts, agents = task_work_labels(body)
+    hosts, agents = task_work_labels(label_source if label_source is not None else body)
     row.search_text = task_search_text(body)
     item_labels = {("host", host) for host in hosts} | {("agent", agent) for agent in agents}
     labels.update(item_labels)
@@ -719,6 +743,31 @@ class TaskBoardStore:
             last_uid = batch[-1].uid
         _apply_counter_deltas(session, owner, scope_deltas, hour_deltas)
 
+    def _record_source_work_labels(self, session: Session, owner: str, source_id: str) -> None:
+        """Populate the owner's visible option catalog when a shadow/staging source publishes."""
+        labels: set[tuple[str, str]] = set()
+        for kind, value in session.execute(
+            select(SqlTaskBoardItemWorkLabel.kind, SqlTaskBoardItemWorkLabel.value)
+            .where(
+                *self._scope(SqlTaskBoardItemWorkLabel, owner),
+                SqlTaskBoardItemWorkLabel.source_id == source_id,
+            )
+            .distinct()
+        ):
+            labels.add((str(kind), str(value)))
+        for group_id in session.scalars(
+            select(SqlTaskBoardItem.group_id)
+            .where(
+                *self._scope(SqlTaskBoardItem, owner),
+                SqlTaskBoardItem.source_id == source_id,
+                SqlTaskBoardItem.group_id != "",
+            )
+            .distinct()
+        ):
+            if group_id:
+                labels.add(("series", str(group_id)[:128]))
+        _record_work_labels(session, owner, labels)
+
     def write(
         self,
         owner: str,
@@ -777,12 +826,20 @@ class TaskBoardStore:
                 if was_visible:
                     _apply_counter_deltas(session, owner, scope_deltas, hour_deltas)
 
+            pending_work_labels: set[tuple[str, str]] = set()
             outcome = apply_snapshot(
                 session,
                 source,
                 report,
                 lambda delta: self._apply_report(
-                    session, owner, source_id, source, delta, timestamp, visible=was_visible
+                    session,
+                    owner,
+                    source_id,
+                    source,
+                    delta,
+                    timestamp,
+                    visible=was_visible,
+                    work_labels_out=pending_work_labels,
                 ),
                 remove_items=remove_items,
                 timestamp=timestamp,
@@ -791,6 +848,10 @@ class TaskBoardStore:
             if was_visible != now_visible:
                 session.flush()
                 self._adjust_source_visibility_counters(session, owner, source_id, add=now_visible)
+                if now_visible:
+                    self._record_source_work_labels(session, owner, source_id)
+            elif now_visible and pending_work_labels:
+                _record_work_labels(session, owner, pending_work_labels)
             return outcome
 
         return run_write_transaction(self._writes, "report_tasks", apply)
@@ -805,6 +866,7 @@ class TaskBoardStore:
         timestamp: float,
         *,
         visible: bool = True,
+        work_labels_out: set[tuple[str, str]] | None = None,
     ) -> WriteOutcome:
         if report.group is not None:
             if "title" in report.group:
@@ -896,7 +958,7 @@ class TaskBoardStore:
                 item.project_key = project_key
                 raw_key = body.get("omnigent.ai:key")
                 item.key_text = raw_key[:64] if isinstance(raw_key, str) else ""
-                item_labels = _set_search_fields(item, body, work_labels)
+                item_labels = _set_search_fields(item, body, work_labels, label_source=task)
                 item.source_updated, item.sequence, item.changed_at = (
                     updated,
                     sequence,
@@ -949,7 +1011,10 @@ class TaskBoardStore:
             )
         if item_label_updates:
             _sync_item_work_labels(session, owner, source_id, item_label_updates, preexisting_uids)
-        _record_work_labels(session, owner, work_labels)
+        if work_labels_out is not None:
+            work_labels_out.update(work_labels)
+        elif visible:
+            _record_work_labels(session, owner, work_labels)
         if report.group is not None and complete:
             version = report.group["updated"]
             if source.complete_version is not None and utc_sort_key(version) < utc_sort_key(
@@ -2490,19 +2555,25 @@ class TaskBoardStore:
         is_open = query.state == "open"
         time_column: Any = item.changed_at if is_open else item.closed_key
         rank: Any = None
+        bucket_predicates: dict[int, Any] = {}
         if term:
             key_lower = func.lower(item.key_text)
+            title_lower = func.lower(func.coalesce(item.body["title"].as_string(), ""))
+            exact_key = key_lower == term
+            prefix_key = key_lower.startswith(term, autoescape=True)
+            title_match = title_lower.contains(term, autoescape=True)
             rank = case(
-                (key_lower == term, 0),
-                (key_lower.startswith(term, autoescape=True), 1),
-                (
-                    func.lower(func.coalesce(item.body["title"].as_string(), "")).contains(
-                        term, autoescape=True
-                    ),
-                    2,
-                ),
+                (exact_key, 0),
+                (prefix_key, 1),
+                (title_match, 2),
                 else_=3,
             )
+            bucket_predicates = {
+                0: exact_key,
+                1: and_(~exact_key, prefix_key),
+                2: and_(~prefix_key, title_match),
+                3: and_(~prefix_key, ~title_match),
+            }
         keys: tuple[Any, ...]
         kinds: str
         if sort == "relevance":
@@ -2521,6 +2592,8 @@ class TaskBoardStore:
                     value: Any = raw
                     if kind == "i":
                         value = int(raw)
+                        if sort == "relevance" and value not in {0, 1, 2, 3}:
+                            raise ValueError
                     elif kind in "fF":
                         value = float(raw)
                         if not math.isfinite(value):
@@ -2531,8 +2604,8 @@ class TaskBoardStore:
         descending = direction == "desc"
 
         def read(session: Session) -> tuple[list[dict[str, Any]], str | None]:
-            visible = [
-                src.source_id
+            visible_generations = {
+                src.source_id: source_pin(src)["sourceGeneration"]
                 for src in session.scalars(
                     select(SqlTaskBoardSource).where(
                         *self._scope(SqlTaskBoardSource, owner),
@@ -2540,7 +2613,8 @@ class TaskBoardStore:
                     )
                 )
                 if not is_shadow(src) and source_pin(src)["phase"] != "staging"
-            ]
+            }
+            visible = list(visible_generations)
             if not visible:
                 return [], None
             label_filters = [
@@ -2552,18 +2626,15 @@ class TaskBoardStore:
             if label_driven:
                 first_kind, first_value = label_filters[0]
                 primary_lbl = aliased(SqlTaskBoardItemWorkLabel)
+                join_cond = and_(
+                    item.workspace_id == primary_lbl.workspace_id,
+                    item.owner_id == primary_lbl.owner_id,
+                    item.source_id == primary_lbl.source_id,
+                    item.uid == primary_lbl.uid,
+                )
                 statement = (
                     select(item)
-                    .select_from(primary_lbl)
-                    .join(
-                        item,
-                        and_(
-                            item.workspace_id == primary_lbl.workspace_id,
-                            item.owner_id == primary_lbl.owner_id,
-                            item.source_id == primary_lbl.source_id,
-                            item.uid == primary_lbl.uid,
-                        ),
-                    )
+                    .select_from(_SqliteCrossJoin(primary_lbl, item, join_cond))
                     .where(
                         *self._scope(primary_lbl, owner),
                         primary_lbl.kind == first_kind,
@@ -2613,34 +2684,56 @@ class TaskBoardStore:
             if term:
                 statement = statement.where(item.search_text.contains(term, autoescape=True))
             ordered = [key.desc() if descending else key.asc() for key in keys]
+            rows: list[Any]
             if sort == "relevance":
-                # Keep label-only queries driving from task_board_item_work_labels instead of
-                # walking ix_task_board_items_closed_key across unrelated rows on SQLite.
-                order_time = (
-                    (time_column + 0.0)
-                    if label_driven and after_ts is None and before_ts is None
-                    else time_column
+                # Query the four discrete relevance tiers in order so exact/prefix key matches
+                # are never displaced by newer title/next hits, with bounded keyset LIMIT per tier.
+                bucket_order = (3, 2, 1, 0) if descending else (0, 1, 2, 3)
+                start_idx = bucket_order.index(position[0]) if position else 0
+                bucket_order_cols = (
+                    (time_column.asc(), item.uid.desc(), item.source_id.desc())
+                    if descending
+                    else (time_column.desc(), item.uid.asc(), item.source_id.asc())
                 )
-                candidates = (
-                    statement.with_only_columns(item.source_id, item.uid)
-                    .order_by(order_time.desc(), item.uid.desc(), item.source_id.desc())
-                    .limit(_RELEVANCE_CANDIDATE_CAP)
-                    .subquery()
-                )
-                ranked_stmt = (
-                    select(item, rank)
-                    .join(
-                        candidates,
-                        and_(
-                            item.source_id == candidates.c.source_id,
-                            item.uid == candidates.c.uid,
-                        ),
-                    )
-                    .where(*self._scope(item, owner))
-                )
-                if position:
-                    ranked_stmt = ranked_stmt.where(_keyset(keys, position, descending=descending))
-                rows = session.execute(ranked_stmt.order_by(*ordered).limit(query.limit + 1)).all()
+                rows = []
+                for bucket_rank in bucket_order[start_idx:]:
+                    remaining = query.limit + 1 - len(rows)
+                    if remaining <= 0:
+                        break
+                    bucket_stmt = statement.where(bucket_predicates[bucket_rank])
+                    if position and bucket_rank == position[0]:
+                        pos_time = -position[1]
+                        pos_uid, pos_src = position[2], position[3]
+                        if descending:
+                            bucket_stmt = bucket_stmt.where(
+                                time_column >= pos_time,
+                                or_(
+                                    time_column > pos_time,
+                                    and_(time_column == pos_time, item.uid < pos_uid),
+                                    and_(
+                                        time_column == pos_time,
+                                        item.uid == pos_uid,
+                                        item.source_id < pos_src,
+                                    ),
+                                ),
+                            )
+                        else:
+                            bucket_stmt = bucket_stmt.where(
+                                time_column <= pos_time,
+                                or_(
+                                    time_column < pos_time,
+                                    and_(time_column == pos_time, item.uid > pos_uid),
+                                    and_(
+                                        time_column == pos_time,
+                                        item.uid == pos_uid,
+                                        item.source_id > pos_src,
+                                    ),
+                                ),
+                            )
+                    for item_row in session.scalars(
+                        bucket_stmt.order_by(*bucket_order_cols).limit(remaining)
+                    ):
+                        rows.append((item_row, bucket_rank))
             else:
                 if position:
                     lead = keys[0]
@@ -2649,11 +2742,14 @@ class TaskBoardStore:
                     )
                     statement = statement.where(_keyset(keys, position, descending=descending))
                 select_rank = statement.add_columns(rank) if rank is not None else statement
-                rows = session.execute(select_rank.order_by(*ordered).limit(query.limit + 1)).all()
+                rows = list(session.execute(select_rank.order_by(*ordered).limit(query.limit + 1)))
             page = rows[: query.limit]
             entries = self._entries(session, owner, [row[0] for row in page], history=False)
-            if rank is not None:
-                for entry, row in zip(entries, page, strict=True):
+            for entry, row in zip(entries, page, strict=True):
+                source_gen = visible_generations.get(row[0].source_id)
+                if source_gen:
+                    entry["omnigent.ai:sourceGeneration"] = source_gen
+                if rank is not None:
                     entry["omnigent.ai:relevance"] = int(row[1])
             next_cursor = None
             if len(rows) > query.limit:

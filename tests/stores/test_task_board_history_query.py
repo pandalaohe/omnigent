@@ -500,6 +500,12 @@ def test_search_cost_is_flat_and_pg_uses_indexes(db_uri: str, store: TaskBoardSt
         "unfiltered_end": SearchQuery(),
         "text_project": SearchQuery(text="target board", project="src:target-src"),
         "text_host": SearchQuery(text="target board", host="alpha"),
+        "host_end": SearchQuery(host="alpha", sort="end"),
+        "host_key": SearchQuery(host="alpha", sort="key"),
+        "host_project": SearchQuery(host="alpha", sort="project"),
+        "host_relevance_from": SearchQuery(
+            text="target board", host="alpha", after="2026-12-01T00:00:00Z", sort="relevance"
+        ),
         "sparse_host_miss": SearchQuery(text="target board", host="missing-host"),
         "agent": SearchQuery(project="src:target-src", agent="claude"),
         "series": SearchQuery(series="tgt-series"),
@@ -617,6 +623,10 @@ def test_search_cost_is_flat_and_pg_uses_indexes(db_uri: str, store: TaskBoardSt
                 "open_project",
                 "text_project",
                 "text_host",
+                "host_end",
+                "host_key",
+                "host_project",
+                "host_relevance_from",
                 "sparse_host_miss",
                 "agent",
                 "series",
@@ -642,12 +652,15 @@ def test_search_cost_is_flat_and_pg_uses_indexes(db_uri: str, store: TaskBoardSt
         for label, query in pg_queries:
             captured.clear()
             store.search_items(OWNER, query)
-            statement, params = next(
+            matched_stmts = [
                 (stmt, params)
                 for stmt, params in captured
                 if stmt.lstrip().upper().startswith("SELECT") and "FROM task_board_items" in stmt
-            )
-            plans.append((label, statement, params))
+            ]
+            assert matched_stmts, label
+            for idx, (statement, params) in enumerate(matched_stmts):
+                plan_label = label if len(matched_stmts) == 1 else f"{label}[{idx}]"
+                plans.append((plan_label, statement, params))
         with engine.begin() as conn:
             conn.exec_driver_sql("SET LOCAL random_page_cost = 1.1")
             for label, statement, params in plans:
@@ -659,7 +672,7 @@ def test_search_cost_is_flat_and_pg_uses_indexes(db_uri: str, store: TaskBoardSt
                 _collect_plan(raw[0]["Plan"], types, work)
                 assert "Seq Scan" not in types, f"{label} used Seq Scan: {types}"
                 assert any("Index" in node for node in types), f"{label} lacked index: {types}"
-                if label != "unfiltered_end":
+                if not label.startswith("unfiltered_end"):
                     for node, touched in work:
                         assert touched <= 120, f"{label} {node} touched {touched} rows"
     finally:
@@ -667,3 +680,309 @@ def test_search_cost_is_flat_and_pg_uses_indexes(db_uri: str, store: TaskBoardSt
         if is_sqlite:
             event.remove(engine, "connect", _on_sqlite_connect)
             engine.dispose()
+
+
+def test_relevance_never_drops_exact_key_behind_newer_matches(db_uri: str) -> None:
+    """Bucketed relevance ranks exact keys ahead of >2,000 newer title matches."""
+    store = TaskBoardStore(db_uri)
+    exact_old = _task(
+        "exact-old",
+        progress="completed",
+        title="Unrelated heading",
+        progressUpdated="2026-12-01T00:00:00Z",
+        **{"omnigent.ai:key": "REL-77"},
+    )
+    prefix_mid = _task(
+        "prefix-mid",
+        progress="completed",
+        title="Other heading",
+        progressUpdated="2026-12-01T00:01:00Z",
+        **{"omnigent.ai:key": "REL-770"},
+    )
+    next_mid = _task(
+        "next-mid",
+        progress="completed",
+        title="Plain task",
+        progressUpdated="2026-12-01T00:02:00Z",
+        **{"omnigent.ai:key": "OTH-1", "omnigent.ai:next": "Follow up REL-77"},
+    )
+    newer_titles = [
+        _task(
+            f"title-{idx:04d}",
+            progress="completed",
+            title=f"Mentions REL-77 case {idx}",
+            progressUpdated=(
+                f"2026-12-08T{(idx // 3600) % 24:02d}:{(idx // 60) % 60:02d}:{idx % 60:02d}Z"
+            ),
+            **{"omnigent.ai:key": f"TIT-{idx}"},
+        )
+        for idx in range(2010)
+    ]
+    store.write(OWNER, "rel-src", _parse(_group(exact_old, prefix_mid, next_mid)), NOW)
+    for start in range(0, len(newer_titles), 500):
+        store.write(OWNER, "rel-src", _parse(_group(*newer_titles[start : start + 500])), NOW)
+
+    page1, cursor1 = store.search_items(
+        OWNER, SearchQuery(text="rel-77", project="src:rel-src", sort="relevance", limit=3)
+    )
+    assert [row["uid"] for row in page1] == ["exact-old", "prefix-mid", "title-2009"]
+    assert [row["omnigent.ai:relevance"] for row in page1] == [0, 1, 2]
+    assert cursor1 is not None
+
+    page2, _ = store.search_items(
+        OWNER,
+        SearchQuery(
+            text="rel-77", project="src:rel-src", sort="relevance", cursor=cursor1, limit=3
+        ),
+    )
+    assert [row["uid"] for row in page2] == ["title-2008", "title-2007", "title-2006"]
+    assert all(row["omnigent.ai:relevance"] == 2 for row in page2)
+
+    desc_page, _ = store.search_items(
+        OWNER,
+        SearchQuery(
+            text="rel-77", project="src:rel-src", sort="relevance", direction="desc", limit=2
+        ),
+    )
+    assert [row["uid"] for row in desc_page] == ["next-mid", "title-0000"]
+    assert [row["omnigent.ai:relevance"] for row in desc_page] == [3, 2]
+
+
+def test_compacted_work_labels_and_newline_values_remain_searchable(db_uri: str) -> None:
+    """In-flight report compaction preserves folded work labels and supports newline values."""
+    store = TaskBoardStore(db_uri)
+    spans = [
+        {
+            "session": f"sess-{idx:03d}",
+            "host": "folded-host" if idx == 10 else "kept-host",
+            "agent": "folded-agent" if idx == 10 else "kept-agent",
+            "from": f"2026-12-02T{(idx // 60):02d}:{idx % 60:02d}:00Z",
+            "to": f"2026-12-02T{(idx // 60):02d}:{idx % 60:02d}:30Z",
+        }
+        for idx in range(205)
+    ]
+    compacted_task = _closed(
+        "compacted-1",
+        1,
+        title="Heavy history task",
+        **{"omnigent.ai:workedBy": spans},
+    )
+    newline_task = _closed(
+        "newline-1",
+        2,
+        title="Newline host task",
+        **{
+            "omnigent.ai:workedBy": [
+                {
+                    "session": "sess-nl",
+                    "host": "rack-1\nzone-a",
+                    "agent": "agent\nv2",
+                    "from": STAMP,
+                }
+            ]
+        },
+    )
+    store.write(OWNER, "cmp-src", _parse(_group(compacted_task, newline_task)), NOW)
+
+    folded_host_rows, _ = store.search_items(OWNER, SearchQuery(host="folded-host"))
+    assert [row["uid"] for row in folded_host_rows] == ["compacted-1"]
+    folded_agent_rows, _ = store.search_items(OWNER, SearchQuery(agent="folded-agent"))
+    assert [row["uid"] for row in folded_agent_rows] == ["compacted-1"]
+    nl_host_rows, _ = store.search_items(OWNER, SearchQuery(host="rack-1\nzone-a"))
+    assert [row["uid"] for row in nl_host_rows] == ["newline-1"]
+    nl_agent_rows, _ = store.search_items(OWNER, SearchQuery(agent="agent\nv2"))
+    assert [row["uid"] for row in nl_agent_rows] == ["newline-1"]
+
+    options = store.read_search_options(OWNER)
+    assert "folded-host" in options["hosts"]
+    assert "rack-1\nzone-a" in options["hosts"]
+    assert "folded-agent" in options["agents"]
+    assert "agent\nv2" in options["agents"]
+
+
+def test_search_options_exclude_shadow_sources_and_keep_archived_items(db_uri: str) -> None:
+    """Options hide shadow/staging sources until published while retaining archived items."""
+    from omnigent.stores.task_board_snapshots import SnapshotOutcome, digest
+
+    store = TaskBoardStore(db_uri)
+    # Visible source with an item that later becomes archived (gone_at set).
+    live_item = _closed(
+        "vis-1",
+        1,
+        title="Visible then archived",
+        **{
+            "omnigent.ai:group": {"id": "vis-series", "name": "Visible Series"},
+            "omnigent.ai:workedBy": [
+                {"session": "s1", "host": "vis-host", "agent": "vis-agent", "from": STAMP}
+            ],
+        },
+    )
+    store.write(OWNER, "vis-src", _parse(_group(live_item)), NOW)
+    # Mark vis-1 archived via a complete report omitting it.
+    store.write(
+        OWNER,
+        "vis-src",
+        _parse(
+            {
+                "@type": "Group",
+                "uid": "g",
+                "updated": "2026-12-08T07:00:00Z",
+                "omnigent.ai:complete": "all",
+                "entries": [],
+            }
+        ),
+        NOW,
+    )
+    # Shadow source must not leak series/host/agent into /search/options.
+    shadow_item = _closed(
+        "sh-1",
+        1,
+        title="Shadow task",
+        **{
+            "omnigent.ai:group": {"id": "shadow-series", "name": "Shadow"},
+            "omnigent.ai:workedBy": [
+                {"session": "s2", "host": "shadow-host", "agent": "shadow-agent", "from": STAMP}
+            ],
+        },
+    )
+    store.write(
+        OWNER,
+        "shadow-src",
+        _parse(
+            {
+                "@type": "Group",
+                "uid": "g-sh",
+                "updated": STAMP,
+                "omnigent.ai:shadow": True,
+                "entries": [shadow_item],
+            }
+        ),
+        NOW,
+    )
+    # Staging snapshot must stay hidden until published.
+    staged_item = _closed(
+        "st-1",
+        1,
+        title="Staged task",
+        **{
+            "omnigent.ai:group": {"id": "staged-series", "name": "Staged"},
+            "omnigent.ai:workedBy": [
+                {"session": "s3", "host": "staged-host", "agent": "staged-agent", "from": STAMP}
+            ],
+        },
+    )
+    snap_meta: dict[str, Any] = {
+        "@type": "Group",
+        "uid": "g-st",
+        "updated": STAMP,
+        "omnigent.ai:sourceDisplay": {"version": 1, "asOf": STAMP, "timeZone": "UTC"},
+    }
+    snap_doc = {"group": snap_meta, "tasks": [staged_item], "removedUids": []}
+    snap_hdr = {
+        "id": "st-snap",
+        "baseId": None,
+        "chunkCount": 1,
+        "expectedTaskCount": 1,
+        "contentHash": digest(snap_doc),
+        "coverageFrom": "2026-11-01",
+        "coverageTo": "2026-12-09",
+    }
+    begin = store.write(
+        OWNER,
+        "stage-src",
+        _parse(
+            {
+                **snap_meta,
+                "entries": [],
+                "omnigent.ai:sourceDisplay": {
+                    **snap_meta["omnigent.ai:sourceDisplay"],
+                    "snapshot": {**snap_hdr, "operation": "begin"},
+                },
+            }
+        ),
+        NOW,
+    )
+    assert isinstance(begin, SnapshotOutcome)
+    s_gen = begin.snapshot["sourceGeneration"]
+    store.write(
+        OWNER,
+        "stage-src",
+        _parse(
+            {
+                **snap_meta,
+                "entries": [staged_item],
+                "omnigent.ai:sourceDisplay": {
+                    **snap_meta["omnigent.ai:sourceDisplay"],
+                    "snapshot": {
+                        **snap_hdr,
+                        "sourceGeneration": s_gen,
+                        "operation": "append",
+                        "chunkIndex": 0,
+                    },
+                },
+            }
+        ),
+        NOW,
+    )
+
+    options_before = store.read_search_options(OWNER)
+    assert "vis-series" in options_before["series"]
+    assert "vis-host" in options_before["hosts"]
+    assert "vis-agent" in options_before["agents"]
+    assert "shadow-series" not in options_before["series"]
+    assert "shadow-host" not in options_before["hosts"]
+    assert "shadow-agent" not in options_before["agents"]
+    assert "staged-series" not in options_before["series"]
+    assert "staged-host" not in options_before["hosts"]
+    assert "staged-agent" not in options_before["agents"]
+
+    # Publishing the staging snapshot makes its labels visible in /search/options.
+    store.write(
+        OWNER,
+        "stage-src",
+        _parse(
+            {
+                **snap_meta,
+                "entries": [],
+                "omnigent.ai:sourceDisplay": {
+                    **snap_meta["omnigent.ai:sourceDisplay"],
+                    "snapshot": {**snap_hdr, "sourceGeneration": s_gen, "operation": "publish"},
+                },
+            }
+        ),
+        NOW,
+    )
+    options_after = store.read_search_options(OWNER)
+    assert "staged-series" in options_after["series"]
+    assert "staged-host" in options_after["hosts"]
+    assert "staged-agent" in options_after["agents"]
+
+
+def test_search_attaches_source_generation_and_rejects_recreated_source(db_uri: str) -> None:
+    """Search rows carry sourceGeneration so archived detail reads reject recreated sources."""
+    store = TaskBoardStore(db_uri)
+    store.write(
+        OWNER,
+        "rec-src",
+        _parse(_group(_closed("same-uid", 1, title="Original archived task"))),
+        NOW,
+    )
+    rows, _ = store.search_items(OWNER, SearchQuery(project="src:rec-src"))
+    assert len(rows) == 1
+    old_gen = rows[0].get("omnigent.ai:sourceGeneration")
+    assert isinstance(old_gen, str) and old_gen
+    # Same generation succeeds.
+    detail = store.get_item(OWNER, "rec-src", "same-uid", source_generation=old_gen)
+    assert detail is not None and detail["title"] == "Original archived task"
+    # Delete and recreate the source with the same source_id and uid.
+    store.delete_source(OWNER, "rec-src")
+    store.write(
+        OWNER,
+        "rec-src",
+        _parse(_group(_closed("same-uid", 2, title="Replacement task"))),
+        NOW,
+    )
+    with pytest.raises(ReportError) as exc:
+        store.get_item(OWNER, "rec-src", "same-uid", source_generation=old_gen)
+    assert exc.value.code == "source_generation_changed"
+    assert exc.value.status == 409

@@ -107,6 +107,27 @@ def _backfill_upgrade(conn: sa.Connection) -> None:
         sa.Column("source_id", _key(64)),
         sa.Column("uid", _key(255)),
     )
+    sources = sa.Table(
+        "task_board_sources",
+        meta,
+        sa.Column("workspace_id", sa.BigInteger),
+        sa.Column("owner_id", _key(128)),
+        sa.Column("source_id", _key(64)),
+        sa.Column("snapshot_state", sa.JSON),
+    )
+    visible_sources: set[tuple[int, str, str]] = set()
+    for ws, owner, src_id, snap_state in conn.execute(
+        sa.select(
+            sources.c.workspace_id,
+            sources.c.owner_id,
+            sources.c.source_id,
+            sources.c.snapshot_state,
+        )
+    ):
+        state = _decode_json(snap_state)
+        if state.get("shadow") or state.get("phase") == "staging":
+            continue
+        visible_sources.add((int(ws), str(owner), str(src_id)))
     seen_catalog: set[tuple[int, str, str, str]] = {
         (int(ws), str(owner), str(kind), str(value))
         for ws, owner, kind, value in conn.execute(
@@ -155,8 +176,9 @@ def _backfill_upgrade(conn: sa.Connection) -> None:
                         "v_search": search,
                     }
                 )
+            is_visible = (ws, owner, src) in visible_sources
             group_id = str(row.group_id or "")
-            if group_id:
+            if is_visible and group_id:
                 series_key = (ws, owner, "series", group_id[:128])
                 if series_key not in seen_catalog:
                     seen_catalog.add(series_key)
@@ -172,17 +194,18 @@ def _backfill_upgrade(conn: sa.Connection) -> None:
                 batch_item_keys.append((ws, owner, src, uid))
                 for kind, found in (("host", hosts), ("agent", agents)):
                     for value in found:
-                        cat_key = (ws, owner, kind, value)
-                        if cat_key not in seen_catalog:
-                            seen_catalog.add(cat_key)
-                            new_catalog.append(
-                                {
-                                    "workspace_id": ws,
-                                    "owner_id": owner,
-                                    "kind": kind,
-                                    "value": value,
-                                }
-                            )
+                        if is_visible:
+                            cat_key = (ws, owner, kind, value)
+                            if cat_key not in seen_catalog:
+                                seen_catalog.add(cat_key)
+                                new_catalog.append(
+                                    {
+                                        "workspace_id": ws,
+                                        "owner_id": owner,
+                                        "kind": kind,
+                                        "value": value,
+                                    }
+                                )
                         desired_item_labels.append((ws, owner, kind, value, src, uid))
         if updates:
             conn.execute(
@@ -377,10 +400,81 @@ def _preflight_deeper_downgrade() -> None:
         session_tasks._preflight_lossless_downgrade(op.get_bind())
 
 
+def _preflight_lossless_downgrade(conn: sa.Connection) -> None:
+    """Refuse downgrade before any DDL if compacted work labels cannot be rebuilt from body."""
+    inspector = sa.inspect(conn)
+    if _ITEM_LABELS_TABLE not in set(inspector.get_table_names()):
+        return
+    meta = sa.MetaData()
+    items = sa.Table(
+        "task_board_items",
+        meta,
+        sa.Column("workspace_id", sa.BigInteger),
+        sa.Column("owner_id", _key(128)),
+        sa.Column("source_id", _key(64)),
+        sa.Column("uid", _key(255)),
+        sa.Column("body", sa.JSON),
+    )
+    item_labels = sa.Table(
+        _ITEM_LABELS_TABLE,
+        meta,
+        sa.Column("workspace_id", sa.BigInteger),
+        sa.Column("owner_id", _key(128)),
+        sa.Column("kind", sa.String(8)),
+        sa.Column("value", _key(128)),
+        sa.Column("source_id", _key(64)),
+        sa.Column("uid", _key(255)),
+    )
+    last_pk: tuple[int, str, str, str] | None = None
+    while True:
+        stmt = (
+            sa.select(
+                items.c.workspace_id,
+                items.c.owner_id,
+                items.c.source_id,
+                items.c.uid,
+                items.c.body,
+            )
+            .order_by(items.c.workspace_id, items.c.owner_id, items.c.source_id, items.c.uid)
+            .limit(_BATCH_SIZE)
+        )
+        if last_pk is not None:
+            stmt = stmt.where(_pk_after(items, last_pk))
+        batch = conn.execute(stmt).all()
+        if not batch:
+            break
+        for row in batch:
+            body = _decode_json(row.body)
+            compacted = body.get("omnigent.ai:workedByCompacted")
+            if not (type(compacted) is int and compacted > 0):
+                continue
+            hosts, agents = task_work_labels(body)
+            recoverable = {("host", h) for h in hosts} | {("agent", a) for a in agents}
+            indexed = {
+                (str(kind), str(val))
+                for kind, val in conn.execute(
+                    sa.select(item_labels.c.kind, item_labels.c.value).where(
+                        item_labels.c.workspace_id == int(row.workspace_id),
+                        item_labels.c.owner_id == str(row.owner_id),
+                        item_labels.c.source_id == str(row.source_id),
+                        item_labels.c.uid == str(row.uid),
+                    )
+                )
+            }
+            if indexed - recoverable:
+                raise RuntimeError(
+                    "Cannot downgrade a90c20261209: task_board_item_work_labels retains "
+                    f"compacted work labels for ({row.source_id}, {row.uid}) not present in body"
+                )
+        last = batch[-1]
+        last_pk = (int(last.workspace_id), str(last.owner_id), str(last.source_id), str(last.uid))
+
+
 def downgrade() -> None:
     """Drop derived search structures and restore the narrow key index idempotently."""
     _preflight_deeper_downgrade()
     bind = op.get_bind()
+    _preflight_lossless_downgrade(bind)
     with sqlite_ddl_savepoint("a90_downgrade"):
         flush_cockroachdb_schema_change()
         inspector = sa.inspect(bind)

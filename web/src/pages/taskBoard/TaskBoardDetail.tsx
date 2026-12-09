@@ -149,6 +149,10 @@ export function TaskBoardDetail({
   const [{ hostAliases }] = useBoardPreferences();
   const hosts = client.getQueryData<SystemStatusView>(["taskBoard", "system"])?.hosts ?? [];
   const archived = Boolean(task["omnigent.ai:gone"]);
+  const detailSnapshot = archived ? undefined : sourceCache?.pin?.id;
+  const detailGeneration = archived
+    ? task["omnigent.ai:sourceGeneration"]
+    : (sourceCache?.pin?.sourceGeneration ?? task["omnigent.ai:sourceGeneration"]);
   const query = useQuery({
     queryKey: [
       "taskBoard",
@@ -156,12 +160,17 @@ export function TaskBoardDetail({
       task["omnigent.ai:source"],
       task.uid,
       task.updated,
-      archived ? undefined : sourceCache?.pin?.id,
-      archived ? undefined : sourceCache?.pin?.sourceGeneration,
+      detailSnapshot,
+      detailGeneration,
     ],
     queryFn: () =>
       readBoardJson<BoardTask>(
-        `/v1/me/tasks/item?${new URLSearchParams({ source: task["omnigent.ai:source"], uid: task.uid, ...(!archived && sourceCache?.pin?.id ? { snapshot: sourceCache.pin.id, source_generation: sourceCache.pin.sourceGeneration } : {}) })}`,
+        `/v1/me/tasks/item?${new URLSearchParams({
+          source: task["omnigent.ai:source"],
+          uid: task.uid,
+          ...(detailSnapshot ? { snapshot: detailSnapshot } : {}),
+          ...(detailGeneration ? { source_generation: detailGeneration } : {}),
+        })}`,
       ),
     enabled: archived || !sourceCache || (!!sourceCache.pin && sourceCache.pin.phase !== "staging"),
     retry: false,
@@ -169,10 +178,10 @@ export function TaskBoardDetail({
     refetchInterval: cadence,
   });
   const archivedDisplay = useQuery({
-    queryKey: ["taskBoard", "sourceDisplay", task["omnigent.ai:source"]],
+    queryKey: ["taskBoard", "sourceDisplay", task["omnigent.ai:source"], detailGeneration],
     queryFn: () =>
       readBoardJson<{ display: SourceDisplay }>(
-        `/v1/me/tasks/sources/${encodeURIComponent(task["omnigent.ai:source"])}/display`,
+        `/v1/me/tasks/sources/${encodeURIComponent(task["omnigent.ai:source"])}/display${detailGeneration ? `?${new URLSearchParams({ source_generation: detailGeneration })}` : ""}`,
       ),
     enabled: archived,
     retry: false,

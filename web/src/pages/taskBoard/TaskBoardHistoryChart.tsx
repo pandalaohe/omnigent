@@ -124,7 +124,12 @@ export function TaskBoardHistoryChart({
     }),
     cmax = Math.max(1, ...costs.map((c) => c ?? 0));
   return (
-    <div ref={ref} className="h-river" role="group" aria-label={t("g6.river")}>
+    <div
+      ref={ref}
+      className={onRange ? "h-river h-river--brush" : "h-river"}
+      role="group"
+      aria-label={t(onRange ? "g6.river" : "g6.riverStatic")}
+    >
       <div className="r-head">
         <b>
           {t(

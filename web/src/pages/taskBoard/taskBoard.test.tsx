@@ -151,7 +151,12 @@ it("opens the former Log view as History without querying tasks", async () => {
   mocks.tasks.mockImplementation(async (path: string) => {
     const url = new URL(path, "https://example.test");
     if (url.pathname.endsWith("/summary")) return Response.json({ projects: [] });
-    if (url.pathname.endsWith("/counts")) return Response.json({ hours: [] });
+    if (url.pathname.endsWith("/counts"))
+      return Response.json({
+        hours: [
+          { project: "src:tracker", hourUtc: new Date().toISOString(), closed: 4, opened: 5 },
+        ],
+      });
     if (url.pathname.endsWith("/project-usage")) return new Response(null, { status: 404 });
     if (url.pathname.endsWith("/search/options"))
       return Response.json({ hosts: ["alpha"], agents: ["claude"], series: ["old-series"] });
@@ -184,6 +189,7 @@ it("queries history through the real page and opens an archived task", async () 
     title: "Archive recovery",
     progress: "completed",
     "omnigent.ai:source": "tracker",
+    "omnigent.ai:sourceGeneration": "gen-archive",
     "omnigent.ai:key": "AR-1",
     "omnigent.ai:gone": { at: "2020-02-01T00:00:00Z" },
     progressUpdated: new Date().toISOString(),
@@ -256,7 +262,12 @@ it("queries history through the real page and opens an archived task", async () 
       if (usageCalls === 1) return new Response(null, { status: 500 });
       return Response.json({ projects: [], truncated: true });
     }
-    if (url.pathname.endsWith("/counts")) return Response.json({ hours: [] });
+    if (url.pathname.endsWith("/counts"))
+      return Response.json({
+        hours: [
+          { project: "src:tracker", hourUtc: new Date().toISOString(), closed: 4, opened: 5 },
+        ],
+      });
     if (url.pathname.endsWith("/item"))
       return Response.json(url.searchParams.get("uid") === "live-closed" ? liveClosed : archived);
     if (url.pathname.endsWith("/history")) return Response.json({ entries: [] });
@@ -271,6 +282,10 @@ it("queries history through the real page and opens an archived task", async () 
       "Per-project cost, tokens and models are partial because usage reached the server row limit.",
     ),
   ).toBeTruthy();
+  // Summary chart renders without brush sliders or crosshair class.
+  const river = await screen.findByRole("group", { name: "Closed tasks by date" });
+  expect(river.className).not.toContain("h-river--brush");
+  expect(screen.queryAllByRole("slider")).toHaveLength(0);
   // Clicking a non-button cell on a Summary project row jumps to Query for that project.
   const summaryCell = await screen.findByText("4 ended · 1 open");
   fireEvent.click(summaryCell);
@@ -309,8 +324,8 @@ it("queries history through the real page and opens an archived task", async () 
   expect(
     within(screen.getByRole("region", { name: "Query" })).getByRole("status").textContent,
   ).toContain("more than 2");
-  // Clicking a non-button cell on an archived row opens one detail, resolves /sources/{id}/display
-  // without stale snapshot pins, and restores focus on close.
+  // Clicking a non-button cell on an archived row opens one detail, pins /item and /display
+  // to the archived row's sourceGeneration (without stale snapshot), and restores focus on close.
   fireEvent.click(screen.getByText("AR-1"));
   const detail = await screen.findByRole("region", { name: "Details: Archive recovery" });
   expect(view.container.querySelectorAll(".tb-dc")).toHaveLength(1);
@@ -325,7 +340,13 @@ it("queries history through the real page and opens an archived task", async () 
       (url) => url.pathname === "/v1/me/tasks/item" && url.searchParams.get("uid") === "archive",
     );
   expect(archivedItemRead?.searchParams.has("snapshot")).toBe(false);
-  expect(archivedItemRead?.searchParams.has("source_generation")).toBe(false);
+  expect(archivedItemRead?.searchParams.get("source_generation")).toBe("gen-archive");
+  const archivedDisplayRead = mocks.tasks.mock.calls
+    .map(([path]) => new URL(path, "https://example.test"))
+    .filter((url) => url.pathname === "/v1/me/tasks/sources/tracker/display")
+    .at(-1);
+  expect(archivedDisplayRead?.searchParams.has("snapshot")).toBe(false);
+  expect(archivedDisplayRead?.searchParams.get("source_generation")).toBe("gen-archive");
   fireEvent.click(within(detail).getByRole("button", { name: "Close" }));
   expect(view.container.querySelectorAll(".tb-dc")).toHaveLength(0);
   expect(document.activeElement).toBe(trigger);

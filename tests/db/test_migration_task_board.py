@@ -6,6 +6,7 @@ import importlib
 import json
 from datetime import UTC, datetime
 
+import pytest
 import sqlalchemy as sa
 from alembic import command
 from alembic.migration import MigrationContext
@@ -1310,4 +1311,79 @@ def test_task_board_history_search_migration_upgrade_backfill_downgrade(db_uri: 
             conn.execute(
                 sa.text("DELETE FROM task_board_work_labels WHERE owner_id = :owner"),
                 {"owner": owner},
+            )
+
+
+def test_task_board_history_search_downgrade_refuses_lossy_compacted_labels(
+    db_uri: str,
+) -> None:
+    """Downgrade refuses before any DDL if compacted work labels cannot be rebuilt from body."""
+    engine = get_or_create_engine(db_uri)
+    owner = "mig-lossy-labels@example.test"
+    t0 = datetime(2026, 12, 8, 5, 0, 0, tzinfo=UTC).timestamp()
+    body = json.dumps(
+        {
+            "@type": "Task",
+            "uid": "compacted-1",
+            "updated": "2026-12-08T05:00:00Z",
+            "title": "Compacted item",
+            "progress": "completed",
+            "omnigent.ai:workedByCompacted": 1,
+            "omnigent.ai:workedBy": [
+                {
+                    "session": "s-kept",
+                    "host": "kept-host",
+                    "agent": "kept-agent",
+                    "from": "2026-12-08T05:00:00Z",
+                }
+            ],
+        }
+    )
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                sa.text(
+                    "INSERT INTO task_board_sources "
+                    "(workspace_id, owner_id, source_id, created_at, issues, snapshot_state) "
+                    "VALUES (0, :owner, 'feed-cmp', :t0, '[]', NULL)"
+                ),
+                {"owner": owner, "t0": t0},
+            )
+            conn.execute(
+                sa.text(
+                    "INSERT INTO task_board_items "
+                    "(workspace_id, owner_id, source_id, uid, body, progress, group_id, "
+                    "project_key, key_text, search_text, source_updated, sequence, changed_at) "
+                    "VALUES (0, :owner, 'feed-cmp', 'compacted-1', :body, 'completed', '', "
+                    "'src:feed-cmp', '', 'compacted item', :t0, 0, :t0)"
+                ),
+                {"owner": owner, "body": body, "t0": t0},
+            )
+            conn.execute(
+                sa.text(
+                    "INSERT INTO task_board_item_work_labels "
+                    "(workspace_id, owner_id, kind, value, source_id, uid) VALUES "
+                    "(0, :owner, 'host', 'kept-host', 'feed-cmp', 'compacted-1'), "
+                    "(0, :owner, 'host', 'folded-host', 'feed-cmp', 'compacted-1')"
+                ),
+                {"owner": owner},
+            )
+        with pytest.raises(RuntimeError, match="task_board_item_work_labels"):
+            _alembic_command(db_uri, engine, "downgrade", _HISTORY_SEARCH_PARENT)
+        inspector = sa.inspect(engine)
+        assert "task_board_item_work_labels" in inspector.get_table_names()
+        assert "task_board_work_labels" in inspector.get_table_names()
+        assert "search_text" in {col["name"] for col in inspector.get_columns("task_board_items")}
+    finally:
+        _alembic_command(db_uri, engine, "upgrade", "head")
+        with engine.begin() as conn:
+            conn.execute(
+                sa.text("DELETE FROM task_board_item_work_labels WHERE owner_id = :owner"),
+                {"owner": owner},
+            )
+            conn.execute(
+                sa.text("DELETE FROM task_board_items WHERE owner_id = :owner"), {"owner": owner}
+            )
+            conn.execute(
+                sa.text("DELETE FROM task_board_sources WHERE owner_id = :owner"), {"owner": owner}
             )
