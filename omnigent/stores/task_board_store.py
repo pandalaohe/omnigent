@@ -188,7 +188,10 @@ def _card_summary(row: Any, archived: dict[str, int | None]) -> dict[str, Any]:
         item["keywords"] = {"shelved": True}
     if row.project_key:
         item["omnigent.ai:project"] = row.project_key
-    item["omnigent.ai:groupId"] = row.group_id
+    raw_group = body.get("omnigent.ai:group")
+    body_group_id = raw_group.get("id", "") if isinstance(raw_group, dict) else ""
+    if row.group_id != body_group_id:
+        item["omnigent.ai:groupId"] = row.group_id
     spans = []
     for span in body.get("omnigent.ai:workedBy", []):
         end = span.get("to")
@@ -2172,7 +2175,6 @@ class TaskBoardStore:
             item = {**row.body, "progress": row.progress, "omnigent.ai:source": row.source_id}
             if row.project_key:
                 item["omnigent.ai:project"] = row.project_key
-            item["omnigent.ai:groupId"] = row.group_id
             if (
                 row.source_id == NATIVE_SOURCE
                 and row.project_key
@@ -2182,6 +2184,8 @@ class TaskBoardStore:
                 if row.project_key in native_project_names:
                     compat_group["name"] = native_project_names[row.project_key]
                 item["omnigent.ai:group"] = compat_group
+                # Preserve canonical empty series scope when compatibility group mirrors project.
+                item["omnigent.ai:groupId"] = row.group_id
             item.pop("omnigent.ai:relatedSessions", None)
             work_spans = row.body.get("omnigent.ai:workedBy")
             if row.source_id == NATIVE_SOURCE and work_spans:

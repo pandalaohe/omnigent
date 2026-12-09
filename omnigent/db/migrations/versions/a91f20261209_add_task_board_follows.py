@@ -36,13 +36,18 @@ def upgrade() -> None:
     op.create_index(
         "ix_task_board_attention_events_owner_ref_time",
         "task_board_attention_events",
-        ["workspace_id", "owner_id", "ref", "time", "event_id"],
+        ["workspace_id", "owner_id", "ref", "kind", "time", "event_id"],
     )
     flush_cockroachdb_schema_change()
 
 
 def downgrade() -> None:
-    """Drop the notice lookup index and task_board_follows table."""
+    """Preflight downstream downgrade refusals, then drop index and table."""
+    from omnigent.db.migrations.versions import (
+        a86c20261208_join_task_attention_and_retirements as parent_join,
+    )
+
+    parent_join.downgrade()
     op.drop_index(
         "ix_task_board_attention_events_owner_ref_time",
         table_name="task_board_attention_events",

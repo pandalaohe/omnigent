@@ -3315,6 +3315,7 @@ class SqlTaskBoardAttentionEvent(OmnigentBase):
             "workspace_id",
             "owner_id",
             "ref",
+            "kind",
             "time",
             "event_id",
         ),
