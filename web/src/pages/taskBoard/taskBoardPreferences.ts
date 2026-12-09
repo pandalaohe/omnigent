@@ -162,6 +162,8 @@ function readPreferences(): { preferences: BoardPreferences; storage: StorageSta
     )
       return { preferences: boardDefaults, storage: "invalid" };
     const value = { ...record(legacyValue), ...saved };
+    // The former log view is now a history query preset.
+    if (value.defaultView === "log") value.defaultView = "history";
     const allSupportedViews: readonly string[] = [...boardViews, ...legacyBoardViews];
     const defaultView: AnyBoardView =
       typeof value.defaultView === "string" && allSupportedViews.includes(value.defaultView)

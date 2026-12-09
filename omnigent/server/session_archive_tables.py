@@ -236,6 +236,8 @@ SESSION_TABLES: dict[str, TableRule] = {
     "task_board_close_hours": TableRule(selectors=(), disposition="stays", base="omnigent"),
     "task_board_scope_counts": TableRule(selectors=(), disposition="stays", base="omnigent"),
     "task_board_session_tasks": TableRule(selectors=(), disposition="stays", base="omnigent"),
+    "task_board_work_labels": TableRule(selectors=(), disposition="stays", base="omnigent"),
+    "task_board_item_work_labels": TableRule(selectors=(), disposition="stays", base="omnigent"),
     "user_daily_cost": TableRule(selectors=(), disposition="stays", base="omnigent"),
     "usage_hours": TableRule(selectors=(), disposition="stays", base="omnigent"),
     "usage_hour_agents": TableRule(selectors=(), disposition="stays", base="omnigent"),

@@ -12,7 +12,6 @@ import pytest
 from playwright.sync_api import Page, Request, expect
 
 from tests.browser_ui._layout_helpers import assert_layout
-from tests.browser_ui._task_board_scroll import scroll_to_history_row, wait_for_history_list
 from tests.browser_ui.conftest import BrowserContract
 from tests.browser_ui.test_sessions_appearance import appearance_features as appearance_features
 from tests.browser_ui.test_sessions_appearance import appearance_url as appearance_url
@@ -432,8 +431,70 @@ def test_task_board_display_switch_and_source_list(
         },
     )
     browser_contract.json(
-        "/v1/me/tasks/closed-counts",
-        {"days": [{"day": "2020-01-15", "source": "example", "closed": 2}]},
+        "/v1/me/tasks/summary",
+        {
+            "projects": [
+                {
+                    "project": "src:example",
+                    "opened": 5,
+                    "closed": 2,
+                    "open": 3,
+                    "firstAt": "2026-10-01T00:00:00Z",
+                    "lastClosedAt": "2026-11-06T06:00:00Z",
+                }
+            ]
+        },
+    )
+    browser_contract.json("/v1/me/tasks/project-usage", {"projects": []})
+    browser_contract.json(
+        "/v1/me/tasks/counts",
+        {
+            "closed": 2,
+            "opened": 5,
+            "hours": [
+                {
+                    "hour": "2026-11-06T06:00:00Z",
+                    "project": "src:example",
+                    "closed": 2,
+                    "opened": 0,
+                }
+            ],
+            "projects": [],
+        },
+    )
+    browser_contract.json("/v1/me/tasks/search/options", {"hosts": ["alpha"], "agents": ["codex"]})
+    history_searches: list[dict[str, list[str]]] = []
+
+    def history_search(request) -> dict:
+        query = parse_qs(urlparse(request.url).query)
+        history_searches.append(query)
+        return {
+            "entries": [
+                {
+                    "uid": "drop",
+                    "title": "Drop the legacy endpoint",
+                    "omnigent.ai:source": "example",
+                    "omnigent.ai:project": "src:example",
+                    "omnigent.ai:key": "EX-7",
+                    "progress": "cancelled",
+                    "progressUpdated": "2026-11-06T06:00:00Z",
+                    "omnigent.ai:gone": {"at": "2026-11-06T07:00:00Z"},
+                }
+            ],
+            "more": False,
+        }
+
+    browser_contract.json("/v1/me/tasks/search", history_search)
+    browser_contract.json(
+        "/v1/me/tasks/sources/example/display",
+        {
+            "display": {
+                "version": 1,
+                "asOf": "2026-11-06T07:00:00Z",
+                "timeZone": "UTC",
+                "identity": {"label": source_name},
+            }
+        },
     )
     browser_contract.json(
         "/v1/me/tasks/item",
@@ -627,53 +688,19 @@ def test_task_board_display_switch_and_source_list(
     assert watch_frames and all(frame["type"] == "watch" for frame in watch_frames)
     page.get_by_role("radio", name="History", exact=True).click()
     history = page.get_by_role("region", name="History", exact=True)
-    history_source = history.locator(".h-list").get_by_role(
-        "button", name=re.compile(rf"\b{re.escape(source_name)}\b")
+    expect(
+        history.get_by_text("Nothing is loaded until you search or pick a common query.")
+    ).to_be_visible()
+    assert history_searches == []
+    history.get_by_role("button", name="Cancelled in the last 30 days", exact=True).click()
+    history.get_by_role("button", name="Drop the legacy endpoint", exact=True).click()
+    expect(history.get_by_text("Archived", exact=True)).to_be_visible()
+    assert history_searches and history_searches[0]["state"] == ["cancelled"]
+    history.get_by_role("radio", name="Summary", exact=True).click()
+    expect(history.get_by_role("button", name=source_name, exact=True)).to_be_visible()
+    assert page.locator("main").last.evaluate(
+        "element => element.scrollWidth <= element.clientWidth"
     )
-    history.get_by_role("radio", name="1 year", exact=True).click()
-    history_source.click()
-    history.get_by_role("button", name=re.compile("Earlier checks")).click()
-    expect(history.get_by_text("Earlier recovery check", exact=True)).to_be_visible()
-    old_requests: list[dict[str, list[str]]] = []
-
-    def archived_page(route) -> None:
-        query = parse_qs(urlparse(route.request.url).query)
-        if "closed_before" not in query:
-            route.fallback()
-            return
-        old_requests.append(query)
-        second = "cursor" in query
-        route.fulfill(
-            json={
-                "entries": [
-                    {
-                        "uid": "archived-second" if second else "archived-first",
-                        "title": "Archived second check" if second else "Archived first check",
-                        "omnigent.ai:source": "example",
-                        "omnigent.ai:group": {"id": "archive", "name": "Archive checks"},
-                        "progress": "completed",
-                        "created": "2020-01-15T00:00:00Z",
-                        "progressUpdated": "2020-01-15T02:00:00Z",
-                    }
-                ],
-                **({} if second else {"omnigent.ai:cursor": "second-page"}),
-            }
-        )
-
-    browser_contract.route(
-        re.compile(rf"^{re.escape(appearance_url)}/v1/me/tasks(?:\?.*)?$"), archived_page
-    )
-    history.get_by_role("button", name="Find by month", exact=True).click()
-    history.get_by_label("Find month", exact=True).fill("2020-01")
-    history.get_by_role("button", name="Load month", exact=True).click()
-    expect(history.locator(".h-stat>b").first).to_have_text("2")
-    history_source.click()
-    history.get_by_role("button", name=re.compile("Archive checks")).click()
-    expect(history.get_by_text("Archived first check", exact=True)).to_be_visible()
-    expect(history.get_by_text("Archived second check", exact=True)).to_be_visible()
-    assert len(old_requests) == 2 and old_requests[1]["cursor"] == ["second-page"]
-    history.get_by_role("button", name="Back to recent", exact=True).click()
-    expect(history.get_by_text("Archived first check", exact=True)).to_have_count(0)
     page.get_by_role("button", name="Settings", exact=True).click()
     display = page.get_by_role("region", name="Settings", exact=True)
     display.get_by_role("radio", name="Dark" if theme == "dark" else "Light", exact=True).click()
@@ -733,10 +760,19 @@ def test_task_board_display_switch_and_source_list(
             {"entries": [], "updated": "2026-11-06T06:30:00Z"},
         )
         browser_contract.json("/v1/me/tasks/history", {"entries": []})
+        browser_contract.json("/v1/me/tasks/summary", {"projects": []})
         board_settings.update(theme="dark", defaultView="log")
         for route in ("/task-board", "/frame/task-board"):
             page.goto(appearance_url + route)
-            expect(page.get_by_text("No activity to show.", exact=True)).to_be_visible()
+            expect(
+                page.get_by_text(
+                    "Nothing is loaded until you search or pick a common query.", exact=True
+                )
+            ).to_be_visible()
+            page.get_by_role("region", name="History", exact=True).get_by_role(
+                "radio", name="Summary", exact=True
+            ).click()
+            expect(page.get_by_text("No project has tasks yet.", exact=True)).to_be_visible()
             measured = page.locator(".tb-page").evaluate(
                 """board => {
                   const tabs = board.querySelector('.tb-view-tabs');
@@ -948,7 +984,7 @@ def test_task_board_display_switch_and_source_list(
 @pytest.mark.parametrize(
     "width,theme", [(1440, "dark"), (1440, "light"), (390, "dark"), (390, "light")]
 )
-def test_task_board_history_source_names_and_scroll(
+def test_task_board_history_summary_and_query_fit(
     page: Page,
     appearance_url: str,
     browser_contract: BrowserContract,
@@ -1134,44 +1170,85 @@ def test_task_board_history_source_names_and_scroll(
             ]
         },
     )
-    closed_at = (datetime.now(UTC) - timedelta(days=2)).isoformat()
+    projects = [f"src:{source}" for source in source_ids]
+    closed_at = (datetime.now(UTC) - timedelta(hours=2)).isoformat()
+    browser_contract.json("/v1/me/tasks", {"entries": [], "updated": observed})
     browser_contract.json(
-        "/v1/me/tasks",
+        "/v1/me/tasks/summary",
+        {
+            "projects": [
+                {
+                    "project": project,
+                    "opened": 1200 - index,
+                    "closed": 1100 - index,
+                    "open": 100,
+                    "firstAt": "2026-09-12T00:00:00Z",
+                    "lastClosedAt": closed_at,
+                }
+                for index, project in enumerate(projects)
+            ]
+        },
+    )
+    browser_contract.json("/v1/me/tasks/project-usage", {"projects": []})
+    browser_contract.json(
+        "/v1/me/tasks/counts",
+        {
+            "closed": 10,
+            "opened": 10,
+            "hours": [
+                {"hour": closed_at[:13] + ":00:00Z", "project": project, "closed": 1, "opened": 1}
+                for project in projects
+            ],
+            "projects": [],
+        },
+    )
+    browser_contract.json(
+        "/v1/me/tasks/search/options",
+        {"hosts": ["alpha", "beta"], "agents": ["claude", "codex"]},
+    )
+    browser_contract.json(
+        "/v1/me/tasks/search",
         {
             "entries": [
                 {
-                    "uid": "closed-check",
-                    "title": f"Closed check in {source}",
+                    "uid": f"done-{index}",
+                    "title": f"Closed check {index} with a long title that wraps on a phone",
                     "omnigent.ai:source": source,
-                    "omnigent.ai:group": {"id": "checks", "name": "Recovery checks"},
+                    "omnigent.ai:project": f"src:{source}",
+                    "omnigent.ai:key": f"26KEY-{index:03d}",
                     "progress": "completed",
-                    "created": closed_at,
                     "progressUpdated": closed_at,
+                    **({"omnigent.ai:gone": {"at": closed_at}} if index % 3 == 0 else {}),
                 }
-                for source in source_ids
+                for index, source in enumerate(source_ids)
             ],
-            "updated": observed,
+            "more": True,
+            "cursor": "next",
         },
     )
-    browser_contract.json("/v1/me/tasks/closed-counts", {"days": []})
     page.goto(appearance_url + "/task-board")
-    names = page.locator(".h-p .h-name b")
-    expect(names).to_have_text(source_ids)
-    wait_for_history_list(page, len(source_ids))
-    if width == 390:
-        scrolling = []
-        for row in page.locator(".h-p").all():
-            scrolling.append(scroll_to_history_row(row))
-        last = page.locator(".h-p").last.bounding_box()
-        navigation = page.locator(".tb-view-tabs").bounding_box()
-        assert last and navigation and last["y"] + last["height"] <= navigation["y"]
-        print(
-            "HISTORY_SOURCE_SCROLL",
-            theme,
-            json.dumps({"last": last, "navigation": navigation, "rows": scrolling}),
-            flush=True,
-        )
-        page.screenshot(path=str(output / f"history-source-scroll-{width}-{theme}.png"))
+    history = page.get_by_role("region", name="History", exact=True)
+    fits = "element => element.scrollWidth <= element.clientWidth + 1"
+    expect(history.get_by_role("radio", name="Query", exact=True)).to_have_attribute(
+        "aria-checked", "true"
+    )
+    expect(
+        history.get_by_text("Nothing is loaded until you search or pick a common query.")
+    ).to_be_visible()
+    assert page.locator("main").last.evaluate(fits)
+    page.screenshot(path=str(output / f"history-query-empty-{width}-{theme}.png"), full_page=True)
+    history.get_by_role("button", name="Done in the last 24 hours", exact=True).click()
+    expect(history.locator(".hq-result-table tbody tr")).to_have_count(len(source_ids))
+    expect(history.get_by_role("status")).to_contain_text("more than 10")
+    assert page.locator("main").last.evaluate(fits)
+    for selector in (".hq-form", ".hq-results", ".hq-result-table tbody tr"):
+        box = page.locator(selector).first.bounding_box()
+        assert box and box["x"] >= 0 and box["x"] + box["width"] <= width + 1, (selector, box)
+    page.screenshot(path=str(output / f"history-query-{width}-{theme}.png"), full_page=True)
+    history.get_by_role("radio", name="Summary", exact=True).click()
+    expect(history.locator(".hq-summary-table tbody tr")).to_have_count(len(source_ids))
+    assert page.locator("main").last.evaluate(fits)
+    page.screenshot(path=str(output / f"history-summary-{width}-{theme}.png"), full_page=True)
     assert not errors
 
 
@@ -1490,7 +1567,6 @@ def test_task_board_attention_ui_layout(
     browser_contract.json("/v1/me/tasks", {"entries": [native_task], "updated": now.isoformat()})
     browser_contract.json("/v1/me/tasks/item", native_task)
     browser_contract.json("/v1/me/tasks/history", {"entries": []})
-    browser_contract.json("/v1/me/tasks/closed-counts", {"days": []})
     attention_row = {
         "ref": "native/n-ui-1",
         "star": 1,
@@ -1871,7 +1947,6 @@ def test_task_board_tree_accordion_caps_and_470_done(
         "/v1/me/tasks/sources", {"sources": [{"id": "omn", "name": "Omnigent", "issues": []}]}
     )
     browser_contract.json("/v1/me/tasks/history", {"entries": []})
-    browser_contract.json("/v1/me/tasks/closed-counts", {"days": []})
 
     parent_task = {
         "uid": "omn-parent",

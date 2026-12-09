@@ -37,7 +37,7 @@ export function TaskBoardHistoryChart({
   selectedSources: string[];
   onSource: (source: string) => void;
   sourceLabels?: Record<string, string>;
-  onRange: (from: number, to: number) => void;
+  onRange?: (from: number, to: number) => void;
 }) {
   const [preview, setPreview] = useState<[number, number] | null>(null);
   const [hover, setHover] = useState<{ x: number; y: number; text: string } | null>(null);
@@ -124,7 +124,12 @@ export function TaskBoardHistoryChart({
     }),
     cmax = Math.max(1, ...costs.map((c) => c ?? 0));
   return (
-    <div ref={ref} className="h-river" role="group" aria-label={t("g6.river")}>
+    <div
+      ref={ref}
+      className={onRange ? "h-river h-river--brush" : "h-river"}
+      role="group"
+      aria-label={t(onRange ? "g6.river" : "g6.riverStatic")}
+    >
       <div className="r-head">
         <b>
           {t(
@@ -157,33 +162,49 @@ export function TaskBoardHistoryChart({
             {t("g6.allAccounts")} {activityMoney(cmax)}
           </span>
         )}
-        <small>{t("g6.brushHint")}</small>
+        {onRange && <small>{t("g6.brushHint")}</small>}
       </div>
       <svg
         width={W}
         height={H}
         viewBox={`0 0 ${W} ${H}`}
-        onPointerDown={(e) => {
-          setHover(null);
-          drag.current = { x: e.clientX, t: at(e.clientX), moved: false };
-          e.currentTarget.setPointerCapture?.(e.pointerId);
-        }}
-        onPointerMove={(e) => {
-          const d = drag.current;
-          if (d && Math.abs(e.clientX - d.x) > 6) {
-            d.moved = true;
-            setPreview([Math.min(d.t, at(e.clientX)), Math.max(d.t, at(e.clientX))]);
-          }
-        }}
-        onPointerUp={() => {
-          if (drag.current?.moved && preview) onRange(...preview);
-          setPreview(null);
-          drag.current = null;
-        }}
-        onPointerCancel={() => {
-          setPreview(null);
-          drag.current = null;
-        }}
+        onPointerDown={
+          onRange
+            ? (e) => {
+                setHover(null);
+                drag.current = { x: e.clientX, t: at(e.clientX), moved: false };
+                e.currentTarget.setPointerCapture?.(e.pointerId);
+              }
+            : undefined
+        }
+        onPointerMove={
+          onRange
+            ? (e) => {
+                const d = drag.current;
+                if (d && Math.abs(e.clientX - d.x) > 6) {
+                  d.moved = true;
+                  setPreview([Math.min(d.t, at(e.clientX)), Math.max(d.t, at(e.clientX))]);
+                }
+              }
+            : undefined
+        }
+        onPointerUp={
+          onRange
+            ? () => {
+                if (drag.current?.moved && preview) onRange(...preview);
+                setPreview(null);
+                drag.current = null;
+              }
+            : undefined
+        }
+        onPointerCancel={
+          onRange
+            ? () => {
+                setPreview(null);
+                drag.current = null;
+              }
+            : undefined
+        }
       >
         {cells.map((c, i) => {
           let y = H - pad;
@@ -284,49 +305,53 @@ export function TaskBoardHistoryChart({
             fill="none"
           />
         )}
-        <rect
-          className="r-shade"
-          x={0}
-          y={10}
-          width={clamp(preview?.[0] ?? from)}
-          height={ih + 6}
-        />
-        <rect
-          className="r-shade"
-          x={clamp(preview?.[1] ?? to)}
-          y={10}
-          width={W - clamp(preview?.[1] ?? to)}
-          height={ih + 6}
-        />
-        {(preview ?? [from, to]).map((time, i) => (
-          <line
-            key={i ? "end" : "start"}
-            role="slider"
-            aria-label={t(i ? "g6.rangeEnd" : "g6.rangeStart")}
-            aria-valuemin={start}
-            aria-valuemax={now + DAY}
-            aria-valuenow={time}
-            tabIndex={0}
-            x1={clamp(time)}
-            x2={clamp(time)}
-            y1={10}
-            y2={H - pad}
-            className="r-edge"
-            onKeyDown={(e) => {
-              if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) {
-                e.preventDefault();
-                const next =
-                  e.key === "Home"
-                    ? start
-                    : e.key === "End"
-                      ? now
-                      : time + (e.key === "ArrowLeft" ? -DAY : DAY);
-                if (i) onRange(from, Math.max(from + 1, Math.min(now + DAY, next)));
-                else onRange(Math.min(to - 1, Math.max(start, next)), to);
-              }
-            }}
-          />
-        ))}
+        {onRange && (
+          <>
+            <rect
+              className="r-shade"
+              x={0}
+              y={10}
+              width={clamp(preview?.[0] ?? from)}
+              height={ih + 6}
+            />
+            <rect
+              className="r-shade"
+              x={clamp(preview?.[1] ?? to)}
+              y={10}
+              width={W - clamp(preview?.[1] ?? to)}
+              height={ih + 6}
+            />
+            {(preview ?? [from, to]).map((time, i) => (
+              <line
+                key={i ? "end" : "start"}
+                role="slider"
+                aria-label={t(i ? "g6.rangeEnd" : "g6.rangeStart")}
+                aria-valuemin={start}
+                aria-valuemax={now + DAY}
+                aria-valuenow={time}
+                tabIndex={0}
+                x1={clamp(time)}
+                x2={clamp(time)}
+                y1={10}
+                y2={H - pad}
+                className="r-edge"
+                onKeyDown={(e) => {
+                  if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) {
+                    e.preventDefault();
+                    const next =
+                      e.key === "Home"
+                        ? start
+                        : e.key === "End"
+                          ? now
+                          : time + (e.key === "ArrowLeft" ? -DAY : DAY);
+                    if (i) onRange(from, Math.max(from + 1, Math.min(now + DAY, next)));
+                    else onRange(Math.min(to - 1, Math.max(start, next)), to);
+                  }
+                }}
+              />
+            ))}
+          </>
+        )}
       </svg>
       {hover && (
         <div

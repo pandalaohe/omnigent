@@ -29,8 +29,10 @@ from omnigent.server.task_board.models import (
 from omnigent.server.task_board.overview import read_task_board_overview
 from omnigent.server.task_board.tree import read_task_board_tree
 from omnigent.stores.task_board_store import (
+    SEARCH_TEXT_LIMIT,
     HistoryQuery,
     ItemQuery,
+    SearchQuery,
     SessionTaskQuery,
     TaskBoardStore,
 )
@@ -399,28 +401,57 @@ def create_task_board_router(
         )
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
-    @router.get("/closed-counts")
-    async def read_closed_counts(
+    @router.get("/search")
+    async def search_tasks(
         request: Request,
-        snapshot: str | None = None,
-        source_generation: str | None = None,
+        q: str | None = Query(default=None, max_length=SEARCH_TEXT_LIMIT),
+        project: str | None = Query(default=None, max_length=72),
+        series: str | None = Query(default=None, max_length=64),
+        state: Literal["closed", "done", "cancelled", "open"] = "closed",
         from_: str | None = Query(default=None, alias="from"),
         to: str | None = None,
-        offset: int = Query(default=0, ge=-1439, le=1439),
-        source: str | None = None,
+        host: str | None = Query(default=None, max_length=128),
+        agent: str | None = Query(default=None, max_length=128),
+        sort: Literal["relevance", "end", "key", "project"] | None = None,
+        dir: Literal["asc", "desc"] | None = None,
+        cursor: str | None = Query(default=None, max_length=4096),
+        limit: int = Query(default=20, ge=1, le=50),
     ) -> JSONResponse:
         owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
-        days = await asyncio.to_thread(
-            store.closed_counts,
+        entries, next_cursor = await asyncio.to_thread(
+            store.search_items,
             owner,
-            after=_query_time(from_, "from"),
-            before=_query_time(to, "to"),
-            offset=offset,
-            source=source,
-            snapshot=snapshot,
-            source_generation=source_generation,
+            SearchQuery(
+                text=q,
+                project=project,
+                series=series,
+                state=state,
+                after=_query_time(from_, "from"),
+                before=_query_time(to, "to"),
+                host=host,
+                agent=agent,
+                sort=sort,
+                direction=dir,
+                cursor=cursor,
+                limit=limit,
+            ),
         )
-        return JSONResponse({"days": days}, headers={"Cache-Control": "no-store"})
+        payload: dict[str, Any] = {"entries": entries, "more": next_cursor is not None}
+        if next_cursor is not None:
+            payload["cursor"] = next_cursor
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @router.get("/search/options")
+    async def read_search_options(request: Request) -> JSONResponse:
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        options = await asyncio.to_thread(store.read_search_options, owner)
+        return JSONResponse(options, headers={"Cache-Control": "no-store"})
+
+    @router.get("/summary")
+    async def read_summary(request: Request) -> JSONResponse:
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        summary = await asyncio.to_thread(store.read_project_summary, owner)
+        return JSONResponse(summary, headers={"Cache-Control": "no-store"})
 
     @router.get("/sources/{source_id}/display")
     async def read_display(

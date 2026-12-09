@@ -12,14 +12,16 @@ import uuid
 from collections.abc import Callable
 from contextlib import AbstractContextManager, suppress
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from typing import Any, Literal, TypeVar
 
 from sqlalchemy import and_, case, delete, func, or_, select, tuple_
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.orm import Session
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.orm import Session, aliased
+from sqlalchemy.sql.selectable import Join
 
 from omnigent.db.db_models import (
     SqlProject,
@@ -28,9 +30,11 @@ from omnigent.db.db_models import (
     SqlTaskBoardCloseHour,
     SqlTaskBoardHistory,
     SqlTaskBoardItem,
+    SqlTaskBoardItemWorkLabel,
     SqlTaskBoardScopeCount,
     SqlTaskBoardSessionTask,
     SqlTaskBoardSource,
+    SqlTaskBoardWorkLabel,
     current_workspace_id,
 )
 from omnigent.db.utils import (
@@ -55,6 +59,8 @@ from omnigent.server.task_board.models import (
     planned_timestamp,
     reject_reserved_source,
     task_progress,
+    task_search_text,
+    task_work_labels,
     utc_sort_key,
     utc_text,
     utc_timestamp,
@@ -116,7 +122,52 @@ class SessionTaskQuery:
     limit: int = 20
 
 
-def _read_cursor(owner: str, kind: str, query: Any) -> tuple[str, dict[str, Any]]:
+SEARCH_STATES = ("closed", "done", "cancelled", "open")
+SEARCH_SORTS = ("relevance", "end", "key", "project")
+_SEARCH_DEFAULT_DIRECTION = {"relevance": "asc", "end": "desc", "key": "asc", "project": "desc"}
+SEARCH_TEXT_LIMIT = 200
+
+
+class _SqliteCrossJoin(Join):
+    """Force SQLite to keep the left table outer while compiling to a plain JOIN elsewhere."""
+
+    inherit_cache = True
+
+
+@compiles(_SqliteCrossJoin, "sqlite")
+def _compile_sqlite_cross_join(element: _SqliteCrossJoin, compiler: Any, **kw: Any) -> str:
+    from_kw = {**kw, "asfrom": True}
+    on_kw = {k: v for k, v in kw.items() if k != "asfrom"}
+    return (
+        compiler.process(element.left, **from_kw)
+        + " CROSS JOIN "
+        + compiler.process(element.right, **from_kw)
+        + " ON "
+        + compiler.process(element.onclause, **on_kw)
+    )
+
+
+@dataclass(frozen=True)
+class SearchQuery:
+    """History query; a text term needs at least one other filter to bound the read."""
+
+    text: str | None = None
+    project: str | None = None
+    series: str | None = None
+    state: str = "closed"
+    after: str | None = None
+    before: str | None = None
+    host: str | None = None
+    agent: str | None = None
+    sort: str | None = None
+    direction: str | None = None
+    cursor: str | None = None
+    limit: int = 20
+
+
+def _read_cursor(
+    owner: str, kind: str, query: Any, *, position_length: int | None = None
+) -> tuple[str, dict[str, Any]]:
     filters = {
         key: value
         for key, value in asdict(query).items()
@@ -135,7 +186,13 @@ def _read_cursor(owner: str, kind: str, query: Any) -> tuple[str, dict[str, Any]
             raise ValueError
         position = cursor["position"]
         expected = (
-            2 if kind == "scope" else (3 if kind in {"changes", "closed", "session_tasks"} else 4)
+            position_length
+            if position_length is not None
+            else 2
+            if kind == "scope"
+            else 3
+            if kind in {"changes", "closed", "session_tasks"}
+            else 4
         )
         if (
             not isinstance(position, list)
@@ -158,8 +215,12 @@ def _read_cursor(owner: str, kind: str, query: Any) -> tuple[str, dict[str, Any]
 
 def _next_cursor(fingerprint: str, position: tuple[str, ...], **metadata: Any) -> str:
     return base64.urlsafe_b64encode(
-        json.dumps({"query": fingerprint, "position": position, **metadata}).encode()
-    ).decode()
+        json.dumps(
+            {"query": fingerprint, "position": position, **metadata},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).decode("ascii")
 
 
 def _keyset(keys: Any, values: Any, *, descending: bool = False) -> Any:
@@ -469,18 +530,120 @@ def _upsert_session_task(
             row.last_at = last_at
 
 
+def _set_search_fields(
+    row: SqlTaskBoardItem,
+    body: dict[str, Any],
+    labels: set[tuple[str, str]],
+    *,
+    label_source: dict[str, Any] | None = None,
+) -> set[tuple[str, str]]:
+    hosts, agents = task_work_labels(label_source if label_source is not None else body)
+    row.search_text = task_search_text(body)
+    item_labels = {("host", host) for host in hosts} | {("agent", agent) for agent in agents}
+    labels.update(item_labels)
+    if row.group_id:
+        labels.add(("series", row.group_id[:128]))
+    return item_labels
+
+
+def _record_work_labels(session: Session, owner: str, labels: set[tuple[str, str]]) -> None:
+    """Insert labels this owner has not used before; lookups are bounded by incoming labels."""
+    if not labels:
+        return
+    ws = current_workspace_id()
+    by_kind: dict[str, list[str]] = {}
+    for kind, value in labels:
+        by_kind.setdefault(kind, []).append(value)
+    known: set[tuple[str, str]] = set()
+    for kind, values in by_kind.items():
+        for offset in range(0, len(values), 200):
+            chunk = values[offset : offset + 200]
+            for value in session.scalars(
+                select(SqlTaskBoardWorkLabel.value).where(
+                    SqlTaskBoardWorkLabel.workspace_id == ws,
+                    SqlTaskBoardWorkLabel.owner_id == owner,
+                    SqlTaskBoardWorkLabel.kind == kind,
+                    SqlTaskBoardWorkLabel.value.in_(chunk),
+                )
+            ):
+                known.add((kind, value))
+    for kind, value in sorted(labels - known):
+        session.add(SqlTaskBoardWorkLabel(workspace_id=ws, owner_id=owner, kind=kind, value=value))
+
+
+def _sync_item_work_labels(
+    session: Session,
+    owner: str,
+    source_id: str,
+    updates: dict[str, tuple[set[tuple[str, str]], bool]],
+    preexisting_uids: set[str],
+) -> None:
+    """Maintain exact indexed host/agent membership per item without scanning unrelated rows."""
+    if not updates:
+        return
+    ws = current_workspace_id()
+    existing_by_uid: dict[str, dict[tuple[str, str], SqlTaskBoardItemWorkLabel]] = {}
+    full_replace_uids = [
+        uid
+        for uid, (_desired, preserve) in updates.items()
+        if not preserve and uid in preexisting_uids
+    ]
+    for offset in range(0, len(full_replace_uids), 500):
+        chunk = full_replace_uids[offset : offset + 500]
+        for lbl_row in session.scalars(
+            select(SqlTaskBoardItemWorkLabel).where(
+                SqlTaskBoardItemWorkLabel.workspace_id == ws,
+                SqlTaskBoardItemWorkLabel.owner_id == owner,
+                SqlTaskBoardItemWorkLabel.source_id == source_id,
+                SqlTaskBoardItemWorkLabel.uid.in_(chunk),
+            )
+        ):
+            existing_by_uid.setdefault(lbl_row.uid, {})[(lbl_row.kind, lbl_row.value)] = lbl_row
+
+    preserve_triples = [
+        (kind, value, uid)
+        for uid, (desired, preserve) in updates.items()
+        if preserve and uid in preexisting_uids
+        for kind, value in desired
+    ]
+    for offset in range(0, len(preserve_triples), 200):
+        chunk = preserve_triples[offset : offset + 200]
+        for lbl_row in session.scalars(
+            select(SqlTaskBoardItemWorkLabel).where(
+                SqlTaskBoardItemWorkLabel.workspace_id == ws,
+                SqlTaskBoardItemWorkLabel.owner_id == owner,
+                SqlTaskBoardItemWorkLabel.source_id == source_id,
+                tuple_(
+                    SqlTaskBoardItemWorkLabel.kind,
+                    SqlTaskBoardItemWorkLabel.value,
+                    SqlTaskBoardItemWorkLabel.uid,
+                ).in_(chunk),
+            )
+        ):
+            existing_by_uid.setdefault(lbl_row.uid, {})[(lbl_row.kind, lbl_row.value)] = lbl_row
+
+    for uid, (desired, preserve) in updates.items():
+        existing = existing_by_uid.get(uid, {})
+        for kind, value in sorted(desired - existing.keys()):
+            session.add(
+                SqlTaskBoardItemWorkLabel(
+                    workspace_id=ws,
+                    owner_id=owner,
+                    kind=kind,
+                    value=value,
+                    source_id=source_id,
+                    uid=uid,
+                )
+            )
+        if not preserve:
+            for key in existing.keys() - desired:
+                session.delete(existing[key])
+
+
 def _native_uid(timestamp: float) -> str:
     number = (int(timestamp * 1000) << 80) | int.from_bytes(secrets.token_bytes(10), "big")
     alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
     return "n-" + "".join(alphabet[(number >> shift) & 31] for shift in range(125, -1, -5))
-
-
-def _in_time_window(value: str | None, after: str | None, before: str | None) -> bool:
-    return (
-        value is not None
-        and (after is None or utc_sort_key(value) >= utc_sort_key(after))
-        and (before is None or utc_sort_key(value) < utc_sort_key(before))
-    )
 
 
 class TaskBoardStore:
@@ -695,6 +858,31 @@ class TaskBoardStore:
             last_uid = batch[-1].uid
         _apply_counter_deltas(session, owner, scope_deltas, hour_deltas)
 
+    def _record_source_work_labels(self, session: Session, owner: str, source_id: str) -> None:
+        """Populate the owner's visible option catalog when a shadow/staging source publishes."""
+        labels: set[tuple[str, str]] = set()
+        for kind, value in session.execute(
+            select(SqlTaskBoardItemWorkLabel.kind, SqlTaskBoardItemWorkLabel.value)
+            .where(
+                *self._scope(SqlTaskBoardItemWorkLabel, owner),
+                SqlTaskBoardItemWorkLabel.source_id == source_id,
+            )
+            .distinct()
+        ):
+            labels.add((str(kind), str(value)))
+        for group_id in session.scalars(
+            select(SqlTaskBoardItem.group_id)
+            .where(
+                *self._scope(SqlTaskBoardItem, owner),
+                SqlTaskBoardItem.source_id == source_id,
+                SqlTaskBoardItem.group_id != "",
+            )
+            .distinct()
+        ):
+            if group_id:
+                labels.add(("series", str(group_id)[:128]))
+        _record_work_labels(session, owner, labels)
+
     def write(
         self,
         owner: str,
@@ -753,12 +941,20 @@ class TaskBoardStore:
                 if was_visible:
                     _apply_counter_deltas(session, owner, scope_deltas, hour_deltas)
 
+            pending_work_labels: set[tuple[str, str]] = set()
             outcome = apply_snapshot(
                 session,
                 source,
                 report,
                 lambda delta: self._apply_report(
-                    session, owner, source_id, source, delta, timestamp, visible=was_visible
+                    session,
+                    owner,
+                    source_id,
+                    source,
+                    delta,
+                    timestamp,
+                    visible=was_visible,
+                    work_labels_out=pending_work_labels,
                 ),
                 remove_items=remove_items,
                 timestamp=timestamp,
@@ -767,6 +963,10 @@ class TaskBoardStore:
             if was_visible != now_visible:
                 session.flush()
                 self._adjust_source_visibility_counters(session, owner, source_id, add=now_visible)
+                if now_visible:
+                    self._record_source_work_labels(session, owner, source_id)
+            elif now_visible and pending_work_labels:
+                _record_work_labels(session, owner, pending_work_labels)
             return outcome
 
         return run_write_transaction(self._writes, "report_tasks", apply)
@@ -781,6 +981,7 @@ class TaskBoardStore:
         timestamp: float,
         *,
         visible: bool = True,
+        work_labels_out: set[tuple[str, str]] | None = None,
     ) -> WriteOutcome:
         if report.group is not None:
             if "title" in report.group:
@@ -829,6 +1030,8 @@ class TaskBoardStore:
         session_updates: dict[str, tuple[dict[str, tuple[float, float]], bool]] = {}
         scope_deltas: dict[tuple[str, str], int] = {}
         hour_deltas: dict[tuple[str, int], list[int]] = {}
+        work_labels: set[tuple[str, str]] = set()
+        item_label_updates: dict[str, tuple[set[tuple[str, str]], bool]] = {}
         outcome = WriteOutcome()
         for task in report.tasks:
             uid = task["uid"]
@@ -870,6 +1073,7 @@ class TaskBoardStore:
                 item.project_key = project_key
                 raw_key = body.get("omnigent.ai:key")
                 item.key_text = raw_key[:64] if isinstance(raw_key, str) else ""
+                item_labels = _set_search_fields(item, body, work_labels, label_source=task)
                 item.source_updated, item.sequence, item.changed_at = (
                     updated,
                     sequence,
@@ -877,6 +1081,7 @@ class TaskBoardStore:
                 )
                 raw_compacted = task.get("omnigent.ai:workedByCompacted")
                 preserve_existing = type(raw_compacted) is int and raw_compacted > 0
+                item_label_updates[uid] = (item_labels, preserve_existing)
                 session_updates[uid] = (
                     extract_worked_by_sessions(task.get("omnigent.ai:workedBy")),
                     preserve_existing,
@@ -919,6 +1124,12 @@ class TaskBoardStore:
             self._sync_report_session_tasks(
                 session, owner, source_id, session_updates, preexisting_uids
             )
+        if item_label_updates:
+            _sync_item_work_labels(session, owner, source_id, item_label_updates, preexisting_uids)
+        if work_labels_out is not None:
+            work_labels_out.update(work_labels)
+        elif visible:
+            _record_work_labels(session, owner, work_labels)
         if report.group is not None and complete:
             version = report.group["updated"]
             if source.complete_version is not None and utc_sort_key(version) < utc_sort_key(
@@ -1922,6 +2133,22 @@ class TaskBoardStore:
                 _set_series_alias(source, row.project_key, row.group_id, raw_group["name"])
             raw_key = body.get("omnigent.ai:key")
             row.key_text = raw_key[:64] if isinstance(raw_key, str) else ""
+            native_labels: set[tuple[str, str]] = set()
+            native_item_labels = _set_search_fields(row, body, native_labels)
+            _record_work_labels(session, owner, native_labels)
+            native_compacted = body.get("omnigent.ai:workedByCompacted")
+            _sync_item_work_labels(
+                session,
+                owner,
+                NATIVE_SOURCE,
+                {
+                    item_id: (
+                        native_item_labels,
+                        type(native_compacted) is int and native_compacted > 0,
+                    )
+                },
+                set() if creating else {item_id},
+            )
             if progress in OPEN_PROGRESS:
                 row.closed_at = None
                 row.closed_seen_at = None
@@ -2801,55 +3028,6 @@ class TaskBoardStore:
 
         return self._read("read_task_history", read)
 
-    def closed_counts(
-        self,
-        owner: str,
-        *,
-        after: str | None,
-        before: str | None,
-        offset: int,
-        source: str | None,
-        snapshot: str | None = None,
-        source_generation: str | None = None,
-    ) -> list[dict[str, Any]]:
-        def read(session: Session) -> list[dict[str, Any]]:
-            pins = guard_sources(
-                session, owner, source, snapshot=snapshot, source_generation=source_generation
-            )
-            if source is None and not pins:
-                return []
-            closed_text = SqlTaskBoardItem.body["progressUpdated"].as_string()
-            statement = select(
-                SqlTaskBoardItem.source_id, closed_text, SqlTaskBoardItem.closed_seen_at
-            ).where(
-                *self._scope(SqlTaskBoardItem, owner),
-                SqlTaskBoardItem.gone_at.is_(None),
-                ~SqlTaskBoardItem.progress.in_(OPEN_PROGRESS),
-            )
-            if source is not None:
-                statement = statement.where(SqlTaskBoardItem.source_id == source)
-            else:
-                statement = statement.where(SqlTaskBoardItem.source_id.in_(pins))
-            counts: dict[tuple[str, str], int] = {}
-            for source_id, supplied, seen_at in session.execute(statement):
-                closed = (
-                    supplied
-                    if supplied is not None
-                    else utc_text(seen_at)
-                    if seen_at is not None
-                    else None
-                )
-                if closed is not None and _in_time_window(closed, after, before):
-                    day = (datetime.fromisoformat(closed) + timedelta(minutes=offset)).date()
-                    key = day.isoformat(), source_id
-                    counts[key] = counts.get(key, 0) + 1
-            return [
-                {"day": day, "source": source_id, "closed": count}
-                for (day, source_id), count in sorted(counts.items())
-            ]
-
-        return self._read("count_closed_tasks", read)
-
     def delete_source(self, owner: str, source_id: str) -> bool:
         reject_reserved_source(source_id)
         if not source_id:
@@ -2870,6 +3048,7 @@ class TaskBoardStore:
             if is_counter_visible(source):
                 self._adjust_source_visibility_counters(session, owner, source_id, add=False)
             for model in (
+                SqlTaskBoardItemWorkLabel,
                 SqlTaskBoardSessionTask,
                 SqlTaskBoardHistory,
                 SqlTaskBoardItem,
@@ -2915,6 +3094,338 @@ class TaskBoardStore:
             }
 
         return run_write_transaction(self._writes, "assign_source_project", assign)
+
+    def search_items(
+        self, owner: str, query: SearchQuery
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """One keyset page of the owner's history; every sort but relevance walks an index."""
+        term = (query.text or "").strip().lower()
+        if len(term) > SEARCH_TEXT_LIMIT:
+            raise ReportError("too_long", "q", "Search text exceeds the length limit")
+        if query.state not in SEARCH_STATES:
+            raise ReportError("bad_value", "state", "Unknown state filter")
+        sort = query.sort or ("relevance" if term else "end")
+        if sort not in SEARCH_SORTS:
+            raise ReportError("bad_value", "sort", "Unknown sort column")
+        if sort == "relevance" and not term:
+            raise ReportError("bad_value", "sort", "Relevance needs a search term")
+        direction = query.direction or _SEARCH_DEFAULT_DIRECTION[sort]
+        if direction not in {"asc", "desc"}:
+            raise ReportError("bad_value", "dir", "Expected asc or desc")
+        if term and not any(
+            (query.project, query.series, query.host, query.agent, query.after, query.before)
+        ):
+            raise ReportError(
+                "filter_required",
+                "q",
+                "A search term needs a project, series, host, agent, or time range",
+            )
+        after_ts = utc_timestamp(query.after) if query.after is not None else None
+        before_ts = utc_timestamp(query.before) if query.before is not None else None
+        normalized = SearchQuery(
+            text=term or None,
+            project=query.project,
+            series=query.series,
+            state=query.state,
+            after=query.after,
+            before=query.before,
+            host=query.host,
+            agent=query.agent,
+            sort=sort,
+            direction=direction,
+            cursor=query.cursor,
+            limit=query.limit,
+        )
+        item = SqlTaskBoardItem
+        is_open = query.state == "open"
+        time_column: Any = item.changed_at if is_open else item.closed_key
+        rank: Any = None
+        bucket_predicates: dict[int, Any] = {}
+        if term:
+            key_lower = func.lower(item.key_text)
+            title_lower = func.lower(func.coalesce(item.body["title"].as_string(), ""))
+            exact_key = key_lower == term
+            prefix_key = key_lower.startswith(term, autoescape=True)
+            title_match = title_lower.contains(term, autoescape=True)
+            rank = case(
+                (exact_key, 0),
+                (prefix_key, 1),
+                (title_match, 2),
+                else_=3,
+            )
+            bucket_predicates = {
+                0: exact_key,
+                1: and_(~exact_key, prefix_key),
+                2: and_(~prefix_key, title_match),
+                3: and_(~prefix_key, ~title_match),
+            }
+        keys: tuple[Any, ...]
+        kinds: str
+        if sort == "relevance":
+            keys, kinds = (rank, -time_column, item.uid, item.source_id), "iFss"
+        elif sort == "end":
+            keys, kinds = (time_column, item.uid, item.source_id), "fss"
+        elif sort == "key":
+            keys, kinds = (item.key_text, item.uid, item.source_id), "sss"
+        else:
+            keys, kinds = (item.project_key, time_column, item.uid, item.source_id), "sfss"
+        fingerprint, cursor = _read_cursor(owner, "search", normalized, position_length=len(keys))
+        position: list[Any] = []
+        if cursor:
+            try:
+                for kind, raw in zip(kinds, cursor["position"], strict=True):
+                    value: Any = raw
+                    if kind == "i":
+                        value = int(raw)
+                        if sort == "relevance" and value not in {0, 1, 2, 3}:
+                            raise ValueError
+                    elif kind in "fF":
+                        value = float(raw)
+                        if not math.isfinite(value):
+                            raise ValueError
+                    position.append(value)
+            except ValueError:
+                raise ReportError("bad_value", "cursor", "Invalid cursor for this query") from None
+        descending = direction == "desc"
+
+        def read(session: Session) -> tuple[list[dict[str, Any]], str | None]:
+            visible_generations = {
+                src.source_id: source_pin(src)["sourceGeneration"]
+                for src in session.scalars(
+                    select(SqlTaskBoardSource).where(
+                        *self._scope(SqlTaskBoardSource, owner),
+                        SqlTaskBoardSource.source_id != "",
+                    )
+                )
+                if not is_shadow(src) and source_pin(src)["phase"] != "staging"
+            }
+            visible = list(visible_generations)
+            if not visible:
+                return [], None
+            label_filters = [
+                (kind, value)
+                for kind, value in (("host", query.host), ("agent", query.agent))
+                if value is not None
+            ]
+            label_driven = bool(label_filters) and query.project is None and query.series is None
+            if label_driven:
+                first_kind, first_value = label_filters[0]
+                primary_lbl = aliased(SqlTaskBoardItemWorkLabel)
+                join_cond = and_(
+                    item.workspace_id == primary_lbl.workspace_id,
+                    item.owner_id == primary_lbl.owner_id,
+                    item.source_id == primary_lbl.source_id,
+                    item.uid == primary_lbl.uid,
+                )
+                statement = (
+                    select(item)
+                    .select_from(_SqliteCrossJoin(primary_lbl, item, join_cond))
+                    .where(
+                        *self._scope(primary_lbl, owner),
+                        primary_lbl.kind == first_kind,
+                        primary_lbl.value == first_value,
+                        item.source_id.in_(visible),
+                    )
+                )
+                remaining_labels = label_filters[1:]
+            else:
+                statement = select(item).where(
+                    *self._scope(item, owner), item.source_id.in_(visible)
+                )
+                remaining_labels = label_filters
+            if is_open:
+                statement = statement.where(item.progress.in_(OPEN_PROGRESS))
+            else:
+                statement = statement.where(item.closed_key.is_not(None))
+                if query.state == "done":
+                    statement = statement.where(item.progress == "completed")
+                elif query.state == "cancelled":
+                    statement = statement.where(item.progress.in_(("cancelled", "failed")))
+                else:
+                    statement = statement.where(~item.progress.in_(OPEN_PROGRESS))
+            if query.project is not None:
+                statement = statement.where(item.project_key == query.project)
+            if query.series is not None:
+                statement = statement.where(item.group_id == query.series)
+            if after_ts is not None:
+                statement = statement.where(time_column >= after_ts)
+            if before_ts is not None:
+                statement = statement.where(time_column < before_ts)
+            for kind, value in remaining_labels:
+                lbl = aliased(SqlTaskBoardItemWorkLabel)
+                statement = statement.join(
+                    lbl,
+                    and_(
+                        lbl.workspace_id == item.workspace_id,
+                        lbl.owner_id == item.owner_id,
+                        lbl.source_id == item.source_id,
+                        lbl.uid == item.uid,
+                    ),
+                ).where(
+                    *self._scope(lbl, owner),
+                    lbl.kind == kind,
+                    lbl.value == value,
+                )
+            if term:
+                statement = statement.where(item.search_text.contains(term, autoescape=True))
+            ordered = [key.desc() if descending else key.asc() for key in keys]
+            rows: list[Any]
+            if sort == "relevance":
+                # Query the four discrete relevance tiers in order so exact/prefix key matches
+                # are never displaced by newer title/next hits, with bounded keyset LIMIT per tier.
+                bucket_order = (3, 2, 1, 0) if descending else (0, 1, 2, 3)
+                start_idx = bucket_order.index(position[0]) if position else 0
+                bucket_order_cols = (
+                    (time_column.asc(), item.uid.desc(), item.source_id.desc())
+                    if descending
+                    else (time_column.desc(), item.uid.asc(), item.source_id.asc())
+                )
+                rows = []
+                for bucket_rank in bucket_order[start_idx:]:
+                    remaining = query.limit + 1 - len(rows)
+                    if remaining <= 0:
+                        break
+                    bucket_stmt = statement.where(bucket_predicates[bucket_rank])
+                    if position and bucket_rank == position[0]:
+                        pos_time = -position[1]
+                        pos_uid, pos_src = position[2], position[3]
+                        if descending:
+                            bucket_stmt = bucket_stmt.where(
+                                time_column >= pos_time,
+                                or_(
+                                    time_column > pos_time,
+                                    and_(time_column == pos_time, item.uid < pos_uid),
+                                    and_(
+                                        time_column == pos_time,
+                                        item.uid == pos_uid,
+                                        item.source_id < pos_src,
+                                    ),
+                                ),
+                            )
+                        else:
+                            bucket_stmt = bucket_stmt.where(
+                                time_column <= pos_time,
+                                or_(
+                                    time_column < pos_time,
+                                    and_(time_column == pos_time, item.uid > pos_uid),
+                                    and_(
+                                        time_column == pos_time,
+                                        item.uid == pos_uid,
+                                        item.source_id > pos_src,
+                                    ),
+                                ),
+                            )
+                    for item_row in session.scalars(
+                        bucket_stmt.order_by(*bucket_order_cols).limit(remaining)
+                    ):
+                        rows.append((item_row, bucket_rank))
+            else:
+                if position:
+                    lead = keys[0]
+                    statement = statement.where(
+                        lead <= position[0] if descending else lead >= position[0]
+                    )
+                    statement = statement.where(_keyset(keys, position, descending=descending))
+                select_rank = statement.add_columns(rank) if rank is not None else statement
+                rows = list(session.execute(select_rank.order_by(*ordered).limit(query.limit + 1)))
+            page = rows[: query.limit]
+            entries = self._entries(session, owner, [row[0] for row in page], history=False)
+            for entry, row in zip(entries, page, strict=True):
+                source_gen = visible_generations.get(row[0].source_id)
+                if source_gen:
+                    entry["omnigent.ai:sourceGeneration"] = source_gen
+                if rank is not None:
+                    entry["omnigent.ai:relevance"] = int(row[1])
+            next_cursor = None
+            if len(rows) > query.limit:
+                last = page[-1][0]
+                last_time = last.changed_at if is_open else last.closed_key
+                values: dict[str, tuple[str, ...]] = {
+                    "relevance": (
+                        str(int(page[-1][1])) if rank is not None else "",
+                        repr(-float(last_time)),
+                        last.uid,
+                        last.source_id,
+                    ),
+                    "end": (repr(float(last_time)), last.uid, last.source_id),
+                    "key": (last.key_text, last.uid, last.source_id),
+                    "project": (
+                        last.project_key,
+                        repr(float(last_time)),
+                        last.uid,
+                        last.source_id,
+                    ),
+                }
+                next_cursor = _next_cursor(fingerprint, values[sort])
+            return entries, next_cursor
+
+        return self._read("search_tasks", read)
+
+    def read_search_options(self, owner: str) -> dict[str, list[str]]:
+        """Hosts, agents, and series this owner's tasks have used, for history filters."""
+
+        def read(session: Session) -> dict[str, list[str]]:
+            options: dict[str, list[str]] = {"hosts": [], "agents": [], "series": []}
+            buckets = {"host": "hosts", "agent": "agents", "series": "series"}
+            for kind, value in session.execute(
+                select(SqlTaskBoardWorkLabel.kind, SqlTaskBoardWorkLabel.value)
+                .where(*self._scope(SqlTaskBoardWorkLabel, owner))
+                .order_by(SqlTaskBoardWorkLabel.kind, SqlTaskBoardWorkLabel.value)
+            ):
+                bucket = buckets.get(kind)
+                if bucket is not None:
+                    options[bucket].append(value)
+            return options
+
+        return self._read("read_task_search_options", read)
+
+    def read_project_summary(self, owner: str) -> dict[str, Any]:
+        """Per-project task totals from the hourly and open counters, never the items."""
+
+        def read(session: Session) -> dict[str, Any]:
+            hours = SqlTaskBoardCloseHour
+            totals: dict[str, dict[str, Any]] = {}
+            for project_key, closed, opened, first_hour, last_closed in session.execute(
+                select(
+                    hours.project_key,
+                    func.sum(hours.closed_n),
+                    func.sum(hours.opened_n),
+                    func.min(hours.hour_utc),
+                    func.max(case((hours.closed_n > 0, hours.hour_utc), else_=None)),
+                )
+                .where(*self._scope(hours, owner))
+                .group_by(hours.project_key)
+            ):
+                totals[str(project_key)] = {
+                    "project": str(project_key),
+                    "opened": int(opened or 0),
+                    "closed": int(closed or 0),
+                    "open": 0,
+                    "firstAt": utc_text(float(first_hour)) if first_hour is not None else None,
+                    "lastClosedAt": (
+                        utc_text(float(last_closed)) if last_closed is not None else None
+                    ),
+                }
+            for project_key, open_n in session.execute(
+                select(SqlTaskBoardScopeCount.project_key, func.sum(SqlTaskBoardScopeCount.open_n))
+                .where(*self._scope(SqlTaskBoardScopeCount, owner))
+                .group_by(SqlTaskBoardScopeCount.project_key)
+            ):
+                row = totals.setdefault(
+                    str(project_key),
+                    {
+                        "project": str(project_key),
+                        "opened": 0,
+                        "closed": 0,
+                        "open": 0,
+                        "firstAt": None,
+                        "lastClosedAt": None,
+                    },
+                )
+                row["open"] = int(open_n or 0)
+            return {"projects": [totals[key] for key in sorted(totals)]}
+
+        return self._read("read_task_project_summary", read)
 
     def read_counts(
         self,

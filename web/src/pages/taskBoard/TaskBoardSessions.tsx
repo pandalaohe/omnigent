@@ -749,7 +749,7 @@ export function TaskBoardSessions({
   replyTier?: boolean;
   sourceCaches?: Record<string, SourceCache>;
   sidePanel: ReturnType<typeof useBoardSidePanel>;
-  onView?: (view: "log" | "today") => void;
+  onView?: (view: "history" | "today") => void;
 }) {
   const [scope, setScope] = useState<SessionScope>("run");
   const [query, setQuery] = useState("");

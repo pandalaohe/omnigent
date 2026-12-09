@@ -202,7 +202,7 @@ function TaskBoardContent({
 
   const selected =
     selectedTask &&
-    (tasks.find((task) => taskIdentity(task) === taskIdentity(selectedTask)) ??
+    (sidePanelTasks.find((task) => taskIdentity(task) === taskIdentity(selectedTask)) ??
       (isLookupSummary(selectedTask) ? selectedTask : undefined));
   const linkedIndex =
     sidePanel.item === null
@@ -306,9 +306,10 @@ function TaskBoardContent({
     setSelectedTask(null);
     detailTrigger.current?.focus();
   };
-  const select = (task: BoardTask) => {
+  const select = (task: BoardTask, contextTasks?: BoardTask[]) => {
     if (!document.activeElement?.closest(".tb-dc"))
       detailTrigger.current = document.activeElement as HTMLElement;
+    setSidePanelContextTasks(contextTasks?.length ? contextTasks : []);
     setSelectedTask(task);
   };
 
@@ -420,9 +421,18 @@ function TaskBoardContent({
       key={taskIdentity(selected)}
       task={selected}
       sourceCache={tasksQuery.data?.sourceCaches?.[selected["omnigent.ai:source"]]}
-      tasks={tasks}
+      tasks={sidePanelTasks}
       sessions={sessions}
-      onSelect={select}
+      onSelect={(task) =>
+        select(
+          task,
+          sidePanelContextTasks.length
+            ? sidePanelContextTasks.some((item) => taskIdentity(item) === taskIdentity(task))
+              ? sidePanelContextTasks
+              : [...sidePanelContextTasks, task]
+            : undefined,
+        )
+      }
       onClose={closeDetail}
     />
   );
@@ -622,7 +632,6 @@ function TaskBoardContent({
       {sessionsQuery.isError && (
         <ReadFailure label={t("sessions.failed")} retry={() => void sessionsQuery.refetch()} />
       )}
-
       {timelineRoute.active ? (
         <TaskBoardTimelinePage
           timeline={mergedOverview?.timeline ?? null}
@@ -670,26 +679,21 @@ function TaskBoardContent({
           </p>
         )}
       {!timelineRoute.active &&
-        (["log", "history", "today"] as const).map((view) =>
+        (["history", "today"] as const).map((view) =>
           preferences.view === view && tasksQuery.data ? (
             <TaskBoardActivity
               inlineDetail={nativeAttentionOn || panel ? undefined : inlineDetail}
-              detailSelection={
-                nativeAttentionOn || panel || selected
-                  ? undefined
-                  : { task: selectedTask, close: closeDetail }
-              }
               key={view}
               view={view}
-              boardControls={boardControls}
               hiddenSources={view === "history" ? preferences.hiddenSources : []}
               sourceCaches={tasksQuery.data?.sourceCaches}
               sources={tasksQuery.data?.sources}
               tasks={tasks}
               sessions={sessions}
               onSelect={(task, contextTasks) => {
+                const extra = contextTasks?.length ? contextTasks : [task];
                 if (nativeAttentionOn) {
-                  setSidePanelContextTasks(contextTasks?.length ? contextTasks : [task]);
+                  setSidePanelContextTasks(extra);
                   sidePanel.open(
                     taskIdentity(task),
                     document.activeElement instanceof HTMLElement
@@ -697,10 +701,9 @@ function TaskBoardContent({
                       : undefined,
                   );
                 } else {
-                  select(task);
+                  select(task, extra);
                 }
               }}
-              attentionByRef={attentionByRef}
             />
           ) : null,
         )}

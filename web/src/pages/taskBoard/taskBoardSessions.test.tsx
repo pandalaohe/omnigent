@@ -488,7 +488,6 @@ it("keeps source-only tools and durations at the retained snapshot clock while n
       display: { version: 1, asOf: snapshot, timeZone: "UTC" },
       tasks: [supplied],
       history: [],
-      counts: [],
     },
   };
   const native = {
