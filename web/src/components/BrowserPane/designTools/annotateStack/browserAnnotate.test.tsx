@@ -393,19 +393,24 @@ describe("BrowserComments", () => {
     );
   }
 
+  /** The shared panel's root: the element holding its "Comments" header. */
+  const panelRoot = () => screen.getByText("Comments").closest(".relative.flex") as HTMLElement;
+
   it("lists the page's notes beside the page, keeping the page's room, with no dead click", async () => {
     renderPanel(false);
     const card = await screen.findByText("Cards too tight");
-    const dock = screen.getByTestId("browser-comments");
-    expect(dock.dataset.stacked).toBeUndefined();
-    expect(dock.style.maxWidth).toBe("calc(100% - 240px)");
+    expect(panelRoot().className).toContain("max-w-[calc(100%-240px)]");
     expect(card.closest(".cursor-pointer")).toBeNull();
   });
 
-  it("stacks under the page in a narrow pane", async () => {
+  it("stacks under the page in a narrow pane, at full width and with no resize handle", async () => {
+    vi.spyOn(window, "innerWidth", "get").mockReturnValue(1600);
     renderPanel(true);
     await screen.findByText("Cards too tight");
-    expect(screen.getByTestId("browser-comments").dataset.stacked).toBe("true");
+    const root = panelRoot();
+    expect(root.className).toContain("!h-64");
+    expect(root.style.width).toBe("");
+    expect(root.querySelector(".cursor-col-resize")).toBeNull();
   });
 
   it("binds no sender without the app's query client, even with an agent bound", () => {

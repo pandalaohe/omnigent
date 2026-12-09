@@ -545,6 +545,26 @@ def test_format_message_page_line_keeps_only_the_page_address() -> None:
     assert len(long_line) <= len("Page: ") + 2000
 
 
+def test_format_message_page_line_survives_odd_stored_addresses() -> None:
+    """IPv6 keeps its brackets, a broken authority never aborts the batch, escapes stay capped."""
+    ipv6 = _make_comment(path="http://[::1]:8080/app?x=1", start_index=0, body="v6")
+    broken = _make_comment(
+        path="http://example.com:99999999/x", start_index=0, body="broken", comment_id="b1"
+    )
+    controls = _make_comment(
+        path="https://example.com/" + "\x01" * 1500, start_index=0, body="ctl", comment_id="k1"
+    )
+
+    assert "Page: http://[::1]:8080/app" in _format_message([ipv6]).splitlines()
+    broken_lines = _format_message([broken]).splitlines()
+    assert any(line.startswith("Page: ") for line in broken_lines)
+    assert 'User comment: "broken"' in broken_lines
+    control_line = next(
+        line for line in _format_message([controls]).splitlines() if line.startswith("Page: ")
+    )
+    assert len(control_line) <= len("Page: ") + 2000
+
+
 def test_format_message_mixes_text_and_element_rows_in_one_file() -> None:
     """Text rows keep the Location/Excerpt form beside element rows."""
     text = _make_comment(

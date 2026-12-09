@@ -81,6 +81,10 @@ export interface CommentsPanelProps {
   orphanIds?: ReadonlySet<string>;
   /** Fixed wall clock for deterministic embeds and tests. Defaults to now. */
   now?: Date;
+  /** Extra classes for the panel's root, for a caller that sizes it differently. */
+  className?: string;
+  /** When false, no resize handle and no stored width: the caller sizes the panel. Default true. */
+  resizable?: boolean;
 }
 
 type Tab = "open" | "addressed";
@@ -116,6 +120,8 @@ export function CommentsPanel({
   orphanIds,
   onCopyCommentLink,
   now,
+  className,
+  resizable = true,
 }: CommentsPanelProps) {
   const currentTime = now ?? new Date();
   const [body, setBody] = useState("");
@@ -127,6 +133,7 @@ export function CommentsPanel({
   const selectedCardRef = useRef<HTMLDivElement>(null);
   const autoRouteRef = useRef<{ selection: ActiveSelection; tab: Tab } | null>(null);
   const { width, containerRef, isDesktop, handleProps } = useResizableCommentsPanel();
+  const sized = isDesktop && resizable;
 
   // Editing or deleting a comment is author-only (the backend enforces this
   // too; this just hides the affordances). A comment with no recorded author
@@ -311,11 +318,14 @@ export function CommentsPanel({
   return (
     <div
       ref={containerRef}
-      style={isDesktop && width != null ? { width } : undefined}
-      className="relative flex shrink-0 flex-col overflow-hidden border-border w-full h-64 border-t md:h-auto md:border-t-0 md:border-l"
+      style={sized && width != null ? { width } : undefined}
+      className={cn(
+        "relative flex shrink-0 flex-col overflow-hidden border-border w-full h-64 border-t md:h-auto md:border-t-0 md:border-l",
+        className,
+      )}
     >
       {/* Resize handle — desktop only (mobile stacks the panel full-width below) */}
-      {isDesktop && (
+      {sized && (
         <div
           {...handleProps}
           className="absolute inset-y-0 left-0 z-10 w-1 cursor-col-resize hover:bg-primary/30 active:bg-primary/50 transition-colors"

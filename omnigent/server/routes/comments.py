@@ -11,7 +11,6 @@ import json
 import logging
 from dataclasses import asdict
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
 
 from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, field_validator, model_validator
@@ -31,6 +30,7 @@ from omnigent.entities.element_annotation import (
     element_anchor_screenshot,
     is_element_anchor_prefix,
     parse_element_anchor,
+    sanitized_page_url,
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, AuthProvider
@@ -176,15 +176,10 @@ def _path_line(path: str) -> str:
     if not path.startswith(("http://", "https://")):
         return f"File: {_escape_line_breaks(path)}"
     # Only the address the page was annotated on: no credentials, query or fragment.
-    parts = urlsplit(path)
-    host = parts.hostname or ""
-    try:
-        port = parts.port
-    except ValueError:
-        port = None
-    netloc = f"{host}:{port}" if port else host
-    page = urlunsplit((parts.scheme, netloc, parts.path, "", ""))[:_MAX_PAGE_LINE]
-    return f"Page: {_escape_line_breaks(page)}"
+    page = _escape_line_breaks(sanitized_page_url(path)) or "(unreadable page address)"
+    if len(page) > _MAX_PAGE_LINE:
+        page = page[: _MAX_PAGE_LINE - 1] + "…"
+    return f"Page: {page}"
 
 
 def _rows_by_path(
