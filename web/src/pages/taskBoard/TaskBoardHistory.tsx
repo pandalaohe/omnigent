@@ -37,7 +37,7 @@ import {
 import { formatDate, t } from "./taskBoardText";
 import "./taskBoardHistory.css";
 
-type HistoryMode = "summary" | "query";
+type HistoryMode = "query" | "summary";
 const CHART_DAYS = [7, 28, 84, 182, 365] as const;
 
 function useProjectLabels(sources: TaskSource[] | undefined) {
@@ -63,7 +63,7 @@ export function TaskBoardHistory({
   now: number;
   onSelect: (task: BoardTask, contextTasks?: BoardTask[]) => void;
 }) {
-  const [mode, setMode] = useState<HistoryMode>("summary");
+  const [mode, setMode] = useState<HistoryMode>("query");
   const [request, setRequest] = useState<HistoryRequest | null>(null);
   const [draft, setDraft] = useState<HistoryFilters>(emptyHistoryFilters);
   const projectLabel = useProjectLabels(sources);
@@ -81,15 +81,6 @@ export function TaskBoardHistory({
         onChange={setMode}
         options={[
           {
-            value: "summary",
-            label: (
-              <>
-                <HistoryIcon className="size-4" />
-                {t("hq.summary")}
-              </>
-            ),
-          },
-          {
             value: "query",
             label: (
               <>
@@ -98,11 +89,18 @@ export function TaskBoardHistory({
               </>
             ),
           },
+          {
+            value: "summary",
+            label: (
+              <>
+                <HistoryIcon className="size-4" />
+                {t("hq.summary")}
+              </>
+            ),
+          },
         ]}
       />
-      {mode === "summary" ? (
-        <HistorySummary now={now} projectLabel={projectLabel} onProject={openProject} />
-      ) : (
+      {mode === "query" ? (
         <HistoryQuery
           tasks={tasks}
           draft={draft}
@@ -112,6 +110,8 @@ export function TaskBoardHistory({
           projectLabel={projectLabel}
           onSelect={onSelect}
         />
+      ) : (
+        <HistorySummary now={now} projectLabel={projectLabel} onProject={openProject} />
       )}
     </div>
   );
@@ -256,7 +256,12 @@ function HistorySummary({
                   </td>
                   <td data-label={t("hq.col.tasks")}>
                     <b>{activityNumber(row.opened)}</b>
-                    <small>{t("hq.taskSplit", { closed: row.closed, open: row.open })}</small>
+                    <small>
+                      {t("hq.taskSplit", { closed: row.closed, open: row.open })}
+                      {row.closed + row.open > 0
+                        ? ` · ${Math.round((row.closed / (row.closed + row.open)) * 100)}%`
+                        : ""}
+                    </small>
                   </td>
                   <td data-label={t("hq.col.cost")}>
                     {spend ? activityMoney(spend.cost_usd) : "—"}
@@ -314,11 +319,19 @@ function HistoryQuery({
   const [cursors, setCursors] = useState<(string | undefined)[]>([undefined]);
   const [pageSort, setPageSort] = useState<"title" | "state" | null>(null);
   const [optionsRequested, setOptionsRequested] = useState(false);
+  const [summaryRequested, setSummaryRequested] = useState(false);
   const page = cursors.length - 1;
   const cachedSummary = useQueryClient().getQueryData<{ projects: ProjectSummaryRow[] }>([
     "taskBoard",
     "historySummary",
   ]);
+  const summaryOptions = useQuery({
+    queryKey: ["taskBoard", "historySummary"],
+    queryFn: readProjectSummary,
+    enabled: summaryRequested,
+    retry: false,
+    staleTime: 60_000,
+  });
   const options = useQuery({
     queryKey: ["taskBoard", "historyOptions"],
     queryFn: readHistoryOptions,
@@ -362,7 +375,9 @@ function HistoryQuery({
   const projectKeys = [
     ...new Set(
       [
-        ...(cachedSummary?.projects ?? []).map((row) => row.project),
+        ...(summaryOptions.data?.projects ?? cachedSummary?.projects ?? []).map(
+          (row) => row.project,
+        ),
         ...tasks.map((task) => (task as HistoryTask)["omnigent.ai:project"]),
         draft.project,
       ].filter((key): key is string => Boolean(key)),
@@ -397,15 +412,15 @@ function HistoryQuery({
     name: keyof HistoryFilters,
     label: string,
     values: [string, string][],
-    loadOptions = false,
+    onOpen?: () => void,
   ) => (
     <label className="hq-field">
       <span className="sr-only">{label}</span>
       <select
         aria-label={label}
         value={draft[name]}
-        onFocus={loadOptions ? () => setOptionsRequested(true) : undefined}
-        onPointerDown={loadOptions ? () => setOptionsRequested(true) : undefined}
+        onFocus={onOpen}
+        onPointerDown={onOpen}
         onChange={(event) => update({ [name]: event.target.value } as Partial<HistoryFilters>)}
       >
         {values.map(([value, text]) => (
@@ -461,15 +476,20 @@ function HistoryQuery({
           </button>
         </div>
         <div className="hq-filters">
-          {filterSelect("project", t("hq.col.project"), [
-            ["", t("hq.allProjects")],
-            ...projectKeys.map((key) => [key, projectLabel(key)] as [string, string]),
-          ])}
+          {filterSelect(
+            "project",
+            t("hq.col.project"),
+            [
+              ["", t("hq.allProjects")],
+              ...projectKeys.map((key) => [key, projectLabel(key)] as [string, string]),
+            ],
+            () => setSummaryRequested(true),
+          )}
           {filterSelect(
             "series",
             t("hq.series"),
             [["", t("hq.allSeries")], ...seriesIds.map((id) => [id, id] as [string, string])],
-            true,
+            () => setOptionsRequested(true),
           )}
           {filterSelect(
             "state",
@@ -490,7 +510,7 @@ function HistoryQuery({
                 (host) => [host, host] as [string, string],
               ),
             ],
-            true,
+            () => setOptionsRequested(true),
           )}
           {filterSelect(
             "agent",
@@ -501,7 +521,7 @@ function HistoryQuery({
                 (agent) => [agent, agent] as [string, string],
               ),
             ],
-            true,
+            () => setOptionsRequested(true),
           )}
         </div>
         <div className="hq-presets" role="group" aria-label={t("hq.presets")}>

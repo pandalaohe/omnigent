@@ -146,11 +146,23 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("opens the former Log view as History without querying tasks", async () => {
+it("opens the former Log view as History on the Query tab without querying tasks or summary", async () => {
   enableBoard("log");
   mocks.tasks.mockImplementation(async (path: string) => {
     const url = new URL(path, "https://example.test");
-    if (url.pathname.endsWith("/summary")) return Response.json({ projects: [] });
+    if (url.pathname.endsWith("/summary"))
+      return Response.json({
+        projects: [
+          {
+            project: "src:closed-only",
+            opened: 3,
+            closed: 3,
+            open: 0,
+            firstAt: "2026-10-01T00:00:00Z",
+            lastClosedAt: "2026-11-01T00:00:00Z",
+          },
+        ],
+      });
     if (url.pathname.endsWith("/counts"))
       return Response.json({
         hours: [
@@ -167,9 +179,13 @@ it("opens the former Log view as History without querying tasks", async () => {
     "true",
   );
   expect(screen.queryByRole("radio", { name: "Log" })).toBeNull();
-  // Summary chart omits dead brush sliders when range selection is inactive.
-  expect(screen.queryAllByRole("slider")).toHaveLength(0);
-  fireEvent.click(await screen.findByRole("radio", { name: "Query" }));
+  // Sub-tab 1 (default) is Query; Sub-tab 2 is Summary.
+  const subTabs = within(
+    await screen.findByRole("radiogroup", { name: "History view" }),
+  ).getAllByRole("radio");
+  expect(subTabs.map((tab) => tab.textContent?.trim())).toEqual(["Query", "Summary"]);
+  expect(subTabs[0].getAttribute("aria-checked")).toBe("true");
+  expect(subTabs[1].getAttribute("aria-checked")).toBe("false");
   expect(
     screen.getByText("Nothing is loaded until you search or pick a common query."),
   ).toBeTruthy();
@@ -177,9 +193,19 @@ it("opens the former Log view as History without querying tasks", async () => {
     mocks.tasks.mock.calls.map(([path]) => new URL(path, "https://example.test").pathname);
   expect(paths().filter((p) => p === "/v1/me/tasks/search")).toHaveLength(0);
   expect(paths().filter((p) => p === "/v1/me/tasks/search/options")).toHaveLength(0);
+  expect(paths().filter((p) => p === "/v1/me/tasks/summary")).toHaveLength(0);
+  expect(paths().filter((p) => p === "/v1/me/tasks/counts")).toHaveLength(0);
+  expect(paths().filter((p) => p === "/v1/me/tasks/project-usage")).toHaveLength(0);
+  // Focusing the Project dropdown lazily loads closed-only projects from /summary.
+  fireEvent.focus(screen.getByRole("combobox", { name: "Project" }));
+  expect(await screen.findByRole("option", { name: "closed-only" })).toBeTruthy();
   // Focusing the Series dropdown lazily loads options including archived series.
   fireEvent.focus(screen.getByRole("combobox", { name: "Series" }));
   expect(await screen.findByRole("option", { name: "old-series" })).toBeTruthy();
+  // Switching to Sub-tab 2 (Summary) renders the chart without dead brush sliders.
+  fireEvent.click(subTabs[1]);
+  expect(await screen.findByRole("group", { name: "Closed tasks by date" })).toBeTruthy();
+  expect(screen.queryAllByRole("slider")).toHaveLength(0);
 });
 
 it("queries history through the real page and opens an archived task", async () => {
@@ -274,6 +300,8 @@ it("queries history through the real page and opens an archived task", async () 
     return Response.json({ entries: [liveClosed], updated: new Date().toISOString() });
   });
   const view = renderBoard();
+  // History opens on Query first; switching to Summary shows the project summary block.
+  fireEvent.click(await screen.findByRole("radio", { name: "Summary" }));
   // Failed usage shows an alert with Retry, and truncated usage shows the partial notice.
   const usageAlert = await screen.findByText("Could not load per-project cost and token usage.");
   fireEvent.click(within(usageAlert).getByRole("button", { name: "Try again" }));
@@ -287,7 +315,7 @@ it("queries history through the real page and opens an archived task", async () 
   expect(river.className).not.toContain("h-river--brush");
   expect(screen.queryAllByRole("slider")).toHaveLength(0);
   // Clicking a non-button cell on a Summary project row jumps to Query for that project.
-  const summaryCell = await screen.findByText("4 ended · 1 open");
+  const summaryCell = await screen.findByText(/4 ended · 1 open · 80%/);
   fireEvent.click(summaryCell);
   expect(await screen.findByRole("button", { name: "Archive recovery" })).toBeTruthy();
   expect(

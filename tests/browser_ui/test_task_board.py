@@ -575,8 +575,6 @@ def test_task_board_display_switch_and_source_list(
     assert watch_frames and all(frame["type"] == "watch" for frame in watch_frames)
     page.get_by_role("radio", name="History", exact=True).click()
     history = page.get_by_role("region", name="History", exact=True)
-    expect(history.get_by_role("button", name=source_name, exact=True)).to_be_visible()
-    history.get_by_role("radio", name="Query", exact=True).click()
     expect(
         history.get_by_text("Nothing is loaded until you search or pick a common query.")
     ).to_be_visible()
@@ -585,6 +583,8 @@ def test_task_board_display_switch_and_source_list(
     history.get_by_role("button", name="Drop the legacy endpoint", exact=True).click()
     expect(history.get_by_text("Archived", exact=True)).to_be_visible()
     assert history_searches and history_searches[0]["state"] == ["cancelled"]
+    history.get_by_role("radio", name="Summary", exact=True).click()
+    expect(history.get_by_role("button", name=source_name, exact=True)).to_be_visible()
     assert page.locator("main").last.evaluate(
         "element => element.scrollWidth <= element.clientWidth"
     )
@@ -662,6 +662,14 @@ def test_task_board_display_switch_and_source_list(
         board_settings.update(theme="dark", defaultView="log")
         for route in ("/task-board", "/frame/task-board"):
             page.goto(appearance_url + route)
+            expect(
+                page.get_by_text(
+                    "Nothing is loaded until you search or pick a common query.", exact=True
+                )
+            ).to_be_visible()
+            page.get_by_role("region", name="History", exact=True).get_by_role(
+                "radio", name="Summary", exact=True
+            ).click()
             expect(page.get_by_text("No project has tasks yet.", exact=True)).to_be_visible()
             measured = page.locator(".tb-page").evaluate(
                 """board => {
@@ -1033,14 +1041,14 @@ def test_task_board_history_summary_and_query_fit(
     )
     page.goto(appearance_url + "/task-board")
     history = page.get_by_role("region", name="History", exact=True)
-    expect(history.locator(".hq-summary-table tbody tr")).to_have_count(len(source_ids))
     fits = "element => element.scrollWidth <= element.clientWidth + 1"
-    assert page.locator("main").last.evaluate(fits)
-    page.screenshot(path=str(output / f"history-summary-{width}-{theme}.png"), full_page=True)
-    history.get_by_role("radio", name="Query", exact=True).click()
+    expect(history.get_by_role("radio", name="Query", exact=True)).to_have_attribute(
+        "aria-checked", "true"
+    )
     expect(
         history.get_by_text("Nothing is loaded until you search or pick a common query.")
     ).to_be_visible()
+    assert page.locator("main").last.evaluate(fits)
     page.screenshot(path=str(output / f"history-query-empty-{width}-{theme}.png"), full_page=True)
     history.get_by_role("button", name="Done in the last 24 hours", exact=True).click()
     expect(history.locator(".hq-result-table tbody tr")).to_have_count(len(source_ids))
@@ -1050,6 +1058,10 @@ def test_task_board_history_summary_and_query_fit(
         box = page.locator(selector).first.bounding_box()
         assert box and box["x"] >= 0 and box["x"] + box["width"] <= width + 1, (selector, box)
     page.screenshot(path=str(output / f"history-query-{width}-{theme}.png"), full_page=True)
+    history.get_by_role("radio", name="Summary", exact=True).click()
+    expect(history.locator(".hq-summary-table tbody tr")).to_have_count(len(source_ids))
+    assert page.locator("main").last.evaluate(fits)
+    page.screenshot(path=str(output / f"history-summary-{width}-{theme}.png"), full_page=True)
     assert not errors
 
 

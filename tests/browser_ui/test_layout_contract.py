@@ -261,14 +261,17 @@ def test_task_board_status_and_detail_layout(
         "radio", name="History", exact=True
     ).click()
     history = page.get_by_role("region", name="History", exact=True)
-    expect(history.locator(".hq-summary-table")).to_be_visible()
-    assert_layout(history, f"task-board-history-summary-{width}", Path(output_path))
-    history.screenshot(path=str(Path(output_path) / f"task-board-history-summary-{width}.png"))
-    history.get_by_role("radio", name="Query", exact=True).click()
+    expect(history.get_by_role("radio", name="Query", exact=True)).to_have_attribute(
+        "aria-checked", "true"
+    )
     history.get_by_role("button", name="Done in the last 24 hours", exact=True).click()
     expect(history.locator(".hq-result-table tbody tr")).to_have_count(1)
     assert_layout(history, f"task-board-history-query-{width}", Path(output_path))
     history.screenshot(path=str(Path(output_path) / f"task-board-history-query-{width}.png"))
+    history.get_by_role("radio", name="Summary", exact=True).click()
+    expect(history.locator(".hq-summary-table")).to_be_visible()
+    assert_layout(history, f"task-board-history-summary-{width}", Path(output_path))
+    history.screenshot(path=str(Path(output_path) / f"task-board-history-summary-{width}.png"))
 
 
 @pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
