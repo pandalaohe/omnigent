@@ -28,6 +28,7 @@ export interface OverviewTaskItem {
   laterKind?: "planned" | "recurring" | "deferred";
   recurText?: string;
   scheduleId?: string;
+  inNow?: boolean;
 }
 
 export interface OverviewClosedItem {
@@ -117,6 +118,7 @@ export interface OverviewWaitItem {
   text: string;
   at?: number;
   stale?: boolean;
+  placeholder?: boolean;
   task?: OverviewTaskItem;
   session?: BoardSession;
 }
@@ -183,6 +185,7 @@ export function mergeOverviewWithSessions(
     kind: "card",
     text: prompt.text,
     at: prompt.session.updated_at ? prompt.session.updated_at * 1000 : undefined,
+    placeholder: prompt.placeholder,
     session: prompt.session,
   }));
   const replyItems: OverviewWaitItem[] = [];
@@ -236,21 +239,25 @@ export function mergeOverviewWithSessions(
   let reconciledOverview = overview;
   if (revivedTasks.length > 0) {
     const nowKeySet = new Set(overview.now.items.map((t) => `${t.source}:${t.uid}`));
+    const nowCap =
+      overview.now.total > overview.now.items.length ? overview.now.items.length : null;
     let newlyNowCount = 0;
     const newlyNowByProject = new Map<string, number>();
     const revivedByProject = new Map<string, number>();
     for (const task of revivedTasks) {
       revivedByProject.set(task.projectKey, (revivedByProject.get(task.projectKey) ?? 0) + 1);
       const key = `${task.source}:${task.uid}`;
-      if (!nowKeySet.has(key)) {
+      const alreadyInNow = task.inNow ?? nowKeySet.has(key);
+      if (!alreadyInNow) {
         newlyNowCount += 1;
         newlyNowByProject.set(task.projectKey, (newlyNowByProject.get(task.projectKey) ?? 0) + 1);
       }
     }
-    const nextNowItems = [
+    const mergedNowItems = [
       ...overview.now.items.map(promoteIfRevived),
       ...revivedTasks.filter((t) => !nowKeySet.has(`${t.source}:${t.uid}`)).map(promoteIfRevived),
     ];
+    const nextNowItems = nowCap !== null ? mergedNowItems.slice(0, nowCap) : mergedNowItems;
     const nextProjects = overview.projects.map((proj) => {
       const revived = revivedByProject.get(proj.key) ?? 0;
       if (!revived) return proj;
@@ -313,7 +320,9 @@ export function mergeOverviewWithSessions(
     { id: "decide", items: decideItems },
     { id: "stall", soft: true, items: stallItems },
   ];
-  const waitCount = cardItems.length + replyItems.length + decideItems.length;
+  const countedCards = cardItems.filter((item) => !item.placeholder).length;
+  const decideTotal = Math.max(reconciledOverview.tiles.waitingTasks, decideItems.length);
+  const waitCount = countedCards + replyItems.length + decideTotal;
 
   // Merge active Omnigent scheduled tasks into timeline future12h / later using the API's
   // exact now and futureTo boundaries so tasks and schedules align on the same 12h window.
@@ -464,32 +473,57 @@ function buildFutureNodes(
   futureSpan: number,
   cap: number,
   maxRows: number,
-  clusterDeltaPct: number,
+  minGapPct: number,
 ): { shown: TimelineFutureNode[]; more: OverviewTaskItem[]; moreCount: number } {
-  const clusters: { items: OverviewTaskItem[]; at: number; xPct: number }[] = [];
+  const placed: { items: OverviewTaskItem[]; at: number; xPct: number; row: number }[] = [];
+  const rowLastX = Array.from({ length: maxRows }, () => -Infinity);
+  const overflow: OverviewTaskItem[] = [];
+
   for (const item of allItems) {
     const at = item.plannedAt ? Date.parse(item.plannedAt) : now;
     const xPct = clampPct(((at - now) / futureSpan) * 100);
-    const prev = clusters[clusters.length - 1];
-    if (prev && Math.abs(xPct - prev.xPct) < clusterDeltaPct) {
+    const prev = placed[placed.length - 1];
+    if (prev && Math.abs(xPct - prev.xPct) < 2) {
       prev.items.push(item);
+      continue;
+    }
+    const freeRow = rowLastX.findIndex((lastX) => xPct - lastX >= minGapPct);
+    if (freeRow !== -1) {
+      if (placed.length < cap) {
+        placed.push({ items: [item], at, xPct, row: freeRow });
+        rowLastX[freeRow] = xPct;
+      } else {
+        overflow.push(item);
+      }
+      continue;
+    }
+    let nearestIdx = -1;
+    let nearestDist = Infinity;
+    for (let i = 0; i < placed.length; i++) {
+      const dist = Math.abs(xPct - placed[i]!.xPct);
+      if (dist < nearestDist) {
+        nearestDist = dist;
+        nearestIdx = i;
+      }
+    }
+    if (nearestIdx !== -1 && nearestDist < minGapPct) {
+      placed[nearestIdx]!.items.push(item);
     } else {
-      clusters.push({ items: [item], at, xPct });
+      overflow.push(item);
     }
   }
-  const shownClusters = clusters.slice(0, cap);
-  const shown: TimelineFutureNode[] = shownClusters.map((cluster, idx) => ({
+
+  const shown: TimelineFutureNode[] = placed.map((cluster) => ({
     item: cluster.items[0]!,
     items: cluster.items,
     at: cluster.at,
     xPct: cluster.xPct,
     anchor: anchorClass(cluster.xPct),
-    row: idx % maxRows,
+    row: cluster.row,
   }));
   const shownItemCount = shown.reduce((sum, node) => sum + node.items.length, 0);
-  const more = clusters.slice(cap).flatMap((cluster) => cluster.items);
   const moreCount = Math.max(0, totalCount - shownItemCount);
-  return { shown, more, moreCount };
+  return { shown, more: overflow, moreCount };
 }
 
 export function buildNarrowTimelineModel(
@@ -538,7 +572,7 @@ export function buildNarrowTimelineModel(
     futureSpan,
     4,
     2,
-    4,
+    56,
   );
 
   const laterShown = timeline.later.items.slice(0, 4);
@@ -614,7 +648,7 @@ export function buildWideTimelineModel(
     futureSpan,
     6,
     3,
-    3,
+    34,
   );
 
   const laterShown = timeline.later.items.slice(0, 12);

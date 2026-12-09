@@ -637,25 +637,29 @@ def test_overview_done24_exact_above_200_closes_and_partial_hours(
     assert data["projects"][0]["done24"] == expected_total
 
     engine = get_or_create_engine(db_uri)
+    captured: list[tuple[str, Any]] = []
+
+    def _rec(_c: Any, _cur: Any, sql: str, params: Any, _ctx: Any, _em: Any) -> None:
+        if sql.lstrip().upper().startswith("SELECT"):
+            captured.append((sql, params))
+
     if engine.dialect.name == "postgresql":
-        captured: list[tuple[str, Any]] = []
-
-        def _rec(_c: Any, _cur: Any, sql: str, params: Any, _ctx: Any, _em: Any) -> None:
-            if sql.lstrip().upper().startswith("SELECT"):
-                captured.append((sql, params))
-
         with engine.begin() as conn:
             conn.exec_driver_sql("ANALYZE task_board_items")
-            conn.exec_driver_sql("ANALYZE task_board_close_hours")
-        event.listen(engine, "before_cursor_execute", _rec)
-        try:
-            read_task_board_overview(store, owner, now=as_of.timestamp())
-        finally:
-            event.remove(engine, "before_cursor_execute", _rec)
+            conn.exec_driver_sql("ANALYZE task_board_scope_counts")
+            conn.exec_driver_sql("ANALYZE task_board_sources")
+    event.listen(engine, "before_cursor_execute", _rec)
+    try:
+        read_task_board_overview(store, owner, now=as_of.timestamp())
+    finally:
+        event.remove(engine, "before_cursor_execute", _rec)
+    # Warm >200 closes refresh (non-hour-aligned) stays <= 6 SQL statements!
+    assert len(captured) <= 6, f"gt200 warm refresh ran {len(captured)} SELECTs"
+    if engine.dialect.name == "postgresql":
         with engine.begin() as conn:
             conn.exec_driver_sql("SET LOCAL random_page_cost = 1.1")
             for idx, (sql, params) in enumerate(captured):
-                if "task_board_items" not in sql and "task_board_close_hours" not in sql:
+                if "task_board_items" not in sql:
                     continue
                 plan = conn.exec_driver_sql(
                     f"EXPLAIN (ANALYZE, FORMAT JSON) {sql}", params
@@ -732,6 +736,7 @@ def test_overview_archived_native_span_and_changed_at_now(store: TaskBoardStore)
     assert data["tiles"]["runningTasks"] == 1
     assert data["tiles"]["stalled"] == 1
     assert [item["title"] for item in data["waiting"]["stalled"]] == ["Archived span task"]
+    assert data["waiting"]["stalled"][0]["inNow"] is False
     now_uids = {item["uid"] for item in data["now"]["items"]}
     assert "restored-1" in now_uids
 
@@ -785,12 +790,25 @@ async def test_overview_http_auth_owner_workspace_and_project_cost(
             await client.get("/v1/me/tasks/overview")
         assert exc_info.value.code == ErrorCode.UNAUTHORIZED
 
-        resp_a = await client.get(
-            "/v1/me/tasks/overview",
-            params={"project": proj_a.id},
-            headers={"X-Forwarded-Email": owner_a},
-        )
-        assert resp_a.status_code == 200
+        # Measure HTTP named-project SQL budget (cold single-project + warm).
+        engine = get_or_create_engine(db_uri)
+        http_sql: list[str] = []
+
+        def _rec_http(_c: Any, _cur: Any, sql: str, _p: Any, _ctx: Any, _em: Any) -> None:
+            if sql.lstrip().upper().startswith("SELECT"):
+                http_sql.append(sql)
+
+        event.listen(engine, "before_cursor_execute", _rec_http)
+        try:
+            resp_a = await client.get(
+                "/v1/me/tasks/overview",
+                params={"project": proj_a.id},
+                headers={"X-Forwarded-Email": owner_a},
+            )
+            assert resp_a.status_code == 200
+            assert len(http_sql) <= 6, f"HTTP project overview ran {len(http_sql)} SELECTs"
+        finally:
+            event.remove(engine, "before_cursor_execute", _rec_http)
         body_a = resp_a.json()
         assert body_a["projects"][0]["name"] == "Alice Secret Project"
         assert [i["uid"] for i in body_a["now"]["items"]] == ["a-1"]

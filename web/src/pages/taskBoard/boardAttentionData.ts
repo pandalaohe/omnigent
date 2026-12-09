@@ -192,63 +192,19 @@ export function boardAttention(
       else linked.set(id, [task]);
     }
   }
-  const promptSession = (id: string) => {
-    const session = supplied.get(id);
-    const taskLinks = linked.get(id);
-    return nativeById.has(id) &&
-      session?.status !== "archived" &&
-      (!taskLinks || taskLinks.some(isOpenTask))
-      ? session
-      : undefined;
-  };
-  const indexed = new Map<string, DisplaySession>();
-  for (const row of native) {
-    const session = supplied.get(row.id)!;
-    if (session.status === "archived") continue;
-    for (const id of row.pending_approval_ids ?? []) indexed.set(id, session);
-  }
-  const waitingById = new Map<string, AttentionRow>();
-  const invalidOrigins = new Set<string>();
-  const addPrompt = (
-    id: string,
-    text: string,
-    session: DisplaySession,
-    placeholder = false,
-    offeredTo?: string,
-  ) =>
-    waitingById.set(id, {
-      id,
-      text,
-      caption: [session.title, session.host].filter(Boolean).join(" · "),
-      session,
-      placeholder,
-      elicitationId: id,
-      offeredTo,
+  for (const prompt of collectActionableSessionPrompts(native, tasks)) {
+    const display = supplied.get(prompt.session.id);
+    if (!display || display.status === "archived") continue;
+    waiting.push({
+      id: prompt.id,
+      text: prompt.text,
+      caption: [display.title, display.host].filter(Boolean).join(" · "),
+      session: display,
+      placeholder: prompt.placeholder,
+      elicitationId: prompt.id,
+      offeredTo: prompt.offeredTo,
     });
-  for (const row of native) {
-    if (supplied.get(row.id)?.status === "archived") continue;
-    const ids = new Set(row.pending_approval_ids);
-    for (const raw of row.pending_elicitations ?? []) {
-      const event = parseEvent("response.elicitation_request", raw);
-      if (event?.type !== "elicitation_request" || !ids.has(event.elicitationId)) continue;
-      const id = event.elicitationId;
-      if (waitingById.has(id) || event.triage?.state === "offered") continue;
-      const origin = promptSession(event.targetSessionId ?? row.id);
-      if (origin)
-        addPrompt(
-          id,
-          event.message || t("session.waiting"),
-          origin,
-          false,
-          event.triage && "rootSessionId" in event.triage ? event.triage.rootSessionId : undefined,
-        );
-      else invalidOrigins.add(id);
-    }
   }
-  for (const [id, session] of indexed)
-    if (!waitingById.has(id) && !invalidOrigins.has(id))
-      addPrompt(id, t("waiting.detailsLoading"), session, true);
-  waiting.push(...waitingById.values());
   for (const session of supplied.values()) {
     if (session.status === "archived") continue;
     const linkedTask = sourceTasks.get(session.id);

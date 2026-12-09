@@ -18,7 +18,6 @@ from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import (
     SqlProject,
-    SqlTaskBoardCloseHour,
     SqlTaskBoardItem,
     SqlTaskBoardScopeCount,
     SqlTaskBoardSource,
@@ -357,6 +356,12 @@ class OverviewOpenIndex:
         with self.owner_lock(owner):
             self._owners.pop(key, None)
 
+    def commit(self, owner: str, state: _OwnerOverviewState | None) -> None:
+        """Publish a prepared index state after the DB read transaction succeeds."""
+        if state is None:
+            return
+        self._owners[(current_workspace_id(), owner)] = state
+
     def sync(
         self,
         session: Session,
@@ -366,8 +371,8 @@ class OverviewOpenIndex:
         wall_now: float,
         *,
         project: str | None = None,
-    ) -> list[_OpenItemSummary]:
-        """Synchronize and return open summaries (caller must hold ``owner_lock(owner)``)."""
+    ) -> tuple[list[_OpenItemSummary], _OwnerOverviewState | None]:
+        """Synchronize and return (open_items, pending_state); publish via ``commit``."""
         key = (current_workspace_id(), owner)
         source_meta = {
             src_id: (
@@ -383,11 +388,11 @@ class OverviewOpenIndex:
         full = state is None or wall_now - state.rebuilt_at >= self._rebuild
 
         if not visible_ids:
-            self._owners[key] = _OwnerOverviewState(
+            empty_state = _OwnerOverviewState(
                 rebuilt_at=wall_now,
                 watermark=max(0.0, wall_now - self._overlap),
             )
-            return []
+            return [], empty_state
 
         # Cold single-project read uses ix_task_board_items_project_closed.
         if project is not None and (full or state is None):
@@ -402,7 +407,10 @@ class OverviewOpenIndex:
                     )
                 )
             )
-            return [_summarize_open_row(row) for row in rows if row.progress in OPEN_PROGRESS]
+            return (
+                [_summarize_open_row(row) for row in rows if row.progress in OPEN_PROGRESS],
+                None,
+            )
 
         if full or state is None:
             rows = list(
@@ -421,7 +429,7 @@ class OverviewOpenIndex:
                 if row.progress in OPEN_PROGRESS
             }
             by_project, scope_counts = _index_by_project(items)
-            self._owners[key] = _OwnerOverviewState(
+            pending_state = _OwnerOverviewState(
                 rebuilt_at=wall_now,
                 watermark=max(0.0, wall_now - self._overlap),
                 source_meta=source_meta,
@@ -429,7 +437,7 @@ class OverviewOpenIndex:
                 items_by_project=by_project,
                 scope_counts=scope_counts,
             )
-            return list(items.values())
+            return list(items.values()), pending_state
 
         # Incremental warm sync into a fresh copy (publish only after all reads succeed).
         removed_sources = set(state.source_meta) - set(source_meta)
@@ -543,7 +551,7 @@ class OverviewOpenIndex:
                         next_items[(row.source_id, row.uid)] = _summarize_open_row(row)
             by_project, candidate_counts = _index_by_project(next_items)
 
-        self._owners[key] = _OwnerOverviewState(
+        pending_state = _OwnerOverviewState(
             rebuilt_at=state.rebuilt_at,
             watermark=max(0.0, wall_now - self._overlap),
             source_meta=source_meta,
@@ -552,8 +560,8 @@ class OverviewOpenIndex:
             scope_counts=candidate_counts,
         )
         if project is not None:
-            return list(by_project.get(project, {}).values())
-        return list(next_items.values())
+            return list(by_project.get(project, {}).values()), pending_state
+        return list(next_items.values()), pending_state
 
 
 # custom-lint: disable-next=workspace-scoped-cache -- inner dicts key by (workspace_id, owner)
@@ -584,9 +592,10 @@ def read_task_board_overview(
     """Read overview counts, waiting lists, timeline buckets, and project progress."""
     index = open_index if open_index is not None else overview_index_for_store(store)
     with index.owner_lock(owner):
-        return store._read(
-            "read_task_overview",
-            lambda session: build_overview(
+        pending_holder: list[_OwnerOverviewState | None] = []
+
+        def _run(session: Session) -> dict[str, Any]:
+            payload, pending_state = _build_overview_with_state(
                 session,
                 store._scope,
                 index,
@@ -597,8 +606,14 @@ def read_task_board_overview(
                 session_lookup=store.session_lookup,
                 now=now,
                 now_limit=now_limit,
-            ),
-        )
+            )
+            pending_holder.append(pending_state)
+            return payload
+
+        result = store._read("read_task_overview", _run)
+        if pending_holder:
+            index.commit(owner, pending_holder[0])
+        return result
 
 
 def _normalize_session_id(session_id: str) -> str | None:
@@ -708,43 +723,6 @@ def _is_now(item: _OpenItemSummary, state: str, activity_ts: float | None, now: 
     return (now - recent_ts) <= DAY_SECONDS
 
 
-def _query_closed_counts_range(
-    session: Session,
-    scope_fn: Any,
-    owner: str,
-    visible_ids: list[str],
-    *,
-    project: str | None,
-    lower: float,
-    upper: float,
-    upper_inclusive: bool,
-) -> dict[str, int]:
-    """Count closed items per project in [lower, upper) or [lower, upper] via closed_key index."""
-    if lower > upper or (lower == upper and not upper_inclusive):
-        return {}
-    upper_cond = (
-        SqlTaskBoardItem.closed_key <= upper
-        if upper_inclusive
-        else SqlTaskBoardItem.closed_key < upper
-    )
-    stmt = (
-        select(SqlTaskBoardItem.project_key, func.count())
-        .where(
-            *scope_fn(SqlTaskBoardItem, owner),
-            SqlTaskBoardItem.closed_key.is_not(None),
-            SqlTaskBoardItem.closed_key >= lower,
-            upper_cond,
-            SqlTaskBoardItem.gone_at.is_(None),
-            SqlTaskBoardItem.source_id.in_(visible_ids),
-            SqlTaskBoardItem.progress.notin_(tuple(OPEN_PROGRESS)),
-        )
-        .group_by(SqlTaskBoardItem.project_key)
-    )
-    if project is not None:
-        stmt = stmt.where(SqlTaskBoardItem.project_key == project)
-    return {str(pk or ""): int(cnt) for pk, cnt in session.execute(stmt) if int(cnt) > 0}
-
-
 def _resolve_project_names(
     session: Session,
     project_ids: list[str],
@@ -801,6 +779,36 @@ def build_overview(
     now_limit: int = 50,
 ) -> dict[str, Any]:
     """Assemble the overview and timeline projection using indexed reads only."""
+    payload, pending_state = _build_overview_with_state(
+        session,
+        scope_fn,
+        open_index,
+        owner,
+        project=project,
+        project_owner=project_owner,
+        include_unowned_projects=include_unowned_projects,
+        session_lookup=session_lookup,
+        now=now,
+        now_limit=now_limit,
+    )
+    open_index.commit(owner, pending_state)
+    return payload
+
+
+def _build_overview_with_state(
+    session: Session,
+    scope_fn: Any,
+    open_index: OverviewOpenIndex,
+    owner: str,
+    *,
+    project: str | None = None,
+    project_owner: str | None = None,
+    include_unowned_projects: bool = False,
+    session_lookup: Callable[[Session, str, set[str]], dict[str, int | None]] | None = None,
+    now: float | None = None,
+    now_limit: int = 50,
+) -> tuple[dict[str, Any], _OwnerOverviewState | None]:
+    """Assemble overview projection and return prepared cache state for post-tx publish."""
     as_of = float(now) if now is not None else time.time()
     wall_now = time.time()
     past_from = as_of - DAY_SECONDS
@@ -819,7 +827,7 @@ def build_overview(
     }
     visible_ids = sorted(visible_sources)
 
-    open_items = open_index.sync(
+    open_items, pending_state = open_index.sync(
         session, scope_fn, owner, visible_sources, wall_now, project=project
     )
 
@@ -915,103 +923,44 @@ def build_overview(
 
     exact_done2h_counts: list[int] | None = None
     if closed_truncated and visible_ids:
-        # Exact 24h totals: whole interior UTC hours from task_board_close_hours plus
-        # indexed partial boundary slices at the start and end of the rolling 24h window.
-        first_full_hour = (
-            int(past_from)
-            if past_from % HOUR_SECONDS == 0
-            else (math.floor(past_from / HOUR_SECONDS) + 1) * int(HOUR_SECONDS)
+        # Single indexed aggregate over [past_from, as_of] on ix_task_board_items_closed_key /
+        # ix_task_board_items_project_closed yields exact 24h totals, per-project totals,
+        # and exact 2h/6h timeline buckets in one query even for non-hour-aligned cutoffs.
+        bucket_expr = cast(
+            func.floor((SqlTaskBoardItem.closed_key - past_from) / 7200.0),
+            Integer,
         )
-        last_full_hour = math.floor(as_of / HOUR_SECONDS) * int(HOUR_SECONDS)
-        hour_by_utc: dict[int, int] = {}
+        agg_stmt = (
+            select(SqlTaskBoardItem.project_key, bucket_expr, func.count())
+            .where(
+                *scope_fn(SqlTaskBoardItem, owner),
+                SqlTaskBoardItem.closed_key.is_not(None),
+                SqlTaskBoardItem.closed_key >= past_from,
+                SqlTaskBoardItem.closed_key <= as_of,
+                SqlTaskBoardItem.gone_at.is_(None),
+                SqlTaskBoardItem.source_id.in_(visible_ids),
+                SqlTaskBoardItem.progress.notin_(tuple(OPEN_PROGRESS)),
+            )
+            .group_by(SqlTaskBoardItem.project_key, bucket_expr)
+        )
+        if project is not None:
+            agg_stmt = agg_stmt.where(SqlTaskBoardItem.project_key == project)
         exact_by_project: dict[str, int] = {}
-        if first_full_hour < last_full_hour:
-            hour_stmt = select(
-                SqlTaskBoardCloseHour.hour_utc,
-                SqlTaskBoardCloseHour.project_key,
-                SqlTaskBoardCloseHour.closed_n,
-            ).where(
-                *scope_fn(SqlTaskBoardCloseHour, owner),
-                SqlTaskBoardCloseHour.hour_utc >= first_full_hour,
-                SqlTaskBoardCloseHour.hour_utc < last_full_hour,
-            )
-            if project is not None:
-                hour_stmt = hour_stmt.where(SqlTaskBoardCloseHour.project_key == project)
-            for hour_utc, proj_key, closed_n in session.execute(hour_stmt):
-                count = int(closed_n)
-                if count <= 0:
-                    continue
-                hour_by_utc[int(hour_utc)] = hour_by_utc.get(int(hour_utc), 0) + count
-                pk = str(proj_key)
-                exact_by_project[pk] = exact_by_project.get(pk, 0) + count
-
-        if past_from < first_full_hour:
-            for pk, count in _query_closed_counts_range(
-                session,
-                scope_fn,
-                owner,
-                visible_ids,
-                project=project,
-                lower=past_from,
-                upper=min(float(first_full_hour), as_of),
-                upper_inclusive=float(first_full_hour) > as_of,
-            ).items():
-                exact_by_project[pk] = exact_by_project.get(pk, 0) + count
-        upper_slice_total = 0
-        if float(last_full_hour) >= past_from and float(last_full_hour) <= as_of:
-            upper_slice = _query_closed_counts_range(
-                session,
-                scope_fn,
-                owner,
-                visible_ids,
-                project=project,
-                lower=max(float(last_full_hour), past_from),
-                upper=as_of,
-                upper_inclusive=True,
-            )
-            for pk, count in upper_slice.items():
-                exact_by_project[pk] = exact_by_project.get(pk, 0) + count
-                upper_slice_total += count
+        exact_done2h_counts = [0] * 12
+        for raw_pk, raw_idx, raw_cnt in session.execute(agg_stmt):
+            cnt = int(raw_cnt)
+            if cnt <= 0:
+                continue
+            pk = str(raw_pk or "")
+            exact_by_project[pk] = exact_by_project.get(pk, 0) + cnt
+            if raw_idx is not None:
+                idx2 = max(0, min(11, int(raw_idx)))
+                exact_done2h_counts[idx2] += cnt
 
         done24_total = sum(exact_by_project.values())
         for pk, count in exact_by_project.items():
             _proj(pk)["done24"] = count
         done24_projects = sum(1 for c in exact_by_project.values() if c > 0)
-
-        # Exact 2h timeline bucket counts consistent with done24_total.
-        exact_done2h_counts = [0] * 12
-        if past_from % HOUR_SECONDS == 0 and as_of % HOUR_SECONDS == 0:
-            # All 24h aligned on whole UTC hours: combine hour_by_utc + exact upper boundary.
-            for idx2 in range(12):
-                h0 = int(past_from) + idx2 * 7200
-                h1 = h0 + 3600
-                exact_done2h_counts[idx2] = hour_by_utc.get(h0, 0) + hour_by_utc.get(h1, 0)
-            exact_done2h_counts[11] += upper_slice_total
-        else:
-            bucket_expr = cast(
-                func.floor((SqlTaskBoardItem.closed_key - past_from) / 7200.0),
-                Integer,
-            )
-            bucket_stmt = (
-                select(bucket_expr, func.count())
-                .where(
-                    *scope_fn(SqlTaskBoardItem, owner),
-                    SqlTaskBoardItem.closed_key.is_not(None),
-                    SqlTaskBoardItem.closed_key >= past_from,
-                    SqlTaskBoardItem.closed_key <= as_of,
-                    SqlTaskBoardItem.gone_at.is_(None),
-                    SqlTaskBoardItem.source_id.in_(visible_ids),
-                    SqlTaskBoardItem.progress.notin_(tuple(OPEN_PROGRESS)),
-                )
-                .group_by(bucket_expr)
-            )
-            if project is not None:
-                bucket_stmt = bucket_stmt.where(SqlTaskBoardItem.project_key == project)
-            for raw_idx, cnt in session.execute(bucket_stmt):
-                if raw_idx is None:
-                    continue
-                idx2 = max(0, min(11, int(raw_idx)))
-                exact_done2h_counts[idx2] += int(cnt)
     else:
         done24_total = len(closed_items)
         done24_proj_set: set[str] = set()
@@ -1023,7 +972,7 @@ def build_overview(
 
     # Classify open items into lightweight candidates; materialize payloads after slicing.
     waiting_decide: list[tuple[float, _OpenItemSummary, str, tuple[str, ...], bool]] = []
-    waiting_stalled: list[tuple[float, _OpenItemSummary, str, tuple[str, ...]]] = []
+    waiting_stalled: list[tuple[float, _OpenItemSummary, str, tuple[str, ...], bool]] = []
     now_entries: list[tuple[int, float, _OpenItemSummary, str, tuple[str, ...]]] = []
     started_recent: list[tuple[float, _OpenItemSummary, str, tuple[str, ...]]] = []
     earlier_in_process: list[tuple[float, _OpenItemSummary, str, tuple[str, ...]]] = []
@@ -1087,7 +1036,7 @@ def build_overview(
             stalled_count += 1
             proj_bucket["stalled"] += 1
             act_at = activity_ts or item.updated_ts or item.changed_at
-            waiting_stalled.append((act_at, item, state, live_ids))
+            waiting_stalled.append((act_at, item, state, live_ids, in_now))
 
         if in_now:
             sort_ts = activity_ts or item.updated_ts or item.changed_at
@@ -1278,9 +1227,11 @@ def build_overview(
                     state=state,
                     live_sessions=live_ids,
                     now=as_of,
-                    extra={"at": utc_text(act_at)},
+                    extra={"at": utc_text(act_at), "inNow": was_in_now},
                 )
-                for act_at, item, state, live_ids in waiting_stalled[:_WAITING_ITEM_CAP]
+                for act_at, item, state, live_ids, was_in_now in waiting_stalled[
+                    :_WAITING_ITEM_CAP
+                ]
             ],
         },
         "now": {
@@ -1333,4 +1284,4 @@ def build_overview(
             "sourcesWithoutPlanned": sources_without_planned,
         },
         "projects": projects_out,
-    }
+    }, pending_state

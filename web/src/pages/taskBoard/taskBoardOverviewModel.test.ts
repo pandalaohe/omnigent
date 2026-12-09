@@ -198,16 +198,20 @@ describe("overview timeline bucketing and session merge", () => {
     expect(narrow.pastNodes).toHaveLength(2);
     expect(narrow.pastNodes.length).toBeLessThanOrEqual(4);
     expect(narrow.pastNodes[1]).toMatchObject({ doneCount: 3, startedCount: 1 });
-    expect(narrow.futureShown).toHaveLength(4);
-    expect(narrow.futureMore).toHaveLength(3);
+    expect(narrow.futureShown.length).toBeLessThanOrEqual(4);
+    expect(
+      narrow.futureShown.reduce((sum, n) => sum + n.items.length, 0) + narrow.futureMoreCount,
+    ).toBe(7);
     expect(narrow.laterShown).toHaveLength(4);
     expect(narrow.laterMoreCount).toBe(10);
 
     const wide = buildWideTimelineModel(ov.timeline, NOW);
     expect(wide.doneNodes).toHaveLength(2);
     expect(wide.startedNodes).toHaveLength(1);
-    expect(wide.futureShown).toHaveLength(6);
-    expect(wide.futureMore).toHaveLength(1);
+    expect(wide.futureShown.length).toBeLessThanOrEqual(6);
+    expect(
+      wide.futureShown.reduce((sum, n) => sum + n.items.length, 0) + wide.futureMoreCount,
+    ).toBe(7);
     expect(wide.laterShown).toHaveLength(12);
     expect(wide.laterMoreCount).toBe(2);
   });
@@ -331,7 +335,7 @@ describe("overview timeline bucketing and session merge", () => {
     expect(merged.timeline.later.items.some((i) => i.uid === "schedule:sch-edge")).toBe(true);
   });
 
-  it("clusters equal-time planned nodes so dense desktop timeline buttons never collide", () => {
+  it("clusters equal-time and closely-spaced planned nodes so desktop pills never collide", () => {
     const ov = sampleOverview();
     const sameTime = new Date(NOW + 4 * 3600_000).toISOString();
     ov.timeline.future12h = {
@@ -360,6 +364,80 @@ describe("overview timeline bucketing and session merge", () => {
     expect(wide.futureShown).toHaveLength(1);
     expect(wide.futureShown[0]!.items).toHaveLength(4);
     expect(wide.futureMoreCount).toBe(0);
+
+    // Three closely-spaced plans (5% apart in 12h) must never put two nodes within 16% on same row.
+    ov.timeline.future12h = {
+      count: 3,
+      items: [0, 36, 72].map((mins, idx) => ({
+        source: "src",
+        uid: `near-${idx}`,
+        projectKey: "p1",
+        groupId: "g1",
+        key: `NR-${idx}`,
+        title: `Nearby plan ${idx}`,
+        progress: "needs-action",
+        state: "todo",
+        scheduled: true,
+        plannedAt: new Date(NOW + (120 + mins) * 60_000).toISOString(),
+        liveSessions: [],
+        workedSessions: [],
+      })),
+    };
+    const narrowNear = buildNarrowTimelineModel(ov.timeline, NOW);
+    for (let i = 0; i < narrowNear.futureShown.length; i++) {
+      for (let j = i + 1; j < narrowNear.futureShown.length; j++) {
+        const a = narrowNear.futureShown[i]!;
+        const b = narrowNear.futureShown[j]!;
+        if (a.row === b.row) {
+          expect(Math.abs(a.xPct - b.xPct)).toBeGreaterThanOrEqual(56);
+        }
+      }
+    }
+    const totalShownItems = narrowNear.futureShown.reduce((s, n) => s + n.items.length, 0);
+    expect(totalShownItems + narrowNear.futureMoreCount).toBe(3);
+  });
+
+  it("avoids double-counting revived stalled tasks already in Now and excludes placeholders from waitCount", () => {
+    const ov = sampleOverview();
+    // Simulate a capped now list (total=4, items=1) and a stalled task that is ALREADY inNow=true
+    // (e.g. planned within 12h) so it is absent from the 1-item capped now.items.
+    ov.tiles.now = 4;
+    ov.tiles.waitingTasks = 250; // API decision total above 200 detail cap
+    ov.now = { total: 4, items: [ov.waiting.decide[0]!] };
+    ov.waiting.stalled = [
+      {
+        ...ov.waiting.stalled[0]!,
+        uid: "st-already-now",
+        inNow: true,
+        workedSessions: ["sess-live"],
+      },
+    ];
+    const sessions: BoardSession[] = [
+      {
+        id: "sess-live",
+        title: "Live",
+        status: "running",
+        updated_at: Math.floor(NOW / 1000) - 10,
+      },
+      {
+        id: "sess-placeholder",
+        title: "Loading details",
+        status: "waiting",
+        pending_approval_ids: ["e-missing-payload"],
+        pending_elicitations_count: 1,
+        pending_elicitations: [],
+        updated_at: Math.floor(NOW / 1000) - 20,
+      },
+    ];
+    const merged = mergeOverviewWithSessions(ov, sessions, [], NOW);
+    // Reviving an already-inNow stalled task must NOT inflate tiles.now or exceed detail cap!
+    expect(merged.overview.tiles.now).toBe(4);
+    expect(merged.overview.now.items).toHaveLength(1);
+    // Placeholder prompt appears in card list, does NOT increment waitCount; decide uses tiles.waitingTasks (250).
+    const cards = merged.waitKinds.find((k) => k.id === "card")!.items;
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.placeholder).toBe(true);
+    expect(merged.waitCount).toBe(250);
   });
 
   it("parses and formats #tab=tl hash with optional scope", () => {

@@ -585,30 +585,33 @@ export function TaskBoardTimeline({
           <ul>
             {futureShown.length > 0 ? (
               <>
-                {futureShown.map((node) => (
-                  <li key={`m-f-${node.item.source}:${node.item.uid}`}>
-                    {node.item.scheduleId ? (
-                      <Link
-                        {...boardExitProps()}
-                        to={`/tasks/${encodeURIComponent(node.item.scheduleId)}`}
-                      >
-                        <span className="tb-tl-list-tm">{shortClock(node.at)}</span>
-                        <span className="tb-tl-list-txt">{node.item.title}</span>
-                      </Link>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onSelectTask({ source: node.item.source, uid: node.item.uid })
-                        }
-                      >
-                        <span className="tb-tl-list-tm">{shortClock(node.at)}</span>
-                        {node.item.key && <span className="tb-ov-key">{node.item.key}</span>}
-                        <span className="tb-tl-list-txt">{node.item.title}</span>
-                      </button>
-                    )}
-                  </li>
-                ))}
+                {futureShown.flatMap((node) =>
+                  node.items.map((entry) => {
+                    const entryAt = entry.plannedAt ? Date.parse(entry.plannedAt) : node.at;
+                    return (
+                      <li key={`m-f-${entry.source}:${entry.uid}`}>
+                        {entry.scheduleId ? (
+                          <Link
+                            {...boardExitProps()}
+                            to={`/tasks/${encodeURIComponent(entry.scheduleId)}`}
+                          >
+                            <span className="tb-tl-list-tm">{shortClock(entryAt)}</span>
+                            <span className="tb-tl-list-txt">{entry.title}</span>
+                          </Link>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => onSelectTask({ source: entry.source, uid: entry.uid })}
+                          >
+                            <span className="tb-tl-list-tm">{shortClock(entryAt)}</span>
+                            {entry.key && <span className="tb-ov-key">{entry.key}</span>}
+                            <span className="tb-tl-list-txt">{entry.title}</span>
+                          </button>
+                        )}
+                      </li>
+                    );
+                  }),
+                )}
                 {futureMoreCount > 0 && (
                   <li>
                     <Popover>
