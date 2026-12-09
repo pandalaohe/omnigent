@@ -2187,7 +2187,11 @@ async def test_preferences_api_validates_and_merges_the_task_board_namespace(
 ) -> None:
     transport = httpx.ASGITransport(app=_preferences_app(db_uri, tmp_path))
     headers = {"x-test-user": "board@example.test"}
-    initial = {"hostAliases": {"host-1": "desk"}, "pins": {"tasks": ["task-1"], "groups": []}}
+    initial = {
+        "hostAliases": {"host-1": "desk"},
+        "pins": {"tasks": ["task-1"], "groups": []},
+        "pinnedQuota": ["account-1"],
+    }
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         saved = await client.put(
             "/v1/me/preferences",

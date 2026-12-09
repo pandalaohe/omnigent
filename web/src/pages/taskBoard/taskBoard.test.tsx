@@ -504,7 +504,8 @@ it("shows the usage block on the overview, keeps the last reading on a failed re
     await clients.at(-1)!.refetchQueries({ queryKey: ["taskBoard", "quota"] });
   });
   expect(usageReads()).toBe(before + 1);
-  expect(screen.getByRole("region", { name: "Usage" })).toBeTruthy();
+  const kept = screen.getByRole("region", { name: "Usage" });
+  expect(within(kept).getAllByRole("listitem")[1].textContent).toMatch(/Account 5.*93%/);
 });
 it("hides the usage block when usage is switched off for the server", async () => {
   enableBoard("overview");

@@ -89,6 +89,7 @@ export function TaskBoardOverview({
   onNavigateView,
   onOpenWaitingPanel,
   updatePreferences,
+  saveFailed,
   onExpandTimeline,
   onSelectTask,
   onSelectSession,
@@ -104,6 +105,7 @@ export function TaskBoardOverview({
   onNavigateView: (view: "sessions" | "routes" | "history") => void;
   onOpenWaitingPanel: (kind: WaitKindId | "all") => void;
   updatePreferences: (change: BoardPreferenceChange) => boolean | void;
+  saveFailed?: boolean;
   onExpandTimeline: () => void;
   onSelectTask: (target: TimelineTarget) => void;
   onSelectSession: (sessionId: string) => void;
@@ -364,6 +366,7 @@ export function TaskBoardOverview({
         hostsFailed={hostsFailed}
         onRetryHosts={onRetryHosts}
         updatePreferences={updatePreferences}
+        saveFailed={saveFailed}
       />
     </section>
   );

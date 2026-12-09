@@ -260,6 +260,7 @@ export function TaskBoardHostRail({
   accounts,
   preferences,
   updatePreferences,
+  saveFailed = false,
   hostsLoading,
   hostsFailed,
   onRetryHosts,
@@ -268,6 +269,8 @@ export function TaskBoardHostRail({
   accounts: UsageAccountView[];
   preferences: BoardPreferences;
   updatePreferences: (change: BoardPreferenceChange) => boolean | void;
+  /** The server refused the last preference save (the order may have been rolled back). */
+  saveFailed?: boolean;
   hostsLoading: boolean;
   hostsFailed: boolean;
   onRetryHosts: () => void;
@@ -279,7 +282,19 @@ export function TaskBoardHostRail({
   const toggled = useRef<RailColumn | null>(null);
   // No usage service, no account set up, or nothing read yet: no block at all.
   const usageShown = accounts.length > 0;
-  const open: RailColumn = column === "usage" && !usageShown ? "none" : column;
+  const sorted = railHosts(hosts, preferences.hostAliases);
+  const foldedHosts = hostsFailed ? [] : sorted.slice(RAIL_HOSTS);
+  const readable = quotaAccounts(accounts, preferences.quotaOrder);
+  const unreadable = quotaUnreadable(accounts, readable);
+  const foldedUsage = readable.slice(RAIL_USAGE);
+  // A refresh can take away the fold that opened a section; the column then folds back.
+  const available =
+    (column === "hosts" && foldedHosts.length > 0) ||
+    (column === "usage" && usageShown && foldedUsage.length > 0);
+  const open: RailColumn = available ? column : "none";
+  useEffect(() => {
+    if (column !== open) setColumn("none");
+  }, [column, open]);
   useEffect(() => {
     const target = toggled.current === "hosts" ? hostToggle : toggled.current ? usageToggle : null;
     toggled.current = null;
@@ -290,13 +305,7 @@ export function TaskBoardHostRail({
     setColumn(open === section ? "none" : section);
   };
 
-  const sorted = railHosts(hosts, preferences.hostAliases);
-  const foldedHosts = sorted.slice(RAIL_HOSTS);
   const shownHosts = open === "hosts" ? sorted : sorted.slice(0, RAIL_HOSTS);
-
-  const readable = quotaAccounts(accounts, preferences.quotaOrder);
-  const unreadable = quotaUnreadable(accounts);
-  const foldedUsage = readable.slice(RAIL_USAGE);
   const allUsage = open === "usage" || ordering;
   const shownUsage = allUsage ? readable : readable.slice(0, RAIL_USAGE);
   const move = (id: string, step: -1 | 1) =>
@@ -330,7 +339,7 @@ export function TaskBoardHostRail({
           <HostCard key={host.host_id} host={host} preferences={preferences} />
         ))
       )}
-      {!hostsFailed && foldedHosts.length > 0 && (
+      {foldedHosts.length > 0 && (
         <RailToggle
           buttonRef={hostToggle}
           open={open === "hosts"}
@@ -397,6 +406,11 @@ export function TaskBoardHostRail({
             />
           ))}
         </ul>
+      )}
+      {saveFailed && (
+        <p className="tb-ov-usage-off" role="status">
+          {t("display.storage.failed")}
+        </p>
       )}
       {unreadable.length > 0 && (allUsage || !foldedUsage.length) && (
         <p className="tb-ov-usage-off">

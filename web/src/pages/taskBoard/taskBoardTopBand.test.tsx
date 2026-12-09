@@ -5,8 +5,10 @@ import {
   render,
   renderHook,
   screen,
+  waitFor,
   within,
 } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   boardDefaults,
@@ -261,13 +263,14 @@ it("sorts by the user's account order, then by fullest window, and excludes expi
       [],
     ),
   ).toEqual([]);
-  // A move saves the visible order and keeps remembered ids that have no reading now.
+  // A move saves the visible order; ids with no reading now keep their saved slots.
   expect(moveQuotaOrder(["gone", "a1"], ["a1", "a0", "a2"], "a0", -1)).toEqual([
+    "gone",
     "a0",
     "a1",
     "a2",
-    "gone",
   ]);
+  expect(moveQuotaOrder(["A", "B", "C"], ["B", "C"], "C", -1)).toEqual(["A", "C", "B"]);
   expect(moveQuotaOrder([], ["a1", "a0"], "a1", -1)).toEqual(["a1", "a0"]);
 });
 it("squeezes hosts and usage through one column state", () => {
@@ -317,6 +320,26 @@ it("squeezes hosts and usage through one column state", () => {
   expect(hostSection()).not.toBeNull();
   expect(screen.queryByRole("link")).toBeNull();
 });
+it("folds the column back when a refresh removes the fold that opened it", () => {
+  const hosts = ["a", "b", "c"].map((id) => railHost(id, "spare"));
+  const view = render(<Rail hosts={hosts} accounts={railAccounts(6)} />);
+  fireEvent.click(screen.getByRole("button", { name: /1 more account/ }));
+  expect(screen.queryByRole("region", { name: "Hosts" })).toBeNull();
+  // One account loses its reading: five fit folded, so the hosts come back.
+  view.rerender(
+    <Rail
+      hosts={hosts}
+      accounts={railAccounts(5, [{ freshness: "old" } as Partial<UsageAccountView>])}
+    />,
+  );
+  expect(screen.getByRole("region", { name: "Hosts" })).toBeTruthy();
+  // The reading returns: the column stays folded instead of hiding the hosts again.
+  view.rerender(<Rail hosts={hosts} accounts={railAccounts(6)} />);
+  expect(screen.getByRole("region", { name: "Hosts" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: /1 more host/ }));
+  view.rerender(<Rail hosts={hosts.slice(0, 2)} accounts={railAccounts(6)} />);
+  expect(screen.getByRole("region", { name: "Usage" })).toBeTruthy();
+});
 it("shows no fold row for two hosts and five accounts, and no usage block when usage is off", () => {
   render(
     <Rail
@@ -365,6 +388,37 @@ it("reorders accounts in the block and saves the order to the board preferences"
   });
   fireEvent.click(within(usage).getByRole("button", { name: "Done" }));
   expect(within(usage).queryByRole("button", { name: /Move / })).toBeNull();
+});
+it("keeps keyboard focus on the moved row at either end and reports a refused save", async () => {
+  function Stateful() {
+    const [preferences, setPreferences] = useState(boardDefaults);
+    return (
+      <TaskBoardHostRail
+        hosts={[]}
+        accounts={railAccounts(3)}
+        preferences={preferences}
+        updatePreferences={(change) => {
+          setPreferences((current) => ({ ...current, ...change }) as typeof boardDefaults);
+          return true;
+        }}
+        saveFailed
+        hostsLoading={false}
+        hostsFailed={false}
+        onRetryHosts={vi.fn()}
+      />
+    );
+  }
+  render(<Stateful />);
+  const usage = screen.getByRole("region", { name: "Usage" });
+  expect(within(usage).getByRole("status").textContent).toContain("could not save");
+  fireEvent.click(within(usage).getByRole("button", { name: "Reorder" }));
+  fireEvent.click(within(usage).getByRole("button", { name: "Move Account 1 up" }));
+  await waitFor(() =>
+    expect(document.activeElement).toBe(
+      within(usage).getByRole("button", { name: "Move Account 1 down" }),
+    ),
+  );
+  expect(within(usage).getAllByRole("listitem")[0].textContent).toContain("Account 1");
 });
 it("migrates pinned accounts into the account order and clears them on the next save", () => {
   localStorage.setItem(

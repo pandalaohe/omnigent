@@ -591,6 +591,7 @@ function TaskBoardContent({
               setOverviewWaitKind(kind);
             }}
             updatePreferences={updatePreferences}
+            saveFailed={storage === "failed"}
             onExpandTimeline={() => openTimelinePage(null)}
             onSelectTask={openTaskRefInPanel}
             onSelectSession={openSessionInPanel}

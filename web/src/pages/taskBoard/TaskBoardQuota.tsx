@@ -50,11 +50,11 @@ export function BoardMeter({ value, warm, hot }: { value: number; warm?: boolean
     </i>
   );
 }
-/** Accounts without a usable reading, each with the reason shown on the board. */
-export function quotaUnreadable(accounts: UsageAccountView[]) {
-  const readable = new Set(quotaAccounts(accounts, []).map((account) => account.id));
+/** Accounts without a usable reading (not among `readable`), each with the reason shown on the board. */
+export function quotaUnreadable(accounts: UsageAccountView[], readable: UsageAccountView[]) {
+  const ids = new Set(readable.map((account) => account.id));
   return accounts
-    .filter((account) => !readable.has(account.id))
+    .filter((account) => !ids.has(account.id))
     .map((account) => ({
       account,
       reason:
@@ -62,18 +62,25 @@ export function quotaUnreadable(accounts: UsageAccountView[]) {
         t(account.state === "paused" ? "quota.paused" : "quota.stale"),
     }));
 }
-/** Swap one shown account with its neighbour; ids not shown now keep their place after the shown ones. */
+/** Swap one shown account with its neighbour. Ids not shown now (no reading) keep their saved slots. */
 export function moveQuotaOrder(order: string[], shown: string[], id: string, step: -1 | 1) {
   const next = [...shown];
   const from = next.indexOf(id),
     to = from + step;
   if (from >= 0 && to >= 0 && to < next.length) [next[from], next[to]] = [next[to], next[from]];
-  return [...next, ...order.filter((item) => !shown.includes(item))].slice(0, QUOTA_ORDER_LIMIT);
+  const visible = new Set(shown);
+  const slots = [...order, ...shown.filter((item) => !order.includes(item))];
+  let filled = 0;
+  return slots
+    .map((item) => (visible.has(item) ? next[filled++] : item))
+    .slice(0, QUOTA_ORDER_LIMIT);
 }
-/** The moved row re-renders in a new place; keep focus on the arrow that moved it. */
+/** The moved row re-renders in a new place; keep focus on its arrow, or the other one at an end. */
 function keepFocus(button: HTMLButtonElement) {
   requestAnimationFrame(() => {
-    if (button.isConnected && !button.disabled) button.focus();
+    if (!button.isConnected) return;
+    const other = button.parentElement?.querySelector<HTMLButtonElement>("button:not(:disabled)");
+    (button.disabled ? other : button)?.focus();
   });
 }
 export function QuotaMoveButtons({
