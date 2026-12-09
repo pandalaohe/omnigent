@@ -25,11 +25,13 @@ export function TaskBoardAttention({
   sidePanel,
   orderable = false,
   clearedCount,
+  inPanel = false,
 }: {
   rows: AttentionRow[];
   sidePanel: ReturnType<typeof useBoardSidePanel>;
   orderable?: boolean;
   clearedCount?: number;
+  inPanel?: boolean;
 }) {
   const [order, setOrder] = useState<AttentionOrder>("byGroup");
   const [{ hostAliases, maxUnits }] = useBoardPreferences();
@@ -162,6 +164,7 @@ export function TaskBoardAttention({
                       aria-controls={BOARD_SIDE_PANEL_ID}
                       onClick={(event) => {
                         if (sidePanel.item === taskIdentity(task)) sidePanel.close();
+                        else if (inPanel) sidePanel.openNested(taskIdentity(task));
                         else sidePanel.open(taskIdentity(task), event.currentTarget);
                       }}
                     >

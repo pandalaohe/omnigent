@@ -559,7 +559,13 @@ def test_task_board_display_switch_and_source_list(
     expect(toggle).to_be_checked()
     page.goto(appearance_url + "/task-board")
     if width < 768:
-        page.get_by_role("button", name="Open sidebar", exact=True).click()
+        menu = page.get_by_role("button", name="Open navigation", exact=True)
+        for close in (lambda: page.keyboard.press("Escape"), page.go_back):
+            menu.click()
+            expect(page.get_by_test_id("sidebar-scrim")).to_be_visible()
+            close()
+            expect(page.get_by_test_id("sidebar-scrim")).not_to_be_visible()
+        menu.click()
     page.get_by_role("link", name="Task board", exact=True).click()
     overview_region = page.get_by_role("region", name="Overview", exact=True)
     expect(overview_region).to_be_visible()
@@ -571,7 +577,7 @@ def test_task_board_display_switch_and_source_list(
     expect(overview_region).to_be_visible()
     overview_region.get_by_role("button", name="Expand", exact=True).click()
     expect(tl_page).to_be_visible()
-    tl_page.get_by_role("button", name="Close timeline and return", exact=True).click()
+    page.get_by_role("radio", name="Overview", exact=True).click()
     expect(overview_region).to_be_visible()
     page.get_by_role("navigation", name="Board views").get_by_role(
         "radio", name="Sessions", exact=True
@@ -628,8 +634,9 @@ def test_task_board_display_switch_and_source_list(
     waiting.get_by_role("button", name=re.compile("Approve the retry budget")).click()
     waiting_detail = side.get_by_role("region", name="Details: Retry failed uploads", exact=True)
     expect(waiting_detail).to_be_visible()
+    side.get_by_role("button", name="Back in details", exact=True).click()
+    expect(waiting).to_be_visible()
     side.get_by_role("button", name="Close details panel", exact=True).click()
-    waiting.get_by_role("button", name="Close", exact=True).click()
     page.get_by_role("navigation", name="Board views").get_by_role(
         "radio", name="Tasks", exact=True
     ).click()
@@ -675,7 +682,7 @@ def test_task_board_display_switch_and_source_list(
     scoped_tl = page.get_by_role("region", name=re.compile("Timeline ·"))
     expect(scoped_tl).to_be_visible()
     assert "#tab=tl" in page.url
-    scoped_tl.get_by_role("button", name="Close timeline and return", exact=True).click()
+    page.go_back()
     expect(region).to_be_visible()
     assert page.locator("main").last.evaluate(
         "element => element.scrollWidth <= element.clientWidth"

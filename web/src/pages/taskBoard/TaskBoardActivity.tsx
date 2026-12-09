@@ -1,5 +1,4 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState, type ReactNode } from "react";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { usageRangeQuery } from "@/pages/usageBoard/UsageRangeControl";
 import type { UsageActivity } from "@/pages/usageBoard/usageActivityData";
@@ -20,7 +19,6 @@ export function TaskBoardActivity({
   tasks,
   sessions,
   onSelect,
-  inlineDetail,
   sourceCaches,
   sources,
   hiddenSources = EMPTY_HIDDEN,
@@ -30,15 +28,13 @@ export function TaskBoardActivity({
   tasks: BoardTask[];
   sessions: BoardSession[];
   onSelect: (task: BoardTask, contextTasks?: BoardTask[]) => void;
-  inlineDetail?: ReactNode;
   sourceCaches?: Record<string, SourceCache>;
   sources?: TaskSource[];
   hiddenSources?: string[];
   historyScope?: { project?: string; group?: string };
 }) {
   const cadence = useBoardCadence(),
-    info = useServerInfo(),
-    [detail, setDetail] = useState(false);
+    info = useServerInfo();
   const excluded = view === "history" ? hiddenSources : EMPTY_HIDDEN;
   const caches = Object.fromEntries(
       Object.entries(sourceCaches ?? {}).filter(([id]) => !excluded.includes(id)),
@@ -54,10 +50,6 @@ export function TaskBoardActivity({
       readBoardJson<UsageActivity>(`/v1/me/usage/activity?${usageRangeQuery({ key: "today" })}`),
     refetchInterval: cadence,
   });
-  const select = (task: BoardTask, contextTasks?: BoardTask[]) => {
-    setDetail(true);
-    onSelect(task, contextTasks);
-  };
   const list = useQueryClient().getQueryData<BoardData>(["taskBoard", "list"]);
   const sourceLabels = Object.fromEntries([
     ...(list?.sources ?? []).filter((s) => s.name).map((s) => [s.id, s.name!] as const),
@@ -80,7 +72,7 @@ export function TaskBoardActivity({
           tasks={visible}
           sources={sources}
           now={now}
-          onSelect={select}
+          onSelect={onSelect}
           initialScope={historyScope}
         />
       ) : (
@@ -90,11 +82,10 @@ export function TaskBoardActivity({
           caches={caches}
           now={now}
           usage={usage.data}
-          onSelect={select}
+          onSelect={onSelect}
           sourceLabels={sourceLabels}
         />
-      )}{" "}
-      {detail && inlineDetail}
+      )}
     </section>
   );
 }

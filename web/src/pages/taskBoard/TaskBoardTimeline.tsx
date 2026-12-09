@@ -1,5 +1,6 @@
-import { CalendarClockIcon, CheckIcon, ClockIcon, PlayIcon, XIcon } from "lucide-react";
+import { CalendarClockIcon, CheckIcon, ClockIcon, PlayIcon } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import * as PopoverPrimitive from "radix-ui/popover";
 import { boardExitProps } from "@/lib/boardFrame";
 import { Link } from "@/lib/routing";
 import {
@@ -10,6 +11,7 @@ import {
   type OverviewTimeline,
 } from "./taskBoardOverviewData";
 import { HOUR } from "./taskBoardRouteData";
+import { useTaskBoardTree } from "./taskBoardTreeData";
 import { formatDate, formatNumber, t } from "./taskBoardText";
 
 export interface TimelineTarget {
@@ -59,14 +61,16 @@ function BucketPopoverList({
           <ul>
             {doneItems.map((item) => (
               <li key={`${item.source}:${item.uid}`}>
-                <button
-                  type="button"
-                  onClick={() => onSelectTask({ source: item.source, uid: item.uid })}
-                >
-                  {item.key && <span className="tb-ov-key">{item.key}</span>}
-                  <span className="tb-tl-pop-title">{item.title}</span>
-                  <span className="tb-tl-pop-time">{shortClock(Date.parse(item.closedAt))}</span>
-                </button>
+                <PopoverPrimitive.Close asChild>
+                  <button
+                    type="button"
+                    onClick={() => onSelectTask({ source: item.source, uid: item.uid })}
+                  >
+                    {item.key && <span className="tb-ov-key">{item.key}</span>}
+                    <span className="tb-tl-pop-title">{item.title}</span>
+                    <span className="tb-tl-pop-time">{shortClock(Date.parse(item.closedAt))}</span>
+                  </button>
+                </PopoverPrimitive.Close>
               </li>
             ))}
           </ul>
@@ -92,18 +96,20 @@ function BucketPopoverList({
                     )}
                   </Link>
                 ) : (
-                  <button
-                    type="button"
-                    onClick={() => onSelectTask({ source: item.source, uid: item.uid })}
-                  >
-                    {item.key && <span className="tb-ov-key">{item.key}</span>}
-                    <span className="tb-tl-pop-title">{item.title}</span>
-                    {item.plannedAt && (
-                      <span className="tb-tl-pop-time">
-                        {shortClock(Date.parse(item.plannedAt))}
-                      </span>
-                    )}
-                  </button>
+                  <PopoverPrimitive.Close asChild>
+                    <button
+                      type="button"
+                      onClick={() => onSelectTask({ source: item.source, uid: item.uid })}
+                    >
+                      {item.key && <span className="tb-ov-key">{item.key}</span>}
+                      <span className="tb-tl-pop-title">{item.title}</span>
+                      {item.plannedAt && (
+                        <span className="tb-tl-pop-time">
+                          {shortClock(Date.parse(item.plannedAt))}
+                        </span>
+                      )}
+                    </button>
+                  </PopoverPrimitive.Close>
                 )}
               </li>
             ))}
@@ -708,7 +714,9 @@ export function TaskBoardTimelinePage({
   loading,
   error,
   onRetry,
-  onClose,
+  project,
+  series,
+  onScopeChange,
   onSelectTask,
 }: {
   timeline: OverviewTimeline | null;
@@ -716,11 +724,21 @@ export function TaskBoardTimelinePage({
   loading?: boolean;
   error?: boolean;
   onRetry?: () => void;
-  onClose: () => void;
+  project: string | null;
+  series: string | null;
+  onScopeChange: (project: string | null, series?: string | null) => void;
   onSelectTask: (target: TimelineTarget) => void;
 }) {
+  const tree = useTaskBoardTree(project, null);
+  const projects = tree.data?.projects ?? [];
+  const current = projects.find((entry) => entry.key === project);
+  const group = current?.series.find(({ id }) => id === series);
+  const projectLabel = current?.name || scopeTitle || project || t("overview.timeline.allProjects");
   const heading = t("overview.timeline.pageTitle", {
-    scope: scopeTitle || t("overview.timeline.allProjects"),
+    scope:
+      series === null
+        ? projectLabel
+        : `${projectLabel} › ${group?.name || series || t("tree.ungroupedSeries")}`,
   });
   return (
     <section className="tb-tl-page" aria-label={heading}>
@@ -730,15 +748,42 @@ export function TaskBoardTimelinePage({
           {heading}
         </h2>
         <span className="tb-ov-muted tb-ov-hide-sm">{t("overview.timeline.wideHint")}</span>
-        <button
-          type="button"
-          className="tb-tl-page-close"
-          aria-label={t("overview.timeline.close")}
-          title={t("overview.timeline.close")}
-          onClick={onClose}
+        <select
+          className="tb-filter-control"
+          aria-label={t("overview.timeline.project")}
+          value={project ?? ""}
+          onChange={(event) => onScopeChange(event.target.value || null)}
         >
-          <XIcon className="size-4" aria-hidden="true" />
-        </button>
+          <option value="">{t("overview.timeline.allProjects")}</option>
+          {project && !current && <option value={project}>{projectLabel}</option>}
+          {projects
+            .filter(({ key }) => key !== "")
+            .map(({ key, name }) => (
+              <option key={key} value={key}>
+                {name || key}
+              </option>
+            ))}
+        </select>
+        {project && (
+          <select
+            className="tb-filter-control"
+            aria-label={t("overview.timeline.series")}
+            value={series === null ? "" : `series:${series}`}
+            onChange={(event) =>
+              onScopeChange(project, event.target.value ? event.target.value.slice(7) : null)
+            }
+          >
+            <option value="">{t("overview.timeline.allSeries")}</option>
+            {series !== null && !group && (
+              <option value={`series:${series}`}>{series || t("tree.ungroupedSeries")}</option>
+            )}
+            {current?.series.map(({ id, name }) => (
+              <option key={id} value={`series:${id}`}>
+                {name || id || t("tree.ungroupedSeries")}
+              </option>
+            ))}
+          </select>
+        )}
       </div>
       <div className="tb-ov-sect">
         <div className="tb-ov-sect-body">

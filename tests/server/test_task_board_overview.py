@@ -220,7 +220,10 @@ async def test_overview_endpoint_now_rule_stalled_waiting_timeline_and_projects(
             progress="needs-action",
             start="2026-12-09T23:00:00",
             timeZone="Asia/Shanghai",
-            **{"omnigent.ai:key": "ALP-6"},
+            **{
+                "omnigent.ai:key": "ALP-6",
+                "omnigent.ai:group": {"id": "release", "name": "Release"},
+            },
         ),
         # 7. Started yesterday, due in 6h (18:00Z) -> future_12h at +6h, scheduled, now
         _task(
@@ -375,6 +378,14 @@ async def test_overview_endpoint_now_rule_stalled_waiting_timeline_and_projects(
     projects_by_key = {p["key"]: p for p in body["projects"]}
     assert projects_by_key[proj_alpha.id]["name"] == "Alpha Workspace"
     assert projects_by_key[proj_beta.id]["name"] == "Beta Service"
+
+    scoped = await overview_client.get(
+        "/v1/me/tasks/overview", params={"project": proj_alpha.id, "group": "release"}
+    )
+    assert scoped.status_code == 200
+    assert [item["uid"] for item in scoped.json()["timeline"]["future12h"]["items"]] == [
+        "planned-3h"
+    ]
 
     scoped = await overview_client.get(
         "/v1/me/tasks/overview", params={"project": proj_beta.id, "now_limit": 10}

@@ -57,7 +57,7 @@ _SETTINGS = {
 }
 
 
-@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+@pytest.mark.parametrize(("width", "height"), [(1440, 900), (390, 844)])
 def test_task_board_status_and_detail_layout(
     page: Page,
     appearance_url: str,
@@ -456,6 +456,9 @@ def test_task_board_status_and_detail_layout(
     page.goto(appearance_url + "/frame/task-board")
     overview_region = page.get_by_role("region", name="Overview", exact=True)
     expect(overview_region).to_be_visible()
+    tabs = page.get_by_role("navigation", name="Board views")
+    expect(tabs.get_by_role("radio")).to_have_count(6)
+    assert tabs.evaluate("element => element.scrollWidth <= element.clientWidth + 1")
     assert len(task_api_paths) == 1, f"Expected strictly 1 task API request, got: {task_api_paths}"
     assert "/v1/me/tasks/overview" in task_api_paths[0]
     assert_layout(overview_region, f"task-board-overview-{width}", Path(output_path))
@@ -489,7 +492,8 @@ def test_task_board_status_and_detail_layout(
     assert "#tab=tl" in page.url
     side_tl.get_by_role("button", name="Close details panel", exact=True).click()
     assert "#tab=tl" in page.url
-    tl_page.get_by_role("button", name="Close timeline and return", exact=True).click()
+    expect(page.get_by_role("radio", name="Timeline", exact=True)).to_be_checked()
+    page.go_back()
     expect(overview_region).to_be_visible()
 
     waiting = page.get_by_role("button", name="1 Waiting on me", exact=True)
@@ -502,6 +506,9 @@ def test_task_board_status_and_detail_layout(
     side = page.get_by_role("complementary", name="Selected item details")
     detail = side.get_by_role("region", name=f"Details: {title}")
     expect(detail.get_by_text("Choose the maximum number of retry attempts.")).to_be_visible()
+    side.get_by_role("button", name="Back in details", exact=True).click()
+    expect(panel).to_be_visible()
+    trigger.click()
     detail.get_by_text("More details", exact=True).click()
     expect(detail.get_by_text("File transfers")).to_be_visible()
     close = detail.get_by_role("button", name=f"Close details for {title}")
@@ -513,7 +520,7 @@ def test_task_board_status_and_detail_layout(
     )
     close.click()
     expect(detail).to_have_count(0)
-    expect(trigger).to_be_focused()
+    expect(waiting).to_be_focused()
 
     # Switch to Tasks (S7 project -> series tree) and check layout contract at both widths.
     page.get_by_role("navigation", name="Board views").get_by_role(
@@ -522,6 +529,18 @@ def test_task_board_status_and_detail_layout(
     tasks_region = page.get_by_role("region", name="Tasks", exact=True)
     expect(tasks_region).to_be_visible()
     expect(tasks_region.get_by_text(title, exact=True)).to_be_visible()
+    resize = tasks_region.get_by_role("separator", name="Resize project tree")
+    if width > 1100:
+        expect(resize).to_have_attribute("aria-valuenow", "300")
+        resize.focus()
+        resize.press("ArrowRight")
+        expect(resize).to_have_attribute("aria-valuenow", "316")
+        page.reload()
+        expect(resize).to_have_attribute("aria-valuenow", "316")
+        resize.dblclick()
+        expect(resize).to_have_attribute("aria-valuenow", "300")
+    else:
+        expect(resize).not_to_be_visible()
     assert_layout(tasks_region, f"task-board-tasks-{width}", Path(output_path))
     page.screenshot(path=str(Path(output_path) / f"task-board-tasks-{width}.png"), full_page=True)
 

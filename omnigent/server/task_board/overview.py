@@ -583,6 +583,7 @@ def read_task_board_overview(
     owner: str,
     *,
     project: str | None = None,
+    group: str | None = None,
     project_owner: str | None = None,
     include_unowned_projects: bool = False,
     now: float | None = None,
@@ -601,6 +602,7 @@ def read_task_board_overview(
                 index,
                 owner,
                 project=project,
+                group=group,
                 project_owner=project_owner,
                 include_unowned_projects=include_unowned_projects,
                 session_lookup=store.session_lookup,
@@ -802,6 +804,7 @@ def _build_overview_with_state(
     owner: str,
     *,
     project: str | None = None,
+    group: str | None = None,
     project_owner: str | None = None,
     include_unowned_projects: bool = False,
     session_lookup: Callable[[Session, str, set[str]], dict[str, int | None]] | None = None,
@@ -830,6 +833,8 @@ def _build_overview_with_state(
     open_items, pending_state = open_index.sync(
         session, scope_fn, owner, visible_sources, wall_now, project=project
     )
+    if group is not None:
+        open_items = [item for item in open_items if item.group_id == group]
 
     # Indexed planned_key read for the next-12h window (ix_task_board_items_planned_key).
     planned_window_items: dict[tuple[str, str], _OpenItemSummary] = {}
@@ -850,6 +855,8 @@ def _build_overview_with_state(
         )
         if project is not None:
             planned_stmt = planned_stmt.where(SqlTaskBoardItem.project_key == project)
+        if group is not None:
+            planned_stmt = planned_stmt.where(SqlTaskBoardItem.group_id == group)
         for row in session.scalars(planned_stmt):
             if row.progress in OPEN_PROGRESS:
                 planned_window_items[(row.source_id, row.uid)] = _summarize_open_row(row)
@@ -885,6 +892,8 @@ def _build_overview_with_state(
         )
         if project is not None:
             closed_stmt = closed_stmt.where(SqlTaskBoardItem.project_key == project)
+        if group is not None:
+            closed_stmt = closed_stmt.where(SqlTaskBoardItem.group_id == group)
         fetched_closed = list(
             session.scalars(
                 closed_stmt.order_by(
@@ -945,6 +954,8 @@ def _build_overview_with_state(
         )
         if project is not None:
             agg_stmt = agg_stmt.where(SqlTaskBoardItem.project_key == project)
+        if group is not None:
+            agg_stmt = agg_stmt.where(SqlTaskBoardItem.group_id == group)
         exact_by_project: dict[str, int] = {}
         exact_done2h_counts = [0] * 12
         for raw_pk, raw_idx, raw_cnt in session.execute(agg_stmt):

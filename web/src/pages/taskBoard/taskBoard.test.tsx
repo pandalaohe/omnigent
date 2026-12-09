@@ -737,9 +737,10 @@ it("joins task waits with native prompts and opens real session links", async ()
   ).toBe("/c/child?elicitation=retry");
   const trigger = within(waiting).getByRole("button", { name: /Choose the retry budget/ });
   expect(trigger).toHaveAttribute("aria-expanded", "false");
+  const panelId = trigger.getAttribute("aria-controls")!;
   fireEvent.click(trigger);
-  expect(trigger).toHaveAttribute("aria-expanded", "true");
-  expect(document.getElementById(trigger.getAttribute("aria-controls")!)).toBe(
+  expect(waiting).not.toBeInTheDocument();
+  expect(document.getElementById(panelId)).toBe(
     screen.getByRole("complementary", { name: "Selected item details" }),
   );
   const detail = await screen.findByRole("region", { name: "Details: Choose the retry budget" });
@@ -751,6 +752,12 @@ it("joins task waits with native prompts and opens real session links", async ()
   });
   expect(within(changed).queryByText("65%")).toBeNull();
   expect(await within(changed).findByText("$1.90")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Back in details" }));
+  expect(
+    await screen.findByRole("region", { name: "Details: Choose the retry budget" }),
+  ).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Back in details" }));
+  expect(await screen.findByRole("region", { name: "Waiting on me" })).toBeVisible();
 });
 
 it("uses socket liveness for file links and prefers live sessions over unknown ones", async () => {
@@ -798,7 +805,6 @@ it("uses socket liveness for file links and prefers live sessions over unknown o
     "href",
     "/c/first?file=%2Fworkspace%2Fstation.md",
   );
-  expect(waiting.getByRole("link", { name: "Open session: First runner" })).toBeTruthy();
 
   const relocated = { ...first, host_id: "other", updated_at: 10 };
   mocks.sessions = [relocated, second];
@@ -806,7 +812,6 @@ it("uses socket liveness for file links and prefers live sessions over unknown o
   await waitFor(() =>
     expect(detail.queryByRole("link", { name: "Open file in panel" })).toBeNull(),
   );
-  expect(waiting.getByRole("link", { name: "Open session: Second runner" })).toBeTruthy();
 
   // A move invalidates the original observation even after a return to the same host.
   mocks.sessions = [{ ...first, updated_at: 11 }, second];
@@ -827,7 +832,12 @@ it("uses socket liveness for file links and prefers live sessions over unknown o
   await waitFor(() =>
     expect(detail.queryByRole("link", { name: "Open file in panel" })).toBeNull(),
   );
-  expect(waiting.queryByRole("link", { name: /^Open session: .* runner$/ })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Back in details" }));
+  expect(
+    within(screen.getByRole("region", { name: "Waiting on me" })).queryByRole("link", {
+      name: /^Open session: .* runner$/,
+    }),
+  ).toBeNull();
 });
 it("counts user-visible cards once and updates after a parent passes an approval", async () => {
   enableBoard();
@@ -1512,7 +1522,7 @@ it("steps through the visible session rows with j and k", async () => {
   expect(within(panel).getByRole("region", { name: "Session details: First" })).toBeTruthy();
 });
 
-it("defaults to Overview with one task request and opens/closes Timeline #tab=tl", async () => {
+it("defaults to Overview with one task request and opens Timeline as a board tab", async () => {
   localStorage.setItem(SESSION_NAVIGATION_STORAGE_KEY, JSON.stringify({ showTaskBoard: true }));
   renderBoard();
   const overview = await screen.findByRole("region", { name: "Overview" });
@@ -1524,12 +1534,24 @@ it("defaults to Overview with one task request and opens/closes Timeline #tab=tl
   const tlPage = await screen.findByRole("region", { name: "Timeline · All projects" });
   expect(tlPage).toBeVisible();
 
-  // Close button uses React Router back navigation and returns cleanly to Overview.
-  fireEvent.click(within(tlPage).getByRole("button", { name: "Close timeline and return" }));
+  expect(screen.getByRole("radio", { name: "Timeline" })).toBeChecked();
+  fireEvent.click(screen.getByRole("radio", { name: "Overview" }));
   expect(await screen.findByRole("region", { name: "Overview" })).toBeVisible();
 });
 
-it("keeps Timeline close button visible on direct-link failure and avoids infinite detail spinner", async () => {
+it("restores the Sessions filter after another tab is opened", async () => {
+  enableBoard("sessions");
+  mocks.sessions = [{ id: "first", title: "First runner", status: "running" }];
+  renderBoard();
+  const search = await screen.findByRole("searchbox", { name: "Search sessions" });
+  fireEvent.change(search, { target: { value: "runner" } });
+  fireEvent.click(screen.getByRole("radio", { name: "History" }));
+  expect(await screen.findByRole("radio", { name: "Query" })).toBeChecked();
+  fireEvent.click(screen.getByRole("radio", { name: "Sessions" }));
+  expect(await screen.findByRole("searchbox", { name: "Search sessions" })).toHaveValue("runner");
+});
+
+it("keeps Timeline navigation available on direct-link failure and avoids infinite detail spinner", async () => {
   localStorage.setItem(SESSION_NAVIGATION_STORAGE_KEY, JSON.stringify({ showTaskBoard: true }));
   mocks.tasks.mockImplementation((path: string) => {
     if (path.startsWith("/v1/me/tasks/overview")) return Promise.reject(new Error("boom"));
@@ -1546,7 +1568,8 @@ it("keeps Timeline close button visible on direct-link failure and avoids infini
     </QueryClientProvider>,
   );
   const tlPage = await screen.findByRole("region", { name: "Timeline · All projects" });
-  expect(within(tlPage).getByRole("button", { name: "Close timeline and return" })).toBeVisible();
+  expect(within(tlPage).getByRole("combobox", { name: "Timeline project" })).toBeVisible();
+  expect(screen.getByRole("radio", { name: "Overview" })).toBeVisible();
   const panel = screen.getByRole("complementary", { name: "Selected item details" });
   expect(await within(panel).findByRole("alert")).toBeVisible();
 });

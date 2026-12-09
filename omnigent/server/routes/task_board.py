@@ -380,6 +380,7 @@ def create_task_board_router(
     async def read_overview(
         request: Request,
         project: str | None = Query(default=None, max_length=72),
+        group: str | None = Query(default=None, max_length=64),
         now_limit: int = Query(default=50, ge=1, le=200),
     ) -> JSONResponse:
         project_owner = require_user(request, auth_provider)
@@ -389,6 +390,7 @@ def create_task_board_router(
             store,
             owner,
             project=project,
+            group=group if project is not None else None,
             project_owner=project_owner,
             include_unowned_projects=(owner == RESERVED_USER_LOCAL),
             now_limit=now_limit,

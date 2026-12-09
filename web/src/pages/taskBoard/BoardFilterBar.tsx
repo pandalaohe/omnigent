@@ -1,6 +1,6 @@
 import { useRef, type ReactNode } from "react";
 import { Combobox, COMBOBOX_OPTION_THRESHOLD } from "@/components/ui/combobox";
-import { useSearchParams } from "@/lib/routing";
+import { useLocation, useNavigate } from "@/lib/routing";
 import { useBoardKeyboard } from "./boardKeyboard";
 import { t } from "./taskBoardText";
 
@@ -55,11 +55,20 @@ export function writeBoardFilters(params: URLSearchParams, filters: BoardFilters
 }
 
 export function useBoardFilters() {
-  const [params, setParams] = useSearchParams();
+  const location = useLocation();
+  const navigate = useNavigate();
+  const params = new URLSearchParams(location.search);
   return {
     filters: readBoardFilters(params),
     onFilterChange: (filters: BoardFilters) =>
-      setParams(writeBoardFilters(params, filters), { replace: true }),
+      navigate(
+        {
+          pathname: location.pathname,
+          hash: location.hash,
+          search: writeBoardFilters(params, filters).toString(),
+        },
+        { replace: true, state: location.state },
+      ),
   };
 }
 

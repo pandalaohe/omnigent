@@ -1,57 +1,45 @@
-import { PinIcon, XIcon } from "lucide-react";
+import { ArrowLeftIcon, PinIcon, XIcon } from "lucide-react";
 import { useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Button } from "@/components/ui/button";
-import { useLocation, useNavigate, useSearchParams } from "@/lib/routing";
 import { useBoardKeyboard } from "./boardKeyboard";
+import { useTaskBoardLayers } from "./taskBoardLayers";
 import { t } from "./taskBoardText";
 
-export const BOARD_OPEN_ITEM_PARAM = "detail";
 export const BOARD_SIDE_PANEL_ID = "task-board-side-panel";
 
 export function useBoardSidePanel(returnFocus?: RefObject<HTMLElement | null>) {
-  const [params] = useSearchParams();
-  const location = useLocation();
-  const navigate = useNavigate();
+  const layers = useTaskBoardLayers();
+  const { item, openPanel, closePanel } = layers;
   const opener = useRef<HTMLElement | null>(null);
   const [pinned, setPinned] = useState(false);
-  const item = params.get(BOARD_OPEN_ITEM_PARAM);
-  const writeParams = (next: URLSearchParams) => {
-    const search = next.toString();
-    navigate(
-      {
-        pathname: location.pathname,
-        search: search ? `?${search}` : "",
-        hash: location.hash,
-      },
-      { replace: true },
-    );
-  };
   const open = (id: string, trigger?: HTMLElement) => {
     if (!item || (trigger && !pinned))
       opener.current =
         trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
-    const next = new URLSearchParams(params);
-    next.set(BOARD_OPEN_ITEM_PARAM, id);
-    writeParams(next);
+    openPanel(id, "page");
   };
-  const close = () => {
-    const next = new URLSearchParams(params);
-    next.delete(BOARD_OPEN_ITEM_PARAM);
-    writeParams(next);
+  const wasOpen = useRef(item !== null);
+  useLayoutEffect(() => {
+    const closed = wasOpen.current && item === null;
+    wasOpen.current = item !== null;
+    if (!closed) return;
     setPinned(false);
     const target = opener.current;
     opener.current = null;
-    if (target?.isConnected) target.focus();
-    if (document.activeElement !== target) returnFocus?.current?.focus();
-  };
+    if (target?.isConnected && !target.closest("[hidden]")) target.focus({ preventScroll: true });
+    if (document.activeElement !== target) returnFocus?.current?.focus({ preventScroll: true });
+  }, [item, returnFocus]);
   return {
+    ...layers,
     item,
     open,
-    close,
+    openNested: (id: string) => openPanel(id, "panel"),
+    replace: (id: string) => openPanel(id, "replace"),
+    close: closePanel,
     pinned,
     setPinned,
     dismissUnpinned: () => {
-      if (item && !pinned) close();
+      if (item && !pinned) closePanel();
     },
   };
 }
@@ -67,7 +55,7 @@ export function SidePanel({
   children: ReactNode;
   onStep?: (direction: -1 | 1) => void;
 }) {
-  const { item, close, pinned, setPinned } = controller;
+  const { item, close, pinned, setPinned, canStepBack, closeTop, top } = controller;
   const closeButton = useRef<HTMLButtonElement>(null);
   const open = item !== null;
   useLayoutEffect(() => {
@@ -85,12 +73,23 @@ export function SidePanel({
       j: onStep && (() => onStep(1)),
       k: onStep && (() => onStep(-1)),
     },
-    open,
+    open && (top === undefined || top.kind === "panel"),
   );
   if (item === null) return null;
   return (
     <aside id={BOARD_SIDE_PANEL_ID} className="tb-side-panel" aria-label={title}>
       <header>
+        {canStepBack && (
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            type="button"
+            aria-label={t("sidePanel.back")}
+            onClick={closeTop}
+          >
+            <ArrowLeftIcon className="size-4" />
+          </Button>
+        )}
         <h2>{title}</h2>
         <Button
           size="icon-sm"

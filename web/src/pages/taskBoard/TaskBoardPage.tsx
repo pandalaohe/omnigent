@@ -1,15 +1,18 @@
 import { Segmented } from "@/components/ui/segmented";
 import { boardAttention, countWaitingRows, nextAttentionDeadlineMs } from "./boardAttentionData";
 import { TaskBoardAttention } from "./TaskBoardAttention";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   CheckIcon,
   CircleAlertIcon,
+  ClockIcon,
+  FilesIcon,
   HandIcon,
   HistoryIcon,
   LayoutDashboardIcon,
   ListTreeIcon,
+  MenuIcon,
   RefreshCwIcon,
   RouteIcon,
   SettingsIcon,
@@ -18,7 +21,9 @@ import { attentionHubAvailable, taskBoardNativeAttentionAvailable } from "@/lib/
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { Button } from "@/components/ui/button";
 import { showToast } from "@/components/ui/toast";
-import { useLocation, useNavigate } from "@/lib/routing";
+import { useLocation } from "@/lib/routing";
+import { isFramePath } from "@/lib/boardFrame";
+import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { Spinner } from "@/components/ui/spinner";
 import { taskIdentity, useTaskBoardData, type BoardTask, type TaskSource } from "./taskBoardData";
 import {
@@ -33,8 +38,10 @@ import {
 } from "./taskBoardNative";
 import {
   BoardRefreshContext,
+  boardPageFromHash,
   boardViews,
   useBoardPreferences,
+  type BoardPage,
   type BoardView,
 } from "./taskBoardPreferences";
 import {
@@ -43,7 +50,6 @@ import {
   TaskBoardDisplaySettings,
   useBoardAppearance,
 } from "./TaskBoardDisplaySettings";
-import { TaskBoardHostsPanel } from "./TaskBoardHosts";
 import { TaskBoardDetail } from "./TaskBoardDetail";
 import { TaskBoardRoutes } from "./TaskBoardRoutes";
 import { taskScopeGroupId, taskScopeProjectKey } from "./taskBoardTreeModel";
@@ -55,7 +61,12 @@ import {
 } from "./TaskBoardSessions";
 import { t } from "./taskBoardText";
 import { TaskBoardActivity } from "./TaskBoardActivity";
-import { useBoardFilters } from "./BoardFilterBar";
+import {
+  useBoardFilters,
+  readBoardFilters,
+  writeBoardFilters,
+  type BoardFilters,
+} from "./BoardFilterBar";
 import { SidePanel, useBoardSidePanel } from "./SidePanel";
 import { isLookupSummary } from "./taskBoardCardData";
 import { BoardLegend } from "./boardTags";
@@ -75,6 +86,9 @@ import {
 } from "./taskBoardOverviewData";
 import { TaskBoardOverview, TaskBoardOverviewWaitDrawer } from "./TaskBoardOverview";
 import { TaskBoardTimelinePage, type TimelineTarget } from "./TaskBoardTimeline";
+import { BoardTabState } from "./taskBoardTabState";
+import { BoardLayers } from "./taskBoardLayers";
+import { useBoardKeyboard } from "./boardKeyboard";
 import {
   deleteTaskBoardFollow,
   makeFollowScopeId,
@@ -93,6 +107,8 @@ const BOARD_VIEW_ICONS: Record<BoardView, typeof LayoutDashboardIcon> = {
   overview: LayoutDashboardIcon,
   sessions: ListTreeIcon,
   routes: RouteIcon,
+  timeline: ClockIcon,
+  documents: FilesIcon,
   history: HistoryIcon,
 };
 
@@ -127,13 +143,16 @@ function ReadFailure({ label, retry }: { label: string; retry: () => void }) {
 
 export function TaskBoardPage() {
   const [preferences, updatePreferences, storage] = useBoardPreferences();
+  const tabState = useRef(new Map<string, unknown>());
   return (
     <BoardRefreshContext.Provider value={preferences.refresh}>
-      <TaskBoardContent
-        preferences={preferences}
-        updatePreferences={updatePreferences}
-        storage={storage}
-      />
+      <BoardTabState.Provider value={tabState.current}>
+        <TaskBoardContent
+          preferences={preferences}
+          updatePreferences={updatePreferences}
+          storage={storage}
+        />
+      </BoardTabState.Provider>
     </BoardRefreshContext.Provider>
   );
 }
@@ -148,32 +167,22 @@ function TaskBoardContent({
   storage: string;
 }) {
   const location = useLocation();
-  const navigate = useNavigate();
+  const mobile = useIsMobileViewport();
   const queryClient = useQueryClient();
   const [followToggling, setFollowToggling] = useState(false);
+  const view = boardPageFromHash(location.hash) ?? preferences.view;
   const timelineRoute = useMemo(() => parseTimelineHash(location.hash), [location.hash]);
-  const timelineReturnRef = useRef<{
-    view: ReturnType<typeof useBoardPreferences>[0]["view"];
-    scrollY: number;
-    pushed: boolean;
-  }>({ view: "overview", scrollY: 0, pushed: false });
-  const prevTimelineActiveRef = useRef(timelineRoute.active);
+  const isTimeline = view === "timeline";
+  const isOverviewSurface = isTimeline || view === "overview";
+  const isTreeSurface = view === "routes";
+  const overviewScope = isTimeline ? timelineRoute.scope : null;
 
-  useEffect(() => {
-    if (prevTimelineActiveRef.current && !timelineRoute.active) {
-      const saved = timelineReturnRef.current;
-      timelineReturnRef.current = { view: "overview", scrollY: 0, pushed: false };
-      requestAnimationFrame(() => window.scrollTo(0, saved.scrollY));
-    }
-    prevTimelineActiveRef.current = timelineRoute.active;
-  }, [timelineRoute.active]);
-
-  const isOverviewSurface = timelineRoute.active || preferences.view === "overview";
-  const isTreeSurface = !timelineRoute.active && preferences.view === "routes";
-  const overviewScope = timelineRoute.active ? timelineRoute.scope : null;
-
-  const overviewQuery = useTaskBoardOverview(overviewScope, isOverviewSurface);
-  const tasksQuery = useTaskBoardData(!isOverviewSurface && !isTreeSurface);
+  const overviewQuery = useTaskBoardOverview(
+    overviewScope,
+    isOverviewSurface,
+    timelineRoute.series,
+  );
+  const tasksQuery = useTaskBoardData(!isOverviewSurface && !isTreeSurface && view !== "documents");
   const sessionsQuery = useBoardSessions();
   const system = useBoardSystem();
   const quota = useBoardQuota();
@@ -182,12 +191,37 @@ function TaskBoardContent({
   const boardFilters = useBoardFilters();
   const detailReturnTarget = useRef<HTMLDivElement>(null);
   const sidePanel = useBoardSidePanel(detailReturnTarget);
+  const tabRoutes = useRef(new Map<BoardPage, { hash: string; search: string }>());
+  const tabScroll = useRef(new Map<BoardPage, number>());
+  useLayoutEffect(() => {
+    const params = new URLSearchParams(location.search);
+    params.delete("detail");
+    tabRoutes.current.set(view, { hash: location.hash, search: params.toString() });
+  }, [location.hash, location.search, view]);
+  useLayoutEffect(() => {
+    const scroll = detailReturnTarget.current?.closest<HTMLElement>(
+      "[data-testid=task-board-scroll]",
+    );
+    if (!scroll) return;
+    const save = () => tabScroll.current.set(view, scroll.scrollTop);
+    scroll.scrollTop = tabScroll.current.get(view) ?? 0;
+    scroll.addEventListener("scroll", save, { passive: true });
+    return () => scroll.removeEventListener("scroll", save);
+  }, [view]);
+  useBoardKeyboard({ Escape: sidePanel.closeTop }, sidePanel.top?.kind === "sheet");
   const boardControls = { ...boardFilters, sidePanel, preferences, updatePreferences };
-  const [selectedTask, setSelectedTask] = useState<BoardTask | null>(null);
   const [sidePanelContextTasks, setSidePanelContextTasks] = useState<BoardTask[]>([]);
   const [treeScopeTasks, setTreeScopeTasks] = useState<BoardTask[]>([]);
-  const [panel, setPanel] = useState<"waiting" | "exceptions" | "running" | "hosts" | null>(null);
-  const [overviewWaitKind, setOverviewWaitKind] = useState<WaitKindId | "all" | null>(null);
+  const panel =
+    sidePanel.item === "attention:waiting"
+      ? "waiting"
+      : sidePanel.item === "attention:exceptions"
+        ? "exceptions"
+        : null;
+  const waitPrefix = "overview:waiting:";
+  const overviewWaitKind = sidePanel.item?.startsWith(waitPrefix)
+    ? (sidePanel.item.slice(waitPrefix.length) as WaitKindId | "all")
+    : null;
   const liveTasks = tasksQuery.data?.tasks;
   const tasks = liveTasks ?? EMPTY_TASKS;
   const activeBoardTasks = isTreeSurface ? treeScopeTasks : tasks;
@@ -206,10 +240,6 @@ function TaskBoardContent({
     return [...byId.values()];
   }, [isTreeSurface, liveTasks, sidePanelContextTasks, treeScopeTasks]);
 
-  const selected =
-    selectedTask &&
-    (sidePanelTasks.find((task) => taskIdentity(task) === taskIdentity(selectedTask)) ??
-      (isLookupSummary(selectedTask) ? selectedTask : undefined));
   const linkedIndex =
     sidePanel.item === null
       ? -1
@@ -223,7 +253,7 @@ function TaskBoardContent({
     !panelSessionId && !linkedFromList && Boolean(sidePanelTaskRef),
   );
   const linkedTask = linkedFromList ?? singleItemQuery.data;
-  const activeCardTask = linkedTask ?? selected;
+  const activeCardTask = linkedTask;
   const cardFollowsQuery = useTaskBoardFollows(Boolean(activeCardTask));
   const cardSeriesScopeId = useMemo(() => {
     if (!activeCardTask) return null;
@@ -338,25 +368,7 @@ function TaskBoardContent({
       ? mergedOverview.waitCount
       : countWaitingRows(attention.waiting);
   const exceptions = attention.anomalies.length;
-  const running = attention.running;
-  const selectedRows =
-    panel === "waiting"
-      ? attention.waiting
-      : panel === "exceptions"
-        ? attention.anomalies
-        : running;
-
-  const detailTrigger = useRef<HTMLElement | null>(null);
-  const closeDetail = () => {
-    setSelectedTask(null);
-    detailTrigger.current?.focus();
-  };
-  const select = (task: BoardTask, contextTasks?: BoardTask[]) => {
-    if (!document.activeElement?.closest(".tb-dc"))
-      detailTrigger.current = document.activeElement as HTMLElement;
-    setSidePanelContextTasks(contextTasks?.length ? contextTasks : []);
-    setSelectedTask(task);
-  };
+  const selectedRows = panel === "waiting" ? attention.waiting : attention.anomalies;
 
   const openTaskRefInPanel = useCallback(
     (target: TimelineTarget) => {
@@ -379,114 +391,54 @@ function TaskBoardContent({
     [sidePanel],
   );
 
-  const openTimelinePage = useCallback(
-    (scope: string | null) => {
-      timelineReturnRef.current = {
-        view: preferences.view,
-        scrollY: window.scrollY,
-        pushed: true,
-      };
-      setOverviewWaitKind(null);
-      setPanel(null);
-      navigate({
-        pathname: location.pathname,
-        search: location.search,
-        hash: formatTimelineHash(scope),
-      });
-      window.scrollTo(0, 0);
+  const switchTab = useCallback(
+    (nextView: BoardPage, filters?: BoardFilters, timelineHash?: string) => {
+      setSidePanelContextTasks([]);
+      const saved = tabRoutes.current.get(nextView);
+      const search = writeBoardFilters(
+        new URLSearchParams(location.search),
+        filters ?? readBoardFilters(new URLSearchParams(saved?.search)),
+      ).toString();
+      const hash =
+        timelineHash ??
+        (nextView === view
+          ? location.hash
+          : saved?.hash || (nextView === "timeline" ? "#tab=tl" : `#tab=${nextView}`));
+      sidePanel.changeTab(hash, search, nextView === view);
     },
-    [location.pathname, location.search, navigate, preferences.view],
+    [location.hash, location.search, sidePanel, view],
   );
 
-  const closeTimelinePage = useCallback(() => {
-    const saved = timelineReturnRef.current;
-    if (saved.pushed) {
-      navigate(-1);
-      return;
-    }
-    navigate(
-      {
-        pathname: location.pathname,
-        search: location.search,
-        hash: "",
-      },
-      { replace: true },
-    );
-    updatePreferences({ view: saved.view === "settings" ? "overview" : saved.view });
-    requestAnimationFrame(() => window.scrollTo(0, saved.scrollY));
-  }, [location.pathname, location.search, navigate, updatePreferences]);
-
-  const switchTab = useCallback(
-    (view: BoardView | "settings") => {
-      if (timelineRoute.active) {
-        timelineReturnRef.current = { view: "overview", scrollY: 0, pushed: false };
-        navigate(
-          {
-            pathname: location.pathname,
-            search: location.search,
-            hash: "",
-          },
-          { replace: true },
-        );
-      }
-      setOverviewWaitKind(null);
-      setPanel(null);
-      updatePreferences({ view });
-    },
-    [location.pathname, location.search, navigate, timelineRoute.active, updatePreferences],
+  const openTimelinePage = useCallback(
+    (project: string | null, series?: string | null) =>
+      switchTab("timeline", undefined, formatTimelineHash(project, series)),
+    [switchTab],
   );
 
   const handleSelectProject = useCallback(
     (projectKey: string) => {
-      boardFilters.onFilterChange({
-        ...boardFilters.filters,
+      switchTab("routes", {
         project: projectKey || undefined,
-        group: undefined,
-        parent: undefined,
       });
-      switchTab("routes");
     },
-    [boardFilters, switchTab],
+    [switchTab],
   );
 
   const handleOpenHistory = useCallback(
     (projectKey: string, groupId: string) => {
-      boardFilters.onFilterChange({
-        ...boardFilters.filters,
+      switchTab("history", {
         project: projectKey || undefined,
         group: projectKey ? groupId : groupId || undefined,
       });
-      switchTab("history");
     },
-    [boardFilters, switchTab],
+    [switchTab],
   );
 
-  const inlineDetail = selected && (
-    <TaskBoardDetail
-      key={taskIdentity(selected)}
-      task={selected}
-      sourceCache={tasksQuery.data?.sourceCaches?.[selected["omnigent.ai:source"]]}
-      tasks={sidePanelTasks}
-      sessions={sessions}
-      onSelect={(task) =>
-        select(
-          task,
-          sidePanelContextTasks.length
-            ? sidePanelContextTasks.some((item) => taskIdentity(item) === taskIdentity(task))
-              ? sidePanelContextTasks
-              : [...sidePanelContextTasks, task]
-            : undefined,
-        )
-      }
-      onClose={closeDetail}
-      followSeries={cardFollowAction}
-    />
-  );
-
-  const navValue: BoardView | "" =
-    !timelineRoute.active && (boardViews as readonly string[]).includes(preferences.view)
-      ? (preferences.view as BoardView)
-      : "";
+  const navValue = boardViews.find((tab) => tab === view);
+  const counts: Partial<Record<BoardView, number>> = {
+    sessions: mergedOverview?.runningSessionCount,
+    routes: mergedOverview?.overview.tiles.now,
+  };
 
   const scopeTitle = useMemo(() => {
     if (!overviewScope || !overviewQuery.data) return null;
@@ -501,20 +453,39 @@ function TaskBoardContent({
       tabIndex={-1}
     >
       <header className="tb-page-header">
+        <div className="tb-board-heading">
+          {mobile && !isFramePath(location.pathname) && (
+            <button
+              type="button"
+              className="tb-board-menu tb-ov-btn"
+              aria-label={t("board.openNavigation")}
+              aria-expanded={sidePanel.top?.kind === "sidebar"}
+              onClick={() => sidePanel.openLayer("sidebar", "app")}
+            >
+              <MenuIcon className="size-4" aria-hidden="true" />
+            </button>
+          )}
+          <h1>{t("board.title")}</h1>
+        </div>
         <nav className="tb-view-tabs" aria-label={t("board.views")}>
           <Segmented
             label={t("board.views")}
             className="flex-wrap"
             value={navValue as BoardView}
-            onChange={(view) => switchTab(view)}
+            onChange={(nextView) => switchTab(nextView)}
             options={boardViews.map((value) => {
               const Icon = BOARD_VIEW_ICONS[value];
               return {
                 value,
                 label: (
                   <>
-                    <Icon className="size-4" />
+                    <Icon className="size-4" aria-hidden="true" />
                     {t(`view.${value}`)}
+                    {counts[value] !== undefined && (
+                      <span className="tb-view-count" aria-hidden="true">
+                        {counts[value]}
+                      </span>
+                    )}
                   </>
                 ),
               };
@@ -538,13 +509,13 @@ function TaskBoardContent({
             className={`tb-ov-wait-chip ${waiting === 0 ? "calm" : ""}`}
             aria-label={t("band.count", { count: waiting, label: t("band.waiting") })}
             aria-expanded={isOverviewSurface ? overviewWaitKind !== null : panel === "waiting"}
-            onClick={() => {
-              if (isOverviewSurface && mergedOverview) {
-                setPanel(null);
-                setOverviewWaitKind((current) => (current ? null : "all"));
-              } else {
-                setPanel((current) => (current === "waiting" ? null : "waiting"));
-              }
+            onClick={(event) => {
+              if (overviewWaitKind || panel === "waiting") sidePanel.close();
+              else
+                sidePanel.open(
+                  isOverviewSurface && mergedOverview ? `${waitPrefix}all` : "attention:waiting",
+                  event.currentTarget,
+                );
             }}
           >
             <HandIcon className="size-3.5" aria-hidden="true" />
@@ -556,23 +527,27 @@ function TaskBoardContent({
               className="tb-ov-wait-chip tb-ov-exc-chip"
               aria-label={t("band.count", { count: exceptions, label: t("band.exceptions") })}
               aria-expanded={panel === "exceptions"}
-              onClick={() => {
-                setOverviewWaitKind(null);
-                setPanel((current) => (current === "exceptions" ? null : "exceptions"));
+              onClick={(event) => {
+                if (panel === "exceptions") sidePanel.close();
+                else sidePanel.open("attention:exceptions", event.currentTarget);
               }}
             >
               <CircleAlertIcon className="size-3.5" aria-hidden="true" />
               {t("band.count", { count: exceptions, label: t("band.exceptions") })}
             </button>
           )}
-          {preferences.view !== "settings" && <BoardLegend />}
+          {view !== "settings" && (
+            <span className="tb-header-legend">
+              <BoardLegend />
+            </span>
+          )}
           <BoardClock />
           <BoardAppearanceControls preferences={preferences} update={updatePreferences} />
           <button
             type="button"
             className="tb-gear"
             aria-label={t("display.settings")}
-            aria-pressed={!timelineRoute.active && preferences.view === "settings"}
+            aria-pressed={view === "settings"}
             onClick={() => switchTab("settings")}
           >
             <SettingsIcon size={17} />
@@ -618,49 +593,7 @@ function TaskBoardContent({
         </div>
       )}
 
-      {overviewWaitKind !== null && mergedOverview && (
-        <TaskBoardOverviewWaitDrawer
-          merged={mergedOverview}
-          filterKind={overviewWaitKind}
-          onClose={() => setOverviewWaitKind(null)}
-          onSelectTask={openTaskRefInPanel}
-          onSelectSession={openSessionInPanel}
-        />
-      )}
-
-      {panel === "hosts" && (
-        <section className="tb-attention" aria-label={t("band.hosts")}>
-          <header>
-            <h2>{t("band.hosts")}</h2>
-            <Button variant="ghost" size="sm" onClick={() => setPanel(null)}>
-              {t("detail.close")}
-            </Button>
-          </header>
-          <TaskBoardHostsPanel hosts={system.data?.hosts ?? []} />
-        </section>
-      )}
-      {panel && panel !== "hosts" && (
-        <section className="tb-attention" aria-label={t(`band.${panel}`)}>
-          <header>
-            <h2>{t(`band.${panel}`)}</h2>
-            <Button variant="ghost" size="sm" onClick={() => setPanel(null)}>
-              {t("detail.close")}
-            </Button>
-          </header>
-          {!selectedRows.length && (
-            <p>{t(panel === "waiting" && prompts.loading ? "board.loading" : "waiting.empty")}</p>
-          )}
-          <TaskBoardAttention
-            key={panel}
-            rows={selectedRows}
-            sidePanel={sidePanel}
-            orderable={panel === "waiting"}
-            clearedCount={panel === "waiting" ? attention.clearedSinceYesterday : undefined}
-          />
-        </section>
-      )}
-
-      {isOverviewSurface && !timelineRoute.active && overviewQuery.isError && (
+      {view === "overview" && overviewQuery.isError && (
         <ReadFailure label={t("overview.loadFailed")} retry={() => void overviewQuery.refetch()} />
       )}
       {!isOverviewSurface && !isTreeSurface && tasksQuery.isError && (
@@ -669,17 +602,19 @@ function TaskBoardContent({
       {sessionsQuery.isError && (
         <ReadFailure label={t("sessions.failed")} retry={() => void sessionsQuery.refetch()} />
       )}
-      {timelineRoute.active ? (
+      {isTimeline ? (
         <TaskBoardTimelinePage
           timeline={mergedOverview?.timeline ?? null}
           scopeTitle={scopeTitle}
           loading={overviewQuery.isPending && !mergedOverview}
           error={overviewQuery.isError && !mergedOverview}
           onRetry={() => void overviewQuery.refetch()}
-          onClose={closeTimelinePage}
+          project={overviewScope}
+          series={timelineRoute.series ?? null}
+          onScopeChange={openTimelinePage}
           onSelectTask={openTaskRefInPanel}
         />
-      ) : preferences.view === "overview" ? (
+      ) : view === "overview" ? (
         overviewQuery.isPending && !mergedOverview ? (
           <Spinner aria-label={t("board.loading")} className="mx-auto my-12 size-5" />
         ) : mergedOverview ? (
@@ -691,11 +626,8 @@ function TaskBoardContent({
             hostsLoading={system.isPending}
             hostsFailed={system.isError}
             onRetryHosts={() => void system.refetch()}
-            onNavigateView={(view) => switchTab(view)}
-            onOpenWaitingPanel={(kind) => {
-              setPanel(null);
-              setOverviewWaitKind(kind);
-            }}
+            onNavigateView={switchTab}
+            onOpenWaitingPanel={(kind) => sidePanel.open(`${waitPrefix}${kind}`)}
             updatePreferences={updatePreferences}
             saveFailed={storage === "failed"}
             onExpandTimeline={() => openTimelinePage(null)}
@@ -713,41 +645,31 @@ function TaskBoardContent({
             {t("board.sourceUpdating")}
           </p>
         )}
-      {!timelineRoute.active &&
-        (["history", "today"] as const).map((view) =>
-          preferences.view === view && tasksQuery.data ? (
-            <TaskBoardActivity
-              inlineDetail={nativeAttentionOn || panel ? undefined : inlineDetail}
-              key={view}
-              view={view}
-              hiddenSources={view === "history" ? preferences.hiddenSources : []}
-              historyScope={
-                view === "history" && (boardFilters.filters.project || boardFilters.filters.group)
-                  ? { project: boardFilters.filters.project, group: boardFilters.filters.group }
-                  : undefined
-              }
-              sourceCaches={tasksQuery.data?.sourceCaches}
-              sources={tasksQuery.data?.sources}
-              tasks={tasks}
-              sessions={sessions}
-              onSelect={(task, contextTasks) => {
-                const extra = contextTasks?.length ? contextTasks : [task];
-                if (nativeAttentionOn) {
-                  setSidePanelContextTasks(extra);
-                  sidePanel.open(
-                    taskIdentity(task),
-                    document.activeElement instanceof HTMLElement
-                      ? document.activeElement
-                      : undefined,
-                  );
-                } else {
-                  select(task, extra);
-                }
-              }}
-            />
-          ) : null,
-        )}
-      {!timelineRoute.active && preferences.view === "settings" && (
+      {view === "documents" && <section aria-label={t("view.documents")} />}
+      {(["history", "today"] as const).map((activityView) =>
+        view === activityView && tasksQuery.data ? (
+          <TaskBoardActivity
+            key={activityView}
+            view={activityView}
+            hiddenSources={activityView === "history" ? preferences.hiddenSources : []}
+            historyScope={
+              activityView === "history" &&
+              (boardFilters.filters.project || boardFilters.filters.group !== undefined)
+                ? { project: boardFilters.filters.project, group: boardFilters.filters.group }
+                : undefined
+            }
+            sourceCaches={tasksQuery.data?.sourceCaches}
+            sources={tasksQuery.data?.sources}
+            tasks={tasks}
+            sessions={sessions}
+            onSelect={(task, contextTasks) => {
+              setSidePanelContextTasks(contextTasks?.length ? contextTasks : [task]);
+              sidePanel.open(taskIdentity(task));
+            }}
+          />
+        ) : null,
+      )}
+      {view === "settings" && (
         <TaskBoardDisplaySettings
           preferences={preferences}
           update={updatePreferences}
@@ -757,9 +679,8 @@ function TaskBoardContent({
           hosts={system.data?.hosts ?? []}
         />
       )}
-      {!timelineRoute.active &&
-        (preferences.view === "sessions" || preferences.view === "routes") &&
-        (preferences.view === "sessions" ? (
+      {(view === "sessions" || view === "routes") &&
+        (view === "sessions" ? (
           sessionsQuery.isPending ? (
             <Spinner aria-label={t("board.loading")} className="mx-auto my-12 size-5" />
           ) : (
@@ -769,7 +690,7 @@ function TaskBoardContent({
               replyTier={preferences.replyTier}
               sourceCaches={tasksQuery.data?.sourceCaches}
               sidePanel={sidePanel}
-              onView={(view) => switchTab(view as BoardView)}
+              onView={switchTab}
             />
           )
         ) : (
@@ -794,72 +715,104 @@ function TaskBoardContent({
   );
 
   return (
-    <div
-      className={`tb-side-panel-layout ${appearance.dark ? "dark" : ""}`}
-      style={appearance.style}
-    >
-      {board}
-      <SidePanel
-        controller={sidePanel}
-        title={t("sidePanel.title")}
-        onStep={(direction) => {
-          if (panelSessionId) {
-            const visible = [
-              ...new Set(
-                Array.from(
-                  detailReturnTarget.current?.querySelectorAll<HTMLElement>(
-                    ".tb-session-line[data-session-id]",
-                  ) ?? [],
-                  (row) => row.dataset.sessionId!,
-                ),
-              ),
-            ];
-            const index = visible.indexOf(panelSessionId);
-            const next = index >= 0 ? visible[index + direction] : undefined;
-            if (next) sidePanel.open(sessionPanelId(next));
-          } else {
-            const task = sidePanelTasks[linkedIndex + direction];
-            if (task) sidePanel.open(taskIdentity(task));
-          }
-        }}
+    <BoardLayers.Provider value={sidePanel}>
+      <div
+        className={`tb-side-panel-layout ${appearance.dark ? "dark" : ""}`}
+        style={appearance.style}
       >
-        {panelSessionId ? (
-          <TaskBoardSessionDetail
-            sessionId={panelSessionId}
-            sessions={prompts.sessions}
-            tasks={tasks}
-            sourceCaches={tasksQuery.data?.sourceCaches}
-            sidePanel={sidePanel}
-          />
-        ) : linkedTask ? (
-          <TaskBoardDetail
-            key={taskIdentity(linkedTask)}
-            inSidePanel
-            task={linkedTask}
-            sourceCache={tasksQuery.data?.sourceCaches?.[linkedTask["omnigent.ai:source"]]}
-            tasks={sidePanelTasks.length ? sidePanelTasks : [linkedTask]}
-            sessions={prompts.sessions}
-            followSeries={cardFollowAction}
-            onSelect={(task) => {
-              // A related task the board has not loaded joins the panel's context to open.
-              if (isLookupSummary(task))
-                setSidePanelContextTasks((context) => [
-                  ...context.filter((item) => taskIdentity(item) !== taskIdentity(task)),
-                  task,
-                ]);
-              sidePanel.open(taskIdentity(task));
-            }}
-            onClose={sidePanel.close}
-          />
-        ) : singleItemQuery.isError ? (
-          <ReadFailure label={t("board.loadFailed")} retry={() => void singleItemQuery.refetch()} />
-        ) : (!isOverviewSurface && !isTreeSurface && tasksQuery.isPending) ||
-          (singleItemQuery.isPending && singleItemQuery.fetchStatus !== "idle") ? (
-          <Spinner aria-label={t("board.loading")} />
-        ) : (
-          <p>{t("sidePanel.missing")}</p>
-        )}
-      </SidePanel>
-    </div>
+        {board}
+        <SidePanel
+          controller={sidePanel}
+          title={t("sidePanel.title")}
+          onStep={(direction) => {
+            if (panelSessionId) {
+              const visible = [
+                ...new Set(
+                  Array.from(
+                    detailReturnTarget.current?.querySelectorAll<HTMLElement>(
+                      ".tb-session-line[data-session-id]",
+                    ) ?? [],
+                    (row) => row.dataset.sessionId!,
+                  ),
+                ),
+              ];
+              const index = visible.indexOf(panelSessionId);
+              const next = index >= 0 ? visible[index + direction] : undefined;
+              if (next) sidePanel.replace(sessionPanelId(next));
+            } else {
+              const task = sidePanelTasks[linkedIndex + direction];
+              if (task) sidePanel.replace(taskIdentity(task));
+            }
+          }}
+        >
+          {overviewWaitKind && mergedOverview ? (
+            <TaskBoardOverviewWaitDrawer
+              merged={mergedOverview}
+              filterKind={overviewWaitKind}
+              onClose={sidePanel.close}
+              onSelectTask={({ source, uid }) =>
+                sidePanel.openNested(JSON.stringify([source, uid]))
+              }
+              onSelectSession={(sessionId) => sidePanel.openNested(sessionPanelId(sessionId))}
+            />
+          ) : panel ? (
+            <section className="tb-attention" aria-label={t(`band.${panel}`)}>
+              <h2>{t(`band.${panel}`)}</h2>
+              {!selectedRows.length && (
+                <p>
+                  {t(panel === "waiting" && prompts.loading ? "board.loading" : "waiting.empty")}
+                </p>
+              )}
+              <TaskBoardAttention
+                key={panel}
+                rows={selectedRows}
+                sidePanel={sidePanel}
+                inPanel
+                orderable={panel === "waiting"}
+                clearedCount={panel === "waiting" ? attention.clearedSinceYesterday : undefined}
+              />
+            </section>
+          ) : panelSessionId ? (
+            <TaskBoardSessionDetail
+              sessionId={panelSessionId}
+              sessions={prompts.sessions}
+              tasks={tasks}
+              sourceCaches={tasksQuery.data?.sourceCaches}
+              sidePanel={sidePanel}
+            />
+          ) : linkedTask ? (
+            <TaskBoardDetail
+              key={taskIdentity(linkedTask)}
+              inSidePanel
+              task={linkedTask}
+              sourceCache={tasksQuery.data?.sourceCaches?.[linkedTask["omnigent.ai:source"]]}
+              tasks={sidePanelTasks.length ? sidePanelTasks : [linkedTask]}
+              sessions={prompts.sessions}
+              followSeries={cardFollowAction}
+              onSelect={(task) => {
+                // A related task the board has not loaded joins the panel's context to open.
+                if (isLookupSummary(task))
+                  setSidePanelContextTasks((context) => [
+                    ...context.filter((item) => taskIdentity(item) !== taskIdentity(task)),
+                    task,
+                  ]);
+                sidePanel.openNested(taskIdentity(task));
+              }}
+              onClose={sidePanel.close}
+            />
+          ) : singleItemQuery.isError ? (
+            <ReadFailure
+              label={t("board.loadFailed")}
+              retry={() => void singleItemQuery.refetch()}
+            />
+          ) : (!isOverviewSurface && !isTreeSurface && tasksQuery.isPending) ||
+            (singleItemQuery.isPending && singleItemQuery.fetchStatus !== "idle") ? (
+            <Spinner aria-label={t("board.loading")} />
+          ) : (
+            <p>{t("sidePanel.missing")}</p>
+          )}
+        </SidePanel>
+      </div>
+    </BoardLayers.Provider>
   );
 }

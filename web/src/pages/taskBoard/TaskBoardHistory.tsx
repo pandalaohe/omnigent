@@ -1,6 +1,6 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { HistoryIcon, SearchIcon } from "lucide-react";
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, type FormEvent } from "react";
 import { Segmented } from "@/components/ui/segmented";
 import { useProjects } from "@/hooks/useConversations";
 import { boardIdentityColor } from "./BoardIdentityMark";
@@ -36,6 +36,7 @@ import {
   type ProjectUsage,
 } from "./taskBoardHistoryQuery";
 import { formatDate, t } from "./taskBoardText";
+import { useBoardTabState } from "./taskBoardTabState";
 import "./taskBoardHistory.css";
 
 type HistoryMode = "query" | "summary";
@@ -76,23 +77,34 @@ export function TaskBoardHistory({
 }) {
   const scopeKey = `${initialScope?.project ?? ""}\u0000${initialScope?.group ?? ""}`;
   const hasScope = Boolean(initialScope?.project || initialScope?.group);
-  const [mode, setMode] = useState<HistoryMode>("query");
-  const [request, setRequest] = useState<HistoryRequest | null>(() =>
+  const [mode, setMode] = useBoardTabState<HistoryMode>("history.mode", "query");
+  const [request, setRequest] = useBoardTabState<HistoryRequest | null>("history.request", () =>
     hasScope
       ? { filters: scopeFilters(initialScope), anchoredAt: Date.now(), sort: "end", dir: "desc" }
       : null,
   );
-  const [draft, setDraft] = useState<HistoryFilters>(() => scopeFilters(initialScope));
-  const appliedScopeRef = useRef(scopeKey);
+  const [draft, setDraft] = useBoardTabState<HistoryFilters>("history.draft", () =>
+    scopeFilters(initialScope),
+  );
+  const [appliedScope, setAppliedScope] = useBoardTabState("history.scope", scopeKey);
   useEffect(() => {
-    if (appliedScopeRef.current === scopeKey) return;
-    appliedScopeRef.current = scopeKey;
+    if (appliedScope === scopeKey) return;
+    setAppliedScope(scopeKey);
     if (!hasScope) return;
     const filters = scopeFilters(initialScope);
     setDraft(filters);
     setRequest({ filters, anchoredAt: Date.now(), sort: "end", dir: "desc" });
     setMode("query");
-  }, [hasScope, initialScope, scopeKey]);
+  }, [
+    appliedScope,
+    hasScope,
+    initialScope,
+    scopeKey,
+    setAppliedScope,
+    setDraft,
+    setMode,
+    setRequest,
+  ]);
   const projectLabel = useProjectLabels(sources);
   const openProject = (project: string) => {
     const filters = { ...emptyHistoryFilters, project };
@@ -153,7 +165,7 @@ function HistorySummary({
   projectLabel: (key: string | undefined) => string;
   onProject: (project: string) => void;
 }) {
-  const [days, setDays] = useState<number>(84);
+  const [days, setDays] = useBoardTabState<number>("history.days", 84);
   const from = +new Date(new Date(now).setHours(0, 0, 0, 0)) - (days - 1) * DAY;
   const summary = useQuery({
     queryKey: ["taskBoard", "historySummary"],
@@ -343,10 +355,21 @@ function HistoryQuery({
   projectLabel: (key: string | undefined) => string;
   onSelect: (task: BoardTask, contextTasks?: BoardTask[]) => void;
 }) {
-  const [cursors, setCursors] = useState<(string | undefined)[]>([undefined]);
-  const [pageSort, setPageSort] = useState<"title" | "state" | null>(null);
-  const [optionsRequested, setOptionsRequested] = useState(false);
-  const [summaryRequested, setSummaryRequested] = useState(false);
+  const [cursorState, setCursorState] = useBoardTabState<{
+    request: HistoryRequest | null;
+    cursors: (string | undefined)[];
+  }>("history.cursors", { request, cursors: [undefined] });
+  const cursors = cursorState.request === request ? cursorState.cursors : [undefined];
+  const setCursors = (next: (string | undefined)[]) => setCursorState({ request, cursors: next });
+  const [pageSort, setPageSort] = useBoardTabState<"title" | "state" | null>("history.sort", null);
+  const [optionsRequested, setOptionsRequested] = useBoardTabState(
+    "history.optionsRequested",
+    false,
+  );
+  const [summaryRequested, setSummaryRequested] = useBoardTabState(
+    "history.summaryRequested",
+    false,
+  );
   const page = cursors.length - 1;
   const cachedSummary = useQueryClient().getQueryData<{ projects: ProjectSummaryRow[] }>([
     "taskBoard",

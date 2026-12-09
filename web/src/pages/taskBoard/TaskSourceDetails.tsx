@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Copy, Check, FileText } from "lucide-react";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { useBoardModal } from "./taskBoardLayers";
 import { boardFiles, isFileDetailRow } from "./taskBoardVisual";
 import type { TaskDisplay } from "./taskBoardDisplay";
 import { safeSourceLink } from "./taskBoardData";
@@ -210,6 +211,7 @@ function FilePath({
   const [result, setResult] = useState<"idle" | "copied" | "failed">("idle");
   const [check, setCheck] = useState<FileCheck>({ status: "idle" });
   const [viewing, setViewing] = useState(false);
+  const modal = useBoardModal();
   // Checked only on click: one host stat, plus a Git lookup when the file is missing.
   const checkFile = async (id: string) => {
     setCheck({ status: "checking" });
@@ -280,16 +282,22 @@ function FilePath({
             check={check}
             sessionId={sessionId}
             path={file.path}
-            onView={() => setViewing(true)}
+            onView={() => {
+              setViewing(true);
+              modal.open();
+            }}
           />
         </span>
       )}
-      {viewing && hostId && (
+      {viewing && hostId && modal.visible && (
         <FileViewDialog
           hostId={hostId}
           path={file.path}
           name={file.name}
-          onClose={() => setViewing(false)}
+          onClose={() => {
+            setViewing(false);
+            modal.close();
+          }}
         />
       )}
     </div>

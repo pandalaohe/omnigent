@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useBoardTabState } from "./taskBoardTabState";
 import { ChevronDownIcon, GaugeIcon, ServerIcon } from "lucide-react";
 import type { SystemStatusHost } from "@/hooks/useSystemStatus";
 import type { UsageAccountView } from "@/pages/usageBoard/usageBoardData";
@@ -275,7 +276,7 @@ export function TaskBoardHostRail({
   hostsFailed: boolean;
   onRetryHosts: () => void;
 }) {
-  const [column, setColumn] = useState<RailColumn>("none");
+  const [column, setColumn] = useBoardTabState<RailColumn>("overview.rail", "none");
   const [ordering, setOrdering] = useState(false);
   const hostToggle = useRef<HTMLButtonElement>(null);
   const usageToggle = useRef<HTMLButtonElement>(null);
@@ -294,7 +295,7 @@ export function TaskBoardHostRail({
   const open: RailColumn = available ? column : "none";
   useEffect(() => {
     if (column !== open) setColumn("none");
-  }, [column, open]);
+  }, [column, open, setColumn]);
   useEffect(() => {
     const target = toggled.current === "hosts" ? hostToggle : toggled.current ? usageToggle : null;
     toggled.current = null;

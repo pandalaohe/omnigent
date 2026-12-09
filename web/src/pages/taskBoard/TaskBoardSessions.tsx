@@ -1,4 +1,4 @@
-import { useMemo, useState, type CSSProperties } from "react";
+import { useMemo, type CSSProperties } from "react";
 import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArchiveIcon,
@@ -26,6 +26,7 @@ import { BoardStateGlyph, hostLabel, type BoardTaskState } from "./boardTags";
 import { sessionReplyTier } from "./boardAttentionData";
 import { useBoardPreferences } from "./taskBoardPreferences";
 import type { useBoardSidePanel } from "./SidePanel";
+import { useBoardTabState } from "./taskBoardTabState";
 import { boardSessionLink, TaskBoardActions, taskActions } from "./TaskBoardActions";
 import { taskTitle } from "./TaskBoardDetail";
 import { TaskScheduleList } from "./TaskScheduleList";
@@ -612,7 +613,7 @@ export function TaskBoardSessionDetail({
                           <button
                             type="button"
                             className="tb-sd-task-row"
-                            onClick={() => sidePanel.open(id)}
+                            onClick={() => sidePanel.openNested(id)}
                           >
                             <BoardStateGlyph kind="task" state={glyph} />
                             <span className="tb-sd-task-title">
@@ -714,7 +715,7 @@ export function TaskBoardSessionDetail({
                     <button
                       type="button"
                       className="tb-sd-kid-row"
-                      onClick={() => sidePanel.open(sessionPanelId(child.session.id))}
+                      onClick={() => sidePanel.openNested(sessionPanelId(child.session.id))}
                     >
                       <SessionStatusIcon state={childState} />
                       <span className="tb-sd-task-title">
@@ -751,12 +752,15 @@ export function TaskBoardSessions({
   sidePanel: ReturnType<typeof useBoardSidePanel>;
   onView?: (view: "history" | "today") => void;
 }) {
-  const [scope, setScope] = useState<SessionScope>("run");
-  const [query, setQuery] = useState("");
-  const [hostFilter, setHostFilter] = useState("");
-  const [sort, setSort] = useState<SessionSort>("recent");
-  const [page, setPage] = useState(0);
-  const [childPages, setChildPages] = useState<Record<string, number>>({});
+  const [scope, setScope] = useBoardTabState<SessionScope>("sessions.scope", "run");
+  const [query, setQuery] = useBoardTabState("sessions.query", "");
+  const [hostFilter, setHostFilter] = useBoardTabState("sessions.host", "");
+  const [sort, setSort] = useBoardTabState<SessionSort>("sessions.sort", "recent");
+  const [page, setPage] = useBoardTabState("sessions.page", 0);
+  const [childPages, setChildPages] = useBoardTabState<Record<string, number>>(
+    "sessions.childPages",
+    {},
+  );
 
   const client = useQueryClient();
   const hosts =
