@@ -37,6 +37,7 @@ const taskGlyphs = {
   failed: "×",
   running: "▶",
   idle: "◌",
+  stalled: "⏸",
   blocked: "▮",
   ready: "◉",
   queued: "○",

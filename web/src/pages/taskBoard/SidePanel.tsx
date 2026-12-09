@@ -1,7 +1,7 @@
 import { PinIcon, XIcon } from "lucide-react";
 import { useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Button } from "@/components/ui/button";
-import { useSearchParams } from "@/lib/routing";
+import { useLocation, useNavigate, useSearchParams } from "@/lib/routing";
 import { useBoardKeyboard } from "./boardKeyboard";
 import { t } from "./taskBoardText";
 
@@ -9,22 +9,35 @@ export const BOARD_OPEN_ITEM_PARAM = "detail";
 export const BOARD_SIDE_PANEL_ID = "task-board-side-panel";
 
 export function useBoardSidePanel(returnFocus?: RefObject<HTMLElement | null>) {
-  const [params, setParams] = useSearchParams();
+  const [params] = useSearchParams();
+  const location = useLocation();
+  const navigate = useNavigate();
   const opener = useRef<HTMLElement | null>(null);
   const [pinned, setPinned] = useState(false);
   const item = params.get(BOARD_OPEN_ITEM_PARAM);
+  const writeParams = (next: URLSearchParams) => {
+    const search = next.toString();
+    navigate(
+      {
+        pathname: location.pathname,
+        search: search ? `?${search}` : "",
+        hash: location.hash,
+      },
+      { replace: true },
+    );
+  };
   const open = (id: string, trigger?: HTMLElement) => {
     if (!item || (trigger && !pinned))
       opener.current =
         trigger ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
     const next = new URLSearchParams(params);
     next.set(BOARD_OPEN_ITEM_PARAM, id);
-    setParams(next, { replace: true });
+    writeParams(next);
   };
   const close = () => {
     const next = new URLSearchParams(params);
     next.delete(BOARD_OPEN_ITEM_PARAM);
-    setParams(next, { replace: true });
+    writeParams(next);
     setPinned(false);
     const target = opener.current;
     opener.current = null;

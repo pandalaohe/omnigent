@@ -68,19 +68,303 @@ def test_task_board_status_and_detail_layout(
     browser_contract.json(
         "/v1/info", {"task_board_enabled": True, "single_user": True, "features": {}}
     )
+    now_epoch = time.time()
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch))
+    past_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch - 86_400))
+    future_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch + 43_200))
     title = "Review the retry policy for uploads interrupted by a slow connection"
     task = {
         "uid": "retry",
         "title": title,
-        "updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "updated": now_iso,
         "progress": "in-process",
         "omnigent.ai:source": "example",
+        "omnigent.ai:key": "ENG-1",
         "omnigent.ai:waiting": {
             "on": "user",
             "note": "Choose the maximum number of retry attempts.",
         },
         "omnigent.ai:sourceFields": {"team": {"label": "Team", "value": "File transfers"}},
     }
+    overview_payload = {
+        "asOf": now_iso,
+        "project": None,
+        "tiles": {
+            "done24": 3,
+            "done24Projects": 2,
+            "now": 4,
+            "otherOpen": 7,
+            "shelved": 1,
+            "stalled": 1,
+            "waitingTasks": 1,
+            "runningTasks": 1,
+        },
+        "waiting": {
+            "decide": [
+                {
+                    "source": "example",
+                    "uid": "retry",
+                    "projectKey": "proj-alpha",
+                    "groupId": "g1",
+                    "key": "ENG-1",
+                    "title": title,
+                    "progress": "in-process",
+                    "state": "waiting",
+                    "scheduled": False,
+                    "plannedAt": None,
+                    "waitingNote": "Choose the maximum number of retry attempts.",
+                    "at": now_iso,
+                    "stale": False,
+                    "liveSessions": [],
+                    "workedSessions": [],
+                }
+            ],
+            "stalled": [
+                {
+                    "source": "example",
+                    "uid": "stalled-1",
+                    "projectKey": "proj-alpha",
+                    "groupId": "g1",
+                    "key": "ENG-9",
+                    "title": "Audit retry backoff metrics",
+                    "progress": "in-process",
+                    "state": "stalled",
+                    "scheduled": False,
+                    "plannedAt": None,
+                    "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch - 300_000)),
+                    "liveSessions": [],
+                    "workedSessions": [],
+                }
+            ],
+        },
+        "now": {"total": 4, "items": []},
+        "timeline": {
+            "pastFrom": past_iso,
+            "now": now_iso,
+            "futureTo": future_iso,
+            "done24Total": 3,
+            "started24Total": 2,
+            "done6h": [
+                {
+                    "index": idx,
+                    "from": time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch - 86_400 + idx * 21_600)
+                    ),
+                    "to": time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ",
+                        time.gmtime(now_epoch - 86_400 + (idx + 1) * 21_600),
+                    ),
+                    "count": 1 if idx == 1 else (2 if idx == 3 else 0),
+                    "items": (
+                        [
+                            {
+                                "source": "example",
+                                "uid": f"done-{idx}",
+                                "projectKey": "proj-alpha",
+                                "groupId": "g1",
+                                "key": f"ENG-{10 + idx}",
+                                "title": f"Completed transfer check {idx}",
+                                "progress": "completed",
+                                "closedAt": time.strftime(
+                                    "%Y-%m-%dT%H:%M:%SZ",
+                                    time.gmtime(now_epoch - 86_400 + idx * 21_600 + 3600),
+                                ),
+                            }
+                        ]
+                        if idx in {1, 3}
+                        else []
+                    ),
+                }
+                for idx in range(4)
+            ],
+            "done2h": [
+                {
+                    "index": idx,
+                    "from": time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch - 86_400 + idx * 7200)
+                    ),
+                    "to": time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch - 86_400 + (idx + 1) * 7200)
+                    ),
+                    "count": 1 if idx in {4, 10} else 0,
+                    "items": [],
+                }
+                for idx in range(12)
+            ],
+            "started6h": [
+                {
+                    "index": idx,
+                    "from": time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch - 86_400 + idx * 21_600)
+                    ),
+                    "to": time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ",
+                        time.gmtime(now_epoch - 86_400 + (idx + 1) * 21_600),
+                    ),
+                    "count": 2 if idx == 3 else 0,
+                    "items": [],
+                }
+                for idx in range(4)
+            ],
+            "started3h": [
+                {
+                    "index": idx,
+                    "from": time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch - 86_400 + idx * 10_800)
+                    ),
+                    "to": time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ",
+                        time.gmtime(now_epoch - 86_400 + (idx + 1) * 10_800),
+                    ),
+                    "count": 2 if idx == 7 else 0,
+                    "items": [],
+                }
+                for idx in range(8)
+            ],
+            "earlier": {"count": 2, "items": []},
+            "future12h": {
+                "count": 2,
+                "items": [
+                    {
+                        "source": "example",
+                        "uid": "plan-1",
+                        "projectKey": "proj-alpha",
+                        "groupId": "g1",
+                        "key": "ENG-20",
+                        "title": "Deploy staging batch",
+                        "progress": "needs-action",
+                        "state": "todo",
+                        "scheduled": True,
+                        "plannedAt": time.strftime(
+                            "%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch + 7200)
+                        ),
+                        "liveSessions": [],
+                        "workedSessions": [],
+                    },
+                    {
+                        "source": "example",
+                        "uid": "plan-2",
+                        "projectKey": "proj-beta",
+                        "groupId": "g2",
+                        "key": "OPS-4",
+                        "title": "Verify snapshot checksums",
+                        "progress": "needs-action",
+                        "state": "todo",
+                        "scheduled": True,
+                        "plannedAt": time.strftime(
+                            "%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch + 21_600)
+                        ),
+                        "liveSessions": [],
+                        "workedSessions": [],
+                    },
+                ],
+            },
+            "later": {
+                "count": 1,
+                "items": [
+                    {
+                        "source": "example",
+                        "uid": "later-1",
+                        "projectKey": "proj-beta",
+                        "groupId": "g2",
+                        "key": "OPS-9",
+                        "title": "Rotate archive keys",
+                        "progress": "needs-action",
+                        "state": "todo",
+                        "scheduled": True,
+                        "plannedAt": time.strftime(
+                            "%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch + 90_000)
+                        ),
+                        "laterKind": "planned",
+                        "liveSessions": [],
+                        "workedSessions": [],
+                    }
+                ],
+            },
+            "unplannedTodo": {"count": 3, "items": []},
+            "sourcesWithoutPlanned": [],
+        },
+        "projects": [
+            {
+                "key": "proj-alpha",
+                "name": "File Transfers",
+                "now": 3,
+                "wait": 1,
+                "run": 1,
+                "rest": 4,
+                "open": 7,
+                "shelved": 1,
+                "done24": 2,
+                "stalled": 1,
+            },
+            {
+                "key": "proj-beta",
+                "name": "Archive Ops",
+                "now": 1,
+                "wait": 0,
+                "run": 0,
+                "rest": 2,
+                "open": 3,
+                "shelved": 0,
+                "done24": 1,
+                "stalled": 0,
+            },
+            {
+                "key": "proj-quiet",
+                "name": "Legacy Docs",
+                "now": 0,
+                "wait": 0,
+                "run": 0,
+                "rest": 1,
+                "open": 1,
+                "shelved": 0,
+                "done24": 0,
+                "stalled": 0,
+            },
+        ],
+    }
+    task_api_paths: list[str] = []
+    page.on(
+        "request",
+        lambda req: task_api_paths.append(req.url) if "/v1/me/tasks" in req.url else None,
+    )
+    browser_contract.json("/v1/me/tasks/overview", overview_payload)
+    browser_contract.json("/v1/me/tasks/attention", {"items": []})
+    browser_contract.json(
+        "/v1/me/tasks/attention/item",
+        {
+            "ref": "example/retry",
+            "star": 0,
+            "watch": False,
+            "checklist": [],
+            "events": [],
+            "updated_at": int(now_epoch),
+        },
+    )
+    browser_contract.json(
+        "/v1/me/attention/settings",
+        {
+            "personal": {
+                "timezone": "UTC",
+                "auto_watch": {"created": True, "dispatched": True, "replied": True},
+                "window_minutes": 30,
+                "wake_cap_hour": 2,
+                "wake_cap_day": 20,
+                "quiet_hours": {"enabled": False, "start": "22:00", "end": "08:00"},
+                "digests": [],
+            },
+            "project": {"coordinator_session_id": None, "close_gate": "off"},
+        },
+    )
+    browser_contract.json(
+        "/v1/info",
+        {
+            "task_board_enabled": True,
+            "task_board_native_attention_enabled": True,
+            "single_user": True,
+            "features": {},
+        },
+    )
     browser_contract.json(
         "/v1/me/tasks/sources", {"sources": [{"id": "example", "name": "Example"}]}
     )
@@ -88,17 +372,94 @@ def test_task_board_status_and_detail_layout(
     browser_contract.json("/v1/me/tasks/item", task)
     browser_contract.json("/v1/me/tasks/history", {"entries": []})
     browser_contract.json("/v1/me/usage", {"accounts": []})
-    browser_contract.json("/v1/system/status", {"hosts": [], "findings": [], "level": "ok"})
+    browser_contract.json(
+        "/v1/system/status",
+        {
+            "hosts": [
+                {
+                    "host_id": "workstation-a",
+                    "owner": None,
+                    "name": "workstation-a.example.test",
+                    "state": "online",
+                    "since": int(now_epoch - 3600),
+                    "last_snapshot": None,
+                    "last_runner_count": 2,
+                    "load_per_core": 1.6,
+                    "cpu_count": 12,
+                    "cpu_pct": {"10s": 34.0, "60s": 31.0},
+                    "level_basis": "load",
+                    "level": "spare",
+                    "lines": {"heavy": 4.0, "new_session": 5.0},
+                    "queued_children": 0,
+                    "mem_pct": 52.0,
+                },
+                {
+                    "host_id": "windows-b",
+                    "owner": None,
+                    "name": "windows-b.example.test",
+                    "state": "online",
+                    "since": int(now_epoch - 3600),
+                    "last_snapshot": None,
+                    "last_runner_count": 1,
+                    "cpu_count": 16,
+                    "cpu_pct": {"10s": 42.0, "60s": 38.0},
+                    "level_basis": "cpu",
+                    "level": "normal",
+                    "cpu_lines": {"heavy": 85.0, "new_session": 95.0},
+                    "queued_children": 0,
+                    "mem_pct": 61.0,
+                },
+            ],
+            "findings": [],
+            "level": "ok",
+        },
+    )
     browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
     page.set_viewport_size({"width": width, "height": height})
     page.goto(appearance_url + "/frame/task-board")
-    band = page.get_by_role("region", name="Status", exact=True)
-    waiting = band.get_by_role("button", name="1 Waiting on me")
+    overview_region = page.get_by_role("region", name="Overview", exact=True)
+    expect(overview_region).to_be_visible()
+    assert len(task_api_paths) == 1, f"Expected strictly 1 task API request, got: {task_api_paths}"
+    assert "/v1/me/tasks/overview" in task_api_paths[0]
+    assert_layout(overview_region, f"task-board-overview-{width}", Path(output_path))
+    page.screenshot(
+        path=str(Path(output_path) / f"task-board-overview-{width}.png"), full_page=True
+    )
+
+    # Quiet-projects fold has >= 34 px hit area and toggles open/closed reliably.
+    quiet_summary = overview_region.locator("details.tb-ov-fold > summary")
+    expect(quiet_summary).to_be_visible()
+    summary_box = quiet_summary.bounding_box()
+    assert summary_box is not None and summary_box["height"] >= 34
+    for _ in range(2):
+        quiet_summary.click()
+        expect(overview_region.get_by_text("Legacy Docs")).to_be_visible()
+        quiet_summary.click()
+        expect(overview_region.get_by_text("Legacy Docs")).not_to_be_visible()
+
+    # Expand to dedicated Timeline page (#tab=tl), open detail without losing #tab=tl, then close.
+    overview_region.get_by_role("button", name="Expand", exact=True).click()
+    tl_page = page.get_by_role("region", name="Timeline · All projects", exact=True)
+    expect(tl_page).to_be_visible()
+    assert "#tab=tl" in page.url
+    assert_layout(tl_page, f"task-board-timeline-{width}", Path(output_path))
+    page.screenshot(
+        path=str(Path(output_path) / f"task-board-timeline-{width}.png"), full_page=True
+    )
+    tl_page.get_by_role("button", name=re.compile("ENG-20|Deploy staging batch")).first.click()
+    side_tl = page.get_by_role("complementary", name="Selected item details")
+    expect(side_tl).to_be_visible()
+    assert "#tab=tl" in page.url
+    side_tl.get_by_role("button", name="Close details panel", exact=True).click()
+    assert "#tab=tl" in page.url
+    tl_page.get_by_role("button", name="Close timeline and return", exact=True).click()
+    expect(overview_region).to_be_visible()
+
+    waiting = page.get_by_role("button", name="1 Waiting on me", exact=True)
     expect(waiting).to_have_css("cursor", "pointer")
-    expect(waiting.get_by_text("1 item", exact=True)).to_be_visible()
-    assert_layout(band, f"task-board-status-{width}", Path(output_path))
     waiting.click()
-    panel = page.get_by_role("region", name="Waiting on me")
+    panel = page.locator("section.tb-ov-wait-panel")
+    expect(panel).to_be_visible()
     trigger = panel.get_by_role("button", name=re.compile("Choose the maximum number"))
     trigger.click()
     side = page.get_by_role("complementary", name="Selected item details")
@@ -147,7 +508,10 @@ def test_task_board_status_and_detail_layout(
     preferences = {
         "user_id": "local",
         "is_admin": True,
-        "preferences": {"version": 1, "settings": {"task_board": {"replyTier": True}}},
+        "preferences": {
+            "version": 1,
+            "settings": {"task_board": {"defaultView": "sessions", "replyTier": True}},
+        },
     }
     task["omnigent.ai:workedBy"] = [{"session": "session-0", "from": task["updated"]}]
     browser_contract.json("/v1/me", preferences)
@@ -160,9 +524,9 @@ def test_task_board_status_and_detail_layout(
     for row in session_rows:
         browser_contract.json(f"/v1/sessions/{row['id']}", row)
     page.reload()
-    waiting = band.get_by_role("button", name="2 Waiting on me")
-    expect(waiting.get_by_text("2 items", exact=True)).to_be_visible()
+    waiting = page.get_by_role("button", name="2 Waiting on me", exact=True)
     waiting.click()
+    panel = page.get_by_role("region", name="Waiting on me", exact=True)
     reply_name = re.compile("Recovery 0.*Waiting for your reply")
     reply_row = panel.get_by_role("listitem").filter(has=page.get_by_role("link", name=reply_name))
     reply = reply_row.get_by_role("link", name=reply_name)

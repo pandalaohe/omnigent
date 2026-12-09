@@ -18,9 +18,11 @@ import type { useBoardSidePanel } from "./SidePanel";
 import { DEFAULT_PAGE_UNITS } from "./boardPaging";
 
 export const BOARD_PREFERENCES_KEY = TASK_BOARD_STORAGE_KEY;
-export const boardViews = ["sessions", "routes", "log", "history", "today"] as const;
+export const boardViews = ["overview", "sessions", "routes", "history"] as const;
+export const legacyBoardViews = ["log", "today"] as const;
 export const routeModes = ["group", "project", "host", "time"] as const;
 export type BoardView = (typeof boardViews)[number];
+export type AnyBoardView = BoardView | (typeof legacyBoardViews)[number];
 export interface SavedBoardView extends SavedBoardFilter {
   mode: RouteMode;
   foldShelved?: boolean;
@@ -32,9 +34,9 @@ export type BoardViewControls = ReturnType<typeof useBoardFilters> & {
   updatePreferences: (change: BoardPreferenceChange) => boolean;
 };
 export interface BoardPreferences {
-  view: BoardView | "settings";
+  view: AnyBoardView | "settings";
   mode: RouteMode;
-  defaultView: BoardView;
+  defaultView: AnyBoardView;
   defaultMode: RouteMode;
   theme: "system" | "light" | "dark";
   palette: ThemePalette;
@@ -63,13 +65,13 @@ export type BoardPreferenceChange = Partial<Omit<BoardPreferences, "hostAliases"
   hostAliases?: Record<string, string | null>;
 };
 export const boardDefaults: BoardPreferences = {
-  view: "sessions",
+  view: "overview",
   mode: "group",
   focus: [],
   aliases: {},
   hiddenSources: [],
   pinnedQuota: [],
-  defaultView: "sessions",
+  defaultView: "overview",
   defaultMode: "group",
   theme: "system",
   palette: "omni",
@@ -160,10 +162,15 @@ function readPreferences(): { preferences: BoardPreferences; storage: StorageSta
     )
       return { preferences: boardDefaults, storage: "invalid" };
     const value = { ...record(legacyValue), ...saved };
-    const defaultView = boardViews.includes(value.defaultView) ? value.defaultView : "sessions";
+    const allSupportedViews: readonly string[] = [...boardViews, ...legacyBoardViews];
+    const defaultView: AnyBoardView =
+      typeof value.defaultView === "string" && allSupportedViews.includes(value.defaultView)
+        ? (value.defaultView as AnyBoardView)
+        : "overview";
     const defaultMode = modeOf(value.defaultMode);
     const valid =
-      (value.defaultView == null || boardViews.includes(value.defaultView)) &&
+      (value.defaultView == null ||
+        (typeof value.defaultView === "string" && allSupportedViews.includes(value.defaultView))) &&
       (value.defaultMode == null ||
         value.defaultMode === "order" ||
         routeModes.includes(value.defaultMode)) &&

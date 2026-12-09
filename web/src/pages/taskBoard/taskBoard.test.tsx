@@ -56,6 +56,52 @@ function holdListResponse() {
   });
   return { promise, resolve };
 }
+function emptyOverviewPayload() {
+  const now = Date.now();
+  const pastFrom = new Date(now - 24 * 3600_000).toISOString();
+  const futureTo = new Date(now + 12 * 3600_000).toISOString();
+  const makeBuckets = (n: number, h: number) =>
+    Array.from({ length: n }, (_, index) => ({
+      index,
+      from: new Date(now - 24 * 3600_000 + index * h * 3600_000).toISOString(),
+      to: new Date(now - 24 * 3600_000 + (index + 1) * h * 3600_000).toISOString(),
+      count: 0,
+      items: [],
+    }));
+  return {
+    asOf: new Date(now).toISOString(),
+    project: null,
+    tiles: {
+      done24: 0,
+      done24Projects: 0,
+      now: 0,
+      otherOpen: 0,
+      shelved: 0,
+      stalled: 0,
+      waitingTasks: 0,
+      runningTasks: 0,
+    },
+    waiting: { decide: [], stalled: [] },
+    now: { total: 0, items: [] },
+    timeline: {
+      pastFrom,
+      now: new Date(now).toISOString(),
+      futureTo,
+      done24Total: 0,
+      started24Total: 0,
+      done6h: makeBuckets(4, 6),
+      done2h: makeBuckets(12, 2),
+      started6h: makeBuckets(4, 6),
+      started3h: makeBuckets(8, 3),
+      earlier: { count: 0, items: [] },
+      future12h: { count: 0, items: [] },
+      later: { count: 0, items: [] },
+      unplannedTodo: { count: 0, items: [] },
+      sourcesWithoutPlanned: [],
+    },
+    projects: [],
+  };
+}
 function report(
   tasks: BoardTask[],
   sources: TaskSource[] = [
@@ -64,6 +110,7 @@ function report(
 ) {
   mocks.tasks.mockImplementation(async (path: string) => {
     const url = new URL(path, "https://example.com");
+    if (url.pathname.endsWith("/overview")) return Response.json(emptyOverviewPayload());
     if (url.pathname.endsWith("/sources")) return Response.json({ sources });
     if (url.pathname.endsWith("/item"))
       return Response.json(tasks.find((task) => task.uid === url.searchParams.get("uid")));
@@ -418,10 +465,9 @@ it("checks a quiet running session before reporting an exception and exempts a l
   const panel = screen.getByRole("region", { name: "Exceptions" });
   expect(within(panel).getByRole("link", { name: /Quiet session/ })).toBeTruthy();
   expect(within(panel).queryByRole("link", { name: /Tool session/ })).toBeNull();
-  expect(screen.getByRole("button", { name: "1 Running" })).toBeTruthy();
 });
 it("prioritizes quota attention, exposes every account and saves pins locally", async () => {
-  enableBoard();
+  enableBoard("overview");
   const overview = usageBoardData(),
     base = overview.accounts[0];
   mocks.quota = {
@@ -736,7 +782,10 @@ it("drops answered IDs, shows uncounted placeholders and retries mismatched revi
 });
 it("counts reply-needed sessions alongside cards and shows review tiers without counting them", async () => {
   enableBoard();
-  localStorage.setItem(BOARD_PREFERENCES_KEY, JSON.stringify({ replyTier: true }));
+  localStorage.setItem(
+    BOARD_PREFERENCES_KEY,
+    JSON.stringify({ defaultView: "sessions", replyTier: true }),
+  );
   mocks.sessions = [
     { id: "reply", title: "Request a decision", status: "idle", reply_state: "needs_reply" },
     { id: "done", title: "Delivered work", status: "idle", reply_state: "done_for_review" },
@@ -824,7 +873,10 @@ it("updates both reply tiers when the preference goes off, on and off in one mou
   const waiting = within(screen.getByRole("region", { name: "Waiting on me" }));
   const setReplyTier = (replyTier: boolean) =>
     act(() => {
-      localStorage.setItem(BOARD_PREFERENCES_KEY, JSON.stringify({ replyTier }));
+      localStorage.setItem(
+        BOARD_PREFERENCES_KEY,
+        JSON.stringify({ defaultView: "sessions", replyTier }),
+      );
       window.dispatchEvent(new Event(TASK_BOARD_PREFERENCES_EVENT));
     });
 
@@ -844,7 +896,10 @@ it("updates both reply tiers when the preference goes off, on and off in one mou
 
 it("holds both views on the running frame after an equal-timestamp list read and detail hydrate", async () => {
   enableBoard();
-  localStorage.setItem(BOARD_PREFERENCES_KEY, JSON.stringify({ replyTier: true }));
+  localStorage.setItem(
+    BOARD_PREFERENCES_KEY,
+    JSON.stringify({ defaultView: "sessions", replyTier: true }),
+  );
   const updated_at = Math.floor(Date.now() / 1000);
   const idle: BoardSession = {
     id: "reply",
@@ -905,7 +960,6 @@ it("holds both views on the running frame after an equal-timestamp list read and
     await screen.findByRole("button", { name: "Session details: Newly listed session" }),
   ).toBeVisible();
   expect(screen.getByRole("button", { name: "0 Waiting on me" })).toBeVisible();
-  expect(screen.getByRole("button", { name: "1 Running" })).toBeVisible();
   expect(treeRow).toHaveClass("state-running");
   expect(treeRow).not.toHaveAccessibleDescription("Waiting for your reply");
 
@@ -925,7 +979,10 @@ it("holds both views on the running frame after an equal-timestamp list read and
 
 it("keeps a newer list row when a delayed frame carries an older reply tier", async () => {
   enableBoard();
-  localStorage.setItem(BOARD_PREFERENCES_KEY, JSON.stringify({ replyTier: true }));
+  localStorage.setItem(
+    BOARD_PREFERENCES_KEY,
+    JSON.stringify({ defaultView: "sessions", replyTier: true }),
+  );
   const row: BoardSession = {
     id: "reply",
     title: "Request a decision",
@@ -963,7 +1020,10 @@ it("keeps a newer list row when a delayed frame carries an older reply tier", as
 
 it("suppresses a removed session tier until the active list reconciles and ignores unlisted frame IDs", async () => {
   enableBoard();
-  localStorage.setItem(BOARD_PREFERENCES_KEY, JSON.stringify({ replyTier: true }));
+  localStorage.setItem(
+    BOARD_PREFERENCES_KEY,
+    JSON.stringify({ defaultView: "sessions", replyTier: true }),
+  );
   const updated_at = Math.floor(Date.now() / 1000);
   const reply: BoardSession = {
     id: "reply",
@@ -1016,7 +1076,10 @@ it.each([null, undefined])(
   "uses native parentage with parent %s for the tree and band",
   async (parent_session_id) => {
     enableBoard();
-    localStorage.setItem(BOARD_PREFERENCES_KEY, JSON.stringify({ replyTier: true }));
+    localStorage.setItem(
+      BOARD_PREFERENCES_KEY,
+      JSON.stringify({ defaultView: "sessions", replyTier: true }),
+    );
     mocks.sessions = [
       { id: "parent", title: "Former parent", status: "idle" },
       {
@@ -1064,7 +1127,10 @@ it.each([null, undefined])(
 
 it("offers new continuation unless a linked reply session is confirmed live", async () => {
   enableBoard();
-  localStorage.setItem(BOARD_PREFERENCES_KEY, JSON.stringify({ replyTier: true }));
+  localStorage.setItem(
+    BOARD_PREFERENCES_KEY,
+    JSON.stringify({ defaultView: "sessions", replyTier: true }),
+  );
   const reply: BoardSession = {
     id: "reply",
     title: "Reply request",
@@ -1134,7 +1200,7 @@ it("keeps native sessions usable with no source and retries a failed source read
   report([]);
   fireEvent.click(within(error).getByRole("button", { name: "Try again" }));
   await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
-  fireEvent.click(screen.getByRole("radio", { name: "Routes" }));
+  fireEvent.click(screen.getByRole("radio", { name: "Tasks" }));
   expect(await screen.findByRole("heading", { name: "No tasks yet" })).toBeTruthy();
   expect(screen.getByRole("link", { name: "Manage task sources in Settings" })).toBeTruthy();
 });
@@ -1237,4 +1303,43 @@ it("steps through the visible session rows with j and k", async () => {
   expect(within(panel).getByRole("region", { name: "Session details: Second" })).toBeTruthy();
   fireEvent.keyDown(window, { key: "k" });
   expect(within(panel).getByRole("region", { name: "Session details: First" })).toBeTruthy();
+});
+
+it("defaults to Overview with one task request and opens/closes Timeline #tab=tl", async () => {
+  localStorage.setItem(SESSION_NAVIGATION_STORAGE_KEY, JSON.stringify({ showTaskBoard: true }));
+  renderBoard();
+  const overview = await screen.findByRole("region", { name: "Overview" });
+  expect(overview).toBeVisible();
+  const taskCalls = mocks.tasks.mock.calls.map(([path]) => String(path));
+  expect(taskCalls).toEqual(["/v1/me/tasks/overview"]);
+
+  fireEvent.click(within(overview).getByRole("button", { name: "Expand" }));
+  const tlPage = await screen.findByRole("region", { name: "Timeline · All projects" });
+  expect(tlPage).toBeVisible();
+
+  // Close button uses React Router back navigation and returns cleanly to Overview.
+  fireEvent.click(within(tlPage).getByRole("button", { name: "Close timeline and return" }));
+  expect(await screen.findByRole("region", { name: "Overview" })).toBeVisible();
+});
+
+it("keeps Timeline close button visible on direct-link failure and avoids infinite detail spinner", async () => {
+  localStorage.setItem(SESSION_NAVIGATION_STORAGE_KEY, JSON.stringify({ showTaskBoard: true }));
+  mocks.tasks.mockImplementation((path: string) => {
+    if (path.startsWith("/v1/me/tasks/overview")) return Promise.reject(new Error("boom"));
+    if (path.startsWith("/v1/me/tasks/item")) return Promise.reject(new Error("missing"));
+    return Promise.resolve({ entries: [], updated: "2026-12-09T12:00:00Z" });
+  });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  clients.push(client);
+  render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={["/task-board?detail=%5B%22src%22%2C%22t1%22%5D#tab=tl"]}>
+        <TaskBoardRoute />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  const tlPage = await screen.findByRole("region", { name: "Timeline · All projects" });
+  expect(within(tlPage).getByRole("button", { name: "Close timeline and return" })).toBeVisible();
+  const panel = screen.getByRole("complementary", { name: "Selected item details" });
+  expect(await within(panel).findByRole("alert")).toBeVisible();
 });

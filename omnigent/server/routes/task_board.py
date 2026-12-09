@@ -26,6 +26,7 @@ from omnigent.server.task_board.models import (
     utc_text,
     utc_timestamp,
 )
+from omnigent.server.task_board.overview import read_task_board_overview
 from omnigent.stores.task_board_store import (
     HistoryQuery,
     ItemQuery,
@@ -356,6 +357,25 @@ def create_task_board_router(
             project=project,
             after=_query_time(from_, "from"),
             before=_query_time(to, "to"),
+        )
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @router.get("/overview")
+    async def read_overview(
+        request: Request,
+        project: str | None = Query(default=None, max_length=72),
+        now_limit: int = Query(default=50, ge=1, le=200),
+    ) -> JSONResponse:
+        project_owner = require_user(request, auth_provider)
+        owner = project_owner or RESERVED_USER_LOCAL
+        payload = await asyncio.to_thread(
+            read_task_board_overview,
+            store,
+            owner,
+            project=project,
+            project_owner=project_owner,
+            include_unowned_projects=(owner == RESERVED_USER_LOCAL),
+            now_limit=now_limit,
         )
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 

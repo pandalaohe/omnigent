@@ -95,6 +95,7 @@ import {
   routeLabelLines,
   placeMapLabels,
   boardRouteState,
+  isTaskScheduled,
   doneVisible,
   matchesRouteFilters,
   routeEntries,
@@ -653,6 +654,7 @@ function RouteLanes(props: TaskBoardRoutesProps) {
     pins,
     filters.sort,
     starByRef,
+    now,
   );
   const visibleLanes = new Map(
     lanes.map((lane) => {
@@ -713,7 +715,8 @@ function RouteLanes(props: TaskBoardRoutesProps) {
     const id = taskIdentity(task);
     const title = taskTitle(task);
     const isPinned = rank.has(id);
-    const state = boardRouteState(task);
+    const state = boardRouteState(task, now);
+    const scheduled = isTaskScheduled(task, now);
     const source = task["omnigent.ai:source"];
     const sourceName =
       props.aliases[source] ||
@@ -748,6 +751,11 @@ function RouteLanes(props: TaskBoardRoutesProps) {
           <span className="rt-route-task-name" title={title}>
             {title}
           </span>
+          {scheduled && (
+            <span className="tb-chip tb-chip-scheduled" title={t("legend.task.scheduled")}>
+              {t("legend.task.scheduled")}
+            </span>
+          )}
           {mode === "time" && at !== undefined && (
             <time dateTime={new Date(at).toISOString()}>
               {formatDate(at, { hour: "numeric", minute: "2-digit" })}
