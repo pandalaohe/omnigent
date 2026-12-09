@@ -1205,6 +1205,7 @@ async def test_auto_create_codex_terminal_recovers_without_restarting_healthy_se
 ) -> None:
     """A lost TUI preserves a healthy backend; stale backends get one replacement."""
     import omnigent.harnesses.codex_native.app_server as codex_app_mod
+    from omnigent.runner.native import orchestration
 
     session_id = "a3f4361a350851cfb9eb3db2bf2b0380"
     thread_id = "019e96aa-0be2-7343-8d3b-6f914d60936b"
@@ -1265,6 +1266,17 @@ async def test_auto_create_codex_terminal_recovers_without_restarting_healthy_se
                 json={"external_session_id": thread_id},
                 request=httpx.Request("GET", url),
             )
+
+        async def patch(self, url: str, **kwargs: Any) -> httpx.Response:
+            """
+            Accept session label updates emitted by bridge collision recovery.
+
+            :param url: Request path, e.g. ``"/v1/sessions/conv_..."``.
+            :param kwargs: Request keyword arguments (ignored).
+            :returns: HTTP 200 acknowledgement.
+            """
+            del kwargs
+            return httpx.Response(200, json={}, request=httpx.Request("PATCH", url))
 
     class _FakeCodexAppServer:
         """Minimal app-server object used by ``codex_terminal_env``."""
@@ -1481,14 +1493,15 @@ async def test_auto_create_codex_terminal_recovers_without_restarting_healthy_se
             assert runner_app_mod._AUTO_CODEX_APP_SERVERS[recovered_session_id] is app_servers[1]
             assert runs[1].cancelled is False
         recovered_thread_id = rotated_thread_id if rotated else thread_id
+        expected_servers = [original_server, original_server if reused else app_servers[1]]
         assert len(launched_specs) == 2
-        for spec, launched_thread_id in zip(
-            launched_specs, [thread_id, recovered_thread_id], strict=True
+        for spec, launched_thread_id, expected_server in zip(
+            launched_specs, [thread_id, recovered_thread_id], expected_servers, strict=True
         ):
             assert spec.keep_alive_after_exit is True
             assert launched_thread_id in spec.args
             assert "check_for_update_on_startup=false" in spec.args
-            assert spec.env["CODEX_HOME"] == str(original_server.codex_home)
+            assert spec.env["CODEX_HOME"] == str(expected_server.codex_home)
         live_runs = [run for run in runs if not run.cancelled]
         # Exactly one live forwarder mirrors the thread for the session.
         assert len(live_runs) == 1
@@ -1502,6 +1515,7 @@ async def test_auto_create_codex_terminal_recovers_without_restarting_healthy_se
         for registered_session_id in (session_id, rotated_session_id):
             runner_app_mod._AUTO_FORWARDER_TASKS.pop(registered_session_id, None)
             runner_app_mod._AUTO_CODEX_APP_SERVERS.pop(registered_session_id, None)
+            orchestration._AUTO_CODEX_BRIDGE_DIRS.pop(registered_session_id, None)
         await _drain_forwarder_runs(runs)
 
 

@@ -8,6 +8,7 @@ import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 from websockets.asyncio.client import ClientConnection
 from websockets.asyncio.server import ServerConnection, serve
@@ -364,11 +365,25 @@ async def test_context_v2_missing_parent_does_not_discard_explicit_side_question
         )
         client._pending_requests[message["id"]].set_result({"result": result})
 
+    def handle_ap(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, json={"data": [{"id": "item_parent"}]})
+        return httpx.Response(202, json={"child_session_id": "conv_side"})
+
     websocket.send.side_effect = send
-    assert (
-        await open_side_chat_on_client(client, parent_thread_id="unobserved", question="why?")
-        == "side"
-    )
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle_ap), base_url="http://ap.test"
+    ) as ap_client:
+        assert (
+            await open_side_chat_on_client(
+                client,
+                ap_client=ap_client,
+                parent_session_id="conversation",
+                parent_thread_id="unobserved",
+                question="why?",
+            )
+            == "side"
+        )
     assert methods == ["thread/fork", "turn/start"]
     source = backend.context_source_v2("conversation")
     (record,) = source.contexts
