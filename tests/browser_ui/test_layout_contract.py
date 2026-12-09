@@ -906,6 +906,14 @@ def test_task_board_sessions_and_hosts_layout(
     for row in sessions_data:
         browser_contract.json(f"/v1/sessions/{row['id']}", row)
 
+    # The board opens on Overview by default; this check is about the Sessions page.
+    preferences = {
+        "user_id": "local",
+        "is_admin": True,
+        "preferences": {"version": 1, "settings": {"task_board": {"defaultView": "sessions"}}},
+    }
+    browser_contract.json("/v1/me", preferences)
+    browser_contract.json("/v1/me/preferences", preferences)
     page.set_viewport_size({"width": width, "height": height})
     page.goto(appearance_url + "/frame/task-board")
     region = page.get_by_role("region", name="Sessions", exact=True)
@@ -940,18 +948,7 @@ def test_task_board_sessions_and_hosts_layout(
     )
     side.get_by_role("button", name="Close details panel", exact=True).click()
 
-    # Open Hosts panel and verify Windows CPU-basis card + automatic hold note (no Unknown)
-    hosts_band = page.get_by_role("region", name="Hosts", exact=True)
-    expect(hosts_band).not_to_contain_text("Unknown")
-    hosts_band.locator(".tb-hostbox").click()
-    hosts_panel = page.locator(".tb-attention").filter(has=page.locator(".tb-host-rail"))
-    expect(hosts_panel.get_by_text("56%")).to_be_visible()
-    expect(hosts_panel.get_by_text("Spare")).to_be_visible()
-    expect(hosts_panel.get_by_text("New sessions paused")).to_be_visible()
-    expect(hosts_panel).not_to_contain_text("Unknown")
-    assert_layout(hosts_panel, f"tkb-s10-hosts-{width}", Path(output_path))
-    assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
-    page.screenshot(path=str(Path(output_path) / f"tkb-s10-hosts-{width}.png"), full_page=True)
+    # Hosts live in the Overview rail (its own layout check); the board header has no Hosts band.
 
 
 def _rail_usage_account(
