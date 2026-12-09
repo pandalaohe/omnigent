@@ -334,9 +334,16 @@ Task display badges, rows and HTTP links appear in **Source details** when popul
 with `file` uses its `value` as the copyable path and `label` as the file type label. Set
 `file.name` to supply a display name, or omit it to show the basename. Set
 `file.archived: true` to place the file under **Older versions**, with an optional
-`file.versionLabel`. An optional `file.host` names the host holding the file (up to 128 characters).
+`file.versionLabel`. An optional `file.host` names the host holding the file (up to 128 characters). An optional
+`file.modified` (UTC date-time) is the file's last change; without it the task's own
+update time stands in.
 Legacy rows with IDs starting with `path-`, `path_`, `path.`, or exactly
 `path` still display as files. Other rows may opt into fixed-width text with `monospace: true`.
+
+A task may also send its full file list as `omnigent.ai:files`: up to 200 entries
+`{path, name, modified, size, host}` (`path` required; `modified` a UTC date-time, `size` bytes).
+When present it replaces the display's file rows in the documents index; send it only when the
+task's file set or a file's time or size changes.
 
 A quote with `showInSummary: false` stays in task details and is skipped in the Today and
 Sessions quote summaries. All eligible quotes appear in summaries by default.

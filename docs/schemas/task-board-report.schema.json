@@ -856,6 +856,9 @@
           "minLength": 1,
           "type": "string",
           "pattern": "^(?![\\s\\S]*[\\x00-\\x1f\\x7f-\\x9f])(?=[\\s\\S]*\\S)[\\s\\S]+$"
+        },
+        "modified": {
+          "$ref": "#/$defs/UTCDateTime"
         }
       },
       "type": "object"
