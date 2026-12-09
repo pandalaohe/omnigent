@@ -219,6 +219,28 @@ def test_task_board_status_and_detail_layout(
         },
     )
     browser_contract.json("/v1/me/tasks/counts", {"hours": [], "projects": []})
+    browser_contract.json(
+        "/v1/me/tasks/project-usage",
+        {
+            "projects": [
+                {
+                    "project_id": f"src:{long_project}",
+                    "cost_usd": 42.5,
+                    "input_tokens": 120000,
+                    "cached_tokens": 30000,
+                    "cache_write_tokens": 5000,
+                    "output_tokens": 25000,
+                    "total_tokens": 180000,
+                    "first_day": "2026-09-12",
+                    "last_day": "2026-11-06",
+                    "models": {
+                        "claude-sonnet": {"cost_usd": 30.0, "total_tokens": 120000},
+                        "codex": {"cost_usd": 12.5, "total_tokens": 60000},
+                    },
+                }
+            ]
+        },
+    )
     browser_contract.json("/v1/me/tasks/search/options", {"hosts": ["alpha"], "agents": ["codex"]})
     browser_contract.json(
         "/v1/me/tasks/search",
@@ -241,6 +263,7 @@ def test_task_board_status_and_detail_layout(
     history = page.get_by_role("region", name="History", exact=True)
     expect(history.locator(".hq-summary-table")).to_be_visible()
     assert_layout(history, f"task-board-history-summary-{width}", Path(output_path))
+    history.screenshot(path=str(Path(output_path) / f"task-board-history-summary-{width}.png"))
     history.get_by_role("radio", name="Query", exact=True).click()
     history.get_by_role("button", name="Done in the last 24 hours", exact=True).click()
     expect(history.locator(".hq-result-table tbody tr")).to_have_count(1)

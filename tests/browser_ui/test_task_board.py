@@ -251,6 +251,7 @@ def test_task_board_display_switch_and_source_list(
             ]
         },
     )
+    browser_contract.json("/v1/me/tasks/project-usage", {"projects": []})
     browser_contract.json(
         "/v1/me/tasks/counts",
         {
@@ -982,6 +983,7 @@ def test_task_board_history_summary_and_query_fit(
             ]
         },
     )
+    browser_contract.json("/v1/me/tasks/project-usage", {"projects": []})
     browser_contract.json(
         "/v1/me/tasks/counts",
         {
