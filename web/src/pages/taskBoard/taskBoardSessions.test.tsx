@@ -249,7 +249,6 @@ it("keeps source-only tools and durations at the retained snapshot clock while n
       display: { version: 1, asOf: snapshot, timeZone: "UTC" },
       tasks: [supplied],
       history: [],
-      counts: [],
     },
   };
   const native = {
@@ -639,7 +638,7 @@ it("routes recent facts to the right task and the Log/Today tabs", () => {
   fireEvent.click(screen.getByRole("button", { name: "Close details panel" }));
   fireEvent.click(screen.getByRole("button", { name: /Keep the recovery path available/ }));
   expect(screen.getByRole("region", { name: "Details: Linked task" })).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: "See all log" }));
+  fireEvent.click(screen.getByRole("button", { name: "See history" }));
   fireEvent.click(screen.getByRole("button", { name: "See today" }));
-  expect(view.mock.calls).toEqual([["log"], ["today"]]);
+  expect(view.mock.calls).toEqual([["history"], ["today"]]);
 });

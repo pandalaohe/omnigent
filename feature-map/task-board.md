@@ -24,7 +24,8 @@ link is shown as text. Waiting on me combines source tasks and native prompts.
   `GET /v1/me/tasks/sources`. These routes use the server's normal login or a
   configured `tasks` API key in accounts mode.
 - Readers open a task through `GET /v1/me/tasks/item`, browse events through
-  `/history`, and get daily closing totals through `/closed-counts`, all under
+  `/history`, query past tasks through `/search` and count them through
+  `/counts` and `/summary`, all under
   `/v1/me/tasks`. A logged-in owner can delete a source with
   `DELETE /v1/me/tasks/sources/{source_id}`; a feeder key cannot delete it.
 
@@ -67,7 +68,7 @@ For the report and read API, use an isolated instance and a disposable source:
    the next change read reconciles the changed tasks and gone markers.
 4. Append a history entry while resending an older Task body. Confirm the reply
    holds the body and adds the history, then find that entry in the item and in
-   `/history`. Read `/closed-counts` with a fixed UTC offset to check day edges.
+   `/history`. Query `/search` with a `from`/`to` range to check window edges.
 5. Delete the disposable source using login authentication. Confirm it, its
    items and its history disappear. Recreate it and confirm its `created` value
    changes; readers use that value to discard the source's previous cache.

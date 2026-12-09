@@ -3176,6 +3176,10 @@ class SqlTaskBoardItem(OmnigentBase):
     )
     changed_at: Mapped[float] = mapped_column(Double, nullable=False)
     gone_at: Mapped[float | None] = mapped_column(Double)
+    # Lowercased key, title, and next step; history search matches substrings here.
+    search_text: Mapped[str] = mapped_column(
+        String(1024), nullable=False, default="", server_default=""
+    )
     __table_args__ = (
         Index("ix_task_board_items_changed", "workspace_id", "owner_id", "changed_at"),
         Index("ix_task_board_items_closed", "workspace_id", "owner_id", "closed_at"),
@@ -3199,6 +3203,24 @@ class SqlTaskBoardItem(OmnigentBase):
             "source_id",
         ),
         Index(
+            "ix_task_board_items_project_changed",
+            "workspace_id",
+            "owner_id",
+            "project_key",
+            "changed_at",
+            "uid",
+            "source_id",
+        ),
+        Index(
+            "ix_task_board_items_group_closed",
+            "workspace_id",
+            "owner_id",
+            "group_id",
+            "closed_key",
+            "uid",
+            "source_id",
+        ),
+        Index(
             "ix_task_board_items_source_group_closed",
             "workspace_id",
             "owner_id",
@@ -3216,7 +3238,68 @@ class SqlTaskBoardItem(OmnigentBase):
             "source_id",
         ),
         Index("ix_task_board_items_planned_key", "workspace_id", "owner_id", "planned_key"),
-        Index("ix_task_board_items_key_text", "workspace_id", "owner_id", "key_text"),
+        Index(
+            "ix_task_board_items_key_text",
+            "workspace_id",
+            "owner_id",
+            "key_text",
+            "uid",
+            "source_id",
+        ),
+        Index(
+            "ix_task_board_items_project_key_text",
+            "workspace_id",
+            "owner_id",
+            "project_key",
+            "key_text",
+            "uid",
+            "source_id",
+        ),
+        # Alembic owns the PostgreSQL index (its migration enables pg_trgm);
+        # CRDB bootstrap creates this trigram inverted index from model metadata.
+        Index(
+            "ix_task_board_items_search_trgm",
+            "search_text",
+            postgresql_using="gin",
+            postgresql_ops={"search_text": "gin_trgm_ops"},
+        ).ddl_if(dialect="cockroachdb"),
+    )
+
+
+class SqlTaskBoardWorkLabel(OmnigentBase):
+    """Distinct workedBy hosts and agents per owner, offered as history filters."""
+
+    __tablename__ = "task_board_work_labels"
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
+    )
+    owner_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(8), primary_key=True)
+    value: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+
+
+class SqlTaskBoardItemWorkLabel(OmnigentBase):
+    """Exact indexed host/agent membership per task board item."""
+
+    __tablename__ = "task_board_item_work_labels"
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
+    )
+    owner_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(8), primary_key=True)
+    value: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    source_id: Mapped[str] = mapped_column(_task_board_key(64), primary_key=True)
+    uid: Mapped[str] = mapped_column(_task_board_key(255), primary_key=True)
+    __table_args__ = (
+        Index(
+            "ix_task_board_item_work_labels_item",
+            "workspace_id",
+            "owner_id",
+            "source_id",
+            "uid",
+            "kind",
+            "value",
+        ),
     )
 
 
@@ -3254,6 +3337,39 @@ class SqlTaskBoardScopeCount(OmnigentBase):
     project_key: Mapped[str] = mapped_column(_task_board_key(72), primary_key=True)
     group_id: Mapped[str] = mapped_column(_task_board_key(64), primary_key=True)
     open_n: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+
+
+class SqlTaskBoardSessionTask(OmnigentBase):
+    """Reverse index mapping a session to the task board items it worked on."""
+
+    __tablename__ = "task_board_session_tasks"
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
+    )
+    owner_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    session_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    source_id: Mapped[str] = mapped_column(_task_board_key(64), primary_key=True)
+    uid: Mapped[str] = mapped_column(_task_board_key(255), primary_key=True)
+    first_at: Mapped[float] = mapped_column(Double, nullable=False)
+    last_at: Mapped[float] = mapped_column(Double, nullable=False)
+    __table_args__ = (
+        Index(
+            "ix_task_board_session_tasks_session_last",
+            "workspace_id",
+            "owner_id",
+            "session_id",
+            "last_at",
+            "source_id",
+            "uid",
+        ),
+        Index(
+            "ix_task_board_session_tasks_item",
+            "workspace_id",
+            "owner_id",
+            "source_id",
+            "uid",
+        ),
+    )
 
 
 class SqlTaskBoardHistory(OmnigentBase):

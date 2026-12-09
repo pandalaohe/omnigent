@@ -126,7 +126,6 @@ def _board(page: Page, browser_contract: BrowserContract) -> list[list[dict[str,
     browser_contract.json("/v1/me/usage", {"accounts": []})
     browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
     browser_contract.json("/v1/me/tasks/history", {"entries": []})
-    browser_contract.json("/v1/me/tasks/closed-counts", {"days": []})
     browser_contract.json(
         "/v1/me/tasks/sources",
         {

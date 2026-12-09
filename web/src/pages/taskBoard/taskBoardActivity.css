@@ -378,8 +378,10 @@
     border: 1px solid var(--line);
     touch-action: pan-y;
     user-select: none;
-    cursor: crosshair;
     overflow: hidden;
+  }
+  .h-river--brush {
+    cursor: crosshair;
   }
   .h-river svg {
     display: block;

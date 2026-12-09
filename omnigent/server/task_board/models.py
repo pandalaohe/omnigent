@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -12,6 +13,7 @@ from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+import rfc8785
 from pydantic import (
     AfterValidator,
     BaseModel,
@@ -22,10 +24,147 @@ from pydantic import (
     field_validator,
 )
 
+from omnigent.util.uuid import normalize_uuid
+
 SOURCE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 NATIVE_SOURCE = "native"
 OPEN_PROGRESS = frozenset({"needs-action", "in-process"})
 Progress = Literal["needs-action", "in-process", "completed", "failed", "cancelled"]
+MAX_WORKED_BY_SPANS = 200
+WORKED_BY_HEAD_KEEP = 10
+MAX_WORKED_BY_COMPACTED = 9_007_199_254_740_991
+WORKED_BY_DIGEST_KEY = "omnigent.ai:workedByDigest"
+_MIN_UTC_TIMESTAMP = datetime(1, 1, 1, 0, 0, 0, tzinfo=UTC).timestamp()
+_MAX_UTC_TIMESTAMP = math.nextafter(
+    datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=UTC).timestamp(), 0.0
+)
+
+
+def normalize_worked_by_session(raw: str) -> str:
+    """Normalize a workedBy session identifier idempotently for index storage and queries."""
+    if "\x00" in raw:
+        return ""
+    value = raw.strip()
+    while value.startswith("session:"):
+        value = value[8:].strip()
+    if not value:
+        return ""
+    return (normalize_uuid(value) or value)[:128]
+
+
+SEARCH_TEXT_MAX = 1024
+WORK_LABEL_MAX = 128
+
+
+def task_search_text(body: Mapping[str, Any]) -> str:
+    """Lowercased key, title, and next step that the history search matches."""
+    parts = (body.get(name) for name in ("omnigent.ai:key", "title", "omnigent.ai:next"))
+    return "\n".join(part for part in parts if isinstance(part, str) and part).lower()[
+        :SEARCH_TEXT_MAX
+    ]
+
+
+def task_work_labels(body: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    """Distinct hosts and agents named by a task's workedBy spans, sorted."""
+    hosts: set[str] = set()
+    agents: set[str] = set()
+    spans = body.get("omnigent.ai:workedBy")
+    for span in spans if isinstance(spans, list) else []:
+        if not isinstance(span, Mapping):
+            continue
+        for key, found in (("host", hosts), ("agent", agents)):
+            value = span.get(key)
+            if isinstance(value, str) and value.strip():
+                found.add(value[:WORK_LABEL_MAX])
+    return sorted(hosts), sorted(agents)
+
+
+def extract_worked_by_sessions(spans: Any) -> dict[str, tuple[float, float]]:
+    """Aggregate normalized session_id -> (first_at, last_at) across workedBy spans."""
+    if not isinstance(spans, list):
+        return {}
+    result: dict[str, tuple[float, float]] = {}
+    for span in spans:
+        if not isinstance(span, Mapping):
+            continue
+        raw_session = span.get("session")
+        raw_from = span.get("from")
+        if not isinstance(raw_session, str) or not isinstance(raw_from, str):
+            continue
+        sid = normalize_worked_by_session(raw_session)
+        if not sid:
+            continue
+        try:
+            start_ts = utc_timestamp(raw_from)
+        except ValueError:
+            continue
+        end_ts = start_ts
+        raw_to = span.get("to")
+        if isinstance(raw_to, str) and raw_to:
+            try:
+                end_ts = max(start_ts, utc_timestamp(raw_to))
+            except ValueError:
+                end_ts = start_ts
+        existing = result.get(sid)
+        if existing is None:
+            result[sid] = (start_ts, end_ts)
+        else:
+            result[sid] = (min(existing[0], start_ts), max(existing[1], end_ts))
+    return result
+
+
+def _span_chrono_key(span: Mapping[str, Any], index: int) -> tuple[str, str, int]:
+    start = span.get("from")
+    start_key = utc_sort_key(start) if isinstance(start, str) else ""
+    end = span.get("to")
+    end_key = utc_sort_key(end) if isinstance(end, str) else start_key
+    return (start_key, end_key, index)
+
+
+def compact_worked_by(
+    spans: list[dict[str, Any]],
+    *,
+    existing_compacted: int = 0,
+    max_spans: int = MAX_WORKED_BY_SPANS,
+    head_keep: int = WORKED_BY_HEAD_KEEP,
+) -> tuple[list[dict[str, Any]], int]:
+    """Fold excess closed spans in chronological order while never dropping open spans."""
+    total = len(spans)
+    safe_existing = min(max(0, existing_compacted), MAX_WORKED_BY_COMPACTED)
+    if total <= max_spans:
+        return spans, safe_existing
+    chrono = sorted(range(total), key=lambda i: _span_chrono_key(spans[i], i))
+    open_chrono = [i for i in chrono if "to" not in spans[i]]
+    closed_chrono = [i for i in chrono if "to" in spans[i]]
+    closed_budget = max(0, max_spans - len(open_chrono))
+    kept_indices: set[int] = set(open_chrono)
+    if len(closed_chrono) <= closed_budget:
+        kept_indices.update(closed_chrono)
+    elif closed_budget > 0:
+        head_limit = min(head_keep, closed_budget)
+        tail_limit = closed_budget - head_limit
+        kept_indices.update(closed_chrono[:head_limit])
+        if tail_limit > 0:
+            kept_indices.update(closed_chrono[-tail_limit:])
+    compacted = [spans[i] for i in chrono if i in kept_indices]
+    folded = min(safe_existing + (total - len(compacted)), MAX_WORKED_BY_COMPACTED)
+    return compacted, folded
+
+
+def normalize_task_body(task: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip history and compact >MAX_WORKED_BY_SPANS workedBy arrays consistently."""
+    body = {key: value for key, value in task.items() if key != "omnigent.ai:history"}
+    raw_spans = body.get("omnigent.ai:workedBy")
+    if isinstance(raw_spans, list) and len(raw_spans) > MAX_WORKED_BY_SPANS:
+        existing = body.get("omnigent.ai:workedByCompacted")
+        existing_count = existing if type(existing) is int and existing > 0 else 0
+        compacted, folded = compact_worked_by(raw_spans, existing_compacted=existing_count)
+        body["omnigent.ai:workedBy"] = compacted
+        if folded > 0:
+            body["omnigent.ai:workedByCompacted"] = folded
+        if len(compacted) < len(raw_spans):
+            body[WORKED_BY_DIGEST_KEY] = hashlib.sha256(rfc8785.dumps(raw_spans)).hexdigest()
+    return body
 
 
 def utc_timestamp(value: str) -> float:
@@ -35,7 +174,8 @@ def utc_timestamp(value: str) -> float:
 
 
 def utc_text(value: float) -> str:
-    text = datetime.fromtimestamp(value, UTC).isoformat().removesuffix("+00:00")
+    clamped = min(max(value, _MIN_UTC_TIMESTAMP), _MAX_UTC_TIMESTAMP)
+    text = datetime.fromtimestamp(clamped, UTC).isoformat().removesuffix("+00:00")
     return (text.rstrip("0").rstrip(".") if "." in text else text) + "Z"
 
 
@@ -273,8 +413,9 @@ class _Task(_CalendarObject):
     actions: list[_TaskAction] = Field(
         default_factory=list, max_length=8, alias="omnigent.ai:actions"
     )
-    worked_by: list[_WorkSpan] = Field(
-        default_factory=list, max_length=200, alias="omnigent.ai:workedBy"
+    worked_by: list[_WorkSpan] = Field(default_factory=list, alias="omnigent.ai:workedBy")
+    worked_by_compacted: int | None = Field(
+        default=None, ge=0, le=9_007_199_254_740_991, alias="omnigent.ai:workedByCompacted"
     )
     owner: str | None = Field(default=None, max_length=136, alias="omnigent.ai:owner")
     source_fields: dict[str, _SourceField] = Field(
@@ -429,11 +570,23 @@ def parse_report(body: bytes, content_type: str, limits: TaskBoardLimits) -> Rep
             "relatedSessions",
             "relationStates",
             "project",
+            "sessionWork",
+            "workedByDigest",
         ):
             key = "omnigent.ai:" + read_only
             if key in task:
                 raise ReportError(
                     "bad_value", f"{prefix}." + key if prefix else key, "Read-only property"
+                )
+        for span_index, span in enumerate(task.get("omnigent.ai:workedBy", [])):
+            if "\x00" in span["session"]:
+                span_path = (
+                    f"{prefix}.omnigent.ai:workedBy[{span_index}].session"
+                    if prefix
+                    else f"omnigent.ai:workedBy[{span_index}].session"
+                )
+                raise ReportError(
+                    "bad_value", span_path, "Session identifier cannot contain NUL bytes"
                 )
         if task["uid"] in seen:
             raise ReportError("duplicate_uid", prefix + ".uid", "Duplicate task uid")

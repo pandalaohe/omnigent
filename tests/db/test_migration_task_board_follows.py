@@ -17,7 +17,7 @@ from omnigent.db.db_models import SqlTaskBoardFollow
 from omnigent.db.utils import _build_alembic_config, get_or_create_engine
 
 _FOLLOWS_REVISION = "a91f20261209"
-_FOLLOWS_PARENT = "a88c20261209"
+_FOLLOWS_PARENT = "a90c20261209"
 
 
 def _alembic_command(uri: str, engine: sa.Engine, direction: str, revision: str) -> None:
@@ -36,7 +36,7 @@ def _alembic_command(uri: str, engine: sa.Engine, direction: str, revision: str)
 
 
 def test_task_board_follows_is_single_head() -> None:
-    """One Alembic head exists and chains a91f20261209 directly on a88c20261209."""
+    """One Alembic head exists and chains a91f20261209 directly on a90c20261209."""
     script = ScriptDirectory.from_config(_build_alembic_config("sqlite://"))
     heads = script.get_heads()
     assert len(heads) == 1, f"expected a single head, got {heads!r}"
