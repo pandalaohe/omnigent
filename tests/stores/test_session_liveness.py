@@ -17,6 +17,7 @@ from omnigent.server.attention.reminders import ReminderStore
 from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
 from omnigent.server.scheduled.schedule import timer_rule
 from omnigent.session_liveness import RunnerLivenessEdge
+from omnigent.stores.conversation_store import RUNNER_LIVENESS_TTL_S
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
@@ -320,6 +321,35 @@ def test_departed_tunnel_clears_shared_reports_without_its_process_cache(db_uri)
         store.refresh(
             sid, runner_edge=RunnerLivenessEdge(runner, 5, True, connection_at=50), now=NOW
         )
+
+
+def test_replica_crash_expires_runner_work_and_refreshes_ancestors(db_uri):
+    conversations = SqlAlchemyConversationStore(db_uri)
+    store = SessionLivenessStore(conversations)
+    parent = _seed(db_uri)
+    worker = _seed(db_uri, parent=parent, root=parent, runner="worker")
+    timer = _seed(db_uri, parent=parent, root=parent, runner="timer")
+    live = _seed(db_uri, runner="live")
+    for session_id, report in (
+        (worker, RunnerLivenessEdge("worker", 1, True, connection_at=NOW)),
+        (timer, RunnerLivenessEdge("timer", 1, wake_at=NOW + 1000, connection_at=NOW)),
+        (live, RunnerLivenessEdge("live", 1, True, connection_at=NOW)),
+    ):
+        store.refresh(session_id, runner_edge=report, now=NOW)
+    conversations.touch_runner_liveness(["worker", "timer", "live"], int(NOW))
+
+    # A different replica survives. No disconnect callback or reconnect reaches it.
+    survivor = SessionLivenessStore(SqlAlchemyConversationStore(db_uri))
+    expires_at = NOW + RUNNER_LIVENESS_TTL_S
+    assert survivor.expire_runner_reports(now=expires_at) == 0
+    conversations.touch_runner_liveness(["live"], int(expires_at))
+    assert survivor.expire_runner_reports(now=expires_at + 1) == 2
+    assert survivor.expire_runner_reports(now=expires_at + 2) == 0
+
+    states = survivor.get_many(
+        RESERVED_USER_LOCAL, {parent, worker, timer, live}, (), now=expires_at + 121
+    )
+    assert states == {parent: "stopped", worker: "stopped", timer: "stopped", live: "background"}
 
 
 def test_confirmed_host_stop_refreshes_parent_projection(db_uri):

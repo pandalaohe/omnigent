@@ -3394,10 +3394,30 @@ def create_app(
             await attention_dispatcher.start(app_inst)
 
         session_pull_requests.install_refresher(pull_request_refresher)
+
+        async def expire_runner_reports(expire: Callable[[], int]) -> None:
+            while True:
+                await asyncio.sleep(30)
+                try:
+                    await asyncio.to_thread(expire)
+                except Exception:
+                    _logger.exception("Could not expire stale runner work reports")
+
+        runner_work_expiry = (
+            asyncio.create_task(
+                expire_runner_reports(liveness.expire_runner_reports), name="runner-work-expiry"
+            )
+            if liveness is not None
+            else None
+        )
         try:
             with monitor_event_loop(on_delay=server_metrics.record_loop_delay):
                 yield
         finally:
+            if runner_work_expiry is not None:
+                runner_work_expiry.cancel()
+                with suppress(asyncio.CancelledError):
+                    await runner_work_expiry
             configure_relay_auto_rotation(conversation_store, None)
             quota_line_task.cancel()
             with suppress(asyncio.CancelledError):

@@ -19,6 +19,7 @@ _TABLE = "omnigent_conversation_metadata"
 _INDEX = "ix_session_liveness_owner_state_idle"
 _ACTIVITY_INDEX = "ix_session_liveness_owner_state_activity"
 _SEED_INDEX = "ix_session_liveness_seeded"
+_EXPIRY_INDEX = "ix_session_liveness_pending_expiry"
 _WAKE_INDEX = "ix_scheduled_tasks_session_wakes"
 
 
@@ -45,6 +46,12 @@ def upgrade() -> None:
     op.add_column(_TABLE, sa.Column("liveness_pending_reported_at", sa.BigInteger()))
     op.add_column(_TABLE, sa.Column("liveness_pending_busy", sa.Boolean()))
     op.add_column(_TABLE, sa.Column("liveness_pending_wake_at", sa.Double()))
+    op.add_column(
+        _TABLE,
+        sa.Column(
+            "liveness_pending_active", sa.Boolean(), nullable=False, server_default=sa.false()
+        ),
+    )
     op.add_column(
         _TABLE,
         sa.Column("liveness_seeded", sa.Boolean(), nullable=False, server_default=sa.false()),
@@ -78,6 +85,11 @@ def upgrade() -> None:
         ],
     )
     op.create_index(_SEED_INDEX, _TABLE, ["liveness_seeded", "workspace_id", "id"])
+    op.create_index(
+        _EXPIRY_INDEX,
+        _TABLE,
+        ["liveness_pending_active", "runner_last_seen", "workspace_id", "id"],
+    )
     flush_cockroachdb_schema_change()
     connection = op.get_bind()
     if op.get_context().as_sql or not sa.inspect(connection).has_table("conversations"):
@@ -148,10 +160,12 @@ def downgrade() -> None:
     op.drop_index(_INDEX, table_name=_TABLE)
     op.drop_index(_ACTIVITY_INDEX, table_name=_TABLE)
     op.drop_index(_SEED_INDEX, table_name=_TABLE)
+    op.drop_index(_EXPIRY_INDEX, table_name=_TABLE)
     flush_cockroachdb_schema_change()
     for column in (
         "liveness_last_activity",
         "liveness_seeded",
+        "liveness_pending_active",
         "liveness_pending_wake_at",
         "liveness_pending_busy",
         "liveness_pending_reported_at",

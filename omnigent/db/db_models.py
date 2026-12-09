@@ -992,6 +992,9 @@ class SqlConversationMetadata(OmnigentBase):
     liveness_pending_reported_at: Mapped[int | None] = mapped_column(BigInteger)
     liveness_pending_busy: Mapped[bool | None] = mapped_column(Boolean)
     liveness_pending_wake_at: Mapped[float | None] = mapped_column(Double)
+    liveness_pending_active: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, server_default=false()
+    )
     liveness_seeded: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=false())
     # Why a running session's agent is parked on a terminal prompt; NULL = not parked.
     blocked_on: Mapped[str | None] = mapped_column(String(128), nullable=True)
@@ -1063,6 +1066,13 @@ class SqlConversationMetadata(OmnigentBase):
             "id",
         ),
         Index("ix_session_liveness_seeded", "liveness_seeded", "workspace_id", "id"),
+        Index(
+            "ix_session_liveness_pending_expiry",
+            "liveness_pending_active",
+            "runner_last_seen",
+            "workspace_id",
+            "id",
+        ),
     )
 
 

@@ -37,6 +37,7 @@ from omnigent.session_liveness import (
     derive_liveness,
     stored_state,
 )
+from omnigent.stores.conversation_store import RUNNER_LIVENESS_TTL_S
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
 SessionRow = SqlConversationMetadata
@@ -133,10 +134,19 @@ class SessionLivenessStore:
                     if shells is not None:
                         row.liveness_shell_count = shells
                     if runner_edge is not None:
-                        if row.runner_id != runner_edge.runner_id:
-                            if runner_edge.clear:
-                                return False
-                            raise ValueError("The session runner changed")
+                        if runner_edge.stale_before is not None and (
+                            not row.liveness_pending_active
+                            or max(row.runner_last_seen or 0, row.liveness_pending_connection or 0)
+                            >= runner_edge.stale_before
+                        ):
+                            return False
+                        if (
+                            row.runner_id != runner_edge.runner_id
+                            and runner_edge.stale_before is None
+                        ):
+                            if not runner_edge.clear:
+                                raise ValueError("The session runner changed")
+                            return False
                         previous_at = (
                             row.liveness_pending_reported_at
                             if row.liveness_pending_runner == runner_edge.runner_id
@@ -173,6 +183,9 @@ class SessionLivenessStore:
                         )
                         row.liveness_pending_busy = runner_edge.busy
                         row.liveness_pending_wake_at = runner_edge.wake_at
+                        row.liveness_pending_active = (
+                            runner_edge.busy or runner_edge.wake_at is not None
+                        )
                 bound_report = (
                     row.runner_id is not None and row.liveness_pending_runner == row.runner_id
                 )
@@ -312,10 +325,7 @@ class SessionLivenessStore:
                 SessionRow.runner_id == runner_id,
                 SessionRow.liveness_pending_runner == runner_id,
                 connection < connection_at if reconnect else connection <= connection_at,
-                or_(
-                    SessionRow.liveness_pending_busy.is_(True),
-                    SessionRow.liveness_pending_wake_at.is_not(None),
-                ),
+                SessionRow.liveness_pending_active.is_(True),
             )
             if last_id is not None:
                 query = query.where(SessionRow.id > last_id)
@@ -334,6 +344,47 @@ class SessionLivenessStore:
                     ),
                 )
             last_id = rows[-1][0]
+
+    def expire_runner_reports(self, *, now: float | None = None) -> int:
+        """Reconcile one indexed batch after runner heartbeats expire."""
+        as_of = time.time() if now is None else now
+        stale_before = int(as_of) - RUNNER_LIVENESS_TTL_S
+        last_seen = SessionRow.runner_last_seen
+        connection = SessionRow.liveness_pending_connection
+        query = (
+            select(
+                SessionRow.workspace_id,
+                SessionRow.id,
+                SessionRow.liveness_pending_runner,
+                SessionRow.liveness_pending_reported_at,
+                connection,
+            )
+            .where(
+                SessionRow.liveness_pending_active.is_(True),
+                or_(last_seen.is_(None), last_seen < stale_before),
+                connection > 0,
+                connection < stale_before,
+            )
+            .order_by(last_seen, SessionRow.workspace_id, SessionRow.id)
+            .limit(100)
+        )
+        with self._conversations._session("expired_runner_reports") as session:
+            reports = session.execute(query).all()
+        cleared = 0
+        for workspace, session_id, runner_id, reported_at, connection_at in reports:
+            with workspace_scope(workspace):
+                cleared += self.refresh(
+                    session_id,
+                    now=as_of,
+                    runner_edge=RunnerLivenessEdge(
+                        runner_id,
+                        reported_at,
+                        clear=True,
+                        connection_at=connection_at,
+                        stale_before=stale_before,
+                    ),
+                )
+        return cleared
 
     def seed_existing_sessions(self) -> None:
         """Finish initializing upgraded rows, including split session databases."""

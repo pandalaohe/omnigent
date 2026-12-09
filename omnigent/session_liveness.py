@@ -44,6 +44,7 @@ class RunnerLivenessEdge:
     wake_at: float | None = None
     clear: bool = False
     connection_at: float = 0.0
+    stale_before: int | None = None
 
 
 def stored_state(
