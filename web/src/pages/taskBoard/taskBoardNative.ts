@@ -1,11 +1,12 @@
 import type { DisplayTool } from "./taskBoardDisplay";
 import { useBoardCadence } from "./taskBoardPreferences";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQueries, useQuery, useQueryClient, type Query } from "@tanstack/react-query";
 import { resolveWebSocketUrl } from "@/lib/host";
 import { authenticatedFetch } from "@/lib/identity";
 import { parseEvent } from "@/lib/sse";
 import type { SessionUpdatesFrame } from "@/lib/sessionUpdatesSocket";
+import { nullsToUndefined, type SessionListWireItem } from "@/lib/sessionListCache";
 import type { SystemStatusView } from "@/hooks/useSystemStatus";
 import type { UsageOverview } from "@/pages/usageBoard/usageBoardData";
 import type { UsageActivity } from "@/pages/usageBoard/usageActivityData";
@@ -111,15 +112,177 @@ function hasPromptDetails(session: BoardSession, snapshot: PromptSnapshot | unde
   return session.pending_approval_ids?.every((id) => visible.has(id));
 }
 
+const LIVENESS_WIRE_KEYS = new Set(["runner_online", "host_online", "liveness"]);
+
+function valuesEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (a == null && b == null) return true;
+  if (a == null || b == null || typeof a !== "object" || typeof b !== "object") return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return (
+      Array.isArray(a) &&
+      Array.isArray(b) &&
+      a.length === b.length &&
+      a.every((item, index) => valuesEqual(item, b[index]))
+    );
+  }
+  const left = a as Record<string, unknown>;
+  const right = b as Record<string, unknown>;
+  const keys = new Set([...Object.keys(left), ...Object.keys(right)]);
+  for (const key of keys) {
+    if (!valuesEqual(left[key], right[key])) return false;
+  }
+  return true;
+}
+
+function sessionRowChanges(
+  existing: BoardSession,
+  incoming: Partial<BoardSession>,
+): { changed: boolean; detailChanged: boolean } {
+  const existingRecord = existing as unknown as Record<string, unknown>;
+  let changed = false;
+  let detailChanged = false;
+  for (const [key, value] of Object.entries(incoming)) {
+    if (!valuesEqual(existingRecord[key], value)) {
+      changed = true;
+      if (!LIVENESS_WIRE_KEYS.has(key)) {
+        detailChanged = true;
+        break;
+      }
+    }
+  }
+  return { changed, detailChanged };
+}
+
+/** Patch watched session rows in place from a WS snapshot/changed frame without re-listing. */
+function mergeSessionFrameRows(
+  rows: BoardSession[],
+  items: SessionListWireItem[],
+  activeIds: ReadonlySet<string>,
+): {
+  rows: BoardSession[];
+  changedIds: string[];
+  detailChangedIds: string[];
+  patchedById: Map<string, { updatedAt?: number; patch: Partial<BoardSession> }>;
+  unlistedItems: SessionListWireItem[];
+} {
+  const byId = new Map<string, SessionListWireItem>();
+  const unlistedItems: SessionListWireItem[] = [];
+  for (const item of items) {
+    if (!activeIds.has(item.id)) {
+      unlistedItems.push(item);
+      continue;
+    }
+    byId.set(item.id, item);
+  }
+  if (byId.size === 0) {
+    return {
+      rows,
+      changedIds: [],
+      detailChangedIds: [],
+      patchedById: new Map(),
+      unlistedItems,
+    };
+  }
+  const changedIds: string[] = [];
+  const detailChangedIds: string[] = [];
+  const patchedById = new Map<string, { updatedAt?: number; patch: Partial<BoardSession> }>();
+  let nextRows: BoardSession[] | undefined;
+  for (let index = 0; index < rows.length; index++) {
+    const existing = rows[index];
+    const wire = byId.get(existing.id);
+    if (!wire) continue;
+    if (
+      wire.updated_at != null &&
+      existing.updated_at != null &&
+      wire.updated_at < existing.updated_at
+    )
+      continue;
+    const normalized = nullsToUndefined(wire) as Partial<BoardSession>;
+    const { changed, detailChanged } = sessionRowChanges(existing, normalized);
+    if (!changed) continue;
+    nextRows ??= [...rows];
+    nextRows[index] = { ...existing, ...normalized };
+    changedIds.push(existing.id);
+    if (detailChanged) detailChangedIds.push(existing.id);
+    patchedById.set(existing.id, {
+      updatedAt: normalized.updated_at ?? existing.updated_at,
+      patch: normalized,
+    });
+  }
+  return { rows: nextRows ?? rows, changedIds, detailChangedIds, patchedById, unlistedItems };
+}
+
+interface FrameRowPatch {
+  receivedAt: number;
+  updatedAt?: number;
+  patch: Partial<BoardSession>;
+}
+
+function applyNewerFramePatches(
+  rows: BoardSession[],
+  fetchStartedAt: number,
+  patches: Map<string, FrameRowPatch>,
+  oldestOtherInFlight: number | undefined,
+): BoardSession[] {
+  if (patches.size === 0) return rows;
+  const canDrop = (receivedAt: number) =>
+    oldestOtherInFlight === undefined || receivedAt < oldestOtherInFlight;
+  return rows.map((row) => {
+    const entry = patches.get(row.id);
+    if (!entry) return row;
+    if (row.updated_at != null && entry.updatedAt != null && row.updated_at > entry.updatedAt) {
+      if (canDrop(entry.receivedAt)) patches.delete(row.id);
+      return row;
+    }
+    if (
+      entry.receivedAt >= fetchStartedAt &&
+      (row.updated_at == null || entry.updatedAt == null || entry.updatedAt >= row.updated_at)
+    ) {
+      return { ...row, ...entry.patch };
+    }
+    if (canDrop(entry.receivedAt)) patches.delete(row.id);
+    return row;
+  });
+}
+
+function oldestOtherStart(activeStarts: ReadonlySet<number>, self: number): number | undefined {
+  let oldest: number | undefined;
+  for (const started of activeStarts) {
+    if (started === self) continue;
+    if (oldest === undefined || started < oldest) oldest = started;
+  }
+  return oldest;
+}
+
+function sessionDeltaWatermark(rows: BoardSession[] | undefined): number | undefined {
+  let latest: number | undefined;
+  for (const row of rows ?? []) {
+    if (row.archived || row.updated_at == null) continue;
+    if (latest === undefined || row.updated_at > latest) latest = row.updated_at;
+  }
+  return latest === undefined ? undefined : Math.max(0, Math.floor(latest) - 60);
+}
+
 async function readSessions(
   archived: boolean,
   publish?: (rows: BoardSession[]) => void,
+  updatedAfter?: number,
+  updatedBefore?: number,
 ): Promise<BoardSession[]> {
   const rows: BoardSession[] = [];
   const params = new URLSearchParams({ kind: "any", limit: "200" });
   if (archived) {
+    const archiveFloor = Math.floor(Date.now() / 1000) - 72 * 3600;
     params.set("archived_only", "true");
-    params.set("updated_after", String(Math.floor(Date.now() / 1000) - 72 * 3600));
+    params.set(
+      "updated_after",
+      String(updatedAfter !== undefined ? Math.max(archiveFloor, updatedAfter) : archiveFloor),
+    );
+    if (updatedBefore !== undefined) params.set("updated_before", String(updatedBefore));
+  } else {
+    if (updatedAfter !== undefined) params.set("updated_after", String(updatedAfter));
+    if (updatedBefore !== undefined) params.set("updated_before", String(updatedBefore));
   }
   const seen = new Set<string>();
   for (;;) {
@@ -142,19 +305,55 @@ async function readSessions(
 export function useBoardSessions() {
   const cadence = useBoardCadence();
   const client = useQueryClient();
+  const framePatchesRef = useRef(new Map<string, FrameRowPatch>());
+  const pendingRemovedRef = useRef(new Map<string, number>());
+  const reconciledRemovalsRef = useRef(new Map<string, number>());
+  const pendingDiscoveryRef = useRef(new Map<string, { updatedAt?: number; archived: boolean }>());
+  const activeReadStartsRef = useRef(new Set<number>());
   const query = useQuery({
     queryKey: ["taskBoard", "sessions"],
     queryFn: async () => {
       const startedAt = performance.now();
-      const [active, archived] = await Promise.all([
-        readSessions(false, (rows) => {
-          if (!client.getQueryData(["taskBoard", "sessions"]))
-            client.setQueryData(["taskBoard", "sessions"], { rows, startedAt });
-        }),
-        readSessions(true),
-      ]);
-      const rows = [...new Map([...active, ...archived].map((row) => [row.id, row])).values()];
-      return { rows, startedAt };
+      activeReadStartsRef.current.add(startedAt);
+      try {
+        const [active, archived] = await Promise.all([
+          readSessions(false, (rows) => {
+            if (!client.getQueryData(["taskBoard", "sessions"]))
+              client.setQueryData(["taskBoard", "sessions"], { rows, startedAt });
+          }),
+          readSessions(true),
+        ]);
+        const otherOldest = oldestOtherStart(activeReadStartsRef.current, startedAt);
+        const combined = [
+          ...new Map([...active, ...archived].map((row) => [row.id, row])).values(),
+        ].filter((row) => {
+          const removedAt = Math.max(
+            pendingRemovedRef.current.get(row.id) ?? -1,
+            reconciledRemovalsRef.current.get(row.id) ?? -1,
+          );
+          return removedAt <= startedAt;
+        });
+        const rows = applyNewerFramePatches(
+          combined,
+          startedAt,
+          framePatchesRef.current,
+          otherOldest,
+        );
+        for (const [id, removedAt] of pendingRemovedRef.current) {
+          if (removedAt <= startedAt) {
+            pendingRemovedRef.current.delete(id);
+            if (otherOldest !== undefined && otherOldest < removedAt) {
+              reconciledRemovalsRef.current.set(id, removedAt);
+            }
+          }
+        }
+        return { rows, startedAt };
+      } finally {
+        activeReadStartsRef.current.delete(startedAt);
+        if (activeReadStartsRef.current.size === 0) {
+          reconciledRemovalsRef.current.clear();
+        }
+      }
     },
     refetchInterval: cadence,
     refetchOnWindowFocus: true,
@@ -179,6 +378,191 @@ export function useBoardSessions() {
     let socket: WebSocket | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let stopped = false;
+    const pendingRemoved = pendingRemovedRef.current;
+    const pendingDiscovery = pendingDiscoveryRef.current;
+    let deltaRunning = false;
+    let deltaAgain = false;
+
+    const refetchMissingPrompts = () => {
+      const sessions = client.getQueryData<{ rows: BoardSession[] }>(["taskBoard", "sessions"]);
+      const byId = new Map(sessions?.rows.map((session) => [session.id, session]));
+      return client.refetchQueries(
+        {
+          queryKey: ["taskBoard", "prompts"],
+          type: "active",
+          predicate: (promptQuery) => {
+            const sessionId = String(promptQuery.queryKey[2]);
+            const session = byId.get(sessionId);
+            return (
+              !!session &&
+              !session.archived &&
+              !!session.pending_approval_ids?.length &&
+              promptQuery.queryKey[3] === session.pending_elicitation_key &&
+              promptQuery.state.fetchStatus === "idle" &&
+              !hasPromptDetails(session, client.getQueryData<PromptSnapshot>(promptQuery.queryKey))
+            );
+          },
+        },
+        { cancelRefetch: false },
+      );
+    };
+
+    const syncSessionDelta = async () => {
+      if (deltaRunning) {
+        deltaAgain = true;
+        return;
+      }
+      deltaRunning = true;
+      try {
+        do {
+          deltaAgain = false;
+          const cached = client.getQueryData<{ rows: BoardSession[]; startedAt: number }>([
+            "taskBoard",
+            "sessions",
+          ]);
+          const since = sessionDeltaWatermark(cached?.rows);
+          const archiveFloor = Math.floor(Date.now() / 1000) - 72 * 3600;
+          const discoveries = [...pendingDiscovery.entries()];
+          const olderWindows: { id: string; after: number; before: number }[] = [];
+          const archivedWindows: { id: string; after?: number; before?: number }[] = [];
+          let needsRecentDelta = pendingRemoved.size > 0 || discoveries.length === 0;
+          let needsRecentArchived = false;
+          for (const [id, info] of discoveries) {
+            if (info.archived) {
+              if (info.updatedAt != null && info.updatedAt < archiveFloor) continue;
+              if (info.updatedAt != null) {
+                archivedWindows.push({
+                  id,
+                  after: Math.max(archiveFloor, Math.floor(info.updatedAt) - 1),
+                  before: Math.floor(info.updatedAt) + 2,
+                });
+              } else {
+                needsRecentArchived = true;
+              }
+            } else if (info.updatedAt != null && since != null && info.updatedAt < since) {
+              const after = Math.max(0, Math.floor(info.updatedAt) - 1);
+              olderWindows.push({ id, after, before: Math.floor(info.updatedAt) + 2 });
+            } else {
+              needsRecentDelta = true;
+            }
+          }
+          const startedAt = performance.now();
+          activeReadStartsRef.current.add(startedAt);
+          const deltaById = new Map<string, BoardSession>();
+          try {
+            for (const target of olderWindows) {
+              // eslint-disable-next-line no-await-in-loop
+              const windowRows = await readSessions(false, undefined, target.after, target.before);
+              let found = false;
+              for (const row of windowRows) {
+                deltaById.set(row.id, row);
+                if (row.id === target.id) found = true;
+              }
+              if (!found) needsRecentDelta = true;
+            }
+            for (const target of archivedWindows) {
+              // eslint-disable-next-line no-await-in-loop
+              const windowRows = await readSessions(true, undefined, target.after, target.before);
+              let found = false;
+              for (const row of windowRows) {
+                deltaById.set(row.id, row);
+                if (row.id === target.id) found = true;
+              }
+              if (!found) needsRecentArchived = true;
+            }
+            if (needsRecentDelta) {
+              // eslint-disable-next-line no-await-in-loop
+              const recentRows = await readSessions(false, undefined, since);
+              for (const row of recentRows) deltaById.set(row.id, row);
+            }
+            if (needsRecentArchived) {
+              // eslint-disable-next-line no-await-in-loop
+              const archivedRows = await readSessions(true);
+              for (const row of archivedRows) deltaById.set(row.id, row);
+            }
+          } catch {
+            activeReadStartsRef.current.delete(startedAt);
+            if (activeReadStartsRef.current.size === 0) reconciledRemovalsRef.current.clear();
+            continue;
+          }
+          if (stopped) {
+            activeReadStartsRef.current.delete(startedAt);
+            if (activeReadStartsRef.current.size === 0) reconciledRemovalsRef.current.clear();
+            return;
+          }
+          const otherOldest = oldestOtherStart(activeReadStartsRef.current, startedAt);
+          const reconciledRemoved = new Set<string>();
+          const newerRemoved = new Set<string>();
+          for (const [id, removedAt] of pendingRemoved) {
+            if (removedAt <= startedAt) {
+              reconciledRemoved.add(id);
+              pendingRemoved.delete(id);
+              if (otherOldest !== undefined && otherOldest < removedAt) {
+                reconciledRemovalsRef.current.set(id, removedAt);
+              }
+            } else {
+              newerRemoved.add(id);
+            }
+          }
+          const deltaRows = applyNewerFramePatches(
+            [...deltaById.values()].filter((row) => !newerRemoved.has(row.id)),
+            startedAt,
+            framePatchesRef.current,
+            otherOldest,
+          );
+          const deltaIds = new Set(deltaRows.map((row) => row.id));
+          const detailChangedIds: string[] = [];
+          client.setQueryData<{ rows: BoardSession[]; startedAt: number }>(
+            ["taskBoard", "sessions"],
+            (previous) => {
+              if (!previous) {
+                for (const row of deltaRows) detailChangedIds.push(row.id);
+                return { rows: deltaRows, startedAt };
+              }
+              const byId = new Map(
+                previous.rows
+                  .filter((row) => !reconciledRemoved.has(row.id) || deltaIds.has(row.id))
+                  .map((row) => [row.id, row]),
+              );
+              for (const row of deltaRows) {
+                const prior = byId.get(row.id);
+                if (prior) {
+                  if (
+                    prior.updated_at != null &&
+                    row.updated_at != null &&
+                    row.updated_at < prior.updated_at
+                  ) {
+                    continue;
+                  }
+                  const { changed, detailChanged } = sessionRowChanges(prior, row);
+                  if (!changed) continue;
+                  if (detailChanged) detailChangedIds.push(row.id);
+                } else {
+                  detailChangedIds.push(row.id);
+                }
+                byId.set(row.id, row);
+              }
+              return { rows: [...byId.values()], startedAt };
+            },
+          );
+          for (const [id, info] of discoveries) {
+            if (pendingDiscovery.get(id) === info) pendingDiscovery.delete(id);
+          }
+          activeReadStartsRef.current.delete(startedAt);
+          if (activeReadStartsRef.current.size === 0) reconciledRemovalsRef.current.clear();
+          for (const id of detailChangedIds) {
+            void client.invalidateQueries({ queryKey: ["taskBoard", "session", id] });
+          }
+          // eslint-disable-next-line no-await-in-loop
+          await refetchMissingPrompts();
+          if (stopped) return;
+          if (pendingRemoved.size > 0 || pendingDiscovery.size > 0) deltaAgain = true;
+        } while (deltaAgain);
+      } finally {
+        deltaRunning = false;
+      }
+    };
+
     const connect = () => {
       const placements = new Map<string, SessionPlacement>();
       const connection = new WebSocket(resolveWebSocketUrl("/v1/sessions/updates"));
@@ -240,35 +624,63 @@ export function useBoardSessions() {
             for (const [id, observation] of received) next.set(id, observation);
             return next;
           });
-          void client.invalidateQueries({ queryKey: ["taskBoard", "sessions"] }).then(() => {
-            const sessions = client.getQueryData<{ rows: BoardSession[] }>([
-              "taskBoard",
-              "sessions",
-            ]);
-            const byId = new Map(sessions?.rows.map((session) => [session.id, session]));
-            return client.refetchQueries(
-              {
-                queryKey: ["taskBoard", "prompts"],
-                type: "active",
-                predicate: (promptQuery) => {
-                  const session = byId.get(String(promptQuery.queryKey[2]));
-                  return (
-                    !!session &&
-                    !session.archived &&
-                    !!session.pending_approval_ids?.length &&
-                    promptQuery.queryKey[3] === session.pending_elicitation_key &&
-                    promptQuery.state.fetchStatus === "idle" &&
-                    !hasPromptDetails(
-                      session,
-                      client.getQueryData<PromptSnapshot>(promptQuery.queryKey),
-                    )
-                  );
-                },
+          if (frame.type === "removed") {
+            for (const id of removed) {
+              pendingRemoved.set(id, receivedAt);
+              pendingDiscovery.delete(id);
+              framePatchesRef.current.delete(id);
+            }
+            void syncSessionDelta();
+          } else if (Array.isArray(frame.items)) {
+            let detailChangedIds: string[] = [];
+            let unlistedItems: SessionListWireItem[] = [];
+            let patchedById = new Map<
+              string,
+              { updatedAt?: number; patch: Partial<BoardSession> }
+            >();
+            client.setQueryData<{ rows: BoardSession[]; startedAt: number }>(
+              ["taskBoard", "sessions"],
+              (previous) => {
+                if (!previous) return previous;
+                const merged = mergeSessionFrameRows(previous.rows, frame.items, activeIds);
+                detailChangedIds = merged.detailChangedIds;
+                unlistedItems = merged.unlistedItems;
+                patchedById = merged.patchedById;
+                return merged.rows === previous.rows
+                  ? previous
+                  : { ...previous, rows: merged.rows };
               },
-              { cancelRefetch: false },
             );
-          });
-          void client.invalidateQueries({ queryKey: ["taskBoard", "session"] });
+            for (const [id, entry] of patchedById) {
+              pendingRemoved.delete(id);
+              const prior = framePatchesRef.current.get(id);
+              framePatchesRef.current.set(id, {
+                receivedAt,
+                updatedAt: entry.updatedAt ?? prior?.updatedAt,
+                patch: prior ? { ...prior.patch, ...entry.patch } : entry.patch,
+              });
+            }
+            for (const id of detailChangedIds) {
+              void client.invalidateQueries({ queryKey: ["taskBoard", "session", id] });
+            }
+            void refetchMissingPrompts();
+            if (unlistedItems.length > 0 && frame.type === "changed") {
+              for (const item of unlistedItems) {
+                pendingRemoved.delete(item.id);
+                pendingDiscovery.set(item.id, {
+                  updatedAt: item.updated_at,
+                  archived: Boolean(item.archived),
+                });
+              }
+              void syncSessionDelta();
+            }
+          } else {
+            // Signal-only frame without items: fall back to list invalidation.
+            void client
+              .invalidateQueries({ queryKey: ["taskBoard", "sessions"] })
+              .then(() => refetchMissingPrompts());
+            void client.invalidateQueries({ queryKey: ["taskBoard", "session"] });
+          }
         }
       };
       connection.onclose = () => {
@@ -279,6 +691,9 @@ export function useBoardSessions() {
       };
     };
     connect();
+    if (pendingRemoved.size > 0 || pendingDiscovery.size > 0) {
+      void syncSessionDelta();
+    }
     return () => {
       stopped = true;
       clearTimeout(timer);
@@ -363,14 +778,30 @@ function isNewerFrame(frame: SessionFrameState, session: BoardSession, listStart
 /** Read the same pending events as the Inbox, without transcript or usage. */
 export function useBoardPromptSessions(sessions: BoardSession[]) {
   const cadence = useBoardCadence();
-  const candidates = sessions.filter(
-    (session) =>
-      !session.archived &&
-      session.status !== "archived" &&
-      !!session.pending_approval_ids?.length &&
-      !!session.pending_elicitation_key,
+  const candidates = useMemo(
+    () =>
+      sessions.filter(
+        (session) =>
+          !session.archived &&
+          session.status !== "archived" &&
+          !!session.pending_approval_ids?.length &&
+          !!session.pending_elicitation_key,
+      ),
+    [sessions],
   );
-  const queries = useQueries({
+  const combine = useCallback(
+    (results: { data?: PromptSnapshot; isPending: boolean; isError: boolean }[]) => ({
+      snapshots: results.map((query) => query.data),
+      loading: results.some((query) => query.isPending),
+      failed: results.some((query) => query.isError),
+    }),
+    [],
+  );
+  const {
+    snapshots: snapshotList,
+    loading,
+    failed,
+  } = useQueries({
     queries: candidates.map((session) => ({
       queryKey: ["taskBoard", "prompts", session.id, session.pending_elicitation_key],
       queryFn: () => {
@@ -390,20 +821,22 @@ export function useBoardPromptSessions(sessions: BoardSession[]) {
         hasPromptDetails(session, query.state.data) ? false : cadence(),
       retry: false,
     })),
+    combine,
   });
-  const snapshots = new Map(candidates.map((session, index) => [session.id, queries[index].data]));
-  return {
-    sessions: sessions.map((session) => {
+  const merged = useMemo(() => {
+    const snapshots = new Map(
+      candidates.map((session, index) => [session.id, snapshotList[index]]),
+    );
+    return sessions.map((session) => {
       const snapshot = snapshots.get(session.id);
       return {
         ...session,
         archived: session.archived || snapshot?.archived,
         pending_elicitations: currentPromptEvents(session, snapshot),
       };
-    }),
-    loading: queries.some((query) => query.isPending),
-    failed: queries.some((query) => query.isError),
-  };
+    });
+  }, [candidates, sessions, snapshotList]);
+  return { sessions: merged, loading, failed };
 }
 
 export function useBoardSessionDetails(ids: string[], visibleIds = ids) {

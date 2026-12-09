@@ -1,5 +1,5 @@
 import { Segmented } from "@/components/ui/segmented";
-import { boardAttention, countWaitingRows } from "./boardAttentionData";
+import { boardAttention, countWaitingRows, nextAttentionDeadlineMs } from "./boardAttentionData";
 import { TaskBoardAttention } from "./TaskBoardAttention";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -213,10 +213,8 @@ function TaskBoardContent({
   const linkedTask = linkedFromList ?? singleItemQuery.data;
 
   const silentSessions = useBoardSilentSessions(sessions);
-  const silentIds = useMemo(
-    () => new Set(silentSessions.map((session) => session.id)),
-    [silentSessions],
-  );
+  const silentKey = silentSessions.map((session) => session.id).join("\0");
+  const silentIds = useMemo(() => new Set(silentKey ? silentKey.split("\0") : []), [silentKey]);
   const prompts = useBoardPromptSessions(sessions);
   const info = useServerInfo();
   const nativeAttentionOn = taskBoardNativeAttentionAvailable(info);
@@ -239,18 +237,40 @@ function TaskBoardContent({
     return mergeOverviewWithSessions(raw, prompts.sessions, scheduledTasks);
   }, [overviewQuery.data, prompts.sessions, scheduledTasks]);
 
-  const attention = useMemo(
-    () =>
-      boardAttention(
+  const [attentionClockTick, setAttentionClockTick] = useState(0);
+  const { attention, nextAttentionDeadline } = useMemo(() => {
+    void attentionClockTick;
+    const now = Date.now();
+    return {
+      attention: boardAttention(
         activeBoardTasks,
         prompts.sessions,
         silentIds,
-        undefined,
+        now,
         preferences.replyTier,
         attentionItems,
       ),
-    [activeBoardTasks, prompts.sessions, silentIds, preferences.replyTier, attentionItems],
-  );
+      nextAttentionDeadline: nextAttentionDeadlineMs(
+        activeBoardTasks,
+        prompts.sessions,
+        attentionItems,
+        now,
+      ),
+    };
+  }, [
+    activeBoardTasks,
+    prompts.sessions,
+    silentIds,
+    preferences.replyTier,
+    attentionItems,
+    attentionClockTick,
+  ]);
+  useEffect(() => {
+    if (nextAttentionDeadline === null) return;
+    const delay = Math.max(1, Math.min(nextAttentionDeadline - Date.now(), 2_147_483_647));
+    const timer = setTimeout(() => setAttentionClockTick((tick) => tick + 1), delay);
+    return () => clearTimeout(timer);
+  }, [nextAttentionDeadline, attentionClockTick]);
 
   const waiting =
     isOverviewSurface && mergedOverview

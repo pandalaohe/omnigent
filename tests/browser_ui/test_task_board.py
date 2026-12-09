@@ -2204,3 +2204,207 @@ def test_task_board_tree_accordion_caps_and_470_done(
     history_region.locator(".h-row.h-srow", has_text="Gateway").click()
     expect(history_region.get_by_text("Beta unrelated closed item", exact=True)).to_be_visible()
     assert not errors
+
+
+def test_task_board_ws_session_delta_network_log(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+) -> None:
+    """A WS session event patches watched rows in place and uses one active delta on discovery."""
+    now = datetime(2026, 12, 8, 12, tzinfo=UTC)
+    now_sec = int(now.timestamp())
+    page.clock.set_fixed_time(now)
+    browser_contract.json(
+        "/v1/info",
+        {
+            "single_user": True,
+            "accounts_enabled": False,
+            "features": {},
+            "task_board_enabled": True,
+        },
+    )
+    preferences = {
+        "user_id": "local",
+        "is_admin": True,
+        "preferences": {
+            "version": 1,
+            "settings": {
+                "session_navigation": {"showTaskBoard": True},
+                "task_board": {"defaultView": "sessions", "refresh": 0},
+            },
+        },
+    }
+    browser_contract.json("/v1/me", preferences)
+    browser_contract.json("/v1/me/preferences", preferences)
+    browser_contract.json(
+        "/v1/agents/with-sessions", {"agent_ids": [], "template_by_agent_id": {}}
+    )
+    browser_contract.json(
+        "/v1/me/preferences/keep_warm/convert", {"layers": {}, "already": True}, method="POST"
+    )
+    browser_contract.json(
+        "/v1/system/settings",
+        {"health_check": {"project_id": None, "host_id": None, "prompt": None}},
+    )
+    browser_contract.json("/v1/system/status", {"hosts": [], "findings": [], "level": "ok"})
+    browser_contract.json("/v1/me/usage", {"accounts": []})
+    browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
+    browser_contract.json("/v1/me/tasks/sources", {"sources": []})
+    browser_contract.json("/v1/me/tasks", {"entries": [], "updated": now.isoformat()})
+
+    alpha: dict[str, object] = {
+        "id": "alpha",
+        "title": "Alpha worker",
+        "status": "idle",
+        "host_id": "workstation",
+        "updated_at": now_sec - 120,
+        "labels": {"a": "1", "b": "2"},
+        "family": {"root_id": "alpha"},
+    }
+    beta: dict[str, object] = {
+        "id": "beta",
+        "title": "Beta worker",
+        "status": "idle",
+        "host_id": "workstation",
+        "updated_at": now_sec - 120,
+        "labels": {"x": "9"},
+        "family": {"root_id": "beta"},
+    }
+    gamma: dict[str, object] = {
+        "id": "gamma",
+        "title": "Gamma discovered",
+        "status": "running",
+        "host_id": "workstation",
+        "updated_at": now_sec + 30,
+    }
+    sessions_state: list[dict[str, object]] = [alpha, beta]
+
+    def ws_wire_item(row: dict[str, object]) -> dict[str, object]:
+        # Mirror server WS dumps: include liveness flags, nested nulls omitted by HTTP,
+        # and reversed label key order.
+        item = dict(row)
+        item["runner_online"] = True
+        item["host_online"] = True
+        if isinstance(item.get("labels"), dict):
+            item["labels"] = dict(reversed(list(item["labels"].items())))
+        if isinstance(item.get("family"), dict):
+            item["family"] = {**item["family"], "pinned_at": None}
+        return item
+
+    def session_list(request: Request) -> dict[str, object]:
+        query = parse_qs(urlparse(request.url).query)
+        if query.get("kind") != ["any"]:
+            return {"data": [], "has_more": False, "last_id": None, "first_id": None}
+        if "archived_only" in query:
+            rows: list[dict[str, object]] = []
+        elif "updated_after" in query:
+            since = int(query["updated_after"][0])
+            rows = [row for row in sessions_state if int(row["updated_at"]) >= since]
+        else:
+            rows = list(sessions_state)
+        return {"data": rows, "has_more": False, "last_id": None, "first_id": None}
+
+    browser_contract.json("/v1/sessions", session_list)
+    for row in (alpha, beta, gamma):
+        sid = str(row["id"])
+        browser_contract.json(
+            f"/v1/sessions/{sid}",
+            lambda _req, sid=sid: {
+                **next(item for item in sessions_state if item["id"] == sid),
+                "pending_elicitations": [],
+            },
+        )
+
+    board_sockets: list[object] = []
+    watch_frames: list[dict[str, object]] = []
+
+    def socket(ws):
+        if not urlparse(ws.url).query:
+            board_sockets.append(ws)
+
+            def on_watch(body: str) -> None:
+                frame = json.loads(body)
+                watch_frames.append(frame)
+                if frame.get("type") == "watch":
+                    watched = set(frame.get("session_ids") or [])
+                    ws.send(
+                        json.dumps(
+                            {
+                                "type": "snapshot",
+                                "items": [
+                                    ws_wire_item(row)
+                                    for row in sessions_state
+                                    if row["id"] in watched
+                                ],
+                            }
+                        )
+                    )
+
+            ws.on_message(on_watch)
+
+    browser_contract.websocket("**/v1/sessions/updates*", socket)
+
+    network_log: list[str] = []
+    page.on(
+        "request",
+        lambda req: (
+            network_log.append(f"{urlparse(req.url).path}?{urlparse(req.url).query}")
+            if urlparse(req.url).path.startswith("/v1/sessions")
+            else None
+        ),
+    )
+
+    page.set_viewport_size({"width": 1440, "height": 900})
+    with page.expect_response(lambda res: "/v1/sessions/alpha?" in res.url):
+        with page.expect_response(lambda res: "/v1/sessions/beta?" in res.url):
+            page.goto(appearance_url + "/frame/task-board")
+    expect(page.get_by_role("button", name="Session details: Alpha worker")).to_be_visible()
+    expect(page.get_by_role("button", name="Session details: Beta worker")).to_be_visible()
+    for _ in range(50):
+        if board_sockets and watch_frames:
+            break
+        page.wait_for_timeout(50)
+    assert board_sockets and watch_frames
+
+    network_log.clear()
+
+    # 1. Watched WS event patches in place: 0 /v1/sessions list calls, 1 detail call for alpha.
+    alpha["status"] = "running"
+    alpha["updated_at"] = now_sec + 10
+    with page.expect_response(lambda res: "/v1/sessions/alpha?" in res.url):
+        board_sockets[-1].send(json.dumps({"type": "changed", "items": [alpha]}))
+    expect(page.locator('[data-session-id="alpha"]')).to_have_class(
+        re.compile(r"\bstate-running\b")
+    )
+    list_after_watched = [url for url in network_log if url.startswith("/v1/sessions?")]
+    beta_details = [url for url in network_log if url.startswith("/v1/sessions/beta?")]
+    assert list_after_watched == [], (
+        f"Unexpected list calls on watched WS change: {list_after_watched}"
+    )
+    assert beta_details == [], f"Unexpected detail refetch for unchanged session: {beta_details}"
+
+    # 2. Unlisted discovery WS event issues one active-only delta call with updated_after.
+    network_log.clear()
+    sessions_state.append(gamma)
+    with page.expect_response(
+        lambda res: (
+            urlparse(res.url).path == "/v1/sessions"
+            and "updated_after=" in urlparse(res.url).query
+        )
+    ):
+        board_sockets[-1].send(json.dumps({"type": "changed", "items": [gamma]}))
+    expect(page.get_by_role("button", name="Session details: Gamma discovered")).to_be_visible()
+    list_after_discovery = [url for url in network_log if url.startswith("/v1/sessions?")]
+    assert len(list_after_discovery) == 1, (
+        f"Expected 1 delta list call, got: {list_after_discovery}"
+    )
+    delta_query = parse_qs(urlparse("https://example.test" + list_after_discovery[0]).query)
+    assert "updated_after" in delta_query
+    assert "archived_only" not in delta_query
+    unchanged_details = [
+        url for url in network_log if url.startswith(("/v1/sessions/alpha?", "/v1/sessions/beta?"))
+    ]
+    assert unchanged_details == [], (
+        f"Unexpected detail refetch for unchanged sessions during discovery: {unchanged_details}"
+    )

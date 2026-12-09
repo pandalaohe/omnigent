@@ -1,7 +1,7 @@
 // A file in a workspace Files tab: text in the CodeMirror editor, which saves as it goes,
 // and Markdown (rich preview and edit), images, PDFs, 3D models and binaries in the app's viewer.
 
-import { FileDiffIcon, XIcon } from "lucide-react";
+import { AlertTriangleIcon, FileDiffIcon, XIcon } from "lucide-react";
 import {
   type ComponentProps,
   type ReactNode,
@@ -23,7 +23,7 @@ import {
 import { Spinner } from "@/components/ui/spinner";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useComparisonFileDiff } from "@/hooks/useComparisonFileDiff";
-import { useFileContent, useLargeTextPreview } from "@/hooks/useFileContent";
+import { isFileGoneError, useFileContent, useLargeTextPreview } from "@/hooks/useFileContent";
 import { isVideoFile } from "@/lib/video";
 import { fileContentText } from "@/lib/workspaceSidebarSource";
 import { isOwnerLevel } from "@/lib/permissionsApi";
@@ -220,7 +220,11 @@ export function FilesPageViewer({
             <Spinner aria-label={`Loading ${path}`} />
           </div>
         ) : file.isError && !file.data ? (
-          <UnreadableFile viewer={viewerProps} message={file.error.message} />
+          <UnreadableFile
+            viewer={viewerProps}
+            message={file.error.message}
+            onRetry={() => void file.refetch?.()}
+          />
         ) : !file.data ? (
           <div className="flex flex-1 items-center justify-center">
             <Spinner aria-label={`Loading ${path}`} />
@@ -229,15 +233,42 @@ export function FilesPageViewer({
           // A rich file, or bytes that aren't text under a name that doesn't say so.
           appViewer
         ) : (
-          <TextFile
-            conversationId={conversationId}
-            path={path}
-            content={text}
-            truncated={file.data.truncated === true}
-            settled={!file.isFetching}
-            position={position}
-            registerLeaveGuard={registerLeaveGuard}
-          />
+          <>
+            {file.isRefetchError && (
+              <div
+                role="status"
+                className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-warning/10 px-4 py-1.5 text-sm text-foreground"
+              >
+                <div className="flex items-center gap-2">
+                  <AlertTriangleIcon className="size-3.5 shrink-0 text-warning" />
+                  <span>
+                    Couldn&apos;t refresh this file (
+                    {file.error instanceof Error ? file.error.message : String(file.error)}).
+                    Showing the last loaded version.
+                  </span>
+                </div>
+                {isFileGoneError(file.error) && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() => void file.refetch?.()}
+                  >
+                    Retry
+                  </Button>
+                )}
+              </div>
+            )}
+            <TextFile
+              conversationId={conversationId}
+              path={path}
+              content={text}
+              truncated={file.data.truncated === true}
+              settled={!file.isFetching}
+              position={position}
+              registerLeaveGuard={registerLeaveGuard}
+            />
+          </>
         )}
       </div>
     </div>
@@ -253,15 +284,30 @@ function ComparisonFileViewer(props: AppViewerProps) {
 }
 
 /** A file that couldn't be read: the comparison's diff when it deleted the file, else why. */
-function UnreadableFile({ viewer, message }: { viewer: AppViewerProps; message: string }) {
+function UnreadableFile({
+  viewer,
+  message,
+  onRetry,
+}: {
+  viewer: AppViewerProps;
+  message: string;
+  onRetry?: () => void;
+}) {
   const comparisonDiff = useComparisonFileDiff(viewer.conversationId, viewer.path);
   if (comparisonDiff.base === "comparison" && comparisonDiff.deleted) {
     return <FileViewer {...viewer} comparisonDiff={comparisonDiff} />;
   }
   return (
-    <p role="alert" className="p-3 text-ui text-destructive">
-      Couldn’t open {viewer.path}: {message}
-    </p>
+    <div role="alert" className="flex flex-col items-start gap-2 p-3 text-ui text-destructive">
+      <p>
+        Couldn’t open {viewer.path}: {message}
+      </p>
+      {onRetry && (
+        <Button type="button" variant="outline" size="sm" onClick={onRetry}>
+          Retry
+        </Button>
+      )}
+    </div>
   );
 }
 

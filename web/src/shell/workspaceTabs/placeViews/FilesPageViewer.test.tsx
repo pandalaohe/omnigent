@@ -1,9 +1,10 @@
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { ComponentProps } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { useComparisonFileDiff } from "@/hooks/useComparisonFileDiff";
+import type * as FileContentModule from "@/hooks/useFileContent";
 import {
   type FileContentResponse,
   useFileContent,
@@ -19,7 +20,8 @@ const captured = vi.hoisted(() => ({
   viewer: null as ComponentProps<typeof FileViewer> | null,
 }));
 
-vi.mock("@/hooks/useFileContent", () => ({
+vi.mock("@/hooks/useFileContent", async (importOriginal) => ({
+  ...(await importOriginal<typeof FileContentModule>()),
   useFileContent: vi.fn(),
   useLargeTextPreview: vi.fn(() => ({ data: { kind: "fallback" }, isLoading: false })),
 }));
@@ -404,6 +406,39 @@ describe("FilesPageViewer", () => {
       await userEvent.click(screen.getByRole("button", { name: /Open in editor/i }));
       expect(useFileContent).toHaveBeenLastCalledWith("conv_1", "logs/app.log", { visible: true });
       expect(screen.getByTestId("editor")).toHaveTextContent("full prefix");
+    });
+
+    it("offers Retry on initial missing-file error and on retained-content 404 refresh error without unmounting the editor", async () => {
+      const refetchInitial = vi.fn();
+      const goneError = Object.assign(new Error("File not found (404)"), { status: 404 });
+      renderViewer("missing.ts", {
+        isError: true,
+        error: goneError,
+        refetch: refetchInitial,
+      } as never);
+      await userEvent.click(screen.getByRole("button", { name: "Retry" }));
+      expect(refetchInitial).toHaveBeenCalledTimes(1);
+      cleanup();
+
+      const refetchRefresh = vi.fn();
+      const { rerender } = renderViewer("notes.ts", { data: file("notes.ts", "hello") });
+      const editor = screen.getByTestId("editor");
+      vi.mocked(useFileContent).mockReturnValue({
+        data: file("notes.ts", "hello"),
+        isError: true,
+        isRefetchError: true,
+        error: goneError,
+        isFetching: false,
+        refetch: refetchRefresh,
+      } as unknown as FileResult);
+      rerender(
+        <FilesPageViewer conversationId="conv_1" path="notes.ts" active onClose={() => {}} />,
+      );
+      expect(screen.getByTestId("editor")).toBe(editor);
+      const banner = screen.getByRole("status");
+      expect(banner).toHaveTextContent(/Showing the last loaded version/i);
+      await userEvent.click(within(banner).getByRole("button", { name: "Retry" }));
+      expect(refetchRefresh).toHaveBeenCalledTimes(1);
     });
   });
 });

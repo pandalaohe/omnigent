@@ -12,12 +12,14 @@ import { taskBoardFixture } from "./taskBoardFixtures";
 import { BOARD_PREFERENCES_KEY } from "./taskBoardPreferences";
 import { ROUTE_VIEW_KEY } from "./taskBoardRouteView";
 import { taskProgress, type BoardTask, type TaskSource } from "./taskBoardData";
+import * as boardAttentionData from "./boardAttentionData";
 import type { BoardSession } from "./taskBoardNative";
 import { usageBoardData } from "@/pages/usageBoard/usageBoardFixtures";
 import type { UsageOverview } from "@/pages/usageBoard/usageBoardData";
 
 const mocks = vi.hoisted(() => ({
-  info: { task_board_enabled: true } as { task_board_enabled: boolean } | "loading",
+  info: { task_board_enabled: true } as
+    { task_board_enabled: boolean; task_board_native_attention_enabled?: boolean } | "loading",
   fetch: vi.fn(),
   tasks: vi.fn(),
   sessions: [] as BoardSession[],
@@ -1454,4 +1456,751 @@ it("keeps Timeline close button visible on direct-link failure and avoids infini
   expect(within(tlPage).getByRole("button", { name: "Close timeline and return" })).toBeVisible();
   const panel = screen.getByRole("complementary", { name: "Selected item details" });
   expect(await within(panel).findByRole("alert")).toBeVisible();
+});
+
+it("merges watched session WS frames in place without re-listing all sessions and fetches active delta on discovery", async () => {
+  enableBoard("sessions");
+  const baseTs = Math.floor(Date.now() / 1000) - 120;
+  const first: BoardSession = { id: "first", title: "First", status: "idle", updated_at: baseTs };
+  const second: BoardSession = {
+    id: "second",
+    title: "Second",
+    status: "idle",
+    updated_at: baseTs,
+  };
+  mocks.sessions = [first, second];
+  renderBoard();
+  // Idle sessions sit under the Online scope of the sessions page.
+  fireEvent.click(await screen.findByRole("button", { name: /^Online/ }));
+  await screen.findByRole("button", { name: "Session details: First" });
+  await waitFor(() => expect(sockets.length).toBeGreaterThan(0));
+  await waitFor(() =>
+    expect(clients[0].isFetching({ queryKey: ["taskBoard", "sessions"] })).toBe(0),
+  );
+  // Wait for initial per-session details to settle before measuring WS traffic.
+  await waitFor(() =>
+    expect(clients[0].isFetching({ queryKey: ["taskBoard", "session"] })).toBe(0),
+  );
+
+  const listCalls = () =>
+    mocks.fetch.mock.calls.filter(([path]) => String(path).startsWith("/v1/sessions?"));
+  const detailCallsFor = (id: string) =>
+    mocks.fetch.mock.calls.filter(([path]) =>
+      String(path).startsWith(`/v1/sessions/${id}?include_preview=true`),
+    );
+
+  const listsBefore = listCalls().length;
+  const firstDetailsBefore = detailCallsFor("first").length;
+  const secondDetailsBefore = detailCallsFor("second").length;
+
+  // Server-shaped unchanged snapshot (includes runner_online/host_online omitted by HTTP)
+  // triggers zero HTTP re-lists and zero detail refetches.
+  act(() =>
+    sockets.at(-1)?.onmessage?.({
+      data: JSON.stringify({
+        type: "snapshot",
+        items: [
+          { ...first, runner_online: true, host_online: true },
+          { ...second, runner_online: true, host_online: true },
+        ],
+      }),
+    }),
+  );
+  await waitFor(() =>
+    expect(clients[0].isFetching({ queryKey: ["taskBoard", "sessions"] })).toBe(0),
+  );
+  expect(listCalls()).toHaveLength(listsBefore);
+  expect(detailCallsFor("first")).toHaveLength(firstDetailsBefore);
+  expect(detailCallsFor("second")).toHaveLength(secondDetailsBefore);
+
+  // Watched session change patches in place: zero /v1/sessions list calls, detail only for changed id.
+  const updatedFirst: BoardSession = {
+    ...first,
+    status: "running",
+    updated_at: baseTs + 30,
+  };
+  mocks.sessions = [updatedFirst, second];
+  act(() =>
+    sockets.at(-1)?.onmessage?.({
+      data: JSON.stringify({ type: "changed", items: [updatedFirst] }),
+    }),
+  );
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Session details: First" })).toHaveClass(
+      "state-running",
+    ),
+  );
+  expect(listCalls()).toHaveLength(listsBefore);
+  await waitFor(() => expect(detailCallsFor("first").length).toBe(firstDetailsBefore + 1));
+  expect(detailCallsFor("second")).toHaveLength(secondDetailsBefore);
+
+  // Unlisted session discovery fetches one active-only delta (updated_after), no archived_only re-list.
+  const third: BoardSession = {
+    id: "third",
+    title: "Third discovered",
+    status: "running",
+    updated_at: baseTs + 60,
+  };
+  mocks.sessions = [updatedFirst, second, third];
+  act(() =>
+    sockets.at(-1)?.onmessage?.({
+      data: JSON.stringify({ type: "changed", items: [third] }),
+    }),
+  );
+  expect(
+    await screen.findByRole("button", { name: "Session details: Third discovered" }),
+  ).toBeTruthy();
+  const deltaCalls = listCalls().slice(listsBefore);
+  expect(deltaCalls).toHaveLength(1);
+  const deltaUrl = new URL(String(deltaCalls[0][0]), "https://example.test");
+  expect(deltaUrl.searchParams.has("updated_after")).toBe(true);
+  expect(deltaUrl.searchParams.has("archived_only")).toBe(false);
+});
+
+it("memoizes boardAttention across unrelated UI state changes and recomputes once per input change", async () => {
+  enableBoard("sessions");
+  mocks.sessions = [
+    { id: "first", title: "First", status: "running", updated_at: Math.floor(Date.now() / 1000) },
+  ];
+  const spy = vi.spyOn(boardAttentionData, "boardAttention");
+  renderBoard();
+  await screen.findByRole("button", { name: "Session details: First" });
+  await waitFor(() => expect(clients[0].isFetching()).toBe(0));
+
+  const callsAfterSettled = spy.mock.calls.length;
+  // Opening/closing panels and switching session scopes must not recompute boardAttention;
+  // the Tasks view feeds its own scope's tasks, so a view switch is an input change.
+  fireEvent.click(screen.getByRole("button", { name: "0 Waiting on me" }));
+  fireEvent.click(screen.getByRole("button", { name: "0 Waiting on me" }));
+  fireEvent.click(screen.getByRole("button", { name: /^Online/ }));
+  fireEvent.click(screen.getByRole("button", { name: /^Running/ }));
+  expect(spy.mock.calls.length).toBe(callsAfterSettled);
+
+  // Changing an input recomputes boardAttention once.
+  act(() => {
+    localStorage.setItem(BOARD_PREFERENCES_KEY, JSON.stringify({ replyTier: true }));
+    window.dispatchEvent(new Event(TASK_BOARD_PREFERENCES_EVENT));
+  });
+  expect(spy.mock.calls.length).toBe(callsAfterSettled + 1);
+});
+
+it("preserves same-second WS row patches across an in-flight HTTP list refresh", async () => {
+  enableBoard("sessions");
+  const baseTs = Math.floor(Date.now() / 1000) - 60;
+  const staleFirst: BoardSession = {
+    id: "first",
+    title: "First",
+    status: "idle",
+    updated_at: baseTs,
+    pending_approval_ids: [],
+    pending_elicitation_key: undefined,
+  };
+  mocks.sessions = [staleFirst];
+  let holdRefresh: ReturnType<typeof holdListResponse> | null = null;
+  const defaultFetch = mocks.fetch.getMockImplementation()!;
+  mocks.fetch.mockImplementation(async (path: string) => {
+    const url = new URL(path, "https://example.com");
+    if (url.pathname === "/v1/sessions" && !url.searchParams.has("archived_only") && holdRefresh) {
+      const gate = holdRefresh;
+      holdRefresh = null;
+      return gate.promise;
+    }
+    return defaultFetch(path);
+  });
+
+  renderBoard();
+  // Idle sessions sit under the Online scope of the sessions page.
+  fireEvent.click(await screen.findByRole("button", { name: /^Online/ }));
+  await screen.findByRole("button", { name: "Session details: First" });
+  await waitFor(() => expect(sockets.length).toBeGreaterThan(0));
+  await waitFor(() =>
+    expect(clients[0].isFetching({ queryKey: ["taskBoard", "sessions"] })).toBe(0),
+  );
+
+  // Start a full refresh that returns the older same-second row, then deliver a newer WS frame
+  // with the same updated_at carrying pending_approval_ids and pending_elicitation_key.
+  const gate = holdListResponse();
+  holdRefresh = gate;
+  const refreshPromise = clients[0].refetchQueries({ queryKey: ["taskBoard", "sessions"] });
+  await waitFor(() => expect(holdRefresh).toBeNull());
+
+  const wsUpdated: BoardSession = {
+    ...staleFirst,
+    status: "waiting",
+    pending_approval_ids: ["req-1"],
+    pending_elicitation_key: "elicit-1",
+  };
+  mocks.sessions = [wsUpdated];
+  mocks.prompts.first = [{ id: "req-1", message: "Approve run?" }];
+  mocks.promptRevisions.first = "elicit-1";
+  act(() =>
+    sockets.at(-1)?.onmessage?.({
+      data: JSON.stringify({ type: "changed", items: [wsUpdated] }),
+    }),
+  );
+
+  // Let the older HTTP refresh resolve with staleFirst (same updated_at, no pending prompt).
+  await act(async () => {
+    gate.resolve(Response.json({ data: [staleFirst], has_more: false, last_id: null }));
+    await refreshPromise;
+  });
+
+  const cached = clients[0].getQueryData<{ rows: BoardSession[] }>(["taskBoard", "sessions"]);
+  const row = cached?.rows.find((session) => session.id === "first");
+  expect(row?.status).toBe("waiting");
+  expect(row?.pending_approval_ids).toEqual(["req-1"]);
+  expect(row?.pending_elicitation_key).toBe("elicit-1");
+});
+
+it("keeps a WS removed session pruned when an older in-flight delta resolves after removal", async () => {
+  enableBoard("sessions");
+  const baseTs = Math.floor(Date.now() / 1000) - 60;
+  const first: BoardSession = { id: "first", title: "First", status: "idle", updated_at: baseTs };
+  const second: BoardSession = {
+    id: "second",
+    title: "Second",
+    status: "idle",
+    updated_at: baseTs,
+  };
+  const third: BoardSession = {
+    id: "third",
+    title: "Third",
+    status: "running",
+    updated_at: baseTs + 10,
+  };
+  mocks.sessions = [first, second];
+  let heldDelta: ReturnType<typeof holdListResponse> | null = null;
+  let holdNextDelta = false;
+  const defaultFetch = mocks.fetch.getMockImplementation()!;
+  mocks.fetch.mockImplementation(async (path: string) => {
+    const url = new URL(path, "https://example.com");
+    if (url.pathname === "/v1/sessions" && url.searchParams.has("updated_after") && holdNextDelta) {
+      holdNextDelta = false;
+      heldDelta = holdListResponse();
+      return heldDelta.promise;
+    }
+    return defaultFetch(path);
+  });
+
+  renderBoard();
+  // Idle sessions sit under the Online scope of the sessions page.
+  fireEvent.click(await screen.findByRole("button", { name: /^Online/ }));
+  await screen.findByRole("button", { name: "Session details: First" });
+  await waitFor(() => expect(sockets.length).toBeGreaterThan(0));
+  await waitFor(() =>
+    expect(clients[0].isFetching({ queryKey: ["taskBoard", "sessions"] })).toBe(0),
+  );
+
+  // Trigger a discovery delta for third and hold its HTTP response.
+  holdNextDelta = true;
+  act(() =>
+    sockets.at(-1)?.onmessage?.({
+      data: JSON.stringify({ type: "changed", items: [third] }),
+    }),
+  );
+  await waitFor(() => expect(heldDelta).not.toBeNull());
+
+  // While the delta is in flight, remove first on the server and deliver the WS removed frame.
+  mocks.sessions = [second, third];
+  act(() =>
+    sockets.at(-1)?.onmessage?.({
+      data: JSON.stringify({ type: "removed", ids: ["first"] }),
+    }),
+  );
+
+  // Resolve the older in-flight delta with stale data still containing first.
+  act(() =>
+    heldDelta!.resolve(
+      Response.json({ data: [first, second, third], has_more: false, last_id: null }),
+    ),
+  );
+
+  // Follow-up delta must run and prune first while keeping third.
+  await waitFor(() =>
+    expect(screen.queryByRole("button", { name: "Session details: First" })).toBeNull(),
+  );
+  expect(screen.getByRole("button", { name: "Session details: Third" })).toBeTruthy();
+});
+
+it("discovers an older newly shared session via a bounded updated_after/updated_before window", async () => {
+  enableBoard("sessions");
+  const nowSec = Math.floor(Date.now() / 1000);
+  const current: BoardSession = {
+    id: "current",
+    title: "Current",
+    status: "idle",
+    updated_at: nowSec - 10,
+  };
+  const sharedOlder: BoardSession = {
+    id: "shared-older",
+    title: "Shared older",
+    status: "idle",
+    updated_at: nowSec - 5 * 3600,
+  };
+  mocks.sessions = [current];
+  const defaultFetch = mocks.fetch.getMockImplementation()!;
+  mocks.fetch.mockImplementation(async (path: string) => {
+    const url = new URL(path, "https://example.com");
+    if (url.pathname === "/v1/sessions" && !url.searchParams.has("archived_only")) {
+      const after = url.searchParams.get("updated_after");
+      const before = url.searchParams.get("updated_before");
+      const rows = mocks.sessions.filter((session) => {
+        if (session.archived) return false;
+        const ts = session.updated_at ?? 0;
+        if (after != null && ts < Number(after)) return false;
+        if (before != null && ts >= Number(before)) return false;
+        return true;
+      });
+      return Response.json({ data: rows, has_more: false, last_id: null });
+    }
+    return defaultFetch(path);
+  });
+
+  renderBoard();
+  // Idle sessions sit under the Online scope of the sessions page.
+  fireEvent.click(await screen.findByRole("button", { name: /^Online/ }));
+  await screen.findByRole("button", { name: "Session details: Current" });
+  await waitFor(() => expect(sockets.length).toBeGreaterThan(0));
+  await waitFor(() =>
+    expect(clients[0].isFetching({ queryKey: ["taskBoard", "sessions"] })).toBe(0),
+  );
+  const callsBefore = mocks.fetch.mock.calls.length;
+
+  mocks.sessions = [current, sharedOlder];
+  act(() =>
+    sockets.at(-1)?.onmessage?.({
+      data: JSON.stringify({ type: "changed", items: [sharedOlder] }),
+    }),
+  );
+
+  expect(await screen.findByRole("button", { name: "Session details: Shared older" })).toBeTruthy();
+  const deltaCalls = mocks.fetch.mock.calls
+    .slice(callsBefore)
+    .map(([path]) => new URL(String(path), "https://example.test"))
+    .filter((url) => url.pathname === "/v1/sessions");
+  expect(deltaCalls).toHaveLength(1);
+  expect(Number(deltaCalls[0].searchParams.get("updated_after"))).toBe(sharedOlder.updated_at! - 1);
+  expect(Number(deltaCalls[0].searchParams.get("updated_before"))).toBe(
+    sharedOlder.updated_at! + 2,
+  );
+});
+
+it("retries incomplete prompt details on subsequent WS items frames with refresh disabled", async () => {
+  localStorage.setItem(SESSION_NAVIGATION_STORAGE_KEY, JSON.stringify({ showTaskBoard: true }));
+  localStorage.setItem(
+    BOARD_PREFERENCES_KEY,
+    JSON.stringify({ defaultView: "sessions", refresh: 0 }),
+  );
+  const baseTs = Math.floor(Date.now() / 1000) - 30;
+  const awaiting: BoardSession = {
+    id: "awaiting",
+    title: "Awaiting prompt",
+    status: "waiting",
+    updated_at: baseTs,
+    pending_approval_ids: ["req-1"],
+    pending_elicitation_key: "rev-1",
+  };
+  mocks.sessions = [awaiting];
+  // Initial detail fetch returns no pending_elicitations yet (incomplete prompt snapshot).
+  mocks.prompts.awaiting = [];
+  mocks.promptRevisions.awaiting = "rev-1";
+
+  renderBoard();
+  await screen.findByRole("button", { name: "Session details: Awaiting prompt" });
+  await waitFor(() => expect(sockets.length).toBeGreaterThan(0));
+  await waitFor(() => expect(clients[0].isFetching()).toBe(0));
+  const promptCallsBefore = mocks.fetch.mock.calls.filter(([path]) =>
+    String(path).startsWith("/v1/sessions/awaiting"),
+  ).length;
+
+  // Prompt becomes available; a subsequent real WS items frame retries incomplete prompts.
+  mocks.prompts.awaiting = [{ id: "req-1", message: "Approve release?" }];
+  act(() =>
+    sockets.at(-1)?.onmessage?.({
+      data: JSON.stringify({
+        type: "changed",
+        items: [{ ...awaiting, runner_online: true, host_online: true }],
+      }),
+    }),
+  );
+  await waitFor(() => {
+    const promptCallsNow = mocks.fetch.mock.calls.filter(([path]) =>
+      String(path).startsWith("/v1/sessions/awaiting"),
+    ).length;
+    expect(promptCallsNow).toBeGreaterThan(promptCallsBefore);
+  });
+});
+
+it("recomputes memoized boardAttention when a snooze deadline expires", async () => {
+  vi.useFakeTimers();
+  try {
+    const baseMs = Date.UTC(2026, 11, 8, 12, 0, 0);
+    vi.setSystemTime(baseMs);
+    mocks.info = { task_board_enabled: true, task_board_native_attention_enabled: true };
+    localStorage.setItem(SESSION_NAVIGATION_STORAGE_KEY, JSON.stringify({ showTaskBoard: true }));
+    localStorage.setItem(
+      BOARD_PREFERENCES_KEY,
+      JSON.stringify({ defaultView: "sessions", refresh: 0 }),
+    );
+    const baseSec = Math.floor(baseMs / 1000);
+    const task: BoardTask = {
+      uid: "snoozed-1",
+      title: "Snoozed watched task",
+      progress: "in-process",
+      "omnigent.ai:source": "native",
+    };
+    mocks.tasks.mockImplementation(async (path: string) => {
+      const url = new URL(path, "https://example.test");
+      if (url.pathname.endsWith("/sources"))
+        return Response.json({
+          sources: [{ id: "native", name: "Omnigent", source: null }],
+        });
+      if (url.pathname.endsWith("/attention"))
+        return Response.json({
+          items: [
+            {
+              ref: "native/snoozed-1",
+              star: 1,
+              watch: true,
+              expected_by: baseSec - 3600,
+              effective_expected_by: baseSec - 3600,
+              snooze_until: baseSec + 5,
+              snooze_on_activity: false,
+              updated_at: baseSec - 60,
+              gone: false,
+              starred: true,
+              watched: true,
+              overdue: true,
+              waiting_on_me: false,
+              stalled: false,
+              stuck: false,
+              closed_unticked: false,
+              item: task,
+              session: null,
+            },
+          ],
+        });
+      return Response.json({
+        entries: url.searchParams.get("state") === "closed" ? [] : [task],
+        updated: new Date(baseMs).toISOString(),
+      });
+    });
+
+    const spy = vi.spyOn(boardAttentionData, "boardAttention");
+    renderBoard();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(screen.getByRole("button", { name: "0 Waiting on me" })).toBeTruthy();
+    const callsBefore = spy.mock.calls.length;
+
+    // Advancing past the 5-second snooze deadline recomputes boardAttention and surfaces the item.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    expect(spy.mock.calls.length).toBeGreaterThan(callsBefore);
+    expect(screen.getByRole("button", { name: "1 Waiting on me" })).toBeTruthy();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("does not overwrite a same-second WS patch or restore a removed session when an older full refresh finishes after a newer delta", async () => {
+  enableBoard("sessions");
+  const baseTs = Math.floor(Date.now() / 1000) - 60;
+  const first: BoardSession = {
+    id: "first",
+    title: "First",
+    status: "idle",
+    updated_at: baseTs,
+    pending_approval_ids: [],
+    pending_elicitation_key: undefined,
+  };
+  const doomed: BoardSession = {
+    id: "doomed",
+    title: "Doomed",
+    status: "idle",
+    updated_at: baseTs,
+  };
+  mocks.sessions = [first, doomed];
+  let holdFullRefresh: ReturnType<typeof holdListResponse> | null = null;
+  const defaultFetch = mocks.fetch.getMockImplementation()!;
+  mocks.fetch.mockImplementation(async (path: string) => {
+    const url = new URL(path, "https://example.com");
+    if (
+      url.pathname === "/v1/sessions" &&
+      !url.searchParams.has("archived_only") &&
+      !url.searchParams.has("updated_after") &&
+      holdFullRefresh
+    ) {
+      const gate = holdFullRefresh;
+      holdFullRefresh = null;
+      return gate.promise;
+    }
+    return defaultFetch(path);
+  });
+
+  renderBoard();
+  // Idle sessions sit under the Online scope of the sessions page.
+  fireEvent.click(await screen.findByRole("button", { name: /^Online/ }));
+  await screen.findByRole("button", { name: "Session details: First" });
+  await waitFor(() => expect(sockets.length).toBeGreaterThan(0));
+  await waitFor(() =>
+    expect(clients[0].isFetching({ queryKey: ["taskBoard", "sessions"] })).toBe(0),
+  );
+
+  // Start an older full refresh and hold it.
+  const fullGate = holdListResponse();
+  holdFullRefresh = fullGate;
+  const refreshPromise = clients[0].refetchQueries({ queryKey: ["taskBoard", "sessions"] });
+  await waitFor(() => expect(holdFullRefresh).toBeNull());
+
+  // While the full refresh is in flight:
+  // 1) WS patches `first` with same-second approval fields.
+  // 2) WS removes `doomed`, triggering a newer delta that returns the fresh `first` and omits `doomed`.
+  const freshFirst: BoardSession = {
+    ...first,
+    status: "waiting",
+    updated_at: baseTs,
+    pending_approval_ids: ["req-9"],
+    pending_elicitation_key: "elicit-9",
+  };
+  mocks.sessions = [freshFirst];
+  act(() => {
+    sockets.at(-1)?.onmessage?.({
+      data: JSON.stringify({ type: "changed", items: [freshFirst] }),
+    });
+    sockets.at(-1)?.onmessage?.({
+      data: JSON.stringify({ type: "removed", ids: ["doomed"] }),
+    });
+  });
+
+  // Wait for the newer delta to prune `doomed`.
+  await waitFor(() =>
+    expect(screen.queryByRole("button", { name: "Session details: Doomed" })).toBeNull(),
+  );
+
+  // Now the older full refresh resolves with stale [first, doomed].
+  await act(async () => {
+    fullGate.resolve(Response.json({ data: [first, doomed], has_more: false, last_id: null }));
+    await refreshPromise;
+  });
+
+  const cached = clients[0].getQueryData<{ rows: BoardSession[] }>(["taskBoard", "sessions"]);
+  expect(cached?.rows.some((session) => session.id === "doomed")).toBe(false);
+  const row = cached?.rows.find((session) => session.id === "first");
+  expect(row?.status).toBe("waiting");
+  expect(row?.pending_approval_ids).toEqual(["req-9"]);
+  expect(row?.pending_elicitation_key).toBe("elicit-9");
+});
+
+it("retains an in-flight discovery across a watch-set restart and discovers recently archived shared sessions", async () => {
+  localStorage.setItem(SESSION_NAVIGATION_STORAGE_KEY, JSON.stringify({ showTaskBoard: true }));
+  localStorage.setItem(
+    BOARD_PREFERENCES_KEY,
+    JSON.stringify({ defaultView: "sessions", refresh: 0 }),
+  );
+  const nowSec = Math.floor(Date.now() / 1000);
+  const first: BoardSession = {
+    id: "first",
+    title: "First",
+    status: "idle",
+    updated_at: nowSec - 60,
+  };
+  const second: BoardSession = {
+    id: "second",
+    title: "Second",
+    status: "idle",
+    updated_at: nowSec - 60,
+  };
+  const sharedActive: BoardSession = {
+    id: "shared-active",
+    title: "Shared active",
+    status: "running",
+    updated_at: nowSec - 10,
+  };
+  const sharedArchived: BoardSession = {
+    id: "shared-archived",
+    title: "Shared archived",
+    status: "idle",
+    archived: true,
+    updated_at: nowSec - 300,
+  };
+  mocks.sessions = [first, second];
+  let heldDiscovery: ReturnType<typeof holdListResponse> | null = null;
+  let holdFirstDelta = false;
+  const defaultFetch = mocks.fetch.getMockImplementation()!;
+  mocks.fetch.mockImplementation(async (path: string) => {
+    const url = new URL(path, "https://example.com");
+    if (
+      url.pathname === "/v1/sessions" &&
+      url.searchParams.has("updated_after") &&
+      holdFirstDelta
+    ) {
+      holdFirstDelta = false;
+      heldDiscovery = holdListResponse();
+      return heldDiscovery.promise;
+    }
+    return defaultFetch(path);
+  });
+
+  renderBoard();
+  // Idle sessions sit under the Online scope of the sessions page.
+  fireEvent.click(await screen.findByRole("button", { name: /^Online/ }));
+  await screen.findByRole("button", { name: "Session details: First" });
+  await waitFor(() => expect(sockets.length).toBeGreaterThan(0));
+  await waitFor(() =>
+    expect(clients[0].isFetching({ queryKey: ["taskBoard", "sessions"] })).toBe(0),
+  );
+
+  // Trigger discovery for sharedActive and hold its HTTP delta.
+  holdFirstDelta = true;
+  mocks.sessions = [first, sharedActive];
+  act(() =>
+    sockets.at(-1)?.onmessage?.({
+      data: JSON.stringify({ type: "changed", items: [sharedActive] }),
+    }),
+  );
+  await waitFor(() => expect(heldDiscovery).not.toBeNull());
+
+  // Force a watch-set restart (`ids` change) while the discovery delta is still in flight.
+  act(() => {
+    clients[0].setQueryData<{ rows: BoardSession[]; startedAt: number }>(
+      ["taskBoard", "sessions"],
+      (prev) => (prev ? { ...prev, rows: [first] } : prev),
+    );
+  });
+
+  // Resolve the superseded HTTP response; the new effect must re-fetch and surface sharedActive.
+  act(() =>
+    heldDiscovery!.resolve(
+      Response.json({ data: [first, sharedActive], has_more: false, last_id: null }),
+    ),
+  );
+  expect(
+    await screen.findByRole("button", { name: "Session details: Shared active" }),
+  ).toBeTruthy();
+
+  // Announcing a recently archived shared session must fetch archived_only and cache it.
+  mocks.sessions = [first, sharedActive, sharedArchived];
+  act(() =>
+    sockets.at(-1)?.onmessage?.({
+      data: JSON.stringify({ type: "changed", items: [sharedArchived] }),
+    }),
+  );
+  await waitFor(() => {
+    const cached = clients[0].getQueryData<{ rows: BoardSession[] }>(["taskBoard", "sessions"]);
+    expect(cached?.rows.some((session) => session.id === "shared-archived")).toBe(true);
+  });
+});
+
+it("does not invalidate session details when WS snapshot has nested nulls or reordered labels", async () => {
+  enableBoard("sessions");
+  const baseTs = Math.floor(Date.now() / 1000) - 60;
+  const httpRow = {
+    id: "first",
+    title: "First",
+    status: "idle" as const,
+    updated_at: baseTs,
+    labels: { a: "1", b: "2" },
+    family: { root_id: "first" },
+  } as unknown as BoardSession;
+  mocks.sessions = [httpRow];
+
+  renderBoard();
+  // Idle sessions sit under the Online scope of the sessions page.
+  fireEvent.click(await screen.findByRole("button", { name: /^Online/ }));
+  await screen.findByRole("button", { name: "Session details: First" });
+  await waitFor(() => expect(sockets.length).toBeGreaterThan(0));
+  await waitFor(() => expect(clients[0].isFetching()).toBe(0));
+
+  const detailCalls = () =>
+    mocks.fetch.mock.calls.filter(([path]) =>
+      String(path).startsWith("/v1/sessions/first?include_preview=true"),
+    ).length;
+  const before = detailCalls();
+
+  // Server WS snapshot includes nested null keys omitted by HTTP and reordered labels keys.
+  act(() =>
+    sockets.at(-1)?.onmessage?.({
+      data: JSON.stringify({
+        type: "snapshot",
+        items: [
+          {
+            id: "first",
+            title: "First",
+            status: "idle",
+            updated_at: baseTs,
+            runner_online: true,
+            host_online: true,
+            labels: { b: "2", a: "1" },
+            family: { root_id: "first", pinned_at: null },
+          },
+        ],
+      }),
+    }),
+  );
+  await waitFor(() => expect(clients[0].isFetching()).toBe(0));
+  expect(detailCalls()).toBe(before);
+});
+
+it("wakes attention deadlines past inclusive 24h cutoffs and at 20m silent-session onset", async () => {
+  vi.useFakeTimers();
+  try {
+    const baseMs = Date.UTC(2026, 11, 8, 12, 0, 0);
+    vi.setSystemTime(baseMs);
+    localStorage.setItem(SESSION_NAVIGATION_STORAGE_KEY, JSON.stringify({ showTaskBoard: true }));
+    localStorage.setItem(
+      BOARD_PREFERENCES_KEY,
+      JSON.stringify({ defaultView: "sessions", refresh: 0 }),
+    );
+    const baseSec = Math.floor(baseMs / 1000);
+    // Running session that is 19m55s idle (5 seconds before the 20-minute silent onset)
+    // plus a failed session whose 24h exception window expires in 2 seconds.
+    mocks.sessions = [
+      {
+        id: "almost-silent",
+        title: "Almost silent",
+        status: "running",
+        updated_at: baseSec - 1195,
+      },
+      {
+        id: "expiring-fail",
+        title: "Expiring failure",
+        status: "failed",
+        updated_at: baseSec - 86_398,
+        ended_at: baseSec - 86_398,
+      },
+    ];
+
+    renderBoard();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    expect(screen.getByRole("button", { name: "1 Exceptions" })).toBeTruthy();
+
+    // Advancing 2s crosses the inclusive 24h cutoff -> expiring-fail drops from Exceptions.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2_100);
+    });
+    // The exceptions chip hides at zero.
+    expect(screen.queryByRole("button", { name: /Exceptions/ })).toBeNull();
+
+    // Advancing 4s more crosses the 20-minute silent onset -> useBoardSilentSessions probes
+    // /items and marks almost-silent as a silent-session exception.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(4_000);
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    expect(
+      mocks.fetch.mock.calls.some(([path]) =>
+        String(path).includes("/v1/sessions/almost-silent/items"),
+      ),
+    ).toBe(true);
+    expect(screen.getByRole("button", { name: "1 Exceptions" })).toBeTruthy();
+  } finally {
+    vi.useRealTimers();
+  }
 });
