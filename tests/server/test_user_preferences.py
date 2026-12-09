@@ -2211,6 +2211,11 @@ async def test_preferences_api_validates_and_merges_the_task_board_namespace(
             json={"value": {"quotaOrder": ["account-2", "account-1"], "pinnedQuota": []}},
         )
         assert ordered.status_code == 200, ordered.text
+        doc_filter = {"id": "design", "name": "Designs", "suffix": "_design.md html"}
+        saved = await client.patch(
+            patch_url, headers=headers, json={"value": {"docFilters": [doc_filter]}}
+        )
+        assert saved.status_code == 200, saved.text
         # Unknown fields and nested keys are rejected, including on partial PATCH.
         for invalid in (
             {"replyTier": "yes"},
@@ -2232,6 +2237,9 @@ async def test_preferences_api_validates_and_merges_the_task_board_namespace(
             {"pins": {"other": ["task-1"]}},
             {"quotaOrder": [1]},
             {"quotaOrder": [f"account-{index}" for index in range(65)]},
+            {"docFilters": [{"id": "d", "name": "D", "kind": "video"}]},
+            {"docFilters": [{"id": "d", "name": "D", "extra": True}]},
+            {"docFilters": [{"id": f"d{index}", "name": "D"} for index in range(21)]},
         ):
             rejected = await client.patch(patch_url, headers=headers, json={"value": invalid})
             assert rejected.status_code == 422, rejected.text
@@ -2241,6 +2249,7 @@ async def test_preferences_api_validates_and_merges_the_task_board_namespace(
             "replyTier": True,
             "quotaOrder": ["account-2", "account-1"],
             "pinnedQuota": [],
+            "docFilters": [doc_filter],
         }
         other = await client.get("/v1/me", headers={"x-test-user": "other@example.test"})
         assert other.json()["preferences"] is None

@@ -2328,6 +2328,19 @@ class _BoardSavedView(_BoardSavedFilter):
     foldedLanes: list[str] = Field(default_factory=list)
 
 
+class _BoardDocFilter(BaseModel):
+    """A saved documents filter: name text, suffixes, file kind and time range."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    id: Annotated[str, Field(min_length=1, max_length=64)]
+    name: Annotated[str, Field(min_length=1, max_length=40)]
+    q: Annotated[str, Field(max_length=200)] = ""
+    suffix: Annotated[str, Field(max_length=200)] = ""
+    kind: Literal["all", "html", "md", "image", "pdf", "other"] = "all"
+    time: Literal["today", "7d", "all"] = "7d"
+
+
 @with_config(ConfigDict(extra="forbid", strict=True))
 class _BoardPreferences(TypedDict, total=False):
     defaultView: Literal["sessions", "routes", "log", "history", "today"]
@@ -2349,6 +2362,7 @@ class _BoardPreferences(TypedDict, total=False):
     laneOrder: list[str]
     savedViews: list[_BoardSavedView]
     savedFilters: list[_BoardSavedFilter]
+    docFilters: Annotated[list[_BoardDocFilter], Field(max_length=20)]
     doneDays: Annotated[int, Field(ge=0, le=90)]
     doneMin: Annotated[int, Field(ge=0, le=50)]
     maxUnits: Annotated[int, Field(ge=1, le=50)]
