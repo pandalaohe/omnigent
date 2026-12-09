@@ -290,6 +290,7 @@ def test_task_board_display_switch_and_source_list(
             ]
         },
     )
+    browser_contract.json("/v1/me/tasks/follows", {"follows": [], "notices": []})
     browser_contract.json(
         "/v1/me/tasks/tree",
         lambda incoming: {
@@ -880,6 +881,7 @@ def test_task_board_display_switch_and_source_list(
         "omnigent.ai:project": "src:example",
         "omnigent.ai:group": {"id": "group-1", "name": "Group 2"},
     }
+    browser_contract.json("/v1/me/tasks/follows", {"follows": [], "notices": []})
     browser_contract.json(
         "/v1/me/tasks/tree",
         {
@@ -1458,6 +1460,7 @@ def test_task_board_attention_ui_layout(
             {"session": "sess-worker", "from": (now - timedelta(hours=30)).isoformat()}
         ],
     }
+    browser_contract.json("/v1/me/tasks/follows", {"follows": [], "notices": []})
     browser_contract.json(
         "/v1/me/tasks/tree",
         {
@@ -2089,6 +2092,7 @@ def test_task_board_tree_accordion_caps_and_470_done(
             "projects": [],
         }
 
+    browser_contract.json("/v1/me/tasks/follows", {"follows": [], "notices": []})
     browser_contract.json("/v1/me/tasks/tree", tree_response)
     browser_contract.json("/v1/me/tasks/overview", overview_response)
     browser_contract.json("/v1/me/tasks", tasks_response)

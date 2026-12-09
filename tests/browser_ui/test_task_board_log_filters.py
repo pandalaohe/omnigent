@@ -107,6 +107,7 @@ def test_task_board_log_filters_and_sort(
     browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
     browser_contract.json("/v1/sessions", {"data": [], "has_more": False, "last_id": None})
     entries = _entries(now)
+    browser_contract.json("/v1/me/tasks/follows", {"follows": [], "notices": []})
     browser_contract.json(
         "/v1/me/tasks/sources",
         {"sources": [{"id": "example", "name": "Example tracker", "issues": []}]},

@@ -368,6 +368,7 @@ def test_task_board_status_and_detail_layout(
     browser_contract.json(
         "/v1/me/tasks/sources", {"sources": [{"id": "example", "name": "Example"}]}
     )
+    browser_contract.json("/v1/me/tasks/follows", {"follows": [], "notices": []})
     browser_contract.json(
         "/v1/me/tasks/tree",
         {

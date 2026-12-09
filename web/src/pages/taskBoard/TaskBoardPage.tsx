@@ -2,6 +2,7 @@ import { Segmented } from "@/components/ui/segmented";
 import { boardAttention, countWaitingRows } from "./boardAttentionData";
 import { TaskBoardAttention } from "./TaskBoardAttention";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import {
   CheckIcon,
   CircleAlertIcon,
@@ -16,6 +17,7 @@ import {
 import { taskBoardNativeAttentionAvailable } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { Button } from "@/components/ui/button";
+import { showToast } from "@/components/ui/toast";
 import { useLocation, useNavigate } from "@/lib/routing";
 import { Spinner } from "@/components/ui/spinner";
 import { taskIdentity, useTaskBoardData, type BoardTask, type TaskSource } from "./taskBoardData";
@@ -69,6 +71,12 @@ import {
 } from "./taskBoardOverviewData";
 import { TaskBoardOverview, TaskBoardOverviewWaitDrawer } from "./TaskBoardOverview";
 import { TaskBoardTimelinePage, type TimelineTarget } from "./TaskBoardTimeline";
+import {
+  deleteTaskBoardFollow,
+  makeFollowScopeId,
+  putTaskBoardFollow,
+  useTaskBoardFollows,
+} from "./taskBoardFollowsData";
 
 const EMPTY_ATTENTION_ITEMS: AttentionRowRecord[] = [];
 const EMPTY_SESSIONS: BoardSession[] = [];
@@ -136,6 +144,8 @@ function TaskBoardContent({
 }) {
   const location = useLocation();
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  const [followToggling, setFollowToggling] = useState(false);
   const timelineRoute = useMemo(() => parseTimelineHash(location.hash), [location.hash]);
   const timelineReturnRef = useRef<{
     view: ReturnType<typeof useBoardPreferences>[0]["view"];
@@ -211,6 +221,47 @@ function TaskBoardContent({
     !panelSessionId && !linkedFromList && Boolean(sidePanelTaskRef),
   );
   const linkedTask = linkedFromList ?? singleItemQuery.data;
+  const activeCardTask = linkedTask ?? selected;
+  const cardFollowsQuery = useTaskBoardFollows(Boolean(activeCardTask));
+  const cardSeriesScopeId = useMemo(() => {
+    if (!activeCardTask) return null;
+    const src = activeCardTask["omnigent.ai:source"];
+    const projectKey =
+      activeCardTask["omnigent.ai:project"] ?? (src !== "native" ? `src:${src}` : "");
+    const groupId = activeCardTask["omnigent.ai:group"]?.id ?? "";
+    return makeFollowScopeId("series", projectKey, groupId);
+  }, [activeCardTask]);
+  const cardSeriesFollowed = useMemo(() => {
+    if (!cardSeriesScopeId) return false;
+    return (cardFollowsQuery.data?.follows ?? []).some(
+      (f) => f.scope_kind === "series" && f.scope_id === cardSeriesScopeId,
+    );
+  }, [cardFollowsQuery.data?.follows, cardSeriesScopeId]);
+  const handleToggleCardSeriesFollow = useCallback(async () => {
+    if (!cardSeriesScopeId || followToggling) return;
+    setFollowToggling(true);
+    try {
+      if (cardSeriesFollowed) {
+        await deleteTaskBoardFollow("series", cardSeriesScopeId);
+        showToast(t("tree.unfollowedToast"));
+      } else {
+        await putTaskBoardFollow({ scope_kind: "series", scope_id: cardSeriesScopeId });
+        showToast(t("tree.followedToast"));
+      }
+      await queryClient.invalidateQueries({ queryKey: ["taskBoard", "follows"] });
+    } catch {
+      showToast(t("tree.followFailedToast"));
+    } finally {
+      setFollowToggling(false);
+    }
+  }, [cardSeriesFollowed, cardSeriesScopeId, followToggling, queryClient]);
+  const cardFollowAction = cardSeriesScopeId
+    ? {
+        followed: cardSeriesFollowed,
+        pending: followToggling,
+        onToggle: () => void handleToggleCardSeriesFollow(),
+      }
+    : undefined;
 
   const silentSessions = useBoardSilentSessions(sessions);
   const silentIds = useMemo(
@@ -388,6 +439,7 @@ function TaskBoardContent({
       sessions={sessions}
       onSelect={select}
       onClose={closeDetail}
+      followSeries={cardFollowAction}
     />
   );
 
@@ -760,6 +812,7 @@ function TaskBoardContent({
             sourceCache={tasksQuery.data?.sourceCaches?.[linkedTask["omnigent.ai:source"]]}
             tasks={sidePanelTasks.length ? sidePanelTasks : [linkedTask]}
             sessions={prompts.sessions}
+            followSeries={cardFollowAction}
             onSelect={(task) => {
               // A related task the board has not loaded joins the panel's context to open.
               if (isLookupSummary(task))

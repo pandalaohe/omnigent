@@ -28348,6 +28348,35 @@
         "title": "WriteOutcome",
         "type": "object"
       },
+      "_FollowUpsert": {
+        "additionalProperties": false,
+        "properties": {
+          "keep_until_new": {
+            "default": false,
+            "title": "Keep Until New",
+            "type": "boolean"
+          },
+          "scope_id": {
+            "maxLength": 160,
+            "title": "Scope Id",
+            "type": "string"
+          },
+          "scope_kind": {
+            "enum": [
+              "project",
+              "series"
+            ],
+            "title": "Scope Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope_kind",
+          "scope_id"
+        ],
+        "title": "_FollowUpsert",
+        "type": "object"
+      },
       "_HarnessPatch": {
         "additionalProperties": false,
         "properties": {
@@ -35726,6 +35755,131 @@
           }
         },
         "summary": "Read Counts"
+      }
+    },
+    "/v1/me/tasks/follows": {
+      "delete": {
+        "operationId": "delete_follow_v1_me_tasks_follows_delete",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "scope_kind",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "project",
+                    "series"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Scope Kind"
+            }
+          },
+          {
+            "in": "query",
+            "name": "scope_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 160,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Scope Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "notice_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Notice Id"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Follow"
+      },
+      "get": {
+        "operationId": "read_follows_v1_me_tasks_follows_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Read Follows"
+      },
+      "put": {
+        "operationId": "put_follow_v1_me_tasks_follows_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_FollowUpsert"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Follow"
       }
     },
     "/v1/me/tasks/history": {

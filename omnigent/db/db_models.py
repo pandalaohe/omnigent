@@ -3313,6 +3313,22 @@ class SqlTaskBoardAttentionEvent(OmnigentBase):
     )
 
 
+class SqlTaskBoardFollow(OmnigentBase):
+    """Per-user followed project or series scopes on the task board."""
+
+    __tablename__ = "task_board_follows"
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
+    )
+    owner_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    scope_kind: Mapped[str] = mapped_column(_task_board_key(16), primary_key=True)
+    scope_id: Mapped[str] = mapped_column(_task_board_key(160), primary_key=True)
+    created_at: Mapped[float] = mapped_column(Double, nullable=False)
+    keep_until_new: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=false()
+    )
+
+
 class SqlAttentionReminder(OmnigentBase):
     __tablename__ = "attention_reminders"
     workspace_id: Mapped[int] = mapped_column(

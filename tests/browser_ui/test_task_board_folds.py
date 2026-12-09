@@ -154,6 +154,7 @@ def _board(page: Page, browser_contract: BrowserContract) -> list[list[dict[str,
         *(_child_summary(i) for i in range(3)),
     ]
     browser_contract.json("/v1/me/tasks", {"entries": listed, "updated": _stamp(NOW)})
+    browser_contract.json("/v1/me/tasks/follows", {"follows": [], "notices": []})
     browser_contract.json(
         "/v1/me/tasks/tree",
         {
