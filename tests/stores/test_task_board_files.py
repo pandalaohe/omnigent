@@ -348,7 +348,15 @@ async def test_snapshot_publication_indexes_and_staging_hides(
     t1 = _task("s-1", "a.md", "b.md", updated="2026-12-08T10:00:00Z")
     t2 = _task("s-2", "c.md", updated="2026-12-08T10:00:00Z")
 
-    def op(snap: str, base: str | None, seq: int, name: str, entries: list, **kw: Any) -> dict:
+    def op(
+        snap: str,
+        base: str | None,
+        seq: int,
+        name: str,
+        entries: list,
+        removed: tuple = (),
+        **kw: Any,
+    ) -> dict:
         updated = f"2026-12-08T1{seq}:00:00Z"
         meta = {
             "@type": "Group",
@@ -357,7 +365,7 @@ async def test_snapshot_publication_indexes_and_staging_hides(
             "sequence": seq,
             "omnigent.ai:sourceDisplay": {"version": 1, "asOf": updated, "timeZone": "UTC"},
         }
-        removed = kw.get("removedUids", [])
+        removed_uids = list(removed)
         doc = {
             "group": meta,
             "tasks": sorted([t1, t2], key=lambda t: t["uid"]),
@@ -367,7 +375,7 @@ async def test_snapshot_publication_indexes_and_staging_hides(
             "id": snap,
             "baseId": base,
             "chunkCount": 1,
-            "expectedTaskCount": 2 - len(removed),
+            "expectedTaskCount": 2 - len(removed_uids),
             "contentHash": digest(doc),
             "coverageFrom": "2026-12-01",
             "coverageTo": "2026-12-09",
@@ -396,10 +404,12 @@ async def test_snapshot_publication_indexes_and_staging_hides(
         await put(op("snap-1", None, 1, "publish", []))
         assert _assert_rollup(db_uri)[1] == {("src:snap", "g1"): (3, 2)}
         # A replacement snapshot stages: the source is hidden until it publishes.
-        await put(op("snap-2", "snap-1", 2, "begin", [], removedUids=["s-2"]))
+        await put(op("snap-2", "snap-1", 2, "begin", [], ("s-2",)))
         assert _assert_rollup(db_uri) == ({}, {})
-        await put(op("snap-2", "snap-1", 2, "append", [], chunkIndex=0, removedUids=["s-2"]))
-        await put(op("snap-2", "snap-1", 2, "publish", [], removedUids=["s-2"]))
+        await put(
+            op("snap-2", "snap-1", 2, "append", [], ("s-2",), chunkIndex=0, removedUids=["s-2"])
+        )
+        await put(op("snap-2", "snap-1", 2, "publish", [], ("s-2",)))
     _hosts, series = _assert_rollup(db_uri)
     # The removed task is gone (archived) but still indexed, closed.
     assert series == {("src:snap", "g1"): (3, 2)}
@@ -407,8 +417,8 @@ async def test_snapshot_publication_indexes_and_staging_hides(
 
 
 def test_native_items_without_files_index_nothing(db_uri: str, store: TaskBoardStore) -> None:
-    created = store.native_create(OWNER, OWNER, {"title": "Native", "omnigent.ai:project": "p"})
-    store.native_patch(OWNER, OWNER, created["uid"], {"omnigent.ai:project": "q"})
+    created = store.native_create(OWNER, OWNER, {"title": "Native"})
+    store.native_patch(OWNER, OWNER, created["uid"], {"title": "Native, renamed"})
     assert _rows(db_uri) == []
     assert _assert_rollup(db_uri) == ({}, {})
 
@@ -637,7 +647,7 @@ async def test_files_routes(db_uri: str, store: TaskBoardStore) -> None:
         ).json()
         assert [f["name"] for f in files["files"]] == ["a.md", "b.html"]
         bad = await client.get("/v1/me/tasks/files/tasks", params={"scope": "series"})
-        assert bad.status_code == 400
+        assert bad.status_code == 422
         overview = (
             await client.get("/v1/me/tasks/overview", params={"since": "2026-12-08T00:00:00Z"})
         ).json()

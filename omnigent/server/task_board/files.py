@@ -658,13 +658,16 @@ def read_files_tree(
                 )
             )
         )
+        # A Result has keys(), so dict() needs its rows as a list of pairs.
         open_counts = dict(
             session.execute(
                 select(SqlTaskBoardScopeCount.group_id, SqlTaskBoardScopeCount.open_n).where(
                     *_scope(SqlTaskBoardScopeCount, owner),
                     SqlTaskBoardScopeCount.project_key == project_key,
                 )
-            ).tuples()
+            )
+            .tuples()
+            .all()
         )
         newest: dict[str, Any] = {}
         for group_id, _files_n, _tasks_n in rollup:
