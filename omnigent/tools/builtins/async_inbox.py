@@ -399,7 +399,9 @@ class SysCancelAsyncTool(SysCancelTaskTool):
         Return the OpenAI-format tool schema.
 
         Uses ``handle_id`` as the canonical argument, retaining ``task_id``
-        for legacy callers. Rejects unrelated argument names.
+        for legacy callers. Rejects unrelated argument names. Both keys stay
+        optional here: Anthropic rejects a top-level ``anyOf``, so the
+        handlers enforce that one of them is given.
 
         :returns: Dict with ``"type": "function"`` and a
             ``"function"`` sub-dict.
@@ -426,7 +428,6 @@ class SysCancelAsyncTool(SysCancelTaskTool):
                             "description": "Legacy alias for handle_id; prefer handle_id.",
                         },
                     },
-                    "anyOf": [{"required": ["handle_id"]}, {"required": ["task_id"]}],
                     "additionalProperties": False,
                 },
             },

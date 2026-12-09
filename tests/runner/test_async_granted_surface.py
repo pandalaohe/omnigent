@@ -333,6 +333,48 @@ async def test_system_tool_argument_keys_match_each_advertised_schema(
                 assert key in result["error"], (name, key)
 
 
+async def test_advertised_tool_parameters_have_no_top_level_combinator(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Anthropic rejects the whole request when one tool's input schema has these at the top."""
+    monkeypatch.setattr("omnigent.runtime.get_terminal_registry", Mock)
+    spec = AgentSpec(
+        spec_version=1,
+        async_enabled=True,
+        spawn=True,
+        timers=True,
+        agent_session_sharing=SharePolicy.PUBLIC,
+        terminals={"shell": TerminalEnvSpec()},
+        os_env=OSEnvSpec(),
+        tools=ToolsConfig(agents=["worker"]),
+        sub_agents=[AgentSpec(spec_version=1, name="worker")],
+    )
+    manager = tool_dispatch.ToolManager(
+        spec,
+        peer_messaging_enabled=True,
+        session_open_enabled=True,
+        os_env_schema_only=True,
+        skill_registry=[],
+    )
+    try:
+        parameters = {
+            s["function"]["name"]: s["function"]["parameters"] for s in manager.get_tool_schemas()
+        }
+    finally:
+        manager.shutdown()
+    relay = tool_dispatch.build_native_relay_tool_schemas(
+        spec, peer_messaging_enabled=True, session_open_enabled=True
+    )
+    parameters.update({s["name"]: s["parameters"] for s in relay})
+    assert "sys_cancel_async" in parameters
+
+    forbidden = {"anyOf", "oneOf", "allOf", "not", "enum", "if", "then", "else"}
+    offenders = {
+        name: sorted(forbidden & set(p)) for name, p in parameters.items() if forbidden & set(p)
+    }
+    assert offenders == {}
+
+
 @pytest.mark.parametrize(
     "extra_schema",
     [
@@ -368,6 +410,16 @@ async def test_cancel_async_accepts_canonical_and_legacy_handle_keys(id_key: str
         assert cancel_event.is_set()
     finally:
         await task
+
+
+async def test_cancel_async_without_a_handle_key_is_an_error() -> None:
+    output = await tool_dispatch.execute_tool(
+        tool_name="sys_cancel_async",
+        arguments=json.dumps({}),
+        agent_spec=AgentSpec(spec_version=1),
+        session_async_tasks={},
+    )
+    assert output == 'Error: sys_cancel_async requires "handle_id"'
 
 
 @pytest.mark.parametrize("harness", ["claude-native", "cursor-native", "kiro-native"])
