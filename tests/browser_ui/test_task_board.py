@@ -438,11 +438,11 @@ def test_task_board_display_switch_and_source_list(
             "projects": [
                 {
                     "project": "src:example",
-                    "opened": 5,
-                    "closed": 2,
                     "open": 3,
+                    "done": 2,
+                    "cancelled": 0,
                     "firstAt": "2026-10-01T00:00:00Z",
-                    "lastClosedAt": "2026-11-06T06:00:00Z",
+                    "lastDoneAt": "2026-11-06T06:00:00Z",
                 }
             ]
         },
@@ -1183,11 +1183,11 @@ def test_task_board_history_summary_and_query_fit(
             "projects": [
                 {
                     "project": project,
-                    "opened": 1200 - index,
-                    "closed": 1100 - index,
                     "open": 100,
+                    "done": 1065 - index,
+                    "cancelled": 35,
                     "firstAt": "2026-09-12T00:00:00Z",
-                    "lastClosedAt": closed_at,
+                    "lastDoneAt": closed_at,
                 }
                 for index, project in enumerate(projects)
             ]
