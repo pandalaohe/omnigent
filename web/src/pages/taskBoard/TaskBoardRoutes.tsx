@@ -147,6 +147,54 @@ function displaySeriesName(id: string, name?: string | null): string {
   return t("tree.ungroupedSeries");
 }
 
+function FollowNoticeRow({
+  notice,
+  displayName,
+  undoDisabled,
+  dismissDisabled,
+  onUndo,
+  onDismiss,
+  onMounted,
+}: {
+  notice: TaskBoardFollowNotice;
+  displayName: string;
+  undoDisabled: boolean;
+  dismissDisabled: boolean;
+  onUndo: (notice: TaskBoardFollowNotice) => void;
+  onDismiss: (notice: TaskBoardFollowNotice) => void;
+  onMounted: (notice: TaskBoardFollowNotice) => void;
+}) {
+  useEffect(() => {
+    onMounted(notice);
+  }, [notice, onMounted]);
+
+  return (
+    <div role="status" className="tb-tree-unfollow-notice">
+      <CircleCheckIcon className="size-3.5 tb-tree-unfollow-icon" aria-hidden="true" />
+      <span className="tb-tree-unfollow-body">
+        <span>{t("tree.autoUnfollowed", { name: displayName })}</span>
+        <button
+          type="button"
+          className="tb-tree-unfollow-undo"
+          disabled={undoDisabled}
+          onClick={() => onUndo(notice)}
+        >
+          {t("tree.autoUnfollowUndo")}
+        </button>
+      </span>
+      <button
+        type="button"
+        className="tb-tree-unfollow-dismiss"
+        aria-label={t("tree.dismissNotice")}
+        disabled={dismissDisabled}
+        onClick={() => onDismiss(notice)}
+      >
+        <XIcon className="size-3" aria-hidden="true" />
+      </button>
+    </div>
+  );
+}
+
 function TaskTreeRow({
   task,
   depth,
@@ -591,7 +639,8 @@ export function TaskBoardRoutes({
   const canRenderFollows =
     !(treeQuery.isError && !treeQuery.data) && !(treeQuery.isPending && !treeQuery.data);
 
-  // One-shot auto-unfollow notices: acknowledge server-side only once the tree surface can render them.
+  // Stage incoming one-shot notices into displayedNotices once the tree surface can render them;
+  // server acknowledgment runs from FollowNoticeRow's post-commit effect after the row mounts.
   useEffect(() => {
     if (!canRenderFollows) return;
     const incoming = followsQuery.data?.notices;
@@ -604,8 +653,12 @@ export function TaskBoardRoutes({
       const existing = new Set(prev.map((n) => `${n.id}@${n.time}`));
       return [...fresh.filter((n) => !existing.has(`${n.id}@${n.time}`)), ...prev];
     });
-    for (const notice of fresh) {
+  }, [canRenderFollows, followsQuery.data?.notices]);
+
+  const handleAckMountedNotice = useCallback(
+    (notice: TaskBoardFollowNotice) => {
       const key = `${notice.id}@${notice.time}`;
+      if (ackedNoticeKeysRef.current.has(key)) return;
       ackedNoticeKeysRef.current.add(key);
       void dismissTaskBoardFollowNotice(notice.id)
         .then(() => {
@@ -624,8 +677,9 @@ export function TaskBoardRoutes({
         .catch(() => {
           ackedNoticeKeysRef.current.delete(key);
         });
-    }
-  }, [canRenderFollows, followsQuery.data?.notices, queryClient]);
+    },
+    [queryClient],
+  );
 
   // Default accordion selection to the first followed scope, falling back to the first project.
   useEffect(() => {
@@ -1537,32 +1591,16 @@ export function TaskBoardRoutes({
                   const displayName =
                     notice.scope_kind === "series" ? clipDisplayColumns(rawName, 20) : rawName;
                   return (
-                    <div key={notice.id} role="status" className="tb-tree-unfollow-notice">
-                      <CircleCheckIcon
-                        className="size-3.5 tb-tree-unfollow-icon"
-                        aria-hidden="true"
-                      />
-                      <span className="tb-tree-unfollow-body">
-                        <span>{t("tree.autoUnfollowed", { name: displayName })}</span>
-                        <button
-                          type="button"
-                          className="tb-tree-unfollow-undo"
-                          disabled={pendingFollowKey === `${notice.scope_kind}:${notice.scope_id}`}
-                          onClick={() => void handleUndoNotice(notice)}
-                        >
-                          {t("tree.autoUnfollowUndo")}
-                        </button>
-                      </span>
-                      <button
-                        type="button"
-                        className="tb-tree-unfollow-dismiss"
-                        aria-label={t("tree.dismissNotice")}
-                        disabled={dismissingNoticeId === notice.id}
-                        onClick={() => void handleDismissNotice(notice)}
-                      >
-                        <XIcon className="size-3" aria-hidden="true" />
-                      </button>
-                    </div>
+                    <FollowNoticeRow
+                      key={`${notice.id}@${notice.time}`}
+                      notice={notice}
+                      displayName={displayName}
+                      undoDisabled={pendingFollowKey === `${notice.scope_kind}:${notice.scope_id}`}
+                      dismissDisabled={dismissingNoticeId === notice.id}
+                      onUndo={(n) => void handleUndoNotice(n)}
+                      onDismiss={(n) => void handleDismissNotice(n)}
+                      onMounted={handleAckMountedNotice}
+                    />
                   );
                 })}
               </section>

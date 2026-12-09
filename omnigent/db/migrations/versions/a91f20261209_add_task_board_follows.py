@@ -22,7 +22,7 @@ def _key(length: int) -> sa.String:
 
 
 def upgrade() -> None:
-    """Create the task_board_follows table."""
+    """Create the task_board_follows table and notice lookup index."""
     op.create_table(
         "task_board_follows",
         sa.Column("workspace_id", sa.BigInteger(), nullable=False, server_default="0"),
@@ -33,10 +33,19 @@ def upgrade() -> None:
         sa.Column("keep_until_new", sa.Boolean(), nullable=False, server_default=sa.false()),
         sa.PrimaryKeyConstraint("workspace_id", "owner_id", "scope_kind", "scope_id"),
     )
+    op.create_index(
+        "ix_task_board_attention_events_owner_ref_time",
+        "task_board_attention_events",
+        ["workspace_id", "owner_id", "ref", "time", "event_id"],
+    )
     flush_cockroachdb_schema_change()
 
 
 def downgrade() -> None:
-    """Drop the task_board_follows table."""
+    """Drop the notice lookup index and task_board_follows table."""
+    op.drop_index(
+        "ix_task_board_attention_events_owner_ref_time",
+        table_name="task_board_attention_events",
+    )
     op.drop_table("task_board_follows")
     flush_cockroachdb_schema_change()

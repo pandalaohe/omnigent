@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import uuid
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -33,13 +34,89 @@ _MAX_GROUP_ID = 64
 _BATCH_CHUNK = 250
 
 
-def make_follow_notice_id(scope_kind: str, scope_id: str) -> str:
-    """Deterministic notice event_id per (scope_kind, scope_id) for O(1) PK cleanup."""
+def _legacy_deterministic_notice_id(scope_kind: str, scope_id: str) -> str:
     digest = hashlib.sha256(f"{scope_kind}:{scope_id}".encode()).hexdigest()[:32]
     return f"f:{digest}"
 
 
-def _upsert_follow_notice(
+def make_follow_notice_prefix(scope_kind: str, scope_id: str) -> str:
+    """Alphanumeric PK-range prefix for all notices belonging to (scope_kind, scope_id)."""
+    digest = hashlib.sha256(f"{scope_kind}:{scope_id}".encode()).hexdigest()[:32]
+    return f"f{digest}"
+
+
+def make_follow_notice_id(scope_kind: str, scope_id: str) -> str:
+    """Unique per-event notice event_id carrying an indexed scope prefix."""
+    return f"{make_follow_notice_prefix(scope_kind, scope_id)}a{uuid.uuid4().hex[:16]}"
+
+
+def _delete_scope_follow_notices(
+    session: Session,
+    *,
+    ws: int,
+    owner: str,
+    scope_kind: str,
+    scope_id: str,
+    check_legacy_window: bool = False,
+) -> int:
+    """Delete pending notices for one scope via PK range scan (plus bounded legacy fallback)."""
+    prefix = make_follow_notice_prefix(scope_kind, scope_id)
+    rows = list(
+        session.scalars(
+            select(SqlTaskBoardAttentionEvent).where(
+                SqlTaskBoardAttentionEvent.workspace_id == ws,
+                SqlTaskBoardAttentionEvent.owner_id == owner,
+                SqlTaskBoardAttentionEvent.ref == FOLLOW_NOTICE_REF,
+                SqlTaskBoardAttentionEvent.event_id >= prefix,
+                SqlTaskBoardAttentionEvent.event_id < f"{prefix}z",
+            )
+        )
+    )
+    deleted = 0
+    for row in rows:
+        payload = row.payload or {}
+        if (
+            row.kind == FOLLOW_NOTICE_KIND
+            and payload.get("scope_kind") == scope_kind
+            and payload.get("scope_id") == scope_id
+        ):
+            session.delete(row)
+            deleted += 1
+
+    # Also consume any pre-prefix deterministic id ("f:<digest>") by O(1) PK lookup.
+    legacy_det = session.get(
+        SqlTaskBoardAttentionEvent,
+        (ws, owner, FOLLOW_NOTICE_REF, _legacy_deterministic_notice_id(scope_kind, scope_id)),
+    )
+    if legacy_det is not None and legacy_det.kind == FOLLOW_NOTICE_KIND:
+        session.delete(legacy_det)
+        deleted += 1
+
+    if check_legacy_window and deleted == 0:
+        # Bounded O(1) check of the visible top-50 index window for pre-fix UUID notice rows.
+        recent = session.scalars(
+            select(SqlTaskBoardAttentionEvent)
+            .where(
+                SqlTaskBoardAttentionEvent.workspace_id == ws,
+                SqlTaskBoardAttentionEvent.owner_id == owner,
+                SqlTaskBoardAttentionEvent.ref == FOLLOW_NOTICE_REF,
+                SqlTaskBoardAttentionEvent.kind == FOLLOW_NOTICE_KIND,
+            )
+            .order_by(
+                SqlTaskBoardAttentionEvent.time.desc(),
+                SqlTaskBoardAttentionEvent.event_id.desc(),
+            )
+            .limit(FOLLOW_NOTICE_LIMIT)
+        )
+        for row in recent:
+            payload = row.payload or {}
+            if payload.get("scope_kind") == scope_kind and payload.get("scope_id") == scope_id:
+                session.delete(row)
+                deleted += 1
+    return deleted
+
+
+def _replace_follow_notice(
     session: Session,
     *,
     ws: int,
@@ -50,20 +127,15 @@ def _upsert_follow_notice(
     actor: str,
     payload: dict[str, Any],
 ) -> None:
-    notice_id = make_follow_notice_id(scope_kind, scope_id)
-    existing = session.get(SqlTaskBoardAttentionEvent, (ws, owner, FOLLOW_NOTICE_REF, notice_id))
-    if existing is not None:
-        existing.time = now
-        existing.actor = actor
-        existing.kind = FOLLOW_NOTICE_KIND
-        existing.payload = payload
-        return
+    _delete_scope_follow_notices(
+        session, ws=ws, owner=owner, scope_kind=scope_kind, scope_id=scope_id
+    )
     session.add(
         SqlTaskBoardAttentionEvent(
             workspace_id=ws,
             owner_id=owner,
             ref=FOLLOW_NOTICE_REF,
-            event_id=notice_id,
+            event_id=make_follow_notice_id(scope_kind, scope_id),
             time=now,
             actor=actor,
             kind=FOLLOW_NOTICE_KIND,
@@ -283,7 +355,7 @@ def reconcile_follows_after_write(
             if counter is not None and counter.open_n > 0:
                 continue
             session.delete(series_follow)
-            _upsert_follow_notice(
+            _replace_follow_notice(
                 session,
                 ws=ws,
                 owner=owner,
@@ -329,7 +401,7 @@ def reconcile_follows_after_write(
                 if project_key.startswith("src:")
                 else None
             )
-            _upsert_follow_notice(
+            _replace_follow_notice(
                 session,
                 ws=ws,
                 owner=owner,
@@ -480,13 +552,15 @@ def upsert_task_board_follow(
         else:
             row.keep_until_new = bool(keep_until_new)
 
-        # Following or undoing consumes any pending auto-unfollow notice via O(1) PK lookup.
-        notice_id = make_follow_notice_id(scope_kind, scope_id)
-        existing_notice = session.get(
-            SqlTaskBoardAttentionEvent, (ws, owner, FOLLOW_NOTICE_REF, notice_id)
+        # Following or undoing consumes any pending auto-unfollow notice via indexed PK range.
+        _delete_scope_follow_notices(
+            session,
+            ws=ws,
+            owner=owner,
+            scope_kind=scope_kind,
+            scope_id=scope_id,
+            check_legacy_window=True,
         )
-        if existing_notice is not None and existing_notice.kind == FOLLOW_NOTICE_KIND:
-            session.delete(existing_notice)
 
         project_names, source_names = _resolve_scope_labels(
             session,

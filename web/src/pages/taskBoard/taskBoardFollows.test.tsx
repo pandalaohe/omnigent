@@ -241,6 +241,7 @@ describe("TaskBoardRoutes S8 follows and auto-unfollow notices", () => {
     ];
     const followsState: Record<string, unknown>[] = [];
     const calls: { method: string; url: string; body?: string }[] = [];
+    let statusMountedOnFirstDelete: boolean | null = null;
 
     mocks.fetch.mockImplementation(async (raw: string, init?: RequestInit) => {
       const url = new URL(raw, "https://example.com");
@@ -267,6 +268,9 @@ describe("TaskBoardRoutes S8 follows and auto-unfollow notices", () => {
         }
         if (method === "DELETE") {
           const noticeId = url.searchParams.get("notice_id");
+          if (statusMountedOnFirstDelete === null) {
+            statusMountedOnFirstDelete = document.querySelector('[role="status"]') !== null;
+          }
           if (noticeId) {
             pendingNotices = pendingNotices.filter((n) => n.id !== noticeId);
           }
@@ -298,6 +302,7 @@ describe("TaskBoardRoutes S8 follows and auto-unfollow notices", () => {
         ),
       ).toBe(true);
     });
+    expect(statusMountedOnFirstDelete).toBe(true);
 
     // Clicking Undo sends PUT with keep_until_new: true and hides the notice.
     fireEvent.click(screen.getByRole("button", { name: "Undo" }));

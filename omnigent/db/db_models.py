@@ -3310,6 +3310,14 @@ class SqlTaskBoardAttentionEvent(OmnigentBase):
     payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
     __table_args__ = (
         Index("ix_task_board_attention_events_time", "workspace_id", "owner_id", "time"),
+        Index(
+            "ix_task_board_attention_events_owner_ref_time",
+            "workspace_id",
+            "owner_id",
+            "ref",
+            "time",
+            "event_id",
+        ),
     )
 
 

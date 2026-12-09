@@ -819,6 +819,230 @@ async def test_snapshot_abandon_recovery_and_staging_reassignment(
     assert {f["scope_id"] for f in after_reassign["follows"]} == {proj_old.id, proj_new.id}
     assert after_reassign["notices"] == []
 
+    # 4. Published closed task opened in abandoned snapshot s-6 then closed in replacement s-7
+    #    must NOT clear keep_until_new or auto-unfollow (published state never became open).
+    await follow_client.put(
+        "/v1/me/tasks/follows",
+        json={"scope_kind": "series", "scope_id": f"{proj_new.id}|REC", "keep_until_new": True},
+    )
+    t_reopen_abandoned = _task(
+        "r-2",
+        updated=NOW + timedelta(minutes=7),
+        progress="in-process",
+        **{"omnigent.ai:group": {"id": "REC"}},
+    )
+    gen, h6, _ = _begin(
+        "s-6", "s-5", NOW + timedelta(minutes=7), [t_closed_r3, t_reopen_abandoned], generation=gen
+    )
+    _append(h6, NOW + timedelta(minutes=7), [t_closed_r3, t_reopen_abandoned], gen)
+
+    t_closed_again = _task(
+        "r-2",
+        updated=NOW + timedelta(minutes=8),
+        progress="completed",
+        progressUpdated=utc_text((NOW + timedelta(minutes=8)).timestamp()),
+        **{"omnigent.ai:group": {"id": "REC"}},
+    )
+    gen, h7, _ = _begin(
+        "s-7",
+        "s-5",
+        NOW + timedelta(minutes=8),
+        [t_closed_r3, t_closed_again],
+        generation=gen,
+        abandons="s-6",
+    )
+    _append(h7, NOW + timedelta(minutes=8), [t_closed_r3, t_closed_again], gen)
+    _publish(h7, NOW + timedelta(minutes=8), gen)
+
+    after_noop_recovery = (await follow_client.get("/v1/me/tasks/follows")).json()
+    rec_follow = next(
+        (f for f in after_noop_recovery["follows"] if f["scope_id"] == f"{proj_new.id}|REC"),
+        None,
+    )
+    assert rec_follow is not None
+    assert rec_follow["keep_until_new"] is True
+    assert after_noop_recovery["notices"] == []
+
+    # 5. Source has unchanged open series A; staging opens series B; source moves to proj_dest
+    #    mid-staging -> publish must clear keep_until_new on proj_dest|A.
+    proj_dest = project_store.create("55555555555555555555555555555555", "Dest Proj", OWNER)
+    t_a_open = _task(
+        "r-a",
+        updated=NOW + timedelta(minutes=9),
+        progress="in-process",
+        **{"omnigent.ai:group": {"id": "SER_A"}},
+    )
+    gen, h8, _ = _begin(
+        "s-8",
+        "s-7",
+        NOW + timedelta(minutes=9),
+        [t_closed_r3, t_closed_again, t_a_open],
+        generation=gen,
+    )
+    _append(h8, NOW + timedelta(minutes=9), [t_a_open], gen)
+    _publish(h8, NOW + timedelta(minutes=9), gen)
+
+    await follow_client.put(
+        "/v1/me/tasks/follows",
+        json={"scope_kind": "series", "scope_id": f"{proj_dest.id}|SER_A", "keep_until_new": True},
+    )
+    t_b_open = _task(
+        "r-b",
+        updated=NOW + timedelta(minutes=10),
+        progress="in-process",
+        **{"omnigent.ai:group": {"id": "SER_B"}},
+    )
+    gen, h9, _ = _begin(
+        "s-9",
+        "s-8",
+        NOW + timedelta(minutes=10),
+        [t_closed_r3, t_closed_again, t_a_open, t_b_open],
+        generation=gen,
+    )
+    _append(h9, NOW + timedelta(minutes=10), [t_b_open], gen)
+    store.assign_source_project(OWNER, source_id, proj_dest.id)
+    _publish(h9, NOW + timedelta(minutes=10), gen)
+
+    after_dest_pub = (await follow_client.get("/v1/me/tasks/follows")).json()
+    dest_a_follow = next(
+        (f for f in after_dest_pub["follows"] if f["scope_id"] == f"{proj_dest.id}|SER_A"),
+        None,
+    )
+    assert dest_a_follow is not None
+    assert dest_a_follow["keep_until_new"] is False
+
+    t_a_closed = _task(
+        "r-a",
+        updated=NOW + timedelta(minutes=11),
+        progress="completed",
+        progressUpdated=utc_text((NOW + timedelta(minutes=11)).timestamp()),
+        **{"omnigent.ai:group": {"id": "SER_A"}},
+    )
+    gen, h10, _ = _begin(
+        "s-10",
+        "s-9",
+        NOW + timedelta(minutes=11),
+        [t_closed_r3, t_closed_again, t_a_closed, t_b_open],
+        generation=gen,
+    )
+    _append(h10, NOW + timedelta(minutes=11), [t_a_closed], gen)
+    _publish(h10, NOW + timedelta(minutes=11), gen)
+    after_a_close = (await follow_client.get("/v1/me/tasks/follows")).json()
+    assert all(f["scope_id"] != f"{proj_dest.id}|SER_A" for f in after_a_close["follows"])
+    assert any(n["scope_id"] == f"{proj_dest.id}|SER_A" for n in after_a_close["notices"])
+
+
+async def test_delayed_notice_dismiss_and_legacy_uuid_undo_compatibility(
+    follow_client: httpx.AsyncClient,
+    store: TaskBoardStore,
+    db_uri: str,
+) -> None:
+    """Each auto-unfollow gets a unique notice ID, and Undo also clears legacy UUID notices."""
+    engine = get_or_create_engine(db_uri)
+    store.write(
+        OWNER,
+        "dup-src",
+        _parse(_group(_task("d-1", **{"omnigent.ai:group": {"id": "D1", "name": "Dup"}}))),
+        now=NOW,
+    )
+    scope_id = "src:dup-src|D1"
+    await follow_client.put(
+        "/v1/me/tasks/follows", json={"scope_kind": "series", "scope_id": scope_id}
+    )
+
+    # First auto-unfollow event -> id1.
+    store.write(
+        OWNER,
+        "dup-src",
+        _parse(
+            _task(
+                "d-1",
+                updated=NOW + timedelta(minutes=1),
+                progress="completed",
+                progressUpdated=utc_text((NOW + timedelta(minutes=1)).timestamp()),
+                **{"omnigent.ai:group": {"id": "D1", "name": "Dup"}},
+            )
+        ),
+        now=NOW + timedelta(minutes=1),
+    )
+    n1_list = (await follow_client.get("/v1/me/tasks/follows")).json()["notices"]
+    assert len(n1_list) == 1
+    id1 = n1_list[0]["id"]
+
+    # Undo -> reopen -> close again -> second auto-unfollow event -> id2 != id1.
+    await follow_client.put(
+        "/v1/me/tasks/follows",
+        json={"scope_kind": "series", "scope_id": scope_id, "keep_until_new": True},
+    )
+    store.write(
+        OWNER,
+        "dup-src",
+        _parse(
+            _task(
+                "d-1",
+                updated=NOW + timedelta(minutes=2),
+                progress="in-process",
+                **{"omnigent.ai:group": {"id": "D1", "name": "Dup"}},
+            )
+        ),
+        now=NOW + timedelta(minutes=2),
+    )
+    store.write(
+        OWNER,
+        "dup-src",
+        _parse(
+            _task(
+                "d-1",
+                updated=NOW + timedelta(minutes=3),
+                progress="completed",
+                progressUpdated=utc_text((NOW + timedelta(minutes=3)).timestamp()),
+                **{"omnigent.ai:group": {"id": "D1", "name": "Dup"}},
+            )
+        ),
+        now=NOW + timedelta(minutes=3),
+    )
+    n2_list = (await follow_client.get("/v1/me/tasks/follows")).json()["notices"]
+    assert len(n2_list) == 1
+    id2 = n2_list[0]["id"]
+    assert id2 != id1
+
+    # Delayed DELETE from event #1 must NOT delete event #2.
+    stale_del = await follow_client.delete("/v1/me/tasks/follows", params={"notice_id": id1})
+    assert stale_del.status_code == 204
+    still_there = (await follow_client.get("/v1/me/tasks/follows")).json()["notices"]
+    assert [n["id"] for n in still_there] == [id2]
+    await follow_client.delete("/v1/me/tasks/follows", params={"notice_id": id2})
+
+    # Pre-fix UUID notice row is still consumed by Undo (PUT keep_until_new=True).
+    legacy_id = "0123456789abcdef0123456789abcdef"
+    with Session(engine) as session:
+        session.add(
+            SqlTaskBoardAttentionEvent(
+                workspace_id=0,
+                owner_id=OWNER,
+                ref=FOLLOW_NOTICE_REF,
+                event_id=legacy_id,
+                time=(NOW + timedelta(minutes=5)).timestamp(),
+                actor="source:dup-src",
+                kind=FOLLOW_NOTICE_KIND,
+                payload={
+                    "scope_kind": "series",
+                    "scope_id": scope_id,
+                    "project_key": "src:dup-src",
+                    "group_id": "D1",
+                    "label": "Dup",
+                },
+            )
+        )
+        session.commit()
+
+    await follow_client.put(
+        "/v1/me/tasks/follows",
+        json={"scope_kind": "series", "scope_id": scope_id, "keep_until_new": True},
+    )
+    after_legacy_undo = (await follow_client.get("/v1/me/tasks/follows")).json()
+    assert after_legacy_undo["notices"] == []
+
 
 async def test_ungrouped_native_task_exposes_canonical_group_id_and_auto_unfollows(
     follow_client: httpx.AsyncClient,
@@ -1166,7 +1390,7 @@ async def test_follow_close_and_read_cost_is_constant_over_2000_unrelated_items(
     ]
     assert len(follow_selects) <= 2, f"expected batched follow selects, got {len(follow_selects)}"
 
-    # 5. PUT follow/undo with a 50-notice backlog clears its notice via O(1) PK lookup.
+    # 5. PUT follow/undo with a notice backlog clears its notice via indexed PK range scan.
     undo_sql, undo_fn = _capture_sql()
     event.listen(engine, "before_cursor_execute", undo_fn)
     try:
@@ -1186,11 +1410,122 @@ async def test_follow_close_and_read_cost_is_constant_over_2000_unrelated_items(
         for s, _ in undo_sql
         if "task_board_attention_events" in s and s.lstrip().upper().startswith("SELECT")
     ]
-    assert len(notice_selects) == 1
-    assert "event_id =" in notice_selects[0]
+    assert len(notice_selects) >= 1
+    assert "event_id >=" in notice_selects[0] or "event_id =" in notice_selects[0]
 
-    # 6. On PostgreSQL, EXPLAIN the ACTUAL captured SELECT statements from close + GET.
-    if engine.dialect.name == "postgresql":
+    # 6. Compare notice GET scan work at two backlogs above the 50-row limit (100 vs 500).
+    def _seed_backlog(start: int, end: int) -> None:
+        with Session(engine) as session:
+            session.add_all(
+                [
+                    SqlTaskBoardAttentionEvent(
+                        workspace_id=0,
+                        owner_id=OWNER,
+                        ref=FOLLOW_NOTICE_REF,
+                        event_id=make_follow_notice_id("series", f"src:backlog|S{i}"),
+                        time=NOW.timestamp() - 5000 - i,
+                        actor="source:backlog",
+                        kind=FOLLOW_NOTICE_KIND,
+                        payload={
+                            "scope_kind": "series",
+                            "scope_id": f"src:backlog|S{i}",
+                            "project_key": "src:backlog",
+                            "group_id": f"S{i}",
+                            "label": f"S{i}",
+                        },
+                    )
+                    for i in range(start, end)
+                ]
+            )
+            session.commit()
+
+    def _capture_notice_get_sql() -> tuple[str, Any]:
+        captured: list[tuple[str, Any]] = []
+
+        def _cap(conn: Any, cursor: Any, stmt: str, params: Any, ctx: Any, execmany: bool) -> None:
+            if "task_board_attention_events" in stmt and stmt.lstrip().upper().startswith(
+                "SELECT"
+            ):
+                captured.append((stmt, params))
+
+        event.listen(engine, "before_cursor_execute", _cap)
+        try:
+            payload = read_task_board_follows(store, OWNER)
+            assert len(payload["notices"]) == 50
+        finally:
+            event.remove(engine, "before_cursor_execute", _cap)
+        assert len(captured) == 1
+        return captured[0]
+
+    _seed_backlog(50, 100)
+    stmt_100, params_100 = _capture_notice_get_sql()
+
+    if engine.dialect.name == "sqlite":
+
+        def _sqlite_steps(stmt: str, params: Any) -> int:
+            ticks = 0
+            with engine.connect() as conn:
+                raw = conn.connection.driver_connection
+                assert raw is not None
+
+                def _cb() -> int:
+                    nonlocal ticks
+                    ticks += 1
+                    return 0
+
+                raw.set_progress_handler(_cb, 10)
+                try:
+                    rows = conn.exec_driver_sql(stmt, params).fetchall()
+                    assert len(rows) == 50
+                finally:
+                    raw.set_progress_handler(None, 0)
+            return ticks
+
+        steps_100 = _sqlite_steps(stmt_100, params_100)
+        _seed_backlog(100, 500)
+        stmt_500, params_500 = _capture_notice_get_sql()
+        steps_500 = _sqlite_steps(stmt_500, params_500)
+        with engine.connect() as conn:
+            plan_lines = [
+                str(r)
+                for r in conn.exec_driver_sql(
+                    f"EXPLAIN QUERY PLAN {stmt_500}", params_500
+                ).fetchall()
+            ]
+        joined_plan = " ".join(plan_lines)
+        assert "TEMP B-TREE" not in joined_plan.upper(), f"SQLite sorted backlog: {plan_lines}"
+        assert "ix_task_board_attention_events_owner_ref_time" in joined_plan, (
+            f"SQLite missed notice index: {plan_lines}"
+        )
+        assert steps_500 <= max(steps_100 * 1.25, steps_100 + 25), (
+            f"SQLite notice GET scaled with backlog: steps_100={steps_100} steps_500={steps_500}"
+        )
+    elif engine.dialect.name == "postgresql":
+
+        def _pg_explain(
+            conn: Any, stmt: str, params: Any
+        ) -> tuple[list[str], list[tuple[str, int]]]:
+            plan_rows = conn.exec_driver_sql(
+                f"EXPLAIN (ANALYZE, FORMAT JSON) {stmt}", params
+            ).scalar_one()
+            root_plan = plan_rows[0]["Plan"]
+            nodes: list[str] = []
+            work: list[tuple[str, int]] = []
+            _collect_plan_nodes(root_plan, nodes)
+            _collect_scan_work(root_plan, work)
+            return nodes, work
+
+        with engine.connect() as conn:
+            conn.exec_driver_sql("ANALYZE task_board_attention_events")
+            nodes_100, work_100 = _pg_explain(conn, stmt_100, params_100)
+            assert "Seq Scan" not in nodes_100 and "Sort" not in nodes_100, (
+                f"PG scanned/sorted 100-notice backlog: {nodes_100}"
+            )
+            rows_100 = max((rows for _, rows in work_100), default=0)
+            assert rows_100 <= 55, f"PG scanned {rows_100} rows at 100 backlog: {work_100}"
+
+        _seed_backlog(100, 500)
+        stmt_500, params_500 = _capture_notice_get_sql()
         with engine.connect() as conn:
             for tbl in (
                 "task_board_follows",
@@ -1199,6 +1534,16 @@ async def test_follow_close_and_read_cost_is_constant_over_2000_unrelated_items(
                 "task_board_items",
             ):
                 conn.exec_driver_sql(f"ANALYZE {tbl}")
+
+            nodes_500, work_500 = _pg_explain(conn, stmt_500, params_500)
+            assert "Seq Scan" not in nodes_500 and "Sort" not in nodes_500, (
+                f"PG scanned/sorted 500-notice backlog: {nodes_500}"
+            )
+            rows_500 = max((rows for _, rows in work_500), default=0)
+            assert rows_500 <= 55, f"PG scanned {rows_500} rows at 500 backlog: {work_500}"
+            assert rows_500 <= rows_100 + 5, (
+                f"PG notice GET scaled with backlog: rows_100={rows_100} rows_500={rows_500}"
+            )
 
             explained_tables: set[str] = set()
             for stmt, params in [*scaled_write_sql, *scaled_read_sql]:
@@ -1219,14 +1564,7 @@ async def test_follow_close_and_read_cost_is_constant_over_2000_unrelated_items(
                 )
                 if matched_table is None:
                     continue
-                plan_rows = conn.exec_driver_sql(
-                    f"EXPLAIN (ANALYZE, FORMAT JSON) {stmt}", params
-                ).scalar_one()
-                root_plan = plan_rows[0]["Plan"]
-                nodes: list[str] = []
-                work: list[tuple[str, int]] = []
-                _collect_plan_nodes(root_plan, nodes)
-                _collect_scan_work(root_plan, work)
+                nodes, work = _pg_explain(conn, stmt, params)
                 assert "Seq Scan" not in nodes, (
                     f"{matched_table} used Seq Scan for {stmt}: {nodes}"
                 )

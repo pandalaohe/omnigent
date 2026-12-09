@@ -55,9 +55,26 @@ def test_task_board_follows_sqlite_round_trip() -> None:
     try:
         with engine.begin() as connection:
             connection.execute(sa.text("CREATE TABLE existing_data (value TEXT)"))
+            connection.execute(
+                sa.text(
+                    "CREATE TABLE task_board_attention_events ("
+                    "workspace_id BIGINT NOT NULL DEFAULT 0, "
+                    "owner_id VARCHAR(128) NOT NULL, "
+                    "ref VARCHAR(320) NOT NULL, "
+                    "event_id VARCHAR(128) NOT NULL, "
+                    "time DOUBLE NOT NULL, "
+                    "actor VARCHAR(256) NOT NULL, "
+                    "kind VARCHAR(16) NOT NULL, "
+                    "payload JSON NOT NULL, "
+                    "PRIMARY KEY (workspace_id, owner_id, ref, event_id))"
+                )
+            )
             with Operations.context(MigrationContext.configure(connection)):
                 follows_mig.upgrade()
-            assert "task_board_follows" in sa.inspect(connection).get_table_names()
+            insp = sa.inspect(connection)
+            assert "task_board_follows" in insp.get_table_names()
+            idx_names = {idx["name"] for idx in insp.get_indexes("task_board_attention_events")}
+            assert "ix_task_board_attention_events_owner_ref_time" in idx_names
 
         with Session(engine) as session:
             session.add(
@@ -85,7 +102,13 @@ def test_task_board_follows_sqlite_round_trip() -> None:
         with engine.begin() as connection:
             with Operations.context(MigrationContext.configure(connection)):
                 follows_mig.downgrade()
-            assert set(sa.inspect(connection).get_table_names()) == {"existing_data"}
+            insp = sa.inspect(connection)
+            assert set(insp.get_table_names()) == {
+                "existing_data",
+                "task_board_attention_events",
+            }
+            idx_names = {idx["name"] for idx in insp.get_indexes("task_board_attention_events")}
+            assert "ix_task_board_attention_events_owner_ref_time" not in idx_names
             with Operations.context(MigrationContext.configure(connection)):
                 follows_mig.upgrade()
             assert "task_board_follows" in sa.inspect(connection).get_table_names()
@@ -104,6 +127,8 @@ def test_task_board_follows_migration_upgrade_downgrade(db_uri: str) -> None:
     assert "task_board_follows" in inspector.get_table_names()
     pk_cols = inspector.get_pk_constraint("task_board_follows")["constrained_columns"]
     assert pk_cols == ["workspace_id", "owner_id", "scope_kind", "scope_id"]
+    idx_names = {idx["name"] for idx in inspector.get_indexes("task_board_attention_events")}
+    assert "ix_task_board_attention_events_owner_ref_time" in idx_names
 
     now = datetime(2026, 12, 9, 12, 0, 0, tzinfo=UTC).timestamp()
     with Session(engine) as session:
@@ -140,7 +165,13 @@ def test_task_board_follows_migration_upgrade_downgrade(db_uri: str) -> None:
         ]
 
     _alembic_command(db_uri, engine, "downgrade", _FOLLOWS_PARENT)
-    assert "task_board_follows" not in sa.inspect(engine).get_table_names()
+    insp_down = sa.inspect(engine)
+    assert "task_board_follows" not in insp_down.get_table_names()
+    down_idx = {idx["name"] for idx in insp_down.get_indexes("task_board_attention_events")}
+    assert "ix_task_board_attention_events_owner_ref_time" not in down_idx
 
     _alembic_command(db_uri, engine, "upgrade", _FOLLOWS_REVISION)
-    assert "task_board_follows" in sa.inspect(engine).get_table_names()
+    insp_up = sa.inspect(engine)
+    assert "task_board_follows" in insp_up.get_table_names()
+    up_idx = {idx["name"] for idx in insp_up.get_indexes("task_board_attention_events")}
+    assert "ix_task_board_attention_events_owner_ref_time" in up_idx
