@@ -188,6 +188,7 @@ def _card_summary(row: Any, archived: dict[str, int | None]) -> dict[str, Any]:
         item["keywords"] = {"shelved": True}
     if row.project_key:
         item["omnigent.ai:project"] = row.project_key
+    item["omnigent.ai:groupId"] = row.group_id
     spans = []
     for span in body.get("omnigent.ai:workedBy", []):
         end = span.get("to")
@@ -379,6 +380,47 @@ def _merge_snapshot_follow_pending(
         "labels": pending_labels,
     }
     source.snapshot_state = state
+
+
+def _reassign_snapshot_follow_pending(
+    source: SqlTaskBoardSource, old_key: str, new_key: str
+) -> None:
+    """Rewrite staged follow tracking after a source changes projects mid-snapshot."""
+    state = source.snapshot_state
+    if not isinstance(state, dict) or "_follow_pending" not in state:
+        return
+    raw = state.get("_follow_pending")
+    if not isinstance(raw, dict):
+        return
+    updated = dict(state)
+    remapped_open: list[list[str]] = []
+    for pair in raw.get("opened", []):
+        if isinstance(pair, list) and len(pair) == 2:
+            pk = new_key if str(pair[0]) == old_key else str(pair[0])
+            remapped_open.append([pk, str(pair[1])])
+    # Drop old-project staged closures so reassignment never triggers a false "all done" notice.
+    kept_closed = [
+        [str(pair[0]), str(pair[1])]
+        for pair in raw.get("closed", [])
+        if isinstance(pair, list) and len(pair) == 2 and str(pair[0]) != old_key
+    ]
+    remapped_labels: dict[str, str] = {}
+    raw_labels = raw.get("labels")
+    if isinstance(raw_labels, dict):
+        for key, value in raw_labels.items():
+            pk, sep, gid = str(key).partition("|")
+            if sep and isinstance(value, str) and value:
+                target_pk = new_key if pk == old_key else pk
+                remapped_labels[f"{target_pk}|{gid}"] = value
+    if remapped_open or kept_closed:
+        updated["_follow_pending"] = {
+            "opened": [[p, g] for p, g in sorted({(p, g) for p, g in remapped_open})],
+            "closed": [[p, g] for p, g in sorted({(p, g) for p, g in kept_closed})],
+            "labels": remapped_labels,
+        }
+    else:
+        updated.pop("_follow_pending", None)
+    source.snapshot_state = updated
 
 
 def _pop_snapshot_follow_pending(
@@ -668,6 +710,8 @@ class TaskBoardStore:
                     now=datetime.now(UTC).timestamp(),
                     actor=f"source:{source.source_id}",
                 )
+        else:
+            _reassign_snapshot_follow_pending(source, old_key, new_key)
 
     def _adjust_source_visibility_counters(
         self,
@@ -2069,6 +2113,7 @@ class TaskBoardStore:
             item = {**row.body, "progress": row.progress, "omnigent.ai:source": row.source_id}
             if row.project_key:
                 item["omnigent.ai:project"] = row.project_key
+            item["omnigent.ai:groupId"] = row.group_id
             if (
                 row.source_id == NATIVE_SOURCE
                 and row.project_key

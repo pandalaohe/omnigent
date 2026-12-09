@@ -4,6 +4,8 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as IdentityModule from "@/lib/identity";
 import { TaskBoardRoutes } from "./TaskBoardRoutes";
+import { taskScopeGroupId, taskScopeProjectKey } from "./taskBoardTreeModel";
+import { makeFollowScopeId } from "./taskBoardFollowsData";
 import { useBoardFilters } from "./BoardFilterBar";
 import { SidePanel, useBoardSidePanel } from "./SidePanel";
 import { useBoardPreferences } from "./taskBoardPreferences";
@@ -314,5 +316,116 @@ describe("TaskBoardRoutes S8 follows and auto-unfollow notices", () => {
     await waitFor(() => {
       expect(screen.queryByText(/Series Alpha.*unfollowed automatically/i)).toBeNull();
     });
+  });
+
+  it("defers server notice ack while tree errors and keeps failed manual dismiss retryable", async () => {
+    let failTree = true;
+    let failDeleteCount = 2;
+    const calls: { method: string; url: string }[] = [];
+
+    mocks.fetch.mockImplementation(async (raw: string, init?: RequestInit) => {
+      const url = new URL(raw, "https://example.com");
+      const method = (init?.method ?? "GET").toUpperCase();
+      calls.push({ method, url: `${url.pathname}${url.search}` });
+
+      if (url.pathname === "/v1/me/tasks/follows") {
+        if (method === "GET") {
+          return Response.json({
+            follows: [],
+            notices: [
+              {
+                id: "notice-defer-1",
+                time: NOW_ISO,
+                scope_kind: "series",
+                scope_id: "proj-alpha|SER-A",
+                project_key: "proj-alpha",
+                group_id: "SER-A",
+                label: "Series Alpha",
+                project_label: "Alpha Workspace",
+              },
+            ],
+          });
+        }
+        if (method === "DELETE") {
+          if (failDeleteCount > 0) {
+            failDeleteCount -= 1;
+            return new Response(null, { status: 500 });
+          }
+          return new Response(null, { status: 204 });
+        }
+      }
+      if (url.pathname === "/v1/me/tasks/tree") {
+        if (failTree) {
+          return new Response(null, { status: 503 });
+        }
+        return Response.json({
+          asOf: NOW_ISO,
+          openProject: null,
+          openGroup: null,
+          projects: [],
+          seriesDone: null,
+        });
+      }
+      return Response.json({ "@type": "Group", entries: [] });
+    });
+
+    renderTree();
+
+    // While tree is in error state, notice MUST NOT be acknowledged/deleted on the server.
+    expect(await screen.findByText(/Could not load/i)).toBeTruthy();
+    expect(calls.some((c) => c.method === "DELETE")).toBe(false);
+
+    // Retry tree -> now tree renders, notice appears, initial background ack fails (500).
+    failTree = false;
+    fireEvent.click(screen.getByRole("button", { name: /Try again/i }));
+    expect(await screen.findByText(/Series Alpha.*unfollowed automatically/i)).toBeTruthy();
+    await waitFor(() => {
+      expect(calls.filter((c) => c.method === "DELETE").length).toBe(1);
+    });
+
+    // First manual dismiss also fails (500) -> notice MUST remain visible for retry.
+    const dismissBtn = screen.getByRole("button", { name: "Dismiss notice" });
+    fireEvent.click(dismissBtn);
+    await waitFor(() => {
+      expect(calls.filter((c) => c.method === "DELETE").length).toBe(2);
+    });
+    expect(screen.getByText(/Series Alpha.*unfollowed automatically/i)).toBeTruthy();
+
+    // Second manual dismiss succeeds (204) -> notice disappears.
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss notice" }));
+    await waitFor(() => {
+      expect(screen.queryByText(/Series Alpha.*unfollowed automatically/i)).toBeNull();
+    });
+  });
+
+  it("derives canonical series scope for ungrouped native tasks despite compatibility group", () => {
+    const ungroupedNative: BoardTask = {
+      uid: "n-1",
+      title: "Ungrouped native task",
+      progress: "in-process",
+      updated: NOW_ISO,
+      "omnigent.ai:source": "native",
+      "omnigent.ai:project": "proj-native",
+      "omnigent.ai:group": { id: "proj-native", name: "Native Proj" },
+      "omnigent.ai:groupId": "",
+    };
+    const scopeId = makeFollowScopeId(
+      "series",
+      taskScopeProjectKey(ungroupedNative),
+      taskScopeGroupId(ungroupedNative),
+    );
+    expect(scopeId).toBe("proj-native|");
+
+    const explicitMatchingGroup: BoardTask = {
+      ...ungroupedNative,
+      "omnigent.ai:groupId": "proj-native",
+    };
+    expect(
+      makeFollowScopeId(
+        "series",
+        taskScopeProjectKey(explicitMatchingGroup),
+        taskScopeGroupId(explicitMatchingGroup),
+      ),
+    ).toBe("proj-native|proj-native");
   });
 });

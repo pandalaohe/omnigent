@@ -274,6 +274,11 @@ def apply_snapshot(
             if "omnigent.ai:shadow" in group
             else bool(state.get("shadow"))
         )
+        prior_follow_pending = (
+            state.get("_follow_pending")
+            if state.get("phase") == "staging" and isinstance(state.get("_follow_pending"), dict)
+            else None
+        )
         state = {
             "phase": "staging",
             "id": header["id"],
@@ -286,6 +291,8 @@ def apply_snapshot(
         }
         if shadow:
             state["shadow"] = True
+        if prior_follow_pending is not None:
+            state["_follow_pending"] = prior_follow_pending
         receipts = {}
         outcome = SnapshotOutcome()
     else:

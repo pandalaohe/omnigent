@@ -151,6 +151,7 @@ def test_task_board_display_switch_and_source_list(
     now_iso = now.isoformat().replace("+00:00", "Z")
     past_iso = (now - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
     future_iso = (now + timedelta(hours=12)).isoformat().replace("+00:00", "Z")
+    browser_contract.json("/v1/me/tasks/follows", {"follows": [], "notices": []})
     browser_contract.json(
         "/v1/me/tasks/overview",
         {
@@ -1003,6 +1004,7 @@ def test_task_board_history_source_names_and_scroll(
     now_iso = now.isoformat().replace("+00:00", "Z")
     past_iso = (now - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
     future_iso = (now + timedelta(hours=12)).isoformat().replace("+00:00", "Z")
+    browser_contract.json("/v1/me/tasks/follows", {"follows": [], "notices": []})
     browser_contract.json(
         "/v1/me/tasks/overview",
         {
@@ -1235,6 +1237,7 @@ def test_task_board_attention_ui_layout(
     now_iso = now.isoformat().replace("+00:00", "Z")
     past_iso = (now - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
     future_iso = (now + timedelta(hours=12)).isoformat().replace("+00:00", "Z")
+    browser_contract.json("/v1/me/tasks/follows", {"follows": [], "notices": []})
     browser_contract.json(
         "/v1/me/tasks/overview",
         {

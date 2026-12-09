@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import uuid
+import hashlib
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
@@ -30,6 +30,72 @@ FOLLOW_NOTICE_KIND = "auto_unfollow"
 FOLLOW_NOTICE_LIMIT = 50
 _MAX_PROJECT_KEY = 72
 _MAX_GROUP_ID = 64
+_BATCH_CHUNK = 250
+
+
+def make_follow_notice_id(scope_kind: str, scope_id: str) -> str:
+    """Deterministic notice event_id per (scope_kind, scope_id) for O(1) PK cleanup."""
+    digest = hashlib.sha256(f"{scope_kind}:{scope_id}".encode()).hexdigest()[:32]
+    return f"f:{digest}"
+
+
+def _upsert_follow_notice(
+    session: Session,
+    *,
+    ws: int,
+    owner: str,
+    scope_kind: str,
+    scope_id: str,
+    now: float,
+    actor: str,
+    payload: dict[str, Any],
+) -> None:
+    notice_id = make_follow_notice_id(scope_kind, scope_id)
+    existing = session.get(SqlTaskBoardAttentionEvent, (ws, owner, FOLLOW_NOTICE_REF, notice_id))
+    if existing is not None:
+        existing.time = now
+        existing.actor = actor
+        existing.kind = FOLLOW_NOTICE_KIND
+        existing.payload = payload
+        return
+    session.add(
+        SqlTaskBoardAttentionEvent(
+            workspace_id=ws,
+            owner_id=owner,
+            ref=FOLLOW_NOTICE_REF,
+            event_id=notice_id,
+            time=now,
+            actor=actor,
+            kind=FOLLOW_NOTICE_KIND,
+            payload=payload,
+        )
+    )
+
+
+def _fetch_follows_by_ids(
+    session: Session,
+    *,
+    ws: int,
+    owner: str,
+    scope_kind: str,
+    scope_ids: list[str],
+) -> dict[str, SqlTaskBoardFollow]:
+    if not scope_ids:
+        return {}
+    found: dict[str, SqlTaskBoardFollow] = {}
+    for offset in range(0, len(scope_ids), _BATCH_CHUNK):
+        chunk = scope_ids[offset : offset + _BATCH_CHUNK]
+        rows = session.scalars(
+            select(SqlTaskBoardFollow).where(
+                SqlTaskBoardFollow.workspace_id == ws,
+                SqlTaskBoardFollow.owner_id == owner,
+                SqlTaskBoardFollow.scope_kind == scope_kind,
+                SqlTaskBoardFollow.scope_id.in_(chunk),
+            )
+        )
+        for row in rows:
+            found[row.scope_id] = row
+    return found
 
 
 def make_follow_scope_id(scope_kind: str, project_key: str, group_id: str | None = None) -> str:
@@ -162,24 +228,38 @@ def reconcile_follows_after_write(
 ) -> int:
     """Clear keep_until_new on newly opened scopes and auto-unfollow scopes reaching open_n == 0.
 
-    All checks are O(distinct touched scopes) via primary-key lookups or a PK-prefix LIMIT 1 probe.
+    Follow lookups are batched by PK prefix so reports touching many scopes run constant queries
+    when the owner has no matching follows.
     """
     opened = set(opened_scopes)
     closed = set(closed_scopes)
-    if not opened and not closed:
+    touched = opened | closed
+    if not touched:
         return 0
 
     ws = current_workspace_id()
+    series_ids = sorted({make_follow_scope_id("series", pk, gid) for pk, gid in touched})
+    project_ids = sorted({pk for pk, _ in touched})
+
+    series_follows = _fetch_follows_by_ids(
+        session, ws=ws, owner=owner, scope_kind="series", scope_ids=series_ids
+    )
+    project_follows = _fetch_follows_by_ids(
+        session, ws=ws, owner=owner, scope_kind="project", scope_ids=project_ids
+    )
+    if not series_follows and not project_follows:
+        return 0
 
     # 1. A new open item in a scope clears keep_until_new so future completion auto-unfollows.
     if opened:
         for project_key, group_id in opened:
-            series_id = make_follow_scope_id("series", project_key, group_id)
-            series_follow = session.get(SqlTaskBoardFollow, (ws, owner, "series", series_id))
+            series_follow = series_follows.get(
+                make_follow_scope_id("series", project_key, group_id)
+            )
             if series_follow is not None and series_follow.keep_until_new:
                 series_follow.keep_until_new = False
         for project_key in {pk for pk, _ in opened}:
-            proj_follow = session.get(SqlTaskBoardFollow, (ws, owner, "project", project_key))
+            proj_follow = project_follows.get(project_key)
             if proj_follow is not None and proj_follow.keep_until_new:
                 proj_follow.keep_until_new = False
 
@@ -190,24 +270,27 @@ def reconcile_follows_after_write(
     labels = group_labels or {}
 
     # 2. Auto-unfollow series scopes whose open_n reached 0 in this write.
+    candidate_series: list[tuple[str, str, str, SqlTaskBoardFollow]] = []
     for project_key, group_id in sorted(closed):
         series_id = make_follow_scope_id("series", project_key, group_id)
-        series_follow = session.get(SqlTaskBoardFollow, (ws, owner, "series", series_id))
-        if series_follow is None or series_follow.keep_until_new:
-            continue
-        counter = session.get(SqlTaskBoardScopeCount, (ws, owner, project_key, group_id))
-        if counter is not None and counter.open_n > 0:
-            continue
-        session.delete(series_follow)
-        session.add(
-            SqlTaskBoardAttentionEvent(
-                workspace_id=ws,
-                owner_id=owner,
-                ref=FOLLOW_NOTICE_REF,
-                event_id=uuid.uuid4().hex,
-                time=now,
+        series_follow = series_follows.get(series_id)
+        if series_follow is not None and not series_follow.keep_until_new:
+            candidate_series.append((project_key, group_id, series_id, series_follow))
+
+    if candidate_series:
+        for project_key, group_id, series_id, series_follow in candidate_series:
+            counter = session.get(SqlTaskBoardScopeCount, (ws, owner, project_key, group_id))
+            if counter is not None and counter.open_n > 0:
+                continue
+            session.delete(series_follow)
+            _upsert_follow_notice(
+                session,
+                ws=ws,
+                owner=owner,
+                scope_kind="series",
+                scope_id=series_id,
+                now=now,
                 actor=actor,
-                kind=FOLLOW_NOTICE_KIND,
                 payload={
                     "scope_kind": "series",
                     "scope_id": series_id,
@@ -216,13 +299,12 @@ def reconcile_follows_after_write(
                     "label": labels.get((project_key, group_id)) or (group_id or None),
                 },
             )
-        )
-        unfollowed += 1
+            unfollowed += 1
 
     # 3. Auto-unfollow projects when a non-kept follow exists and no series has open_n > 0.
     candidate_project_follows: list[tuple[str, SqlTaskBoardFollow]] = []
     for project_key in sorted({pk for pk, _ in closed}):
-        proj_follow = session.get(SqlTaskBoardFollow, (ws, owner, "project", project_key))
+        proj_follow = project_follows.get(project_key)
         if proj_follow is not None and not proj_follow.keep_until_new:
             candidate_project_follows.append((project_key, proj_follow))
 
@@ -247,23 +329,21 @@ def reconcile_follows_after_write(
                 if project_key.startswith("src:")
                 else None
             )
-            session.add(
-                SqlTaskBoardAttentionEvent(
-                    workspace_id=ws,
-                    owner_id=owner,
-                    ref=FOLLOW_NOTICE_REF,
-                    event_id=uuid.uuid4().hex,
-                    time=now,
-                    actor=actor,
-                    kind=FOLLOW_NOTICE_KIND,
-                    payload={
-                        "scope_kind": "project",
-                        "scope_id": project_key,
-                        "project_key": project_key,
-                        "group_id": None,
-                        "label": stored_label,
-                    },
-                )
+            _upsert_follow_notice(
+                session,
+                ws=ws,
+                owner=owner,
+                scope_kind="project",
+                scope_id=project_key,
+                now=now,
+                actor=actor,
+                payload={
+                    "scope_kind": "project",
+                    "scope_id": project_key,
+                    "project_key": project_key,
+                    "group_id": None,
+                    "label": stored_label,
+                },
             )
             unfollowed += 1
 
@@ -400,18 +480,13 @@ def upsert_task_board_follow(
         else:
             row.keep_until_new = bool(keep_until_new)
 
-        # Following or undoing a scope consumes any pending auto-unfollow notice for it.
-        pending = session.scalars(
-            select(SqlTaskBoardAttentionEvent).where(
-                *store._scope(SqlTaskBoardAttentionEvent, owner),
-                SqlTaskBoardAttentionEvent.ref == FOLLOW_NOTICE_REF,
-                SqlTaskBoardAttentionEvent.kind == FOLLOW_NOTICE_KIND,
-            )
+        # Following or undoing consumes any pending auto-unfollow notice via O(1) PK lookup.
+        notice_id = make_follow_notice_id(scope_kind, scope_id)
+        existing_notice = session.get(
+            SqlTaskBoardAttentionEvent, (ws, owner, FOLLOW_NOTICE_REF, notice_id)
         )
-        for ev in pending:
-            payload = ev.payload or {}
-            if payload.get("scope_kind") == scope_kind and payload.get("scope_id") == scope_id:
-                session.delete(ev)
+        if existing_notice is not None and existing_notice.kind == FOLLOW_NOTICE_KIND:
+            session.delete(existing_notice)
 
         project_names, source_names = _resolve_scope_labels(
             session,

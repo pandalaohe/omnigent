@@ -28,8 +28,11 @@ export function taskScopeProjectKey(task: BoardTask): string {
   return `src:${source}`;
 }
 
-/** Stored series ID matching server `group_id` (stripping native compatibility group). */
+/** Stored series ID matching server `group_id` (preferring canonical server field). */
 export function taskScopeGroupId(task: BoardTask): string {
+  if (task["omnigent.ai:groupId"] !== undefined) {
+    return task["omnigent.ai:groupId"];
+  }
   const gid = task["omnigent.ai:group"]?.id ?? "";
   if (
     task["omnigent.ai:source"] === "native" &&

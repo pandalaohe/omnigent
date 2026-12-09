@@ -13,17 +13,26 @@ import pytest
 import rfc8785
 import sqlalchemy as sa
 from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 from sqlalchemy import event
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import (
     SqlTaskBoardAttentionEvent,
     SqlTaskBoardFollow,
-    SqlTaskBoardScopeCount,
+    workspace_scope,
 )
 from omnigent.db.utils import get_or_create_engine
+from omnigent.errors import OmnigentError
 from omnigent.server.auth import UnifiedAuthProvider
 from omnigent.server.routes.task_board import create_task_board_router
+from omnigent.server.task_board.follows import (
+    FOLLOW_NOTICE_KIND,
+    FOLLOW_NOTICE_REF,
+    make_follow_notice_id,
+    read_task_board_follows,
+    upsert_task_board_follow,
+)
 from omnigent.server.task_board.models import TaskBoardLimits, parse_report, utc_text
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.task_board_store import TaskBoardStore
@@ -81,6 +90,11 @@ async def follow_client(
 ) -> AsyncIterator[httpx.AsyncClient]:
     app = FastAPI()
     app.state.project_store = project_store
+
+    @app.exception_handler(OmnigentError)
+    async def _handle_err(_request: Any, exc: OmnigentError) -> JSONResponse:
+        return JSONResponse({"error": str(exc)}, status_code=exc.http_status)
+
     app.include_router(
         create_task_board_router(
             store,
@@ -600,15 +614,398 @@ async def test_shadow_and_delete_source_do_not_emit_false_auto_unfollow(
     assert state_deleted["notices"] == []
 
 
+async def test_snapshot_abandon_recovery_and_staging_reassignment(
+    follow_client: httpx.AsyncClient,
+    store: TaskBoardStore,
+    project_store: SqlAlchemyProjectStore,
+) -> None:
+    """Abandoning a staging snapshot keeps closures; reassigning mid-staging drops old ones."""
+    proj_old = project_store.create("22222222222222222222222222222222", "Old Project", OWNER)
+    proj_new = project_store.create("33333333333333333333333333333333", "New Project", OWNER)
+    source_id = "snap-rec"
+
+    def _begin(
+        snap_id: str,
+        base_id: str | None,
+        as_of: datetime,
+        tasks: list[dict[str, Any]],
+        *,
+        generation: str | None = None,
+        abandons: str | None = None,
+    ) -> tuple[str, dict[str, Any], dict[str, Any]]:
+        as_of_s = utc_text(as_of.timestamp())
+        meta_group = {
+            "@type": "Group",
+            "uid": "snap-rec-group",
+            "updated": as_of_s,
+            "title": "Recovery Feed",
+            "omnigent.ai:sourceDisplay": {"version": 1, "asOf": as_of_s, "timeZone": "UTC"},
+        }
+        doc = {"group": meta_group, "tasks": tasks, "removedUids": []}
+        header: dict[str, Any] = {
+            "operation": "begin",
+            "id": snap_id,
+            "baseId": base_id,
+            "chunkCount": 1,
+            "expectedTaskCount": len(tasks),
+            "contentHash": _digest(doc),
+            "coverageFrom": "2026-12-01",
+            "coverageTo": "2026-12-10",
+        }
+        if generation is not None:
+            header["sourceGeneration"] = generation
+        if abandons is not None:
+            header["abandons"] = abandons
+        res = store.write(
+            OWNER,
+            source_id,
+            _parse(
+                {
+                    "@type": "Group",
+                    "uid": "snap-rec-group",
+                    "updated": as_of_s,
+                    "title": "Recovery Feed",
+                    "entries": [],
+                    "omnigent.ai:sourceDisplay": {
+                        "version": 1,
+                        "asOf": as_of_s,
+                        "timeZone": "UTC",
+                        "snapshot": header,
+                    },
+                }
+            ),
+            now=as_of,
+        )
+        gen = res.snapshot["sourceGeneration"]
+        return gen, header, {"as_of_s": as_of_s, "gen": gen}
+
+    def _append(
+        header: dict[str, Any], as_of: datetime, tasks: list[dict[str, Any]], gen: str
+    ) -> None:
+        as_of_s = utc_text(as_of.timestamp())
+        append_h = {**header, "operation": "append", "chunkIndex": 0, "sourceGeneration": gen}
+        append_h.pop("abandons", None)
+        store.write(
+            OWNER,
+            source_id,
+            _parse(
+                {
+                    "@type": "Group",
+                    "uid": "snap-rec-group",
+                    "updated": as_of_s,
+                    "entries": tasks,
+                    "omnigent.ai:sourceDisplay": {
+                        "version": 1,
+                        "asOf": as_of_s,
+                        "timeZone": "UTC",
+                        "snapshot": append_h,
+                    },
+                }
+            ),
+            now=as_of,
+        )
+
+    def _publish(header: dict[str, Any], as_of: datetime, gen: str) -> None:
+        as_of_s = utc_text(as_of.timestamp())
+        pub_h = {**header, "operation": "publish", "sourceGeneration": gen}
+        pub_h.pop("abandons", None)
+        store.write(
+            OWNER,
+            source_id,
+            _parse(
+                {
+                    "@type": "Group",
+                    "uid": "snap-rec-group",
+                    "updated": as_of_s,
+                    "entries": [],
+                    "omnigent.ai:sourceDisplay": {
+                        "version": 1,
+                        "asOf": as_of_s,
+                        "timeZone": "UTC",
+                        "snapshot": pub_h,
+                    },
+                }
+            ),
+            now=as_of,
+        )
+
+    # 1. Publish initial open task under source_id (src:snap-rec|REC).
+    t_open = _task(
+        "r-1", updated=NOW, progress="in-process", **{"omnigent.ai:group": {"id": "REC"}}
+    )
+    gen, h1, _ = _begin("s-1", None, NOW, [t_open])
+    _append(h1, NOW, [t_open], gen)
+    _publish(h1, NOW, gen)
+
+    await follow_client.put(
+        "/v1/me/tasks/follows", json={"scope_kind": "series", "scope_id": "src:snap-rec|REC"}
+    )
+
+    # 2. Start s-2 closing r-1, append it (DB row now closed!), then abandon s-2 with s-3.
+    t_closed = _task(
+        "r-1",
+        updated=NOW + timedelta(minutes=2),
+        progress="completed",
+        progressUpdated=utc_text((NOW + timedelta(minutes=2)).timestamp()),
+        **{"omnigent.ai:group": {"id": "REC"}},
+    )
+    gen, h2, _ = _begin("s-2", "s-1", NOW + timedelta(minutes=2), [t_closed], generation=gen)
+    _append(h2, NOW + timedelta(minutes=2), [t_closed], gen)
+
+    # Replacement snapshot s-3 abandons s-2, appends the already-closed r-1, and publishes.
+    t_closed_r3 = _task(
+        "r-1",
+        updated=NOW + timedelta(minutes=3),
+        progress="completed",
+        progressUpdated=utc_text((NOW + timedelta(minutes=3)).timestamp()),
+        **{"omnigent.ai:group": {"id": "REC"}},
+    )
+    gen, h3, _ = _begin(
+        "s-3",
+        "s-1",
+        NOW + timedelta(minutes=3),
+        [t_closed_r3],
+        generation=gen,
+        abandons="s-2",
+    )
+    _append(h3, NOW + timedelta(minutes=3), [t_closed_r3], gen)
+    _publish(h3, NOW + timedelta(minutes=3), gen)
+
+    after_recovery = (await follow_client.get("/v1/me/tasks/follows")).json()
+    assert after_recovery["follows"] == []
+    assert [n["scope_id"] for n in after_recovery["notices"]] == ["src:snap-rec|REC"]
+    await follow_client.delete(
+        "/v1/me/tasks/follows", params={"notice_id": after_recovery["notices"][0]["id"]}
+    )
+
+    # 3. Assign source to proj_old, publish open task, follow proj_old, stage closure,
+    #    then reassign to proj_new mid-staging -> publish must NOT falsely unfollow proj_old.
+    store.assign_source_project(OWNER, source_id, proj_old.id)
+    t_open2 = _task(
+        "r-2",
+        updated=NOW + timedelta(minutes=5),
+        progress="in-process",
+        **{"omnigent.ai:group": {"id": "REC"}},
+    )
+    gen, h4, _ = _begin(
+        "s-4", "s-3", NOW + timedelta(minutes=5), [t_closed_r3, t_open2], generation=gen
+    )
+    _append(h4, NOW + timedelta(minutes=5), [t_closed_r3, t_open2], gen)
+    _publish(h4, NOW + timedelta(minutes=5), gen)
+
+    await follow_client.put(
+        "/v1/me/tasks/follows", json={"scope_kind": "project", "scope_id": proj_old.id}
+    )
+    await follow_client.put(
+        "/v1/me/tasks/follows", json={"scope_kind": "project", "scope_id": proj_new.id}
+    )
+
+    t_closed2 = _task(
+        "r-2",
+        updated=NOW + timedelta(minutes=6),
+        progress="completed",
+        progressUpdated=utc_text((NOW + timedelta(minutes=6)).timestamp()),
+        **{"omnigent.ai:group": {"id": "REC"}},
+    )
+    gen, h5, _ = _begin(
+        "s-5", "s-4", NOW + timedelta(minutes=6), [t_closed_r3, t_closed2], generation=gen
+    )
+    _append(h5, NOW + timedelta(minutes=6), [t_closed_r3, t_closed2], gen)
+    store.assign_source_project(OWNER, source_id, proj_new.id)
+    _publish(h5, NOW + timedelta(minutes=6), gen)
+
+    after_reassign = (await follow_client.get("/v1/me/tasks/follows")).json()
+    assert {f["scope_id"] for f in after_reassign["follows"]} == {proj_old.id, proj_new.id}
+    assert after_reassign["notices"] == []
+
+
+async def test_ungrouped_native_task_exposes_canonical_group_id_and_auto_unfollows(
+    follow_client: httpx.AsyncClient,
+    store: TaskBoardStore,
+    project_store: SqlAlchemyProjectStore,
+) -> None:
+    """Ungrouped native tasks keep canonical groupId='' even when compat group mirrors project."""
+    proj = project_store.create("44444444444444444444444444444444", "Native Proj", OWNER)
+    created = store.native_create(OWNER, OWNER, {"title": "Ungrouped work", "project": proj.id})
+    fetched = store.get_item(OWNER, "native", created["uid"])
+    assert fetched is not None
+    assert fetched["omnigent.ai:project"] == proj.id
+    assert fetched["omnigent.ai:group"]["id"] == proj.id
+    assert fetched["omnigent.ai:groupId"] == ""
+
+    series_id = f"{proj.id}|"
+    await follow_client.put(
+        "/v1/me/tasks/follows", json={"scope_kind": "series", "scope_id": series_id}
+    )
+    store.native_close(OWNER, OWNER, created["uid"], "done")
+    after = (await follow_client.get("/v1/me/tasks/follows")).json()
+    assert after["follows"] == []
+    assert [n["scope_id"] for n in after["notices"]] == [series_id]
+
+
+async def test_follows_auth_cross_owner_notice_and_workspace_isolation(
+    store: TaskBoardStore,
+    project_store: SqlAlchemyProjectStore,
+) -> None:
+    """Unauthenticated callers get 401; owners and workspaces cannot cross-read or dismiss."""
+    app = FastAPI()
+    app.state.project_store = project_store
+
+    @app.exception_handler(OmnigentError)
+    async def _handle_err(_request: Any, exc: OmnigentError) -> JSONResponse:
+        return JSONResponse({"error": str(exc)}, status_code=exc.http_status)
+
+    app.include_router(
+        create_task_board_router(
+            store,
+            auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        ),
+        prefix="/v1",
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app), base_url="http://test"
+    ) as client:
+        assert (await client.get("/v1/me/tasks/follows")).status_code == 401
+        assert (
+            await client.put(
+                "/v1/me/tasks/follows",
+                json={"scope_kind": "project", "scope_id": "src:unauth"},
+            )
+        ).status_code == 401
+        assert (
+            await client.delete("/v1/me/tasks/follows", params={"notice_id": "f:abc"})
+        ).status_code == 401
+
+        # Create a real auto-unfollow notice for OWNER.
+        store.write(
+            OWNER,
+            "iso-src",
+            _parse(_group(_task("i-1", **{"omnigent.ai:group": {"id": "ISO"}}))),
+            now=NOW,
+        )
+        put_res = await client.put(
+            "/v1/me/tasks/follows",
+            headers={"X-Forwarded-Email": OWNER},
+            json={"scope_kind": "series", "scope_id": "src:iso-src|ISO"},
+        )
+        assert put_res.status_code == 200
+        store.write(
+            OWNER,
+            "iso-src",
+            _parse(
+                _task(
+                    "i-1",
+                    updated=NOW + timedelta(minutes=1),
+                    progress="completed",
+                    progressUpdated=utc_text((NOW + timedelta(minutes=1)).timestamp()),
+                    **{"omnigent.ai:group": {"id": "ISO"}},
+                )
+            ),
+            now=NOW + timedelta(minutes=1),
+        )
+        owner_state = (
+            await client.get("/v1/me/tasks/follows", headers={"X-Forwarded-Email": OWNER})
+        ).json()
+        assert len(owner_state["notices"]) == 1
+        notice_id = owner_state["notices"][0]["id"]
+
+        # OTHER_OWNER attempting to dismiss OWNER's notice must leave OWNER's notice intact.
+        cross_del = await client.delete(
+            "/v1/me/tasks/follows",
+            headers={"X-Forwarded-Email": OTHER_OWNER},
+            params={"notice_id": notice_id},
+        )
+        assert cross_del.status_code == 204
+        still_there = (
+            await client.get("/v1/me/tasks/follows", headers={"X-Forwarded-Email": OWNER})
+        ).json()
+        assert [n["id"] for n in still_there["notices"]] == [notice_id]
+
+    # Workspace isolation: same OWNER in workspace 0 vs workspace 1 sees separate follows/notices.
+    with workspace_scope(1):
+        upsert_task_board_follow(store, OWNER, "project", "src:ws1-only")
+        ws1_state = read_task_board_follows(store, OWNER)
+        assert [f["scope_id"] for f in ws1_state["follows"]] == ["src:ws1-only"]
+        assert ws1_state["notices"] == []
+
+    ws0_state = read_task_board_follows(store, OWNER)
+    assert all(f["scope_id"] != "src:ws1-only" for f in ws0_state["follows"])
+    assert len(ws0_state["notices"]) == 1
+
+
 async def test_follow_close_and_read_cost_is_constant_over_2000_unrelated_items(
     follow_client: httpx.AsyncClient,
     store: TaskBoardStore,
     db_uri: str,
 ) -> None:
-    """Closing a followed task and reading follows stay O(1) with 2,000+ unrelated rows."""
+    """Closing a followed task, reading follows, and bulk unfollowed writes stay O(1) at scale."""
     engine = get_or_create_engine(db_uri)
 
-    # Seed 2,000 unrelated items across 20 sources (100 each) + 200 unrelated attention events.
+    def _capture_sql() -> tuple[list[tuple[str, Any]], Any]:
+        captured: list[tuple[str, Any]] = []
+
+        def _listener(
+            _conn: Any, _cursor: Any, statement: str, parameters: Any, _ctx: Any, _many: bool
+        ) -> None:
+            captured.append((statement, parameters))
+
+        return captured, _listener
+
+    # 1. Baseline counts BEFORE seeding 2,000+ noise rows.
+    base_start = NOW - timedelta(hours=3)
+    store.write(
+        OWNER,
+        "base-src",
+        _parse(
+            _group(
+                _task(
+                    "b-1",
+                    updated=base_start,
+                    **{"omnigent.ai:group": {"id": "B1", "name": "Base"}},
+                ),
+                updated=base_start,
+            )
+        ),
+        now=base_start,
+    )
+    await follow_client.put(
+        "/v1/me/tasks/follows", json={"scope_kind": "project", "scope_id": "src:base-src"}
+    )
+    await follow_client.put(
+        "/v1/me/tasks/follows", json={"scope_kind": "series", "scope_id": "src:base-src|B1"}
+    )
+
+    base_write_sql, base_write_fn = _capture_sql()
+    event.listen(engine, "before_cursor_execute", base_write_fn)
+    try:
+        store.write(
+            OWNER,
+            "base-src",
+            _parse(
+                _task(
+                    "b-1",
+                    updated=NOW - timedelta(hours=2, minutes=59),
+                    progress="completed",
+                    progressUpdated=utc_text((NOW - timedelta(hours=2, minutes=59)).timestamp()),
+                    **{"omnigent.ai:group": {"id": "B1", "name": "Base"}},
+                )
+            ),
+            now=NOW - timedelta(hours=2, minutes=59),
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", base_write_fn)
+
+    base_read_sql, base_read_fn = _capture_sql()
+    event.listen(engine, "before_cursor_execute", base_read_fn)
+    try:
+        base_resp = await follow_client.get("/v1/me/tasks/follows")
+        assert base_resp.status_code == 200
+        assert len(base_resp.json()["notices"]) == 2
+    finally:
+        event.remove(engine, "before_cursor_execute", base_read_fn)
+
+    # 2. Seed 2,000 unrelated items (20 sources x 100), 1,000 unrelated attention events,
+    #    50 pending follow notices (backlog), and 200 other-owner follow rows.
     for batch_idx in range(20):
         src = f"noise-{batch_idx:02d}"
         batch_tasks = [
@@ -616,7 +1013,7 @@ async def test_follow_close_and_read_cost_is_constant_over_2000_unrelated_items(
                 f"n-{batch_idx}-{i}",
                 updated=NOW - timedelta(hours=2),
                 progress="in-process",
-                **{"omnigent.ai:group": {"id": f"G{i % 5}"}},
+                **{"omnigent.ai:group": {"id": f"G{i % 25}"}},
             )
             for i in range(100)
         ]
@@ -635,12 +1032,46 @@ async def test_follow_close_and_read_cost_is_constant_over_2000_unrelated_items(
                     kind="watch",
                     payload={"watch": True},
                 )
+                for i in range(1000)
+            ]
+        )
+        session.add_all(
+            [
+                SqlTaskBoardAttentionEvent(
+                    workspace_id=0,
+                    owner_id=OWNER,
+                    ref=FOLLOW_NOTICE_REF,
+                    event_id=make_follow_notice_id("series", f"src:backlog|S{i}"),
+                    time=NOW.timestamp() - 5000 - i,
+                    actor="source:backlog",
+                    kind=FOLLOW_NOTICE_KIND,
+                    payload={
+                        "scope_kind": "series",
+                        "scope_id": f"src:backlog|S{i}",
+                        "project_key": "src:backlog",
+                        "group_id": f"S{i}",
+                        "label": f"S{i}",
+                    },
+                )
+                for i in range(50)
+            ]
+        )
+        session.add_all(
+            [
+                SqlTaskBoardFollow(
+                    workspace_id=0,
+                    owner_id=f"noise-owner-{i // 10}@example.test",
+                    scope_kind="series",
+                    scope_id=f"src:noise-{i % 20:02d}|G{i % 10}",
+                    created_at=NOW.timestamp() - i,
+                    keep_until_new=False,
+                )
                 for i in range(200)
             ]
         )
         session.commit()
 
-    # Create target followed scope with 1 open task.
+    # 3. Measure closing write and GET /follows AFTER seeding noise.
     store.write(
         OWNER,
         "target-src",
@@ -654,15 +1085,8 @@ async def test_follow_close_and_read_cost_is_constant_over_2000_unrelated_items(
         "/v1/me/tasks/follows", json={"scope_kind": "series", "scope_id": "src:target-src|T1"}
     )
 
-    # Count SQL statements during the closing write that triggers auto-unfollow.
-    write_statements: list[str] = []
-
-    def _on_write_sql(
-        _conn: Any, _cursor: Any, statement: str, _params: Any, _ctx: Any, _many: bool
-    ) -> None:
-        write_statements.append(statement)
-
-    event.listen(engine, "before_cursor_execute", _on_write_sql)
+    scaled_write_sql, scaled_write_fn = _capture_sql()
+    event.listen(engine, "before_cursor_execute", scaled_write_fn)
     try:
         store.write(
             OWNER,
@@ -679,83 +1103,129 @@ async def test_follow_close_and_read_cost_is_constant_over_2000_unrelated_items(
             now=NOW + timedelta(minutes=1),
         )
     finally:
-        event.remove(engine, "before_cursor_execute", _on_write_sql)
+        event.remove(engine, "before_cursor_execute", scaled_write_fn)
 
-    # Bounded constant statements (independent of the 2,000 unrelated items).
-    assert len(write_statements) <= 25, f"too many statements: {len(write_statements)}"
+    assert len(scaled_write_sql) <= len(base_write_sql) + 2, (
+        f"write SQL grew with noise: base={len(base_write_sql)} scaled={len(scaled_write_sql)}"
+    )
 
-    # Count SQL statements during GET /v1/me/tasks/follows.
-    read_statements: list[str] = []
-
-    def _on_read_sql(
-        _conn: Any, _cursor: Any, statement: str, _params: Any, _ctx: Any, _many: bool
-    ) -> None:
-        read_statements.append(statement)
-
-    event.listen(engine, "before_cursor_execute", _on_read_sql)
+    scaled_read_sql, scaled_read_fn = _capture_sql()
+    event.listen(engine, "before_cursor_execute", scaled_read_fn)
     try:
         resp = await follow_client.get("/v1/me/tasks/follows")
         assert resp.status_code == 200
         body = resp.json()
     finally:
-        event.remove(engine, "before_cursor_execute", _on_read_sql)
+        event.remove(engine, "before_cursor_execute", scaled_read_fn)
 
     assert body["follows"] == []
-    assert len(body["notices"]) == 2
-    assert len(read_statements) <= 6, f"too many read statements: {len(read_statements)}"
+    assert any(n["scope_id"] == "src:target-src|T1" for n in body["notices"])
+    assert len(scaled_read_sql) <= len(base_read_sql) + 1, (
+        f"read SQL grew with noise: base={len(base_read_sql)} scaled={len(scaled_read_sql)}"
+    )
 
-    # On PostgreSQL, prove PK/index plans (zero Seq Scan, bounded scanned rows).
+    # 4. Bulk report touching 25 unfollowed series must batch follow lookups (not 25+ SELECTs).
+    bulk_close_tasks = [
+        _task(
+            f"n-00-{i}",
+            updated=NOW + timedelta(minutes=2),
+            progress="completed",
+            progressUpdated=utc_text((NOW + timedelta(minutes=2)).timestamp()),
+            **{"omnigent.ai:group": {"id": f"G{i % 25}"}},
+        )
+        for i in range(25)
+    ]
+    bulk_sql, bulk_fn = _capture_sql()
+    event.listen(engine, "before_cursor_execute", bulk_fn)
+    try:
+        store.write(
+            OWNER,
+            "noise-00",
+            _parse(_group(*bulk_close_tasks, updated=NOW + timedelta(minutes=2))),
+            now=NOW + timedelta(minutes=2),
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", bulk_fn)
+    follow_selects = [
+        s
+        for s, _ in bulk_sql
+        if "task_board_follows" in s and s.lstrip().upper().startswith("SELECT")
+    ]
+    assert len(follow_selects) <= 2, f"expected batched follow selects, got {len(follow_selects)}"
+
+    # 5. PUT follow/undo with a 50-notice backlog clears its notice via O(1) PK lookup.
+    undo_sql, undo_fn = _capture_sql()
+    event.listen(engine, "before_cursor_execute", undo_fn)
+    try:
+        undo_res = await follow_client.put(
+            "/v1/me/tasks/follows",
+            json={
+                "scope_kind": "series",
+                "scope_id": "src:target-src|T1",
+                "keep_until_new": True,
+            },
+        )
+        assert undo_res.status_code == 200
+    finally:
+        event.remove(engine, "before_cursor_execute", undo_fn)
+    notice_selects = [
+        s
+        for s, _ in undo_sql
+        if "task_board_attention_events" in s and s.lstrip().upper().startswith("SELECT")
+    ]
+    assert len(notice_selects) == 1
+    assert "event_id =" in notice_selects[0]
+
+    # 6. On PostgreSQL, EXPLAIN the ACTUAL captured SELECT statements from close + GET.
     if engine.dialect.name == "postgresql":
         with engine.connect() as conn:
-            conn.exec_driver_sql("ANALYZE task_board_follows")
-            conn.exec_driver_sql("ANALYZE task_board_scope_counts")
-            conn.exec_driver_sql("ANALYZE task_board_attention_events")
+            for tbl in (
+                "task_board_follows",
+                "task_board_scope_counts",
+                "task_board_attention_events",
+                "task_board_items",
+            ):
+                conn.exec_driver_sql(f"ANALYZE {tbl}")
 
-            queries = [
-                (
-                    "follows_by_owner",
-                    sa.select(SqlTaskBoardFollow).where(
-                        SqlTaskBoardFollow.workspace_id == 0,
-                        SqlTaskBoardFollow.owner_id == OWNER,
+            explained_tables: set[str] = set()
+            for stmt, params in [*scaled_write_sql, *scaled_read_sql]:
+                if not stmt.lstrip().upper().startswith("SELECT"):
+                    continue
+                matched_table = next(
+                    (
+                        t
+                        for t in (
+                            "task_board_follows",
+                            "task_board_scope_counts",
+                            "task_board_attention_events",
+                            "task_board_items",
+                        )
+                        if t in stmt
                     ),
-                ),
-                (
-                    "notices_by_ref",
-                    sa.select(SqlTaskBoardAttentionEvent).where(
-                        SqlTaskBoardAttentionEvent.workspace_id == 0,
-                        SqlTaskBoardAttentionEvent.owner_id == OWNER,
-                        SqlTaskBoardAttentionEvent.ref == "follow:auto_unfollow",
-                        SqlTaskBoardAttentionEvent.kind == "auto_unfollow",
-                    ),
-                ),
-                (
-                    "project_open_probe",
-                    sa.select(SqlTaskBoardScopeCount.group_id)
-                    .where(
-                        SqlTaskBoardScopeCount.workspace_id == 0,
-                        SqlTaskBoardScopeCount.owner_id == OWNER,
-                        SqlTaskBoardScopeCount.project_key == "src:target-src",
-                        SqlTaskBoardScopeCount.open_n > 0,
-                    )
-                    .limit(1),
-                ),
-            ]
-            for label, stmt in queries:
-                compiled = stmt.compile(
-                    dialect=engine.dialect, compile_kwargs={"literal_binds": True}
+                    None,
                 )
+                if matched_table is None:
+                    continue
                 plan_rows = conn.exec_driver_sql(
-                    f"EXPLAIN (ANALYZE, FORMAT JSON) {compiled}"
+                    f"EXPLAIN (ANALYZE, FORMAT JSON) {stmt}", params
                 ).scalar_one()
                 root_plan = plan_rows[0]["Plan"]
                 nodes: list[str] = []
                 work: list[tuple[str, int]] = []
                 _collect_plan_nodes(root_plan, nodes)
                 _collect_scan_work(root_plan, work)
-                # Notice query & project probe must use index scans, not scanning 200+ noise rows.
-                if label in {"notices_by_ref", "project_open_probe"}:
-                    assert "Seq Scan" not in nodes, f"{label} used Seq Scan: {nodes}"
-                    total_rows = sum(rows for _, rows in work)
-                    assert total_rows <= 10, (
-                        f"{label} scanned too many rows ({total_rows}): {work}"
-                    )
+                assert "Seq Scan" not in nodes, (
+                    f"{matched_table} used Seq Scan for {stmt}: {nodes}"
+                )
+                total_rows = sum(rows for _, rows in work)
+                assert total_rows <= 60, (
+                    f"{matched_table} scanned too many rows ({total_rows}) for {stmt}: {work}"
+                )
+                explained_tables.add(matched_table)
+
+            assert explained_tables == {
+                "task_board_follows",
+                "task_board_scope_counts",
+                "task_board_attention_events",
+                "task_board_items",
+            }, f"missing EXPLAIN coverage: {explained_tables}"

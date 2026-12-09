@@ -48,6 +48,7 @@ import { TaskBoardQuotaPanel } from "./TaskBoardQuota";
 import { TaskBoardHostsPanel } from "./TaskBoardHosts";
 import { TaskBoardDetail } from "./TaskBoardDetail";
 import { TaskBoardRoutes } from "./TaskBoardRoutes";
+import { taskScopeGroupId, taskScopeProjectKey } from "./taskBoardTreeModel";
 import {
   sessionPanelId,
   sessionIdForPanel,
@@ -225,10 +226,8 @@ function TaskBoardContent({
   const cardFollowsQuery = useTaskBoardFollows(Boolean(activeCardTask));
   const cardSeriesScopeId = useMemo(() => {
     if (!activeCardTask) return null;
-    const src = activeCardTask["omnigent.ai:source"];
-    const projectKey =
-      activeCardTask["omnigent.ai:project"] ?? (src !== "native" ? `src:${src}` : "");
-    const groupId = activeCardTask["omnigent.ai:group"]?.id ?? "";
+    const projectKey = taskScopeProjectKey(activeCardTask);
+    const groupId = taskScopeGroupId(activeCardTask);
     return makeFollowScopeId("series", projectKey, groupId);
   }, [activeCardTask]);
   const cardSeriesFollowed = useMemo(() => {

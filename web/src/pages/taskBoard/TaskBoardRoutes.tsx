@@ -80,6 +80,7 @@ import {
   type FollowScopeKind,
   type TaskBoardFollow,
   type TaskBoardFollowNotice,
+  type TaskBoardFollowsPayload,
 } from "./taskBoardFollowsData";
 import { formatDate, formatNumber, t } from "./taskBoardText";
 import "./taskBoardRoutes.css";
@@ -131,7 +132,10 @@ function relativeTimeLabel(ms: number | undefined, now: number): string {
   return shortDateTime(ms);
 }
 
-function displayProjectName(project: TreeProjectNode | undefined, fallbackKey: string): string {
+function displayProjectName(
+  project: { name?: string | null } | undefined,
+  fallbackKey: string,
+): string {
   if (project?.name) return project.name;
   if (!fallbackKey) return t("tree.unassignedProject");
   return fallbackKey.startsWith("src:") ? fallbackKey.slice(4) : fallbackKey;
@@ -555,8 +559,10 @@ export function TaskBoardRoutes({
   const [mobileTreeOpen, setMobileTreeOpen] = useState(false);
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
   const [displayedNotices, setDisplayedNotices] = useState<TaskBoardFollowNotice[]>([]);
-  const ackedNoticeIdsRef = useRef<Set<string>>(new Set());
+  const ackedNoticeKeysRef = useRef<Set<string>>(new Set());
+  const serverAckedKeysRef = useRef<Set<string>>(new Set());
   const [pendingFollowKey, setPendingFollowKey] = useState<string | null>(null);
+  const [dismissingNoticeId, setDismissingNoticeId] = useState<string | null>(null);
   const userSelectedScopeRef = useRef(filters.project !== undefined);
   const [localDensity, setLocalDensity] = useState<"compact" | "final">(
     preferences?.routeRows ?? "final",
@@ -582,21 +588,44 @@ export function TaskBoardRoutes({
   const projects = treeQuery.data?.projects ?? EMPTY_PROJECTS;
   const follows = followsQuery.data?.follows ?? EMPTY_FOLLOWS;
 
-  // One-shot auto-unfollow notices: hold in visit state while acknowledging once server-side.
+  const canRenderFollows =
+    !(treeQuery.isError && !treeQuery.data) && !(treeQuery.isPending && !treeQuery.data);
+
+  // One-shot auto-unfollow notices: acknowledge server-side only once the tree surface can render them.
   useEffect(() => {
+    if (!canRenderFollows) return;
     const incoming = followsQuery.data?.notices;
     if (!incoming || incoming.length === 0) return;
-    const fresh = incoming.filter((notice) => !ackedNoticeIdsRef.current.has(notice.id));
+    const fresh = incoming.filter(
+      (notice) => !ackedNoticeKeysRef.current.has(`${notice.id}@${notice.time}`),
+    );
     if (fresh.length === 0) return;
-    for (const notice of fresh) {
-      ackedNoticeIdsRef.current.add(notice.id);
-      void dismissTaskBoardFollowNotice(notice.id).catch(() => {});
-    }
     setDisplayedNotices((prev) => {
-      const existing = new Set(prev.map((n) => n.id));
-      return [...fresh.filter((n) => !existing.has(n.id)), ...prev];
+      const existing = new Set(prev.map((n) => `${n.id}@${n.time}`));
+      return [...fresh.filter((n) => !existing.has(`${n.id}@${n.time}`)), ...prev];
     });
-  }, [followsQuery.data?.notices]);
+    for (const notice of fresh) {
+      const key = `${notice.id}@${notice.time}`;
+      ackedNoticeKeysRef.current.add(key);
+      void dismissTaskBoardFollowNotice(notice.id)
+        .then(() => {
+          serverAckedKeysRef.current.add(key);
+          queryClient.setQueryData<TaskBoardFollowsPayload>(["taskBoard", "follows"], (prev) =>
+            prev
+              ? {
+                  ...prev,
+                  notices: prev.notices.filter(
+                    (n) => !(n.id === notice.id && n.time === notice.time),
+                  ),
+                }
+              : prev,
+          );
+        })
+        .catch(() => {
+          ackedNoticeKeysRef.current.delete(key);
+        });
+    }
+  }, [canRenderFollows, followsQuery.data?.notices, queryClient]);
 
   // Default accordion selection to the first followed scope, falling back to the first project.
   useEffect(() => {
@@ -896,10 +925,42 @@ export function TaskBoardRoutes({
     [pendingFollowKey, queryClient],
   );
 
-  const handleDismissNotice = useCallback((noticeId: string) => {
-    setDisplayedNotices((prev) => prev.filter((n) => n.id !== noticeId));
-    void dismissTaskBoardFollowNotice(noticeId).catch(() => {});
-  }, []);
+  const handleDismissNotice = useCallback(
+    async (notice: TaskBoardFollowNotice) => {
+      const key = `${notice.id}@${notice.time}`;
+      if (serverAckedKeysRef.current.has(key)) {
+        setDisplayedNotices((prev) =>
+          prev.filter((n) => !(n.id === notice.id && n.time === notice.time)),
+        );
+        return;
+      }
+      if (dismissingNoticeId === notice.id) return;
+      setDismissingNoticeId(notice.id);
+      try {
+        await dismissTaskBoardFollowNotice(notice.id);
+        serverAckedKeysRef.current.add(key);
+        ackedNoticeKeysRef.current.add(key);
+        queryClient.setQueryData<TaskBoardFollowsPayload>(["taskBoard", "follows"], (prev) =>
+          prev
+            ? {
+                ...prev,
+                notices: prev.notices.filter(
+                  (n) => !(n.id === notice.id && n.time === notice.time),
+                ),
+              }
+            : prev,
+        );
+        setDisplayedNotices((prev) =>
+          prev.filter((n) => !(n.id === notice.id && n.time === notice.time)),
+        );
+      } catch {
+        showToast(t("tree.followFailedToast"));
+      } finally {
+        setDismissingNoticeId(null);
+      }
+    },
+    [dismissingNoticeId, queryClient],
+  );
 
   const toggleExpand = useCallback((id: string) => {
     setExpandedIds((prev) => {
@@ -1400,13 +1461,7 @@ export function TaskBoardRoutes({
                     const fullName =
                       follow.scope_kind === "project"
                         ? displayProjectName(
-                            projNode ??
-                              (follow.label
-                                ? ({
-                                    key: follow.project_key,
-                                    name: follow.label,
-                                  } as TreeProjectNode)
-                                : undefined),
+                            projNode ?? (follow.label ? { name: follow.label } : undefined),
                             follow.project_key,
                           )
                         : displaySeriesName(follow.group_id ?? "", serNode?.name ?? follow.label);
@@ -1502,7 +1557,8 @@ export function TaskBoardRoutes({
                         type="button"
                         className="tb-tree-unfollow-dismiss"
                         aria-label={t("tree.dismissNotice")}
-                        onClick={() => handleDismissNotice(notice.id)}
+                        disabled={dismissingNoticeId === notice.id}
+                        onClick={() => void handleDismissNotice(notice)}
                       >
                         <XIcon className="size-3" aria-hidden="true" />
                       </button>

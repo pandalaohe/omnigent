@@ -38,6 +38,7 @@ export interface BoardTask {
   /** Reported checklist; on a closed task, the list as it stood at close. */
   "omnigent.ai:checklist"?: { state: string; text: string }[];
   "omnigent.ai:project"?: string;
+  "omnigent.ai:groupId"?: string;
   "omnigent.ai:closedSeen"?: string;
   "omnigent.ai:gone"?: string | boolean | { at: string };
   "omnigent.ai:waiting"?: { on: string; note?: string; since?: string };
