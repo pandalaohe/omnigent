@@ -468,13 +468,17 @@ function TaskAttentionBlocksBody({
     }, t("attn.reminders.added"));
   };
 
+  const reminderDeliveryId = (rem: ReminderRecord) =>
+    rem.last_delivery_id ?? rem.last_receipt?.delivery_id ?? latestDeliveryByReminder.get(rem.id);
+
   const handleReminderReceipt = (rem: ReminderRecord, statusValue: ReminderReceiptStatus) => {
-    const deliveryId = rem.last_receipt?.delivery_id ?? latestDeliveryByReminder.get(rem.id);
+    const deliveryId = reminderDeliveryId(rem);
+    if (!deliveryId) return;
     void runAction(
       () =>
         recordReminderReceipt({
           reminder_id: rem.id,
-          ...(deliveryId ? { delivery_id: deliveryId } : {}),
+          delivery_id: deliveryId,
           status: statusValue,
           ...(statusValue === "snoozed" ? { snooze_minutes: 60 } : {}),
         }).then(() => {}),
@@ -1296,35 +1300,37 @@ function TaskAttentionBlocksBody({
                     </span>
                   )}
                 </div>
-                <div className="tb-attn-rem-receipt-bar">
-                  <button
-                    type="button"
-                    className="tb-sched-mini-btn"
-                    disabled={busy}
-                    aria-label={t("attn.reminders.receipt.markSeen")}
-                    onClick={() => handleReminderReceipt(rem, "seen")}
-                  >
-                    {t("attn.reminders.receipt.seen")}
-                  </button>
-                  <button
-                    type="button"
-                    className="tb-sched-mini-btn"
-                    disabled={busy}
-                    aria-label={t("attn.reminders.receipt.markDone")}
-                    onClick={() => handleReminderReceipt(rem, "done")}
-                  >
-                    {t("attn.reminders.receipt.done")}
-                  </button>
-                  <button
-                    type="button"
-                    className="tb-sched-mini-btn"
-                    disabled={busy}
-                    aria-label={t("attn.reminders.receipt.snooze1h")}
-                    onClick={() => handleReminderReceipt(rem, "snoozed")}
-                  >
-                    {t("attn.reminders.receipt.snoozeShort")}
-                  </button>
-                </div>
+                {reminderDeliveryId(rem) && (
+                  <div className="tb-attn-rem-receipt-bar">
+                    <button
+                      type="button"
+                      className="tb-sched-mini-btn"
+                      disabled={busy}
+                      aria-label={t("attn.reminders.receipt.markSeen")}
+                      onClick={() => handleReminderReceipt(rem, "seen")}
+                    >
+                      {t("attn.reminders.receipt.seen")}
+                    </button>
+                    <button
+                      type="button"
+                      className="tb-sched-mini-btn"
+                      disabled={busy}
+                      aria-label={t("attn.reminders.receipt.markDone")}
+                      onClick={() => handleReminderReceipt(rem, "done")}
+                    >
+                      {t("attn.reminders.receipt.done")}
+                    </button>
+                    <button
+                      type="button"
+                      className="tb-sched-mini-btn"
+                      disabled={busy}
+                      aria-label={t("attn.reminders.receipt.snooze1h")}
+                      onClick={() => handleReminderReceipt(rem, "snoozed")}
+                    >
+                      {t("attn.reminders.receipt.snoozeShort")}
+                    </button>
+                  </div>
+                )}
               </div>
             ),
           )}

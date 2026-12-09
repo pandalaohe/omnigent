@@ -3999,6 +3999,7 @@ async def test_reminder_who_what_how_and_receipt_lifecycle(db_uri: str, tmp_path
     wake_text = posted[0][1].data["content"][0]["text"]
     assert "Review & close" in wake_text
     assert "Check test results and close if green" in wake_text
+    assert "(delivery_id:" in wake_text
 
     # Coordinator delivery got a one-shot receipt_timeout scheduled at 09:30 + 120m = 11:30.
     coord_deliveries = hub.list_deliveries(
@@ -4127,15 +4128,20 @@ def test_reminder_fire_and_receipt_cost_flat_with_2000_unrelated_rows(
 ) -> None:
     from sqlalchemy import event
 
-    from omnigent.db.db_models import SqlAttentionDelivery, SqlTaskBoardAttentionEvent
+    from omnigent.db.db_models import (
+        SqlAttentionDelivery,
+        SqlAttentionReminder,
+        SqlTaskBoardAttentionEvent,
+    )
 
-    def _measure(seed_count: int, name: str) -> tuple[int, int, int]:
+    def _measure(seed_count: int, inactive_count: int, name: str) -> tuple[int, int, int, int]:
         uri = f"sqlite:///{tmp_path / f'{name}.db'}"
-        hub = AttentionHub(uri)
-        reminders = ReminderStore(uri, hub=hub)
+        app = _build_app(uri, tmp_path / name)
+        hub: AttentionHub = app.state.attention_hub
+        reminders: ReminderStore = app.state.attention_reminders
         now = _utc(10, 0)
 
-        # Seed unrelated attention events and historical deliveries.
+        # Seed unrelated attention events, PENDING deliveries (to expose scans), and inactive rems.
         with hub._writes("seed_unrelated") as session:
             for idx in range(seed_count):
                 session.add(
@@ -4159,18 +4165,34 @@ def test_reminder_fire_and_receipt_cost_flat_with_2000_unrelated_rows(
                         kind="reminder",
                         ref=f"native/unrelated-{idx}",
                         dedupe_key=f"unrelated:{idx}",
-                        text="Unrelated delivery",
-                        due_at=now - 7200,
-                        window_at=now - 7200,
+                        text="Unrelated pending delivery",
+                        due_at=now + 7200,
+                        window_at=now + 7200,
                         urgency="normal",
                         mode="wake",
-                        state="delivered",
-                        attempts=1,
-                        next_attempt_at=now - 7200,
-                        delivered_at=now - 7200,
+                        state="pending",
+                        attempts=0,
+                        next_attempt_at=now + 7200,
                         created_actor="user:local",
-                        created_at=now - 7200,
-                        updated_at=now - 7200,
+                        created_at=now - 60,
+                        updated_at=now - 60,
+                    )
+                )
+            for idx in range(inactive_count):
+                session.add(
+                    SqlAttentionReminder(
+                        workspace_id=0,
+                        id=f"r-inact-{idx}",
+                        owner_id=RESERVED_USER_LOCAL,
+                        target="user",
+                        ref=f"native/inact-{idx}",
+                        text="Old inactive reminder",
+                        when={"at": now - 86400},
+                        next_due_at=None,
+                        active=False,
+                        created_actor="user:local",
+                        created_at=now - 86400,
+                        updated_at=now - 86400,
                     )
                 )
 
@@ -4186,6 +4208,7 @@ def test_reminder_fire_and_receipt_cost_flat_with_2000_unrelated_rows(
             confirm_after_minutes=120,
             now=now - 60,
         )
+        client = TestClient(app)
 
         queries: list[str] = []
 
@@ -4199,16 +4222,40 @@ def test_reminder_fire_and_receipt_cost_flat_with_2000_unrelated_rows(
             assert delivery is not None
             fire_stmts = len(queries)
 
+            # Deliver via hub finalization (atomically stores last_delivery_id + receipt_timeout).
+            tok, leased = hub.claim_group(
+                0, [delivery.id], lease_owner="test-worker", lease_seconds=60, now=now
+            )
+            assert len(leased) == 1
+            assert (
+                hub.finalize(
+                    [delivery.id],
+                    tok,
+                    True,
+                    now=now,
+                    on_delivered=lambda s, rows: reminders.on_deliveries_finalized_in_session(
+                        s, rows, now=now
+                    ),
+                )
+                == 1
+            )
+
             queries.clear()
             receipt = reminders.record_receipt(
                 RESERVED_USER_LOCAL,
                 "user:local",
-                delivery_id=delivery.id,
+                reminder_id=rem.id,
                 status="seen",
                 now=now + 60,
             )
             assert receipt["status"] == "seen"
+            assert receipt["delivery_id"] == delivery.id
             receipt_stmts = len(queries)
+
+            queries.clear()
+            sched_resp = client.get("/v1/me/schedule")
+            assert sched_resp.status_code == 200
+            sched_stmts = len(queries)
 
             queries.clear()
             receipts = reminders.list_receipts_for_refs(
@@ -4218,10 +4265,10 @@ def test_reminder_fire_and_receipt_cost_flat_with_2000_unrelated_rows(
             read_stmts = len(queries)
         finally:
             event.remove(reminders._engine, "before_cursor_execute", _before_exec)
-        return fire_stmts, receipt_stmts, read_stmts
+        return fire_stmts, receipt_stmts, sched_stmts, read_stmts
 
-    small = _measure(10, "cost_small")
-    large = _measure(2000, "cost_large")
+    small = _measure(10, 10, "cost_small")
+    large = _measure(2000, 200, "cost_large")
     assert large == small
 
 
@@ -4231,9 +4278,11 @@ async def test_sys_schedule_receipt_action_validation_and_dispatch(
 ) -> None:
     app = _build_app(db_uri, tmp_path)
     conv_store: SqlAlchemyConversationStore = app.state.conversation_store
+    hub: AttentionHub = app.state.attention_hub
+    reminders: ReminderStore = app.state.attention_reminders
     sid = "444444444444444444444444444444d4"
     _make_conv(conv_store, sid, runner_id="runner-test")
-    rem = app.state.attention_reminders.create(
+    rem = reminders.create(
         RESERVED_USER_LOCAL,
         "user:local",
         target=f"session:{sid}",
@@ -4243,6 +4292,23 @@ async def test_sys_schedule_receipt_action_validation_and_dispatch(
         action="answer_question",
         channel="session_queue",
         now=_utc(9, 0),
+    )
+    deliv = reminders.advance_and_enqueue(rem, now=_utc(10, 0))
+    assert deliv is not None
+    tok, _leased = hub.claim_group(
+        0, [deliv.id], lease_owner="w1", lease_seconds=60, now=_utc(10, 0)
+    )
+    assert (
+        hub.finalize(
+            [deliv.id],
+            tok,
+            True,
+            now=_utc(10, 0),
+            on_delivered=lambda s, rows: reminders.on_deliveries_finalized_in_session(
+                s, rows, now=_utc(10, 0)
+            ),
+        )
+        == 1
     )
 
     assert (
@@ -4265,3 +4331,358 @@ async def test_sys_schedule_receipt_action_validation_and_dispatch(
     assert parsed["receipt"]["status"] == "seen"
     assert parsed["receipt"]["note"] == "On it"
     assert parsed["receipt"]["reminder_id"] == rem.id
+    assert parsed["receipt"]["delivery_id"] == deliv.id
+
+
+@pytest.mark.asyncio
+async def test_r1_review_coordinator_occurrence_receipt_digest_and_channel_patch(
+    db_uri: str, tmp_path: Path
+) -> None:
+    from omnigent.server.attention.digests import MAX_DIGEST_INBOX_BODY_BYTES, _run_one_digest
+    from omnigent.server.auth import scope_allows
+    from omnigent.server.task_board.models import ReportError
+    from omnigent.server.task_board.settings import DigestSettings, PersonalAttentionSettings
+    from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
+
+    app = _build_app(db_uri, tmp_path)
+    conv_store: SqlAlchemyConversationStore = app.state.conversation_store
+    proj_store: SqlAlchemyProjectStore = app.state.project_store
+    inbox_store = SqlAlchemyInboxItemStore(db_uri)
+    prefs_store = SqlAlchemyUserPreferencesStore(db_uri)
+    hub: AttentionHub = app.state.attention_hub
+    reminders: ReminderStore = app.state.attention_reminders
+
+    _seed_host(db_uri, _HOST_A, "host-a")
+    acct_owner = "user:acct-owner"
+    coord_sid = "555555555555555555555555555555e5"
+    watched_sid = "666666666666666666666666666666f6"
+    _make_conv(conv_store, coord_sid, host_id=_HOST_A, runner_id="runner-a")
+    _make_conv(conv_store, watched_sid, runner_id="runner-a")
+    acct_proj = proj_store.create(
+        name="AcctProj",
+        project_id="dddd0000000000000000000000000088",
+        config={"orchestration": {"attention": {"coordinator_session_id": coord_sid}}},
+        user_id=acct_owner,
+    )
+    local_proj = proj_store.create(
+        name="LocalProj",
+        project_id="dddd0000000000000000000000000077",
+        config={"orchestration": {"attention": {"coordinator_session_id": coord_sid}}},
+        user_id=None,
+    )
+
+    # 1. Host lookup resolves account-owned coordinator project & inbox channel routes locally.
+    posted: list[tuple[str, SessionEventInput]] = []
+
+    async def true_state(_conv: Conversation) -> tuple[str, bool | None]:
+        return ("idle", True)
+
+    async def post_event(
+        _req: Any, session_id: str, body: SessionEventInput, **_kw: Any
+    ) -> dict[str, Any]:
+        posted.append((session_id, body))
+        return {"forwarded": True}
+
+    dispatcher = AttentionDispatcher(
+        hub=hub,
+        reminders=reminders,
+        conversation_store=conv_store,
+        permission_store=None,
+        inbox_item_store=inbox_store,
+        user_preferences_store=prefs_store,
+        task_board_store=app.state.task_board_store,
+        project_store=proj_store,
+        true_state=true_state,
+        post_event=post_event,
+    )
+    from omnigent.server.attention.dispatcher import host_ownership_key
+
+    assert dispatcher._target_host_key(
+        0, f"coordinator:{acct_proj.id}", owner_id=acct_owner
+    ) == host_ownership_key(0, _HOST_A)
+    assert dispatcher._target_host_key(
+        0, f"coordinator:{acct_proj.id}", owner_id=acct_owner, channel="inbox"
+    ) == host_ownership_key(0, None)
+
+    # Archive hook in app.py passes project_store -> fires directly to live coordinator.
+    arch_rem = reminders.create(
+        RESERVED_USER_LOCAL,
+        "user:local",
+        target=f"coordinator:{local_proj.id}",
+        text="Watched session archived",
+        when={"condition": {"kind": "session_archived", "session": watched_sid}},
+        now=_utc(9, 0),
+    )
+    conv_store.update_conversation(watched_sid, archived=True)
+    arch_deliveries = [
+        d
+        for d in hub.list_deliveries(RESERVED_USER_LOCAL, target=f"session:{coord_sid}")
+        if d.reminder_id == arch_rem.id
+    ]
+    assert len(arch_deliveries) == 1
+
+    # 2. Occurrence-scoped receipts: reject pending/non-reminder/mismatched/cross-owner;
+    #    acknowledging D2 leaves D1 timeout pending; snooze on coordinator preserves coord target.
+    recurring = reminders.create(
+        RESERVED_USER_LOCAL,
+        "user:local",
+        target=f"coordinator:{local_proj.id}",
+        ref="native/rec-1",
+        text="Recurring check",
+        when={"every_minutes": 60},
+        confirm_after_minutes=120,
+        now=_utc(9, 0),
+    )
+    # Undelivered reminder rejected on reminder_id shorthand.
+    with pytest.raises(ReportError) as exc_undeliv:
+        reminders.record_receipt(
+            RESERVED_USER_LOCAL, "user:local", reminder_id=recurring.id, status="seen"
+        )
+    assert exc_undeliv.value.status == 409
+
+    # Non-reminder (star) delivery rejected even if delivered.
+    star_d = hub.enqueue(
+        RESERVED_USER_LOCAL,
+        target="user",
+        kind="star",
+        text="Star notice",
+        created_actor="system",
+        now=_utc(9, 0),
+    )
+    tok_s, _ = hub.claim_group(0, [star_d.id], lease_owner="w", lease_seconds=60, now=_utc(9, 0))
+    hub.finalize([star_d.id], tok_s, True, now=_utc(9, 0))
+    with pytest.raises(ReportError, match="reminder or condition"):
+        reminders.record_receipt(
+            RESERVED_USER_LOCAL, "user:local", delivery_id=star_d.id, status="seen"
+        )
+
+    # Fire & deliver two occurrences D1 and D2 of recurring reminder.
+    d1 = reminders.advance_and_enqueue(
+        recurring, now=_utc(10, 0), delivery_target=f"session:{coord_sid}"
+    )
+    assert d1 is not None
+    # Pending D1 rejected before delivery.
+    with pytest.raises(ReportError) as exc_pend:
+        reminders.record_receipt(
+            RESERVED_USER_LOCAL, "user:local", delivery_id=d1.id, status="seen"
+        )
+    assert exc_pend.value.status == 409
+
+    t1, _ = hub.claim_group(0, [d1.id], lease_owner="w", lease_seconds=60, now=_utc(10, 0))
+    hub.finalize(
+        [d1.id],
+        t1,
+        True,
+        now=_utc(10, 0),
+        on_delivered=lambda s, rows: reminders.on_deliveries_finalized_in_session(
+            s, rows, now=_utc(10, 0)
+        ),
+    )
+    rec_after_1 = reminders.get(RESERVED_USER_LOCAL, recurring.id)
+    assert rec_after_1 is not None
+    d2 = reminders.advance_and_enqueue(
+        rec_after_1, now=_utc(11, 0), delivery_target=f"session:{coord_sid}"
+    )
+    assert d2 is not None
+    t2, _ = hub.claim_group(0, [d2.id], lease_owner="w", lease_seconds=60, now=_utc(11, 0))
+    hub.finalize(
+        [d2.id],
+        t2,
+        True,
+        now=_utc(11, 0),
+        on_delivered=lambda s, rows: reminders.on_deliveries_finalized_in_session(
+            s, rows, now=_utc(11, 0)
+        ),
+    )
+
+    # Cross-owner receipt attempt denied (404) & tasks key scope denies receipt route.
+    with pytest.raises(ReportError) as exc_cross:
+        reminders.record_receipt("user:other", "user:other", delivery_id=d2.id, status="seen")
+    assert exc_cross.value.status == 404
+    assert scope_allows("tasks", "POST", "/v1/me/schedule/reminders/receipt") is False
+
+    # Snooze via reminder_id resolves to D2 only, leaves D1 timeout pending, keeps coord target.
+    rcpt_d2 = reminders.record_receipt(
+        RESERVED_USER_LOCAL,
+        "user:local",
+        reminder_id=recurring.id,
+        status="snoozed",
+        snooze_minutes=60,
+        conversation_store=conv_store,
+        project_store=proj_store,
+        now=_utc(11, 5),
+    )
+    assert rcpt_d2["delivery_id"] == d2.id
+    to1 = hub.get_by_dedupe_key(RESERVED_USER_LOCAL, f"receipt_timeout:{d1.id}")
+    to2 = hub.get_by_dedupe_key(RESERVED_USER_LOCAL, f"receipt_timeout:{d2.id}")
+    assert to1 is not None and to1.state == "pending"
+    assert to2 is not None and to2.state == "cancelled"
+    snooze_d = hub.list_deliveries(
+        RESERVED_USER_LOCAL, target=f"session:{coord_sid}", states={"pending"}
+    )
+    assert any(d.id == rcpt_d2["snooze_delivery_id"] for d in snooze_d)
+
+    # 3. Legacy target-only PATCH recomputes inherited channel vs preserves explicit channel.
+    inferred_rem = reminders.create(
+        RESERVED_USER_LOCAL,
+        "user:local",
+        target="user",
+        text="Inferred channel",
+        when={"at": _utc(15, 0)},
+        now=_utc(9, 0),
+    )
+    assert inferred_rem.channel == "inbox"
+    moved_inferred = reminders.update(
+        RESERVED_USER_LOCAL, inferred_rem.id, target=f"session:{coord_sid}", now=_utc(9, 1)
+    )
+    assert moved_inferred.channel == "session_queue"
+
+    explicit_rem = reminders.create(
+        RESERVED_USER_LOCAL,
+        "user:local",
+        target="user",
+        text="Explicit inbox",
+        when={"at": _utc(15, 0)},
+        channel="inbox",
+        now=_utc(9, 0),
+    )
+    moved_explicit = reminders.update(
+        RESERVED_USER_LOCAL, explicit_rem.id, target=f"session:{coord_sid}", now=_utc(9, 1)
+    )
+    assert moved_explicit.channel == "inbox"
+
+    # 4. Daily digest: future snoozed excluded; overflow stays pending; session digest starts
+    #    receipt_timeout only when wake is accepted.
+    future_dig = hub.enqueue(
+        RESERVED_USER_LOCAL,
+        target="user",
+        kind="reminder",
+        text="Future snoozed digest item",
+        due_at=_utc(14, 0),
+        mode="digest",
+        created_actor="user:local",
+        now=_utc(9, 0),
+    )
+    assert not any(
+        d.id == future_dig.id
+        for d in hub.list_pending_digest_deliveries(RESERVED_USER_LOCAL, "user", now=_utc(10, 0))
+    )
+
+    # Fill user digest near 12 KiB so the overflow reminder does not fit and remains pending.
+    big_rem_ids: list[str] = []
+    for idx in range(16):
+        d_item = hub.enqueue(
+            RESERVED_USER_LOCAL,
+            target="user",
+            kind="reminder",
+            text=f"Item {idx}: " + ("x" * 950),
+            due_at=_utc(9, 0) + idx,
+            mode="digest",
+            created_actor="user:local",
+            now=_utc(9, 0),
+        )
+        big_rem_ids.append(d_item.id)
+    user_digest = DigestSettings.model_validate(
+        {
+            "id": "dig-cap",
+            "name": "Cap digest",
+            "schedule": {"rrule": "FREQ=DAILY;BYHOUR=9;BYMINUTE=0", "timezone": "UTC"},
+            "include": ["starred"],
+            "target": "user",
+            "next_run_at": _utc(9, 0),
+            "schedule_anchor_at": _utc(8, 0),
+        }
+    )
+    sess_digest = DigestSettings.model_validate(
+        {
+            "id": "dig-sess",
+            "name": "Session digest",
+            "schedule": {"rrule": "FREQ=DAILY;BYHOUR=9;BYMINUTE=0", "timezone": "UTC"},
+            "include": ["starred"],
+            "target": f"session:{coord_sid}",
+            "next_run_at": _utc(9, 0),
+            "schedule_anchor_at": _utc(8, 0),
+        }
+    )
+    prefs_store.patch_namespace(
+        RESERVED_USER_LOCAL,
+        "attention",
+        PersonalAttentionSettings(digests=[user_digest, sess_digest]).model_dump(),
+    )
+    for did in ("dig-cap", "dig-sess"):
+        prefs_store.update_digest_runtime(
+            RESERVED_USER_LOCAL,
+            did,
+            next_run_at=_utc(9, 0),
+            schedule_anchor_at=_utc(8, 0),
+        )
+    env_after_arm = prefs_store.get(RESERVED_USER_LOCAL)
+    assert env_after_arm is not None
+    personal_after_arm = PersonalAttentionSettings.model_validate(
+        env_after_arm["settings"]["attention"]
+    )
+    user_digest_live = next(d for d in personal_after_arm.digests if d.id == "dig-cap")
+    assert _run_one_digest(
+        owner=RESERVED_USER_LOCAL,
+        digest=user_digest_live,
+        personal=personal_after_arm,
+        task_board_store=app.state.task_board_store,
+        conversation_store=conv_store,
+        permission_store=None,
+        project_store=proj_store,
+        inbox_item_store=inbox_store,
+        hub=hub,
+        user_preferences_store=prefs_store,
+        now=_utc(9, 5),
+    )
+    still_pending_user = {
+        d.id
+        for d in hub.list_pending_digest_deliveries(RESERVED_USER_LOCAL, "user", now=_utc(9, 5))
+    }
+    assert big_rem_ids[-1] in still_pending_user
+    assert big_rem_ids[0] not in still_pending_user
+    inbox_items, _ = inbox_store.list_for_user(RESERVED_USER_LOCAL, limit=50)
+    cap_item = next(i for i in inbox_items if i.title == "Cap digest")
+    assert len(cap_item.body_md.encode("utf-8")) <= MAX_DIGEST_INBOX_BODY_BYTES
+
+    # Session digest reminder: timeout NOT scheduled until session wake is accepted.
+    sess_dig_rem = reminders.create(
+        RESERVED_USER_LOCAL,
+        "user:local",
+        target=f"session:{coord_sid}",
+        ref="native/sdig-1",
+        text="Session digest item",
+        when={"at": _utc(9, 0)},
+        channel="daily_digest",
+        confirm_after_minutes=90,
+        now=_utc(8, 0),
+    )
+    sess_dig_d = reminders.advance_and_enqueue(sess_dig_rem, now=_utc(9, 0))
+    assert sess_dig_d is not None
+    env_after_user_dig = prefs_store.get(RESERVED_USER_LOCAL)
+    assert env_after_user_dig is not None
+    personal_after_user_dig = PersonalAttentionSettings.model_validate(
+        env_after_user_dig["settings"]["attention"]
+    )
+    sess_digest_live = next(d for d in personal_after_user_dig.digests if d.id == "dig-sess")
+    assert _run_one_digest(
+        owner=RESERVED_USER_LOCAL,
+        digest=sess_digest_live,
+        personal=personal_after_user_dig,
+        task_board_store=app.state.task_board_store,
+        conversation_store=conv_store,
+        permission_store=None,
+        project_store=proj_store,
+        inbox_item_store=inbox_store,
+        hub=hub,
+        user_preferences_store=prefs_store,
+        now=_utc(9, 5),
+    )
+    # Before wake acceptance: no receipt_timeout yet!
+    assert hub.get_by_dedupe_key(RESERVED_USER_LOCAL, f"receipt_timeout:{sess_dig_d.id}") is None
+    # Deliver the session digest wake via dispatcher -> timeout starts now!
+    await dispatcher.tick(_utc(9, 30))
+    sess_dig_to = hub.get_by_dedupe_key(RESERVED_USER_LOCAL, f"receipt_timeout:{sess_dig_d.id}")
+    assert sess_dig_to is not None
+    assert sess_dig_to.state == "pending"
+    assert sess_dig_to.due_at == pytest.approx(_utc(11, 0))

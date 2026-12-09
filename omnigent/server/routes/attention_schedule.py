@@ -196,11 +196,9 @@ def add_attention_schedule_routes(
             if has_more_history:
                 deliv_rows = deliv_rows[:page_limit]
             receipt_refs: list[str] = []
-            for rem in rem_rows:
-                if rem.ref:
-                    receipt_refs.append(rem.ref)
-                receipt_refs.append(f"reminder:{rem.id}")
             for deliv in deliv_rows:
+                if deliv.state != "delivered":
+                    continue
                 if deliv.ref:
                     receipt_refs.append(deliv.ref)
                 if deliv.reminder_id:
@@ -209,6 +207,9 @@ def add_attention_schedule_routes(
             receipt_events = (
                 reminders.list_receipts_for_refs(owner, receipt_refs) if receipt_refs else {}
             )
+            unconfirmed = reminders.list_unconfirmed_deliveries(owner)
+            if resolved_target is not None and resolved_target != "user":
+                unconfirmed = [u for u in unconfirmed if u.get("target") == resolved_target]
             scheduled_tasks = _list_continue_scheduled_tasks(request, owner, auth_provider)
             payload = build_unified_schedule(
                 reminders=rem_rows,
@@ -217,6 +218,7 @@ def add_attention_schedule_routes(
                 conversation=conv,
                 target=resolved_target,
                 receipt_events=receipt_events,
+                unconfirmed_deliveries=unconfirmed,
             )
             payload["window_minutes"] = settings.window_minutes
             if include_history:
@@ -336,6 +338,7 @@ def add_attention_schedule_routes(
                 snooze_until=body.snooze_until,
                 conversation_store=getattr(request.app.state, "conversation_store", None),
                 permission_store=getattr(request.app.state, "permission_store", None),
+                project_store=getattr(request.app.state, "project_store", None),
                 window_minutes=settings.window_minutes,
             )
             return {"receipt": receipt}

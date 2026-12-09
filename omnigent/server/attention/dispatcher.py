@@ -165,7 +165,16 @@ class AttentionDispatcher:
             _logger.warning("Invalid personal attention settings for %s; using defaults", owner)
             return PersonalAttentionSettings()
 
-    def _target_host_key(self, workspace_id: int, target: str) -> str:
+    def _target_host_key(
+        self,
+        workspace_id: int,
+        target: str,
+        *,
+        owner_id: str | None = None,
+        channel: str | None = None,
+    ) -> str:
+        if channel == "inbox":
+            return host_ownership_key(workspace_id, None)
         if target.startswith("session:"):
             session_id = target.removeprefix("session:")
             with workspace_scope(workspace_id):
@@ -175,19 +184,31 @@ class AttentionDispatcher:
         if target.startswith("coordinator:") and self._project_store is not None:
             project_id = target.removeprefix("coordinator:")
             with workspace_scope(workspace_id):
-                project = self._project_store.get(project_id, user_id=None)
-                if project is not None:
-                    raw_orch = (project.config or {}).get("orchestration")
-                    raw_att = raw_orch.get("attention") if isinstance(raw_orch, dict) else None
-                    coord_id = (
-                        raw_att.get("coordinator_session_id")
-                        if isinstance(raw_att, dict)
-                        else None
+                coord_id: str | None = None
+                if owner_id is not None:
+                    coord_id = resolve_coordinator_session(
+                        owner_id,
+                        project_id,
+                        project_store=self._project_store,
+                        conversation_store=self._conversation_store,
+                        permission_store=self._permission_store,
                     )
-                    if isinstance(coord_id, str) and coord_id:
-                        conv = self._conversation_store.get_conversation(coord_id)
-                        host = effective_host_id(self._conversation_store, conv)
-                        return host_ownership_key(workspace_id, host)
+                else:
+                    project = self._project_store.get(project_id, user_id=None)
+                    if project is not None:
+                        raw_orch = (project.config or {}).get("orchestration")
+                        raw_att = raw_orch.get("attention") if isinstance(raw_orch, dict) else None
+                        raw_cid = (
+                            raw_att.get("coordinator_session_id")
+                            if isinstance(raw_att, dict)
+                            else None
+                        )
+                        if isinstance(raw_cid, str) and raw_cid:
+                            coord_id = raw_cid
+                if coord_id:
+                    conv = self._conversation_store.get_conversation(coord_id)
+                    host = effective_host_id(self._conversation_store, conv)
+                    return host_ownership_key(workspace_id, host)
         return host_ownership_key(workspace_id, None)
 
     async def _process_due_reminders(self, now: float) -> int:
@@ -209,7 +230,13 @@ class AttentionDispatcher:
             after = (last.next_due_at, last.id)
             key_by_id = await asyncio.to_thread(
                 lambda batch: {
-                    rem.id: self._target_host_key(rem.workspace_id, rem.target) for rem in batch
+                    rem.id: self._target_host_key(
+                        rem.workspace_id,
+                        rem.target,
+                        owner_id=rem.owner_id,
+                        channel=rem.channel,
+                    )
+                    for rem in batch
                 },
                 due,
             )
@@ -553,8 +580,12 @@ class AttentionDispatcher:
                     True,
                     batch_id=existing_batch_id,
                     now=now,
+                    on_delivered=lambda sess, delivered: (
+                        self._reminders.on_deliveries_finalized_in_session(
+                            sess, delivered, now=now
+                        )
+                    ),
                 )
-                await asyncio.to_thread(self._reminders.schedule_receipt_timeout, rows, now=now)
                 outcomes.append("batches_delivered")
             else:
                 pending_groups.append((existing_batch_id, rows))
@@ -718,11 +749,16 @@ class AttentionDispatcher:
             batch_id=batch_id,
             preserve_batch_id=not accepted and uncertain,
             now=now,
+            on_delivered=(
+                (
+                    lambda sess, delivered: self._reminders.on_deliveries_finalized_in_session(
+                        sess, delivered, now=now
+                    )
+                )
+                if accepted
+                else None
+            ),
         )
-        if accepted:
-            await asyncio.to_thread(
-                self._reminders.schedule_receipt_timeout, prepared_rows, now=now
-            )
         return "batches_delivered" if accepted else "batches_failed"
 
     async def _deliver_user_inbox(
@@ -754,6 +790,11 @@ class AttentionDispatcher:
                     inbox_item_store=self._inbox_item_store,
                     owner_id=owner_id,
                     now=now,
+                    on_delivered=lambda sess, delivered: (
+                        self._reminders.on_deliveries_finalized_in_session(
+                            sess, delivered, now=now
+                        )
+                    ),
                 )
             except Exception:
                 _logger.warning("Attention user Inbox post failed for %s", owner_id, exc_info=True)
@@ -761,8 +802,6 @@ class AttentionDispatcher:
                 continue
             if changed > 0:
                 delivered_any = True
-                await asyncio.to_thread(self._reminders.schedule_receipt_timeout, chunk, now=now)
-                await asyncio.to_thread(self._reminders.record_receipt_missed, chunk, now=now)
         if failed_ids:
             await asyncio.to_thread(self._hub.finalize, failed_ids, token, False, now=now)
             return "batches_failed" if not delivered_any else "batches_delivered"

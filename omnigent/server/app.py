@@ -3721,6 +3721,7 @@ def create_app(
                             reminders=_hub_reminders,
                             conversation_store=conversation_store,
                             permission_store=permission_store,
+                            project_store=project_store,
                             inbox_item_store=inbox_item_store,
                             user_preferences_store=user_preferences_store,
                         )

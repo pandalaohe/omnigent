@@ -180,6 +180,7 @@ export interface ReminderRecord {
   action?: ReminderAction;
   channel?: ReminderChannel;
   confirm_after_minutes?: number | null;
+  last_delivery_id?: string | null;
   last_receipt?: ReminderReceiptRecord | null;
   condition_kind: string | null;
   condition_ref: string | null;
@@ -221,6 +222,7 @@ export interface UnifiedScheduleItem {
   action?: ReminderAction | null;
   channel?: ReminderChannel | null;
   confirm_after_minutes?: number | null;
+  last_delivery_id?: string | null;
   last_receipt?: ReminderReceiptRecord | null;
   receipt?: ReminderReceiptRecord | null;
   next_fire_at: number | null;

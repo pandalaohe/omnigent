@@ -138,7 +138,7 @@ function TaskBoardContent({
   const nativeAttentionOn = taskBoardNativeAttentionAvailable(info);
   const hubEnabled = attentionHubAvailable(info);
   const attentionList = useAttentionList(undefined, undefined, nativeAttentionOn);
-  const hubSchedule = useUnifiedSchedule(undefined, hubEnabled, false, true);
+  const hubSchedule = useUnifiedSchedule(undefined, hubEnabled);
   const attentionItems = nativeAttentionOn
     ? (attentionList.data?.items ?? EMPTY_ATTENTION_ITEMS)
     : EMPTY_ATTENTION_ITEMS;
