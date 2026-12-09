@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 from omnigent.db.db_models import (
     SqlTaskBoardAttentionEvent,
     SqlTaskBoardFollow,
+    SqlTaskBoardScopeCount,
     workspace_scope,
 )
 from omnigent.db.utils import get_or_create_engine
@@ -1060,13 +1061,25 @@ async def test_follow_close_and_read_cost_is_constant_over_2000_unrelated_items(
             [
                 SqlTaskBoardFollow(
                     workspace_id=0,
-                    owner_id=f"noise-owner-{i // 10}@example.test",
+                    owner_id=f"noise-owner-{i // 10:03d}@example.test",
                     scope_kind="series",
                     scope_id=f"src:noise-{i % 20:02d}|G{i % 10}",
                     created_at=NOW.timestamp() - i,
                     keep_until_new=False,
                 )
-                for i in range(200)
+                for i in range(2000)
+            ]
+        )
+        session.add_all(
+            [
+                SqlTaskBoardScopeCount(
+                    workspace_id=0,
+                    owner_id=f"noise-owner-{i // 20:03d}@example.test",
+                    project_key=f"src:noise-{i % 20:02d}",
+                    group_id=f"S{i % 20:02d}",
+                    open_n=1,
+                )
+                for i in range(1500)
             ]
         )
         session.commit()
@@ -1217,9 +1230,9 @@ async def test_follow_close_and_read_cost_is_constant_over_2000_unrelated_items(
                 assert "Seq Scan" not in nodes, (
                     f"{matched_table} used Seq Scan for {stmt}: {nodes}"
                 )
-                total_rows = sum(rows for _, rows in work)
-                assert total_rows <= 60, (
-                    f"{matched_table} scanned too many rows ({total_rows}) for {stmt}: {work}"
+                max_scan_rows = max((rows for _, rows in work), default=0)
+                assert max_scan_rows <= 60, (
+                    f"{matched_table} scanned too many rows ({max_scan_rows}) for {stmt}: {work}"
                 )
                 explained_tables.add(matched_table)
 

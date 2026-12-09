@@ -2226,6 +2226,7 @@ class TaskBoardStore:
                         SqlTaskBoardItem.uid,
                         SqlTaskBoardItem.progress,
                         SqlTaskBoardItem.project_key,
+                        SqlTaskBoardItem.group_id,
                         SqlTaskBoardItem.closed_seen_at,
                         SqlTaskBoardItem.gone_at,
                         SqlTaskBoardItem.body,
