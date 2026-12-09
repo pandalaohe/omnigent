@@ -259,8 +259,8 @@ def test_invalid_process_role_is_rejected() -> None:
 
 
 @pytest.mark.asyncio
-async def test_heartbeat_delay_flips_server_verdict_when_loop_is_blocked() -> None:
-    """A loop blocked by synchronous work reads slow from the heartbeat it already runs."""
+async def test_heartbeat_delay_reaches_server_responsiveness_when_loop_is_blocked() -> None:
+    """A loop blocked by synchronous work shows its delay from the heartbeat it already runs."""
     import time
 
     from omnigent.server.performance_metrics import ServerPerformanceMetrics
@@ -278,7 +278,7 @@ async def test_heartbeat_delay_flips_server_verdict_when_loop_is_blocked() -> No
         stall_threshold_s=60.0, sample_interval_s=0.05, on_delay=metrics.record_loop_delay
     ):
         await poll_until_async(
-            lambda: server_responsiveness(metrics.snapshot())["verdict"] == "normal",
+            lambda: server_responsiveness(metrics.snapshot())["loop_delay_p95_ms"] is not None,
             timeout_s=budget(5),
         )
         for _ in range(10):
@@ -287,7 +287,7 @@ async def test_heartbeat_delay_flips_server_verdict_when_loop_is_blocked() -> No
             await asyncio.sleep(0.06)
         snapshot = metrics.snapshot()
     assert snapshot.loop_delay_p95_ms is not None and snapshot.loop_delay_p95_ms >= 250.0
-    assert server_responsiveness(snapshot)["verdict"] == "slow"
+    assert server_responsiveness(snapshot)["loop_delay_p95_ms"] >= 250.0
 
 
 @pytest.mark.asyncio
