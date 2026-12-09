@@ -730,7 +730,8 @@ def _scope_total(session: Session, owner: str, query: FileTaskQuery) -> int:
             (current_workspace_id(), owner, query.project, query.group),
         )
         return int(row.files_n) if row is not None else 0
-    stmt = select(func.coalesce(func.sum(SqlTaskBoardFileCount.files_n), 0)).where(
+    # No COALESCE: CockroachDB sums integers as DECIMAL and rejects an INT fallback.
+    stmt = select(func.sum(SqlTaskBoardFileCount.files_n)).where(
         *_scope(SqlTaskBoardFileCount, owner)
     )
     if query.scope == "project":
