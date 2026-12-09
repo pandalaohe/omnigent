@@ -314,13 +314,15 @@ async def test_max_unicode_cursor_round_trips_under_limit(
     long_source = "s" * 64
     uid_a = "🚀" * 254 + "a"
     uid_b = "🚀" * 254 + "b"
+    # Widest key the 20-column rule admits: 64 code points, mostly zero-width combining marks.
+    max_key = "K" + "\u0301" * 63
     store.write(
         OWNER,
         long_source,
         _parse(
             _group(
-                _closed(uid_a, 10, title="First", **{"omnigent.ai:key": "K" * 64}),
-                _closed(uid_b, 20, title="Second", **{"omnigent.ai:key": "K" * 64}),
+                _closed(uid_a, 10, title="First", **{"omnigent.ai:key": max_key}),
+                _closed(uid_b, 20, title="Second", **{"omnigent.ai:key": max_key}),
             )
         ),
         NOW,

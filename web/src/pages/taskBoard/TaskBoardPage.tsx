@@ -23,7 +23,6 @@ import { Spinner } from "@/components/ui/spinner";
 import { taskIdentity, useTaskBoardData, type BoardTask, type TaskSource } from "./taskBoardData";
 import {
   useBoardQuota,
-  useBoardQuotaCosts,
   useBoardSchedule,
   useBoardSessions,
   useBoardPromptSessions,
@@ -44,7 +43,6 @@ import {
   TaskBoardDisplaySettings,
   useBoardAppearance,
 } from "./TaskBoardDisplaySettings";
-import { TaskBoardQuotaPanel } from "./TaskBoardQuota";
 import { TaskBoardHostsPanel } from "./TaskBoardHosts";
 import { TaskBoardDetail } from "./TaskBoardDetail";
 import { TaskBoardRoutes } from "./TaskBoardRoutes";
@@ -188,11 +186,8 @@ function TaskBoardContent({
   const [selectedTask, setSelectedTask] = useState<BoardTask | null>(null);
   const [sidePanelContextTasks, setSidePanelContextTasks] = useState<BoardTask[]>([]);
   const [treeScopeTasks, setTreeScopeTasks] = useState<BoardTask[]>([]);
-  const [panel, setPanel] = useState<
-    "waiting" | "exceptions" | "running" | "quota" | "hosts" | null
-  >(null);
+  const [panel, setPanel] = useState<"waiting" | "exceptions" | "running" | "hosts" | null>(null);
   const [overviewWaitKind, setOverviewWaitKind] = useState<WaitKindId | "all" | null>(null);
-  const quotaCosts = useBoardQuotaCosts(panel === "quota");
   const liveTasks = tasksQuery.data?.tasks;
   const tasks = liveTasks ?? EMPTY_TASKS;
   const activeBoardTasks = isTreeSurface ? treeScopeTasks : tasks;
@@ -633,27 +628,18 @@ function TaskBoardContent({
         />
       )}
 
-      {(panel === "quota" || panel === "hosts") && (
-        <section className="tb-attention" aria-label={t(`band.${panel}`)}>
+      {panel === "hosts" && (
+        <section className="tb-attention" aria-label={t("band.hosts")}>
           <header>
-            <h2>{t(`band.${panel}`)}</h2>
+            <h2>{t("band.hosts")}</h2>
             <Button variant="ghost" size="sm" onClick={() => setPanel(null)}>
               {t("detail.close")}
             </Button>
           </header>
-          {panel === "quota" ? (
-            <TaskBoardQuotaPanel
-              accounts={quota.data?.accounts ?? []}
-              costs={quotaCosts.data?.accounts}
-              preferences={preferences}
-              update={updatePreferences}
-            />
-          ) : (
-            <TaskBoardHostsPanel hosts={system.data?.hosts ?? []} />
-          )}
+          <TaskBoardHostsPanel hosts={system.data?.hosts ?? []} />
         </section>
       )}
-      {panel && panel !== "quota" && panel !== "hosts" && (
+      {panel && panel !== "hosts" && (
         <section className="tb-attention" aria-label={t(`band.${panel}`)}>
           <header>
             <h2>{t(`band.${panel}`)}</h2>
@@ -710,10 +696,8 @@ function TaskBoardContent({
               setPanel(null);
               setOverviewWaitKind(kind);
             }}
-            onOpenQuota={() => {
-              setOverviewWaitKind(null);
-              setPanel((current) => (current === "quota" ? null : "quota"));
-            }}
+            updatePreferences={updatePreferences}
+            saveFailed={storage === "failed"}
             onExpandTimeline={() => openTimelinePage(null)}
             onSelectTask={openTaskRefInPanel}
             onSelectSession={openSessionInPanel}
