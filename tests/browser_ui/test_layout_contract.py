@@ -1158,6 +1158,10 @@ def _seed_right_panel_html_contract(
         {"available": True, "root": "/opt/work/omnigent/fork/demo"},
     )
     chat.contract.json(
+        f"/v1/sessions/{sid}/resources/environments/default/changes",
+        list_payload([]),
+    )
+    chat.contract.json(
         f"/v1/sessions/{sid}/resources/environments/default/filesystem",
         {
             "object": "list",
@@ -1584,6 +1588,172 @@ def test_compact_desktop_preserves_wide_rail_minimum_with_a_500px_sidebar(
     chat_box = page.locator("[data-chat-surface]").bounding_box()
     assert chat_box is not None and 458 <= chat_box["width"] <= 462
     assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth + 1")
+
+
+def test_right_panel_docked_file_tree_desktop_and_phone(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    output_path: str,
+) -> None:
+    """Right panel docks the file list beside an open file at threshold without narrowing chat."""
+    chat = chat_session_contract
+    sid = chat.session_id
+    readme_text = (
+        "# Workspace overview\n\n"
+        "This fixture exercises the docked file list column in the right panel.\n"
+    )
+    notes_text = (
+        "# Release notes\n\n"
+        "- Docked file list keeps a fixed width while the right panel widens.\n"
+        "- Dragging the tree handle persists the width across reload.\n"
+    )
+    app_ts_text = "export function describeLayout(): string {\n  return 'docked-file-tree';\n}\n"
+    chat.set_items(
+        [
+            message_item(
+                "u1", "user", "Open README.md so we can browse workspace files.", response_id="r1"
+            ),
+            message_item(
+                "a1", "assistant", "Opened README.md in the right panel.", response_id="r2"
+            ),
+        ]
+    )
+    chat.contract.json(
+        f"/v1/sessions/{sid}/resources/environments/default",
+        {
+            "id": "default",
+            "available": True,
+            "root": "/opt/work/omnigent/fork/demo",
+            "metadata": {"root": "/opt/work/omnigent/fork/demo", "home": "/opt/work/home-dir"},
+        },
+    )
+    chat.contract.json(
+        f"/v1/sessions/{sid}/resources/environments/default/changes",
+        list_payload([]),
+    )
+    chat.contract.json(
+        f"/v1/sessions/{sid}/resources/environments/default/filesystem",
+        {
+            "object": "list",
+            "data": [
+                {
+                    "path": "README.md",
+                    "name": "README.md",
+                    "type": "file",
+                    "bytes": len(readme_text),
+                },
+                {"path": "notes.md", "name": "notes.md", "type": "file", "bytes": len(notes_text)},
+                {
+                    "path": "src/app.ts",
+                    "name": "app.ts",
+                    "type": "file",
+                    "bytes": len(app_ts_text),
+                },
+            ],
+        },
+    )
+    for file_path, content_type, body in (
+        ("README.md", "text/markdown", readme_text),
+        ("notes.md", "text/markdown", notes_text),
+        ("src/app.ts", "text/typescript", app_ts_text),
+    ):
+        chat.contract.json(
+            f"/v1/sessions/{sid}/resources/environments/default/filesystem/{file_path}",
+            {
+                "object": "session.environment.filesystem.file_content",
+                "path": file_path,
+                "content_type": content_type,
+                "encoding": "utf-8",
+                "content": body,
+                "bytes": len(body),
+            },
+        )
+    chat.contract.json(f"/v1/sessions/{sid}/comments", {"data": []})
+    chat.contract.json(f"/v1/sessions/{sid}/policies", list_payload([]))
+    chat.contract.json("/v1/policy-registry", list_payload([]))
+    chat.contract.json(f"/v1/sessions/{sid}/owner", {"owner": None})
+    _install_right_panel_seed(
+        page,
+        sid,
+        "docked_file_tree_seeded",
+        {
+            "sidebarWidthPx": 280,
+            "inlinePanelWidthPx": 480,
+            "inlinePanelKindWidthsPx": {},
+            "inlinePanelChatReserveWidthPx": 875,
+        },
+    )
+
+    shot_dir = Path(output_path)
+    shot_dir.mkdir(parents=True, exist_ok=True)
+    # Sidebar (280) + chat reserve (875) + gap (8) = 1163 -> rail width = viewport - 1163.
+    open_live(page, chat, {"width": 2262, "height": 900})
+    page.goto(f"{chat.url}?file=README.md")
+    rail = page.get_by_role("complementary", name="Workspace")
+    chat_surface = page.locator("[data-chat-surface]")
+    docked_tree = rail.get_by_test_id("workspace-docked-file-tree")
+    expect(rail).to_be_visible(timeout=15_000)
+    expect(rail).to_have_css("width", "1099px", timeout=10_000)
+    expect(docked_tree).to_have_count(0)
+    page.screenshot(path=str(shot_dir / "docked-tree-below-threshold.png"))
+
+    # At exact default threshold (800 + 300 = 1100px): tree docks at 300px, file view gets 800px.
+    page.set_viewport_size({"width": 2263, "height": 900})
+    expect(rail).to_have_css("width", "1100px", timeout=10_000)
+    expect(docked_tree).to_be_visible(timeout=10_000)
+    expect(docked_tree).to_have_css("width", "300px", timeout=10_000)
+    expect(docked_tree.get_by_role("button", name="README.md")).to_be_visible(timeout=10_000)
+    expect(docked_tree.get_by_role("button", name="README.md")).to_have_attribute(
+        "aria-current", "page", timeout=10_000
+    )
+    chat_box_docked = chat_surface.bounding_box()
+    assert chat_box_docked is not None
+    assert_layout(rail, "docked-tree-at-threshold", shot_dir)
+    page.screenshot(path=str(shot_dir / "docked-tree-at-threshold.png"))
+
+    # Above threshold (1400px rail): tree stays fixed at 300px while the file view widens.
+    page.set_viewport_size({"width": 2563, "height": 900})
+    expect(rail).to_have_css("width", "1400px", timeout=10_000)
+    expect(docked_tree).to_have_css("width", "300px", timeout=10_000)
+    file_slot_box = rail.get_by_test_id("workspace-file-view-slot").bounding_box()
+    assert file_slot_box is not None and 1096 <= file_slot_box["width"] <= 1102
+    assert_layout(rail, "docked-tree-above-threshold", shot_dir)
+    page.screenshot(path=str(shot_dir / "docked-tree-above-threshold.png"))
+
+    # Clicking a file in the docked tree switches the open file on the right.
+    docked_tree.get_by_role("button", name="notes.md").click()
+    expect(page).to_have_url(re.compile(r"file=notes\.md"), timeout=10_000)
+    expect(docked_tree.get_by_role("button", name="notes.md")).to_have_attribute(
+        "aria-current", "page", timeout=10_000
+    )
+
+    # Resizing the tree handle updates width, persists across reload, and raises the threshold.
+    tree_handle = rail.get_by_test_id("workspace-docked-file-tree-resize-handle")
+    tree_handle.focus()
+    for _ in range(5):
+        tree_handle.press("ArrowRight")
+    expect(docked_tree).to_have_css("width", "380px", timeout=10_000)
+
+    # Reload without reseeding restores the remembered 380px width.
+    page.reload()
+    expect(docked_tree).to_be_visible(timeout=15_000)
+    expect(docked_tree).to_have_css("width", "380px", timeout=10_000)
+
+    # Back at 2263px (1100px rail < 800 + 380 = 1180px): tree undocks, chat width stays identical.
+    page.set_viewport_size({"width": 2263, "height": 900})
+    expect(rail).to_have_css("width", "1100px", timeout=10_000)
+    expect(docked_tree).to_have_count(0)
+    chat_box_undocked = chat_surface.bounding_box()
+    assert chat_box_undocked is not None
+    assert abs(chat_box_docked["width"] - chat_box_undocked["width"]) <= 1
+
+    # Phone 390px: no inline rail and zero horizontal overflow.
+    page.set_viewport_size({"width": 390, "height": 844})
+    page.goto(chat.url)
+    expect(chat_surface).to_be_visible(timeout=15_000)
+    expect(rail).not_to_be_visible()
+    assert_layout(page.locator("body"), "docked-tree-phone-390", shot_dir)
+    page.screenshot(path=str(shot_dir / "docked-tree-phone-390.png"))
 
 
 _CODEX_COMPACT_MODELS = [

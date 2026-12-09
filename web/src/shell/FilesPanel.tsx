@@ -87,6 +87,8 @@ interface FilesPanelProps {
    * split layout rather than a drawer.
    */
   frameless?: boolean;
+  /** Currently open file path, highlighted in the folder tree when docked beside a viewer. */
+  activeFilePath?: string | null;
 }
 
 interface QueryStatus {
@@ -287,6 +289,7 @@ export function FilesPanel({
   onSortChange,
   onClose,
   frameless,
+  activeFilePath = null,
 }: FilesPanelProps) {
   const { conversationId: routeId } = useParams<{ conversationId: string }>();
   const conversationId = sessionId ?? routeId;
@@ -368,6 +371,15 @@ export function FilesPanel({
   // absolute path for a subfolder would 403 every collaborator browsing the
   // workspace they can already read.
   const locationParam = relativizeToWorkspace(browseLocation, workspaceRoot);
+  const activeTreePath = (() => {
+    if (!activeFilePath) return null;
+    if (!locationParam) return activeFilePath;
+    if (locationParam === "/") {
+      return activeFilePath.startsWith("/") ? activeFilePath.slice(1) : null;
+    }
+    const prefix = `${locationParam.replace(/\/+$/, "")}/`;
+    return activeFilePath.startsWith(prefix) ? activeFilePath.slice(prefix.length) : null;
+  })();
 
   const navigateTo = useCallback(
     (absolutePath: string) => {
@@ -861,6 +873,7 @@ export function FilesPanel({
             onExitSearch={exitTreeSearch}
             scrollParentRef={scrollRef}
             refreshToken={directoryRefreshToken}
+            activePath={activeTreePath}
           />
         )}
       </section>
