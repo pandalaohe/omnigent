@@ -19586,9 +19586,14 @@ async def _create_session_from_existing_agent_impl(
         from omnigent.agent_controls import (
             is_approval_skipping_entry as _del_is_skipping,
         )
-        from omnigent.native.permission_modes import created_session_launch_args
+        from omnigent.native.permission_modes import (
+            APPROVAL_SKIPPING_PERMISSION_MODES,
+            created_session_launch_args,
+        )
 
-        if selected_harness in {"pi", "pi-native"}:
+        # These harnesses take the mode as a session label, not launch args.
+        if selected_harness in {"pi", "pi-native", "codex", "claude-sdk"}:
+            del_controls = _del_eff_controls(selected_harness, owner_controls_doc)
             if not valid_mode(
                 delegated_permission_mode,
                 selected_harness,
@@ -19596,15 +19601,25 @@ async def _create_session_from_existing_agent_impl(
                 "create",
                 controls_doc=owner_controls_doc,
             ):
+                choices = sorted(
+                    mode
+                    for mode in mode_values(
+                        selected_harness, "permission", "create", controls_doc=owner_controls_doc
+                    )
+                    if not (
+                        (entry := del_controls.entry_for(mode)) is not None
+                        and _del_is_skipping(entry)
+                    )
+                )
                 raise OmnigentError(
                     f"permission_mode {delegated_permission_mode!r} is not a mode of "
-                    f"{selected_harness!r}",
+                    f"{selected_harness!r}; use one of {', '.join(map(repr, choices))}",
                     code=ErrorCode.INVALID_INPUT,
                 )
-            pi_entry = _del_eff_controls(selected_harness, owner_controls_doc).entry_for(
-                delegated_permission_mode
-            )
-            if pi_entry is not None and _del_is_skipping(pi_entry):
+            delegated_entry = del_controls.entry_for(delegated_permission_mode)
+            if (
+                delegated_entry is not None and _del_is_skipping(delegated_entry)
+            ) or delegated_permission_mode in APPROVAL_SKIPPING_PERMISSION_MODES:
                 raise OmnigentError(
                     f"permission_mode {delegated_permission_mode!r} skips approval, which a "
                     "created session can't use; choose a mode that asks for approval",
