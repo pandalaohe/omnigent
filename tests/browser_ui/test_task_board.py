@@ -1244,6 +1244,17 @@ def test_task_board_attention_ui_layout(
                     "ref": "native/n-ui-1",
                     "text": "Follow up on phone layout check",
                     "when": {"every_minutes": 60},
+                    "action": "review_close",
+                    "channel": "session_queue",
+                    "confirm_after_minutes": 120,
+                    "last_receipt": {
+                        "event_id": "rcpt-ui-0",
+                        "reminder_id": "rem-1",
+                        "delivery_id": "del-ui-1",
+                        "status": "seen",
+                        "actor": "session:sess-worker",
+                        "time": now_sec - 120,
+                    },
                     "condition_kind": None,
                     "condition_ref": None,
                     "next_due_at": now_sec + 1800,
@@ -1256,20 +1267,74 @@ def test_task_board_attention_ui_layout(
             "items": [
                 {
                     "id": "rem-1",
-                    "origin": "reminder",
+                    "origin": "attention_reminder",
                     "kind": "reminder",
                     "target": "session:sess-worker",
                     "ref": "native/n-ui-1",
                     "text": "Follow up on phone layout check",
+                    "action": "review_close",
+                    "channel": "session_queue",
+                    "last_receipt": {
+                        "event_id": "rcpt-ui-0",
+                        "reminder_id": "rem-1",
+                        "delivery_id": "del-ui-1",
+                        "status": "seen",
+                        "actor": "session:sess-worker",
+                        "time": now_sec - 120,
+                    },
                     "next_fire_at": now_sec + 1800,
                     "state": "active",
                     "can_merge": True,
                 }
             ],
+            "unconfirmed_deliveries": [],
             "excluded_sources": ["flows"],
             "notes": "",
             "window_minutes": 30,
         },
+    )
+    browser_contract.json(
+        "/v1/me/schedule/reminders",
+        {
+            "reminder": {
+                "id": "rem-created",
+                "target": "user",
+                "ref": "native/n-ui-1",
+                "text": "Verify build before release",
+                "when": {"every_minutes": 60},
+                "action": "check_checklist",
+                "channel": "inbox",
+                "confirm_after_minutes": 120,
+                "condition_kind": None,
+                "condition_ref": None,
+                "next_due_at": now_sec + 3600,
+                "active": True,
+                "created_actor": "user:local",
+                "created_at": now_sec,
+            },
+            "merge_suggestions": [],
+        },
+        method="POST",
+    )
+    browser_contract.json(
+        "/v1/me/schedule/reminders/receipt",
+        {
+            "receipt": {
+                "event_id": "rcpt-ui-1",
+                "reminder_id": "rem-1",
+                "delivery_id": "del-ui-1",
+                "ref": "native/n-ui-1",
+                "status": "done",
+                "actor": "user:local",
+                "sender": "user:local",
+                "time": now_sec,
+                "note": None,
+                "snooze_until": None,
+                "sender_notified": False,
+                "snooze_delivery_id": None,
+            }
+        },
+        method="POST",
     )
     browser_contract.json(
         "/v1/me/schedule/suggest",
@@ -1340,6 +1405,20 @@ def test_task_board_attention_ui_layout(
         detail.get_by_text("Check zero horizontal overflow on desktop and phone.")
     ).to_be_visible()
     expect(detail.get_by_text("contract ok")).to_be_visible()
+    rem_row = detail.locator(".tb-attn-rem-item").first
+    expect(rem_row.get_by_text("Follow up on phone layout check")).to_be_visible()
+    expect(rem_row.get_by_text("Review & close")).to_be_visible()
+    expect(rem_row.get_by_text("Seen", exact=True).first).to_be_visible()
+    detail.get_by_role("button", name="Mark reminder done", exact=True).click()
+    expect(detail.get_by_role("status")).to_contain_text("Receipt recorded")
+    detail.get_by_label("Remind who").select_option("user")
+    detail.get_by_label("Reminder action").select_option("check_checklist")
+    detail.get_by_label("Reminder schedule type").select_option("every")
+    detail.get_by_label("Delivery channel").select_option("inbox")
+    detail.get_by_label("Confirmation deadline").select_option("120")
+    detail.get_by_label("Reminder message").fill("Verify build before release")
+    detail.get_by_role("button", name="Add", exact=True).click()
+    expect(detail.get_by_role("status")).to_contain_text("Reminder added")
     assert_layout(detail, f"task-board-attention-detail-{width}", Path(output_path))
     side.get_by_role("button", name="Close details panel", exact=True).click()
 
@@ -1348,6 +1427,7 @@ def test_task_board_attention_ui_layout(
     page.get_by_role("button", name=re.compile("Worker session")).first.click()
     next_up = side.get_by_role("region", name="Next up", exact=True)
     expect(next_up.get_by_text("Follow up on phone layout check")).to_be_visible()
+    expect(next_up.get_by_text("Review & close")).to_be_visible()
     next_up.get_by_role("button", name="Check mergeable timers", exact=True).click()
     expect(next_up.get_by_text("Merge nearby timers")).to_be_visible()
     assert_layout(next_up, f"task-board-attention-schedule-{width}", Path(output_path))

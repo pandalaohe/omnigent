@@ -6,13 +6,18 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent.db.db_models import workspace_scope
 from omnigent.server.attention.reminders import Reminder, ReminderStore
-from omnigent.server.attention.star import _is_owned_live_session, follow_successor
+from omnigent.server.attention.star import (
+    _is_owned_live_session,
+    follow_successor,
+    resolve_coordinator_session,
+)
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.routes.sessions.routes_peer import effective_owner_id
 from omnigent.server.task_board.models import OPEN_PROGRESS
@@ -24,6 +29,7 @@ from omnigent.server.task_board.settings import (
 from omnigent.stores import ConversationStore
 from omnigent.stores.inbox_item_store import InboxItemStore
 from omnigent.stores.permission_store import PermissionStore
+from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.task_board_attention_store import AttentionStore
 from omnigent.stores.task_board_store import TaskBoardStore
 from omnigent.util.session_lifecycle import is_session_closed
@@ -156,14 +162,48 @@ def _ensure_live_target(
     permission_store: PermissionStore | None,
     inbox_item_store: InboxItemStore | None,
     now: float,
-) -> Reminder | None:
-    """Move a condition reminder to a live successor, or deactivate with an Inbox notice."""
+    project_store: ProjectStore | None = None,
+) -> tuple[Reminder, str | None] | None:
+    """Resolve a live target for a condition reminder, or deactivate with an Inbox notice."""
+    if rem.channel == "inbox":
+        return rem, "user"
+    if rem.target.startswith("coordinator:"):
+        project_id = rem.target.removeprefix("coordinator:")
+        live_coord = resolve_coordinator_session(
+            rem.owner_id,
+            project_id,
+            project_store=project_store,
+            conversation_store=conversation_store,
+            permission_store=permission_store,
+        )
+        if live_coord is not None:
+            return rem, f"session:{live_coord}"
+        try:
+            reminders.deactivate_dead_target(
+                rem.workspace_id,
+                rem.id,
+                rem.target,
+                now=now,
+                inbox_item_store=inbox_item_store,
+                inbox_owner_id=rem.owner_id,
+                inbox_title="Reminder paused: project coordinator unavailable",
+                inbox_body_md=(
+                    f"Condition reminder `{rem.id}` for `{rem.target}` was deactivated because "
+                    f"the project has no live coordinator session.\n\n{rem.text}"
+                ),
+                inbox_dedupe_key=f"dead-target:reminder:{rem.id}",
+            )
+        except Exception:
+            _logger.warning(
+                "Could not deactivate dead-coordinator condition %s", rem.id, exc_info=True
+            )
+        return None
     if not rem.target.startswith("session:"):
-        return rem
+        return rem, None
     session_id = rem.target.removeprefix("session:")
     conv = conversation_store.get_conversation(session_id)
     if _is_owned_live_session(rem.owner_id, conv, conversation_store, permission_store):
-        return rem
+        return rem, None
     successor = follow_successor(
         conversation_store,
         session_id,
@@ -173,22 +213,7 @@ def _ensure_live_target(
     if successor is not None and successor != session_id:
         new_target = f"session:{successor}"
         if reminders.move_target(rem.workspace_id, rem.id, rem.target, new_target, now=now):
-            return Reminder(
-                id=rem.id,
-                workspace_id=rem.workspace_id,
-                owner_id=rem.owner_id,
-                target=new_target,
-                ref=rem.ref,
-                text=rem.text,
-                when=rem.when,
-                condition_kind=rem.condition_kind,
-                condition_ref=rem.condition_ref,
-                next_due_at=rem.next_due_at,
-                active=rem.active,
-                created_actor=rem.created_actor,
-                created_at=rem.created_at,
-                updated_at=now,
-            )
+            return replace(rem, target=new_target, updated_at=now), None
     try:
         reminders.deactivate_dead_target(
             rem.workspace_id,
@@ -218,6 +243,7 @@ def evaluate_item_conditions(
     attention_store: AttentionStore | None = None,
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None = None,
+    project_store: ProjectStore | None = None,
     inbox_item_store: InboxItemStore | None = None,
     user_preferences_store: Any | None = None,
     kinds: Collection[str] | None = None,
@@ -265,16 +291,18 @@ def evaluate_item_conditions(
             )
             if not matched:
                 continue
-            live_rem = _ensure_live_target(
+            resolved = _ensure_live_target(
                 rem,
                 reminders=reminders,
                 conversation_store=conversation_store,
                 permission_store=permission_store,
                 inbox_item_store=inbox_item_store,
+                project_store=project_store,
                 now=ts,
             )
-            if live_rem is None:
+            if resolved is None:
                 continue
+            live_rem, deliv_target = resolved
             repeat = bool(live_rem.when.get("repeat"))
             dedupe_key = (
                 f"condition:{live_rem.id}:{suffix or int(ts)}"
@@ -287,6 +315,7 @@ def evaluate_item_conditions(
                     dedupe_key=dedupe_key[:255],
                     now=ts,
                     window_minutes=window_minutes,
+                    delivery_target=deliv_target,
                 )
                 is not None
             ):
@@ -300,6 +329,7 @@ def evaluate_session_archived_conditions(
     reminders: ReminderStore,
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None = None,
+    project_store: ProjectStore | None = None,
     inbox_item_store: InboxItemStore | None = None,
     user_preferences_store: Any | None = None,
     now: float | None = None,
@@ -336,16 +366,18 @@ def evaluate_session_archived_conditions(
             )
             if not matched:
                 continue
-            live_rem = _ensure_live_target(
+            resolved = _ensure_live_target(
                 rem,
                 reminders=reminders,
                 conversation_store=conversation_store,
                 permission_store=permission_store,
                 inbox_item_store=inbox_item_store,
+                project_store=project_store,
                 now=ts,
             )
-            if live_rem is None:
+            if resolved is None:
                 continue
+            live_rem, deliv_target = resolved
             repeat = bool(live_rem.when.get("repeat"))
             dedupe_key = (
                 f"condition:{live_rem.id}:{suffix or int(ts)}"
@@ -358,6 +390,7 @@ def evaluate_session_archived_conditions(
                     dedupe_key=dedupe_key[:255],
                     now=ts,
                     window_minutes=window_minutes,
+                    delivery_target=deliv_target,
                 )
                 is not None
             ):
@@ -378,6 +411,7 @@ async def evaluate_tick_conditions(
     now: float,
     all_workspaces: bool = True,
     session_idle_cursor: str | None = None,
+    project_store: ProjectStore | None = None,
 ) -> tuple[int, str | None]:
     """Evaluate interval-polled conditions and non-interval ``session_idle`` conditions on tick."""
     att_store = (
@@ -412,16 +446,18 @@ async def evaluate_tick_conditions(
 
             def _eval_interval(target_rem: Reminder = rem) -> bool:
                 with workspace_scope(target_rem.workspace_id):
-                    live_rem = _ensure_live_target(
+                    resolved = _ensure_live_target(
                         target_rem,
                         reminders=reminders,
                         conversation_store=conversation_store,
                         permission_store=permission_store,
                         inbox_item_store=inbox_item_store,
+                        project_store=project_store,
                         now=now,
                     )
-                    if live_rem is None:
+                    if resolved is None:
                         return False
+                    live_rem, deliv_target = resolved
                     cond = live_rem.when.get("condition")
                     matched = False
                     if isinstance(cond, Mapping):
@@ -442,6 +478,7 @@ async def evaluate_tick_conditions(
                         matched=matched,
                         now=now,
                         window_minutes=window_minutes,
+                        delivery_target=deliv_target,
                     )
                     return created is not None
 
@@ -484,16 +521,18 @@ async def evaluate_tick_conditions(
 
             def _eval_idle(target_rem: Reminder = rem) -> bool:
                 with workspace_scope(target_rem.workspace_id):
-                    live_rem = _ensure_live_target(
+                    resolved = _ensure_live_target(
                         target_rem,
                         reminders=reminders,
                         conversation_store=conversation_store,
                         permission_store=permission_store,
                         inbox_item_store=inbox_item_store,
+                        project_store=project_store,
                         now=now,
                     )
-                    if live_rem is None:
+                    if resolved is None:
                         return False
+                    live_rem, deliv_target = resolved
                     cond = live_rem.when.get("condition")
                     if not isinstance(cond, Mapping):
                         return False
@@ -523,6 +562,7 @@ async def evaluate_tick_conditions(
                             dedupe_key=dedupe_key[:255],
                             now=now,
                             window_minutes=window_minutes,
+                            delivery_target=deliv_target,
                         )
                         is not None
                     )

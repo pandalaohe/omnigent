@@ -127,6 +127,42 @@ def _item_project_id(
     return None
 
 
+def resolve_coordinator_session(
+    owner: str,
+    project_id: str,
+    *,
+    project_store: ProjectStore | None,
+    conversation_store: ConversationStore,
+    permission_store: PermissionStore | None = None,
+) -> str | None:
+    """Resolve a project's live coordinator session id, following ``succeeded_by``."""
+    if not project_id or project_store is None:
+        return None
+    project = project_store.get(project_id, user_id=owner)
+    if project is None and owner == RESERVED_USER_LOCAL:
+        project = project_store.get(project_id, user_id=None)
+    if project is None:
+        return None
+    raw_orch = (project.config or {}).get("orchestration")
+    if not isinstance(raw_orch, dict):
+        return None
+    raw_att = raw_orch.get("attention")
+    if not isinstance(raw_att, dict):
+        return None
+    try:
+        settings = ProjectAttentionSettings.model_validate(raw_att)
+    except Exception:  # noqa: BLE001
+        return None
+    if not settings.coordinator_session_id:
+        return None
+    return follow_successor(
+        conversation_store,
+        settings.coordinator_session_id,
+        owner=owner,
+        permission_store=permission_store,
+    )
+
+
 def resolve_star_target(
     owner: str,
     ref: str,

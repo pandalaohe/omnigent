@@ -138,7 +138,7 @@ function TaskBoardContent({
   const nativeAttentionOn = taskBoardNativeAttentionAvailable(info);
   const hubEnabled = attentionHubAvailable(info);
   const attentionList = useAttentionList(undefined, undefined, nativeAttentionOn);
-  const hubSchedule = useUnifiedSchedule(undefined, hubEnabled);
+  const hubSchedule = useUnifiedSchedule(undefined, hubEnabled, false, true);
   const attentionItems = nativeAttentionOn
     ? (attentionList.data?.items ?? EMPTY_ATTENTION_ITEMS)
     : EMPTY_ATTENTION_ITEMS;
@@ -161,6 +161,7 @@ function TaskBoardContent({
     undefined,
     preferences.replyTier,
     attentionItems,
+    hubEnabled ? (hubSchedule.data?.unconfirmed_deliveries ?? []) : [],
   );
   const waiting = countWaitingRows(attention.waiting),
     exceptions = attention.anomalies.length;

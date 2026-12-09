@@ -35,16 +35,28 @@ from omnigent.stores.inbox_item_store import InboxItemStore
 from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
 
 DELIVERY_KINDS = frozenset(
-    {"reminder", "condition", "stall", "star", "star_list", "digest", "done_unticked", "merge"}
+    {
+        "reminder",
+        "condition",
+        "stall",
+        "star",
+        "star_list",
+        "digest",
+        "done_unticked",
+        "merge",
+        "receipt",
+        "receipt_timeout",
+    }
 )
 DELIVERY_URGENCIES = frozenset({"normal", "decision"})
-DELIVERY_MODES = frozenset({"wake", "ride_along"})
+DELIVERY_MODES = frozenset({"wake", "ride_along", "digest"})
 DELIVERY_STATES = frozenset({"pending", "leased", "delivered", "expired", "cancelled", "failed"})
 TERMINAL_DELIVERY_STATES = frozenset({"delivered", "expired", "cancelled", "failed"})
 
 RETRY_BACKOFF_SECONDS = (60, 300, 900, 3600)
 MAX_DELIVERY_ATTEMPTS = 5
 EXPIRY_SECONDS = 24 * 3600
+DIGEST_EXPIRY_SECONDS = 7 * 24 * 3600
 DELIVERY_RETENTION_DAYS = 30
 REMINDER_RETENTION_DAYS = 30
 ATTENTION_EVENT_RETENTION_DAYS = 365
@@ -349,7 +361,7 @@ class AttentionHub:
         effective_due = ts if due_at is None else float(due_at)
         slot = (
             effective_due
-            if urgency == "decision" or mode == "ride_along"
+            if urgency == "decision" or mode in {"ride_along", "digest"}
             else window_slot(effective_due, window_minutes)
         )
         return self._enqueue_in_tx(
@@ -410,6 +422,100 @@ class AttentionHub:
                         dict(row.payload or {}),
                     )
         return result
+
+    def list_durable_events_for_refs_kinds(
+        self, owner: str, refs: Sequence[str], *, kinds: Collection[str]
+    ) -> dict[str, list[tuple[str, str, float, str, dict[str, Any]]]]:
+        """Batch-load attention event rows ``ref -> [(event_id, kind, time, actor, payload)]``."""
+        unique_refs = list(dict.fromkeys(ref for ref in refs if ref))
+        sorted_kinds = sorted(kinds)
+        if not unique_refs or not sorted_kinds:
+            return {}
+        workspace_id = current_workspace_id()
+        result: dict[str, list[tuple[str, str, float, str, dict[str, Any]]]] = {}
+        with self._reads("attention_durable_events_batch_kinds") as session:
+            for offset in range(0, len(unique_refs), 250):
+                chunk = unique_refs[offset : offset + 250]
+                rows = session.scalars(
+                    select(SqlTaskBoardAttentionEvent)
+                    .where(
+                        SqlTaskBoardAttentionEvent.workspace_id == workspace_id,
+                        SqlTaskBoardAttentionEvent.owner_id == owner,
+                        SqlTaskBoardAttentionEvent.ref.in_(chunk),
+                        SqlTaskBoardAttentionEvent.kind.in_(sorted_kinds),
+                    )
+                    .order_by(
+                        SqlTaskBoardAttentionEvent.time,
+                        SqlTaskBoardAttentionEvent.event_id,
+                    )
+                )
+                for row in rows:
+                    result.setdefault(row.ref, []).append(
+                        (
+                            row.event_id,
+                            row.kind,
+                            float(row.time),
+                            row.actor,
+                            dict(row.payload or {}),
+                        )
+                    )
+        return result
+
+    def list_pending_digest_deliveries(
+        self, owner: str, target: str, *, limit: int = 50
+    ) -> list[Delivery]:
+        """List pending digest-mode deliveries queued for ``(owner, target)``."""
+        workspace_id = current_workspace_id()
+        with self._reads("attention_delivery_list_digest") as session:
+            rows = session.scalars(
+                select(SqlAttentionDelivery)
+                .where(
+                    SqlAttentionDelivery.workspace_id == workspace_id,
+                    SqlAttentionDelivery.owner_id == owner,
+                    SqlAttentionDelivery.target == target,
+                    SqlAttentionDelivery.mode == "digest",
+                    SqlAttentionDelivery.state == "pending",
+                )
+                .order_by(SqlAttentionDelivery.created_at, SqlAttentionDelivery.id)
+                .limit(limit)
+            )
+            return [_to_delivery(row) for row in rows]
+
+    def mark_digest_deliveries_delivered_in_session(
+        self,
+        session: Session,
+        owner: str,
+        delivery_ids: Sequence[str],
+        *,
+        batch_id: str,
+        now: float,
+    ) -> list[Delivery]:
+        """Mark pending digest-mode deliveries delivered inside the digest transaction."""
+        if not delivery_ids:
+            return []
+        workspace_id = current_workspace_id()
+        locked = list(
+            session.scalars(
+                select(SqlAttentionDelivery)
+                .where(
+                    SqlAttentionDelivery.workspace_id == workspace_id,
+                    SqlAttentionDelivery.owner_id == owner,
+                    SqlAttentionDelivery.id.in_(list(delivery_ids)),
+                    SqlAttentionDelivery.mode == "digest",
+                    SqlAttentionDelivery.state == "pending",
+                )
+                .with_for_update()
+            )
+        )
+        if not locked:
+            return []
+        for row in locked:
+            row.state = "delivered"
+            row.delivered_at = now
+            row.batch_id = batch_id
+            row.updated_at = now
+        session.flush()
+        return [_to_delivery(row) for row in locked]
 
     def ensure_durable_event(
         self,
@@ -490,7 +596,7 @@ class AttentionHub:
         effective_due = ts if due_at is None else float(due_at)
         slot = (
             effective_due
-            if urgency == "decision" or mode == "ride_along"
+            if urgency == "decision" or mode in {"ride_along", "digest"}
             else window_slot(effective_due, window_minutes)
         )
         workspace_id = current_workspace_id()
@@ -1611,6 +1717,7 @@ class AttentionHub:
         """Expire pending or reclaimably-leased non-decision wakes and ride-alongs past 24 h."""
         ts = float(now)
         cutoff = ts - EXPIRY_SECONDS
+        digest_cutoff = ts - DIGEST_EXPIRY_SECONDS
 
         def write(session: Session) -> int:
             expirable_state = or_(
@@ -1629,6 +1736,10 @@ class AttentionHub:
                         and_(
                             SqlAttentionDelivery.mode == "ride_along",
                             SqlAttentionDelivery.created_at <= cutoff,
+                        ),
+                        and_(
+                            SqlAttentionDelivery.mode == "digest",
+                            SqlAttentionDelivery.created_at <= digest_cutoff,
                         ),
                         and_(
                             SqlAttentionDelivery.mode == "wake",

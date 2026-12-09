@@ -126,6 +126,7 @@ class RenderedDigest:
     session_text: str
     next_run_at: float | None
     published_sources: frozenset[str] = frozenset()
+    digest_reminder_ids: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -593,6 +594,7 @@ def render_digest(
     conversation_store: ConversationStore | None = None,
     permission_store: PermissionStore | None = None,
     project_store: ProjectStore | None = None,
+    hub: AttentionHub | None = None,
     now: float | None = None,
 ) -> RenderedDigest:
     """Render ``digest`` from committed sources without mutating run state or sending."""
@@ -1007,7 +1009,22 @@ def render_digest(
         permission_store=permission_store,
         project_store=project_store,
     )
-    empty = total_matched == 0
+    digest_reminders = (
+        hub.list_pending_digest_deliveries(owner, resolved_target)
+        if hub is not None and resolved_target is not None
+        else []
+    )
+    if digest_reminders:
+        rem_lines = [
+            f"- `{d.ref}`: {d.text}" if d.ref else f"- {d.text}" for d in digest_reminders
+        ]
+        rem_section = "\n\n### Reminders\n" + "\n".join(rem_lines)
+        body_md = _truncate_utf8(body_md + rem_section, MAX_DIGEST_INBOX_BODY_BYTES)
+        rem_summary = " | Reminders: " + "; ".join(
+            f"{d.ref}: {d.text}" if d.ref else d.text for d in digest_reminders
+        )
+        session_text = _truncate_chars(session_text + rem_summary, MAX_DIGEST_SESSION_TEXT_LEN)
+    empty = total_matched == 0 and not digest_reminders
     would_send = (not empty) or (not digest.skip_empty)
     return RenderedDigest(
         digest_id=digest.id,
@@ -1031,6 +1048,7 @@ def render_digest(
             anchor=digest.schedule_anchor_at if digest.schedule_anchor_at is not None else ts,
         ),
         published_sources=published_sources,
+        digest_reminder_ids=tuple(d.id for d in digest_reminders),
     )
 
 
@@ -1316,6 +1334,7 @@ def _run_one_digest(
         conversation_store=conversation_store,
         permission_store=permission_store,
         project_store=project_store,
+        hub=hub,
         now=now,
     )
     dedupe_key = _digest_dedupe_key("digest", digest.id, occ)
@@ -1395,6 +1414,19 @@ def _run_one_digest(
                 body_md=rendered.body_md,
                 dedupe_key=dedupe_key,
             )
+            if rendered.digest_reminder_ids and hub._engine is pref_engine:
+                delivered = hub.mark_digest_deliveries_delivered_in_session(
+                    session,
+                    owner,
+                    rendered.digest_reminder_ids,
+                    batch_id=dedupe_key,
+                    now=now,
+                )
+                if delivered:
+                    from omnigent.server.attention.reminders import ReminderStore
+
+                    rem_store = ReminderStore(hub.storage_location, hub=hub)
+                    rem_store.schedule_receipt_timeout_in_session(session, delivered, now=now)
 
         return bool(
             user_preferences_store.update_digest_runtime(
@@ -1424,6 +1456,20 @@ def _run_one_digest(
             created_actor="system",
             now=now,
         )
+        if rendered.digest_reminder_ids:
+            delivered = hub.mark_digest_deliveries_delivered_in_session(
+                session,
+                owner,
+                rendered.digest_reminder_ids,
+                batch_id=dedupe_key,
+                now=now,
+            )
+            if delivered:
+                from omnigent.server.attention.reminders import ReminderStore
+
+                ReminderStore(hub.storage_location, hub=hub).schedule_receipt_timeout_in_session(
+                    session, delivered, now=now
+                )
 
     return bool(
         user_preferences_store.update_digest_runtime(

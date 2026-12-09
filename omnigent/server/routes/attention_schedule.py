@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -14,15 +14,22 @@ from omnigent.server.attention.digests import render_digest
 from omnigent.server.attention.hub import MAX_DELIVERY_TEXT_LEN, AttentionHub, validate_target
 from omnigent.server.attention.merge import merge_scheduled_tasks, suggest_merges
 from omnigent.server.attention.reminders import (
+    MAX_CONFIRM_MINUTES,
+    MAX_RECEIPT_NOTE_LEN,
+    MAX_SNOOZE_MINUTES,
+    MIN_CONFIRM_MINUTES,
+    MIN_SNOOZE_MINUTES,
     ReminderStore,
     build_unified_schedule,
     find_merge_suggestions,
+    validate_reminder_target,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._origin import require_trusted_origin
 from omnigent.server.routes.task_attention import (
     Actor,
+    _project,
     _session,
     get_attention_actor,
     personal_settings,
@@ -40,6 +47,14 @@ class ReminderCreateBody(_Body):
     text: str = Field(min_length=1, max_length=MAX_DELIVERY_TEXT_LEN)
     when: dict[str, Any]
     ref: str | None = Field(default=None, max_length=320)
+    action: (
+        Literal["review_close", "continue_next", "answer_question", "check_checklist", "custom"]
+        | None
+    ) = None
+    channel: Literal["session_queue", "inbox", "daily_digest"] | None = None
+    confirm_after_minutes: int | None = Field(
+        default=None, ge=MIN_CONFIRM_MINUTES, le=MAX_CONFIRM_MINUTES
+    )
 
 
 class ReminderPatchBody(_Body):
@@ -47,7 +62,24 @@ class ReminderPatchBody(_Body):
     text: str | None = Field(default=None, min_length=1, max_length=MAX_DELIVERY_TEXT_LEN)
     when: dict[str, Any] | None = None
     ref: str | None = Field(default=None, max_length=320)
+    action: (
+        Literal["review_close", "continue_next", "answer_question", "check_checklist", "custom"]
+        | None
+    ) = None
+    channel: Literal["session_queue", "inbox", "daily_digest"] | None = None
+    confirm_after_minutes: int | None = Field(
+        default=None, ge=MIN_CONFIRM_MINUTES, le=MAX_CONFIRM_MINUTES
+    )
     active: bool | None = None
+
+
+class ReminderReceiptBody(_Body):
+    delivery_id: str | None = Field(default=None, min_length=1, max_length=64)
+    reminder_id: str | None = Field(default=None, min_length=1, max_length=64)
+    status: Literal["seen", "done", "snoozed"]
+    note: str | None = Field(default=None, max_length=MAX_RECEIPT_NOTE_LEN)
+    snooze_minutes: int | None = Field(default=None, ge=MIN_SNOOZE_MINUTES, le=MAX_SNOOZE_MINUTES)
+    snooze_until: float | str | None = None
 
 
 class ScheduleSuggestBody(_Body):
@@ -65,10 +97,18 @@ def _resolve_target(
     auth_provider: AuthProvider | None,
     *,
     require_live: bool,
+    allow_coordinator: bool = False,
 ) -> tuple[str, Conversation | None]:
-    validate_target(target)
+    if allow_coordinator:
+        validate_reminder_target(target)
+    else:
+        validate_target(target)
     if target == "user":
         return target, None
+    if target.startswith("coordinator:"):
+        raw_pid = target.removeprefix("coordinator:")
+        project = _project(request, owner, raw_pid, auth_provider)
+        return f"coordinator:{project.id}", None
     raw_sid = target.removeprefix("session:")
     conv = _session(request, owner, raw_sid, auth_provider)
     if conv is None:
@@ -127,7 +167,12 @@ def add_attention_schedule_routes(
             conv: Conversation | None = None
             if target is not None:
                 resolved_target, conv = _resolve_target(
-                    request, owner, target, auth_provider, require_live=False
+                    request,
+                    owner,
+                    target,
+                    auth_provider,
+                    require_live=False,
+                    allow_coordinator=True,
                 )
             settings = personal_settings(request, owner)
             rem_rows = reminders.list(
@@ -150,6 +195,20 @@ def add_attention_schedule_routes(
             has_more_history = include_history and len(deliv_rows) > page_limit
             if has_more_history:
                 deliv_rows = deliv_rows[:page_limit]
+            receipt_refs: list[str] = []
+            for rem in rem_rows:
+                if rem.ref:
+                    receipt_refs.append(rem.ref)
+                receipt_refs.append(f"reminder:{rem.id}")
+            for deliv in deliv_rows:
+                if deliv.ref:
+                    receipt_refs.append(deliv.ref)
+                if deliv.reminder_id:
+                    receipt_refs.append(f"reminder:{deliv.reminder_id}")
+                receipt_refs.append(f"delivery:{deliv.id}")
+            receipt_events = (
+                reminders.list_receipts_for_refs(owner, receipt_refs) if receipt_refs else {}
+            )
             scheduled_tasks = _list_continue_scheduled_tasks(request, owner, auth_provider)
             payload = build_unified_schedule(
                 reminders=rem_rows,
@@ -157,6 +216,7 @@ def add_attention_schedule_routes(
                 scheduled_tasks=scheduled_tasks,
                 conversation=conv,
                 target=resolved_target,
+                receipt_events=receipt_events,
             )
             payload["window_minutes"] = settings.window_minutes
             if include_history:
@@ -172,7 +232,12 @@ def add_attention_schedule_routes(
 
         def write() -> dict[str, Any]:
             resolved_target, conv = _resolve_target(
-                request, owner, body.target, auth_provider, require_live=True
+                request,
+                owner,
+                body.target,
+                auth_provider,
+                require_live=True,
+                allow_coordinator=True,
             )
             created = reminders.create(
                 owner,
@@ -181,6 +246,9 @@ def add_attention_schedule_routes(
                 text=body.text,
                 when=body.when,
                 ref=body.ref,
+                action=body.action,
+                channel=body.channel,
+                confirm_after_minutes=body.confirm_after_minutes,
             )
             settings = personal_settings(request, owner)
             unified = build_unified_schedule(
@@ -213,7 +281,12 @@ def add_attention_schedule_routes(
                 if fields["target"] is None:
                     raise ReportError("bad_value", "target", "target cannot be null")
                 resolved_target, _ = _resolve_target(
-                    request, owner, fields["target"], auth_provider, require_live=True
+                    request,
+                    owner,
+                    fields["target"],
+                    auth_provider,
+                    require_live=True,
+                    allow_coordinator=True,
                 )
                 kwargs["target"] = resolved_target
             if "text" in fields:
@@ -226,12 +299,46 @@ def add_attention_schedule_routes(
                 if fields["when"] is None:
                     raise ReportError("bad_value", "when", "when cannot be null")
                 kwargs["when"] = fields["when"]
+            if "action" in fields:
+                if fields["action"] is None:
+                    raise ReportError("bad_value", "action", "action cannot be null")
+                kwargs["action"] = fields["action"]
+            if "channel" in fields:
+                if fields["channel"] is None:
+                    raise ReportError("bad_value", "channel", "channel cannot be null")
+                kwargs["channel"] = fields["channel"]
+            if "confirm_after_minutes" in fields:
+                kwargs["confirm_after_minutes"] = fields["confirm_after_minutes"]
             if "active" in fields:
                 if fields["active"] is None:
                     raise ReportError("bad_value", "active", "active cannot be null")
                 kwargs["active"] = fields["active"]
             updated = reminders.update(owner, id, **kwargs)
             return {"reminder": updated.to_dict()}
+
+        payload = await asyncio.to_thread(write)
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @router.post("/me/schedule/reminders/receipt")
+    async def record_reminder_receipt(request: Request, body: ReminderReceiptBody) -> JSONResponse:
+        owner, actor = await mutation(request)
+
+        def write() -> dict[str, Any]:
+            settings = personal_settings(request, owner)
+            receipt = reminders.record_receipt(
+                owner,
+                actor.id,
+                status=body.status,
+                delivery_id=body.delivery_id,
+                reminder_id=body.reminder_id,
+                note=body.note,
+                snooze_minutes=body.snooze_minutes,
+                snooze_until=body.snooze_until,
+                conversation_store=getattr(request.app.state, "conversation_store", None),
+                permission_store=getattr(request.app.state, "permission_store", None),
+                window_minutes=settings.window_minutes,
+            )
+            return {"receipt": receipt}
 
         payload = await asyncio.to_thread(write)
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
@@ -378,6 +485,7 @@ def add_attention_digest_routes(
                 conversation_store=getattr(request.app.state, "conversation_store", None),
                 permission_store=getattr(request.app.state, "permission_store", None),
                 project_store=getattr(request.app.state, "project_store", None),
+                hub=getattr(request.app.state, "attention_hub", None),
             )
             return rendered.to_dict()
 

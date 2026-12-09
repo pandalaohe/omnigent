@@ -21,6 +21,7 @@ from omnigent.db.db_models import (
     SqlAttentionDelivery,
     SqlAttentionReminder,
     SqlInboxSystemOwner,
+    SqlTaskBoardAttentionEvent,
     current_workspace_id,
 )
 from omnigent.db.utils import (
@@ -33,6 +34,7 @@ from omnigent.server.attention.hub import (
     MAX_DELIVERY_TEXT_LEN,
     AttentionHub,
     Delivery,
+    bounded_dedupe_key,
     validate_target,
     window_slot,
 )
@@ -53,6 +55,27 @@ MAX_INTERVAL_MINUTES = 525_600
 MIN_SESSION_IDLE_MINUTES = 15
 MAX_SESSION_IDLE_MINUTES = 525_600
 MERGE_SUGGESTION_WINDOW_SECONDS = 15 * 60
+MIN_CONFIRM_MINUTES = 15
+MAX_CONFIRM_MINUTES = 10_080
+MIN_SNOOZE_MINUTES = 15
+MAX_SNOOZE_MINUTES = 10_080
+DEFAULT_SNOOZE_MINUTES = 60
+MAX_RECEIPT_NOTE_LEN = 500
+
+REMINDER_ACTIONS = frozenset(
+    {"review_close", "continue_next", "answer_question", "check_checklist", "custom"}
+)
+REMINDER_ACTION_LABELS: dict[str, str] = {
+    "review_close": "Review & close",
+    "continue_next": "Continue next step",
+    "answer_question": "Answer a question",
+    "check_checklist": "Check checklist",
+}
+REMINDER_CHANNELS = frozenset({"session_queue", "inbox", "daily_digest"})
+RECEIPT_STATUSES = frozenset({"seen", "done", "snoozed"})
+RECEIPT_EVENT_KIND = "reminder_rcpt"
+RECEIPT_MISSED_EVENT_KIND = "receipt_missed"
+_META_KEY = "_meta"
 
 CONDITION_KINDS = frozenset(
     {"item_closed", "item_progress", "checklist_complete", "session_archived", "session_idle"}
@@ -62,6 +85,136 @@ VALID_PROGRESS_STATES = frozenset(
 )
 
 _UNSET: Any = object()
+
+
+def validate_reminder_target(target: str) -> str:
+    """Validate a reminder recipient target: user, session:<id>, or coordinator:<project_id>."""
+    if target == "user":
+        return target
+    if target.startswith("session:"):
+        session_id = target.removeprefix("session:")
+        if session_id and len(session_id) <= 128 and "/" not in session_id:
+            return target
+    if target.startswith("coordinator:"):
+        project_id = target.removeprefix("coordinator:")
+        if project_id and len(project_id) <= 128 and "/" not in project_id:
+            return target
+    raise ReportError(
+        "bad_value", "target", "Expected 'user', 'session:<id>', or 'coordinator:<project_id>'"
+    )
+
+
+def default_channel_for_target(target: str) -> str:
+    return "inbox" if target == "user" else "session_queue"
+
+
+def validate_reminder_options(
+    target: str,
+    *,
+    action: Any = None,
+    channel: Any = None,
+    confirm_after_minutes: Any = None,
+) -> tuple[str, str, int | None]:
+    """Validate reminder action, delivery channel, and confirmation window."""
+    norm_action = "custom" if action is None else action
+    if not isinstance(norm_action, str) or norm_action not in REMINDER_ACTIONS:
+        raise ReportError("bad_value", "action", "Unknown reminder action")
+    norm_channel = default_channel_for_target(target) if channel is None else channel
+    if not isinstance(norm_channel, str) or norm_channel not in REMINDER_CHANNELS:
+        raise ReportError("bad_value", "channel", "Unknown delivery channel")
+    if target == "user" and norm_channel == "session_queue":
+        raise ReportError(
+            "bad_value",
+            "channel",
+            "User target cannot use session_queue; choose inbox or daily_digest",
+        )
+    if confirm_after_minutes is not None:
+        if (
+            type(confirm_after_minutes) is not int
+            or not MIN_CONFIRM_MINUTES <= confirm_after_minutes <= MAX_CONFIRM_MINUTES
+        ):
+            raise ReportError(
+                "bad_value",
+                "confirm_after_minutes",
+                (
+                    f"confirm_after_minutes must be between "
+                    f"{MIN_CONFIRM_MINUTES} and {MAX_CONFIRM_MINUTES}"
+                ),
+            )
+    return norm_action, norm_channel, confirm_after_minutes
+
+
+def _encode_when(
+    clean_when: Mapping[str, Any],
+    *,
+    target: str,
+    action: str,
+    channel: str,
+    confirm_after_minutes: int | None,
+) -> dict[str, Any]:
+    stored = {k: v for k, v in clean_when.items() if k != _META_KEY}
+    meta: dict[str, Any] = {}
+    if action != "custom":
+        meta["action"] = action
+    if channel != default_channel_for_target(target):
+        meta["channel"] = channel
+    if confirm_after_minutes is not None:
+        meta["confirm_after_minutes"] = confirm_after_minutes
+    if meta:
+        stored[_META_KEY] = meta
+    return stored
+
+
+def _decode_when(
+    raw_when: Mapping[str, Any] | None, *, target: str
+) -> tuple[dict[str, Any], str, str, int | None]:
+    raw = dict(raw_when or {})
+    meta = raw.pop(_META_KEY, None)
+    action = "custom"
+    channel = default_channel_for_target(target)
+    confirm_after_minutes: int | None = None
+    if isinstance(meta, Mapping):
+        if isinstance(meta.get("action"), str) and meta["action"] in REMINDER_ACTIONS:
+            action = meta["action"]
+        if isinstance(meta.get("channel"), str) and meta["channel"] in REMINDER_CHANNELS:
+            if not (target == "user" and meta["channel"] == "session_queue"):
+                channel = meta["channel"]
+        raw_confirm = meta.get("confirm_after_minutes")
+        if type(raw_confirm) is int and MIN_CONFIRM_MINUTES <= raw_confirm <= MAX_CONFIRM_MINUTES:
+            confirm_after_minutes = raw_confirm
+    return raw, action, channel, confirm_after_minutes
+
+
+def format_reminder_delivery_text(
+    reminder: Reminder, *, delivery_target: str | None = None
+) -> str:
+    """Format a fired reminder's delivery text with its action tag and recipient context."""
+    text = reminder.text
+    label = REMINDER_ACTION_LABELS.get(reminder.action)
+    if label:
+        text = f"[{label}] {text}"
+    if (
+        reminder.channel == "inbox"
+        and reminder.target != "user"
+        and delivery_target == "user"
+        and reminder.target not in text
+    ):
+        text = f"{text} (for {reminder.target})"
+    if len(text) > MAX_DELIVERY_TEXT_LEN:
+        text = text[: MAX_DELIVERY_TEXT_LEN - 1] + "…"
+    return text
+
+
+def _delivery_route_for_reminder(
+    reminder: Reminder, *, delivery_target: str | None = None
+) -> tuple[str, str]:
+    """Return ``(enqueue_target, enqueue_mode)`` for a firing reminder."""
+    if reminder.channel == "inbox":
+        return "user", "wake"
+    resolved = delivery_target or reminder.target
+    if reminder.channel == "daily_digest":
+        return resolved, "digest"
+    return resolved, "wake"
 
 
 @dataclass(frozen=True)
@@ -80,6 +233,9 @@ class Reminder:
     created_actor: str
     created_at: float
     updated_at: float
+    action: str = "custom"
+    channel: str = "session_queue"
+    confirm_after_minutes: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -88,6 +244,9 @@ class Reminder:
             "ref": self.ref,
             "text": self.text,
             "when": self.when,
+            "action": self.action,
+            "channel": self.channel,
+            "confirm_after_minutes": self.confirm_after_minutes,
             "condition_kind": self.condition_kind,
             "condition_ref": self.condition_ref,
             "next_due_at": self.next_due_at,
@@ -99,6 +258,7 @@ class Reminder:
 
 
 def _to_reminder(row: SqlAttentionReminder) -> Reminder:
+    clean_when, action, channel, confirm_after = _decode_when(row.when, target=row.target)
     return Reminder(
         id=row.id,
         workspace_id=row.workspace_id,
@@ -106,7 +266,7 @@ def _to_reminder(row: SqlAttentionReminder) -> Reminder:
         target=row.target,
         ref=row.ref,
         text=row.text,
-        when=dict(row.when),
+        when=clean_when,
         condition_kind=row.condition_kind,
         condition_ref=row.condition_ref,
         next_due_at=row.next_due_at,
@@ -114,6 +274,9 @@ def _to_reminder(row: SqlAttentionReminder) -> Reminder:
         created_actor=row.created_actor,
         created_at=row.created_at,
         updated_at=row.updated_at,
+        action=action,
+        channel=channel,
+        confirm_after_minutes=confirm_after,
     )
 
 
@@ -418,11 +581,20 @@ class ReminderStore:
         text: str,
         when: Mapping[str, Any],
         ref: str | None = None,
+        action: str | None = None,
+        channel: str | None = None,
+        confirm_after_minutes: int | None = None,
         initial_next_due_at: float | None = None,
         now: float | None = None,
     ) -> Reminder:
         """Validate, check per-owner cap, and insert a reminder inside an open transaction."""
-        validate_target(target)
+        validate_reminder_target(target)
+        norm_action, norm_channel, norm_confirm = validate_reminder_options(
+            target,
+            action=action,
+            channel=channel,
+            confirm_after_minutes=confirm_after_minutes,
+        )
         if not isinstance(text, str) or not text.strip() or len(text) > MAX_DELIVERY_TEXT_LEN:
             raise ReportError(
                 "bad_value", "text", f"Reminder text must be 1–{MAX_DELIVERY_TEXT_LEN} characters"
@@ -441,6 +613,13 @@ class ReminderStore:
                 f"At most {MAX_ACTIVE_REMINDERS_PER_OWNER} active reminders per owner",
                 status=409,
             )
+        stored_when = _encode_when(
+            normalized_when,
+            target=target,
+            action=norm_action,
+            channel=norm_channel,
+            confirm_after_minutes=norm_confirm,
+        )
         row = SqlAttentionReminder(
             workspace_id=workspace_id,
             id=f"r-{uuid.uuid4().hex}",
@@ -448,7 +627,7 @@ class ReminderStore:
             target=target,
             ref=ref,
             text=text,
-            when=normalized_when,
+            when=stored_when,
             condition_kind=cond_kind,
             condition_ref=cond_ref,
             next_due_at=next_due,
@@ -470,10 +649,19 @@ class ReminderStore:
         text: str,
         when: Mapping[str, Any],
         ref: str | None = None,
+        action: str | None = None,
+        channel: str | None = None,
+        confirm_after_minutes: int | None = None,
         initial_next_due_at: float | None = None,
         now: float | None = None,
     ) -> Reminder:
-        validate_target(target)
+        validate_reminder_target(target)
+        validate_reminder_options(
+            target,
+            action=action,
+            channel=channel,
+            confirm_after_minutes=confirm_after_minutes,
+        )
         if not isinstance(text, str) or not text.strip() or len(text) > MAX_DELIVERY_TEXT_LEN:
             raise ReportError(
                 "bad_value", "text", f"Reminder text must be 1–{MAX_DELIVERY_TEXT_LEN} characters"
@@ -492,6 +680,9 @@ class ReminderStore:
                 text=text,
                 when=when,
                 ref=ref,
+                action=action,
+                channel=channel,
+                confirm_after_minutes=confirm_after_minutes,
                 initial_next_due_at=initial_next_due_at,
                 now=ts,
             )
@@ -539,13 +730,16 @@ class ReminderStore:
         text: str = _UNSET,
         ref: str | None = _UNSET,
         when: Mapping[str, Any] = _UNSET,
+        action: str = _UNSET,
+        channel: str = _UNSET,
+        confirm_after_minutes: int | None = _UNSET,
         active: bool = _UNSET,
         now: float | None = None,
     ) -> Reminder:
         workspace_id = current_workspace_id()
         ts = time.time() if now is None else float(now)
         if target is not _UNSET:
-            validate_target(target)
+            validate_reminder_target(target)
         if text is not _UNSET and (
             not isinstance(text, str) or not text.strip() or len(text) > MAX_DELIVERY_TEXT_LEN
         ):
@@ -581,6 +775,26 @@ class ReminderStore:
                         f"At most {MAX_ACTIVE_REMINDERS_PER_OWNER} active reminders per owner",
                         status=409,
                     )
+            clean_when, cur_action, cur_channel, cur_confirm = _decode_when(
+                row.when, target=row.target
+            )
+            eff_target = row.target if target is _UNSET else target
+            eff_action = cur_action if action is _UNSET else action
+            if channel is _UNSET:
+                eff_channel = (
+                    default_channel_for_target(eff_target)
+                    if eff_target == "user" and cur_channel == "session_queue"
+                    else cur_channel
+                )
+            else:
+                eff_channel = channel
+            eff_confirm = cur_confirm if confirm_after_minutes is _UNSET else confirm_after_minutes
+            norm_action, norm_channel, norm_confirm = validate_reminder_options(
+                eff_target,
+                action=eff_action,
+                channel=eff_channel,
+                confirm_after_minutes=eff_confirm,
+            )
             if target is not _UNSET:
                 row.target = target
             if text is not _UNSET:
@@ -591,10 +805,24 @@ class ReminderStore:
                 normalized_when, cond_kind, cond_ref, next_due = validate_when(
                     when, now=ts, created_at=row.created_at
                 )
-                row.when = normalized_when
+                clean_when = normalized_when
                 row.condition_kind = cond_kind
                 row.condition_ref = cond_ref
                 row.next_due_at = next_due
+            if (
+                when is not _UNSET
+                or action is not _UNSET
+                or channel is not _UNSET
+                or confirm_after_minutes is not _UNSET
+                or target is not _UNSET
+            ):
+                row.when = _encode_when(
+                    clean_when,
+                    target=row.target,
+                    action=norm_action,
+                    channel=norm_channel,
+                    confirm_after_minutes=norm_confirm,
+                )
             if active is not _UNSET:
                 if not active:
                     row.next_due_at = None
@@ -618,7 +846,7 @@ class ReminderStore:
                     )
                 elif not row.active and active and when is _UNSET and row.next_due_at is None:
                     row.next_due_at = compute_next_due_at(
-                        row.when, after=ts, created_at=row.created_at
+                        clean_when, after=ts, created_at=row.created_at
                     )
                 row.active = active
             row.updated_at = ts
@@ -670,6 +898,7 @@ class ReminderStore:
         *,
         now: float,
         window_minutes: int = 30,
+        delivery_target: str | None = None,
     ) -> Delivery | None:
         """Advance ``next_due_at`` by CAS and enqueue one occurrence delivery atomically."""
         if reminder.next_due_at is None or reminder.condition_kind is not None:
@@ -682,8 +911,13 @@ class ReminderStore:
             previous_due_at=occurrence,
         )
         new_active = new_next is not None
-        slot = window_slot(occurrence, window_minutes)
+        enqueue_target, enqueue_mode = _delivery_route_for_reminder(
+            reminder, delivery_target=delivery_target
+        )
+        validate_target(enqueue_target)
+        slot = occurrence if enqueue_mode == "digest" else window_slot(occurrence, window_minutes)
         dedupe_key = f"reminder:{reminder.id}:{int(occurrence)}"
+        delivery_text = format_reminder_delivery_text(reminder, delivery_target=enqueue_target)
 
         def write(session: Session) -> Delivery | None:
             result = cast(
@@ -704,14 +938,14 @@ class ReminderStore:
             return self.hub.enqueue_in_session(
                 session,
                 owner=reminder.owner_id,
-                target=reminder.target,
+                target=enqueue_target,
                 kind="reminder",
-                text=reminder.text,
+                text=delivery_text,
                 ref=reminder.ref,
                 due_at=occurrence,
                 window_at=slot,
                 urgency="normal",
-                mode="wake",
+                mode=enqueue_mode,
                 dedupe_key=dedupe_key,
                 reminder_id=reminder.id,
                 created_actor=reminder.created_actor,
@@ -842,6 +1076,7 @@ class ReminderStore:
         matched: bool,
         now: float,
         window_minutes: int = 30,
+        delivery_target: str | None = None,
     ) -> Delivery | None:
         """Advance an interval-polled condition by CAS and enqueue one delivery when matched."""
         if reminder.next_due_at is None or reminder.condition_kind is None:
@@ -859,9 +1094,14 @@ class ReminderStore:
                 previous_due_at=occurrence,
             )
             new_active = new_next is not None
-        slot = window_slot(now, window_minutes)
+        enqueue_target, enqueue_mode = _delivery_route_for_reminder(
+            reminder, delivery_target=delivery_target
+        )
+        validate_target(enqueue_target)
+        slot = now if enqueue_mode == "digest" else window_slot(now, window_minutes)
         dedupe_key = f"condition:{reminder.id}:{int(occurrence)}"
         ref_value = _condition_delivery_ref(reminder)
+        delivery_text = format_reminder_delivery_text(reminder, delivery_target=enqueue_target)
 
         def write(session: Session) -> Delivery | None:
             result = cast(
@@ -882,14 +1122,14 @@ class ReminderStore:
             return self.hub.enqueue_in_session(
                 session,
                 owner=reminder.owner_id,
-                target=reminder.target,
+                target=enqueue_target,
                 kind="condition",
-                text=reminder.text,
+                text=delivery_text,
                 ref=ref_value,
                 due_at=now,
                 window_at=slot,
                 urgency="normal",
-                mode="wake",
+                mode=enqueue_mode,
                 dedupe_key=dedupe_key,
                 reminder_id=reminder.id,
                 created_actor=reminder.created_actor,
@@ -905,11 +1145,17 @@ class ReminderStore:
         dedupe_key: str,
         now: float,
         window_minutes: int = 30,
+        delivery_target: str | None = None,
     ) -> Delivery | None:
         """Fire an event-driven condition atomically, deactivating unless ``repeat`` is True."""
         repeat = bool(reminder.when.get("repeat"))
-        slot = window_slot(now, window_minutes)
+        enqueue_target, enqueue_mode = _delivery_route_for_reminder(
+            reminder, delivery_target=delivery_target
+        )
+        validate_target(enqueue_target)
+        slot = now if enqueue_mode == "digest" else window_slot(now, window_minutes)
         ref_value = _condition_delivery_ref(reminder)
+        delivery_text = format_reminder_delivery_text(reminder, delivery_target=enqueue_target)
 
         def write(session: Session) -> Delivery | None:
             if not repeat:
@@ -949,14 +1195,14 @@ class ReminderStore:
             return self.hub.enqueue_in_session(
                 session,
                 owner=reminder.owner_id,
-                target=reminder.target,
+                target=enqueue_target,
                 kind="condition",
-                text=reminder.text,
+                text=delivery_text,
                 ref=ref_value,
                 due_at=now,
                 window_at=slot,
                 urgency="normal",
-                mode="wake",
+                mode=enqueue_mode,
                 dedupe_key=dedupe_key,
                 reminder_id=reminder.id,
                 created_actor=reminder.created_actor,
@@ -1081,6 +1327,485 @@ class ReminderStore:
 
         return run_write_transaction(self._writes, "attention_reminder_deactivate_dead", write)
 
+    def schedule_receipt_timeout_in_session(
+        self,
+        session: Session,
+        deliveries: Sequence[Delivery],
+        *,
+        now: float,
+    ) -> builtins.list[Delivery]:
+        """Schedule one-shot receipt confirmation deadlines for just-delivered reminders."""
+        eligible = [d for d in deliveries if d.kind in {"reminder", "condition"} and d.reminder_id]
+        if not eligible:
+            return []
+        rem_ids = sorted({d.reminder_id for d in eligible if d.reminder_id})
+        workspace_id = eligible[0].workspace_id
+        rem_rows = {
+            row.id: _to_reminder(row)
+            for row in session.scalars(
+                select(SqlAttentionReminder).where(
+                    SqlAttentionReminder.workspace_id == workspace_id,
+                    SqlAttentionReminder.id.in_(rem_ids),
+                )
+            )
+        }
+        scheduled: builtins.list[Delivery] = []
+        for deliv in eligible:
+            assert deliv.reminder_id is not None
+            rem = rem_rows.get(deliv.reminder_id)
+            if rem is None or rem.confirm_after_minutes is None:
+                continue
+            deadline = now + rem.confirm_after_minutes * 60
+            timeout_text = (
+                f"Unconfirmed reminder after {rem.confirm_after_minutes}m "
+                f"({deliv.target}): {deliv.text}"
+            )
+            if len(timeout_text) > MAX_DELIVERY_TEXT_LEN:
+                timeout_text = timeout_text[: MAX_DELIVERY_TEXT_LEN - 1] + "…"
+            scheduled.append(
+                self.hub.enqueue_in_session(
+                    session,
+                    owner=deliv.owner_id,
+                    target="user",
+                    kind="receipt_timeout",
+                    text=timeout_text,
+                    ref=deliv.ref,
+                    due_at=deadline,
+                    window_at=deadline,
+                    urgency="normal",
+                    mode="wake",
+                    dedupe_key=f"receipt_timeout:{deliv.id}",
+                    reminder_id=deliv.reminder_id,
+                    created_actor=deliv.created_actor,
+                    now=now,
+                )
+            )
+        return scheduled
+
+    def schedule_receipt_timeout(
+        self,
+        deliveries: Sequence[Delivery],
+        *,
+        now: float,
+    ) -> builtins.list[Delivery]:
+        """Schedule one-shot confirmation deadlines for delivered reminders in one transaction."""
+        eligible = [d for d in deliveries if d.kind in {"reminder", "condition"} and d.reminder_id]
+        if not eligible:
+            return []
+
+        def write(session: Session) -> builtins.list[Delivery]:
+            return self.schedule_receipt_timeout_in_session(session, eligible, now=now)
+
+        return run_write_transaction(self._writes, "attention_receipt_timeout_schedule", write)
+
+    def record_receipt_missed(
+        self,
+        deliveries: Sequence[Delivery],
+        *,
+        now: float,
+    ) -> int:
+        """Record durable unconfirmed-reminder events when receipt deadlines fire."""
+        timeouts = [d for d in deliveries if d.kind == "receipt_timeout"]
+        if not timeouts:
+            return 0
+
+        def write(session: Session) -> int:
+            added = 0
+            for deliv in timeouts:
+                source_delivery_id = (
+                    deliv.dedupe_key.removeprefix("receipt_timeout:")
+                    if deliv.dedupe_key and deliv.dedupe_key.startswith("receipt_timeout:")
+                    else deliv.id
+                )
+                ref_key = (
+                    deliv.ref
+                    or (f"reminder:{deliv.reminder_id}" if deliv.reminder_id else None)
+                    or f"delivery:{source_delivery_id}"
+                )
+                event_id = f"rcpt_miss:{source_delivery_id}"[:128]
+                existing = session.get(
+                    SqlTaskBoardAttentionEvent,
+                    (deliv.workspace_id, deliv.owner_id, ref_key, event_id),
+                )
+                if existing is not None:
+                    continue
+                session.add(
+                    SqlTaskBoardAttentionEvent(
+                        workspace_id=deliv.workspace_id,
+                        owner_id=deliv.owner_id,
+                        ref=ref_key,
+                        event_id=event_id,
+                        time=now,
+                        actor="system",
+                        kind=RECEIPT_MISSED_EVENT_KIND,
+                        payload={
+                            "reminder_id": deliv.reminder_id,
+                            "delivery_id": source_delivery_id,
+                            "target": deliv.target,
+                            "deadline_at": deliv.due_at,
+                            "text": deliv.text,
+                        },
+                    )
+                )
+                added += 1
+            session.flush()
+            return added
+
+        return run_write_transaction(self._writes, "attention_receipt_missed_record", write)
+
+    def record_receipt(
+        self,
+        owner: str,
+        actor: str,
+        *,
+        status: str,
+        delivery_id: str | None = None,
+        reminder_id: str | None = None,
+        note: str | None = None,
+        snooze_minutes: int | None = None,
+        snooze_until: float | str | None = None,
+        conversation_store: Any | None = None,
+        permission_store: Any | None = None,
+        window_minutes: int = 30,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Record a reminder receipt (seen/done/snoozed), cancel timeout, and notify sender."""
+        if not isinstance(status, str) or status not in RECEIPT_STATUSES:
+            raise ReportError("bad_value", "status", "status must be seen, done, or snoozed")
+        if not delivery_id and not reminder_id:
+            raise ReportError("bad_value", "delivery_id", "Provide delivery_id or reminder_id")
+        clean_note: str | None = None
+        if note is not None:
+            if not isinstance(note, str) or len(note) > MAX_RECEIPT_NOTE_LEN:
+                raise ReportError(
+                    "bad_value", "note", f"note must be at most {MAX_RECEIPT_NOTE_LEN} characters"
+                )
+            clean_note = note.strip() or None
+
+        ts = time.time() if now is None else float(now)
+        snooze_at: float | None = None
+        if status == "snoozed":
+            if snooze_until is not None:
+                snooze_at = _parse_epoch_or_iso(snooze_until, "snooze_until")
+                if snooze_at <= ts:
+                    raise ReportError(
+                        "bad_value", "snooze_until", "snooze_until must be in the future"
+                    )
+            else:
+                mins = DEFAULT_SNOOZE_MINUTES if snooze_minutes is None else snooze_minutes
+                if type(mins) is not int or not MIN_SNOOZE_MINUTES <= mins <= MAX_SNOOZE_MINUTES:
+                    raise ReportError(
+                        "bad_value",
+                        "snooze_minutes",
+                        (
+                            f"snooze_minutes must be between "
+                            f"{MIN_SNOOZE_MINUTES} and {MAX_SNOOZE_MINUTES}"
+                        ),
+                    )
+                snooze_at = ts + mins * 60
+        elif snooze_minutes is not None or snooze_until is not None:
+            raise ReportError(
+                "bad_value", "snooze_minutes", "snooze options apply only when status is snoozed"
+            )
+
+        workspace_id = current_workspace_id()
+
+        def write(session: Session) -> dict[str, Any]:
+            deliv_row: SqlAttentionDelivery | None = None
+            if delivery_id:
+                deliv_row = session.scalar(
+                    select(SqlAttentionDelivery).where(
+                        SqlAttentionDelivery.workspace_id == workspace_id,
+                        SqlAttentionDelivery.owner_id == owner,
+                        SqlAttentionDelivery.id == delivery_id,
+                    )
+                )
+                if deliv_row is None:
+                    raise ReportError("not_found", "delivery_id", "Delivery not found", status=404)
+
+            eff_rem_id = reminder_id or (deliv_row.reminder_id if deliv_row is not None else None)
+            rem_row: SqlAttentionReminder | None = None
+            if eff_rem_id:
+                rem_row = session.scalar(
+                    select(SqlAttentionReminder).where(
+                        SqlAttentionReminder.workspace_id == workspace_id,
+                        SqlAttentionReminder.owner_id == owner,
+                        SqlAttentionReminder.id == eff_rem_id,
+                    )
+                )
+                if rem_row is None and reminder_id is not None:
+                    raise ReportError("not_found", "reminder_id", "Reminder not found", status=404)
+
+            if (
+                deliv_row is not None
+                and reminder_id is not None
+                and deliv_row.reminder_id is not None
+                and deliv_row.reminder_id != reminder_id
+            ):
+                raise ReportError(
+                    "bad_value", "delivery_id", "Delivery does not belong to reminder_id"
+                )
+
+            rem = _to_reminder(rem_row) if rem_row is not None else None
+            eff_deliv_id = deliv_row.id if deliv_row is not None else None
+            task_ref = (deliv_row.ref if deliv_row is not None else None) or (
+                rem.ref if rem is not None else None
+            )
+            ref_key = (
+                task_ref
+                or (f"reminder:{eff_rem_id}" if eff_rem_id else None)
+                or f"delivery:{eff_deliv_id}"
+            )
+            sender = (deliv_row.created_actor if deliv_row is not None else None) or (
+                rem.created_actor if rem is not None else "system"
+            )
+            eff_target = (deliv_row.target if deliv_row is not None else None) or (
+                rem.target if rem is not None else "user"
+            )
+            base_text = (deliv_row.text if deliv_row is not None else None) or (
+                format_reminder_delivery_text(rem) if rem is not None else "Reminder"
+            )
+
+            event_id = f"rcpt:{uuid.uuid4().hex}"
+            session.add(
+                SqlTaskBoardAttentionEvent(
+                    workspace_id=workspace_id,
+                    owner_id=owner,
+                    ref=ref_key,
+                    event_id=event_id,
+                    time=ts,
+                    actor=actor,
+                    kind=RECEIPT_EVENT_KIND,
+                    payload={
+                        "reminder_id": eff_rem_id,
+                        "delivery_id": eff_deliv_id,
+                        "status": status,
+                        "note": clean_note,
+                        "sender": sender,
+                        "target": eff_target,
+                        "snooze_until": snooze_at,
+                    },
+                )
+            )
+
+            # Cancel any pending confirmation-deadline row for this delivery (indexed lookup).
+            if eff_deliv_id is not None:
+                session.execute(
+                    update(SqlAttentionDelivery)
+                    .where(
+                        SqlAttentionDelivery.workspace_id == workspace_id,
+                        SqlAttentionDelivery.owner_id == owner,
+                        SqlAttentionDelivery.dedupe_key == f"receipt_timeout:{eff_deliv_id}",
+                        SqlAttentionDelivery.state.in_(("pending", "leased")),
+                    )
+                    .values(
+                        state="cancelled",
+                        lease_owner=None,
+                        lease_token=None,
+                        lease_until=None,
+                        updated_at=ts,
+                    )
+                )
+            elif eff_rem_id is not None:
+                # Indexed via ix_attention_deliveries_ride_along (workspace, target, mode, state).
+                session.execute(
+                    update(SqlAttentionDelivery)
+                    .where(
+                        SqlAttentionDelivery.workspace_id == workspace_id,
+                        SqlAttentionDelivery.target == "user",
+                        SqlAttentionDelivery.mode == "wake",
+                        SqlAttentionDelivery.state.in_(("pending", "leased")),
+                        SqlAttentionDelivery.owner_id == owner,
+                        SqlAttentionDelivery.kind == "receipt_timeout",
+                        SqlAttentionDelivery.reminder_id == eff_rem_id,
+                    )
+                    .values(
+                        state="cancelled",
+                        lease_owner=None,
+                        lease_token=None,
+                        lease_until=None,
+                        updated_at=ts,
+                    )
+                )
+
+            snooze_delivery_id: str | None = None
+            if status == "snoozed" and snooze_at is not None:
+                snooze_target = (
+                    deliv_row.target
+                    if deliv_row is not None
+                    else (
+                        "user"
+                        if rem is None
+                        or rem.channel == "inbox"
+                        or rem.target.startswith("coordinator:")
+                        else rem.target
+                    )
+                )
+                is_digest = rem is not None and rem.channel == "daily_digest"
+                snooze_mode = "digest" if is_digest else "wake"
+                snooze_slot = (
+                    snooze_at
+                    if snooze_mode == "digest"
+                    else window_slot(snooze_at, window_minutes)
+                )
+                snooze_deliv = self.hub.enqueue_in_session(
+                    session,
+                    owner=owner,
+                    target=snooze_target,
+                    kind="reminder",
+                    text=base_text,
+                    ref=task_ref,
+                    due_at=snooze_at,
+                    window_at=snooze_slot,
+                    urgency="normal",
+                    mode=snooze_mode,
+                    dedupe_key=bounded_dedupe_key(
+                        "snooze", eff_deliv_id or eff_rem_id or event_id, str(int(snooze_at))
+                    ),
+                    reminder_id=eff_rem_id,
+                    created_actor=sender,
+                    now=ts,
+                )
+                snooze_delivery_id = snooze_deliv.id
+
+            sender_notified = False
+            if sender != actor and sender != "system":
+                notify_target: str | None = None
+                if sender.startswith("session:"):
+                    sender_sid = sender.removeprefix("session:")
+                    if conversation_store is not None:
+                        from omnigent.server.attention.star import follow_successor
+
+                        live_sid = follow_successor(
+                            conversation_store,
+                            sender_sid,
+                            owner=owner,
+                            permission_store=permission_store,
+                        )
+                        notify_target = f"session:{live_sid}" if live_sid is not None else "user"
+                    else:
+                        notify_target = sender
+                elif sender.startswith(("user:", "key:")):
+                    notify_target = "user"
+                if notify_target is not None:
+                    summary = f"Receipt ({status}) from {actor}: {base_text}"
+                    if clean_note:
+                        summary = f"{summary} — {clean_note}"
+                    if len(summary) > MAX_DELIVERY_TEXT_LEN:
+                        summary = summary[: MAX_DELIVERY_TEXT_LEN - 1] + "…"
+                    self.hub.enqueue_in_session(
+                        session,
+                        owner=owner,
+                        target=notify_target,
+                        kind="receipt",
+                        text=summary,
+                        ref=task_ref,
+                        due_at=ts,
+                        window_at=window_slot(ts, window_minutes),
+                        urgency="normal",
+                        mode="wake",
+                        dedupe_key=f"receipt:{event_id}",
+                        reminder_id=eff_rem_id,
+                        created_actor=actor,
+                        now=ts,
+                    )
+                    sender_notified = True
+
+            session.flush()
+            return {
+                "event_id": event_id,
+                "reminder_id": eff_rem_id,
+                "delivery_id": eff_deliv_id,
+                "ref": task_ref,
+                "status": status,
+                "actor": actor,
+                "sender": sender,
+                "time": ts,
+                "note": clean_note,
+                "snooze_until": snooze_at,
+                "sender_notified": sender_notified,
+                "snooze_delivery_id": snooze_delivery_id,
+            }
+
+        return run_write_transaction(self._writes, "attention_reminder_receipt", write)
+
+    def list_receipts_for_refs(
+        self, owner: str, refs: Sequence[str]
+    ) -> dict[str, builtins.list[tuple[str, str, float, str, dict[str, Any]]]]:
+        """Batch-load reminder receipt and missed-confirmation events for ``refs``."""
+        return self.hub.list_durable_events_for_refs_kinds(
+            owner,
+            refs,
+            kinds=(RECEIPT_EVENT_KIND, RECEIPT_MISSED_EVENT_KIND),
+        )
+
+
+def _summarize_receipt_events(
+    receipt_events: Mapping[str, Sequence[tuple[str, str, float, str, dict[str, Any]]]] | None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """Summarize latest receipts by reminder_id, by delivery_id, and active unconfirmed rows."""
+    by_reminder: dict[str, dict[str, Any]] = {}
+    by_delivery: dict[str, dict[str, Any]] = {}
+    missed_by_delivery: dict[str, dict[str, Any]] = {}
+    if not receipt_events:
+        return by_reminder, by_delivery, []
+    for ref_key, rows in receipt_events.items():
+        for event_id, kind, ev_time, actor, payload in rows:
+            rem_id = payload.get("reminder_id")
+            deliv_id = payload.get("delivery_id")
+            if kind == RECEIPT_EVENT_KIND:
+                entry = {
+                    "event_id": event_id,
+                    "reminder_id": rem_id,
+                    "delivery_id": deliv_id,
+                    "ref": None if ref_key.startswith(("reminder:", "delivery:")) else ref_key,
+                    "status": payload.get("status"),
+                    "actor": actor,
+                    "time": ev_time,
+                    "note": payload.get("note"),
+                    "snooze_until": payload.get("snooze_until"),
+                }
+                if isinstance(deliv_id, str) and deliv_id:
+                    prev_d = by_delivery.get(deliv_id)
+                    if prev_d is None or ev_time >= prev_d["time"]:
+                        by_delivery[deliv_id] = entry
+                if isinstance(rem_id, str) and rem_id:
+                    prev_r = by_reminder.get(rem_id)
+                    if prev_r is None or ev_time >= prev_r["time"]:
+                        by_reminder[rem_id] = entry
+            elif kind == RECEIPT_MISSED_EVENT_KIND:
+                if isinstance(deliv_id, str) and deliv_id:
+                    missed_by_delivery[deliv_id] = {
+                        "event_id": event_id,
+                        "reminder_id": rem_id,
+                        "delivery_id": deliv_id,
+                        "ref": None if ref_key.startswith(("reminder:", "delivery:")) else ref_key,
+                        "status": "unconfirmed",
+                        "time": ev_time,
+                        "deadline_at": payload.get("deadline_at"),
+                        "target": payload.get("target"),
+                        "text": payload.get("text"),
+                    }
+    unconfirmed: list[dict[str, Any]] = []
+    for deliv_id, missed in missed_by_delivery.items():
+        latest_d = by_delivery.get(deliv_id)
+        rem_id = missed.get("reminder_id")
+        latest_r = by_reminder.get(rem_id) if isinstance(rem_id, str) else None
+        cleared = (latest_d is not None and latest_d["time"] >= missed["time"]) or (
+            latest_r is not None
+            and latest_r.get("delivery_id") in {None, deliv_id}
+            and latest_r["time"] >= missed["time"]
+        )
+        if not cleared:
+            unconfirmed.append(missed)
+            by_delivery.setdefault(deliv_id, missed)
+            if isinstance(rem_id, str) and rem_id:
+                prev_r = by_reminder.get(rem_id)
+                if prev_r is None or missed["time"] > prev_r["time"]:
+                    by_reminder[rem_id] = missed
+    unconfirmed.sort(key=lambda row: (-float(row["time"]), str(row["delivery_id"])))
+    return by_reminder, by_delivery, unconfirmed
+
 
 def build_unified_schedule(
     *,
@@ -1089,11 +1814,19 @@ def build_unified_schedule(
     scheduled_tasks: Sequence[ScheduledTask] = (),
     conversation: Conversation | None = None,
     target: str | None = None,
+    receipt_events: Mapping[str, Sequence[tuple[str, str, float, str, dict[str, Any]]]]
+    | None = None,
 ) -> dict[str, Any]:
     """Build the unified schedule across reminders, deliveries, scheduled tasks, and check-ins."""
+    receipt_by_rem, receipt_by_deliv, unconfirmed = _summarize_receipt_events(receipt_events)
+    rem_by_id = {r.id: r for r in reminders}
     items: list[dict[str, Any]] = []
 
+    reminder_dicts: list[dict[str, Any]] = []
     for rem in reminders:
+        last_receipt = receipt_by_rem.get(rem.id)
+        rem_dict = {**rem.to_dict(), "last_receipt": last_receipt}
+        reminder_dicts.append(rem_dict)
         items.append(
             {
                 "id": rem.id,
@@ -1102,6 +1835,10 @@ def build_unified_schedule(
                 "target": rem.target,
                 "ref": rem.ref,
                 "text": rem.text,
+                "action": rem.action,
+                "channel": rem.channel,
+                "confirm_after_minutes": rem.confirm_after_minutes,
+                "last_receipt": last_receipt,
                 "next_fire_at": rem.next_due_at,
                 "state": "active" if rem.active else "inactive",
                 "can_merge": False,
@@ -1109,7 +1846,12 @@ def build_unified_schedule(
             }
         )
 
+    delivery_dicts: list[dict[str, Any]] = []
     for deliv in deliveries:
+        receipt = receipt_by_deliv.get(deliv.id)
+        parent_rem = rem_by_id.get(deliv.reminder_id) if deliv.reminder_id else None
+        deliv_dict = {**deliv.to_dict(), "receipt": receipt}
+        delivery_dicts.append(deliv_dict)
         items.append(
             {
                 "id": deliv.id,
@@ -1118,6 +1860,10 @@ def build_unified_schedule(
                 "target": deliv.target,
                 "ref": deliv.ref,
                 "text": deliv.text,
+                "reminder_id": deliv.reminder_id,
+                "action": parent_rem.action if parent_rem is not None else None,
+                "channel": parent_rem.channel if parent_rem is not None else None,
+                "receipt": receipt,
                 "next_fire_at": deliv.window_at if deliv.urgency != "decision" else deliv.due_at,
                 "due_at": deliv.due_at,
                 "window_at": deliv.window_at,
@@ -1182,9 +1928,10 @@ def build_unified_schedule(
     )
     return {
         "target": target,
-        "reminders": [r.to_dict() for r in reminders],
-        "deliveries": [d.to_dict() for d in deliveries],
+        "reminders": reminder_dicts,
+        "deliveries": delivery_dicts,
         "items": items,
+        "unconfirmed_deliveries": unconfirmed,
         "excluded_sources": ["flows"],
         "notes": "Flows live in runner memory and are not listed.",
     }
