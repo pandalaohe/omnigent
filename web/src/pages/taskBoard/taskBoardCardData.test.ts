@@ -4,9 +4,11 @@ import {
   CARD_RELATIONS_PER_SIDE,
   cardBadge,
   cardChecklist,
+  cardChecklistSuggestions,
   cardRelations,
   cardSessionGroups,
   cardSteps,
+  hasCloseChecklistSnapshot,
   overlayGroups,
   relationLookupRefs,
 } from "./taskBoardCardData";
@@ -279,6 +281,103 @@ describe("card badge, steps, checklist and sessions", () => {
       done: 0,
       total: 0,
     });
+  });
+
+  it("reads the latest close-time checklist snapshot from history on closed native tasks", () => {
+    const closedNative = task("n-1", {
+      "omnigent.ai:source": "native",
+      progress: "completed",
+      "omnigent.ai:history": [
+        {
+          id: "h1",
+          time: "2026-12-08T01:00:00Z",
+          kind: "closed",
+          checklist: [{ id: "old", text: "First pass", done: false, state: "open" }],
+        },
+        { id: "h2", time: "2026-12-08T02:00:00Z", kind: "reopened" },
+        {
+          id: "h3",
+          time: "2026-12-08T03:00:00Z",
+          kind: "closed",
+          checklist: [
+            {
+              id: "c1",
+              text: "Unit tests pass",
+              done: true,
+              state: "done",
+              evidence: "5 passed",
+            },
+            { id: "c2", text: "Docs updated", done: false, state: "open", evidence: null },
+          ],
+        },
+      ],
+    });
+    expect(hasCloseChecklistSnapshot(closedNative)).toBe(true);
+    expect(cardChecklist(closedNative)).toEqual({
+      atClose: true,
+      items: [
+        { state: "done", text: "Unit tests pass", evidence: "5 passed" },
+        { state: "open", text: "Docs updated" },
+      ],
+      done: 1,
+      total: 2,
+    });
+
+    const emptySnapshot = task("n-empty", {
+      "omnigent.ai:source": "native",
+      progress: "completed",
+      "omnigent.ai:history": [
+        { id: "h1", time: "2026-12-08T03:00:00Z", kind: "closed", checklist: [] },
+      ],
+    });
+    expect(hasCloseChecklistSnapshot(emptySnapshot)).toBe(true);
+    expect(cardChecklist(emptySnapshot).total).toBe(0);
+
+    const legacyClosed = task("n-legacy", {
+      "omnigent.ai:source": "native",
+      progress: "completed",
+      "omnigent.ai:history": [{ id: "h1", time: "2026-12-08T03:00:00Z", kind: "closed" }],
+    });
+    expect(hasCloseChecklistSnapshot(legacyClosed)).toBe(false);
+
+    const reopened = task("n-open", {
+      "omnigent.ai:source": "native",
+      progress: "in-process",
+      "omnigent.ai:history": closedNative["omnigent.ai:history"],
+    });
+    expect(cardChecklist(reopened)).toEqual({ atClose: false, items: [], done: 0, total: 0 });
+  });
+
+  it("extracts one-click checklist suggestions from source items and description outside fences", () => {
+    const longItem = "A".repeat(340);
+    const sourceTask = task("r-1", {
+      "omnigent.ai:checklist": [
+        { state: "open", text: "Run DB lanes" },
+        { state: "done", text: "Update schema" },
+        { state: "dropped", text: "Obsolete step" },
+      ],
+      description: [
+        "## Acceptance",
+        "- [ ] Run DB lanes",
+        "- [ ] Check API response",
+        "```md",
+        "- [ ] Ignore fenced example",
+        "```",
+        `* [x] ${longItem}`,
+      ].join("\n"),
+    });
+    const suggestions = cardChecklistSuggestions(sourceTask, [{ text: "Run DB lanes" }]);
+    expect(suggestions).toEqual([
+      { text: "Run DB lanes", state: "open", origin: "source", mounted: true },
+      { text: "Update schema", state: "done", origin: "source", mounted: false },
+      { text: "Check API response", state: "open", origin: "description", mounted: false },
+      {
+        text: `${"A".repeat(299)}…`,
+        state: "done",
+        origin: "description",
+        mounted: false,
+      },
+    ]);
   });
 
   it("lists every current session and the five latest past ones", () => {

@@ -34,6 +34,7 @@ import {
   cardRelations,
   cardSessionGroups,
   cardSteps,
+  hasCloseChecklistSnapshot,
   markLookupSummary,
   overlayGroups,
   relationLookupRefs,
@@ -528,9 +529,17 @@ export function TaskRelationsBlock({
   );
 }
 
-/** The checklist a source sends; a closed card shows it as it stood at close. */
-export function TaskChecklistBlock({ task }: { task: BoardTask }) {
+/** Reported checklist, or the close-time checklist snapshot on a closed card. */
+export function TaskChecklistBlock({
+  task,
+  loading = false,
+}: {
+  task: BoardTask;
+  loading?: boolean;
+}) {
   const list = cardChecklist(task);
+  const isNative = task["omnigent.ai:source"] === "native";
+  const pct = list.total ? Math.round((100 * list.done) / list.total) : 0;
   return (
     <TaskCardBlock
       title={t(list.atClose ? "card.checklistAtClose" : "card.checklist")}
@@ -538,19 +547,46 @@ export function TaskChecklistBlock({ task }: { task: BoardTask }) {
       className="tb-card-checklist"
     >
       {list.total ? (
-        <ul>
-          {list.items.map((item) => (
-            <li key={`${item.state}:${item.text}`} className={`check-${item.state}`}>
-              <input
-                type="checkbox"
-                disabled
-                checked={item.state !== "open"}
-                aria-label={t(`card.check.${item.state}`)}
-              />
-              <span>{item.text}</span>
-            </li>
-          ))}
-        </ul>
+        <>
+          <div className="tb-card-checklist-bar" aria-hidden="true">
+            <i style={{ width: `${pct}%` }} />
+          </div>
+          <ul>
+            {(() => {
+              const seen = new Map<string, number>();
+              return list.items.map((item) => {
+                const base = `${item.state}:${item.text}`;
+                const occurrence = seen.get(base) ?? 0;
+                seen.set(base, occurrence + 1);
+                return (
+                  <li
+                    key={occurrence ? `${base}#${occurrence}` : base}
+                    className={`check-${item.state}`}
+                  >
+                    <input
+                      type="checkbox"
+                      disabled
+                      checked={item.state !== "open"}
+                      aria-label={t(`card.check.${item.state}`)}
+                    />
+                    <span className="tb-card-check-body">
+                      <span>{item.text}</span>
+                      {item.evidence && <small className="tb-card-check-ev">{item.evidence}</small>}
+                    </span>
+                  </li>
+                );
+              });
+            })()}
+          </ul>
+        </>
+      ) : list.atClose && isNative ? (
+        <p className="tb-card-muted">
+          {loading
+            ? t("card.checklistLoading")
+            : hasCloseChecklistSnapshot(task)
+              ? t("card.checklistEmptyAtClose")
+              : t("card.checklistNotRecordedAtClose")}
+        </p>
       ) : (
         <p className="tb-card-muted">
           {task.percentComplete !== undefined && !list.atClose

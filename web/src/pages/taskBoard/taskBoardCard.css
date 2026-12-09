@@ -222,6 +222,19 @@ button.tb-card-rel:focus-visible,
   opacity: 0.45;
 }
 
+.tb-card-checklist-bar {
+  height: 5px;
+  margin-bottom: 8px;
+  border-radius: 999px;
+  background: var(--muted);
+  overflow: hidden;
+}
+.tb-card-checklist-bar > i {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--color-emerald-600, #059669);
+}
 .tb-card-checklist li {
   display: flex;
   align-items: flex-start;
@@ -232,7 +245,22 @@ button.tb-card-rel:focus-visible,
 .tb-card-checklist li input {
   margin-top: 3px;
 }
-.tb-card-checklist li.check-dropped span {
+.tb-card-check-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.tb-card-check-ev {
+  display: inline-block;
+  align-self: flex-start;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--secondary);
+  font-size: 11px;
+  color: var(--foreground);
+}
+.tb-card-checklist li.check-dropped .tb-card-check-body > span {
   text-decoration: line-through;
   color: var(--muted-foreground);
 }

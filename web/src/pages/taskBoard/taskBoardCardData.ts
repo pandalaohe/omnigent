@@ -304,26 +304,145 @@ export function cardSteps(text: string): { intro: string; items: string[] } {
 }
 
 export type ChecklistState = "open" | "done" | "dropped";
+export interface CardChecklistItem {
+  state: ChecklistState;
+  text: string;
+  evidence?: string;
+}
 export interface CardChecklist {
   atClose: boolean;
-  items: { state: ChecklistState; text: string }[];
+  items: CardChecklistItem[];
   done: number;
   total: number;
 }
-/** The checklist a source reports; on a closed task it is the list as it stood at close. */
-export function cardChecklist(task: BoardTask): CardChecklist {
-  const reported = task["omnigent.ai:checklist"];
-  const items = (Array.isArray(reported) ? reported : []).flatMap((item) =>
-    typeof item?.text === "string" && ["open", "done", "dropped"].includes(item.state)
-      ? [{ state: item.state as ChecklistState, text: item.text }]
-      : [],
+
+const CHECKLIST_TEXT_LIMIT = 300;
+const FENCE_RE = /^[ \t]{0,3}(`{3,}|~{3,})(.*)$/;
+const DESCRIPTION_CHECKBOX_RE = /^[ \t]*[-*][ \t]+\[([ xX])\][ \t]+(\S.*?)[ \t]*$/;
+
+function latestCloseChecklist(task: BoardTask): unknown[] | undefined {
+  const history = task["omnigent.ai:history"];
+  if (!Array.isArray(history)) return undefined;
+  for (let index = history.length - 1; index >= 0; index -= 1) {
+    const entry = history[index];
+    if (entry?.kind === "closed") {
+      return Array.isArray(entry.checklist) ? entry.checklist : undefined;
+    }
+  }
+  return undefined;
+}
+
+function parseChecklistEntries(raw: unknown): CardChecklistItem[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.flatMap((item): CardChecklistItem[] => {
+    if (!item || typeof item !== "object" || typeof item.text !== "string") return [];
+    const candidateState =
+      typeof item.state === "string" && ["open", "done", "dropped"].includes(item.state)
+        ? (item.state as ChecklistState)
+        : typeof item.done === "boolean"
+          ? item.done
+            ? "done"
+            : "open"
+          : null;
+    if (!candidateState) return [];
+    const evidence =
+      typeof item.evidence === "string" && item.evidence.trim() ? item.evidence : undefined;
+    return [
+      evidence
+        ? { state: candidateState, text: item.text, evidence }
+        : { state: candidateState, text: item.text },
+    ];
+  });
+}
+
+/** True when a closed task's latest close history entry carries a recorded checklist snapshot. */
+export function hasCloseChecklistSnapshot(task: BoardTask): boolean {
+  return (
+    !["needs-action", "in-process"].includes(taskProgress(task)) &&
+    latestCloseChecklist(task) !== undefined
   );
+}
+
+/** Reported checklist, or for a closed task without one, the close-time snapshot from history. */
+export function cardChecklist(task: BoardTask): CardChecklist {
+  const atClose = !["needs-action", "in-process"].includes(taskProgress(task));
+  const reported = parseChecklistEntries(task["omnigent.ai:checklist"]);
+  const items =
+    reported.length > 0 || !atClose ? reported : parseChecklistEntries(latestCloseChecklist(task));
   return {
-    atClose: !["needs-action", "in-process"].includes(taskProgress(task)),
+    atClose,
     items,
     done: items.filter((item) => item.state !== "open").length,
     total: items.length,
   };
+}
+
+export interface ChecklistSuggestion {
+  text: string;
+  state: "open" | "done";
+  origin: "source" | "description";
+  mounted: boolean;
+}
+
+function normalizeChecklistText(value: string): string {
+  return value.trim().replace(/\s+/g, " ");
+}
+
+function clipChecklistText(value: string): string {
+  const trimmed = value.trim();
+  if (trimmed.length <= CHECKLIST_TEXT_LIMIT) return trimmed;
+  return `${trimmed.slice(0, CHECKLIST_TEXT_LIMIT - 1).trimEnd()}…`;
+}
+
+/** One-click mountable checklist items from a reported feed and markdown checkboxes in description. */
+export function cardChecklistSuggestions(
+  task: BoardTask,
+  existing: { text: string }[] = [],
+): ChecklistSuggestion[] {
+  const existingKeys = new Set(existing.map((line) => normalizeChecklistText(line.text)));
+  const seen = new Set<string>();
+  const result: ChecklistSuggestion[] = [];
+  const push = (rawText: string, state: "open" | "done", origin: "source" | "description") => {
+    const text = clipChecklistText(rawText);
+    const key = normalizeChecklistText(text);
+    if (!key || seen.has(key)) return;
+    seen.add(key);
+    result.push({ text, state, origin, mounted: existingKeys.has(key) });
+  };
+
+  if (Array.isArray(task["omnigent.ai:checklist"])) {
+    for (const item of task["omnigent.ai:checklist"]) {
+      if (typeof item?.text !== "string") continue;
+      if (item.state === "open" || item.state === "done") {
+        push(item.text, item.state, "source");
+      }
+    }
+  }
+
+  if (typeof task.description === "string" && task.description) {
+    let fence = "";
+    for (const line of task.description.split(/\r?\n/)) {
+      const marker = FENCE_RE.exec(line);
+      if (marker && !fence) {
+        fence = marker[1];
+      } else if (
+        marker &&
+        fence &&
+        marker[1][0] === fence[0] &&
+        marker[1].length >= fence.length &&
+        !marker[2].trim()
+      ) {
+        fence = "";
+      } else if (!fence) {
+        const match = DESCRIPTION_CHECKBOX_RE.exec(line);
+        if (match) {
+          push(match[2], match[1] === " " ? "open" : "done", "description");
+        }
+      }
+    }
+  }
+
+  return result;
 }
 
 /** Linked sessions: every current one, the latest past ones, the rest folded as earlier. */
