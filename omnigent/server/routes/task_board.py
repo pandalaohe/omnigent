@@ -18,6 +18,7 @@ from starlette.responses import JSONResponse, Response
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._origin import require_trusted_origin
+from omnigent.server.task_board.files import read_docs_today
 from omnigent.server.task_board.follows import (
     delete_task_board_follow,
     dismiss_task_board_follow_notice,
@@ -382,9 +383,11 @@ def create_task_board_router(
         request: Request,
         project: str | None = Query(default=None, max_length=72),
         now_limit: int = Query(default=50, ge=1, le=200),
+        since: str | None = None,
     ) -> JSONResponse:
         project_owner = require_user(request, auth_provider)
         owner = project_owner or RESERVED_USER_LOCAL
+        since_text = _query_time(since, "since")
         from omnigent.server import session_live_state
 
         liveness_store = getattr(request.app.state, "session_liveness_store", None)
@@ -414,6 +417,11 @@ def create_task_board_router(
             return payload
 
         payload = await asyncio.to_thread(read)
+        if since_text is not None:
+            # Files changed since the caller's local midnight, for the Overview block.
+            payload["docs_today"] = await asyncio.to_thread(
+                read_docs_today, store, owner, utc_timestamp(since_text)
+            )
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
     @router.get("/tree")

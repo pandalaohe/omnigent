@@ -44,6 +44,11 @@ from omnigent.db.utils import (
     run_write_transaction,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.task_board.files import (
+    remove_source_files,
+    sync_item_files,
+    sync_source_files,
+)
 from omnigent.server.task_board.follows import reconcile_follows_after_write
 from omnigent.server.task_board.models import (
     MAX_WORKED_BY_SPANS,
@@ -1194,6 +1199,8 @@ class TaskBoardStore:
                 row.project_key = new_key
                 after = _counter_state(row, visible=visible)
                 _record_counter_delta(scope_deltas, hour_deltas, project_deltas, before, after)
+            if visible:
+                sync_item_files(session, owner, batch)
             last_uid = batch[-1].uid
         if visible:
             _apply_counter_deltas(session, owner, scope_deltas, hour_deltas, project_deltas)
@@ -1257,6 +1264,10 @@ class TaskBoardStore:
             project_deltas,
             leaving_source=None if add else source_id,
         )
+        if add:
+            sync_source_files(session, owner, source_id)
+        else:
+            remove_source_files(session, owner, source_id)
         return scope_deltas
 
     def _record_source_work_labels(self, session: Session, owner: str, source_id: str) -> None:
@@ -1359,6 +1370,7 @@ class TaskBoardStore:
                     _apply_counter_deltas(
                         session, owner, scope_deltas, hour_deltas, project_deltas
                     )
+                    sync_item_files(session, owner, rows)
                     reconcile_follows_after_write(
                         session,
                         owner,
@@ -1490,6 +1502,7 @@ class TaskBoardStore:
         group_labels: dict[tuple[str, str], str] = {}
         work_labels: set[tuple[str, str]] = set()
         item_label_updates: dict[str, tuple[set[tuple[str, str]], bool]] = {}
+        file_items: dict[str, SqlTaskBoardItem] = {}
         outcome = WriteOutcome()
         for task in report.tasks:
             uid = task["uid"]
@@ -1547,6 +1560,7 @@ class TaskBoardStore:
                     preserve_existing,
                 )
                 outcome.applied += 1
+                file_items[uid] = item
             elif incoming_version == stored_version and body == item.body:
                 outcome.unchanged += 1
             else:
@@ -1554,6 +1568,7 @@ class TaskBoardStore:
             if item.gone_at is not None:
                 item.gone_at, item.changed_at = None, timestamp
                 outcome.returned += 1
+                file_items[uid] = item
             item.planned_key = (
                 planned_timestamp(item.body)
                 if (item.progress in OPEN_PROGRESS and item.gone_at is None)
@@ -1626,6 +1641,7 @@ class TaskBoardStore:
                         gone_label = _group_label(item.body)
                         item.gone_at = item.changed_at = timestamp
                         item.planned_key = None
+                        file_items[item.uid] = item
                         after_state = _counter_state(item, visible=visible)
                         _record_counter_delta(
                             scope_deltas, hour_deltas, project_deltas, before_state, after_state
@@ -1654,6 +1670,8 @@ class TaskBoardStore:
                 outcome.complete = "applied"
         if visible:
             _apply_counter_deltas(session, owner, scope_deltas, hour_deltas, project_deltas)
+            if file_items:
+                sync_item_files(session, owner, file_items.values())
             reconcile_follows_after_write(
                 session,
                 owner,
@@ -2694,6 +2712,7 @@ class TaskBoardStore:
                 scope_deltas, hour_deltas, project_deltas, before_state, after_state
             )
             _apply_counter_deltas(session, owner, scope_deltas, hour_deltas, project_deltas)
+            sync_item_files(session, owner, [row])
             native_opened: set[tuple[str, str]] = set()
             native_closed: set[tuple[str, str]] = set()
             native_group_labels: dict[tuple[str, str], str] = {}

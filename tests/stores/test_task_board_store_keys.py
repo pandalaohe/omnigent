@@ -1320,8 +1320,9 @@ def test_cost_per_trigger_and_pg_explain(db_uri: str, store: TaskBoardStore) -> 
         assert large_counts == small_counts, (
             f"work grew with data: {small_counts} -> {large_counts}"
         )
-        # One close moves the scope, close-hour and project counter rows (read + write each).
-        assert large_counts["delta_write"] <= 17
+        # One close moves the scope, close-hour and project counter rows (read + write each);
+        # the documents index reads the item's stored file rows once.
+        assert large_counts["delta_write"] <= 18
         assert large_counts["read_counts"] == 1
         assert large_counts["read_scope_counts"] == 1
 

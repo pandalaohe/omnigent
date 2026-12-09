@@ -3420,6 +3420,86 @@ class SqlTaskBoardProjectCount(OmnigentBase):
     last_done_at: Mapped[float | None] = mapped_column(Double)
 
 
+class SqlTaskBoardFile(OmnigentBase):
+    """One file a task reports, derived from its item; present only while its source is visible."""
+
+    __tablename__ = "task_board_files"
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
+    )
+    owner_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    file_id: Mapped[str] = mapped_column(_task_board_key(32), primary_key=True)
+    source_id: Mapped[str] = mapped_column(_task_board_key(64), nullable=False)
+    uid: Mapped[str] = mapped_column(_task_board_key(255), nullable=False)
+    project_key: Mapped[str] = mapped_column(
+        _task_board_key(72), nullable=False, default="", server_default=""
+    )
+    group_id: Mapped[str] = mapped_column(
+        _task_board_key(64), nullable=False, default="", server_default=""
+    )
+    is_open: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    ord: Mapped[int] = mapped_column(Integer, nullable=False)
+    host: Mapped[str] = mapped_column(
+        _task_board_key(128), nullable=False, default="", server_default=""
+    )
+    path: Mapped[str] = mapped_column(String(2048), nullable=False)
+    name: Mapped[str] = mapped_column(String(255), nullable=False)
+    ext: Mapped[str] = mapped_column(String(16), nullable=False, default="", server_default="")
+    kind: Mapped[str] = mapped_column(String(8), nullable=False)
+    size: Mapped[int | None] = mapped_column(BigInteger)
+    modified: Mapped[float] = mapped_column(Double, nullable=False)
+    old: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    version: Mapped[str | None] = mapped_column(String(128))
+    __table_args__ = (
+        Index("ix_task_board_files_item", "workspace_id", "owner_id", "source_id", "uid"),
+        Index("ix_task_board_files_modified", "workspace_id", "owner_id", "modified", "file_id"),
+        Index(
+            "ix_task_board_files_project_modified",
+            "workspace_id",
+            "owner_id",
+            "project_key",
+            "modified",
+            "file_id",
+        ),
+        Index(
+            "ix_task_board_files_series_modified",
+            "workspace_id",
+            "owner_id",
+            "project_key",
+            "group_id",
+            "modified",
+            "file_id",
+        ),
+    )
+
+
+class SqlTaskBoardFileCount(OmnigentBase):
+    """Indexed file counts per owner, project key, and host."""
+
+    __tablename__ = "task_board_file_counts"
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
+    )
+    owner_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    project_key: Mapped[str] = mapped_column(_task_board_key(72), primary_key=True)
+    host: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    files_n: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+
+
+class SqlTaskBoardFileSeriesCount(OmnigentBase):
+    """Indexed file and task counts per owner, project key, and series group."""
+
+    __tablename__ = "task_board_file_series_counts"
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
+    )
+    owner_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    project_key: Mapped[str] = mapped_column(_task_board_key(72), primary_key=True)
+    group_id: Mapped[str] = mapped_column(_task_board_key(64), primary_key=True)
+    files_n: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    tasks_n: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+
+
 class SqlTaskBoardSessionTask(OmnigentBase):
     """Reverse index mapping a session to the task board items it worked on."""
 

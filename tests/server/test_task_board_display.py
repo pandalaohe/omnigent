@@ -60,6 +60,7 @@ def test_legacy_and_rich_display_preserve_input():
                     "archived": True,
                     "versionLabel": "v1",
                     "host": "workstation.example.test",
+                    "modified": STAMP,
                 },
             },
             {"id": "reference", "label": "Reference", "value": "ENG-42", "monospace": True},
