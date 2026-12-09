@@ -17195,12 +17195,11 @@ def test_a_draft_taller_than_the_pane_is_preserved_before_delivery(
     monkeypatch: pytest.MonkeyPatch,
     cursor: int,
     inject: Callable[[Path], None],
-    expected: str,
     geometry: dict[str, int],
     after_preflight: bool,
 ) -> None:
     """
-    Clear a tall draft even when it first appears after the preflight capture.
+    Preserve a tall draft even when it first appears after the preflight capture.
 
     Claude Code keeps the bottom of its screen in view, so the draft scrolls
     the box's opening rule and ``❯`` row off the top. Read as "no input box",
@@ -17258,8 +17257,10 @@ def test_a_message_overflowing_a_capped_input_box_is_delivered(
     A message taller than the capped input box is submitted once its end shows.
 
     The box hides the ``❯`` row under a "↑ N more" rule, so the draft must be
-    read from the visible rows for the paste to be seen, verified and, after a
-    swallowed Enter, resubmitted.
+    read from the visible rows for the paste to be seen and verified. A
+    leftover draft of that shape is the person's and stays untouched. A
+    clipped paste gets one Enter: a swallowed one leaves the paste in the box
+    for inspection rather than sending another Enter into an unframed box.
     """
     bridge_dir = _picker_bridge_dir(tmp_path)
     composer = _EditableComposer(
@@ -17275,10 +17276,20 @@ def test_a_message_overflowing_a_capped_input_box_is_delivered(
 
     monkeypatch.setattr(claude_native_bridge, "_verify_submit_accepted", record_verification)
 
-    inject_user_message(bridge_dir, content=content)
-
-    assert [text.strip() for text in composer.submitted] == [content]
-    assert verified == [True]
+    if draft:
+        with pytest.raises(claude_native_bridge.ClaudeInputBoxOccupied):
+            inject_user_message(bridge_dir, content=content)
+        assert composer.text == draft
+        assert composer.submitted == []
+    elif swallowed_enters:
+        with pytest.raises(claude_native_bridge.ClaudeDeliveryUnconfirmed):
+            inject_user_message(bridge_dir, content=content)
+        assert composer.text.strip() == content
+        assert composer.submitted == []
+    else:
+        inject_user_message(bridge_dir, content=content)
+        assert [text.strip() for text in composer.submitted] == [content]
+        assert verified == [True]
 
 
 @pytest.mark.parametrize("slash", [False, True], ids=["web-message", "slash-command"])

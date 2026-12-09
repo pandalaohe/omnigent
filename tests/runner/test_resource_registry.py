@@ -5078,7 +5078,7 @@ async def test_status_publication_logs_cached_report_once_per_edge(
 ) -> None:
     caplog.set_level(logging.INFO, logger="omnigent.runner.resource_registry")
     report = tmp_path / "osc.json" if source == "osc" else None
-    on_tick, statuses, registry, status_file = await _observe_native_with_real_poller(
+    on_tick, statuses, _counts, registry, status_file = await _observe_native_with_real_poller(
         tmp_path, monkeypatch, "conv_logs", program_status_path=report
     )
     status_file.write_text(

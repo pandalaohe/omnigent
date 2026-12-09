@@ -3713,8 +3713,12 @@ def augment_claude_args(
     startup_context = bridge_dir / CLAUDE_STARTUP_CONTEXT_FILE
     has_caller_prompt = _has_prompt_flag(claude_args)
     has_configured_prompt = _has_prompt_flag(configured_args)
-    # Large startup text exceeds the tmux command limit when passed inline.
-    if append_system_prompt and not (has_caller_prompt or has_configured_prompt):
+    # Large startup text exceeds the tmux command limit when passed inline. A
+    # resumed conversation can replay its recorded system prompt and ignore the
+    # file, so it gets SessionStart context instead (_merge_append_system_prompt).
+    if append_system_prompt and not (
+        has_caller_prompt or has_configured_prompt or _resumes_conversation(claude_args)
+    ):
         startup_context.unlink(missing_ok=True)
         _write_text_file(prompt_path, append_system_prompt)
         args.extend(["--append-system-prompt-file", str(prompt_path)])
@@ -3871,6 +3875,16 @@ def _has_prompt_flag(args: tuple[str, ...]) -> bool:
         if arg == "--":
             return False
         if arg.partition("=")[0] in ("--append-system-prompt", "--append-system-prompt-file"):
+            return True
+    return False
+
+
+def _resumes_conversation(args: tuple[str, ...]) -> bool:
+    """Whether ``args`` carry a :data:`_CLAUDE_RESUME_FLAGS` option before a ``--``."""
+    for arg in args:
+        if arg == "--":
+            return False
+        if arg.partition("=")[0] in _CLAUDE_RESUME_FLAGS:
             return True
     return False
 
@@ -10369,7 +10383,10 @@ def _draft_in_input_box(pane: str, needle: str, *, tail_needle: str = "") -> boo
     elif first_row.startswith(_SHELL_MODE_GLYPH):
         tail = "\n".join([first_row[len(_SHELL_MODE_GLYPH) :], *rows[1:]])
         needle = needle.removeprefix(_SHELL_MODE_GLYPH)
-    elif (scrolled := _scrolled_box_rows(pane)) is not None:
+    elif (
+        # A /btw side chat drawn under the box takes the keys, as in _clipped_draft_rows.
+        not _btw_overlay_present(pane) and (scrolled := _scrolled_box_rows(pane)) is not None
+    ):
         tail = "\n".join(scrolled)
     else:
         return False

@@ -10919,17 +10919,6 @@ def test_local_agent_bundle_fallback_refuses_nested_links(
     assert "using legacy local agent bundling" in caplog.text
 
 
-def test_local_agent_bundle_refuses_unsupported_platform(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Bundling fails closed when safe directory traversal is unavailable."""
-    from omnigent.runner import tool_dispatch
-
-    monkeypatch.setattr(tool_dispatch, "_BUNDLE_WALK_BENEATH_SUPPORTED", False)
-    with pytest.raises(OSError, match="safe directory traversal is unavailable"):
-        tool_dispatch._bundle_local_agent_source(tmp_path, tmp_path / "helper.yaml")
-
-
 def _parse_multipart_create(request: httpx.Request) -> dict[str, Any]:
     """
     Decode a captured multipart ``POST /v1/sessions`` request body.

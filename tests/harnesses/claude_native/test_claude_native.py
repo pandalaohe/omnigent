@@ -12226,6 +12226,7 @@ def test_transcript_records_skip_boundary_when_compaction_replaces_copied_histor
             "id": "cmp_side_chat",
             "type": "compaction",
             "token_count": 10,
+            "snapshot_source": "transcript",
             "compacted_messages": [
                 {
                     "type": "message",

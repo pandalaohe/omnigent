@@ -653,15 +653,27 @@ async def test_forward_session_cost_prices_saved_inference_binding(
         )
         await poll()
         assert "Could not resolve transcript pricing provider; using legacy pricing" in caplog.text
+    # Token tallies do not depend on the pricing binding.
+    tokens_by_model = {
+        "self-hosted": {
+            "input_tokens": 300_000,
+            "cached_tokens": 0,
+            "cache_write_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 300_000,
+        }
+    }
     assert posted == [
         {
             "cumulative_cost_usd": pytest.approx(0.01),
             "policy_cost_usd": pytest.approx(2.1),
+            "cumulative_tokens_by_model": tokens_by_model,
             "subagent_costs_usd": {"conv_child": pytest.approx(1.4)},
         },
         {
             "cumulative_cost_usd": pytest.approx(0.01),
             "policy_cost_usd": pytest.approx(0.9),
+            "cumulative_tokens_by_model": tokens_by_model,
             "subagent_costs_usd": {"conv_child": pytest.approx(0.6)},
         },
     ]

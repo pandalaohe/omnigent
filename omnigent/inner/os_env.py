@@ -1498,8 +1498,10 @@ class CallerProcessOSEnvironment(OSEnvironment):
         resolved_timeout = DEFAULT_SHELL_TIMEOUT_S if timeout is None else timeout
         from ._posix_shell_request import StandaloneShellRequest, supports_standalone_shell
 
+        # The standalone path builds its own env, so per-call overrides use the helper.
         if (
-            self._disposable_shell
+            env_overrides is None
+            and self._disposable_shell
             and supports_standalone_shell(self.sandbox)
             and not self.spec.fork
             and not self._start_in_scratch

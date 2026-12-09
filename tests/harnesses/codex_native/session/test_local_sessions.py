@@ -581,7 +581,11 @@ def test_run_with_remote_server_aligns_cwd_before_daemon_prepare(
 
         :returns: None.
         """
-        assert kwargs["headers"] == {}
+        # The remote path attaches with the server's headers as read, adding nothing.
+        assert kwargs["headers"] == {
+            "Authorization": "Bearer token-1",
+            "old-selector": "remove-me",
+        }
         order.append("attach")
         headers = kwargs["headers"]
         await kwargs["recover"]()

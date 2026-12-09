@@ -205,7 +205,13 @@ def test_first_message_survives_slow_terminal_startup(
                 assert time.monotonic() - started_at[0] >= 1.0
                 assert json.loads(delivered.read_text()) == [["prompt", "FIRST_PROMPT_DELIVERED"]]
                 assert bridge._claude_pane_state(str(socket_path), "main").alive
-            elif startup.startswith("stale-") or startup == "late-capped-draft":
+            elif startup == "late-capped-draft":
+                # A draft taller than the capped box is the person's: it is kept, not cleared.
+                with pytest.raises(bridge.ClaudeInputBoxOccupied):
+                    bridge.inject_user_message(bridge_dir, content="ONLY_NEW_INPUT", timeout_s=8.0)
+                assert not delivered.exists()
+                assert "OLD 7" in bridge._capture_pane(str(socket_path), "main")
+            elif startup.startswith("stale-"):
                 # The injected budget now also covers draft clearing and submit verification.
                 bridge.inject_user_message(bridge_dir, content="ONLY_NEW_INPUT", timeout_s=8.0)
                 assert json.loads(delivered.read_text()) == [["prompt", "ONLY_NEW_INPUT"]]
@@ -221,7 +227,7 @@ def test_first_message_survives_slow_terminal_startup(
                     text=True,
                     timeout=5,
                 )
-                assert geometry.stdout.strip() == ("24" if startup == "late-capped-draft" else "6")
+                assert geometry.stdout.strip() == "6"
             elif startup == "exit-after-ready":
                 caplog.set_level(logging.WARNING)
                 with pytest.raises(RuntimeError, match="tmux command failed"):

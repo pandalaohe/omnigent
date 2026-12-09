@@ -21,6 +21,9 @@ async def test_create_waits_for_a_server_slower_than_30s(placement):
     def respond(request):
         if request.url.path == "/v1/info":
             return httpx.Response(200, json={"request_managed_sandbox_host_id": True})
+        # The caller's own session snapshot, read before the create.
+        if request.method == "GET" and request.url.path == "/v1/sessions/manager":
+            return httpx.Response(200, json={"parent_session_id": None})
         assert request.method == "POST" and request.url.path == "/v1/sessions/orchestrated"
         creates.append(request)
         # The mock answers instantly, so stand in for the slow server by failing
@@ -47,10 +50,11 @@ async def test_create_waits_for_a_server_slower_than_30s(placement):
     assert "error" not in result, result
     assert result["conversation_id"] == session_id
     assert len(creates) == 1
-    # Only the read budget grows; connecting, writing and pool waits still fail fast.
+    # The read waits out the five-minute child startup budget; connecting,
+    # writing and pool waits still fail well before it.
     assert creates[0].extensions["timeout"] == {
-        "connect": 30.0,
-        "read": 120.0,
-        "write": 30.0,
-        "pool": 30.0,
+        "connect": 60.0,
+        "read": 300.0,
+        "write": 60.0,
+        "pool": 60.0,
     }

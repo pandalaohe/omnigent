@@ -301,10 +301,10 @@ _SESSION_WRAPPER_LABEL_KEY = "omnigent.wrapper"
 _ASK_GATE_DELIVERY_READ_TIMEOUT_S: float = 86400.0
 _ASK_GATE_DELIVERY_TIMEOUT = httpx.Timeout(_ASK_GATE_DELIVERY_READ_TIMEOUT_S, connect=30.0)
 # A busy server can take over 30s to create a session, and giving up first may
-# strand it with no safe retry. Managed sandboxes are provisioned after the
-# response, so this covers only the server's own create work.
-_SESSION_CREATE_READ_TIMEOUT_S = 120.0
-_SESSION_CREATE_TIMEOUT = httpx.Timeout(30.0, read=_SESSION_CREATE_READ_TIMEOUT_S)
+# strand it with no safe retry. The read matches the five-minute child startup
+# budget below (_SESSION_CREATE_FINALIZE_TIMEOUT_S).
+_SESSION_CREATE_READ_TIMEOUT_S = 300.0
+_SESSION_CREATE_TIMEOUT = httpx.Timeout(60.0, read=_SESSION_CREATE_READ_TIMEOUT_S)
 
 # Read timeouts for the two MCP-proxy hops that carry a tool call back to the
 # runner (runner → Omnigent server → runner). ``sys_os_shell`` accepts caller-provided
@@ -405,7 +405,6 @@ _HOST_RESTART_TOOLS = frozenset({"sys_host_restart"})
 # the agent's budget.
 _AGENT_CREATE_HEADERS = {CREATE_ORIGIN_HEADER: CREATE_ORIGIN_AGENT}
 # The relay leaves response headroom above this five-minute startup budget.
-_SESSION_CREATE_TIMEOUT = httpx.Timeout(60.0, read=300.0)
 _SESSION_CREATE_TOOL_TIMEOUT_S = 305.0
 _SESSION_CREATE_FINALIZE_TIMEOUT_S = 300.0
 _SESSION_START_DEADLINE: ContextVar[float | None] = ContextVar(

@@ -443,6 +443,12 @@ def _active_entries(entries: dict[str, _Entry], now: float) -> Iterable[tuple[st
         and (
             now - entry.created_at <= _TTL_S
             or (entry.runner_claim_id is not None and not _shell_command_text(entry.content))
+            # A runner-owned input stays visible while the runner keeps renewing its lease.
+            or (
+                entry.last_runner_renewal is not None
+                and now - entry.last_runner_renewal < _TTL_S
+                and not _shell_command_text(entry.content)
+            )
         )
     )
 

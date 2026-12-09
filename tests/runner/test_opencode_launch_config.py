@@ -336,7 +336,7 @@ async def test_cold_boot_agents_md_ends_with_the_session_instructions(
         )
 
     agents_md = bridge.bridge_dir_for_bridge_id("conv_launch") / "xdg-config/opencode/AGENTS.md"
-    plain = orchestration._opencode_session_instructions_from_spec(spec)
+    plain = orchestration._opencode_session_instructions(spec)
     expected = provider.write_opencode_instructions(
         tmp_path / "expected", f"{plain}\n\n{instructions}" if instructions else plain
     )

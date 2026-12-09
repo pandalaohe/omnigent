@@ -4340,19 +4340,16 @@ async def test_auto_create_claude_terminal_forwarder_skips_replayed_transcript_o
 
     # Startup gets image guidance; session-title metadata stays out of it. A
     # resumed conversation can replay its recorded system prompt, so a resume
-    # gets the guidance through SessionStart instead of the flag.
+    # gets the guidance through SessionStart instead of the prompt file.
     resumed = snapshot_external_id is not None and resume_transcript_available
     assert ("--resume" in launched_args) is resumed
     bridge_dir = Path(launched_args[launched_args.index("--settings") + 1]).parent
     startup_context = bridge_dir / claude_native_bridge.CLAUDE_STARTUP_CONTEXT_FILE
     if resumed:
-        assert "--append-system-prompt" not in launched_args
+        assert _claude_startup_text(launched_args) == ""
         assert startup_context.read_text(encoding="utf-8") == WORKSPACE_IMAGE_INSTRUCTION
     else:
-        assert (
-            launched_args[launched_args.index("--append-system-prompt") + 1]
-            == WORKSPACE_IMAGE_INSTRUCTION
-        )
+        assert _claude_startup_text(launched_args) == WORKSPACE_IMAGE_INSTRUCTION
         assert not startup_context.exists()
 
     permission_mode_index = launched_args.index("--permission-mode")
@@ -4780,6 +4777,9 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
             return httpx.Response(200, json={})
         if request.url.path.endswith("/resources/files"):
             return httpx.Response(200, json={"data": []})
+        if request.method == "POST" and request.url.path.endswith("/events"):
+            # Resuming the kept transcript without a forwarding cursor posts a notice.
+            return httpx.Response(200, json={})
         assert request.url.path == f"/v1/sessions/{session_id}/items"
         history_requests.append(request.url.path)
         if history_unavailable:
@@ -4900,6 +4900,12 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
             "content": [{"type": "input_text", "text": "Hi"}],
         }
     )
+    # A kept local transcript is authoritative; a relaunch without one (another
+    # host) rebuilds the side chat's own turns from server history.
+    spec = await launch(resume_id)
+    assert spec.args[spec.args.index("--resume") + 1] == resume_id
+    assert transcript_texts() == local_texts
+    transcript.unlink()
     spec = await launch(resume_id)
     assert spec.args[spec.args.index("--resume") + 1] == resume_id
     assert transcript_texts() == [*copied, *boundary, ("Hi", False)]
@@ -4925,6 +4931,7 @@ async def test_auto_create_claude_fork_preserves_history_in_another_workspace(
             "content": [{"type": "input_text", "text": "Now list the files."}],
         },
     ]
+    transcript.unlink()
     spec = await launch(resume_id)
     assert spec.args[spec.args.index("--resume") + 1] == resume_id
     assert transcript_texts() == [(summary, False), ("Now list the files.", False)]
@@ -5033,6 +5040,8 @@ async def test_auto_create_claude_side_chat_never_resumes_unfenced_history(
             if external_id:
                 patched_ids.append(external_id)
             return httpx.Response(200, json={})
+        if request.url.path.endswith("/resources/files"):
+            return httpx.Response(200, json={"data": []})
         assert request.url.path == f"/v1/sessions/{session_id}/items"
         return httpx.Response(200, json={"data": history_items, "has_more": False})
 
@@ -5183,6 +5192,8 @@ async def test_auto_create_claude_side_chat_boundary_follows_copied_history_that
             if external_id:
                 patched_ids.append(external_id)
             return httpx.Response(200, json={})
+        if request.url.path.endswith("/resources/files"):
+            return httpx.Response(200, json={"data": []})
         assert request.url.path == f"/v1/sessions/{session_id}/items"
         return httpx.Response(200, json={"data": history_items, "has_more": False})
 

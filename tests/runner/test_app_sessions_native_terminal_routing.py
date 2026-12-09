@@ -1207,13 +1207,9 @@ async def test_ensure_terminal_route_recreates_dead_registered_pane(
         from omnigent.runtime.prompt import WORKSPACE_IMAGE_INSTRUCTION
 
         assert len(terminal_launches) == 1
-        rule = (
-            bridge.agy_gemini_dir(bridge.bridge_dir_for_bridge_id(sid))
-            / "config/rules/omnigent_instructions.md"
-        )
-        assert rule.read_text(encoding="utf-8") == (
-            f"---\ntrigger: always_on\n---\n\n{WORKSPACE_IMAGE_INSTRUCTION}\n"
-        )
+        # The fork carries startup text in the isolated home's private AGENTS.md copy.
+        agents_md = bridge.agy_gemini_dir(bridge.bridge_dir_for_bridge_id(sid)) / "AGENTS.md"
+        assert agents_md.read_text(encoding="utf-8").endswith(WORKSPACE_IMAGE_INSTRUCTION)
     assert resp.status_code == 200, resp.text
     assert resp.json()["name"] == "re-created", (
         f"Expected ensure to auto-create after dead pane; got {resp.json()['name']!r}"

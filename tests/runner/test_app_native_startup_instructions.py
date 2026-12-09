@@ -131,7 +131,8 @@ async def test_startup_instructions_end_with_the_session_instructions(
     spec = _spec("Be a concise assistant.")
     without = await _native_startup_instructions(spec, None, "sess", "ROUTING NOTE")
     assert without == (
-        f"Be a concise assistant.\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
+        f"Be a concise assistant.\n\n{EMBEDDED_BROWSER_PRIORITY_INSTRUCTION}"
+        f"\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
         "\n\nROUTING NOTE\n\nMEMORY GUIDANCE"
     )
 
@@ -166,6 +167,7 @@ async def test_antigravity_startup_rule_is_ready_before_terminal_launch(
 ) -> None:
     """The real launch composer delivers authored text, image help and memory."""
     from omnigent.harnesses.antigravity_native import bridge
+    from omnigent.harnesses.antigravity_native.launch import AgyLaunchCommand
     from omnigent.runner.native import orchestration
 
     fake_home = tmp_path / "home"
@@ -178,7 +180,7 @@ async def test_antigravity_startup_rule_is_ready_before_terminal_launch(
     monkeypatch.setattr("omnigent.runner._entry._make_auth_token_factory", lambda: None)
     monkeypatch.setattr(
         "omnigent.harnesses.antigravity_native.launch.build_agy_launch",
-        lambda **_kwargs: (["agy"], {}),
+        lambda **_kwargs: AgyLaunchCommand(argv=["agy"], env={}),
     )
     monkeypatch.setattr(
         "omnigent.harnesses.antigravity_native.gateway.wrap_agy_gateway_launch",
@@ -230,13 +232,13 @@ async def test_antigravity_startup_rule_is_ready_before_terminal_launch(
 
     class Registry:
         async def launch_required_terminal(self, **_kwargs: object) -> None:
-            rule = (
+            # The fork delivers startup text through the isolated home's private AGENTS.md
+            # copy only; the always-on rule file is not written (it fails on a linked rules dir).
+            agents_md = (
                 bridge.agy_gemini_dir(bridge.bridge_dir_for_bridge_id("startup-bridge"))
-                / "config"
-                / "rules"
-                / "omnigent_instructions.md"
+                / "AGENTS.md"
             )
-            captured.append(rule.read_text(encoding="utf-8"))
+            captured.append(agents_md.read_text(encoding="utf-8"))
             raise LaunchObserved
 
     spec = _spec("Keep the session's authored instructions.")
@@ -257,17 +259,13 @@ async def test_antigravity_startup_rule_is_ready_before_terminal_launch(
                 )
             )
 
-    if write_failure is not None:
-        assert captured == [previous_rule]
-        assert "Could not write Antigravity startup instructions" in caplog.text
-    else:
-        assert captured == [
-            "---\ntrigger: always_on\n---\n\n"
-            f"Keep the session's authored instructions.\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
-            "\n\nMEMORY GUIDANCE"
-            + (f"\n\n{session_instructions}" if session_instructions else "")
-            + "\n"
-        ]
+    # A failing rule writer no longer matters: the rule file is neither written nor read.
+    assert previous_rule is None or "Keep previous startup guidance." in previous_rule
+    assert captured == [
+        "Keep the session's authored instructions.\n\n"
+        f"{EMBEDDED_BROWSER_PRIORITY_INSTRUCTION}\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
+        "\n\nMEMORY GUIDANCE" + (f"\n\n{session_instructions}" if session_instructions else "")
+    ]
     assert memory_guidance == [(client, "sess", spec, workspace)]
     assert relays[0]["session_labels"] == labels
 
