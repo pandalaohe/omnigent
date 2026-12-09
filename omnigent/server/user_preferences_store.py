@@ -2343,6 +2343,7 @@ class _BoardPreferences(TypedDict, total=False):
     aliases: dict[str, str]
     hiddenSources: list[str]
     pinnedQuota: list[str]
+    quotaOrder: Annotated[list[str], Field(max_length=64)]
     hostAliases: dict[str, str]
     pins: dict[Literal["groups", "tasks"], list[str]]
     laneOrder: list[str]
