@@ -144,7 +144,7 @@ function HistorySummary({
     retry: false,
   });
   const usageByProject = new Map<string, ProjectUsage>(
-    (usage.data ?? []).map((row) => [row.project_id, row]),
+    (usage.data?.projects ?? []).map((row) => [row.project_id, row]),
   );
   const rows = [...(summary.data?.projects ?? [])].sort(
     (a, b) => b.opened - a.opened || a.project.localeCompare(b.project),
@@ -153,6 +153,7 @@ function HistorySummary({
   const colors = new Map(rows.map((row) => [row.project, boardIdentityColor(row.project)]));
   const labels = Object.fromEntries(rows.map((row) => [row.project, projectLabel(row.project)]));
   const usageMissing = usage.isSuccess && usage.data === null;
+  const usageTruncated = Boolean(usage.data?.truncated);
   return (
     <section className="hq-summary" aria-label={t("hq.summary")}>
       <div className="hq-chart-head">
@@ -177,8 +178,15 @@ function HistorySummary({
         selectedSources={[]}
         onSource={onProject}
         sourceLabels={labels}
-        onRange={() => {}}
       />
+      {usage.isError && (
+        <p role="alert">
+          {t("hq.usageFailed")}{" "}
+          <button type="button" onClick={() => void usage.refetch()}>
+            {t("board.retry")}
+          </button>
+        </p>
+      )}
       {summary.isError && (
         <p role="alert">
           {t("hq.summaryFailed")}{" "}
@@ -275,7 +283,13 @@ function HistorySummary({
         </table>
         {summary.isSuccess && !rows.length && <p className="hq-empty">{t("hq.noProjects")}</p>}
       </div>
-      <p className="hq-note">{usageMissing ? t("hq.usageMissing") : t("hq.usageNote")}</p>
+      <p className="hq-note">
+        {usageMissing
+          ? t("hq.usageMissing")
+          : usageTruncated
+            ? t("hq.usageTruncated")
+            : t("hq.usageNote")}
+      </p>
     </section>
   );
 }
@@ -299,6 +313,7 @@ function HistoryQuery({
 }) {
   const [cursors, setCursors] = useState<(string | undefined)[]>([undefined]);
   const [pageSort, setPageSort] = useState<"title" | "state" | null>(null);
+  const [optionsRequested, setOptionsRequested] = useState(false);
   const page = cursors.length - 1;
   const cachedSummary = useQueryClient().getQueryData<{ projects: ProjectSummaryRow[] }>([
     "taskBoard",
@@ -307,6 +322,7 @@ function HistoryQuery({
   const options = useQuery({
     queryKey: ["taskBoard", "historyOptions"],
     queryFn: readHistoryOptions,
+    enabled: optionsRequested || request !== null,
     retry: false,
     staleTime: 60_000,
   });
@@ -355,6 +371,7 @@ function HistoryQuery({
   const seriesIds = [
     ...new Set(
       [
+        ...(options.data?.series ?? []),
         ...tasks
           .filter(
             (task) =>
@@ -376,12 +393,19 @@ function HistoryQuery({
   const state = request?.filters.state ?? draft.state;
   const select = (task: HistoryTask) => onSelect(task, entries);
   const update = (patch: Partial<HistoryFilters>) => setDraft({ ...draft, ...patch });
-  const filterSelect = (name: keyof HistoryFilters, label: string, values: [string, string][]) => (
+  const filterSelect = (
+    name: keyof HistoryFilters,
+    label: string,
+    values: [string, string][],
+    loadOptions = false,
+  ) => (
     <label className="hq-field">
       <span className="sr-only">{label}</span>
       <select
         aria-label={label}
         value={draft[name]}
+        onFocus={loadOptions ? () => setOptionsRequested(true) : undefined}
+        onPointerDown={loadOptions ? () => setOptionsRequested(true) : undefined}
         onChange={(event) => update({ [name]: event.target.value } as Partial<HistoryFilters>)}
       >
         {values.map(([value, text]) => (
@@ -441,10 +465,12 @@ function HistoryQuery({
             ["", t("hq.allProjects")],
             ...projectKeys.map((key) => [key, projectLabel(key)] as [string, string]),
           ])}
-          {filterSelect("series", t("hq.series"), [
-            ["", t("hq.allSeries")],
-            ...seriesIds.map((id) => [id, id] as [string, string]),
-          ])}
+          {filterSelect(
+            "series",
+            t("hq.series"),
+            [["", t("hq.allSeries")], ...seriesIds.map((id) => [id, id] as [string, string])],
+            true,
+          )}
           {filterSelect(
             "state",
             t("hq.state"),
@@ -455,18 +481,28 @@ function HistoryQuery({
             t("hq.range"),
             historyRanges.map((value) => [value, t(`hq.range.${value}`)]),
           )}
-          {filterSelect("host", t("hq.host"), [
-            ["", t("hq.allHosts")],
-            ...[...new Set([...(options.data?.hosts ?? []), draft.host].filter(Boolean))].map(
-              (host) => [host, host] as [string, string],
-            ),
-          ])}
-          {filterSelect("agent", t("hq.agent"), [
-            ["", t("hq.allAgents")],
-            ...[...new Set([...(options.data?.agents ?? []), draft.agent].filter(Boolean))].map(
-              (agent) => [agent, agent] as [string, string],
-            ),
-          ])}
+          {filterSelect(
+            "host",
+            t("hq.host"),
+            [
+              ["", t("hq.allHosts")],
+              ...[...new Set([...(options.data?.hosts ?? []), draft.host].filter(Boolean))].map(
+                (host) => [host, host] as [string, string],
+              ),
+            ],
+            true,
+          )}
+          {filterSelect(
+            "agent",
+            t("hq.agent"),
+            [
+              ["", t("hq.allAgents")],
+              ...[...new Set([...(options.data?.agents ?? []), draft.agent].filter(Boolean))].map(
+                (agent) => [agent, agent] as [string, string],
+              ),
+            ],
+            true,
+          )}
         </div>
         <div className="hq-presets" role="group" aria-label={t("hq.presets")}>
           {(Object.keys(historyPresets) as (keyof typeof historyPresets)[]).map((name) => (

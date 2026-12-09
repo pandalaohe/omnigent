@@ -110,6 +110,7 @@ export const readHistoryPage = (request: HistoryRequest, cursor?: string) =>
 export interface HistoryOptions {
   hosts: string[];
   agents: string[];
+  series?: string[];
 }
 
 export const readHistoryOptions = () =>
@@ -145,13 +146,22 @@ export interface ProjectUsage {
   models: Record<string, ProjectModelUsage>;
 }
 
+export interface ProjectUsageResult {
+  projects: ProjectUsage[];
+  truncated: boolean;
+}
+
 /** Per-project usage, or null when the server does not keep the rollup. */
-export async function readProjectUsage(): Promise<ProjectUsage[] | null> {
+export async function readProjectUsage(): Promise<ProjectUsageResult | null> {
   const response = await authenticatedFetch("/v1/me/tasks/project-usage");
   if (response.status === 404) return null;
   if (!response.ok) throw new Error(`Task board request failed: ${response.status}`);
-  const payload = (await response.json()) as { projects?: ProjectUsage[] } | null;
-  return Array.isArray(payload?.projects) ? payload.projects : null;
+  const payload = (await response.json()) as {
+    projects?: ProjectUsage[];
+    truncated?: boolean;
+  } | null;
+  if (!Array.isArray(payload?.projects)) return null;
+  return { projects: payload.projects, truncated: Boolean(payload.truncated) };
 }
 
 export interface ProjectCountHour {

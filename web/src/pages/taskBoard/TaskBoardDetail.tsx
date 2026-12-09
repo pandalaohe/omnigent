@@ -17,7 +17,7 @@ import {
 import { Link } from "@/lib/routing";
 import { boardAttention } from "./boardAttentionData";
 import { useBoardCadence, useBoardPreferences } from "./taskBoardPreferences";
-import type { SourceCache } from "./taskBoardSnapshotData";
+import type { SourceCache, SourceDisplay } from "./taskBoardSnapshotData";
 import {
   isOpenTask,
   readBoardJson,
@@ -148,6 +148,7 @@ export function TaskBoardDetail({
   const client = useQueryClient();
   const [{ hostAliases }] = useBoardPreferences();
   const hosts = client.getQueryData<SystemStatusView>(["taskBoard", "system"])?.hosts ?? [];
+  const archived = Boolean(task["omnigent.ai:gone"]);
   const query = useQuery({
     queryKey: [
       "taskBoard",
@@ -155,18 +156,31 @@ export function TaskBoardDetail({
       task["omnigent.ai:source"],
       task.uid,
       task.updated,
-      sourceCache?.pin?.id,
-      sourceCache?.pin?.sourceGeneration,
+      archived ? undefined : sourceCache?.pin?.id,
+      archived ? undefined : sourceCache?.pin?.sourceGeneration,
     ],
     queryFn: () =>
       readBoardJson<BoardTask>(
-        `/v1/me/tasks/item?${new URLSearchParams({ source: task["omnigent.ai:source"], uid: task.uid, ...(sourceCache?.pin?.id ? { snapshot: sourceCache.pin.id, source_generation: sourceCache.pin.sourceGeneration } : {}) })}`,
+        `/v1/me/tasks/item?${new URLSearchParams({ source: task["omnigent.ai:source"], uid: task.uid, ...(!archived && sourceCache?.pin?.id ? { snapshot: sourceCache.pin.id, source_generation: sourceCache.pin.sourceGeneration } : {}) })}`,
       ),
-    enabled: !sourceCache || (!!sourceCache.pin && sourceCache.pin.phase !== "staging"),
+    enabled: archived || !sourceCache || (!!sourceCache.pin && sourceCache.pin.phase !== "staging"),
     retry: false,
     staleTime: 30_000,
     refetchInterval: cadence,
   });
+  const archivedDisplay = useQuery({
+    queryKey: ["taskBoard", "sourceDisplay", task["omnigent.ai:source"]],
+    queryFn: () =>
+      readBoardJson<{ display: SourceDisplay }>(
+        `/v1/me/tasks/sources/${encodeURIComponent(task["omnigent.ai:source"])}/display`,
+      ),
+    enabled: archived,
+    retry: false,
+    staleTime: 60_000,
+  });
+  const resolvedSourceDisplay = archived
+    ? (archivedDisplay.data?.display ?? sourceCache?.display)
+    : sourceCache?.display;
   const current = query.data ?? task;
   const display = current["omnigent.ai:sourceDisplay"];
   const ids = [
@@ -199,7 +213,7 @@ export function TaskBoardDetail({
   }));
   const selected = linked.find((s) => s.id === selectedSessionId);
   const live = selected ?? linked.find((s) => s.status !== "archived");
-  const asOf = sourceCache?.display.asOf ?? new Date(Date.now()).toISOString();
+  const asOf = resolvedSourceDisplay?.asOf ?? new Date(Date.now()).toISOString();
   const state = routeState(current);
   const StateIcon = detailStateIcons[state];
   const stamp = (value: string) =>
@@ -233,7 +247,7 @@ export function TaskBoardDetail({
   });
   const last = display?.lastActivity ?? current.updated;
   const checks = display?.checks ?? [];
-  const checkHosts = sourceCache?.display.checkHosts ?? [
+  const checkHosts = resolvedSourceDisplay?.checkHosts ?? [
     ...new Set(checks.map((check) => check.host)),
   ];
   const verdict = checks.some((c) => c.verdict === "failed")
@@ -613,6 +627,13 @@ export function TaskBoardDetail({
           <XIcon size={15} />
         </button>
       </header>
+      {archived && (
+        <p className="tb-dc-archived" role="status">
+          {t("hq.archivedDetail", {
+            source: resolvedSourceDisplay?.identity?.label ?? current["omnigent.ai:source"],
+          })}
+        </p>
+      )}
       {inSidePanel && (
         <>
           <div className="tb-session-tags tb-dc-tags">

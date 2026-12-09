@@ -53,7 +53,7 @@ def normalize_worked_by_session(raw: str) -> str:
 
 
 SEARCH_TEXT_MAX = 1024
-WORK_LABELS_MAX = 512
+WORK_LABEL_MAX = 128
 
 
 def task_search_text(body: Mapping[str, Any]) -> str:
@@ -75,18 +75,8 @@ def task_work_labels(body: Mapping[str, Any]) -> tuple[list[str], list[str]]:
         for key, found in (("host", hosts), ("agent", agents)):
             value = span.get(key)
             if isinstance(value, str) and value.strip() and "\n" not in value:
-                found.add(value)
+                found.add(value[:WORK_LABEL_MAX])
     return sorted(hosts), sorted(agents)
-
-
-def joined_work_labels(values: list[str]) -> str:
-    """Newline-framed label list so a filter matches whole values; '' when empty."""
-    joined = "\n"
-    for value in values:
-        if len(joined) + len(value) + 1 > WORK_LABELS_MAX:
-            break
-        joined += value + "\n"
-    return "" if joined == "\n" else joined
 
 
 def extract_worked_by_sessions(spans: Any) -> dict[str, tuple[float, float]]:

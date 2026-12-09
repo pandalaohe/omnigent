@@ -265,15 +265,77 @@ def test_search_includes_archived_rows_and_hides_shadow_sources(store: TaskBoard
     assert "omnigent.ai:gone" not in entries[1]
 
 
-def test_search_options_list_hosts_and_agents_from_writes(store: TaskBoardStore) -> None:
+def test_search_options_list_hosts_agents_and_series_from_writes(store: TaskBoardStore) -> None:
     _seed_filters(store)
     store.native_create(OWNER, "session:nat-1", {"title": "Native work"}, label="pi", host="gamma")
     options = store.read_search_options(OWNER)
     assert options == {
         "hosts": ["alpha", "beta", "gamma"],
         "agents": ["claude", "codex", "pi"],
+        "series": ["series-1", "series-2"],
     }
-    assert store.read_search_options("other@example.test") == {"hosts": [], "agents": []}
+    assert store.read_search_options("other@example.test") == {
+        "hosts": [],
+        "agents": [],
+        "series": [],
+    }
+
+
+def test_work_labels_exact_membership_no_truncation_and_case_sensitive(
+    store: TaskBoardStore,
+) -> None:
+    """Four 128-char hosts stay searchable, and host/agent filters are case-sensitive."""
+    long_hosts = [f"h{i}-" + ("x" * 125) for i in range(4)]
+    spans = [
+        {"session": f"s-{i}", "agent": "BuildAgent", "host": host, "from": STAMP}
+        for i, host in enumerate(long_hosts)
+    ] + [{"session": "s-case", "agent": "CaseAgent", "host": "BuildHost", "from": STAMP}]
+    store.write(
+        OWNER,
+        "feed-a",
+        _parse(_group(_closed("many-hosts", 10, **{"omnigent.ai:workedBy": spans}))),
+        NOW,
+    )
+    options = store.read_search_options(OWNER)
+    for host in long_hosts:
+        assert host in options["hosts"]
+        page, _ = store.search_items(OWNER, SearchQuery(host=host))
+        assert _uids(page) == ["many-hosts"]
+    assert _uids(store.search_items(OWNER, SearchQuery(host="BuildHost"))[0]) == ["many-hosts"]
+    assert store.search_items(OWNER, SearchQuery(host="buildhost"))[0] == []
+    assert _uids(store.search_items(OWNER, SearchQuery(agent="CaseAgent"))[0]) == ["many-hosts"]
+    assert store.search_items(OWNER, SearchQuery(agent="caseagent"))[0] == []
+
+
+async def test_max_unicode_cursor_round_trips_under_limit(
+    api_client: httpx.AsyncClient, store: TaskBoardStore
+) -> None:
+    """A 255-char 4-byte Unicode UID + 64-char source stays under the 4096-char cursor limit."""
+    long_source = "s" * 64
+    uid_a = "🚀" * 254 + "a"
+    uid_b = "🚀" * 254 + "b"
+    store.write(
+        OWNER,
+        long_source,
+        _parse(
+            _group(
+                _closed(uid_a, 10, title="First", **{"omnigent.ai:key": "K" * 64}),
+                _closed(uid_b, 20, title="Second", **{"omnigent.ai:key": "K" * 64}),
+            )
+        ),
+        NOW,
+    )
+    first = await api_client.get("/v1/me/tasks/search", params={"sort": "project", "limit": 1})
+    assert first.status_code == 200
+    body = first.json()
+    assert body["more"] is True
+    cursor = body["cursor"]
+    assert len(cursor) <= 4096
+    second = await api_client.get(
+        "/v1/me/tasks/search", params={"sort": "project", "limit": 1, "cursor": cursor}
+    )
+    assert second.status_code == 200
+    assert _uids(second.json()["entries"]) == [uid_a]
 
 
 def test_project_summary_from_counters(store: TaskBoardStore) -> None:
@@ -317,7 +379,11 @@ async def test_search_api_validation_paging_and_removed_closed_counts(
     assert bad_sort.status_code == 422
 
     options = await api_client.get("/v1/me/tasks/search/options")
-    assert options.json() == {"hosts": ["alpha", "beta"], "agents": ["claude", "codex"]}
+    assert options.json() == {
+        "hosts": ["alpha", "beta"],
+        "agents": ["claude", "codex"],
+        "series": ["series-1", "series-2"],
+    }
     summary = await api_client.get("/v1/me/tasks/summary")
     assert {row["project"] for row in summary.json()["projects"]} == {
         "src:feed-a",
@@ -346,7 +412,7 @@ def _collect_plan(node: dict[str, Any], types: list[str], work: list[tuple[str, 
 
 
 def test_search_cost_is_flat_and_pg_uses_indexes(db_uri: str, store: TaskBoardStore) -> None:
-    """Search, options, and summary reads do not grow with 2,000 unrelated rows."""
+    """Search, options, summary, and writes do not grow with 2,000 unrelated rows or labels."""
     engine = get_or_create_engine(db_uri)
     target = [
         _closed(
@@ -354,6 +420,7 @@ def test_search_cost_is_flat_and_pg_uses_indexes(db_uri: str, store: TaskBoardSt
             index,
             title=f"Target board {index}",
             **{
+                "omnigent.ai:group": {"id": "tgt-series"},
                 "omnigent.ai:key": f"TG-{index:02d}",
                 "omnigent.ai:workedBy": [
                     {"session": "s-t", "agent": "claude", "host": "alpha", "from": STAMP}
@@ -361,6 +428,19 @@ def test_search_cost_is_flat_and_pg_uses_indexes(db_uri: str, store: TaskBoardSt
             },
         )
         for index in range(30)
+    ] + [
+        _task(
+            f"tgt-open-{index:02d}",
+            title=f"Target open {index}",
+            **{
+                "omnigent.ai:group": {"id": "tgt-series"},
+                "omnigent.ai:key": f"TO-{index:02d}",
+                "omnigent.ai:workedBy": [
+                    {"session": "s-o", "agent": "claude", "host": "alpha", "from": STAMP}
+                ],
+            },
+        )
+        for index in range(25)
     ]
     store.write(OWNER, "target-src", _parse(_group(*target)), NOW)
 
@@ -371,9 +451,15 @@ def test_search_cost_is_flat_and_pg_uses_indexes(db_uri: str, store: TaskBoardSt
                 index % 400,
                 title=f"Noise {index}",
                 **{
+                    "omnigent.ai:group": {"id": f"noise-s-{index % 5}"},
                     "omnigent.ai:key": f"NZ-{index:05d}",
                     "omnigent.ai:workedBy": [
-                        {"session": "s-n", "agent": "codex", "host": "beta", "from": STAMP}
+                        {
+                            "session": "s-n",
+                            "agent": f"codex-{index % 50}",
+                            "host": f"beta-{index}",
+                            "from": STAMP,
+                        }
                     ],
                 },
             )
@@ -389,39 +475,75 @@ def test_search_cost_is_flat_and_pg_uses_indexes(db_uri: str, store: TaskBoardSt
         if statement.lstrip().upper().startswith(("SELECT", "INSERT", "UPDATE", "DELETE")):
             captured.append((statement, parameters))
 
-    queries = {
+    sqlite_ticks = 0
+
+    def _on_sqlite_connect(dbapi_conn, _record):
+        def _tick() -> int:
+            nonlocal sqlite_ticks
+            sqlite_ticks += 1
+            return 0
+
+        dbapi_conn.set_progress_handler(_tick, 100)
+
+    is_sqlite = engine.dialect.name == "sqlite"
+    if is_sqlite:
+        event.listen(engine, "connect", _on_sqlite_connect)
+        # Re-open pooled connection with progress handler attached.
+        engine.dispose()
+
+    queries: dict[str, SearchQuery | None] = {
         "end": SearchQuery(project="src:target-src"),
         "end_page2": None,
         "key": SearchQuery(project="src:target-src", sort="key"),
         "project": SearchQuery(project="src:target-src", sort="project"),
+        "open_project": SearchQuery(project="src:target-src", state="open", sort="project"),
         "unfiltered_end": SearchQuery(),
-        "text": SearchQuery(text="target board", project="src:target-src"),
+        "text_project": SearchQuery(text="target board", project="src:target-src"),
+        "text_host": SearchQuery(text="target board", host="alpha"),
+        "sparse_host_miss": SearchQuery(text="target board", host="missing-host"),
         "agent": SearchQuery(project="src:target-src", agent="claude"),
+        "series": SearchQuery(series="tgt-series"),
     }
 
-    def measure(round_index: int) -> dict[str, int]:
+    def measure(round_index: int) -> tuple[dict[str, int], dict[str, int], dict[str, str]]:
+        nonlocal sqlite_ticks
         counts: dict[str, int] = {}
-        cursor = None
+        ticks: dict[str, int] = {}
+        cursors: dict[str, str] = {}
+        end_cursor: str | None = None
         for label, query in queries.items():
             captured.clear()
+            sqlite_ticks = 0
             if label == "end_page2":
+                assert end_cursor is not None
                 page, _ = store.search_items(
-                    OWNER, SearchQuery(project="src:target-src", cursor=cursor)
+                    OWNER, SearchQuery(project="src:target-src", cursor=end_cursor)
                 )
             else:
                 assert query is not None
                 page, next_cursor = store.search_items(OWNER, query)
                 if label == "end":
-                    cursor = next_cursor
-            assert page, label
+                    assert next_cursor is not None
+                    end_cursor = next_cursor
+                    cursors["end_page2"] = next_cursor
+            if label == "sparse_host_miss":
+                assert page == []
+            else:
+                assert page, label
             counts[label] = len(captured)
+            ticks[label] = sqlite_ticks
         captured.clear()
+        sqlite_ticks = 0
         store.read_search_options(OWNER)
         counts["options"] = len(captured)
+        ticks["options"] = sqlite_ticks
         captured.clear()
+        sqlite_ticks = 0
         store.read_project_summary(OWNER)
         counts["summary"] = len(captured)
+        ticks["summary"] = sqlite_ticks
         captured.clear()
+        sqlite_ticks = 0
         store.write(
             OWNER,
             "target-src",
@@ -432,13 +554,24 @@ def test_search_cost_is_flat_and_pg_uses_indexes(db_uri: str, store: TaskBoardSt
                         0,
                         title=f"Retitled {round_index}",
                         updated=f"2026-12-08T06:4{round_index}:00Z",
+                        **{
+                            "omnigent.ai:workedBy": [
+                                {
+                                    "session": "s-t",
+                                    "agent": "claude",
+                                    "host": "alpha",
+                                    "from": STAMP,
+                                }
+                            ]
+                        },
                     )
                 )
             ),
             NOW,
         )
         counts["write"] = len(captured)
-        return counts
+        ticks["write"] = sqlite_ticks
+        return counts, ticks, cursors
 
     event.listen(engine, "before_cursor_execute", record)
     try:
@@ -447,26 +580,66 @@ def test_search_cost_is_flat_and_pg_uses_indexes(db_uri: str, store: TaskBoardSt
             OWNER,
             "target-src",
             _parse(
-                _group(_closed("tgt-00", 0, title="Retitled 0", updated="2026-12-08T06:39:00Z"))
+                _group(
+                    _closed(
+                        "tgt-00",
+                        0,
+                        title="Retitled 0",
+                        updated="2026-12-08T06:39:00Z",
+                        **{
+                            "omnigent.ai:workedBy": [
+                                {
+                                    "session": "s-t",
+                                    "agent": "claude",
+                                    "host": "alpha",
+                                    "from": STAMP,
+                                }
+                            ]
+                        },
+                    )
+                )
             ),
             NOW,
         )
-        small = measure(1)
+        small, small_ticks, _ = measure(1)
         store.write(OWNER, "noise-src", _parse(_group(*noise(200, 2000))), NOW)
         store.write("other@example.test", "noise-src", _parse(_group(*noise(200, 2000))), NOW)
-        large = measure(2)
-        assert large == small, f"work grew with unrelated rows: {small} -> {large}"
+        large, large_ticks, cursors = measure(2)
+        assert large == small, f"statement counts grew with unrelated rows: {small} -> {large}"
         assert large["options"] == 1
         assert large["summary"] <= 2
+        if is_sqlite:
+            for label in (
+                "end",
+                "end_page2",
+                "key",
+                "project",
+                "open_project",
+                "text_project",
+                "text_host",
+                "sparse_host_miss",
+                "agent",
+                "series",
+                "write",
+            ):
+                # Allow slight b-tree depth delta (1 level) without linear scan growth.
+                assert large_ticks[label] <= max(small_ticks[label] * 2 + 15, 25), (
+                    f"SQLite scan work grew linearly on {label}: "
+                    f"{small_ticks[label]} -> {large_ticks[label]}"
+                )
 
         if engine.dialect.name != "postgresql":
             return
         with engine.begin() as conn:
             conn.exec_driver_sql("ANALYZE task_board_items")
+            conn.exec_driver_sql("ANALYZE task_board_item_work_labels")
+        pg_queries: list[tuple[str, SearchQuery]] = [
+            (label, query) for label, query in queries.items() if query is not None
+        ] + [
+            ("end_page2", SearchQuery(project="src:target-src", cursor=cursors["end_page2"])),
+        ]
         plans: list[tuple[str, str, Any]] = []
-        for label, query in queries.items():
-            if query is None:
-                continue
+        for label, query in pg_queries:
             captured.clear()
             store.search_items(OWNER, query)
             statement, params = next(
@@ -491,3 +664,6 @@ def test_search_cost_is_flat_and_pg_uses_indexes(db_uri: str, store: TaskBoardSt
                         assert touched <= 120, f"{label} {node} touched {touched} rows"
     finally:
         event.remove(engine, "before_cursor_execute", record)
+        if is_sqlite:
+            event.remove(engine, "connect", _on_sqlite_connect)
+            engine.dispose()

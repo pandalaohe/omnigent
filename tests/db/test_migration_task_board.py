@@ -1153,28 +1153,38 @@ def test_task_board_history_search_migration_upgrade_backfill_downgrade(db_uri: 
                 "uid",
                 "source_id",
             ]
+            assert "ix_task_board_items_project_key_text" in indexes
+            assert "ix_task_board_items_project_changed" in indexes
+            assert "ix_task_board_items_group_closed" in indexes
+            assert "task_board_item_work_labels" in inspector.get_table_names()
             if engine.dialect.name in {"postgresql", "cockroachdb"}:
                 assert "ix_task_board_items_search_trgm" in indexes
             row = conn.execute(
                 sa.text(
-                    "SELECT search_text, work_hosts, work_agents FROM task_board_items "
+                    "SELECT search_text FROM task_board_items "
                     "WHERE owner_id = :owner AND uid = 'item-0007'"
                 ),
                 {"owner": owner},
             ).one()
-            assert tuple(row) == (
-                "mig-7\nboard item 7\nwrite the docs",
-                "\nhost-1\n",
-                "\nclaude\n",
+            assert tuple(row) == ("mig-7\nboard item 7\nwrite the docs",)
+            item_lbls = set(
+                conn.execute(
+                    sa.text(
+                        "SELECT kind, value FROM task_board_item_work_labels "
+                        "WHERE owner_id = :owner AND source_id = 'feed-mig' AND uid = 'item-0007'"
+                    ),
+                    {"owner": owner},
+                ).tuples()
             )
+            assert item_lbls == {("host", "host-1"), ("agent", "claude")}
             bare = conn.execute(
                 sa.text(
-                    "SELECT search_text, work_hosts, work_agents FROM task_board_items "
+                    "SELECT search_text FROM task_board_items "
                     "WHERE owner_id = :owner AND uid = 'bare'"
                 ),
                 {"owner": owner},
             ).one()
-            assert tuple(bare) == ("", "", "")
+            assert tuple(bare) == ("",)
             backfilled = conn.execute(
                 sa.text(
                     "SELECT COUNT(*) FROM task_board_items "
@@ -1183,6 +1193,13 @@ def test_task_board_history_search_migration_upgrade_backfill_downgrade(db_uri: 
                 {"owner": owner},
             ).scalar_one()
             assert backfilled == 520
+            item_label_count = conn.execute(
+                sa.text(
+                    "SELECT COUNT(*) FROM task_board_item_work_labels WHERE owner_id = :owner"
+                ),
+                {"owner": owner},
+            ).scalar_one()
+            assert item_label_count == 1040
             labels = set(
                 conn.execute(
                     sa.text(
@@ -1199,17 +1216,82 @@ def test_task_board_history_search_migration_upgrade_backfill_downgrade(db_uri: 
                 ("host", "host-2"),
             }
 
+        # Interrupted upgrade before backfill rolls back atomically on SQLite and retries cleanly
+        # everywhere (including after committed DDL on nontransactional backends).
+        _alembic_command(db_uri, engine, "downgrade", _HISTORY_SEARCH_PARENT)
+        tripped_upgrade = False
+
+        def _interrupt_before_backfill(_conn, _cursor, statement, _params, _ctx, _em):
+            nonlocal tripped_upgrade
+            if (
+                not tripped_upgrade
+                and "FROM task_board_work_labels" in statement
+                and statement.lstrip().upper().startswith("SELECT")
+            ):
+                tripped_upgrade = True
+                raise RuntimeError("simulated interruption before backfill")
+
+        sa.event.listen(engine, "before_cursor_execute", _interrupt_before_backfill)
+        try:
+            with pytest.raises(RuntimeError, match="simulated interruption before backfill"):
+                _alembic_command(db_uri, engine, "upgrade", _HISTORY_SEARCH_REVISION)
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", _interrupt_before_backfill)
+        if engine.dialect.name == "sqlite":
+            # SQLite rolled back the DDL savepoint atomically.
+            sqlite_insp = sa.inspect(engine)
+            assert "task_board_work_labels" not in sqlite_insp.get_table_names()
+            assert "search_text" not in {
+                col["name"] for col in sqlite_insp.get_columns("task_board_items")
+            }
+        # Retry completes cleanly on all backends.
+        _alembic_command(db_uri, engine, "upgrade", _HISTORY_SEARCH_REVISION)
+        with engine.connect() as conn:
+            assert (
+                conn.execute(
+                    sa.text(
+                        "SELECT COUNT(*) FROM task_board_item_work_labels WHERE owner_id = :owner"
+                    ),
+                    {"owner": owner},
+                ).scalar_one()
+                == 1040
+            )
+
+        # Interrupted downgrade after dropping task_board_item_work_labels retries cleanly.
+        tripped_downgrade = False
+
+        def _interrupt_mid_downgrade(_conn, _cursor, statement, _params, _ctx, _em):
+            nonlocal tripped_downgrade
+            if (
+                not tripped_downgrade
+                and "DROP TABLE" in statement.upper()
+                and "task_board_work_labels" in statement
+            ):
+                tripped_downgrade = True
+                raise RuntimeError("simulated interruption during downgrade")
+
+        sa.event.listen(engine, "before_cursor_execute", _interrupt_mid_downgrade)
+        try:
+            with pytest.raises(RuntimeError, match="simulated interruption during downgrade"):
+                _alembic_command(db_uri, engine, "downgrade", _HISTORY_SEARCH_PARENT)
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", _interrupt_mid_downgrade)
+
         _alembic_command(db_uri, engine, "downgrade", _HISTORY_SEARCH_PARENT)
         inspector = sa.inspect(engine)
         assert "task_board_work_labels" not in inspector.get_table_names()
+        assert "task_board_item_work_labels" not in inspector.get_table_names()
         columns = {column["name"] for column in inspector.get_columns("task_board_items")}
-        assert not {"search_text", "work_hosts", "work_agents"} & columns
+        assert "search_text" not in columns
         indexes = {idx["name"]: idx for idx in inspector.get_indexes("task_board_items")}
         assert indexes["ix_task_board_items_key_text"]["column_names"] == [
             "workspace_id",
             "owner_id",
             "key_text",
         ]
+        assert "ix_task_board_items_project_key_text" not in indexes
+        assert "ix_task_board_items_project_changed" not in indexes
+        assert "ix_task_board_items_group_closed" not in indexes
         assert "ix_task_board_items_search_trgm" not in indexes
     finally:
         with engine.begin() as conn:
@@ -1221,6 +1303,10 @@ def test_task_board_history_search_migration_upgrade_backfill_downgrade(db_uri: 
             )
         _alembic_command(db_uri, engine, "upgrade", "head")
         with engine.begin() as conn:
+            conn.execute(
+                sa.text("DELETE FROM task_board_item_work_labels WHERE owner_id = :owner"),
+                {"owner": owner},
+            )
             conn.execute(
                 sa.text("DELETE FROM task_board_work_labels WHERE owner_id = :owner"),
                 {"owner": owner},

@@ -3180,13 +3180,6 @@ class SqlTaskBoardItem(OmnigentBase):
     search_text: Mapped[str] = mapped_column(
         String(1024), nullable=False, default="", server_default=""
     )
-    # Newline-framed distinct hosts and agents from workedBy spans.
-    work_hosts: Mapped[str] = mapped_column(
-        _task_board_key(512), nullable=False, default="", server_default=""
-    )
-    work_agents: Mapped[str] = mapped_column(
-        _task_board_key(512), nullable=False, default="", server_default=""
-    )
     __table_args__ = (
         Index("ix_task_board_items_changed", "workspace_id", "owner_id", "changed_at"),
         Index("ix_task_board_items_closed", "workspace_id", "owner_id", "closed_at"),
@@ -3205,6 +3198,24 @@ class SqlTaskBoardItem(OmnigentBase):
             "workspace_id",
             "owner_id",
             "project_key",
+            "closed_key",
+            "uid",
+            "source_id",
+        ),
+        Index(
+            "ix_task_board_items_project_changed",
+            "workspace_id",
+            "owner_id",
+            "project_key",
+            "changed_at",
+            "uid",
+            "source_id",
+        ),
+        Index(
+            "ix_task_board_items_group_closed",
+            "workspace_id",
+            "owner_id",
+            "group_id",
             "closed_key",
             "uid",
             "source_id",
@@ -3235,6 +3246,15 @@ class SqlTaskBoardItem(OmnigentBase):
             "uid",
             "source_id",
         ),
+        Index(
+            "ix_task_board_items_project_key_text",
+            "workspace_id",
+            "owner_id",
+            "project_key",
+            "key_text",
+            "uid",
+            "source_id",
+        ),
         # Alembic owns the PostgreSQL index (its migration enables pg_trgm);
         # CRDB bootstrap creates this trigram inverted index from model metadata.
         Index(
@@ -3256,6 +3276,31 @@ class SqlTaskBoardWorkLabel(OmnigentBase):
     owner_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
     kind: Mapped[str] = mapped_column(String(8), primary_key=True)
     value: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+
+
+class SqlTaskBoardItemWorkLabel(OmnigentBase):
+    """Exact indexed host/agent membership per task board item."""
+
+    __tablename__ = "task_board_item_work_labels"
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
+    )
+    owner_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(8), primary_key=True)
+    value: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    source_id: Mapped[str] = mapped_column(_task_board_key(64), primary_key=True)
+    uid: Mapped[str] = mapped_column(_task_board_key(255), primary_key=True)
+    __table_args__ = (
+        Index(
+            "ix_task_board_item_work_labels_item",
+            "workspace_id",
+            "owner_id",
+            "source_id",
+            "uid",
+            "kind",
+            "value",
+        ),
+    )
 
 
 class SqlTaskBoardCloseHour(OmnigentBase):

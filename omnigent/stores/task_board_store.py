@@ -18,7 +18,7 @@ from sqlalchemy import and_, case, delete, func, or_, select, tuple_
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, aliased
 
 from omnigent.db.db_models import (
     SqlProject,
@@ -27,6 +27,7 @@ from omnigent.db.db_models import (
     SqlTaskBoardCloseHour,
     SqlTaskBoardHistory,
     SqlTaskBoardItem,
+    SqlTaskBoardItemWorkLabel,
     SqlTaskBoardScopeCount,
     SqlTaskBoardSessionTask,
     SqlTaskBoardSource,
@@ -50,7 +51,6 @@ from omnigent.server.task_board.models import (
     WriteOutcome,
     compact_worked_by,
     extract_worked_by_sessions,
-    joined_work_labels,
     normalize_task_body,
     normalize_worked_by_session,
     planned_timestamp,
@@ -122,6 +122,7 @@ SEARCH_STATES = ("closed", "done", "cancelled", "open")
 SEARCH_SORTS = ("relevance", "end", "key", "project")
 _SEARCH_DEFAULT_DIRECTION = {"relevance": "asc", "end": "desc", "key": "asc", "project": "desc"}
 SEARCH_TEXT_LIMIT = 200
+_RELEVANCE_CANDIDATE_CAP = 2000
 
 
 @dataclass(frozen=True)
@@ -190,8 +191,12 @@ def _read_cursor(
 
 def _next_cursor(fingerprint: str, position: tuple[str, ...], **metadata: Any) -> str:
     return base64.urlsafe_b64encode(
-        json.dumps({"query": fingerprint, "position": position, **metadata}).encode()
-    ).decode()
+        json.dumps(
+            {"query": fingerprint, "position": position, **metadata},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).decode("ascii")
 
 
 def _keyset(keys: Any, values: Any, *, descending: bool = False) -> Any:
@@ -392,30 +397,108 @@ def _upsert_session_task(
 
 def _set_search_fields(
     row: SqlTaskBoardItem, body: dict[str, Any], labels: set[tuple[str, str]]
-) -> None:
+) -> set[tuple[str, str]]:
     hosts, agents = task_work_labels(body)
     row.search_text = task_search_text(body)
-    row.work_hosts = joined_work_labels(hosts)
-    row.work_agents = joined_work_labels(agents)
-    labels.update(("host", host[:128]) for host in hosts)
-    labels.update(("agent", agent[:128]) for agent in agents)
+    item_labels = {("host", host) for host in hosts} | {("agent", agent) for agent in agents}
+    labels.update(item_labels)
+    if row.group_id:
+        labels.add(("series", row.group_id[:128]))
+    return item_labels
 
 
 def _record_work_labels(session: Session, owner: str, labels: set[tuple[str, str]]) -> None:
-    """Insert labels this owner has not used before; the owner lock serializes writers."""
+    """Insert labels this owner has not used before; lookups are bounded by incoming labels."""
     if not labels:
         return
-    known = set(
-        session.execute(
-            select(SqlTaskBoardWorkLabel.kind, SqlTaskBoardWorkLabel.value).where(
-                SqlTaskBoardWorkLabel.workspace_id == current_workspace_id(),
-                SqlTaskBoardWorkLabel.owner_id == owner,
-            )
-        ).tuples()
-    )
     ws = current_workspace_id()
+    by_kind: dict[str, list[str]] = {}
+    for kind, value in labels:
+        by_kind.setdefault(kind, []).append(value)
+    known: set[tuple[str, str]] = set()
+    for kind, values in by_kind.items():
+        for offset in range(0, len(values), 200):
+            chunk = values[offset : offset + 200]
+            for value in session.scalars(
+                select(SqlTaskBoardWorkLabel.value).where(
+                    SqlTaskBoardWorkLabel.workspace_id == ws,
+                    SqlTaskBoardWorkLabel.owner_id == owner,
+                    SqlTaskBoardWorkLabel.kind == kind,
+                    SqlTaskBoardWorkLabel.value.in_(chunk),
+                )
+            ):
+                known.add((kind, value))
     for kind, value in sorted(labels - known):
         session.add(SqlTaskBoardWorkLabel(workspace_id=ws, owner_id=owner, kind=kind, value=value))
+
+
+def _sync_item_work_labels(
+    session: Session,
+    owner: str,
+    source_id: str,
+    updates: dict[str, tuple[set[tuple[str, str]], bool]],
+    preexisting_uids: set[str],
+) -> None:
+    """Maintain exact indexed host/agent membership per item without scanning unrelated rows."""
+    if not updates:
+        return
+    ws = current_workspace_id()
+    existing_by_uid: dict[str, dict[tuple[str, str], SqlTaskBoardItemWorkLabel]] = {}
+    full_replace_uids = [
+        uid
+        for uid, (_desired, preserve) in updates.items()
+        if not preserve and uid in preexisting_uids
+    ]
+    for offset in range(0, len(full_replace_uids), 500):
+        chunk = full_replace_uids[offset : offset + 500]
+        for lbl_row in session.scalars(
+            select(SqlTaskBoardItemWorkLabel).where(
+                SqlTaskBoardItemWorkLabel.workspace_id == ws,
+                SqlTaskBoardItemWorkLabel.owner_id == owner,
+                SqlTaskBoardItemWorkLabel.source_id == source_id,
+                SqlTaskBoardItemWorkLabel.uid.in_(chunk),
+            )
+        ):
+            existing_by_uid.setdefault(lbl_row.uid, {})[(lbl_row.kind, lbl_row.value)] = lbl_row
+
+    preserve_triples = [
+        (kind, value, uid)
+        for uid, (desired, preserve) in updates.items()
+        if preserve and uid in preexisting_uids
+        for kind, value in desired
+    ]
+    for offset in range(0, len(preserve_triples), 200):
+        chunk = preserve_triples[offset : offset + 200]
+        for lbl_row in session.scalars(
+            select(SqlTaskBoardItemWorkLabel).where(
+                SqlTaskBoardItemWorkLabel.workspace_id == ws,
+                SqlTaskBoardItemWorkLabel.owner_id == owner,
+                SqlTaskBoardItemWorkLabel.source_id == source_id,
+                tuple_(
+                    SqlTaskBoardItemWorkLabel.kind,
+                    SqlTaskBoardItemWorkLabel.value,
+                    SqlTaskBoardItemWorkLabel.uid,
+                ).in_(chunk),
+            )
+        ):
+            existing_by_uid.setdefault(lbl_row.uid, {})[(lbl_row.kind, lbl_row.value)] = lbl_row
+
+    for uid, (desired, preserve) in updates.items():
+        existing = existing_by_uid.get(uid, {})
+        for kind, value in sorted(desired - existing.keys()):
+            session.add(
+                SqlTaskBoardItemWorkLabel(
+                    workspace_id=ws,
+                    owner_id=owner,
+                    kind=kind,
+                    value=value,
+                    source_id=source_id,
+                    uid=uid,
+                )
+            )
+        if not preserve:
+            for key in existing.keys() - desired:
+                session.delete(existing[key])
 
 
 def _native_uid(timestamp: float) -> str:
@@ -771,6 +854,7 @@ class TaskBoardStore:
         scope_deltas: dict[tuple[str, str], int] = {}
         hour_deltas: dict[tuple[str, int], list[int]] = {}
         work_labels: set[tuple[str, str]] = set()
+        item_label_updates: dict[str, tuple[set[tuple[str, str]], bool]] = {}
         outcome = WriteOutcome()
         for task in report.tasks:
             uid = task["uid"]
@@ -812,7 +896,7 @@ class TaskBoardStore:
                 item.project_key = project_key
                 raw_key = body.get("omnigent.ai:key")
                 item.key_text = raw_key[:64] if isinstance(raw_key, str) else ""
-                _set_search_fields(item, body, work_labels)
+                item_labels = _set_search_fields(item, body, work_labels)
                 item.source_updated, item.sequence, item.changed_at = (
                     updated,
                     sequence,
@@ -820,6 +904,7 @@ class TaskBoardStore:
                 )
                 raw_compacted = task.get("omnigent.ai:workedByCompacted")
                 preserve_existing = type(raw_compacted) is int and raw_compacted > 0
+                item_label_updates[uid] = (item_labels, preserve_existing)
                 session_updates[uid] = (
                     extract_worked_by_sessions(task.get("omnigent.ai:workedBy")),
                     preserve_existing,
@@ -862,6 +947,8 @@ class TaskBoardStore:
             self._sync_report_session_tasks(
                 session, owner, source_id, session_updates, preexisting_uids
             )
+        if item_label_updates:
+            _sync_item_work_labels(session, owner, source_id, item_label_updates, preexisting_uids)
         _record_work_labels(session, owner, work_labels)
         if report.group is not None and complete:
             version = report.group["updated"]
@@ -1516,8 +1603,21 @@ class TaskBoardStore:
             raw_key = body.get("omnigent.ai:key")
             row.key_text = raw_key[:64] if isinstance(raw_key, str) else ""
             native_labels: set[tuple[str, str]] = set()
-            _set_search_fields(row, body, native_labels)
+            native_item_labels = _set_search_fields(row, body, native_labels)
             _record_work_labels(session, owner, native_labels)
+            native_compacted = body.get("omnigent.ai:workedByCompacted")
+            _sync_item_work_labels(
+                session,
+                owner,
+                NATIVE_SOURCE,
+                {
+                    item_id: (
+                        native_item_labels,
+                        type(native_compacted) is int and native_compacted > 0,
+                    )
+                },
+                set() if creating else {item_id},
+            )
             if progress in OPEN_PROGRESS:
                 row.closed_at = None
                 row.closed_seen_at = None
@@ -2298,6 +2398,7 @@ class TaskBoardStore:
             if is_counter_visible(source):
                 self._adjust_source_visibility_counters(session, owner, source_id, add=False)
             for model in (
+                SqlTaskBoardItemWorkLabel,
                 SqlTaskBoardSessionTask,
                 SqlTaskBoardHistory,
                 SqlTaskBoardItem,
@@ -2442,7 +2543,40 @@ class TaskBoardStore:
             ]
             if not visible:
                 return [], None
-            statement = select(item).where(*self._scope(item, owner), item.source_id.in_(visible))
+            label_filters = [
+                (kind, value)
+                for kind, value in (("host", query.host), ("agent", query.agent))
+                if value is not None
+            ]
+            label_driven = bool(label_filters) and query.project is None and query.series is None
+            if label_driven:
+                first_kind, first_value = label_filters[0]
+                primary_lbl = aliased(SqlTaskBoardItemWorkLabel)
+                statement = (
+                    select(item)
+                    .select_from(primary_lbl)
+                    .join(
+                        item,
+                        and_(
+                            item.workspace_id == primary_lbl.workspace_id,
+                            item.owner_id == primary_lbl.owner_id,
+                            item.source_id == primary_lbl.source_id,
+                            item.uid == primary_lbl.uid,
+                        ),
+                    )
+                    .where(
+                        *self._scope(primary_lbl, owner),
+                        primary_lbl.kind == first_kind,
+                        primary_lbl.value == first_value,
+                        item.source_id.in_(visible),
+                    )
+                )
+                remaining_labels = label_filters[1:]
+            else:
+                statement = select(item).where(
+                    *self._scope(item, owner), item.source_id.in_(visible)
+                )
+                remaining_labels = label_filters
             if is_open:
                 statement = statement.where(item.progress.in_(OPEN_PROGRESS))
             else:
@@ -2461,21 +2595,61 @@ class TaskBoardStore:
                 statement = statement.where(time_column >= after_ts)
             if before_ts is not None:
                 statement = statement.where(time_column < before_ts)
-            for column, value in ((item.work_hosts, query.host), (item.work_agents, query.agent)):
-                if value is not None:
-                    statement = statement.where(column.contains(f"\n{value}\n", autoescape=True))
+            for kind, value in remaining_labels:
+                lbl = aliased(SqlTaskBoardItemWorkLabel)
+                statement = statement.join(
+                    lbl,
+                    and_(
+                        lbl.workspace_id == item.workspace_id,
+                        lbl.owner_id == item.owner_id,
+                        lbl.source_id == item.source_id,
+                        lbl.uid == item.uid,
+                    ),
+                ).where(
+                    *self._scope(lbl, owner),
+                    lbl.kind == kind,
+                    lbl.value == value,
+                )
             if term:
                 statement = statement.where(item.search_text.contains(term, autoescape=True))
-            if position:
-                if sort != "relevance":
+            ordered = [key.desc() if descending else key.asc() for key in keys]
+            if sort == "relevance":
+                # Keep label-only queries driving from task_board_item_work_labels instead of
+                # walking ix_task_board_items_closed_key across unrelated rows on SQLite.
+                order_time = (
+                    (time_column + 0)
+                    if label_driven and after_ts is None and before_ts is None
+                    else time_column
+                )
+                candidates = (
+                    statement.with_only_columns(item.source_id, item.uid)
+                    .order_by(order_time.desc(), item.uid.desc(), item.source_id.desc())
+                    .limit(_RELEVANCE_CANDIDATE_CAP)
+                    .subquery()
+                )
+                ranked_stmt = (
+                    select(item, rank)
+                    .join(
+                        candidates,
+                        and_(
+                            item.source_id == candidates.c.source_id,
+                            item.uid == candidates.c.uid,
+                        ),
+                    )
+                    .where(*self._scope(item, owner))
+                )
+                if position:
+                    ranked_stmt = ranked_stmt.where(_keyset(keys, position, descending=descending))
+                rows = session.execute(ranked_stmt.order_by(*ordered).limit(query.limit + 1)).all()
+            else:
+                if position:
                     lead = keys[0]
                     statement = statement.where(
                         lead <= position[0] if descending else lead >= position[0]
                     )
-                statement = statement.where(_keyset(keys, position, descending=descending))
-            ordered = [key.desc() if descending else key.asc() for key in keys]
-            select_rank = statement.add_columns(rank) if rank is not None else statement
-            rows = session.execute(select_rank.order_by(*ordered).limit(query.limit + 1)).all()
+                    statement = statement.where(_keyset(keys, position, descending=descending))
+                select_rank = statement.add_columns(rank) if rank is not None else statement
+                rows = session.execute(select_rank.order_by(*ordered).limit(query.limit + 1)).all()
             page = rows[: query.limit]
             entries = self._entries(session, owner, [row[0] for row in page], history=False)
             if rank is not None:
@@ -2507,16 +2681,19 @@ class TaskBoardStore:
         return self._read("search_tasks", read)
 
     def read_search_options(self, owner: str) -> dict[str, list[str]]:
-        """Hosts and agents this owner's tasks were worked on, for history filters."""
+        """Hosts, agents, and series this owner's tasks have used, for history filters."""
 
         def read(session: Session) -> dict[str, list[str]]:
-            options: dict[str, list[str]] = {"hosts": [], "agents": []}
+            options: dict[str, list[str]] = {"hosts": [], "agents": [], "series": []}
+            buckets = {"host": "hosts", "agent": "agents", "series": "series"}
             for kind, value in session.execute(
                 select(SqlTaskBoardWorkLabel.kind, SqlTaskBoardWorkLabel.value)
                 .where(*self._scope(SqlTaskBoardWorkLabel, owner))
                 .order_by(SqlTaskBoardWorkLabel.kind, SqlTaskBoardWorkLabel.value)
             ):
-                options["hosts" if kind == "host" else "agents"].append(value)
+                bucket = buckets.get(kind)
+                if bucket is not None:
+                    options[bucket].append(value)
             return options
 
         return self._read("read_task_search_options", read)

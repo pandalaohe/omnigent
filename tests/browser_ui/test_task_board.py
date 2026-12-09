@@ -292,6 +292,17 @@ def test_task_board_display_switch_and_source_list(
 
     browser_contract.json("/v1/me/tasks/search", history_search)
     browser_contract.json(
+        "/v1/me/tasks/sources/example/display",
+        {
+            "display": {
+                "version": 1,
+                "asOf": "2026-11-06T07:00:00Z",
+                "timeZone": "UTC",
+                "identity": {"label": source_name},
+            }
+        },
+    )
+    browser_contract.json(
         "/v1/me/tasks/item",
         lambda request: {
             "uid": "retry"
