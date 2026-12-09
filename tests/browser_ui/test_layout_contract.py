@@ -5,9 +5,10 @@ import re
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
 import pytest
-from playwright.sync_api import Page, Route, expect
+from playwright.sync_api import Page, Request, Route, expect
 
 from omnigent.server.routes.artifacts import _inject_in_frame_assets
 from tests.browser_ui._layout_helpers import assert_layout
@@ -87,6 +88,7 @@ def test_task_board_status_and_detail_layout(
     browser_contract.json("/v1/me/tasks", {"entries": [task], "updated": task["updated"]})
     browser_contract.json("/v1/me/tasks/item", task)
     browser_contract.json("/v1/me/tasks/history", {"entries": []})
+    browser_contract.json("/v1/me/tasks/by-session", {"session": "", "entries": []})
     browser_contract.json("/v1/me/usage", {"accounts": []})
     browser_contract.json("/v1/system/status", {"hosts": [], "findings": [], "level": "ok"})
     browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
@@ -180,28 +182,257 @@ def test_task_board_status_and_detail_layout(
         panel.screenshot(path=str(Path(output_path) / "task-board-reply-tiers-scrolled-390.png"))
     waiting.click()
     tree = page.get_by_role("region", name="Sessions", exact=True)
-    expect(tree.get_by_role("heading", name=projects[0]["name"])).to_be_visible()
     expect(
         tree.get_by_role("button", name="Session details: Recovery 0")
     ).to_have_accessible_description("Waiting for your reply")
-    pane = tree.locator(".tb-fixed-pane-body").first
-    next_page = tree.get_by_role("button", name="Next page", exact=True)
+    # Default Running scope shows Recovery 0; switch to Online to inspect all 7.
+    tree.get_by_role("button", name=re.compile(r"^Online")).click()
     page.mouse.move(0, 0)
+    assert_layout(tree, f"task-board-session-tree-{width}", Path(output_path))
     tree.screenshot(path=str(Path(output_path) / f"task-board-session-tree-{width}.png"))
-    seen = set()
-    for _ in projects:
-        assert pane.evaluate("pane => pane.scrollHeight <= pane.clientHeight + 1"), pane.evaluate(
-            "pane => [pane.scrollHeight, pane.clientHeight]"
+    assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
+    seen = set(
+        tree.locator(".tb-session-line.root").evaluate_all(
+            "rows => rows.map(row => row.dataset.sessionId)"
         )
-        seen.update(
-            pane.locator(".tb-session-line.root").evaluate_all(
-                "rows => rows.map(row => row.dataset.sessionId)"
-            )
-        )
-        if next_page.is_disabled():
-            break
-        next_page.click()
+    )
     assert seen == {row["id"] for row in session_rows}
+
+
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_task_board_sessions_and_hosts_layout(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    now_ts = time.time()
+    browser_contract.json(
+        "/v1/info", {"task_board_enabled": True, "single_user": True, "features": {}}
+    )
+    browser_contract.json(
+        "/v1/me/tasks/sources", {"sources": [{"id": "example", "name": "Example"}]}
+    )
+    bound_task = {
+        "uid": "sess-task-1",
+        "title": "Build aligned sessions view and vertical host cards",
+        "updated": now_iso,
+        "progress": "in-process",
+        "omnigent.ai:source": "example",
+        "omnigent.ai:key": "APP-104",
+        "omnigent.ai:next": "Verify desktop and 390 px layout",
+        "omnigent.ai:workedBy": [{"session": "child-1", "from": now_iso}],
+    }
+    browser_contract.json("/v1/me/tasks", {"entries": [bound_task], "updated": now_iso})
+    browser_contract.json("/v1/me/tasks/item", bound_task)
+    browser_contract.json("/v1/me/tasks/history", {"entries": []})
+    by_session_calls: list[str] = []
+
+    def by_session_handler(request: Request) -> dict[str, object]:
+        by_session_calls.append(request.url)
+        sid = (parse_qs(urlparse(request.url).query).get("session") or [""])[0]
+        if sid == "child-1":
+            return {
+                "session": sid,
+                "entries": [
+                    {
+                        **bound_task,
+                        "omnigent.ai:sessionWork": {"firstAt": now_iso, "lastAt": now_iso},
+                    }
+                ],
+            }
+        return {"session": sid, "entries": []}
+
+    browser_contract.json("/v1/me/tasks/by-session", by_session_handler)
+    browser_contract.json("/v1/me/usage", {"accounts": []})
+    browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
+    browser_contract.json(
+        "/v1/system/status",
+        {
+            "hosts": [
+                {
+                    "host_id": "h-mac",
+                    "owner": None,
+                    "name": "mac-station.example.test",
+                    "state": "online",
+                    "since": None,
+                    "last_snapshot": {
+                        "sampled_at": now_iso,
+                        "interval_s": 60,
+                        "machine": {
+                            "cpu_pct": 88,
+                            "cpu_pct_60s": 88,
+                            "mem_used": 70,
+                            "mem_total": 100,
+                            "disk_used": 50,
+                            "disk_total": 100,
+                            "load1": 82.8,
+                            "user_idle_s": 1800,
+                        },
+                        "processes": [],
+                        "runner_count": 3,
+                        "sampler_cpu_ms": 5,
+                        "monitor_rss_delta": 0,
+                    },
+                    "last_runner_count": 3,
+                    "load_per_core": 6.9,
+                    "cpu_count": 12,
+                    "cpu_pct": {"10s": 90, "60s": 88},
+                    "level_basis": "load",
+                    "level": "new_session_hold",
+                    "level_since": now_iso,
+                    "lines": {"heavy": 4, "new_session": 5},
+                    "mem_pct": 70,
+                    "queued_children": 1,
+                },
+                {
+                    "host_id": "h-win",
+                    "owner": None,
+                    "name": "win-station.example.test",
+                    "state": "online",
+                    "since": None,
+                    "last_snapshot": {
+                        "sampled_at": now_iso,
+                        "interval_s": 60,
+                        "machine": {
+                            "cpu_pct": 56,
+                            "cpu_pct_60s": 56,
+                            "mem_used": 49,
+                            "mem_total": 100,
+                            "disk_used": 40,
+                            "disk_total": 100,
+                            "load1": None,
+                            "user_idle_s": 30,
+                        },
+                        "processes": [],
+                        "runner_count": 1,
+                        "sampler_cpu_ms": 4,
+                        "monitor_rss_delta": 0,
+                    },
+                    "last_runner_count": 1,
+                    "load_per_core": None,
+                    "cpu_count": 24,
+                    "cpu_pct": {"10s": 52, "60s": 56},
+                    "level_basis": "cpu",
+                    "level": "spare",
+                    "cpu_lines": {"heavy": 85, "new_session": 95},
+                    "mem_pct": 49,
+                    "gpu": {"util_pct": 74, "vram_used_mb": 8000, "vram_total_mb": 16000},
+                    "queued_children": 0,
+                },
+            ],
+            "findings": [],
+            "level": "ok",
+        },
+    )
+    browser_contract.json(
+        "/v1/sessions/projects",
+        [
+            {"id": "p-app", "name": "Core App"},
+            {"id": "p-docs", "name": "Docs"},
+        ],
+    )
+    sessions_data = [
+        {
+            "id": "parent-1",
+            "title": "Release coordinator",
+            "status": "idle",
+            "agent_id": "claude",
+            "host_id": "h-mac",
+            "project_id": "p-app",
+            "updated_at": now_ts - 60,
+            "last_message_preview": "Tracking active slices across workers.",
+        },
+        {
+            "id": "child-1",
+            "title": "Sessions page worker",
+            "status": "running",
+            "parent_session_id": "parent-1",
+            "agent_id": "codex",
+            "host_id": "h-mac",
+            "project_id": "p-app",
+            "updated_at": now_ts - 5,
+            "last_message_preview": "Implementing aligned columns and detail drawer.",
+            "todos": [
+                {"content": "Write RED tests", "status": "completed"},
+                {
+                    "content": "Implement UI",
+                    "status": "in_progress",
+                    "activeForm": "Implementing UI",
+                },
+                {"content": "Verify layout", "status": "pending"},
+            ],
+        },
+        {
+            "id": "wait-1",
+            "title": "Design review",
+            "status": "idle",
+            "reply_state": "needs_reply",
+            "agent_id": "claude",
+            "host_id": "h-win",
+            "project_id": "p-docs",
+            "updated_at": now_ts - 120,
+            "last_message_preview": "Ready for your sign-off on the vertical host card.",
+        },
+        {
+            "id": "idle-1",
+            "title": "Background helper",
+            "status": "idle",
+            "agent_id": "pi",
+            "host_id": "h-win",
+            "project_id": "p-docs",
+            "updated_at": now_ts - 600,
+        },
+    ]
+    browser_contract.json(
+        "/v1/sessions",
+        lambda request: list_payload([] if "archived_only" in request.url else sessions_data),
+    )
+    for row in sessions_data:
+        browser_contract.json(f"/v1/sessions/{row['id']}", row)
+
+    page.set_viewport_size({"width": width, "height": height})
+    page.goto(appearance_url + "/frame/task-board")
+    region = page.get_by_role("region", name="Sessions", exact=True)
+    expect(
+        region.get_by_role("button", name="Session details: Sessions page worker")
+    ).to_be_visible()
+    expect(region.get_by_role("button", name="Session details: Background helper")).to_have_count(
+        0
+    )
+    assert by_session_calls == []
+    assert_layout(region, f"tkb-s10-sessions-{width}", Path(output_path))
+    assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
+    page.screenshot(path=str(Path(output_path) / f"tkb-s10-sessions-{width}.png"), full_page=True)
+
+    # Open child-1 detail and verify S9 by-session fetch + Plan steps
+    region.get_by_role("button", name="Session details: Sessions page worker").click()
+    side = page.get_by_role("complementary", name="Selected item details")
+    expect(side.get_by_text("Build aligned sessions view and vertical host cards")).to_be_visible()
+    expect(side.get_by_text("Write RED tests")).to_be_visible()
+    assert len(by_session_calls) >= 1
+    assert_layout(side, f"tkb-s10-session-detail-{width}", Path(output_path))
+    assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
+    page.screenshot(
+        path=str(Path(output_path) / f"tkb-s10-session-detail-{width}.png"), full_page=True
+    )
+    side.get_by_role("button", name="Close details panel", exact=True).click()
+
+    # Open Hosts panel and verify Windows CPU-basis card + automatic hold note (no Unknown)
+    hosts_band = page.get_by_role("region", name="Hosts", exact=True)
+    expect(hosts_band).not_to_contain_text("Unknown")
+    hosts_band.locator(".tb-hostbox").click()
+    hosts_panel = page.locator(".tb-attention").filter(has=page.locator(".tb-host-rail"))
+    expect(hosts_panel.get_by_text("56%")).to_be_visible()
+    expect(hosts_panel.get_by_text("Spare")).to_be_visible()
+    expect(hosts_panel.get_by_text("New sessions paused")).to_be_visible()
+    expect(hosts_panel).not_to_contain_text("Unknown")
+    assert_layout(hosts_panel, f"tkb-s10-hosts-{width}", Path(output_path))
+    assert page.evaluate("() => document.documentElement.scrollWidth <= innerWidth")
+    page.screenshot(path=str(Path(output_path) / f"tkb-s10-hosts-{width}.png"), full_page=True)
 
 
 @pytest.mark.parametrize(("width", "height"), _VIEWPORTS)

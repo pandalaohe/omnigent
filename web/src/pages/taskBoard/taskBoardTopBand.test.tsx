@@ -522,3 +522,73 @@ it("picks an online linked session over a later disconnected one for a waiting t
   );
   expect(result.waiting[0].native?.id).toBe("live");
 });
+
+it("classifies Windows CPU-basis hosts without showing Unknown and renders vertical cards with hold explanation", () => {
+  const winHost: SystemStatusHost = {
+    host_id: "h-win",
+    name: "win-workstation",
+    owner: null,
+    state: "online",
+    since: null,
+    last_snapshot: {
+      sampled_at: "2026-11-12T04:00:00Z",
+      interval_s: 60,
+      machine: {
+        cpu_pct: 56,
+        cpu_pct_60s: 56,
+        mem_used: 49,
+        mem_total: 100,
+        disk_used: 50,
+        disk_total: 100,
+        load1: null,
+      },
+      processes: [],
+      runner_count: 1,
+      sampler_cpu_ms: 5,
+      monitor_rss_delta: 0,
+    },
+    last_runner_count: 1,
+    load_per_core: null,
+    cpu_count: 24,
+    cpu_pct: { "10s": 52, "60s": 56 },
+    level_basis: "cpu",
+    level: "spare",
+    cpu_lines: { heavy: 85, new_session: 95 },
+    mem_pct: 49,
+    gpu: { util_pct: 74, vram_used_mb: 8000, vram_total_mb: 16000 },
+    queued_children: 0,
+  };
+  const posixHold: SystemStatusHost = {
+    host_id: "h-mac",
+    name: "mac-workstation",
+    owner: null,
+    state: "online",
+    since: null,
+    last_snapshot: null,
+    last_runner_count: 2,
+    load_per_core: 6.9,
+    cpu_count: 12,
+    cpu_pct: { "10s": 90, "60s": 88 },
+    level_basis: "load",
+    level: "new_session_hold",
+    level_since: "2026-11-12T03:55:00Z",
+    lines: { heavy: 4, new_session: 5 },
+    mem_pct: 70,
+    queued_children: 2,
+  };
+  const reading = hostReading(winHost);
+  expect(reading.basis).toBe("cpu");
+  expect(reading.cpu).toBe(56);
+  expect(reading.ratio).toBeCloseTo(56 / 85, 4);
+  render(<TaskBoardHostsPanel hosts={[posixHold, winHost]} />);
+  const pane = screen.getByRole("region", { name: "Hosts" });
+  expect(pane.querySelector(".tb-host-rail")).toBeTruthy();
+  const winCard = within(pane).getByRole("heading", { name: "win-work" }).closest("article")!;
+  expect(winCard.textContent).toContain("56%");
+  expect(winCard.textContent).toContain("74%");
+  expect(winCard.textContent).not.toContain("Unknown");
+  const macCard = within(pane).getByRole("heading", { name: "mac-work" }).closest("article")!;
+  expect(macCard.textContent).toContain("6.9");
+  expect(macCard.textContent).toContain("New sessions paused");
+  expect(macCard.textContent).toContain("automatically");
+});
