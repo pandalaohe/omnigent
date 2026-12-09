@@ -267,6 +267,7 @@ def upgrade() -> None:
         )
     bind = op.get_bind()
     with sqlite_ddl_savepoint("a90_upgrade"):
+        flush_cockroachdb_schema_change()
         inspector = sa.inspect(bind)
         item_cols = {col["name"] for col in inspector.get_columns("task_board_items")}
         if "search_text" not in item_cols:
@@ -278,6 +279,7 @@ def upgrade() -> None:
         if key_cols != _WIDE_KEY_COLS:
             if key_cols is not None:
                 op.drop_index(_KEY_INDEX, table_name="task_board_items")
+                flush_cockroachdb_schema_change()
             op.create_index(_KEY_INDEX, "task_board_items", _WIDE_KEY_COLS)
         if not _has_index(inspector, "task_board_items", _PROJECT_KEY_INDEX):
             op.create_index(
@@ -335,6 +337,7 @@ def upgrade() -> None:
         ]:
             if _has_index(inspector, _ITEM_LABELS_TABLE, _ITEM_LABELS_INDEX):
                 op.drop_index(_ITEM_LABELS_INDEX, table_name=_ITEM_LABELS_TABLE)
+                flush_cockroachdb_schema_change()
             op.create_index(
                 _ITEM_LABELS_INDEX,
                 _ITEM_LABELS_TABLE,
@@ -379,6 +382,7 @@ def downgrade() -> None:
     _preflight_deeper_downgrade()
     bind = op.get_bind()
     with sqlite_ddl_savepoint("a90_downgrade"):
+        flush_cockroachdb_schema_change()
         inspector = sa.inspect(bind)
         if op.get_context().dialect.name in {"postgresql", "cockroachdb"} and _has_index(
             inspector, "task_board_items", _TRGM_INDEX
@@ -400,6 +404,7 @@ def downgrade() -> None:
         if key_cols != _NARROW_KEY_COLS:
             if key_cols is not None:
                 op.drop_index(_KEY_INDEX, table_name="task_board_items")
+                flush_cockroachdb_schema_change()
             op.create_index(_KEY_INDEX, "task_board_items", _NARROW_KEY_COLS)
         flush_cockroachdb_schema_change()
         item_cols = {col["name"] for col in sa.inspect(bind).get_columns("task_board_items")}

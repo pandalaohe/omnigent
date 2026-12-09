@@ -2617,7 +2617,7 @@ class TaskBoardStore:
                 # Keep label-only queries driving from task_board_item_work_labels instead of
                 # walking ix_task_board_items_closed_key across unrelated rows on SQLite.
                 order_time = (
-                    (time_column + 0)
+                    (time_column + 0.0)
                     if label_driven and after_ts is None and before_ts is None
                     else time_column
                 )
