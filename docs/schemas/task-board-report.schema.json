@@ -158,6 +158,10 @@
         "name": {
           "type": "string",
           "maxLength": 128
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 500
         }
       }
     },

@@ -57,6 +57,7 @@ import { boardExitProps } from "@/lib/boardFrame";
 import type { SystemStatusView } from "@/hooks/useSystemStatus";
 import { hostLabel, Tag } from "./boardTags";
 import { TaskAttentionBlocks } from "./TaskAttentionBlocks";
+import { clipDisplayWidth, isClippedDisplayWidth } from "./taskBoardWidth";
 import "./taskBoardDetail.css";
 
 export const taskTitle = (task: BoardTask) => activityTaskName(task);
@@ -577,6 +578,17 @@ export function TaskBoardDetail({
       )}
     </div>
   );
+  const fullTaskKey =
+    display?.identity?.key?.trim() || current["omnigent.ai:key"]?.trim() || undefined;
+  const fullGroupName =
+    display?.identity?.groupLabel?.trim() ||
+    current["omnigent.ai:group"]?.name?.trim() ||
+    undefined;
+  const groupDescription = current["omnigent.ai:group"]?.description?.trim() || undefined;
+  const showFullIdentity =
+    (Boolean(fullTaskKey) && isClippedDisplayWidth(fullTaskKey!)) ||
+    (Boolean(fullGroupName) && isClippedDisplayWidth(fullGroupName!)) ||
+    Boolean(groupDescription);
   return (
     <section
       className={`tb-dc state-${state}${inSidePanel ? " in-side-panel" : ""}`}
@@ -597,8 +609,8 @@ export function TaskBoardDetail({
         >
           {taskTitle(current)}
         </button>
-        {activityTaskKey(current) && <code>{activityTaskKey(current)}</code>}
-        <span className="tb-dc-group">
+        {fullTaskKey && <code title={fullTaskKey}>{clipDisplayWidth(fullTaskKey)}</code>}
+        <span className="tb-dc-group" title={fullGroupName}>
           {display?.identity?.groupBadge && (
             <span
               className="tb-dc-group-badge"
@@ -607,12 +619,27 @@ export function TaskBoardDetail({
               {activityName(display.identity.groupBadge) ?? t("g6.other")}
             </span>
           )}
-          {activityName(display?.identity?.groupLabel, current["omnigent.ai:group"]?.name)}
+          {fullGroupName ? clipDisplayWidth(fullGroupName) : null}
         </span>
         <button type="button" aria-label={t("detail.close")} onClick={onClose}>
           <XIcon size={15} />
         </button>
       </header>
+      {showFullIdentity && (
+        <div className="tb-dc-full-identity">
+          {fullTaskKey && isClippedDisplayWidth(fullTaskKey) && (
+            <span>
+              <strong>{t("detail.fullKey")}</strong> <code>{fullTaskKey}</code>
+            </span>
+          )}
+          {fullGroupName && isClippedDisplayWidth(fullGroupName) && (
+            <span>
+              <strong>{t("detail.fullSeries")}</strong> {fullGroupName}
+            </span>
+          )}
+          {groupDescription && <span className="tb-dc-group-desc">{groupDescription}</span>}
+        </div>
+      )}
       {inSidePanel && (
         <>
           <div className="tb-session-tags tb-dc-tags">
@@ -633,7 +660,15 @@ export function TaskBoardDetail({
             />
             <Tag
               kind="project"
-              text={display?.identity?.groupLabel ?? current["omnigent.ai:group"]?.name ?? ""}
+              text={clipDisplayWidth(
+                fullGroupName ??
+                  display?.identity?.groupLabel ??
+                  current["omnigent.ai:group"]?.name ??
+                  "",
+              )}
+              title={
+                fullGroupName ?? display?.identity?.groupLabel ?? current["omnigent.ai:group"]?.name
+              }
             />
             <Tag
               kind="kind"
@@ -778,7 +813,11 @@ export function TaskBoardDetail({
                       {target ? (
                         <button type="button" onClick={() => onSelect(target)}>
                           <TargetIcon size={12} />
-                          {activityTaskKey(target) && <b>{activityTaskKey(target)}</b>}
+                          {activityTaskKey(target) && (
+                            <b title={activityTaskKey(target)}>
+                              {clipDisplayWidth(activityTaskKey(target)!)}
+                            </b>
+                          )}
                           {inSidePanel ? (
                             <Tag kind="dim" text={taskTitle(target)} />
                           ) : (

@@ -1443,9 +1443,351 @@ describe("TaskBoardNavBadge, route star ordering, and real project-lane create",
         "/v1/me/tasks/native",
         expect.objectContaining({
           method: "POST",
-          body: expect.stringContaining('"group":{"id":"proj-1","name":"Omnigent Core"}'),
+          body: expect.stringContaining('"project":"proj-1"'),
         }),
       ),
+    );
+  });
+
+  it("shows live 20-column counters in TaskNativeCreate, blocks over-limit save, and submits key + new series", async () => {
+    let postBody: Record<string, unknown> | null = null;
+    mocks.fetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === "/v1/me/tasks/native" && init?.method === "POST") {
+        postBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return Response.json({
+          uid: "n-key-1",
+          title: String(postBody.title),
+          progress: "needs-action",
+          "omnigent.ai:source": "native",
+          "omnigent.ai:key": postBody.key,
+          "omnigent.ai:group": { id: "ser-1", name: postBody.series },
+        });
+      }
+      return Response.json({});
+    });
+
+    const onCreated = vi.fn();
+    renderWithQuery(<TaskNativeCreate sessions={[]} onCreated={onCreated} />);
+    fireEvent.click(screen.getByRole("button", { name: "New task" }));
+    fireEvent.change(screen.getByLabelText("Quick add task"), {
+      target: { value: "Keyed native task" },
+    });
+
+    const keyInput = screen.getByLabelText(/Key \(optional\)/);
+    fireEvent.change(keyInput, { target: { value: "网站首页改版第二阶段-导航" } });
+    expect(screen.getByTestId("native-create-key-counter")).toHaveTextContent("25 / 20 cols");
+    expect(screen.getByTestId("native-create-key-counter")).toHaveClass("is-over");
+    expect(screen.getByRole("button", { name: "Create task" })).toBeDisabled();
+
+    // Fix key to valid 6 cols and enter over-limit new series -> still blocked
+    fireEvent.change(keyInput, { target: { value: "WEB-12" } });
+    expect(screen.getByTestId("native-create-key-counter")).toHaveTextContent("6 / 20 cols");
+
+    fireEvent.change(screen.getByLabelText("Series (optional)"), {
+      target: { value: "__new" },
+    });
+    const seriesInput = screen.getByLabelText(/New series name/);
+    fireEvent.change(seriesInput, { target: { value: "任务看板重设计第四步骤" } });
+    expect(screen.getByTestId("native-create-series-counter")).toHaveTextContent("22 / 20 cols");
+    expect(screen.getByRole("button", { name: "Create task" })).toBeDisabled();
+
+    // Fix series to valid 8 cols -> submit succeeds with key + series
+    fireEvent.change(seriesInput, { target: { value: "网站改版" } });
+    expect(screen.getByTestId("native-create-series-counter")).toHaveTextContent("8 / 20 cols");
+    const submitBtn = screen.getByRole("button", { name: "Create task" });
+    expect(submitBtn).not.toBeDisabled();
+    fireEvent.click(submitBtn);
+    await waitFor(() => expect(onCreated).toHaveBeenCalled());
+    expect(postBody).toMatchObject({
+      title: "Keyed native task",
+      key: "WEB-12",
+      series: "网站改版",
+    });
+  });
+
+  it("renames a native series inline with 20-column counter and shows full text for clipped series headers", async () => {
+    let patchBody: Record<string, unknown> | null = null;
+    mocks.fetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === "/v1/me/tasks/native/series" && init?.method === "PATCH") {
+        patchBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return Response.json({
+          project: "proj-1",
+          series_id: "ser-wide",
+          name: patchBody.name,
+          updated: 1,
+        });
+      }
+      return Response.json({});
+    });
+
+    const longSeriesName = "任务看板重设计第四步骤扩展";
+    const nativeTask: BoardTask = {
+      uid: "n-ser-1",
+      title: "Task in series",
+      progress: "in-process",
+      updated: "2026-12-08T08:00:00Z",
+      "omnigent.ai:source": "native",
+      "omnigent.ai:project": "proj-1",
+      "omnigent.ai:group": {
+        id: "ser-wide",
+        name: longSeriesName,
+        description: "Series full description",
+      },
+    };
+    renderWithQuery(
+      <MemoryRouter>
+        <TaskBoardRoutes
+          tasks={[nativeTask]}
+          sources={[{ id: "native", name: "Omnigent", source: null }]}
+          sessions={[]}
+          aliases={{}}
+          mode="group"
+          onMode={() => {}}
+          focus={[]}
+          onFocus={() => {}}
+          onSelect={() => {}}
+          scheduled={[]}
+        />
+      </MemoryRouter>,
+    );
+
+    // Header clips heading to <= 20 cols while visibly rendering full series name + description.
+    expect(screen.getByRole("heading", { level: 3 })).toHaveTextContent("任务看板重设计第四…");
+    expect(screen.getByText(longSeriesName)).toBeVisible();
+    expect(screen.getByText("Series full description")).toBeVisible();
+
+    // Open inline series rename: over-limit draft disables Save; valid draft calls PATCH.
+    fireEvent.click(screen.getByRole("button", { name: "Rename series" }));
+    const renameInput = screen.getByLabelText("Series name");
+    expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+    fireEvent.change(renameInput, { target: { value: "首页改版" } });
+    expect(screen.getByRole("button", { name: "Save" })).not.toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(patchBody).toEqual({
+        project: "proj-1",
+        series_id: "ser-wide",
+        name: "首页改版",
+      }),
+    );
+  });
+
+  it("keeps native series lanes separate across projects with the same series id and preserves colons in header/draft", async () => {
+    const patches: Record<string, unknown>[] = [];
+    mocks.fetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === "/v1/me/tasks/native/series" && init?.method === "PATCH") {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>;
+        patches.push(body);
+        return Response.json({
+          project: body.project,
+          series_id: body.series_id,
+          name: body.name,
+          updated: 1,
+        });
+      }
+      return Response.json({});
+    });
+
+    const taskA: BoardTask = {
+      uid: "n-a-1",
+      title: "Alpha design task",
+      progress: "in-process",
+      updated: "2026-12-08T08:00:00Z",
+      "omnigent.ai:source": "native",
+      "omnigent.ai:project": "proj-a",
+      "omnigent.ai:group": { id: "design", name: "Web: API" },
+    };
+    const taskB: BoardTask = {
+      uid: "n-b-1",
+      title: "Beta design task",
+      progress: "in-process",
+      updated: "2026-12-08T09:00:00Z",
+      "omnigent.ai:source": "native",
+      "omnigent.ai:project": "proj-b",
+      "omnigent.ai:group": { id: "design", name: "Mobile: UI" },
+    };
+
+    renderWithQuery(
+      <MemoryRouter>
+        <TaskBoardRoutes
+          tasks={[taskA, taskB]}
+          sources={[{ id: "native", name: "Omnigent", source: null }]}
+          sessions={[]}
+          aliases={{}}
+          mode="group"
+          onMode={() => {}}
+          focus={[]}
+          onFocus={() => {}}
+          onSelect={() => {}}
+          scheduled={[]}
+        />
+      </MemoryRouter>,
+    );
+
+    const headings = screen.getAllByRole("heading", { level: 3 }).map((h) => h.textContent);
+    expect(headings).toHaveLength(2);
+    expect(headings).toContain("Web: API");
+    expect(headings).toContain("Mobile: UI");
+
+    // Open rename on the "Web: API" lane and verify draft keeps full "Web: API" and PATCH targets proj-a.
+    const webHeading = screen.getByRole("heading", { level: 3, name: "Web: API" });
+    const webHeadRow = webHeading.closest(".rt-route-label-head") as HTMLElement;
+    const renameBtn = Array.from(webHeadRow.querySelectorAll("button")).find(
+      (btn) => btn.getAttribute("aria-label") === "Rename series",
+    );
+    expect(renameBtn).toBeDefined();
+    fireEvent.click(renameBtn!);
+    const renameInput = screen.getByLabelText("Series name") as HTMLInputElement;
+    expect(renameInput.value).toBe("Web: API");
+    fireEvent.change(renameInput, { target: { value: "Web: v2" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() =>
+      expect(patches).toEqual([{ project: "proj-a", series_id: "design", name: "Web: v2" }]),
+    );
+  });
+
+  it("submits existing native series by id only so stale form labels cannot undo a rename", async () => {
+    let postBody: Record<string, unknown> | null = null;
+    mocks.fetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === "/v1/me/tasks/native" && init?.method === "POST") {
+        postBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return Response.json({
+          uid: "n-existing-1",
+          title: postBody.title,
+          progress: "needs-action",
+          "omnigent.ai:source": "native",
+          "omnigent.ai:project": "proj-a",
+          "omnigent.ai:group": { id: "design", name: "Research" },
+        });
+      }
+      return Response.json({});
+    });
+    const existingTask: BoardTask = {
+      uid: "n-old",
+      title: "Existing",
+      progress: "needs-action",
+      "omnigent.ai:source": "native",
+      "omnigent.ai:project": "proj-a",
+      "omnigent.ai:group": { id: "design", name: "Design" },
+    };
+    const onCreated = vi.fn();
+    renderWithQuery(
+      <TaskNativeCreate
+        sessions={[]}
+        tasks={[existingTask]}
+        defaultProjectId="proj-a"
+        onCreated={onCreated}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "New task" }));
+    fireEvent.change(screen.getByLabelText("Quick add task"), { target: { value: "New task" } });
+    fireEvent.change(screen.getByLabelText(/Series/), { target: { value: "design" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create task" }));
+    await waitFor(() => expect(onCreated).toHaveBeenCalled());
+    const submitted = postBody as Record<string, unknown> | null;
+    expect(submitted).toMatchObject({
+      title: "New task",
+      project: "proj-a",
+      group: { id: "design" },
+    });
+    expect((submitted?.group as Record<string, unknown> | undefined)?.name).toBeUndefined();
+  });
+
+  it("blocks keys exceeding 64 code points even within 20 display columns and sends project:null for no-project series", async () => {
+    let postBody: Record<string, unknown> | null = null;
+    mocks.fetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url === "/v1/me/tasks/native" && init?.method === "POST") {
+        postBody = JSON.parse(String(init.body)) as Record<string, unknown>;
+        return Response.json({
+          uid: "n-noproj-1",
+          title: postBody.title,
+          progress: "needs-action",
+          "omnigent.ai:source": "native",
+          "omnigent.ai:group": { id: "s-1", name: "无项目" },
+        });
+      }
+      return Response.json({});
+    });
+    const onCreated = vi.fn();
+    renderWithQuery(<TaskNativeCreate sessions={[]} tasks={[]} onCreated={onCreated} />);
+    fireEvent.click(screen.getByRole("button", { name: "New task" }));
+    fireEvent.change(screen.getByLabelText("Quick add task"), {
+      target: { value: "No project task" },
+    });
+    const keyInput = screen.getByLabelText(/Key \(optional\)/);
+    fireEvent.change(keyInput, { target: { value: `A${"\u0301".repeat(64)}` } });
+    expect(screen.getByRole("button", { name: "Create task" })).toBeDisabled();
+    fireEvent.change(keyInput, { target: { value: "OK-1" } });
+    fireEvent.change(screen.getByLabelText(/Series/), { target: { value: "__new" } });
+    fireEvent.change(screen.getByLabelText(/New series name/), { target: { value: "无项目" } });
+    fireEvent.click(screen.getByRole("button", { name: "Create task" }));
+    await waitFor(() => expect(onCreated).toHaveBeenCalled());
+    expect(postBody).toMatchObject({
+      title: "No project task",
+      project: null,
+      key: "OK-1",
+      series: "无项目",
+    });
+  });
+
+  it("ignores late rename responses after switching to another lane's draft", async () => {
+    let resolveFirst!: (resp: Response) => void;
+    mocks.fetch.mockImplementation((url: string, init?: RequestInit) => {
+      if (url === "/v1/me/tasks/native/series" && init?.method === "PATCH") {
+        return new Promise<Response>((resolve) => {
+          resolveFirst = resolve;
+        });
+      }
+      return Promise.resolve(Response.json({}));
+    });
+    const taskA: BoardTask = {
+      uid: "n-late-a",
+      title: "Alpha task",
+      progress: "in-process",
+      updated: "2026-12-08T08:00:00Z",
+      "omnigent.ai:source": "native",
+      "omnigent.ai:project": "proj-a",
+      "omnigent.ai:group": { id: "design", name: "Alpha Series" },
+    };
+    const taskB: BoardTask = {
+      uid: "n-late-b",
+      title: "Beta task",
+      progress: "in-process",
+      updated: "2026-12-08T09:00:00Z",
+      "omnigent.ai:source": "native",
+      "omnigent.ai:project": "proj-b",
+      "omnigent.ai:group": { id: "design", name: "Beta Series" },
+    };
+    renderWithQuery(
+      <MemoryRouter>
+        <TaskBoardRoutes
+          tasks={[taskA, taskB]}
+          sources={[{ id: "native", name: "Omnigent", source: null }]}
+          sessions={[]}
+          aliases={{}}
+          mode="group"
+          onMode={() => {}}
+          focus={[]}
+          onFocus={() => {}}
+          onSelect={() => {}}
+          scheduled={[]}
+        />
+      </MemoryRouter>,
+    );
+    const renameButtons = screen.getAllByRole("button", { name: "Rename series" });
+    fireEvent.click(renameButtons[0]);
+    fireEvent.change(screen.getByLabelText("Series name"), { target: { value: "Renamed A" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    // Switch to lane B while lane A's PATCH is still in flight.
+    fireEvent.click(renameButtons[1]);
+    const laneBInput = screen.getByLabelText("Series name") as HTMLInputElement;
+    fireEvent.change(laneBInput, { target: { value: "Draft B" } });
+    // Now resolve lane A's late response -> lane B's draft must remain intact.
+    resolveFirst(
+      Response.json({ project: "proj-a", series_id: "design", name: "Renamed A", updated: 1 }),
+    );
+    await waitFor(() =>
+      expect((screen.getByLabelText("Series name") as HTMLInputElement).value).toBe("Draft B"),
     );
   });
 });

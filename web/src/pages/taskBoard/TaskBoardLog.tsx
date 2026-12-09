@@ -28,6 +28,7 @@ import { boardSourceColors } from "./taskBoardVisual";
 import { BoardIdentityMark } from "./BoardIdentityMark";
 import { TaskBoardFoldText } from "./TaskBoardFoldText";
 import { activityHistoryValue, activityName, boardMoment } from "./taskBoardPresentation";
+import { clipDisplayWidth } from "./taskBoardWidth";
 import type { TaskDisplay } from "./taskBoardDisplay";
 import { t } from "./taskBoardText";
 import {
@@ -253,7 +254,16 @@ export function TaskBoardLog({
         task?.["omnigent.ai:sourceDisplay"]?.identity?.groupId ?? task?.["omnigent.ai:group"]?.id;
     return groupId ?? "";
   };
-  const eventGroup = (event: LogEvent) => JSON.stringify([event.source, groupIdOf(event)]);
+  const eventGroup = (event: LogEvent) => {
+    const groupId = groupIdOf(event);
+    if (event.source === "native") {
+      const eventProject = taskOf(event)?.["omnigent.ai:project"] ?? "";
+      if (groupId && groupId !== eventProject) {
+        return JSON.stringify([event.source, eventProject, groupId]);
+      }
+    }
+    return JSON.stringify([event.source, groupId]);
+  };
   /**
    * Routes and older saved filters may carry a bare group id, which matches that
    * group in any source; a qualified value matches its own source and id.
@@ -262,7 +272,13 @@ export function TaskBoardLog({
     const source = event.source,
       groupId = groupIdOf(event);
     if (selected.startsWith("[")) {
-      const [selectedSource, selectedId] = JSON.parse(selected) as [string, string];
+      const parsed = JSON.parse(selected) as string[];
+      if (parsed.length === 3 && parsed[0] === "native") {
+        const task = taskOf(event);
+        const eventProject = task?.["omnigent.ai:project"] ?? "";
+        return source === "native" && eventProject === parsed[1] && groupId === parsed[2];
+      }
+      const [selectedSource, selectedId] = parsed;
       return selectedSource === source && selectedId === groupId;
     }
     return selected === groupId;
@@ -276,7 +292,7 @@ export function TaskBoardLog({
         groupIdOf(event),
         t("group.default"),
       );
-    return label ? { label, source: event.source } : undefined;
+    return label ? { label: clipDisplayWidth(label), source: event.source } : undefined;
   };
   const eventState = (event: LogEvent) => {
     const task = taskOf(event);
@@ -374,15 +390,14 @@ export function TaskBoardLog({
     if (kind !== "all" && item.category !== kind) continue;
     const task = taskOf(event),
       mother = eventMother(event, task, sessions),
-      identity = task?.["omnigent.ai:sourceDisplay"]?.identity,
-      groupId = identity?.groupId ?? task?.["omnigent.ai:group"]?.id;
+      identity = task?.["omnigent.ai:sourceDisplay"]?.identity;
     const root = richOf(event)?.rootSessionId;
     const key =
       by === "time"
         ? localDay(event.time)
         : by === "mother"
           ? (root ?? mother?.id ?? "none")
-          : JSON.stringify([event.source, groupId]);
+          : eventGroup(event);
     const rootSession = root ? roots.get(root) : mother ? roots.get(mother.id) : undefined;
     const day = localDay(event.time);
     const label =
@@ -398,8 +413,10 @@ export function TaskBoardLog({
               sessions.find((s) => s.id === root)?.title,
               mother?.label !== mother?.id ? mother?.label : undefined,
             ) ?? t("activity.unassigned"))
-          : (activityName(identity?.groupLabel, task?.["omnigent.ai:group"]?.name) ??
-            activitySourceName(event.source, task, sourceLabels));
+          : clipDisplayWidth(
+              activityName(identity?.groupLabel, task?.["omnigent.ai:group"]?.name) ??
+                activitySourceName(event.source, task, sourceLabels),
+            );
     if (!groups.has(key))
       groups.set(key, {
         label,
@@ -673,7 +690,11 @@ export function TaskBoardLog({
                             size={18}
                           />
                           <span>{activitySourceName(row.source, task, sourceLabels)}</span>
-                          {task && activityTaskKey(task) && <code>{activityTaskKey(task)}</code>}
+                          {task && activityTaskKey(task) && (
+                            <code title={activityTaskKey(task)}>
+                              {clipDisplayWidth(activityTaskKey(task)!)}
+                            </code>
+                          )}
                         </span>
                         <ChevronDown size={14} className="lr-chev" />
                       </div>

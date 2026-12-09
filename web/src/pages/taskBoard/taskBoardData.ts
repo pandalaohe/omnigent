@@ -25,8 +25,9 @@ export interface BoardTask {
   keywords?: Record<string, boolean>;
   recurrenceRules?: unknown[];
   "omnigent.ai:source": string;
+  "omnigent.ai:project"?: string;
   "omnigent.ai:key"?: string;
-  "omnigent.ai:group"?: { id: string; name?: string };
+  "omnigent.ai:group"?: { id: string; name?: string; description?: string };
   "omnigent.ai:next"?: string;
   "omnigent.ai:actions"?: unknown;
   "omnigent.ai:sourceState"?: string;

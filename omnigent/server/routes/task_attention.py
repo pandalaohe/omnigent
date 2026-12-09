@@ -49,12 +49,19 @@ class NativeFields(_Body):
     timeZone: str | None = None
     project: str | None = Field(default=None, max_length=64)
     key: str | None = Field(default=None, max_length=64)
+    series: str | None = Field(default=None, max_length=64)
     group: dict[str, Any] | None = None
     owner: str | None = None
 
 
 class NativePatch(NativeFields):
     expected_sequence: int | None = Field(default=None, ge=0)
+
+
+class NativeSeriesRename(_Body):
+    project: str | None = Field(default=None, max_length=64)
+    series_id: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=64)
 
 
 class CommentBody(_Body):
@@ -245,6 +252,8 @@ def _native_fields(
                 raise ReportError("bad_value", "project", "Expected project id")
             project = _project(request, owner, project_id, auth_provider)
             fields["project"] = project.id
+    if "series" in fields and "group" in fields:
+        raise ReportError("bad_value", "series", "Specify either series or group, not both")
     if "group" in fields:
         group = fields["group"]
         if group is None:
@@ -461,6 +470,24 @@ def add_task_attention_routes(
             kinds=("item_progress",),
         )
         return reopened
+
+    @router.patch("/native/series")
+    async def rename_native_series(request: Request, body: NativeSeriesRename) -> dict[str, Any]:
+        owner, actor = await mutation(request)
+        project_id: str | None = None
+        if body.project is not None:
+            project_id = (
+                await asyncio.to_thread(_project, request, owner, body.project, auth_provider)
+            ).id
+        return await asyncio.to_thread(
+            store.native_rename_series,
+            owner,
+            actor.id,
+            body.series_id,
+            body.name,
+            project=project_id,
+            **actor.native_args(),
+        )
 
     @router.get("/attention")
     async def list_attention(

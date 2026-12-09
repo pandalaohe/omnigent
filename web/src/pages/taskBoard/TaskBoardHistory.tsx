@@ -2,6 +2,7 @@ import { boardSourceColors } from "./taskBoardVisual";
 import { useEffect, useRef, useState } from "react";
 import { ChevronDown, X, ArrowUpRight } from "lucide-react";
 import { type BoardTask, readBoardJson, taskIdentity } from "./taskBoardData";
+import { clipDisplayWidth, isClippedDisplayWidth } from "./taskBoardWidth";
 import type { BoardSession } from "./taskBoardNative";
 import { accountDayAmounts, type SourceCache } from "./taskBoardSnapshotData";
 import type { ClosedDay } from "./taskBoardActivityData";
@@ -796,8 +797,13 @@ export function TaskBoardHistory({
                         >
                           <BoardIdentityMark id={groupId} label={g.group} size={24} />
                           <span className="h-name">
-                            <b>{g.cards[0].groupLabel}</b>
+                            <b title={g.cards[0].groupLabel}>
+                              {clipDisplayWidth(g.cards[0].groupLabel)}
+                            </b>
                             <small>
+                              {isClippedDisplayWidth(g.cards[0].groupLabel)
+                                ? `${g.cards[0].groupLabel} · `
+                                : ""}
                               {g.group} {" · "} {localDay(historyRoll(g.cards).latest).slice(5)}
                             </small>
                           </span>

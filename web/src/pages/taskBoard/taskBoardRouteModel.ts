@@ -75,6 +75,9 @@ export interface MapGroup {
   id: string;
   source: string;
   name: string;
+  rawName?: string;
+  nativeProjectId?: string | null;
+  nativeSeriesId?: string;
   badge: string;
   color: string;
   tasks: BoardTask[];
@@ -176,7 +179,9 @@ export function routeEntries(
         .sort((a, b) => b.at - a.at);
       const latest = links[0];
       const project =
-        (task["omnigent.ai:source"] === "native" ? task["omnigent.ai:group"]?.id : undefined) ??
+        (task["omnigent.ai:source"] === "native"
+          ? (task["omnigent.ai:project"] ?? task["omnigent.ai:group"]?.id)
+          : undefined) ??
         latest?.session?.project_id ??
         links.find((link) => link.session?.project_id)?.session?.project_id;
       const reportedHost = latest?.host ?? "";
@@ -226,6 +231,8 @@ export function matchesRouteFilters(
 export interface RouteLane {
   id: string;
   label: string;
+  fullLabel?: string;
+  nativeSeries?: { projectId: string | null; seriesId: string };
   order: number;
   entries: RouteEntry[];
 }
@@ -273,7 +280,21 @@ export function routeLanes(
                 ? labels.undated
                 : labels.day(day)
               : group.name || labels.defaultGroup;
-      lane = { id, label, order: day ?? -Infinity, entries: [] };
+      lane = {
+        id,
+        label,
+        ...(mode === "group" && group.rawName ? { fullLabel: group.rawName } : {}),
+        ...(mode === "group" && group.nativeSeriesId
+          ? {
+              nativeSeries: {
+                projectId: group.nativeProjectId ?? null,
+                seriesId: group.nativeSeriesId,
+              },
+            }
+          : {}),
+        order: day ?? -Infinity,
+        entries: [],
+      };
       lanes.set(id, lane);
     }
     lane.entries.push(entry);
@@ -314,23 +335,28 @@ export function mapGroups(
     const source = task["omnigent.ai:source"],
       identity = task["omnigent.ai:sourceDisplay"]?.identity,
       groupId = identity?.groupId ?? task["omnigent.ai:group"]?.id ?? "",
-      id = JSON.stringify([source, groupId]);
+      nativeProject = source === "native" ? (task["omnigent.ai:project"] ?? null) : null,
+      isNativeSeries = source === "native" && Boolean(groupId) && groupId !== (nativeProject ?? ""),
+      id = isNativeSeries
+        ? JSON.stringify([source, nativeProject ?? "", groupId])
+        : JSON.stringify([source, groupId]);
     if (!keyed.has(id)) {
       const supplied = caches[source]?.display.groups?.find((group) => group.id === groupId);
-      let name = (
+      const rawName = (
         supplied?.label ??
         identity?.groupLabel ??
         task["omnigent.ai:group"]?.name ??
         groupId
-      )
-        .split(/[—:：;；,，(（]/)[0]
-        .trim();
-      if (name.toLocaleLowerCase().startsWith(source.toLocaleLowerCase()))
+      ).trim();
+      let name = isNativeSeries ? rawName : rawName.split(/[—:：;；,，(（]/)[0].trim();
+      if (!isNativeSeries && name.toLocaleLowerCase().startsWith(source.toLocaleLowerCase()))
         name = name.slice(source.length).trim() || name;
       keyed.set(id, {
         id,
         source,
         name,
+        ...(rawName ? { rawName } : {}),
+        ...(isNativeSeries ? { nativeProjectId: nativeProject, nativeSeriesId: groupId } : {}),
         badge: supplied?.badge ?? identity?.groupBadge ?? groupId,
         color: "",
         tasks: [],
@@ -370,8 +396,8 @@ export function mapGroups(
     );
   });
   for (const group of colorOrder) {
-    const id = JSON.parse(group.id)[1] as string,
-      seed = `${group.source}/${id}`;
+    const parsedId = JSON.parse(group.id) as string[],
+      seed = parsedId.join("/");
     let hash = 0;
     for (let i = 0; i < seed.length; i++) hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
     const taken = used.get(group.source) ?? new Set<number>();

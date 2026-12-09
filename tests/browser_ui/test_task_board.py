@@ -1325,10 +1325,25 @@ def test_task_board_attention_ui_layout(
     expect(page.get_by_role("button", name=re.compile("^Watching"))).to_be_visible()
     expect(page.get_by_placeholder("Quick add task, press Enter to create")).to_be_visible()
 
-    # Open expanded native create form and verify layout
+    # Open expanded native create form and verify layout + 20-col key/series counter & block
     page.get_by_role("button", name="New task", exact=True).click()
     create_form = page.locator(".tb-qadd-form")
     expect(create_form).to_be_visible()
+    page.get_by_placeholder("Quick add task, press Enter to create").fill("Keyed check")
+    key_input = create_form.get_by_label(re.compile(r"^Key \(optional\)"))
+    key_input.fill("网站首页改版第二阶段-导航")
+    expect(create_form.get_by_test_id("native-create-key-counter")).to_have_text("25 / 20 cols")
+    expect(create_form.get_by_role("button", name="Create task", exact=True)).to_be_disabled()
+    key_input.fill("WEB-12")
+    expect(create_form.get_by_test_id("native-create-key-counter")).to_have_text("6 / 20 cols")
+    create_form.get_by_label("Series (optional)").select_option("__new")
+    series_input = create_form.get_by_label(re.compile(r"^New series name"))
+    series_input.fill("任务看板重设计第四步骤")
+    expect(create_form.get_by_test_id("native-create-series-counter")).to_have_text("22 / 20 cols")
+    expect(create_form.get_by_role("button", name="Create task", exact=True)).to_be_disabled()
+    series_input.fill("网站改版")
+    expect(create_form.get_by_test_id("native-create-series-counter")).to_have_text("8 / 20 cols")
+    expect(create_form.get_by_role("button", name="Create task", exact=True)).to_be_enabled()
     assert_layout(create_form, f"task-board-attention-create-{width}", Path(output_path))
     page.get_by_role("button", name="Cancel", exact=True).click()
 

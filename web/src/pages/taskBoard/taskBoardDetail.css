@@ -38,6 +38,22 @@
   color: var(--muted-foreground);
   white-space: nowrap;
 }
+.tb-dc-full-identity {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  padding: 8px 20px;
+  font-size: 12px;
+  color: var(--muted-foreground);
+  border-bottom: 1px solid var(--tb-dc-line);
+  overflow-wrap: anywhere;
+}
+.tb-dc-full-identity code {
+  color: var(--foreground);
+}
+.tb-dc-group-desc {
+  color: var(--muted-foreground);
+}
 .tb-dc-body {
   display: grid;
   grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);

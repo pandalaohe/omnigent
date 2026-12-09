@@ -35,6 +35,7 @@ import {
   PackageCheckIcon,
   ActivityIcon,
   EyeIcon,
+  PencilIcon,
   PinIcon,
   Rows3Icon,
   Rows4Icon,
@@ -42,7 +43,21 @@ import {
 } from "lucide-react";
 import { taskBoardNativeAttentionAvailable } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { taskRef, type AttentionRowRecord } from "./taskAttentionApi";
+import {
+  formatAttentionError,
+  renameNativeSeries,
+  taskRef,
+  useInvalidateAttention,
+  type AttentionRowRecord,
+} from "./taskAttentionApi";
+import {
+  MAX_DISPLAY_CODE_POINTS,
+  MAX_DISPLAY_COLUMNS,
+  clipDisplayWidth,
+  codePointLength,
+  displayWidth,
+  hasInvalidDisplayChars,
+} from "./taskBoardWidth";
 import { TaskRowAttentionMarks } from "./TaskAttentionGlyphs";
 import { TaskNativeCreate } from "./TaskNativeCreate";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
@@ -211,7 +226,14 @@ function Station({
   );
 }
 const taskKey = (task: BoardTask) =>
-  task["omnigent.ai:sourceDisplay"]?.identity?.key ?? task["omnigent.ai:key"] ?? task.uid;
+  clipDisplayWidth(
+    task["omnigent.ai:sourceDisplay"]?.identity?.key ?? task["omnigent.ai:key"] ?? task.uid,
+  );
+const optionalTaskKey = (task: BoardTask): string | undefined => {
+  const raw = task["omnigent.ai:sourceDisplay"]?.identity?.key ?? task["omnigent.ai:key"];
+  const trimmed = raw?.trim();
+  return trimmed ? trimmed : undefined;
+};
 function RouteAgentMark(props: Parameters<typeof BoardIdentityMark>[0]) {
   return props.product === "claude" ? (
     <span className="tb-identity-mark tb-brand-claude" aria-hidden="true">
@@ -418,23 +440,37 @@ function compactRouteLane(entries: RouteEntry[], foldShelved: boolean) {
 
 function RouteLaneRow({
   label,
+  fullLabel,
+  description,
   actions,
+  headerExtra,
   resting,
   expanded,
   compact,
 }: {
   label: string;
+  fullLabel?: string;
+  description?: string;
   actions?: ReactNode;
+  headerExtra?: ReactNode;
   resting: ReactNode;
   expanded?: ReactNode;
   compact: boolean;
 }) {
+  const clippedLabel = clipDisplayWidth(label);
+  const fullText = fullLabel ?? label;
+  const showFullName = fullText !== clippedLabel;
   return (
     <>
       <div className="rt-route-resting" data-compact={compact || undefined}>
         <div className="rt-route-label">
-          <h3 title={label}>{label}</h3>
-          {actions}
+          <div className="rt-route-label-head">
+            <h3 title={fullText}>{clippedLabel}</h3>
+            {actions}
+          </div>
+          {showFullName && <p className="rt-route-full-name">{fullText}</p>}
+          {description && <p className="rt-route-desc">{description}</p>}
+          {headerExtra}
         </div>
         <div className="rt-route-stations">{resting}</div>
       </div>
@@ -468,6 +504,17 @@ function RouteLanes(props: TaskBoardRoutesProps) {
   const [timelineOpen, setTimelineOpen] = useState(false);
   const [watchedOnly, setWatchedOnly] = useState(false);
   const [starredOnly, setStarredOnly] = useState(false);
+  const [renamingSeries, setRenamingSeries] = useState<{
+    reqId: number;
+    laneId: string;
+    seriesId: string;
+    projectId: string | null;
+    draft: string;
+    busy: boolean;
+    error: string | null;
+  } | null>(null);
+  const renameReqSeqRef = useRef(0);
+  const invalidateAttention = useInvalidateAttention();
   const [createRequest, setCreateRequest] = useState<{
     projectId: string;
     projectName?: string;
@@ -545,7 +592,9 @@ function RouteLanes(props: TaskBoardRoutesProps) {
     project: optionsOf(
       sourceEntries.map(({ project }) => [project || unassignedRouteValue, projectLabel(project)]),
     ),
-    group: optionsOf(groups.map(({ id, name }) => [id, name || t("group.default")])),
+    group: optionsOf(
+      groups.map(({ id, name }) => [id, clipDisplayWidth(name || t("group.default"))]),
+    ),
     state: routeStates.map((value) => ({ value, label: t(`legend.task.${value}`) })),
     host: optionsOf(
       sourceEntries.map(({ host }) => [host || unassignedRouteValue, hostShort(host)]),
@@ -765,6 +814,7 @@ function RouteLanes(props: TaskBoardRoutesProps) {
         ? completed
         : [];
     let laneProjectId = "";
+    let nativeSeriesInfo: { seriesId: string; projectId: string | null } | null = null;
     if (mode === "project") {
       try {
         const parsed = JSON.parse(lane.id) as unknown;
@@ -774,7 +824,57 @@ function RouteLanes(props: TaskBoardRoutesProps) {
       } catch {
         laneProjectId = "";
       }
+    } else if (mode === "group" && lane.nativeSeries) {
+      nativeSeriesInfo = lane.nativeSeries;
     }
+    const laneDescription = entries
+      .map((entry) => entry.task["omnigent.ai:group"]?.description?.trim())
+      .find(Boolean);
+    const isRenamingThis = renamingSeries?.laneId === lane.id;
+    const renameTrimmed = isRenamingThis ? renamingSeries.draft.trim() : "";
+    const renameWidth = isRenamingThis ? displayWidth(renameTrimmed) : 0;
+    const renameInvalid = isRenamingThis && hasInvalidDisplayChars(renamingSeries.draft);
+    const renameOver = isRenamingThis && renameWidth > MAX_DISPLAY_COLUMNS;
+    const renameTooLong =
+      isRenamingThis && codePointLength(renameTrimmed) > MAX_DISPLAY_CODE_POINTS;
+    const renameFieldError = renameInvalid
+      ? t("attn.create.invalidDisplayChars")
+      : renameOver
+        ? t("attn.create.seriesTooWide", { used: renameWidth, limit: MAX_DISPLAY_COLUMNS })
+        : renameTooLong
+          ? t("attn.create.seriesTooLong", { max: MAX_DISPLAY_CODE_POINTS })
+          : null;
+    const submitSeriesRename = async () => {
+      if (!isRenamingThis || !renamingSeries) return;
+      if (!renameTrimmed) {
+        setRenamingSeries({ ...renamingSeries, error: t("attn.create.seriesRequired") });
+        return;
+      }
+      if (renameFieldError) {
+        setRenamingSeries({ ...renamingSeries, error: renameFieldError });
+        return;
+      }
+      const submittedReqId = renamingSeries.reqId;
+      const submittedLaneId = renamingSeries.laneId;
+      setRenamingSeries({ ...renamingSeries, busy: true, error: null });
+      try {
+        await renameNativeSeries({
+          project: renamingSeries.projectId,
+          series_id: renamingSeries.seriesId,
+          name: renameTrimmed,
+        });
+        setRenamingSeries((curr) =>
+          curr && curr.laneId === submittedLaneId && curr.reqId === submittedReqId ? null : curr,
+        );
+        invalidateAttention();
+      } catch (err) {
+        setRenamingSeries((curr) =>
+          curr && curr.laneId === submittedLaneId && curr.reqId === submittedReqId
+            ? { ...curr, busy: false, error: formatAttentionError(err) }
+            : curr,
+        );
+      }
+    };
     return (
       <SortableRouteLane
         key={lane.id}
@@ -786,6 +886,8 @@ function RouteLanes(props: TaskBoardRoutesProps) {
         {(actions) => (
           <RouteLaneRow
             label={lane.label}
+            fullLabel={lane.fullLabel}
+            description={mode === "group" ? laneDescription : undefined}
             actions={
               nativeAttentionOn &&
               mode === "project" &&
@@ -809,9 +911,92 @@ function RouteLanes(props: TaskBoardRoutesProps) {
                   </button>
                   {actions}
                 </>
+              ) : nativeAttentionOn && nativeSeriesInfo ? (
+                <>
+                  <button
+                    type="button"
+                    className="rt-route-pin"
+                    aria-label={t("attn.series.rename")}
+                    title={t("attn.series.rename")}
+                    onClick={() =>
+                      setRenamingSeries(
+                        isRenamingThis
+                          ? null
+                          : {
+                              reqId: ++renameReqSeqRef.current,
+                              laneId: lane.id,
+                              seriesId: nativeSeriesInfo.seriesId,
+                              projectId: nativeSeriesInfo.projectId,
+                              draft: lane.fullLabel ?? lane.label,
+                              busy: false,
+                              error: null,
+                            },
+                      )
+                    }
+                  >
+                    <PencilIcon size={13} aria-hidden="true" />
+                  </button>
+                  {actions}
+                </>
               ) : (
                 actions
               )
+            }
+            headerExtra={
+              isRenamingThis && renamingSeries ? (
+                <form
+                  className="rt-series-rename"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void submitSeriesRename();
+                  }}
+                >
+                  <div className="rt-series-rename-row">
+                    <input
+                      type="text"
+                      aria-label={t("attn.series.renameLabel")}
+                      value={renamingSeries.draft}
+                      disabled={renamingSeries.busy}
+                      aria-invalid={Boolean(renameFieldError || renamingSeries.error) || undefined}
+                      onChange={(event) =>
+                        setRenamingSeries({
+                          ...renamingSeries,
+                          draft: event.target.value,
+                          error: null,
+                        })
+                      }
+                    />
+                    <span className={`tb-qadd-col-counter${renameOver ? " is-over" : ""}`}>
+                      {t("attn.create.colCounter", {
+                        used: renameWidth,
+                        limit: MAX_DISPLAY_COLUMNS,
+                      })}
+                    </span>
+                  </div>
+                  {(renameFieldError || renamingSeries.error) && (
+                    <p role="alert" className="tb-qadd-field-err">
+                      {renameFieldError ?? renamingSeries.error}
+                    </p>
+                  )}
+                  <div className="rt-series-rename-actions">
+                    <button
+                      type="submit"
+                      className="tb-filter-control"
+                      disabled={renamingSeries.busy || !renameTrimmed || Boolean(renameFieldError)}
+                    >
+                      {t("attn.series.save")}
+                    </button>
+                    <button
+                      type="button"
+                      className="tb-filter-control"
+                      disabled={renamingSeries.busy}
+                      onClick={() => setRenamingSeries(null)}
+                    >
+                      {t("attn.cancel")}
+                    </button>
+                  </div>
+                </form>
+              ) : undefined
             }
             compact={compactRouteLane(entries, foldShelved)}
             resting={
@@ -948,6 +1133,7 @@ function RouteLanes(props: TaskBoardRoutesProps) {
       {nativeAttentionOn && (
         <TaskNativeCreate
           sessions={sessions}
+          tasks={tasks}
           defaultProjectId={
             filters.project && filters.project !== unassignedRouteValue
               ? filters.project
@@ -2194,16 +2380,19 @@ function RouteMap({
                               })}
                             </div>
                             <ul>
-                              {children.slice(0, 5).map((task) => (
-                                <li key={taskIdentity(task)}>
-                                  <button type="button" onClick={() => selectPanelTask(task)}>
-                                    <code>
-                                      {task["omnigent.ai:sourceDisplay"]?.identity?.key ?? task.uid}
-                                    </code>
-                                    <span>{taskTitle(task)}</span>
-                                  </button>
-                                </li>
-                              ))}
+                              {children.slice(0, 5).map((task) => {
+                                const badgeKey = optionalTaskKey(task);
+                                return (
+                                  <li key={taskIdentity(task)}>
+                                    <button type="button" onClick={() => selectPanelTask(task)}>
+                                      {badgeKey && (
+                                        <code title={badgeKey}>{clipDisplayWidth(badgeKey)}</code>
+                                      )}
+                                      <span>{taskTitle(task)}</span>
+                                    </button>
+                                  </li>
+                                );
+                              })}
                             </ul>
                             {children.length > 5 && (
                               <small>
@@ -2226,16 +2415,19 @@ function RouteMap({
                             1) *
                             12,
                         )
-                        .map((task) => (
-                          <li key={taskIdentity(task)}>
-                            <button type="button" onClick={() => selectPanelTask(task)}>
-                              <code>
-                                {task["omnigent.ai:sourceDisplay"]?.identity?.key ?? task.uid}
-                              </code>
-                              <span>{taskTitle(task)}</span>
-                            </button>
-                          </li>
-                        ))}
+                        .map((task) => {
+                          const badgeKey = optionalTaskKey(task);
+                          return (
+                            <li key={taskIdentity(task)}>
+                              <button type="button" onClick={() => selectPanelTask(task)}>
+                                {badgeKey && (
+                                  <code title={badgeKey}>{clipDisplayWidth(badgeKey)}</code>
+                                )}
+                                <span>{taskTitle(task)}</span>
+                              </button>
+                            </li>
+                          );
+                        })}
                     </ul>
                     <BoardPager
                       page={Math.min(panelPage, Math.max(0, Math.ceil(panelTasks.length / 12) - 1))}

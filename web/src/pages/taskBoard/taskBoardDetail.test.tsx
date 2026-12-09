@@ -624,3 +624,50 @@ it("does not open files via an explicitly disconnected session after fetching de
   expect(screen.queryByRole("link", { name: "Open file in panel" })).toBeNull();
   expect(screen.getByTitle("station.example.test:/workspace/a.md")).toBeTruthy();
 });
+
+it("clips wide key and series in header while visibly showing full text and description in card", () => {
+  const longKey = "网站首页改版第二阶段-导航";
+  const longSeries = "任务看板重设计第四步骤扩展";
+  const wideTask = {
+    ...task,
+    "omnigent.ai:key": longKey,
+    "omnigent.ai:group": {
+      id: "ser-wide",
+      name: longSeries,
+      description: "Full series description text",
+    },
+    "omnigent.ai:sourceDisplay": {
+      ...task["omnigent.ai:sourceDisplay"]!,
+      identity: {
+        ...task["omnigent.ai:sourceDisplay"]!.identity!,
+        key: longKey,
+        groupLabel: longSeries,
+      },
+    },
+  };
+  mount(wideTask, undefined, [], [wideTask], true);
+  expect(screen.getByText("网站首页改版第二阶…")).toBeVisible();
+  expect(screen.getAllByText("任务看板重设计第四…").length).toBeGreaterThan(0);
+  expect(screen.getByText(longKey)).toBeVisible();
+  expect(screen.getByText(longSeries)).toBeVisible();
+  expect(screen.getByText("Full series description text")).toBeVisible();
+});
+
+it("preserves explicit hex-like user key and series labels in the card", () => {
+  const hexLabel = "0123456789abcdef";
+  const hexTask = {
+    ...task,
+    "omnigent.ai:key": hexLabel,
+    "omnigent.ai:group": { id: "ser-hex", name: hexLabel },
+    "omnigent.ai:sourceDisplay": {
+      ...task["omnigent.ai:sourceDisplay"]!,
+      identity: {
+        ...task["omnigent.ai:sourceDisplay"]!.identity!,
+        key: hexLabel,
+        groupLabel: hexLabel,
+      },
+    },
+  };
+  mount(hexTask, undefined, [], [hexTask], true);
+  expect(screen.getAllByText(hexLabel).length).toBeGreaterThanOrEqual(2);
+});

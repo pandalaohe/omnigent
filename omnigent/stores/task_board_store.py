@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import math
+import re
 import secrets
 import uuid
 from collections.abc import Callable
@@ -50,6 +51,7 @@ from omnigent.server.task_board.models import (
     utc_sort_key,
     utc_text,
     utc_timestamp,
+    validate_display_width,
     validate_native_task,
 )
 from omnigent.server.task_board.references import ItemRef, SessionRef, parse_ref
@@ -165,6 +167,63 @@ def _relation_ref(key: str) -> ItemRef | SessionRef | None:
 
 def _work_span_end(start: str, archived_at: float) -> str:
     return max(start, utc_text(archived_at), key=utc_sort_key)
+
+
+_SERIES_SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+
+_QUOTA_EXCEEDED = object()
+
+
+def _series_slug(name: str) -> str:
+    return _SERIES_SLUG_RE.sub("-", name.casefold()).strip("-")[:48]
+
+
+def _default_series_id(name: str) -> str:
+    slug = _series_slug(name)
+    if slug:
+        return slug
+    return f"s-{hashlib.sha256(name.encode('utf-8')).hexdigest()[:12]}"
+
+
+def _set_series_alias(
+    source: SqlTaskBoardSource,
+    project_key: str,
+    series_id: str,
+    series_name: str,
+    *,
+    old_names: tuple[str, ...] = (),
+) -> None:
+    """Persist only non-default (name -> series_id) aliases; default-id series take 0 bytes."""
+    if not series_id or not series_name:
+        return
+    needs_alias = series_id != _default_series_id(series_name)
+    raw_state = source.snapshot_state or {"native": True}
+    raw_aliases = raw_state.get("series_aliases")
+    aliases = dict(raw_aliases) if isinstance(raw_aliases, dict) else {}
+    raw_proj = aliases.get(project_key)
+    proj_aliases = dict(raw_proj) if isinstance(raw_proj, dict) else {}
+    changed = False
+    for old_name in old_names:
+        if old_name and old_name != series_name and proj_aliases.get(old_name) == series_id:
+            del proj_aliases[old_name]
+            changed = True
+    if needs_alias:
+        if proj_aliases.get(series_name) != series_id:
+            proj_aliases[series_name] = series_id
+            changed = True
+    elif proj_aliases.get(series_name) == series_id:
+        del proj_aliases[series_name]
+        changed = True
+    if not changed:
+        return
+    if proj_aliases:
+        aliases[project_key] = proj_aliases
+    else:
+        aliases.pop(project_key, None)
+    state = dict(raw_state)
+    state["series_aliases"] = aliases
+    source.snapshot_state = state
 
 
 _NATIVE_FIELDS = {
@@ -395,7 +454,7 @@ class TaskBoardStore:
             "issues": [],
         }
         if source_id == NATIVE_SOURCE:
-            values["snapshot_state"] = {"native": True}
+            values["snapshot_state"] = {"native": True, "item_count": 0, "series_aliases": {}}
         self._insert_source(session, values)
         return session.scalars(select(SqlTaskBoardSource).where(*scope).with_for_update()).one()
 
@@ -956,6 +1015,221 @@ class TaskBoardStore:
     ) -> dict[str, Any]:
         return self._native_write(owner, actor, uid, "reopened", label=label, host=host)
 
+    def native_rename_series(
+        self,
+        owner: str,
+        actor: str,
+        series_id: str,
+        name: str,
+        *,
+        project: str | None = None,
+        label: str | None = None,
+        host: str | None = None,
+    ) -> dict[str, Any]:
+        del host  # Reserved for parity with other native write entry points.
+        if not isinstance(series_id, str) or not series_id.strip() or len(series_id) > 64:
+            raise ReportError("bad_value", "series_id", "Series id is required")
+        trimmed_name = validate_display_width(
+            name,
+            path="name",
+            field_label="Series name",
+            require_nonblank=True,
+            enforce_width=True,
+        )
+        project_key = (project or "")[:72]
+
+        def write(session: Session) -> dict[str, Any]:
+            now = datetime.now(UTC).timestamp()
+            source = self._source(session, owner, NATIVE_SOURCE, now)
+            if source.last_write:
+                now = max(now, utc_timestamp(source.last_write["time"]) + 0.000001)
+            rows = list(
+                session.scalars(
+                    select(SqlTaskBoardItem)
+                    .where(
+                        *self._scope(SqlTaskBoardItem, owner),
+                        SqlTaskBoardItem.source_id == NATIVE_SOURCE,
+                        SqlTaskBoardItem.project_key == project_key,
+                        SqlTaskBoardItem.group_id == series_id,
+                    )
+                    .with_for_update()
+                    .execution_options(populate_existing=True)
+                )
+            )
+            if not rows:
+                raise ReportError("not_found", "series_id", "Series not found", status=404)
+            uids = [row.uid for row in rows]
+            history_counts = {
+                str(row_uid): int(cnt)
+                for row_uid, cnt in session.execute(
+                    select(SqlTaskBoardHistory.uid, func.count())
+                    .where(
+                        *self._scope(SqlTaskBoardHistory, owner),
+                        SqlTaskBoardHistory.source_id == NATIVE_SOURCE,
+                        SqlTaskBoardHistory.uid.in_(uids),
+                    )
+                    .group_by(SqlTaskBoardHistory.uid)
+                ).all()
+            }
+            updated = 0
+            old_names: set[str] = set()
+            for row in rows:
+                raw_group = row.body.get("omnigent.ai:group")
+                existing_group = dict(raw_group) if isinstance(raw_group, dict) else {}
+                old_name = existing_group.get("name")
+                if isinstance(old_name, str) and old_name:
+                    old_names.add(old_name)
+                if existing_group.get("id") == series_id and old_name == trimmed_name:
+                    continue
+                now = max(now, row.changed_at + 0.000001)
+                stamp = utc_text(now)
+                row.sequence += 1
+                next_group = {**existing_group, "id": series_id, "name": trimmed_name}
+                row.body = {
+                    **row.body,
+                    "omnigent.ai:group": next_group,
+                    "updated": stamp,
+                    "sequence": row.sequence,
+                }
+                row.changed_at = row.source_updated = now
+                if int(history_counts.get(row.uid, 0)) < self.limits.max_history_per_task:
+                    entry_id = uuid.uuid4().hex
+                    entry: dict[str, Any] = {
+                        "id": entry_id,
+                        "time": stamp,
+                        "kind": "field",
+                        "actor": actor,
+                        "field": "omnigent.ai:group",
+                        "to": trimmed_name,
+                    }
+                    if isinstance(old_name, str) and old_name:
+                        entry["from"] = old_name
+                    if label:
+                        entry["label"] = label
+                    session.add(
+                        SqlTaskBoardHistory(
+                            owner_id=owner,
+                            source_id=NATIVE_SOURCE,
+                            uid=row.uid,
+                            entry_id=entry_id,
+                            time=now,
+                            kind="field",
+                            entry=entry,
+                        )
+                    )
+                updated += 1
+            _set_series_alias(
+                source,
+                project_key,
+                series_id,
+                trimmed_name,
+                old_names=tuple(old_names),
+            )
+            if updated:
+                source.last_write = {
+                    "time": utc_text(now),
+                    **asdict(WriteOutcome(applied=updated)),
+                }
+            return {
+                "project": project_key or None,
+                "series_id": series_id,
+                "name": trimmed_name,
+                "updated": updated,
+            }
+
+        return self._run_fenced_write("rename_native_series", actor, write)
+
+    def _run_fenced_write(self, operation: str, actor: str, write: Callable[[Session], _T]) -> _T:
+        def fenced(session: Session) -> _T:
+            if self.session_fence is None or not actor.startswith("session:"):
+                return write(session)
+            with self.session_fence(session, actor.removeprefix("session:")) as split:
+                result = write(session)
+                if split:
+                    # The separate conversation row lock must outlast the task commit.
+                    session.commit()
+                return result
+
+        return run_write_transaction(self._writes, operation, fenced)
+
+    def _ensure_series_aliases_backfilled(
+        self,
+        session: Session,
+        source: SqlTaskBoardSource,
+        owner: str,
+    ) -> dict[str, dict[str, str]]:
+        """Initialize non-default series aliases once for legacy native sources."""
+        raw_state = source.snapshot_state or {"native": True}
+        raw_aliases = raw_state.get("series_aliases")
+        if isinstance(raw_aliases, dict):
+            return raw_aliases
+        aliases: dict[str, dict[str, str]] = {}
+        pairs = session.execute(
+            select(SqlTaskBoardItem.project_key, SqlTaskBoardItem.group_id)
+            .where(
+                *self._scope(SqlTaskBoardItem, owner),
+                SqlTaskBoardItem.source_id == NATIVE_SOURCE,
+                SqlTaskBoardItem.group_id != "",
+            )
+            .distinct()
+        ).all()
+        for proj_key, gid in pairs:
+            name = self._lookup_native_series_name(session, owner, str(proj_key), str(gid))
+            if name and str(gid) != _default_series_id(name):
+                aliases.setdefault(str(proj_key), {})[name] = str(gid)
+        state = dict(raw_state)
+        state["series_aliases"] = aliases
+        source.snapshot_state = state
+        return aliases
+
+    def _lookup_native_series_name(
+        self,
+        session: Session,
+        owner: str,
+        project_key: str,
+        series_id: str,
+    ) -> str | None:
+        """Return the canonical current name for an existing (project, series_id), or None."""
+        sample_body = session.scalar(
+            select(SqlTaskBoardItem.body)
+            .where(
+                *self._scope(SqlTaskBoardItem, owner),
+                SqlTaskBoardItem.source_id == NATIVE_SOURCE,
+                SqlTaskBoardItem.project_key == project_key,
+                SqlTaskBoardItem.group_id == series_id,
+            )
+            .limit(1)
+        )
+        if not isinstance(sample_body, dict):
+            return None
+        raw_group = sample_body.get("omnigent.ai:group")
+        sample_name = raw_group.get("name") if isinstance(raw_group, dict) else None
+        return sample_name if isinstance(sample_name, str) and sample_name else None
+
+    def _resolve_native_series(
+        self,
+        session: Session,
+        source: SqlTaskBoardSource,
+        owner: str,
+        project_key: str,
+        series_name: str,
+    ) -> dict[str, str]:
+        aliases = self._ensure_series_aliases_backfilled(session, source, owner)
+        proj_aliases = aliases.get(project_key)
+        if isinstance(proj_aliases, dict):
+            alias_id = proj_aliases.get(series_name)
+            if isinstance(alias_id, str) and alias_id:
+                return {"id": alias_id, "name": series_name}
+        candidate = _default_series_id(series_name)
+        existing_name = self._lookup_native_series_name(session, owner, project_key, candidate)
+        if existing_name is None or existing_name == series_name:
+            return {"id": candidate, "name": series_name}
+        slug = _series_slug(series_name)
+        prefix = slug[:48] if slug else "series"
+        series_id = f"{prefix}-{uuid.uuid4().hex[:6]}"
+        _set_series_alias(source, project_key, series_id, series_name)
+        return {"id": series_id, "name": series_name}
+
     def close_worked_by(
         self,
         owner: str,
@@ -1069,6 +1343,10 @@ class TaskBoardStore:
         watch_reason: str | None = None,
     ) -> dict[str, Any]:
         changes = dict(fields or {})
+        series_provided = "series" in changes
+        raw_series = changes.pop("series", None) if series_provided else None
+        if series_provided and ("group" in changes or "omnigent.ai:group" in changes):
+            raise ReportError("bad_value", "series", "Specify either series or group, not both")
         for alias, key in (
             ("group", "omnigent.ai:group"),
             ("owner", "omnigent.ai:owner"),
@@ -1079,12 +1357,52 @@ class TaskBoardStore:
                 changes[key] = changes.pop(alias)
         if changes.keys() - _NATIVE_FIELDS:
             raise ReportError("bad_value", "fields", "Unknown native task field")
+        if "omnigent.ai:key" in changes and changes["omnigent.ai:key"] is not None:
+            raw_key_val = changes["omnigent.ai:key"]
+            if not isinstance(raw_key_val, str):
+                raise ReportError("bad_type", "omnigent.ai:key", "Expected a key string")
+            changes["omnigent.ai:key"] = validate_display_width(
+                raw_key_val,
+                path="omnigent.ai:key",
+                field_label="Key",
+                require_nonblank=True,
+                enforce_width=True,
+            )
+        if "omnigent.ai:group" in changes and isinstance(changes["omnigent.ai:group"], dict):
+            group_copy = dict(changes["omnigent.ai:group"])
+            if "name" in group_copy and group_copy["name"] is not None:
+                if not isinstance(group_copy["name"], str):
+                    raise ReportError(
+                        "bad_type", "omnigent.ai:group.name", "Expected a series name string"
+                    )
+                group_copy["name"] = validate_display_width(
+                    group_copy["name"],
+                    path="omnigent.ai:group.name",
+                    field_label="Series name",
+                    require_nonblank=True,
+                    enforce_width=True,
+                )
+            changes["omnigent.ai:group"] = group_copy
+        resolved_series_name: str | None = None
+        if series_provided:
+            if raw_series is None:
+                changes["omnigent.ai:group"] = None
+            elif isinstance(raw_series, str):
+                resolved_series_name = validate_display_width(
+                    raw_series,
+                    path="omnigent.ai:group.name",
+                    field_label="Series name",
+                    require_nonblank=True,
+                    enforce_width=True,
+                )
+            else:
+                raise ReportError("bad_type", "series", "Expected a series name string")
         if "progress" in changes and (
             not isinstance(changes["progress"], str) or changes["progress"] not in OPEN_PROGRESS
         ):
             raise ReportError("bad_value", "progress", "Use the close action to close a task")
 
-        def write(session: Session) -> dict[str, Any]:
+        def write(session: Session) -> dict[str, Any] | object:
             now = datetime.now(UTC).timestamp()
             source = self._source(session, owner, NATIVE_SOURCE, now)
             if source.last_write:
@@ -1097,19 +1415,34 @@ class TaskBoardStore:
             )
             row = session.scalar(select(SqlTaskBoardItem).where(*item_scope))
             creating = kind == "created"
+            native_item_count = 0
             if creating:
-                count = (
-                    session.scalar(
-                        select(func.count())
-                        .select_from(SqlTaskBoardItem)
-                        .where(
-                            *self._scope(SqlTaskBoardItem, owner),
-                            SqlTaskBoardItem.source_id == NATIVE_SOURCE,
+                raw_count = (source.snapshot_state or {}).get("item_count")
+                if (
+                    isinstance(raw_count, int)
+                    and not isinstance(raw_count, bool)
+                    and raw_count >= 0
+                ):
+                    native_item_count = raw_count
+                else:
+                    native_item_count = (
+                        session.scalar(
+                            select(func.count())
+                            .select_from(SqlTaskBoardItem)
+                            .where(
+                                *self._scope(SqlTaskBoardItem, owner),
+                                SqlTaskBoardItem.source_id == NATIVE_SOURCE,
+                            )
                         )
+                        or 0
                     )
-                    or 0
-                )
-                if count >= self.limits.max_entries:
+                    if native_item_count >= self.limits.max_entries:
+                        # Persist backfilled quota count so repeated rejected creates stay O(1).
+                        state = dict(source.snapshot_state or {"native": True})
+                        state["item_count"] = native_item_count
+                        source.snapshot_state = state
+                        return _QUOTA_EXCEEDED
+                if native_item_count >= self.limits.max_entries:
                     raise ReportError("item_limit", "", "Native task limit reached", status=409)
                 body: dict[str, Any] = {
                     "@type": "Task",
@@ -1150,6 +1483,44 @@ class TaskBoardStore:
             attention = session.get(SqlTaskBoardAttention, (current_workspace_id(), owner, ref))
             previous_owner = body.get("omnigent.ai:owner")
             previous_progress = body["progress"]
+            if "omnigent.ai:project" in changes:
+                target_project_key = (
+                    changes["omnigent.ai:project"][:72]
+                    if isinstance(changes["omnigent.ai:project"], str)
+                    and changes["omnigent.ai:project"]
+                    else ""
+                )
+            else:
+                target_project_key = "" if creating else (row.project_key or "")
+            if resolved_series_name is not None:
+                changes["omnigent.ai:group"] = self._resolve_native_series(
+                    session, source, owner, target_project_key, resolved_series_name
+                )
+            elif isinstance(changes.get("omnigent.ai:group"), dict):
+                group_val = dict(changes["omnigent.ai:group"])
+                raw_gid = group_val.get("id")
+                if isinstance(raw_gid, str) and raw_gid:
+                    # Resolve existing series IDs under the lock so stale forms cannot undo rename.
+                    lookup_project = target_project_key or (
+                        raw_gid[:72] if creating and "omnigent.ai:project" not in changes else ""
+                    )
+                    canonical = self._lookup_native_series_name(
+                        session, owner, lookup_project, raw_gid
+                    )
+                    if canonical is not None:
+                        group_val["name"] = canonical
+                        changes["omnigent.ai:group"] = group_val
+            elif not creating and "omnigent.ai:project" in changes and not series_provided:
+                # Reconcile retained series membership with destination project on project move.
+                retained_group = body.get("omnigent.ai:group")
+                if isinstance(retained_group, dict):
+                    retained_gid = retained_group.get("id")
+                    if isinstance(retained_gid, str) and retained_gid:
+                        canonical = self._lookup_native_series_name(
+                            session, owner, target_project_key, retained_gid
+                        )
+                        if canonical is not None and retained_group.get("name") != canonical:
+                            body["omnigent.ai:group"] = {**retained_group, "name": canonical}
             for key, value in changes.items():
                 if value is None:
                     body.pop(key, None)
@@ -1223,6 +1594,10 @@ class TaskBoardStore:
                 body,
                 check_planned_range=creating
                 or bool({"start", "due", "timeZone"} & changes.keys()),
+                check_key_width=creating or "omnigent.ai:key" in changes,
+                check_group_name_width=creating
+                or series_provided
+                or "omnigent.ai:group" in changes,
             )
             before_state = None if creating else _counter_state(row, visible=True)
             progress = task_progress(body)
@@ -1234,9 +1609,22 @@ class TaskBoardStore:
                 row.project_key = explicit_project[:72]
             elif "omnigent.ai:project" in changes:
                 row.project_key = ""
-            elif creating:
+            elif creating and not series_provided:
                 # Direct store native_create callers without explicit project use legacy group.id.
                 row.project_key = row.group_id[:72]
+            elif creating:
+                row.project_key = ""
+            raw_group = body.get("omnigent.ai:group")
+            if (
+                isinstance(raw_group, dict)
+                and isinstance(raw_group.get("name"), str)
+                and (
+                    series_provided
+                    or "omnigent.ai:group" in changes
+                    or "omnigent.ai:project" in changes
+                )
+            ):
+                _set_series_alias(source, row.project_key, row.group_id, raw_group["name"])
             raw_key = body.get("omnigent.ai:key")
             row.key_text = raw_key[:64] if isinstance(raw_key, str) else ""
             if progress in OPEN_PROGRESS:
@@ -1258,6 +1646,9 @@ class TaskBoardStore:
             )
             if creating:
                 session.add(row)
+                next_state = dict(source.snapshot_state or {"native": True})
+                next_state["item_count"] = native_item_count + 1
+                source.snapshot_state = next_state
             after_state = _counter_state(row, visible=True)
             scope_deltas: dict[tuple[str, str], int] = {}
             hour_deltas: dict[tuple[str, int], list[int]] = {}
@@ -1311,17 +1702,11 @@ class TaskBoardStore:
             session.flush()
             return self._entries(session, owner, [row], history=True)[0]
 
-        def fenced_write(session: Session) -> dict[str, Any]:
-            if self.session_fence is None or not actor.startswith("session:"):
-                return write(session)
-            with self.session_fence(session, actor.removeprefix("session:")) as split:
-                result = write(session)
-                if split:
-                    # The separate conversation row lock must outlast the task commit.
-                    session.commit()
-                return result
-
-        return run_write_transaction(self._writes, "write_native_task", fenced_write)
+        result = self._run_fenced_write("write_native_task", actor, write)
+        if result is _QUOTA_EXCEEDED:
+            raise ReportError("item_limit", "", "Native task limit reached", status=409)
+        assert isinstance(result, dict)
+        return result
 
     def list_items(self, owner: str, query: ItemQuery) -> tuple[list[dict[str, Any]], str | None]:
         changes = query.changed_after is not None

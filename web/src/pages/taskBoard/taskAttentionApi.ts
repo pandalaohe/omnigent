@@ -245,8 +245,18 @@ export interface NativeTaskCreateInput {
   description?: string;
   progress?: "needs-action" | "in-process";
   keywords?: Record<string, boolean>;
-  group?: { id: string; name?: string };
+  project?: string | null;
+  key?: string | null;
+  series?: string | null;
+  group?: { id: string; name?: string } | null;
   owner?: string;
+}
+
+export interface NativeSeriesRenameResult {
+  project: string | null;
+  series_id: string;
+  name: string;
+  updated: number;
 }
 
 export type AgeTone = "none" | "normal" | "x1" | "x2";
@@ -350,6 +360,8 @@ export function formatAttentionError(err: unknown): string {
         return t("attn.error.closeReason");
       case "too_long":
         return t("attn.error.tooLong");
+      case "too_wide":
+        return err.reason || t("attn.error.tooWide");
       case "bad_value":
       case "bad_type":
         return t("attn.error.badValue");
@@ -579,6 +591,17 @@ export async function closeNativeTask(
 export async function reopenNativeTask(uid: string): Promise<BoardTask> {
   return attentionRequest<BoardTask>(`/v1/me/tasks/native/reopen?${new URLSearchParams({ uid })}`, {
     method: "POST",
+  });
+}
+
+export async function renameNativeSeries(body: {
+  project?: string | null;
+  series_id: string;
+  name: string;
+}): Promise<NativeSeriesRenameResult> {
+  return attentionRequest<NativeSeriesRenameResult>("/v1/me/tasks/native/series", {
+    method: "PATCH",
+    body: JSON.stringify(body),
   });
 }
 
