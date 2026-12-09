@@ -3713,18 +3713,27 @@ def augment_claude_args(
     startup_context = bridge_dir / CLAUDE_STARTUP_CONTEXT_FILE
     has_caller_prompt = _has_prompt_flag(claude_args)
     has_configured_prompt = _has_prompt_flag(configured_args)
+    # The launcher prepends configured args, so a resume chosen there counts too.
+    configured_resume = _resumes_conversation(configured_args)
     # Large startup text exceeds the tmux command limit when passed inline. A
     # resumed conversation can replay its recorded system prompt and ignore the
     # file, so it gets SessionStart context instead (_merge_append_system_prompt).
     if append_system_prompt and not (
-        has_caller_prompt or has_configured_prompt or _resumes_conversation(claude_args)
+        has_caller_prompt
+        or has_configured_prompt
+        or configured_resume
+        or _resumes_conversation(claude_args)
     ):
         startup_context.unlink(missing_ok=True)
         _write_text_file(prompt_path, append_system_prompt)
         args.extend(["--append-system-prompt-file", str(prompt_path)])
     else:
         prompt_path.unlink(missing_ok=True)
-        if append_system_prompt and has_configured_prompt and not has_caller_prompt:
+        if (
+            append_system_prompt
+            and (has_configured_prompt or configured_resume)
+            and not has_caller_prompt
+        ):
             _write_private_file(startup_context, append_system_prompt)
         else:
             args = _merge_append_system_prompt(args, append_system_prompt, bridge_dir=bridge_dir)

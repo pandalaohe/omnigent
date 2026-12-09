@@ -165,9 +165,11 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
         if recovery.endswith("no-receipt"):
             expire = inputs._expire_unconfirmed
 
-            async def expire_after_signal(session_id: str, item_id: str, pending_id: str) -> None:
+            async def expire_after_signal(
+                session_id: str, item_id: str, pending_id: str, **kwargs: Any
+            ) -> None:
                 await expire_receipt.wait()
-                await expire(session_id, item_id, pending_id)
+                await expire(session_id, item_id, pending_id, **kwargs)
 
             monkeypatch.setattr(inputs, "_expire_unconfirmed", expire_after_signal)
             monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_TIMEOUT_S", 0)
@@ -252,7 +254,7 @@ async def test_an_undeliverable_automatic_turn_is_dropped_quietly(
         host_id=host_id,
         workspace="/workspace" if host_id else None,
     )
-    assert app.state.startup_inputs is None
+    # The fork also queues startup inputs on SQL stores; this turn takes the session queue.
     inputs = app.state.session_inputs
     assert inputs is not None
     monkeypatch.setattr(app.state, "tunnel_registry", {RUNNER: object()})

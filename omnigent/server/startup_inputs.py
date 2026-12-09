@@ -904,6 +904,50 @@ class ManagedStartupInputs:
         self._drains[key] = (task, wake)
         return True
 
+    async def _route_annotation_head(self, app: Any, session_id: str, head: Any) -> bool:
+        """Send an annotation input through its receipt; ``True`` when *head* is one."""
+        if not isinstance(self.conversations, SqlAlchemyConversationStore):
+            return False
+        annotation_store = self.conversations
+        receipt = await asyncio.to_thread(
+            annotation_store.annotation_receipt_for_item, session_id, head.id
+        )
+        if receipt is None:
+            return False
+        key = (current_workspace_id(), session_id)
+        if receipt["dispatch_phase"] == "dispatching" and key not in self._deliveries:
+            await asyncio.to_thread(
+                annotation_store.mark_annotation_uncertain, session_id, head.id
+            )
+        elif (
+            receipt["dispatch_phase"] == "ready"
+            and not receipt["retry_required"]
+            and isinstance(receipt["generation"], str)
+            and head.status == "in_progress"
+            and key not in self._deliveries
+        ):
+            task = asyncio.create_task(
+                self.dispatch_annotation(
+                    app,
+                    session_id,
+                    head.id,
+                    str(receipt["user_id"]),
+                    str(receipt["grant_id"]),
+                    receipt["generation"],
+                    str(receipt["batch_id"]),
+                    target_live=app.state.annotation_target_live,
+                ),
+                name=f"annotation-input-{session_id}",
+            )
+            self._deliveries[key] = task
+
+            def clear_annotation_delivery(done: asyncio.Task[None]) -> None:
+                if self._deliveries.get(key) is done:
+                    self._deliveries.pop(key, None)
+
+            task.add_done_callback(clear_annotation_delivery)
+        return True
+
     async def _drain(self, app: Any, key: tuple[int, str], wake: asyncio.Event) -> None:
         session_id = key[1]
         task = asyncio.current_task()
@@ -939,7 +983,10 @@ class ManagedStartupInputs:
                             return
                         self._drains[key] = (task, wake)
                         continue
-                    if head.status == "in_progress" and key not in self._deliveries:
+                    if await self._route_annotation_head(app, session_id, head):
+                        # An annotation goes through its receipt, never a plain delivery.
+                        delay = min(delay * 2, 5.0)
+                    elif head.status == "in_progress" and key not in self._deliveries:
                         await self._deliver(app, session_id, head)
                         delay = 0.25
                     else:
@@ -1015,48 +1062,8 @@ class ManagedStartupInputs:
         # ones behind it. One submitted to a native harness and awaiting its
         # transcript receipt still does: it may already have run.
         head = next((item for item in items if item.status != "failed"), None)
-        annotation_store = (
-            self.conversations
-            if isinstance(self.conversations, SqlAlchemyConversationStore)
-            else None
-        )
-        if head is not None and annotation_store is not None:
-            receipt = await asyncio.to_thread(
-                annotation_store.annotation_receipt_for_item, session_id, head.id
-            )
-            if receipt is not None:
-                key = (current_workspace_id(), session_id)
-                if receipt["dispatch_phase"] == "dispatching" and key not in self._deliveries:
-                    await asyncio.to_thread(
-                        annotation_store.mark_annotation_uncertain, session_id, head.id
-                    )
-                elif (
-                    receipt["dispatch_phase"] == "ready"
-                    and not receipt["retry_required"]
-                    and isinstance(receipt["generation"], str)
-                    and head.status == "in_progress"
-                ):
-                    task = asyncio.create_task(
-                        self.dispatch_annotation(
-                            app,
-                            session_id,
-                            head.id,
-                            str(receipt["user_id"]),
-                            str(receipt["grant_id"]),
-                            receipt["generation"],
-                            str(receipt["batch_id"]),
-                            target_live=app.state.annotation_target_live,
-                        ),
-                        name=f"annotation-input-{session_id}",
-                    )
-                    self._deliveries[key] = task
-
-                    def clear_annotation_delivery(done: asyncio.Task[None]) -> None:
-                        if self._deliveries.get(key) is done:
-                            self._deliveries.pop(key, None)
-
-                    task.add_done_callback(clear_annotation_delivery)
-                return False
+        if head is not None and await self._route_annotation_head(app, session_id, head):
+            return False
         if head is not None and head.status == "incomplete":
             if await self._recover_receipt(conv, head):
                 return True

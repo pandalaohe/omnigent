@@ -259,8 +259,13 @@ async def test_antigravity_startup_rule_is_ready_before_terminal_launch(
                 )
             )
 
-    # A failing rule writer no longer matters: the rule file is neither written nor read.
-    assert previous_rule is None or "Keep previous startup guidance." in previous_rule
+    # The launch leaves an existing rule file alone; the guidance rides AGENTS.md.
+    if previous_rule is not None:
+        rule = (
+            bridge.agy_gemini_dir(bridge.bridge_dir_for_bridge_id("startup-bridge"))
+            / "config/rules/omnigent_instructions.md"
+        )
+        assert rule.read_text(encoding="utf-8") == previous_rule
     assert captured == [
         "Keep the session's authored instructions.\n\n"
         f"{EMBEDDED_BROWSER_PRIORITY_INSTRUCTION}\n\n{WORKSPACE_IMAGE_INSTRUCTION}"

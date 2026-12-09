@@ -5997,6 +5997,24 @@ def test_augment_claude_args_sends_resumed_launch_prompt_through_session_start(
     assert startup_context.read_text(encoding="utf-8") == _FRAMEWORK_PROMPT
 
 
+def test_augment_claude_args_routes_a_configured_resume_through_session_start(
+    tmp_path: Path,
+) -> None:
+    """A resume chosen in configured args still gets SessionStart, not a prompt file."""
+    args = augment_claude_args(
+        (),
+        bridge_dir=tmp_path,
+        python_executable="/venv/bin/python",
+        append_system_prompt=_FRAMEWORK_PROMPT,
+        configured_args=("--resume", "conversation-1"),
+    )
+
+    assert "--append-system-prompt-file" not in args
+    assert "--append-system-prompt" not in args
+    startup_context = tmp_path / claude_native_bridge.CLAUDE_STARTUP_CONTEXT_FILE
+    assert startup_context.read_text(encoding="utf-8") == _FRAMEWORK_PROMPT
+
+
 @pytest.mark.parametrize(
     "user_args",
     [

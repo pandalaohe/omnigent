@@ -5467,6 +5467,18 @@ def register_core_routes(
                         await to_thread_joined(
                             permission_store.grant, user_id, result.session_id, LEVEL_OWNER
                         )
+                if getattr(request.app.state, "attention_hub", None) is not None:
+                    from omnigent.server.attention.star import maybe_enqueue_star_list_for_app
+
+                    _created_conv = await asyncio.to_thread(
+                        conversation_store.get_conversation, result.session_id
+                    )
+                    await asyncio.to_thread(
+                        maybe_enqueue_star_list_for_app,
+                        request.app.state,
+                        _created_conv,
+                        owner_id=user_id,
+                    )
                 await _accept_initial_input(
                     request, result.session_id, parsed_metadata.initial_input, user_id
                 )
