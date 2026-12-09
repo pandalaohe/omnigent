@@ -164,13 +164,14 @@ def test_task_board_follows_migration_upgrade_downgrade(db_uri: str) -> None:
             ("src:alpha|core", True),
         ]
 
-    _alembic_command(db_uri, engine, "downgrade", _FOLLOWS_PARENT)
-    insp_down = sa.inspect(engine)
-    assert "task_board_follows" not in insp_down.get_table_names()
-    down_idx = {idx["name"] for idx in insp_down.get_indexes("task_board_attention_events")}
-    assert "ix_task_board_attention_events_owner_ref_time" not in down_idx
-
-    _alembic_command(db_uri, engine, "upgrade", _FOLLOWS_REVISION)
+    try:
+        _alembic_command(db_uri, engine, "downgrade", _FOLLOWS_PARENT)
+        insp_down = sa.inspect(engine)
+        assert "task_board_follows" not in insp_down.get_table_names()
+        down_idx = {idx["name"] for idx in insp_down.get_indexes("task_board_attention_events")}
+        assert "ix_task_board_attention_events_owner_ref_time" not in down_idx
+    finally:
+        _alembic_command(db_uri, engine, "upgrade", "head")
     insp_up = sa.inspect(engine)
     assert "task_board_follows" in insp_up.get_table_names()
     up_idx = {idx["name"] for idx in insp_up.get_indexes("task_board_attention_events")}

@@ -46,8 +46,27 @@ def downgrade() -> None:
     from omnigent.db.migrations.versions import (
         a86c20261208_join_task_attention_and_retirements as parent_join,
     )
+    from omnigent.db.migrations.versions import (
+        a88c20261209_add_task_board_store_keys as store_keys_mig,
+    )
 
     parent_join.downgrade()
+    context = op.get_context()
+    if (
+        not context.as_sql
+        and context.script is not None
+        and {"destination_rev", "starting_heads"} <= context.opts.keys()
+    ):
+        steps = {
+            step.revision
+            for step in context.script.iterate_revisions(
+                context.opts["starting_heads"],
+                context.opts["destination_rev"],
+                select_for_downgrade=True,
+            )
+        }
+        if "a88c20261209" in steps:
+            store_keys_mig._preflight_lossless_downgrade(op.get_bind())
     op.drop_index(
         "ix_task_board_attention_events_owner_ref_time",
         table_name="task_board_attention_events",
