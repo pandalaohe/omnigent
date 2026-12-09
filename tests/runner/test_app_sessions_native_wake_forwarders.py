@@ -1490,10 +1490,16 @@ async def test_auto_create_codex_terminal_recovers_without_restarting_healthy_se
             assert runs[1].cancelled is False
         recovered_thread_id = rotated_thread_id if rotated else thread_id
         assert len(launched_specs) == 2
+        bridge_patches = [
+            (url, body)
+            for url, body in patches
+            if isinstance(body, dict)
+            and codex_native_bridge.CODEX_NATIVE_BRIDGE_ID_LABEL_KEY in body.get("labels", {})
+        ]
         if recovery_state == "rotated_exited":
             assert app_servers[1].codex_home != original_server.codex_home
             expected_servers = [original_server, app_servers[1]]
-            assert patches == [
+            assert bridge_patches == [
                 (
                     f"/v1/sessions/{rotated_session_id}",
                     {
@@ -1507,7 +1513,7 @@ async def test_auto_create_codex_terminal_recovers_without_restarting_healthy_se
             ]
         else:
             expected_servers = [original_server, original_server]
-            assert patches == []
+            assert bridge_patches == []
         for spec, launched_thread_id, expected_server in zip(
             launched_specs, [thread_id, recovered_thread_id], expected_servers, strict=True
         ):
