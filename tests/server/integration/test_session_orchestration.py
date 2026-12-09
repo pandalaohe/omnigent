@@ -2335,7 +2335,14 @@ async def test_created_session_refuses_an_unusable_permission_mode(
         ("codex", "full-access", None, "skips approval"),
         ("claude-sdk", "bypassPermissions", None, "skips approval"),
         ("claude-sdk", "dontAsk", None, "skips approval"),
-        ("codex", "auto", None, "is not a mode of 'codex'; use one of 'approve-for-me'"),
+        (
+            "codex",
+            "auto",
+            None,
+            "is not a mode of 'codex'; use one of 'approve-for-me', 'ask-for-approval', "
+            "'read-only'",
+        ),
+        ("codex", "default", "omnigent.codex_sdk.approval_mode", None),
     ],
 )
 async def test_created_sdk_session_takes_the_requested_permission_mode(
@@ -2358,7 +2365,9 @@ async def test_created_sdk_session_takes_the_requested_permission_mode(
         return
     assert response.status_code == 201, response.text
     worker = SqlAlchemyConversationStore(db_uri).get_conversation(response.json()["id"])
-    assert worker.labels[label] == permission_mode
+    # The legacy Codex "default" is stored as the preset it always meant.
+    expected = "ask-for-approval" if permission_mode == "default" else permission_mode
+    assert worker.labels[label] == expected
     assert worker.terminal_launch_args is None
 
 

@@ -19594,6 +19594,13 @@ async def _create_session_from_existing_agent_impl(
         # These harnesses take the mode as a session label, not launch args.
         if selected_harness in {"pi", "pi-native", "codex", "claude-sdk"}:
             del_controls = _del_eff_controls(selected_harness, owner_controls_doc)
+
+            def _skips_approval(mode: str) -> bool:
+                entry = del_controls.entry_for(mode)
+                return (
+                    entry is not None and _del_is_skipping(entry)
+                ) or mode in APPROVAL_SKIPPING_PERMISSION_MODES
+
             if not valid_mode(
                 delegated_permission_mode,
                 selected_harness,
@@ -19606,20 +19613,15 @@ async def _create_session_from_existing_agent_impl(
                     for mode in mode_values(
                         selected_harness, "permission", "create", controls_doc=owner_controls_doc
                     )
-                    if not (
-                        (entry := del_controls.entry_for(mode)) is not None
-                        and _del_is_skipping(entry)
-                    )
+                    if not _skips_approval(mode)
                 )
+                supported = f"use one of {', '.join(map(repr, choices))}" if choices else "omit it"
                 raise OmnigentError(
                     f"permission_mode {delegated_permission_mode!r} is not a mode of "
-                    f"{selected_harness!r}; use one of {', '.join(map(repr, choices))}",
+                    f"{selected_harness!r}; {supported}",
                     code=ErrorCode.INVALID_INPUT,
                 )
-            delegated_entry = del_controls.entry_for(delegated_permission_mode)
-            if (
-                delegated_entry is not None and _del_is_skipping(delegated_entry)
-            ) or delegated_permission_mode in APPROVAL_SKIPPING_PERMISSION_MODES:
+            if _skips_approval(delegated_permission_mode):
                 raise OmnigentError(
                     f"permission_mode {delegated_permission_mode!r} skips approval, which a "
                     "created session can't use; choose a mode that asks for approval",
