@@ -984,7 +984,7 @@ def _parse_steer_refused_response(resp: httpx.Response) -> SteerRefusedError | N
 
 
 def _extract_delivery_outcome(resp: httpx.Response) -> str | None:
-    """Extract optional ``delivery_outcome`` from a 2xx runner response."""
+    """Read the delivery result, including queue replies from older runners."""
     try:
         payload = resp.json()
     except ValueError:
@@ -992,7 +992,11 @@ def _extract_delivery_outcome(resp: httpx.Response) -> str | None:
     if not isinstance(payload, dict):
         return None
     outcome = payload.get("delivery_outcome")
-    return outcome if isinstance(outcome, str) and outcome else None
+    if isinstance(outcome, str) and outcome:
+        return outcome
+    if payload.get("status") == "queued":
+        return "queued"
+    return None
 
 
 def _has_blocking_pending_elicitation(conv: Conversation, session_id: str) -> bool:
@@ -6955,11 +6959,14 @@ def _input_only_failure_response_id(event: Mapping[str, Any]) -> str | None:
 
     :param event: Runner SSE event.
     :returns: The failure's own response id, e.g. ``"resp_<32 hex>"``, or
-        ``None`` when the event is not an input-only undelivered failure.
+        ``None`` when the event is not an input-only delivery failure.
     """
     if event.get("type") != "response.failed" or event.get("input_only") is not True:
         return None
-    if not _failed_event_undelivered(event):
+    if (
+        not _failed_event_undelivered(event)
+        and _native_input_reason_code(event) != "native_input_delivery_uncertain"
+    ):
         return None
     raw_response = event.get("response")
     response_id = raw_response.get("id") if isinstance(raw_response, dict) else None
@@ -7017,19 +7024,33 @@ async def _settle_input_only_failure(
     input_stable_id = event.get("input_stable_id")
     pending_id = event.get("pending_id")
     delivery_attempt_id = event.get("delivery_attempt_id")
+    reason_code = _native_input_reason_code(event)
+    error_item = _error_item_from_sse(event, response_id=response_id)
+    uncertain = reason_code == "native_input_delivery_uncertain"
+    delivery_error = (
+        error_item.data
+        if uncertain and error_item is not None and isinstance(error_item.data, ErrorData)
+        else None
+    )
     async with _native_mirror_lock(session_id):
         await _settle_undelivered_native_input(
             conversation_store,
             session_id,
             response_id,
             input_stable_id if isinstance(input_stable_id, str) else None,
-            reason_code=_native_input_reason_code(event),
+            reason_code=reason_code,
             pending_id=pending_id if isinstance(pending_id, str) else None,
             delivery_attempt_id=(
                 delivery_attempt_id if isinstance(delivery_attempt_id, str) else None
             ),
             fallback_content=_undelivered_input_content(event),
+            uncertain=uncertain,
+            delivery_error=delivery_error,
         )
+        if uncertain:
+            # Only report uncertainty while its original input is still pending.
+            # A transcript mirror may already have confirmed it.
+            return
         if pending_inputs.was_retired_runtime_notice(
             session_id,
             pending_id=pending_id if isinstance(pending_id, str) else None,
@@ -7037,7 +7058,6 @@ async def _settle_input_only_failure(
             stable_id=input_stable_id if isinstance(input_stable_id, str) else None,
         ):
             return
-    error_item = _error_item_from_sse(event, response_id=response_id)
     if error_item is None or conversation_store is None:
         return
     # Keyed by the failure's own response, so a relay retry appends nothing twice

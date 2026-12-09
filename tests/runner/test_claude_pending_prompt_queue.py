@@ -735,6 +735,64 @@ async def test_prompt_waiter_outlives_the_hold_until_the_server_takes_input_only
                     await waiter
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response_created", [False, True])
+async def test_claude_queue_reports_unconfirmed_delivery_when_harness_closes_without_receipt(
+    monkeypatch: pytest.MonkeyPatch,
+    response_created: bool,
+) -> None:
+    """The prior Stop drains its queue, and an empty harness stream is visible."""
+    from omnigent.harnesses.claude_native import bridge
+
+    monkeypatch.setattr(runner_app, "_server_accepts_input_only_failures", True)
+    monkeypatch.setattr(bridge, "has_pending_user_prompt", lambda _directory: False)
+    app, harness = _build_app()
+    harness._sse_frames.clear()
+    if response_created:
+        harness._sse_frames.append(
+            _sse({"type": "response.created", "response": {"id": "resp_unconfirmed"}})
+        )
+    session_id = "conv_claude_missing_receipt"
+    app.state.session_harness_names[session_id] = "claude-native"
+    app.state.native_pane_status[session_id] = "running"
+    app.state.session_event_queues[session_id] = asyncio.Queue()
+    body = {
+        **_message("next step after Claude finished"),
+        "role": "user",
+        "agent_id": "agent_claude_queue",
+        "delivery_mode": "queue",
+        "pending_id": "pending_" + "a" * 32,
+        "input_stable_id": "b" * 32,
+    }
+
+    async with _runner_client(app) as client:
+        response = await client.post(f"/v1/sessions/{session_id}/events", json=body)
+        assert response.status_code == 202, response.text
+        assert response.json()["delivery_outcome"] == "queued"
+        assert not harness.posted_bodies
+        stopped = await client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={
+                "type": "external_session_status",
+                "data": {"status": "idle", "cross_host": True},
+            },
+        )
+        assert stopped.status_code == 204
+        await _until(
+            lambda: bool(harness.posted_bodies) and session_id not in app.state.active_turns
+        )
+        failures = await _stream_failures(client, session_id, accepts_input_only_failures=True)
+
+    (failure,) = failures
+    assert failure["pending_id"] == body["pending_id"]
+    assert failure["input_only"] is True
+    assert failure["error"]["code"] == "native_input_delivery_uncertain"
+    assert "undelivered" not in failure["error"]
+    assert app.state.native_pane_status[session_id] == "idle"
+    assert not app.state.session_message_buffers.get(session_id)
+    assert len(harness.posted_bodies) == 1
+
+
 def test_prompt_wait_expired_failure_carries_content_only_within_the_limit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
