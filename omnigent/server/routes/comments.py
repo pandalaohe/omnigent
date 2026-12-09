@@ -11,6 +11,7 @@ import json
 import logging
 from dataclasses import asdict
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 from fastapi import APIRouter, Query, Request
 from pydantic import BaseModel, field_validator, model_validator
@@ -163,14 +164,27 @@ def _location_lines(comment: Comment) -> list[str]:
     return lines
 
 
+_MAX_PAGE_LINE = 2000
+
+
 def _path_line(path: str) -> str:
     """Name the commented file, or the web page a browser annotation was made on.
 
     :param path: The comments' path, e.g. ``"src/App.tsx"`` or ``"https://example.com/docs"``.
     :returns: ``"File: <path>"``, or ``"Page: <url>"`` for an http(s) address.
     """
-    label = "Page" if path.startswith(("http://", "https://")) else "File"
-    return f"{label}: {_escape_line_breaks(path)}"
+    if not path.startswith(("http://", "https://")):
+        return f"File: {_escape_line_breaks(path)}"
+    # Only the address the page was annotated on: no credentials, query or fragment.
+    parts = urlsplit(path)
+    host = parts.hostname or ""
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    netloc = f"{host}:{port}" if port else host
+    page = urlunsplit((parts.scheme, netloc, parts.path, "", ""))[:_MAX_PAGE_LINE]
+    return f"Page: {_escape_line_breaks(page)}"
 
 
 def _rows_by_path(

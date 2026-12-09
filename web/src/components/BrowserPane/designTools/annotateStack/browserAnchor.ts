@@ -6,6 +6,7 @@ import { type ElementAnchorV1, clampElementAnchor } from "@/shell/annotationAnch
 import type { SurfaceBox } from "@/shell/annotate/surfaceCrop";
 import type { Hit } from "../core/designToolsStore";
 import { elementTag } from "../core/toolActions";
+import { browserCommentPath } from "./commentPath";
 
 /** A box in the page's viewport, CSS px. */
 export interface PageBox {
@@ -17,21 +18,6 @@ export interface PageBox {
 
 const MAX_SELECTOR_CLASSES = 3;
 const MAX_TEXT = 500;
-
-/**
- * The comment path a page's annotations are kept under: its http(s) address without
- * credentials, query or fragment (what the anchor keeps of it); "" for any other page.
- */
-export function browserCommentPath(url: string): string {
-  let parsed: URL;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return "";
-  }
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
-  return `${parsed.protocol}//${parsed.host}${parsed.pathname}`;
-}
 
 /** A short selector from the element's tag, id and first classes. */
 export function elementSelector(element: DesignModeElement): string {

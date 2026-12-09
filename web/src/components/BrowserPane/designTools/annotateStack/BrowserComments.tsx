@@ -1,7 +1,8 @@
 // The comments list for a Browser tab's page: the file preview's CommentsPanel, fed with
 // the session's comments kept under the page's address, beside the native page.
+import { QueryClientContext } from "@tanstack/react-query";
 import { MessageSquareIcon } from "lucide-react";
-import { type ReactNode, useMemo } from "react";
+import { type ReactNode, type RefObject, useContext, useEffect, useMemo, useState } from "react";
 import { CommentSenderProvider, useOptionalCommentSender } from "@/hooks/CommentSenderContext";
 import { useComments, useDeleteComment, useUpdateComment } from "@/hooks/useComments";
 import { isFileComment } from "@/lib/localReviewComments";
@@ -18,8 +19,10 @@ export function BrowserCommentSender({
   children: ReactNode;
 }) {
   const agentId = useChatStore((s) => s.boundAgentId);
+  // The sender needs the app's query client; a pane rendered without one sends nothing.
+  const hasQueryClient = useContext(QueryClientContext) !== undefined;
   return (
-    <CommentSenderProvider sessionId={sessionId} agentId={agentId}>
+    <CommentSenderProvider sessionId={sessionId} agentId={hasQueryClient ? agentId : null}>
       {children}
     </CommentSenderProvider>
   );
@@ -64,13 +67,38 @@ export function BrowserCommentsToggle({
   );
 }
 
+/** Below this pane width the comments go under the page instead of beside it. */
+const STACK_BELOW_PX = 560;
+/** What the page keeps beside the comments (the shared panel's own viewer minimum). */
+const PAGE_MIN_PX = 240;
+
+/**
+ * Whether the comments should stack under the page: the desktop app keeps its wide layout at
+ * every window width, so the pane's own width decides.
+ */
+export function useStackedComments(row: RefObject<HTMLElement | null>, active: boolean): boolean {
+  const [stacked, setStacked] = useState(false);
+  useEffect(() => {
+    const target = active ? row.current : null;
+    if (!target) return;
+    const check = () => setStacked(target.getBoundingClientRect().width < STACK_BELOW_PX);
+    check();
+    const observer = new ResizeObserver(check);
+    observer.observe(target);
+    return () => observer.disconnect();
+  }, [row, active]);
+  return stacked;
+}
+
 export interface BrowserCommentsPanelProps {
   sessionId: string;
   path: string;
+  /** Under the page (narrow pane) rather than beside it. */
+  stacked: boolean;
 }
 
 /** This page's comments; Address All sends the session's unsent drafts, as in a file. */
-export function BrowserCommentsPanel({ sessionId, path }: BrowserCommentsPanelProps) {
+export function BrowserCommentsPanel({ sessionId, path, stacked }: BrowserCommentsPanelProps) {
   const pageQuery = useComments(sessionId, path);
   const sessionQuery = useComments(sessionId);
   const updateComment = useUpdateComment(sessionId);
@@ -99,25 +127,35 @@ export function BrowserCommentsPanel({ sessionId, path }: BrowserCommentsPanelPr
     return { ids: [...all], fileCount: paths.size };
   }, [open, pageQuery.data, sessionQuery.data, path]);
 
+  // The shared panel keeps a width chosen in a wider view; here it never takes the page's room.
   return (
-    <CommentsPanel
-      comments={open}
-      addressedComments={addressed}
-      activeSelection={null}
-      conversationId={sessionId}
-      commentPath={path}
-      onAddComment={() => undefined}
-      canAddress={sender !== null}
-      addressCount={ids.length}
-      addressFileCount={fileCount}
-      onAddressAll={() => {
-        if (!sender || ids.length === 0) return;
-        sender.mutate({ comment_ids: ids });
-      }}
-      onClickComment={() => undefined}
-      onEditComment={(id, body) => updateComment.mutate({ commentId: id, body })}
-      onDeleteComment={(id) => deleteComment.mutate(id)}
-      addressPending={sender?.isPending ?? false}
-    />
+    <div
+      data-testid="browser-comments"
+      data-stacked={stacked ? "true" : undefined}
+      className={cn(
+        "flex min-h-0 min-w-0 [&>*]:max-w-full",
+        stacked ? "h-64 w-full shrink-0 [&>*]:!w-full [&>*]:border-l-0 [&>*]:border-t" : "shrink-0",
+      )}
+      style={stacked ? undefined : { maxWidth: `calc(100% - ${PAGE_MIN_PX}px)` }}
+    >
+      <CommentsPanel
+        comments={open}
+        addressedComments={addressed}
+        activeSelection={null}
+        conversationId={sessionId}
+        commentPath={path}
+        onAddComment={() => undefined}
+        canAddress={sender !== null}
+        addressCount={ids.length}
+        addressFileCount={fileCount}
+        onAddressAll={() => {
+          if (!sender || ids.length === 0) return;
+          sender.mutate({ comment_ids: ids });
+        }}
+        onEditComment={(id, body) => updateComment.mutate({ commentId: id, body })}
+        onDeleteComment={(id) => deleteComment.mutate(id)}
+        addressPending={sender?.isPending ?? false}
+      />
+    </div>
   );
 }

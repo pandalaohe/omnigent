@@ -524,6 +524,27 @@ def test_format_message_names_a_web_page_path_as_a_page() -> None:
     assert lines[page_index + 1] == "Element annotation 1 (image 1)"
 
 
+def test_format_message_page_line_keeps_only_the_page_address() -> None:
+    """A stored page path never shows credentials, query or fragment, and is capped."""
+    stored = _make_comment(
+        path="https://user:pw@example.com:8443/cart?token=abc#top",
+        start_index=0,
+        body="note",
+    )
+    long_path = _make_comment(
+        path="https://example.com/" + "a" * 5000, start_index=0, body="long", comment_id="l1"
+    )
+
+    lines = _format_message([stored]).splitlines()
+    long_line = next(
+        line for line in _format_message([long_path]).splitlines() if line.startswith("Page: ")
+    )
+
+    assert "Page: https://example.com:8443/cart" in lines
+    assert not any("token" in line or "user:pw" in line for line in lines)
+    assert len(long_line) <= len("Page: ") + 2000
+
+
 def test_format_message_mixes_text_and_element_rows_in_one_file() -> None:
     """Text rows keep the Location/Excerpt form beside element rows."""
     text = _make_comment(

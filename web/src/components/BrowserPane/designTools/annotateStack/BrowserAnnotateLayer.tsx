@@ -22,10 +22,11 @@ import { scrollPage, type LayerProps } from "../toolLayers";
 import {
   type PageBox,
   browserAnnotationLabel,
-  browserCommentPath,
   buildBrowserAnchor,
   viewportFraction,
 } from "./browserAnchor";
+import { BrowserCommentSender } from "./BrowserComments";
+import { browserCommentPath } from "./commentPath";
 
 export interface BrowserAnnotateLayerProps extends LayerProps {
   /** After a Stack save, while the pane still shows this page. */
@@ -83,7 +84,7 @@ function useAnnotateSession(tabId: string, onNotice: (message: string) => void) 
   return session;
 }
 
-export function BrowserAnnotateLayer({
+function StackingAnnotateLayer({
   tabId,
   url,
   rect,
@@ -109,6 +110,12 @@ export function BrowserAnnotateLayer({
   // One hit test at a time, each at the latest point the pointer moved to.
   const updateHover = async (event: ReactPointerEvent<HTMLDivElement>) => {
     if (pending || busy || !session || !rect) return;
+    // While a box is being dragged the outline would only flicker under it.
+    if (event.buttons !== 0) {
+      nextPoint.current = null;
+      setHover(null);
+      return;
+    }
     nextPoint.current = { x: event.clientX - rect.left, y: event.clientY - rect.top };
     if (hovering.current) return;
     hovering.current = true;
@@ -205,7 +212,8 @@ export function BrowserAnnotateLayer({
           if (!pending) setHover(null);
         }}
         onWheel={(event) => {
-          if (!pending && session) scrollPage(session, event, rect);
+          // Not while a pick is being read: its crop must show what was picked.
+          if (!pending && !busy && session) scrollPage(session, event, rect);
         }}
       >
         <RegionSelectLayer
@@ -252,5 +260,14 @@ export function BrowserAnnotateLayer({
         />
       )}
     </>
+  );
+}
+
+/** Annotate's stacking layer, with the session's comment sender bound for its Send. */
+export function BrowserAnnotateLayer(props: BrowserAnnotateLayerProps) {
+  return (
+    <BrowserCommentSender sessionId={browserViewOwnerId(props.tabId)}>
+      <StackingAnnotateLayer {...props} />
+    </BrowserCommentSender>
   );
 }

@@ -45,7 +45,8 @@ export interface CommentsPanelProps {
   onAddressAll: () => void;
   onEditComment: (id: string, body: string) => void;
   onDeleteComment: (id: string) => void;
-  onClickComment: (comment: Comment) => void;
+  /** Selects a comment's anchor; without it the cards are not clickable. */
+  onClickComment?: (comment: Comment) => void;
   /** When false, "Address All" is disabled (no agent registered). */
   canAddress: boolean;
   /** Draft comments "Address All" sends, including other files'. Defaults to `comments.length`. */
@@ -462,7 +463,7 @@ export function CommentsPanel({
                     isSelected={isSelected}
                     isOrphan={orphanIds?.has(c.id)}
                     cardRef={isSelected ? selectedCardRef : undefined}
-                    onClick={() => onClickComment(c)}
+                    onClick={onClickComment ? () => onClickComment(c) : undefined}
                     onDelete={canDelete(c) ? () => onDeleteComment(c.id) : undefined}
                     onEdit={canModify(c) ? (newBody) => onEditComment(c.id, newBody) : undefined}
                     onCopyLink={onCopyCommentLink ? () => onCopyCommentLink(c.id) : undefined}
@@ -487,7 +488,7 @@ export function CommentsPanel({
                   isSelected={isSelected}
                   isOrphan={orphanIds?.has(c.id)}
                   cardRef={isSelected ? selectedCardRef : undefined}
-                  onClick={() => onClickComment(c)}
+                  onClick={onClickComment ? () => onClickComment(c) : undefined}
                   onDelete={canDelete(c) ? () => onDeleteComment(c.id) : undefined}
                   onCopyLink={onCopyCommentLink ? () => onCopyCommentLink(c.id) : undefined}
                   now={currentTime}
@@ -592,7 +593,7 @@ function CommentCard({
         "rounded-lg border p-3 space-y-2 transition-colors",
         isSelected
           ? "border-primary bg-primary/10 ring-1 ring-primary/30 cursor-default"
-          : "border-border bg-muted/20 cursor-pointer hover:border-foreground/20",
+          : cn("border-border bg-muted/20", onClick && "cursor-pointer hover:border-foreground/20"),
       )}
       onClick={() => {
         if (!editing) onClick?.();

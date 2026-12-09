@@ -102,10 +102,12 @@ export function RegionSelectLayer({
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
     const point = local(event);
-    const box = drag.moved ? dragBox(drag, point, point.rect.width, point.rect.height) : null;
+    // A release far enough away is a box even when no move event crossed the threshold.
+    const moved = drag.moved || Math.hypot(point.x - drag.x, point.y - drag.y) >= MIN_DRAG_PX;
+    const box = moved ? dragBox(drag, point, point.rect.width, point.rect.height) : null;
     reset();
     if (box) onBox(box, point.rect);
-    else if (!drag.moved) onTap?.({ x: point.x, y: point.y }, point.rect);
+    else if (!moved) onTap?.({ x: point.x, y: point.y }, point.rect);
   };
 
   return (

@@ -437,9 +437,7 @@ describe(
           );
           assert.equal(messages.length, beforeMessages + 1, "exactly one chat POST per submission");
           const sent = JSON.stringify(messages[beforeMessages]);
-          // Annotate keeps a web page's notes as its comments and sends them as review comments.
-          assert.match(sent, /Element annotation 1/);
-          assert.ok(sent.includes(`Page: ${fixture.url}`));
+          assert.match(sent, /Design Mode/);
           assert.ok(sent.includes("#scenario-period"));
           assert.ok(sent.includes(instruction));
           await eventually(

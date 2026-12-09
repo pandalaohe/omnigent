@@ -8,13 +8,15 @@ import { authenticatedFetch } from "@/lib/identity";
 import { decodeElementAnchor } from "@/shell/annotationAnchor";
 import { resetDesignTools, tabTools } from "../core/designToolsStore";
 import { DesktopDesignTools } from "../DesktopDesignTools";
+import { useChatStore } from "@/store/chatStore";
+import { BrowserCommentSender, BrowserCommentsPanel } from "./BrowserComments";
 import {
   browserAnnotationLabel,
-  browserCommentPath,
   buildBrowserAnchor,
   elementSelector,
   viewportFraction,
 } from "./browserAnchor";
+import { browserCommentPath } from "./commentPath";
 
 vi.mock("@/lib/identity", async (importOriginal) => ({
   ...(await importOriginal<object>()),
@@ -356,5 +358,69 @@ describe("DesktopDesignTools: Annotate with stacking", () => {
     expect(view.queryByTestId("annotation-composer")).toBeNull();
     expect(tabTools(VIEW).tool).toBe("annotate");
     expect(saved).toHaveLength(0);
+  });
+});
+
+describe("BrowserComments", () => {
+  function renderPanel(stacked: boolean) {
+    vi.mocked(authenticatedFetch).mockImplementation(
+      async () =>
+        new Response(
+          JSON.stringify({
+            comments: [
+              {
+                id: "c1",
+                conversation_id: VIEW,
+                path: PAGE,
+                start_index: 0,
+                end_index: 0,
+                body: "Cards too tight",
+                status: "draft",
+                created_at: 1,
+                updated_at: 1,
+                anchor_content: null,
+              },
+            ],
+            next_cursor: null,
+          }),
+        ),
+    );
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <BrowserCommentsPanel sessionId={VIEW} path={PAGE} stacked={stacked} />
+      </QueryClientProvider>,
+    );
+  }
+
+  it("lists the page's notes beside the page, keeping the page's room, with no dead click", async () => {
+    renderPanel(false);
+    const card = await screen.findByText("Cards too tight");
+    const dock = screen.getByTestId("browser-comments");
+    expect(dock.dataset.stacked).toBeUndefined();
+    expect(dock.style.maxWidth).toBe("calc(100% - 240px)");
+    expect(card.closest(".cursor-pointer")).toBeNull();
+  });
+
+  it("stacks under the page in a narrow pane", async () => {
+    renderPanel(true);
+    await screen.findByText("Cards too tight");
+    expect(screen.getByTestId("browser-comments").dataset.stacked).toBe("true");
+  });
+
+  it("binds no sender without the app's query client, even with an agent bound", () => {
+    useChatStore.setState({ boundAgentId: "agent_1" });
+    try {
+      expect(() =>
+        render(
+          <BrowserCommentSender sessionId={VIEW}>
+            <span>tools</span>
+          </BrowserCommentSender>,
+        ),
+      ).not.toThrow();
+      expect(screen.getByText("tools")).toBeTruthy();
+    } finally {
+      useChatStore.setState({ boundAgentId: null });
+    }
   });
 });
