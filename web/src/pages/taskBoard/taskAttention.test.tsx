@@ -1854,3 +1854,458 @@ describe("TaskBoardNavBadge, route star ordering, and real project-lane create",
     );
   });
 });
+
+describe("D4 reminders: who/what/when/how and receipts", () => {
+  it("submits 4-part reminder (who, what, when, how, confirm window) and sends receipts", async () => {
+    const task = {
+      uid: "n-rem-1",
+      title: "Ship reminder receipts",
+      progress: "in-process",
+      updated: "2026-12-08T08:00:00Z",
+      "omnigent.ai:source": "native",
+      "omnigent.ai:owner": "session:sess-holder",
+      "omnigent.ai:group": { id: "proj-1", name: "Omnigent Core" },
+    } as BoardTask;
+    const sessions = [
+      {
+        id: "sess-holder",
+        title: "Holder session",
+        status: "idle" as const,
+        archived: false,
+        parent_session_id: "sess-parent",
+        project_id: "proj-1",
+      },
+      {
+        id: "sess-parent",
+        title: "Parent session",
+        status: "idle" as const,
+        archived: false,
+        project_id: "proj-1",
+      },
+    ];
+    mocks.fetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.startsWith("/v1/me/tasks/attention/item")) {
+        return Response.json({
+          ref: "native/n-rem-1",
+          star: 0,
+          star_actor: null,
+          star_at: null,
+          watch: false,
+          watch_reason: null,
+          expected_by: null,
+          snooze_until: null,
+          snooze_on_activity: false,
+          pinned_note: null,
+          pinned_actor: null,
+          checklist: [],
+          updated_at: null,
+          events: [],
+          effective_expected_by: null,
+        });
+      }
+      if (url.startsWith("/v1/me/attention/settings")) {
+        return Response.json({
+          personal: {
+            timezone: "UTC",
+            auto_watch: { created: true, dispatched: true, replied: true },
+            window_minutes: 30,
+            wake_cap_hour: 2,
+            wake_cap_day: 20,
+            quiet_hours: { enabled: false, start: "22:00", end: "08:00" },
+            digests: [],
+          },
+          project: {
+            coordinator_session_id: "sess-parent",
+            expected_default_hours: 24,
+            stall_after_minutes: 120,
+            max_nudges: 2,
+            close_gate: "remind",
+            done_unticked_nudge: true,
+          },
+        });
+      }
+      if (url === "/v1/me/schedule/reminders" && init?.method === "POST") {
+        return Response.json({
+          reminder: {
+            id: "rem-new",
+            target: "coordinator:proj-1",
+            ref: "native/n-rem-1",
+            text: "Review results and close",
+            when: { every_minutes: 60 },
+            action: "review_close",
+            channel: "daily_digest",
+            confirm_after_minutes: 120,
+            condition_kind: null,
+            condition_ref: null,
+            next_due_at: 1800000000,
+            active: true,
+            created_actor: "user:local",
+            created_at: 1799990000,
+          },
+          merge_suggestions: [],
+        });
+      }
+      if (url === "/v1/me/schedule/reminders/receipt" && init?.method === "POST") {
+        return Response.json({
+          receipt: {
+            event_id: "rcpt-1",
+            reminder_id: "rem-existing",
+            delivery_id: "del-1",
+            ref: "native/n-rem-1",
+            status: "done",
+            actor: "user:local",
+            sender: "user:local",
+            time: 1800000100,
+            note: null,
+            snooze_until: null,
+            sender_notified: false,
+            snooze_delivery_id: null,
+          },
+        });
+      }
+      if (url.startsWith("/v1/me/schedule")) {
+        return Response.json({
+          target: null,
+          reminders: [
+            {
+              id: "rem-existing",
+              target: "session:sess-parent",
+              ref: "native/n-rem-1",
+              text: "Check build and close",
+              when: { every_minutes: 60 },
+              action: "review_close",
+              channel: "session_queue",
+              confirm_after_minutes: 120,
+              condition_kind: null,
+              condition_ref: null,
+              next_due_at: 1800000000,
+              active: true,
+              created_actor: "user:local",
+              created_at: 1799990000,
+              last_receipt: {
+                event_id: "rcpt-0",
+                delivery_id: "del-1",
+                status: "seen",
+                actor: "session:sess-parent",
+                time: 1799999000,
+                note: "Looking now",
+              },
+            },
+          ],
+          deliveries: [
+            {
+              id: "del-1",
+              target: "session:sess-parent",
+              kind: "reminder",
+              reminder_id: "rem-existing",
+              ref: "native/n-rem-1",
+              text: "[Review & close] Check build and close",
+              due_at: 1799998000,
+              window_at: 1799998000,
+              urgency: "normal",
+              mode: "wake",
+              state: "delivered",
+              attempts: 1,
+              delivered_at: 1799998100,
+              batch_id: "b1",
+              created_actor: "user:local",
+              created_at: 1799998000,
+            },
+          ],
+          items: [],
+          unconfirmed_deliveries: [],
+          excluded_sources: ["flows"],
+          notes: "",
+          window_minutes: 30,
+        });
+      }
+      return Response.json({});
+    });
+
+    renderWithQuery(<TaskAttentionBlocks task={task} sessions={sessions} />);
+
+    // Existing reminder displays recipient, action, channel, and receipt status.
+    const remRow = (await screen.findByText(/Check build and close/)).closest(".tb-attn-rem-item")!;
+    expect(remRow.textContent).toContain("Parent session");
+    expect(remRow.textContent).toContain("Review & close");
+    expect(remRow.textContent).toContain("Seen");
+
+    // Clicking Done receipt button posts receipt to /v1/me/schedule/reminders/receipt.
+    fireEvent.click(screen.getByRole("button", { name: "Mark reminder done" }));
+    await waitFor(() =>
+      expect(mocks.fetch).toHaveBeenCalledWith(
+        "/v1/me/schedule/reminders/receipt",
+        expect.objectContaining({
+          method: "POST",
+          body: JSON.stringify({
+            reminder_id: "rem-existing",
+            delivery_id: "del-1",
+            status: "done",
+          }),
+        }),
+      ),
+    );
+
+    // Fill 4-part reminder form: who = project coordinator, what = review_close, when = every 60, how = daily_digest, confirm = 120.
+    fireEvent.change(screen.getByLabelText("Remind who"), {
+      target: { value: "coordinator:proj-1" },
+    });
+    fireEvent.change(screen.getByLabelText("Reminder action"), {
+      target: { value: "review_close" },
+    });
+    fireEvent.change(screen.getByLabelText("Reminder schedule type"), {
+      target: { value: "every" },
+    });
+    fireEvent.change(screen.getByLabelText("Delivery channel"), {
+      target: { value: "daily_digest" },
+    });
+    fireEvent.change(screen.getByLabelText("Confirmation deadline"), {
+      target: { value: "120" },
+    });
+    fireEvent.change(screen.getByLabelText("Reminder message"), {
+      target: { value: "Review results and close" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Add" }));
+
+    await waitFor(() =>
+      expect(mocks.fetch).toHaveBeenCalledWith(
+        "/v1/me/schedule/reminders",
+        expect.objectContaining({
+          method: "POST",
+          body: JSON.stringify({
+            target: "coordinator:proj-1",
+            text: "Review results and close",
+            when: { every_minutes: 60 },
+            ref: "native/n-rem-1",
+            action: "review_close",
+            channel: "daily_digest",
+            confirm_after_minutes: 120,
+          }),
+        }),
+      ),
+    );
+  });
+
+  it("shows receipt badges and quick receipt actions in TaskScheduleList and surfaces unconfirmed reminders in boardAttention", async () => {
+    mocks.fetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (url.startsWith("/v1/me/schedule/reminders/receipt") && init?.method === "POST") {
+        return Response.json({
+          receipt: {
+            event_id: "rcpt-sched-1",
+            reminder_id: "rem-s1",
+            delivery_id: "del-s1",
+            status: "seen",
+            time: 1800000200,
+          },
+        });
+      }
+      if (url.startsWith("/v1/me/schedule")) {
+        return Response.json({
+          target: "session:sess-1",
+          reminders: [],
+          deliveries: [],
+          items: [
+            {
+              id: "del-s1",
+              origin: "attention_delivery",
+              kind: "reminder",
+              reminder_id: "rem-s1",
+              target: "session:sess-1",
+              ref: "native/n-1",
+              text: "Check rollout health",
+              action: "review_close",
+              channel: "session_queue",
+              receipt: {
+                event_id: "rcpt-miss-1",
+                delivery_id: "del-s1",
+                status: "unconfirmed",
+                time: 1800000100,
+              },
+              next_fire_at: 1800000000,
+              state: "pending",
+              can_merge: false,
+            },
+          ],
+          excluded_sources: ["flows"],
+          notes: "",
+          window_minutes: 30,
+        });
+      }
+      if (url.startsWith("/v1/me/attention/settings")) {
+        return Response.json({
+          personal: {
+            timezone: "UTC",
+            auto_watch: { created: true, dispatched: true, replied: true },
+            window_minutes: 30,
+            wake_cap_hour: 2,
+            wake_cap_day: 20,
+            quiet_hours: { enabled: false, start: "22:00", end: "08:00" },
+            digests: [],
+          },
+          project: {
+            coordinator_session_id: null,
+            expected_default_hours: 24,
+            stall_after_minutes: 120,
+            max_nudges: 2,
+            close_gate: "remind",
+            done_unticked_nudge: true,
+          },
+        });
+      }
+      return Response.json({});
+    });
+
+    renderWithQuery(<TaskScheduleList sessionId="sess-1" />);
+    expect(await screen.findByText("Check rollout health")).toBeTruthy();
+    expect(screen.getByText("Review & close")).toBeTruthy();
+    expect(screen.getByText("Unconfirmed")).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Mark reminder seen" }));
+    await waitFor(() =>
+      expect(mocks.fetch).toHaveBeenCalledWith(
+        "/v1/me/schedule/reminders/receipt",
+        expect.objectContaining({
+          method: "POST",
+          body: JSON.stringify({
+            delivery_id: "del-s1",
+            reminder_id: "rem-s1",
+            status: "seen",
+          }),
+        }),
+      ),
+    );
+
+    const task: BoardTask = {
+      uid: "n-1",
+      title: "Rollout task",
+      progress: "in-process",
+      updated: "2026-12-08T08:00:00Z",
+      "omnigent.ai:source": "native",
+    };
+    const attn = boardAttention(
+      [task],
+      [],
+      new Set(),
+      Date.now(),
+      false,
+      [],
+      [
+        {
+          event_id: "rcpt-miss-1",
+          reminder_id: "rem-s1",
+          delivery_id: "del-s1",
+          ref: "native/n-1",
+          status: "unconfirmed",
+          time: Math.floor(Date.now() / 1000) - 300,
+          target: "user",
+          text: "Unconfirmed reminder after 120m",
+        },
+      ],
+    );
+    expect(
+      attn.waiting.some(
+        (row) => row.watchedKind === "unconfirmedReminder" && row.task?.uid === "n-1",
+      ),
+    ).toBe(true);
+  });
+
+  it("hides reminder receipt actions when only pending deliveries exist", async () => {
+    mocks.fetch.mockImplementation(async (url: string) => {
+      if (url.startsWith("/v1/me/attention/settings")) {
+        return Response.json({
+          personal: {
+            timezone: "UTC",
+            auto_watch: { created: true, dispatched: true, replied: true },
+            window_minutes: 30,
+            wake_cap_hour: 2,
+            wake_cap_day: 20,
+            quiet_hours: { enabled: false, start: "22:00", end: "08:00" },
+            digests: [],
+          },
+          project: {
+            coordinator_session_id: null,
+            expected_default_hours: 24,
+            stall_after_minutes: 120,
+            max_nudges: 2,
+            close_gate: "remind",
+            done_unticked_nudge: true,
+          },
+        });
+      }
+      if (url.startsWith("/v1/me/tasks/attention/item")) {
+        return Response.json({
+          ref: "native/n-pend",
+          star: 0,
+          star_actor: null,
+          star_at: null,
+          watch: false,
+          watch_reason: null,
+          expected_by: null,
+          snooze_until: null,
+          snooze_on_activity: false,
+          pinned_note: null,
+          pinned_actor: null,
+          checklist: [],
+          updated_at: null,
+          events: [],
+          effective_expected_by: null,
+        });
+      }
+      if (url.startsWith("/v1/me/schedule")) {
+        return Response.json({
+          reminders: [
+            {
+              id: "rem-pending",
+              target: "user",
+              ref: "native/n-pend",
+              text: "Still queued",
+              when: { at: 1900000000 },
+              action: "review_close",
+              channel: "inbox",
+              condition_kind: null,
+              condition_ref: null,
+              next_due_at: 1900000000,
+              active: true,
+              created_actor: "user:local",
+              created_at: 1800000000,
+            },
+          ],
+          deliveries: [
+            {
+              id: "del-pending",
+              target: "user",
+              kind: "reminder",
+              reminder_id: "rem-pending",
+              ref: "native/n-pend",
+              text: "Still queued",
+              due_at: 1900000000,
+              window_at: 1900000000,
+              urgency: "normal",
+              mode: "wake",
+              state: "pending",
+              attempts: 0,
+              delivered_at: null,
+            },
+          ],
+          items: [],
+          unconfirmed_deliveries: [],
+          excluded_sources: ["flows"],
+          notes: "",
+          window_minutes: 30,
+        });
+      }
+      return Response.json({});
+    });
+    const task: BoardTask = {
+      uid: "n-pend",
+      title: "Pending reminder task",
+      progress: "in-process",
+      "omnigent.ai:source": "native",
+    };
+    renderWithQuery(<TaskAttentionBlocks task={task} sessions={[]} />);
+    expect(await screen.findByText(/Still queued/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Mark reminder seen" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Mark reminder done" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Snooze reminder 1 hour" })).toBeNull();
+  });
+});

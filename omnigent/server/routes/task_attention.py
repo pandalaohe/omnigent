@@ -342,6 +342,7 @@ def add_task_attention_routes(
             attention_store=attention,
             conversation_store=conv_store,
             permission_store=perm_store,
+            project_store=proj_store,
             inbox_item_store=inbox_store,
             user_preferences_store=prefs_store,
             kinds=kinds,

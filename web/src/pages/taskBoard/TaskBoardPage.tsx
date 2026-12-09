@@ -13,7 +13,7 @@ import {
   RouteIcon,
   SettingsIcon,
 } from "lucide-react";
-import { taskBoardNativeAttentionAvailable } from "@/lib/capabilities";
+import { attentionHubAvailable, taskBoardNativeAttentionAvailable } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { Button } from "@/components/ui/button";
 import { useLocation, useNavigate } from "@/lib/routing";
@@ -58,7 +58,12 @@ import { useBoardFilters } from "./BoardFilterBar";
 import { SidePanel, useBoardSidePanel } from "./SidePanel";
 import { isLookupSummary } from "./taskBoardCardData";
 import { BoardLegend } from "./boardTags";
-import { useAttentionList, type AttentionRowRecord } from "./taskAttentionApi";
+import {
+  useAttentionList,
+  useUnifiedSchedule,
+  type AttentionRowRecord,
+  type ReminderReceiptRecord,
+} from "./taskAttentionApi";
 import {
   formatTimelineHash,
   mergeOverviewWithSessions,
@@ -75,6 +80,7 @@ const EMPTY_SESSIONS: BoardSession[] = [];
 const EMPTY_TASKS: BoardTask[] = [];
 const EMPTY_SOURCES: TaskSource[] = [];
 const EMPTY_SCHEDULES: BoardSchedule[] = [];
+const EMPTY_REMINDERS: ReminderReceiptRecord[] = [];
 
 const BOARD_VIEW_ICONS: Record<BoardView, typeof LayoutDashboardIcon> = {
   overview: LayoutDashboardIcon,
@@ -226,6 +232,14 @@ function TaskBoardContent({
   const attentionItems = nativeAttentionOn
     ? (attentionList.data?.items ?? EMPTY_ATTENTION_ITEMS)
     : EMPTY_ATTENTION_ITEMS;
+  const hubEnabled = attentionHubAvailable(info);
+  const hubSchedule = useUnifiedSchedule(
+    undefined,
+    hubEnabled && (!isOverviewSurface || panel !== null),
+  );
+  const unconfirmedReminders = hubEnabled
+    ? (hubSchedule.data?.unconfirmed_deliveries ?? EMPTY_REMINDERS)
+    : EMPTY_REMINDERS;
   const attentionByRef = useMemo(
     () => new Map<string, AttentionRowRecord>(attentionItems.map((row) => [row.ref, row])),
     [attentionItems],
@@ -249,6 +263,7 @@ function TaskBoardContent({
         now,
         preferences.replyTier,
         attentionItems,
+        unconfirmedReminders,
       ),
       nextAttentionDeadline: nextAttentionDeadlineMs(
         activeBoardTasks,
@@ -263,6 +278,7 @@ function TaskBoardContent({
     silentIds,
     preferences.replyTier,
     attentionItems,
+    unconfirmedReminders,
     attentionClockTick,
   ]);
   useEffect(() => {

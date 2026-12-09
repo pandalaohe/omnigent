@@ -1615,6 +1615,7 @@ class SourceReportAttentionEvaluator:
                 attention_store=att_store,
                 conversation_store=batch.conversation_store,
                 permission_store=batch.permission_store,
+                project_store=batch.project_store,
                 inbox_item_store=batch.inbox_item_store,
                 user_preferences_store=batch.user_preferences_store,
                 kinds=("item_closed", "item_progress"),

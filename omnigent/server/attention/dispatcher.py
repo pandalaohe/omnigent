@@ -9,6 +9,7 @@ import uuid
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Collection, Sequence
 from contextlib import suppress
+from dataclasses import replace
 from typing import Any
 
 from omnigent.db.db_models import workspace_scope
@@ -27,6 +28,7 @@ from omnigent.server.attention.reminders import Reminder, ReminderStore
 from omnigent.server.attention.star import (
     _is_owned_live_session,
     follow_successor,
+    resolve_coordinator_session,
     resolve_star_target,
 )
 from omnigent.server.peer_sweeper import PeerSweeper
@@ -163,14 +165,51 @@ class AttentionDispatcher:
             _logger.warning("Invalid personal attention settings for %s; using defaults", owner)
             return PersonalAttentionSettings()
 
-    def _target_host_key(self, workspace_id: int, target: str) -> str:
-        if not target.startswith("session:"):
+    def _target_host_key(
+        self,
+        workspace_id: int,
+        target: str,
+        *,
+        owner_id: str | None = None,
+        channel: str | None = None,
+    ) -> str:
+        if channel == "inbox":
             return host_ownership_key(workspace_id, None)
-        session_id = target.removeprefix("session:")
-        with workspace_scope(workspace_id):
-            conv = self._conversation_store.get_conversation(session_id)
-            host = effective_host_id(self._conversation_store, conv)
-        return host_ownership_key(workspace_id, host)
+        if target.startswith("session:"):
+            session_id = target.removeprefix("session:")
+            with workspace_scope(workspace_id):
+                conv = self._conversation_store.get_conversation(session_id)
+                host = effective_host_id(self._conversation_store, conv)
+            return host_ownership_key(workspace_id, host)
+        if target.startswith("coordinator:") and self._project_store is not None:
+            project_id = target.removeprefix("coordinator:")
+            with workspace_scope(workspace_id):
+                coord_id: str | None = None
+                if owner_id is not None:
+                    coord_id = resolve_coordinator_session(
+                        owner_id,
+                        project_id,
+                        project_store=self._project_store,
+                        conversation_store=self._conversation_store,
+                        permission_store=self._permission_store,
+                    )
+                else:
+                    project = self._project_store.get(project_id, user_id=None)
+                    if project is not None:
+                        raw_orch = (project.config or {}).get("orchestration")
+                        raw_att = raw_orch.get("attention") if isinstance(raw_orch, dict) else None
+                        raw_cid = (
+                            raw_att.get("coordinator_session_id")
+                            if isinstance(raw_att, dict)
+                            else None
+                        )
+                        if isinstance(raw_cid, str) and raw_cid:
+                            coord_id = raw_cid
+                if coord_id:
+                    conv = self._conversation_store.get_conversation(coord_id)
+                    host = effective_host_id(self._conversation_store, conv)
+                    return host_ownership_key(workspace_id, host)
+        return host_ownership_key(workspace_id, None)
 
     async def _process_due_reminders(self, now: float) -> int:
         fired = 0
@@ -191,7 +230,13 @@ class AttentionDispatcher:
             after = (last.next_due_at, last.id)
             key_by_id = await asyncio.to_thread(
                 lambda batch: {
-                    rem.id: self._target_host_key(rem.workspace_id, rem.target) for rem in batch
+                    rem.id: self._target_host_key(
+                        rem.workspace_id,
+                        rem.target,
+                        owner_id=rem.owner_id,
+                        channel=rem.channel,
+                    )
+                    for rem in batch
                 },
                 due,
             )
@@ -211,7 +256,44 @@ class AttentionDispatcher:
         return fired
 
     def _advance_one_reminder(self, rem: Reminder, now: float) -> bool:
-        if rem.target.startswith("session:"):
+        delivery_target: str | None = None
+        if rem.channel == "inbox":
+            delivery_target = "user"
+        elif rem.target.startswith("coordinator:"):
+            project_id = rem.target.removeprefix("coordinator:")
+            live_coord = resolve_coordinator_session(
+                rem.owner_id,
+                project_id,
+                project_store=self._project_store,
+                conversation_store=self._conversation_store,
+                permission_store=self._permission_store,
+            )
+            if live_coord is not None:
+                delivery_target = f"session:{live_coord}"
+            else:
+                try:
+                    self._reminders.deactivate_dead_target(
+                        rem.workspace_id,
+                        rem.id,
+                        rem.target,
+                        now=now,
+                        inbox_item_store=self._inbox_item_store,
+                        inbox_owner_id=rem.owner_id,
+                        inbox_title="Reminder paused: project coordinator unavailable",
+                        inbox_body_md=(
+                            f"Reminder `{rem.id}` for `{rem.target}` was deactivated because "
+                            f"the project has no live coordinator session.\n\n{rem.text}"
+                        ),
+                        inbox_dedupe_key=f"dead-target:reminder:{rem.id}",
+                    )
+                except Exception:
+                    _logger.warning(
+                        "Could not deactivate dead-coordinator reminder %s with Inbox notice",
+                        rem.id,
+                        exc_info=True,
+                    )
+                return False
+        elif rem.target.startswith("session:"):
             session_id = rem.target.removeprefix("session:")
             conv = self._conversation_store.get_conversation(session_id)
             if not _is_owned_live_session(
@@ -228,22 +310,7 @@ class AttentionDispatcher:
                     if self._reminders.move_target(
                         rem.workspace_id, rem.id, rem.target, new_target, now=now
                     ):
-                        rem = Reminder(
-                            id=rem.id,
-                            workspace_id=rem.workspace_id,
-                            owner_id=rem.owner_id,
-                            target=new_target,
-                            ref=rem.ref,
-                            text=rem.text,
-                            when=rem.when,
-                            condition_kind=rem.condition_kind,
-                            condition_ref=rem.condition_ref,
-                            next_due_at=rem.next_due_at,
-                            active=rem.active,
-                            created_actor=rem.created_actor,
-                            created_at=rem.created_at,
-                            updated_at=now,
-                        )
+                        rem = replace(rem, target=new_target, updated_at=now)
                 else:
                     try:
                         self._reminders.deactivate_dead_target(
@@ -269,7 +336,10 @@ class AttentionDispatcher:
                     return False
         settings = self._personal_settings(rem.owner_id)
         created = self._reminders.advance_and_enqueue(
-            rem, now=now, window_minutes=settings.window_minutes
+            rem,
+            now=now,
+            window_minutes=settings.window_minutes,
+            delivery_target=delivery_target,
         )
         return created is not None
 
@@ -322,6 +392,7 @@ class AttentionDispatcher:
                 task_board_store=self._task_board_store,
                 conversation_store=self._conversation_store,
                 permission_store=self._permission_store,
+                project_store=self._project_store,
                 inbox_item_store=self._inbox_item_store,
                 user_preferences_store=self._user_preferences_store,
                 owned_hosts=self._owned_hosts,
@@ -509,6 +580,11 @@ class AttentionDispatcher:
                     True,
                     batch_id=existing_batch_id,
                     now=now,
+                    on_delivered=lambda sess, delivered: (
+                        self._reminders.on_deliveries_finalized_in_session(
+                            sess, delivered, now=now
+                        )
+                    ),
                 )
                 outcomes.append("batches_delivered")
             else:
@@ -673,6 +749,15 @@ class AttentionDispatcher:
             batch_id=batch_id,
             preserve_batch_id=not accepted and uncertain,
             now=now,
+            on_delivered=(
+                (
+                    lambda sess, delivered: self._reminders.on_deliveries_finalized_in_session(
+                        sess, delivered, now=now
+                    )
+                )
+                if accepted
+                else None
+            ),
         )
         return "batches_delivered" if accepted else "batches_failed"
 
@@ -705,6 +790,11 @@ class AttentionDispatcher:
                     inbox_item_store=self._inbox_item_store,
                     owner_id=owner_id,
                     now=now,
+                    on_delivered=lambda sess, delivered: (
+                        self._reminders.on_deliveries_finalized_in_session(
+                            sess, delivered, now=now
+                        )
+                    ),
                 )
             except Exception:
                 _logger.warning("Attention user Inbox post failed for %s", owner_id, exc_info=True)
