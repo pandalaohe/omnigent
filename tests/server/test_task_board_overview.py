@@ -18,6 +18,7 @@ from omnigent.db.db_models import SqlTaskBoardItem, workspace_scope
 from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import UnifiedAuthProvider
+from omnigent.server.routes import task_board as task_board_routes
 from omnigent.server.routes.task_board import create_task_board_router
 from omnigent.server.task_board import overview
 from omnigent.server.task_board.models import TaskBoardLimits, parse_report, utc_text
@@ -75,7 +76,10 @@ def project_store(db_uri: str) -> SqlAlchemyProjectStore:
 async def overview_client(
     store: TaskBoardStore, project_store: SqlAlchemyProjectStore, monkeypatch: pytest.MonkeyPatch
 ) -> AsyncIterator[httpx.AsyncClient]:
-    monkeypatch.setattr(overview, "time", SimpleNamespace(time=lambda: NOW.timestamp()))
+    fixed_clock = SimpleNamespace(time=lambda: NOW.timestamp())
+    monkeypatch.setattr(overview, "time", fixed_clock)
+    # The route reads the clock once for the overview and the session liveness counts.
+    monkeypatch.setattr(task_board_routes, "time", fixed_clock)
     app = FastAPI()
     app.state.project_store = project_store
     app.include_router(
