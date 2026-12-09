@@ -729,7 +729,13 @@ it("maps source tasks to routes and keeps unsafe source URLs as text", async () 
   expect(within(noPage).queryByRole("link", { name: "Open report" })).toBeNull();
   expect(await within(noPage).findByText("This task is closed.")).toBeTruthy();
   expect(document.querySelector('a[href^="javascript:"]')).toBeNull();
-  expect(mocks.fetch.mock.calls.every((call) => call.length === 1)).toBe(true);
+  for (const [path, options] of mocks.fetch.mock.calls) {
+    expect(options).toEqual(
+      String(path).startsWith("/v1/me/tasks/tree")
+        ? { signal: expect.any(AbortSignal) }
+        : undefined,
+    );
+  }
 });
 it("joins task waits with native prompts and opens real session links", async () => {
   enableBoard();
@@ -1698,6 +1704,39 @@ it("lists Timeline series whose last task closed today", async () => {
       `/v1/me/tasks/overview?project=${project}&group=${group}`,
     ),
   );
+});
+
+it("loads Overview and Timeline for a resolved anonymous viewer", async () => {
+  enableBoard("overview");
+  mocks.viewer = null;
+  const payload = emptyOverviewPayload();
+  mocks.tasks.mockImplementation(async (path: string) => {
+    if (path.startsWith("/v1/me/tasks/overview")) return Response.json(payload);
+    return Response.json({
+      projects: [{ key: "local-project", name: "Local project", series: [] }],
+    });
+  });
+  renderBoard();
+  expect(await screen.findByRole("region", { name: "Overview" })).toBeVisible();
+  fireEvent.click(screen.getByRole("radio", { name: "Timeline" }));
+  expect(await screen.findByRole("option", { name: "Local project" })).toBeVisible();
+  const timeline = screen.getByRole("region", { name: "Timeline · All projects" });
+  expect(timeline.querySelector(".tb-tl")).toBeVisible();
+  expect(mocks.tasks).toHaveBeenCalledWith("/v1/me/tasks/overview");
+  expect(mocks.tasks).toHaveBeenCalledWith("/v1/me/tasks/tree");
+});
+
+it("shares one query cache entry for the Tasks tree and Timeline selector", async () => {
+  enableBoard("routes");
+  const payload = emptyOverviewPayload();
+  mocks.tasks.mockImplementation(async (path: string) =>
+    Response.json(path.startsWith("/v1/me/tasks/overview") ? payload : { projects: [] }),
+  );
+  renderBoard();
+  await waitFor(() => expect(mocks.tasks).toHaveBeenCalledWith("/v1/me/tasks/tree"));
+  fireEvent.click(screen.getByRole("radio", { name: "Timeline" }));
+  expect(await screen.findByRole("region", { name: "Timeline · All projects" })).toBeVisible();
+  expect(clients[0].getQueryCache().findAll({ queryKey: ["taskBoard", "tree"] })).toHaveLength(1);
 });
 
 it.each(["server", "viewer"] as const)(

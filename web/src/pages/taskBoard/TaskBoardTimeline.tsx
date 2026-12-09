@@ -736,18 +736,15 @@ export function TaskBoardTimelinePage({
   onSelectTask: (target: TimelineTarget) => void;
 }) {
   const viewerScope = useBoardReadScope();
-  const tree = useTaskBoardTree(project, null, true, viewerScope);
+  const tree = useTaskBoardTree(project, null);
   const client = useQueryClient();
   const projects = new Map<string, string | null>();
   const groups = new Map<string, string | null>();
   // Broader projections may already be cached from before the user narrowed the
   // scope. Keep their choices available without issuing a broader request.
   const cached = (key?: string) =>
-    viewerScope === null
-      ? undefined
-      : client.getQueryData<OverviewResponse>(boardOverviewKey(viewerScope, key));
-  const readings =
-    viewerScope === null ? [] : [cached(), project ? cached(project) : undefined, overview];
+    client.getQueryData<OverviewResponse>(boardOverviewKey(viewerScope, key));
+  const readings = [cached(), project ? cached(project) : undefined, overview];
   for (const reading of new Set(readings)) {
     for (const { key, name } of reading?.projects ?? []) projects.set(key, name);
     for (const scope of reading?.timeline?.closedScopes ?? []) {

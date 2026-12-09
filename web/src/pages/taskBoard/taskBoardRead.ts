@@ -9,14 +9,15 @@ import {
 } from "@/lib/identity";
 import { useRebasePath } from "@/lib/routing";
 
-export function useBoardReadScope(): string | null {
+export function useBoardReadScope(): string {
   const viewer = useSyncExternalStore(subscribeIdentity, getCurrentUserId, () => null);
   const server = getOmnigentServerIdentity() ?? `mount:${getOmnigentHostGeneration()}`;
   const mount = withBasePath(useRebasePath()("/"));
   useEffect(() => {
     if (viewer === null) void resolveIdentity();
   }, [mount, server, viewer]);
-  return viewer === null ? null : JSON.stringify([server, mount, viewer]);
+  // JSON null is the anonymous scope and cannot collide with a user ID.
+  return JSON.stringify([server, mount, viewer]);
 }
 
 export async function readBoardJson<T>(path: string, signal?: AbortSignal): Promise<T> {
