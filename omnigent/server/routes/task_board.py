@@ -26,6 +26,7 @@ from omnigent.server.task_board.models import (
     utc_timestamp,
 )
 from omnigent.server.task_board.overview import read_task_board_overview
+from omnigent.server.task_board.tree import read_task_board_tree
 from omnigent.stores.task_board_store import HistoryQuery, ItemQuery, TaskBoardStore
 from omnigent.stores.usage_project_rollup_store import UsageProjectRollupStore
 
@@ -343,6 +344,25 @@ def create_task_board_router(
             project_owner=project_owner,
             include_unowned_projects=(owner == RESERVED_USER_LOCAL),
             now_limit=now_limit,
+        )
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @router.get("/tree")
+    async def read_tree(
+        request: Request,
+        project: str | None = Query(default=None, max_length=72),
+        group: str | None = Query(default=None, max_length=64),
+    ) -> JSONResponse:
+        project_owner = require_user(request, auth_provider)
+        owner = project_owner or RESERVED_USER_LOCAL
+        payload = await asyncio.to_thread(
+            read_task_board_tree,
+            store,
+            owner,
+            project=project,
+            group=group,
+            project_owner=project_owner,
+            include_unowned_projects=(owner == RESERVED_USER_LOCAL),
         )
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 

@@ -1399,45 +1399,76 @@ describe("TaskBoardNavBadge, route star ordering, and real project-lane create",
     expect(lanes[0].id).toBe(JSON.stringify(["project", "proj-2"]));
   });
 
-  it("creates a native task with real project group after clicking a project lane + button", async () => {
-    mocks.fetch.mockResolvedValue(
-      Response.json({
-        uid: "n-proj-1",
-        title: "Grouped from lane",
-        progress: "needs-action",
-        "omnigent.ai:source": "native",
-        "omnigent.ai:group": { id: "proj-1", name: "Omnigent Core" },
-      }),
-    );
+  it("creates a native task scoped to the selected project in the task tree", async () => {
+    const projectId = "proj-1";
     const seedTask: BoardTask = {
       uid: "seed",
       title: "Existing project task",
       progress: "in-process",
       updated: "2026-12-07T08:00:00Z",
       "omnigent.ai:source": "native",
-      "omnigent.ai:group": { id: "proj-1", name: "Omnigent Core" },
+      "omnigent.ai:project": projectId,
+      "omnigent.ai:group": { id: "CORE", name: "Omnigent Core" },
     };
+    mocks.fetch.mockImplementation(async (raw: string, init?: RequestInit) => {
+      const url = new URL(raw, "https://example.com");
+      if (url.pathname === "/v1/me/tasks/tree") {
+        return Response.json({
+          asOf: "2026-12-07T09:00:00Z",
+          openProject: projectId,
+          openGroup: null,
+          projects: [
+            {
+              key: projectId,
+              name: "Omnigent Core",
+              open: 1,
+              activeOpen: 1,
+              shelved: 0,
+              now: 1,
+              wait: 0,
+              run: 0,
+              nowComputed: true,
+              series: [
+                {
+                  id: "CORE",
+                  name: "Omnigent Core",
+                  open: 1,
+                  activeOpen: 1,
+                  shelved: 0,
+                  now: 1,
+                  wait: 0,
+                  run: 0,
+                },
+              ],
+            },
+          ],
+          seriesDone: null,
+        });
+      }
+      if (url.pathname === "/v1/me/tasks") {
+        return Response.json({ entries: [seedTask], updated: "2026-12-07T09:00:00Z" });
+      }
+      if (url.pathname === "/v1/me/tasks/native" && init?.method === "POST") {
+        return Response.json({
+          uid: "n-proj-1",
+          title: "Grouped from tree",
+          progress: "needs-action",
+          "omnigent.ai:source": "native",
+          "omnigent.ai:project": projectId,
+          "omnigent.ai:group": { id: projectId, name: "Omnigent Core" },
+        });
+      }
+      return Response.json({});
+    });
     renderWithQuery(
       <MemoryRouter>
-        <TaskBoardRoutes
-          tasks={[seedTask]}
-          sources={[{ id: "native", name: "Omnigent", source: null }]}
-          sessions={[]}
-          aliases={{}}
-          mode="project"
-          onMode={() => {}}
-          focus={[]}
-          onFocus={() => {}}
-          onSelect={() => {}}
-          scheduled={[]}
-        />
+        <TaskBoardRoutes sessions={[]} onSelect={() => {}} scheduled={[]} />
       </MemoryRouter>,
     );
-    fireEvent.click(await screen.findByRole("button", { name: "New task in Omnigent Core" }));
-    fireEvent.change(screen.getByLabelText("Quick add task"), {
-      target: { value: "Grouped from lane" },
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Create task" }));
+    expect(await screen.findByText("Existing project task")).toBeTruthy();
+    const input = screen.getByLabelText("Quick add task");
+    fireEvent.change(input, { target: { value: "Grouped from tree" } });
+    fireEvent.submit(input.closest("form")!);
     await waitFor(() =>
       expect(mocks.fetch).toHaveBeenCalledWith(
         "/v1/me/tasks/native",

@@ -154,6 +154,40 @@ def _board(page: Page, browser_contract: BrowserContract) -> list[list[dict[str,
         *(_child_summary(i) for i in range(3)),
     ]
     browser_contract.json("/v1/me/tasks", {"entries": listed, "updated": _stamp(NOW)})
+    browser_contract.json(
+        "/v1/me/tasks/tree",
+        {
+            "asOf": _stamp(NOW),
+            "openProject": f"src:{SOURCE}",
+            "openGroup": None,
+            "projects": [
+                {
+                    "key": f"src:{SOURCE}",
+                    "name": "Feed",
+                    "open": len(listed),
+                    "activeOpen": len(listed),
+                    "shelved": 0,
+                    "now": len(listed),
+                    "wait": 0,
+                    "run": 0,
+                    "nowComputed": True,
+                    "series": [
+                        {
+                            "id": "",
+                            "name": None,
+                            "open": len(listed),
+                            "activeOpen": len(listed),
+                            "shelved": 0,
+                            "now": len(listed),
+                            "wait": 0,
+                            "run": 0,
+                        }
+                    ],
+                }
+            ],
+            "seriesDone": None,
+        },
+    )
     browser_contract.json("/v1/me/tasks/item", lambda _request: lead)
     calls: list[list[dict[str, Any]]] = []
 

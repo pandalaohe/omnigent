@@ -178,29 +178,6 @@ export function TaskBoardDisplaySettings({
         ))}
       </select>
     );
-  const numberSetting = (key: "doneDays" | "doneMin" | "maxUnits", min: number, max: number) => (
-    <Row label={t(`display.${key}`)} hint={t(`display.${key}Hint`)}>
-      <Input
-        key={preferences[key]}
-        type="number"
-        aria-label={t(`display.${key}`)}
-        min={min}
-        max={max}
-        defaultValue={preferences[key]}
-        onKeyDown={(event) => {
-          if (event.key === "Enter") event.currentTarget.blur();
-        }}
-        onBlur={({ currentTarget }) => {
-          if (currentTarget.value && currentTarget.validity.valid) {
-            const value = currentTarget.valueAsNumber;
-            if (value !== preferences[key]) update({ [key]: value });
-          } else {
-            currentTarget.value = String(preferences[key]);
-          }
-        }}
-      />
-    </Row>
-  );
   return (
     <section className="tb-display-settings" aria-label={t("display.settings")}>
       <div>
@@ -219,32 +196,6 @@ export function TaskBoardDisplaySettings({
               className="flex-wrap"
             />
           </Row>
-          <Row label={t("display.defaultMode")} hint={t("display.nextOpen")}>
-            <Segmented
-              label={t("display.defaultMode")}
-              value={preferences.defaultMode === "time" ? "time" : "group"}
-              onChange={(defaultMode) => update({ defaultMode })}
-              options={(["group", "time"] as const).map((value) => ({
-                value,
-                label: t(`routes.${value}`),
-              }))}
-            />
-          </Row>
-        </section>
-        <section>
-          <h2>{t("view.routes")}</h2>
-          <Row label={t("display.lodStation")} hint={t("display.stationHint")}>
-            {pick("lodStation", [1, 2, 3], t("display.days"))}
-          </Row>
-          <Row label={t("display.lodPhase")} hint={t("display.phaseHint")}>
-            {pick("lodPhase", [7, 14, 30], t("display.days"))}
-          </Row>
-          <Row label={t("display.boardHours")} hint={t("display.boardHint")}>
-            {pick("boardHours", [12, 24, 48, 72], t("display.hours"))}
-          </Row>
-          {numberSetting("doneDays", 0, 90)}
-          {numberSetting("doneMin", 0, 50)}
-          {numberSetting("maxUnits", 1, 50)}
         </section>
         <section>
           <h2>{t("display.appearance")}</h2>

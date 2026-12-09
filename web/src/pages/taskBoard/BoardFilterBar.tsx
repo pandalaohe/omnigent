@@ -7,6 +7,7 @@ import { t } from "./taskBoardText";
 export const boardFilterFields = [
   "project",
   "group",
+  "parent",
   "state",
   "host",
   "agent",
