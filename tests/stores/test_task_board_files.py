@@ -649,10 +649,10 @@ def test_row_changes_are_exact_and_sizes_bounded(db_uri: str, store: TaskBoardSt
     files = [{"path": "a.md", "modified": "2026-12-08T06:30:00Z", "size": 2**63}]
     _write(store, "src", {**_task("t1"), "omnigent.ai:files": files})
     assert [row.size for row in _rows(db_uri)] == [None]
-    files = [{"path": "a.md", "modified": "2026-12-08T06:30:00.000001Z", "size": 7}]
+    files = [{"path": "a.md", "modified": "2026-12-08T06:30:00.000001Z", "size": 2**63}]
     _write(store, "src", {**_task("t1", updated=_later(1)), "omnigent.ai:files": files})
     (row,) = _rows(db_uri)
-    assert row.size == 7
+    assert row.size is None
     assert row.modified == datetime(2026, 12, 8, 6, 30, 0, 1, tzinfo=UTC).timestamp()
 
 
@@ -829,11 +829,13 @@ def test_large_tied_series_with_sparse_matches_reads_one_window(
     )
     assert again["tasks"] == listed["tasks"]
     assert 0 < listed["matched"]["files"] <= 3
-    window_sql = next(
+    window_reads = [
         (sql, params)
         for sql, params in statements
         if "FROM task_board_files" in sql and "LIMIT" in sql
-    )
+    ]
+    assert len(window_reads) == 1, window_reads
+    window_sql = window_reads[0]
     if engine.dialect.name == "postgresql":
         with engine.begin() as conn:
             conn.exec_driver_sql("ANALYZE task_board_files")
@@ -846,3 +848,26 @@ def test_large_tied_series_with_sparse_matches_reads_one_window(
         assert scans and all(kind != "Seq Scan" for kind, _name, _rows in scans), scans
         assert any(name == "ix_task_board_files_series_modified" for _k, name, _r in scans), scans
         assert all(rows <= FILE_WINDOW + 1 for _k, _n, rows in scans), scans
+
+
+def test_cursor_goes_stale_when_a_file_changes_kind(db_uri: str, store: TaskBoardStore) -> None:
+    def files(uid: str, path: str, second: int) -> dict[str, Any]:
+        entry = {"path": path, "name": "report", "modified": _later(second)}
+        return {**_task(uid, group="k"), "omnigent.ai:files": [entry]}
+
+    _write(store, "k", *(files(f"m{i:03d}", f"m/{i:03d}.md", i) for i in range(60)))
+    _write(store, "k", files("flip", "f/report.pdf", 500))
+    query = FileTaskQuery(scope="series", project="src:k", group="k", kind="md")
+    first = read_file_tasks(store, OWNER, query)
+    assert "flip" not in [t["uid"] for t in first["tasks"]] and first["next_cursor"]
+    # Same name, time and status; only the type changes, so "flip" now belongs on page 1.
+    _write(store, "k", {**files("flip", "f/report.md", 500), "updated": _later(1)})
+    with pytest.raises(ReportError) as stale:
+        read_file_tasks(
+            store,
+            OWNER,
+            FileTaskQuery(
+                scope="series", project="src:k", group="k", kind="md", cursor=first["next_cursor"]
+            ),
+        )
+    assert stale.value.status == 409

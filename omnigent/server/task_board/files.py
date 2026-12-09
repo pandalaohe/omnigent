@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
+import json
 import math
 import re
 import time
@@ -785,14 +786,13 @@ def read_file_tasks(store: TaskBoardStore, owner: str, query: FileTaskQuery) -> 
                 SqlTaskBoardFile.kind,
                 SqlTaskBoardFile.modified,
                 SqlTaskBoardFile.is_open,
+                SqlTaskBoardFile.file_id,
             ),
         )
         capped = len(window) > FILE_WINDOW
+        # Every field the filters and grouping read, JSON-encoded so no separator is ambiguous.
         window_digest = hashlib.sha256(
-            "\n".join(
-                f"{row.source_id}\0{row.uid}\0{row.name}\0{row.modified!r}\0{row.is_open}"
-                for row in window[:FILE_WINDOW]
-            ).encode()
+            json.dumps([list(row) for row in window[:FILE_WINDOW]]).encode()
         ).hexdigest()[:16]
         if cursor and cursor.get("window") != window_digest:
             raise ReportError(
