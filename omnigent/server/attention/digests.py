@@ -804,9 +804,13 @@ def render_digest(
         )
         group: str | None = None
         if item is not None:
-            raw_group = item.get("omnigent.ai:group")
-            if isinstance(raw_group, dict) and isinstance(raw_group.get("id"), str):
-                group = raw_group["id"] or None
+            raw_project = item.get("omnigent.ai:project")
+            if isinstance(raw_project, str) and raw_project and not raw_project.startswith("src:"):
+                group = raw_project
+            else:
+                raw_group = item.get("omnigent.ai:group")
+                if isinstance(raw_group, dict) and isinstance(raw_group.get("id"), str):
+                    group = raw_group["id"] or None
         elif conversation is not None:
             group = conversation.project_id
 

@@ -102,11 +102,16 @@ def _item_project_id(
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None = None,
 ) -> str | None:
+    raw_project = item.get("omnigent.ai:project")
     group = item.get("omnigent.ai:group")
     if parsed.source_id == "native":
+        if isinstance(raw_project, str) and raw_project and not raw_project.startswith("src:"):
+            return raw_project
         if isinstance(group, dict) and isinstance(group.get("id"), str) and group["id"]:
             return group["id"]
         return None
+    if isinstance(raw_project, str) and raw_project and not raw_project.startswith("src:"):
+        return raw_project
     for span in reversed(spans):
         sid = _span_session_id(span)
         if not sid:

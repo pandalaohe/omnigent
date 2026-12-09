@@ -172,6 +172,9 @@ def _item_project_id(
     successor_cache: dict[str, str | None] | None = None,
     conv_cache: dict[str, Any] | None = None,
 ) -> str | None:
+    raw_project = item.get("omnigent.ai:project")
+    if isinstance(raw_project, str) and raw_project and not raw_project.startswith("src:"):
+        return raw_project
     group = item.get("omnigent.ai:group")
     if isinstance(group, Mapping) and isinstance(group.get("id"), str) and group["id"]:
         return group["id"]
