@@ -342,13 +342,16 @@ def test_project_summary_from_counters(store: TaskBoardStore) -> None:
     _seed_filters(store)
     summary = store.read_project_summary(OWNER)
     by_project = {row["project"]: row for row in summary["projects"]}
-    assert by_project["src:feed-a"]["opened"] == 4
-    assert by_project["src:feed-a"]["closed"] == 3
-    assert by_project["src:feed-a"]["open"] == 1
-    assert by_project["src:feed-a"]["firstAt"] == "2026-12-01T00:00:00Z"
-    assert by_project["src:feed-a"]["lastClosedAt"] == "2026-12-01T03:00:00Z"
-    assert by_project["src:feed-b"]["closed"] == 1
-    assert by_project["src:feed-b"]["open"] == 0
+    assert by_project["src:feed-a"] == {
+        "project": "src:feed-a",
+        "open": 1,
+        "done": 1,
+        "cancelled": 2,
+        "firstAt": "2026-12-01T00:00:00Z",
+        "lastDoneAt": "2026-12-01T01:00:00Z",
+    }
+    assert (by_project["src:feed-b"]["done"], by_project["src:feed-b"]["open"]) == (1, 0)
+    assert by_project["src:feed-b"]["lastDoneAt"] == "2026-12-01T04:00:00Z"
 
 
 async def test_search_api_validation_paging_and_removed_closed_counts(

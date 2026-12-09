@@ -88,6 +88,7 @@ class ProjectDayUsageRow:
     cost_usd: float
     sessions: int
     project_sessions: int
+    active_seconds: int
     updated_at: int
 
 
@@ -110,7 +111,8 @@ class ProjectUsageSummary:
 
     ``session_days`` sums distinct sessions per UTC day (deduplicated across
     models within each day); on a single-day query it equals the distinct
-    session count for that project.
+    session count for that project. ``active_seconds`` sums session running
+    time; ``active_since`` is the first UTC day carrying any.
     """
 
     project_id: str
@@ -121,6 +123,8 @@ class ProjectUsageSummary:
     output_tokens: int
     total_tokens: int
     session_days: int
+    active_seconds: int
+    active_since: str | None
     first_day: str
     last_day: str
     models: dict[str, ProjectModelUsage]
@@ -148,7 +152,23 @@ class _ProjectAccumulator:
     output_tokens: int = 0
     total_tokens: int = 0
     session_days: int = 0
+    active_seconds: int = 0
+    active_since: str | None = None
     models: dict[str, _ModelAccumulator] = field(default_factory=dict)
+
+
+def _is_activity_only(row: ProjectDayUsageRow) -> bool:
+    """True for a row that carries running time only (no tokens, cost or sessions)."""
+    return not (
+        row.input_tokens
+        or row.cached_tokens
+        or row.cache_write_tokens
+        or row.output_tokens
+        or row.total_tokens
+        or row.cost_usd
+        or row.sessions
+        or row.project_sessions
+    )
 
 
 def _row_from_orm(row: SqlUsageProjectDay) -> ProjectDayUsageRow:
@@ -166,6 +186,7 @@ def _row_from_orm(row: SqlUsageProjectDay) -> ProjectDayUsageRow:
         cost_usd=row.cost_usd,
         sessions=row.sessions,
         project_sessions=row.project_sessions,
+        active_seconds=row.active_seconds,
         updated_at=row.updated_at,
     )
 
@@ -307,6 +328,44 @@ class UsageProjectRollupStore:
         except Exception:
             _logger.warning("usage_project_days write failed; continuing the turn", exc_info=True)
 
+    def add_active_seconds(
+        self,
+        owner: str,
+        project_id: str,
+        day_utc: str,
+        seconds: int,
+    ) -> None:
+        """Add one turn's running time to the project's day (model ``""`` row)."""
+        delta = _sanitize_non_negative_int(seconds)
+        if not owner or delta <= 0:
+            return
+        owner_key = owner[:_MAX_OWNER_LEN]
+        project_key = (project_id or "")[:_MAX_PROJECT_LEN]
+        day_key = day_utc[:_MAX_DAY_LEN]
+
+        def write(session: Session) -> None:
+            require_active_account(session, owner_key)
+            self._upsert_day_row(
+                session,
+                workspace_id=current_workspace_id(),
+                owner_id=owner_key,
+                project_id=project_key,
+                day_utc=day_key,
+                model="",
+                input_tokens=0,
+                cached_tokens=0,
+                cache_write_tokens=0,
+                output_tokens=0,
+                total_tokens=0,
+                cost_usd=0.0,
+                session_delta=0,
+                project_session_delta=0,
+                active_seconds=delta,
+                updated_at=now_epoch(),
+            )
+
+        run_write_transaction(self._write_session(), "add_usage_project_active_time", write)
+
     @staticmethod
     def _record_session_presence(
         session: Session,
@@ -379,6 +438,7 @@ class UsageProjectRollupStore:
         session_delta: int,
         project_session_delta: int,
         updated_at: int,
+        active_seconds: int = 0,
     ) -> None:
         values = {
             "workspace_id": workspace_id,
@@ -394,6 +454,7 @@ class UsageProjectRollupStore:
             "cost_usd": cost_usd,
             "sessions": session_delta,
             "project_sessions": project_session_delta,
+            "active_seconds": active_seconds,
             "updated_at": updated_at,
         }
         key = ["workspace_id", "owner_id", "project_id", "day_utc", "model"]
@@ -412,6 +473,7 @@ class UsageProjectRollupStore:
                 cost_usd=SqlUsageProjectDay.cost_usd + proposed.cost_usd,
                 sessions=SqlUsageProjectDay.sessions + proposed.sessions,
                 project_sessions=SqlUsageProjectDay.project_sessions + proposed.project_sessions,
+                active_seconds=SqlUsageProjectDay.active_seconds + proposed.active_seconds,
                 updated_at=updated_at,
             )
         elif dialect == "sqlite":
@@ -431,6 +493,9 @@ class UsageProjectRollupStore:
                     "sessions": SqlUsageProjectDay.sessions + proposed.sessions,
                     "project_sessions": (
                         SqlUsageProjectDay.project_sessions + proposed.project_sessions
+                    ),
+                    "active_seconds": (
+                        SqlUsageProjectDay.active_seconds + proposed.active_seconds
                     ),
                     "updated_at": updated_at,
                 },
@@ -452,6 +517,9 @@ class UsageProjectRollupStore:
                     "sessions": SqlUsageProjectDay.sessions + proposed.sessions,
                     "project_sessions": (
                         SqlUsageProjectDay.project_sessions + proposed.project_sessions
+                    ),
+                    "active_seconds": (
+                        SqlUsageProjectDay.active_seconds + proposed.active_seconds
                     ),
                     "updated_at": updated_at,
                 },
@@ -596,11 +664,18 @@ class UsageProjectRollupStore:
             entry.output_tokens += row.output_tokens
             entry.total_tokens += row.total_tokens
             entry.session_days += row.project_sessions
+            entry.active_seconds += row.active_seconds
+            if row.active_seconds > 0 and (
+                entry.active_since is None or row.day_utc < entry.active_since
+            ):
+                entry.active_since = row.day_utc
             if row.day_utc < entry.first_day:
                 entry.first_day = row.day_utc
             if row.day_utc > entry.last_day:
                 entry.last_day = row.day_utc
 
+            if _is_activity_only(row):
+                continue
             m_entry = entry.models.get(row.model)
             if m_entry is None:
                 m_entry = _ModelAccumulator()
@@ -623,6 +698,8 @@ class UsageProjectRollupStore:
                 output_tokens=data.output_tokens,
                 total_tokens=data.total_tokens,
                 session_days=data.session_days,
+                active_seconds=data.active_seconds,
+                active_since=data.active_since,
                 first_day=data.first_day,
                 last_day=data.last_day,
                 models={

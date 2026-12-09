@@ -925,3 +925,46 @@ def test_create_app_wires_isolated_per_app_project_usage_stores(
     resp_b = TestClient(app_b).get("/v1/me/tasks/project-usage")
     assert resp_b.status_code == 200
     assert resp_b.json() == {"projects": [], "truncated": False}
+
+
+def test_turn_end_adds_running_time_to_the_root_project_day(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A running→idle edge adds the turn's length to its (root) project's end day."""
+    from omnigent.server import session_live_state
+    from omnigent.server.routes._sessions import helpers
+
+    conv_store, project_rollup = _make_conv_store(db_uri)
+    project = _create_project(db_uri)
+    root = _create_session(db_uri, project_id=project)
+    child = _create_session(db_uri, project_id=None, parent_id=root, root_id=root)
+
+    ended_at = datetime(2026, 12, 9, 10, 0, tzinfo=UTC).timestamp()
+    helpers._record_project_active_time(root, 125, conv_store, ended_at=ended_at)
+    helpers._record_project_active_time(child, 35, conv_store, ended_at=ended_at)
+    helpers._record_project_active_time(root, 0, conv_store, ended_at=ended_at)
+    helpers._record_project_active_time(uuid.uuid4().hex, 50, conv_store, ended_at=ended_at)
+    rows, _ = project_rollup.list_days(_OWNER, project_id=project)
+    assert [(row.day_utc, row.model, row.active_seconds) for row in rows] == [
+        ("2026-12-09", "", 160)
+    ]
+
+    submitted: list[tuple[str, tuple[object, ...]]] = []
+
+    def run_now(description: str, fn, *args, on_failure=None):  # type: ignore[no-untyped-def]
+        submitted.append((description, args))
+        fn(*args)
+
+    monkeypatch.setattr(session_live_state, "conversation_store", lambda: conv_store)
+    monkeypatch.setattr(session_live_state, "submit", run_now)
+    helpers._session_running_since_cache[root] = int(datetime.now(UTC).timestamp()) - 90
+    helpers._note_running_edge(root, "running", "idle")
+    assert root not in helpers._session_running_since_cache
+    assert [description for description, _ in submitted] == ["project_active_time"]
+    seconds = submitted[0][1][1]
+    assert isinstance(seconds, int) and 90 <= seconds <= 95
+    # An idle edge without a running period records nothing.
+    helpers._note_running_edge(root, "idle", "idle")
+    assert len(submitted) == 1
+    summaries, _ = project_rollup.summarize_by_project(_OWNER, project_id=project)
+    assert summaries[0].active_seconds == 160 + seconds
