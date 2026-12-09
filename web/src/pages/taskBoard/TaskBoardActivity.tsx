@@ -8,7 +8,7 @@ import type { SourceCache } from "./taskBoardSnapshotData";
 import { readBoardJson, type BoardData, type BoardTask, type TaskSource } from "./taskBoardData";
 import type { BoardSession } from "./taskBoardNative";
 import { localDay } from "./taskBoardActivityData";
-import { TaskBoardHistory, type HistoryDetailSelection } from "./TaskBoardHistory";
+import { TaskBoardHistory } from "./TaskBoardHistory";
 import { TaskBoardToday } from "./TaskBoardToday";
 import { t } from "./taskBoardText";
 import "./taskBoardActivity.css";
@@ -21,7 +21,6 @@ export function TaskBoardActivity({
   sessions,
   onSelect,
   inlineDetail,
-  detailSelection,
   sourceCaches,
   sources,
   hiddenSources = EMPTY_HIDDEN,
@@ -31,7 +30,6 @@ export function TaskBoardActivity({
   sessions: BoardSession[];
   onSelect: (task: BoardTask, contextTasks?: BoardTask[]) => void;
   inlineDetail?: ReactNode;
-  detailSelection?: HistoryDetailSelection;
   sourceCaches?: Record<string, SourceCache>;
   sources?: TaskSource[];
   hiddenSources?: string[];
@@ -76,14 +74,7 @@ export function TaskBoardActivity({
         </p>
       )}
       {view === "history" ? (
-        <TaskBoardHistory
-          tasks={visible}
-          sessions={sessions}
-          sources={sources}
-          now={now}
-          onSelect={select}
-          detailSelection={detailSelection}
-        />
+        <TaskBoardHistory tasks={visible} sources={sources} now={now} onSelect={select} />
       ) : (
         <TaskBoardToday
           tasks={visible}

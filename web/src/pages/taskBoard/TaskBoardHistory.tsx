@@ -1,15 +1,13 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { HistoryIcon, SearchIcon } from "lucide-react";
 import { useMemo, useState, type FormEvent } from "react";
 import { Segmented } from "@/components/ui/segmented";
 import { useProjects } from "@/hooks/useConversations";
 import { boardIdentityColor } from "./BoardIdentityMark";
-import { TaskBoardDetail } from "./TaskBoardDetail";
 import { TaskBoardHistoryChart } from "./TaskBoardHistoryChart";
 import { activityMoney, activityNumber, ActivitySegments } from "./TaskBoardActivityParts";
 import { DAY } from "./taskBoardHistoryData";
 import { taskIdentity, type BoardTask, type TaskSource } from "./taskBoardData";
-import type { BoardSession } from "./taskBoardNative";
 import { activityTaskKey, activityTaskName, boardMoment } from "./taskBoardPresentation";
 import {
   defaultHistoryDirection,
@@ -33,15 +31,11 @@ import {
   type HistoryRequest,
   type HistorySort,
   type HistoryTask,
+  type ProjectSummaryRow,
   type ProjectUsage,
 } from "./taskBoardHistoryQuery";
 import { formatDate, t } from "./taskBoardText";
 import "./taskBoardHistory.css";
-
-export interface HistoryDetailSelection {
-  task: BoardTask | null;
-  close: () => void;
-}
 
 type HistoryMode = "summary" | "query";
 const CHART_DAYS = [7, 28, 84, 182, 365] as const;
@@ -60,18 +54,14 @@ function useProjectLabels(sources: TaskSource[] | undefined) {
 
 export function TaskBoardHistory({
   tasks,
-  sessions,
   sources,
   now,
   onSelect,
-  detailSelection,
 }: {
   tasks: BoardTask[];
-  sessions: BoardSession[];
   sources?: TaskSource[];
   now: number;
   onSelect: (task: BoardTask, contextTasks?: BoardTask[]) => void;
-  detailSelection?: HistoryDetailSelection;
 }) {
   const [mode, setMode] = useState<HistoryMode>("summary");
   const [request, setRequest] = useState<HistoryRequest | null>(null);
@@ -115,14 +105,12 @@ export function TaskBoardHistory({
       ) : (
         <HistoryQuery
           tasks={tasks}
-          sessions={sessions}
           draft={draft}
           setDraft={setDraft}
           request={request}
           setRequest={setRequest}
           projectLabel={projectLabel}
           onSelect={onSelect}
-          detailSelection={detailSelection}
         />
       )}
     </div>
@@ -225,7 +213,14 @@ function HistorySummary({
                 )
                 .slice(0, 3);
               return (
-                <tr key={row.project}>
+                <tr
+                  key={row.project}
+                  className="hq-row"
+                  onClick={(event) => {
+                    if ((event.target as Element).closest("button, a, input, select")) return;
+                    onProject(row.project);
+                  }}
+                >
                   <th scope="row" data-label={t("hq.col.project")}>
                     <button
                       type="button"
@@ -287,29 +282,28 @@ function HistorySummary({
 
 function HistoryQuery({
   tasks,
-  sessions,
   draft,
   setDraft,
   request,
   setRequest,
   projectLabel,
   onSelect,
-  detailSelection,
 }: {
   tasks: BoardTask[];
-  sessions: BoardSession[];
   draft: HistoryFilters;
   setDraft: (filters: HistoryFilters) => void;
   request: HistoryRequest | null;
   setRequest: (request: HistoryRequest) => void;
   projectLabel: (key: string | undefined) => string;
   onSelect: (task: BoardTask, contextTasks?: BoardTask[]) => void;
-  detailSelection?: HistoryDetailSelection;
 }) {
   const [cursors, setCursors] = useState<(string | undefined)[]>([undefined]);
-  const [opened, setOpened] = useState<HistoryTask | null>(null);
   const [pageSort, setPageSort] = useState<"title" | "state" | null>(null);
   const page = cursors.length - 1;
+  const cachedSummary = useQueryClient().getQueryData<{ projects: ProjectSummaryRow[] }>([
+    "taskBoard",
+    "historySummary",
+  ]);
   const options = useQuery({
     queryKey: ["taskBoard", "historyOptions"],
     queryFn: readHistoryOptions,
@@ -351,9 +345,11 @@ function HistoryQuery({
   };
   const projectKeys = [
     ...new Set(
-      [...tasks.map((task) => (task as HistoryTask)["omnigent.ai:project"]), draft.project].filter(
-        (key): key is string => Boolean(key),
-      ),
+      [
+        ...(cachedSummary?.projects ?? []).map((row) => row.project),
+        ...tasks.map((task) => (task as HistoryTask)["omnigent.ai:project"]),
+        draft.project,
+      ].filter((key): key is string => Boolean(key)),
     ),
   ].sort((a, b) => projectLabel(a).localeCompare(projectLabel(b)));
   const seriesIds = [
@@ -378,18 +374,7 @@ function HistoryQuery({
     return rows;
   }, [result.data, pageSort]);
   const state = request?.filters.state ?? draft.state;
-  const select = (task: HistoryTask) => {
-    setOpened(task);
-    onSelect(task, entries);
-  };
-  // The page shows its own inline detail for tasks the board has loaded.
-  const shownDetail =
-    opened &&
-    detailSelection?.task &&
-    taskIdentity(detailSelection.task) === taskIdentity(opened) &&
-    !tasks.some((task) => taskIdentity(task) === taskIdentity(opened))
-      ? opened
-      : null;
+  const select = (task: HistoryTask) => onSelect(task, entries);
   const update = (patch: Partial<HistoryFilters>) => setDraft({ ...draft, ...patch });
   const filterSelect = (name: keyof HistoryFilters, label: string, values: [string, string][]) => (
     <label className="hq-field">
@@ -556,7 +541,17 @@ function HistoryQuery({
                   const relevance = task["omnigent.ai:relevance"];
                   const archived = historyTaskArchived(task);
                   return (
-                    <tr key={taskIdentity(task)} className="hq-row">
+                    <tr
+                      key={taskIdentity(task)}
+                      className="hq-row"
+                      onClick={(event) => {
+                        if ((event.target as Element).closest("button, a, input, select")) return;
+                        event.currentTarget
+                          .querySelector<HTMLButtonElement>(".hq-title button")
+                          ?.focus();
+                        select(task);
+                      }}
+                    >
                       {hasTerm && (
                         <td data-label={t("hq.col.relevance")}>
                           <span
@@ -611,19 +606,6 @@ function HistoryQuery({
             {result.isSuccess && !entries.length && <p className="hq-empty">{t("g6.noRecords")}</p>}
           </div>
         </div>
-      )}
-      {shownDetail && detailSelection && (
-        <TaskBoardDetail
-          key={taskIdentity(shownDetail)}
-          task={shownDetail}
-          tasks={entries}
-          sessions={sessions}
-          onSelect={(task) => select(task as HistoryTask)}
-          onClose={() => {
-            setOpened(null);
-            detailSelection.close();
-          }}
-        />
       )}
     </section>
   );

@@ -120,7 +120,8 @@ function TaskBoardContent({
     return [...byId.values()];
   }, [liveTasks, sidePanelContextTasks]);
   const selected =
-    selectedTask && tasks.find((task) => taskIdentity(task) === taskIdentity(selectedTask));
+    selectedTask &&
+    sidePanelTasks.find((task) => taskIdentity(task) === taskIdentity(selectedTask));
   const linkedIndex =
     sidePanel.item === null
       ? -1
@@ -172,9 +173,10 @@ function TaskBoardContent({
     setSelectedTask(null);
     detailTrigger.current?.focus();
   };
-  const select = (task: BoardTask) => {
+  const select = (task: BoardTask, contextTasks?: BoardTask[]) => {
     if (!document.activeElement?.closest(".tb-dc"))
       detailTrigger.current = document.activeElement as HTMLElement;
+    setSidePanelContextTasks(contextTasks?.length ? contextTasks : []);
     setSelectedTask(task);
   };
   const inlineDetail = selected && (
@@ -182,9 +184,18 @@ function TaskBoardContent({
       key={taskIdentity(selected)}
       task={selected}
       sourceCache={tasksQuery.data?.sourceCaches?.[selected["omnigent.ai:source"]]}
-      tasks={tasks}
+      tasks={sidePanelTasks}
       sessions={sessions}
-      onSelect={select}
+      onSelect={(task) =>
+        select(
+          task,
+          sidePanelContextTasks.length
+            ? sidePanelContextTasks.some((item) => taskIdentity(item) === taskIdentity(task))
+              ? sidePanelContextTasks
+              : [...sidePanelContextTasks, task]
+            : undefined,
+        )
+      }
       onClose={closeDetail}
     />
   );
@@ -412,11 +423,6 @@ function TaskBoardContent({
         preferences.view === view && tasksQuery.data ? (
           <TaskBoardActivity
             inlineDetail={nativeAttentionOn || panel ? undefined : inlineDetail}
-            detailSelection={
-              nativeAttentionOn || panel || selected
-                ? undefined
-                : { task: selectedTask, close: closeDetail }
-            }
             key={view}
             view={view}
             hiddenSources={view === "history" ? preferences.hiddenSources : []}
@@ -425,8 +431,9 @@ function TaskBoardContent({
             tasks={tasks}
             sessions={sessions}
             onSelect={(task, contextTasks) => {
+              const extra = contextTasks?.length ? contextTasks : [task];
               if (nativeAttentionOn) {
-                setSidePanelContextTasks(contextTasks?.length ? contextTasks : [task]);
+                setSidePanelContextTasks(extra);
                 sidePanel.open(
                   taskIdentity(task),
                   document.activeElement instanceof HTMLElement
@@ -434,7 +441,7 @@ function TaskBoardContent({
                     : undefined,
                 );
               } else {
-                select(task);
+                select(task, extra);
               }
             }}
           />
@@ -541,7 +548,7 @@ function TaskBoardContent({
             const next = index >= 0 ? visible[index + direction] : undefined;
             if (next) sidePanel.open(sessionPanelId(next));
           } else {
-            const task = tasks[linkedIndex + direction];
+            const task = sidePanelTasks[linkedIndex + direction];
             if (task) sidePanel.open(taskIdentity(task));
           }
         }}

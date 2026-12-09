@@ -150,7 +150,8 @@ export async function readProjectUsage(): Promise<ProjectUsage[] | null> {
   const response = await authenticatedFetch("/v1/me/tasks/project-usage");
   if (response.status === 404) return null;
   if (!response.ok) throw new Error(`Task board request failed: ${response.status}`);
-  return ((await response.json()) as { projects: ProjectUsage[] }).projects;
+  const payload = (await response.json()) as { projects?: ProjectUsage[] } | null;
+  return Array.isArray(payload?.projects) ? payload.projects : null;
 }
 
 export interface ProjectCountHour {

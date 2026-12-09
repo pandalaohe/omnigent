@@ -51,6 +51,12 @@
 .hq-table tbody tr:last-child > * {
   border-bottom: 0;
 }
+.hq-row {
+  cursor: pointer;
+}
+.hq-row:hover > * {
+  background: var(--hover);
+}
 .hq-table small {
   display: block;
   color: var(--fg2);

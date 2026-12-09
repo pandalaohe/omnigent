@@ -181,6 +181,14 @@ it("queries history through the real page and opens an archived task", async () 
     "omnigent.ai:gone": { at: "2020-02-01T00:00:00Z" },
     progressUpdated: new Date().toISOString(),
   };
+  const liveClosed: BoardTask = {
+    uid: "live-closed",
+    title: "Live closed task",
+    progress: "completed",
+    "omnigent.ai:source": "tracker",
+    "omnigent.ai:key": "LV-1",
+    progressUpdated: new Date().toISOString(),
+  };
   mocks.tasks.mockImplementation(async (path: string) => {
     const url = new URL(path, "https://example.test");
     if (url.pathname.endsWith("/sources"))
@@ -191,19 +199,47 @@ it("queries history through the real page and opens an archived task", async () 
       return Response.json(
         url.searchParams.has("cursor")
           ? { entries: [{ ...archived, uid: "second", title: "Second page" }], more: false }
-          : { entries: [archived], more: true, cursor: "next" },
+          : { entries: [archived, liveClosed], more: true, cursor: "next" },
       );
-    if (url.pathname.endsWith("/summary")) return Response.json({ projects: [] });
+    if (url.pathname.endsWith("/summary"))
+      return Response.json({
+        projects: [
+          {
+            project: "src:tracker",
+            opened: 5,
+            closed: 4,
+            open: 1,
+            firstAt: "2026-10-01T00:00:00Z",
+            lastClosedAt: new Date().toISOString(),
+          },
+        ],
+      });
     if (url.pathname.endsWith("/counts")) return Response.json({ hours: [] });
-    if (url.pathname.endsWith("/item")) return Response.json(archived);
+    if (url.pathname.endsWith("/item"))
+      return Response.json(url.searchParams.get("uid") === "live-closed" ? liveClosed : archived);
     if (url.pathname.endsWith("/history")) return Response.json({ entries: [] });
-    return Response.json({ entries: [], updated: new Date().toISOString() });
+    return Response.json({ entries: [liveClosed], updated: new Date().toISOString() });
   });
   const view = renderBoard();
-  fireEvent.click(await screen.findByRole("radio", { name: "Query" }));
+  // Clicking a non-button cell on a Summary project row jumps to Query for that project.
+  const summaryCell = await screen.findByText("4 ended · 1 open");
+  fireEvent.click(summaryCell);
+  expect(await screen.findByRole("button", { name: "Archive recovery" })).toBeTruthy();
+  expect(
+    mocks.tasks.mock.calls
+      .map(([path]) => new URL(path, "https://example.test"))
+      .filter((url) => url.pathname === "/v1/me/tasks/search")
+      .at(-1)
+      ?.searchParams.get("project"),
+  ).toBe("src:tracker");
+  // Reset to a text-only search without bounds to verify the guard still fires.
+  fireEvent.change(screen.getByRole("combobox", { name: "Project" }), { target: { value: "" } });
   fireEvent.change(screen.getByRole("searchbox", { name: "Search tasks" }), {
     target: { value: "archive" },
   });
+  const countBeforeUnbounded = mocks.tasks.mock.calls
+    .map(([path]) => new URL(path, "https://example.test"))
+    .filter((url) => url.pathname === "/v1/me/tasks/search").length;
   fireEvent.click(screen.getByRole("button", { name: "Search" }));
   expect(
     screen.getByText("Add a project, series, host, agent or time range to search text."),
@@ -212,20 +248,27 @@ it("queries history through the real page and opens an archived task", async () 
     mocks.tasks.mock.calls
       .map(([path]) => new URL(path, "https://example.test"))
       .filter((url) => url.pathname === "/v1/me/tasks/search");
-  expect(searches()).toHaveLength(0);
+  expect(searches()).toHaveLength(countBeforeUnbounded);
   fireEvent.click(screen.getByRole("button", { name: "Done in the last 24 hours" }));
   const trigger = await screen.findByRole("button", { name: "Archive recovery" });
-  expect(searches()).toHaveLength(1);
-  expect(searches()[0].searchParams.get("state")).toBe("done");
-  expect(searches()[0].searchParams.get("sort")).toBe("end");
-  expect(searches()[0].searchParams.has("from")).toBe(true);
+  await waitFor(() => expect(searches()).toHaveLength(countBeforeUnbounded + 1));
+  expect(searches().at(-1)?.searchParams.get("state")).toBe("done");
+  expect(searches().at(-1)?.searchParams.get("sort")).toBe("end");
+  expect(searches().at(-1)?.searchParams.has("from")).toBe(true);
   expect(screen.getByText("Archived")).toBeTruthy();
-  expect(screen.getByRole("status").textContent).toContain("more than 1");
-  trigger.focus();
-  fireEvent.click(trigger);
+  expect(screen.getByRole("status").textContent).toContain("more than 2");
+  // Clicking a non-button cell on an archived row opens one detail and restores focus on close.
+  fireEvent.click(screen.getByText("AR-1"));
   const detail = await screen.findByRole("region", { name: "Details: Archive recovery" });
   expect(view.container.querySelectorAll(".tb-dc")).toHaveLength(1);
   fireEvent.click(within(detail).getByRole("button", { name: "Close" }));
+  expect(view.container.querySelectorAll(".tb-dc")).toHaveLength(0);
+  expect(document.activeElement).toBe(trigger);
+  // Clicking a row whose task is also in the live board opens one detail (no duplication).
+  fireEvent.click(screen.getByText("LV-1"));
+  const liveDetail = await screen.findByRole("region", { name: "Details: Live closed task" });
+  expect(view.container.querySelectorAll(".tb-dc")).toHaveLength(1);
+  fireEvent.click(within(liveDetail).getByRole("button", { name: "Close" }));
   expect(view.container.querySelectorAll(".tb-dc")).toHaveLength(0);
   fireEvent.click(screen.getByRole("button", { name: "Next" }));
   expect(await screen.findByRole("button", { name: "Second page" })).toBeTruthy();
