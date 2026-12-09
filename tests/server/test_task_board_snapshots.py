@@ -408,6 +408,10 @@ def test_unfiltered_reads_skip_staging_and_snapshot_sources(db_uri):
 
     items, _ = store.list_items("owner", ItemQuery())
     assert {row["uid"] for row in items} == {"legacy-1", "pub-1"}
+    looked = store.lookup_items(
+        "owner", [("legacy", "legacy-1"), ("published", "pub-1"), ("staging", "stg-1")]
+    )
+    assert {row["uid"] for row in looked} == {"legacy-1", "pub-1"}
     committed, partial = store.read_committed("owner")
     assert {row["uid"] for row in committed} == {"legacy-1", "pub-1"}
     assert partial == ["staging"]

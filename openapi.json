@@ -28718,6 +28718,47 @@
         ],
         "title": "_SourceProjectPatch",
         "type": "object"
+      },
+      "_TaskLookup": {
+        "additionalProperties": false,
+        "properties": {
+          "refs": {
+            "items": {
+              "$ref": "#/components/schemas/_TaskRef"
+            },
+            "maxItems": 50,
+            "title": "Refs",
+            "type": "array"
+          }
+        },
+        "required": [
+          "refs"
+        ],
+        "title": "_TaskLookup",
+        "type": "object"
+      },
+      "_TaskRef": {
+        "additionalProperties": false,
+        "properties": {
+          "source": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Source",
+            "type": "string"
+          },
+          "uid": {
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Uid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "uid"
+        ],
+        "title": "_TaskRef",
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -36072,6 +36113,43 @@
           }
         },
         "summary": "Read Item"
+      }
+    },
+    "/v1/me/tasks/lookup": {
+      "post": {
+        "description": "Summaries of up to 50 tasks a card shows as relations, read by primary key.",
+        "operationId": "lookup_tasks_v1_me_tasks_lookup_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_TaskLookup"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Lookup Tasks"
       }
     },
     "/v1/me/tasks/native": {

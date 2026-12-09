@@ -1,5 +1,14 @@
 import userEvent from "@testing-library/user-event";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
@@ -10,6 +19,8 @@ import { boardGroupColors, boardSessionRows } from "./taskBoardSessionData";
 import type { BoardSession } from "./taskBoardNative";
 import type * as TaskBoardNative from "./taskBoardNative";
 import type { SourceCache } from "./taskBoardSnapshotData";
+import { isLookupSummary, markLookupSummary } from "./taskBoardCardData";
+import { useTaskLookup } from "./TaskBoardCardBlocks";
 
 const detailRows = vi.hoisted(() => ({ rows: [] as BoardSession[] }));
 vi.mock("./taskBoardNative", async (importOriginal) => ({
@@ -121,12 +132,28 @@ const other: BoardTask = {
   title: "Upstream task",
   "omnigent.ai:source": "example",
 };
+function markedSummary(): BoardTask {
+  const summary: BoardTask = {
+    uid: "looked",
+    title: "Looked up",
+    "omnigent.ai:source": "example",
+    progress: "in-process",
+    "omnigent.ai:sourceDisplay": {
+      version: 1,
+      sessions: [{ id: "s", status: "running" } as unknown as DisplaySession],
+    },
+  };
+  markLookupSummary(summary);
+  return summary;
+}
 function mount(
   current = task,
   selectedSessionId?: string,
   native: boolean | BoardSession[] = false,
   allTasks = [current, other],
   inSidePanel = false,
+  withCache = true,
+  seed?: (client: QueryClient) => void,
 ) {
   const cache = {
     display: { version: 1, asOf, timeZone: "UTC", checkHosts: ["workstation", "other-host"] },
@@ -134,6 +161,7 @@ function mount(
   const onSelect = vi.fn(),
     onClose = vi.fn();
   const client = new QueryClient();
+  seed?.(client);
   client.setQueryData(["taskBoard", "system"], {
     hosts: [
       { host_id: "station", name: "station.example.test" },
@@ -154,7 +182,7 @@ function mount(
                 ? [{ id: "session-1", title: "Session 1", status: "idle", archived: true }]
                 : []
           }
-          sourceCache={cache}
+          sourceCache={withCache ? cache : undefined}
           onSelect={onSelect}
           onClose={onClose}
           selectedSessionId={selectedSessionId}
@@ -170,7 +198,9 @@ it("renders distinct current, need and next, estimated sessions-first cost, chec
   expect(container.querySelector(".tb-dc-group-badge")?.textContent).toBe("ENG");
   expect(screen.getByText("Decision required")).toBeTruthy();
   expect(screen.getByText("Next work")).toBeTruthy();
-  expect(screen.getByText("$0.06")).toBeTruthy();
+  expect(
+    within(container.querySelector(".tb-dc-tiles") as HTMLElement).getByText("$0.06"),
+  ).toBeTruthy();
   expect(screen.queryByText("$999.00")).toBeNull();
   expect(container.querySelector(".tb-dc-tile.failed")?.textContent).toContain("0 items");
   expect(container.querySelector(".tb-dc-tile.failed")?.textContent).toContain(
@@ -182,21 +212,79 @@ it("renders distinct current, need and next, estimated sessions-first cost, chec
   expect(container.querySelector("blockquote")?.textContent).toContain("<script>example</script>");
   expect(container.querySelector("script")).toBeNull();
 });
-it("excludes the expanded session from the three-session footer and avoids inventing source-only exits", () => {
+it("opens a lookup summary whose source sessions are slim without crashing", () => {
+  const summary = markedSummary();
+  const { container } = mount(summary, undefined, false, [summary]);
+  expect(container.querySelector(".tb-dc-title")?.textContent).toBe("Looked up");
+});
+it("waits for the item read before looking up shown relations", () => {
+  const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise(() => {}));
+  const parent: BoardTask = {
+    uid: "parent",
+    title: "Parent",
+    "omnigent.ai:source": "example",
+    relatedTo: { far: { relation: { child: true } } },
+  };
+  mount(parent, undefined, false, [parent], false, false);
+  const urls = fetchSpy.mock.calls.map(([input]) => String(input));
+  expect(urls.some((url) => url.includes("/v1/me/tasks/item"))).toBe(true);
+  expect(urls.some((url) => url.includes("/v1/me/tasks/lookup"))).toBe(false);
+  fetchSpy.mockRestore();
+});
+it("keeps a refreshed lookup result openable", async () => {
+  const titles = ["First", "Second"];
+  vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+    Response.json({
+      entries: [{ uid: "far", title: titles.shift(), "omnigent.ai:source": "example" }],
+    }),
+  );
+  const client = new QueryClient();
+  const refs = [{ source: "example", uid: "far" }];
+  const { result } = renderHook(() => useTaskLookup(refs), {
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    ),
+  });
+  await waitFor(() => expect(result.current.data?.[0]?.title).toBe("First"));
+  await act(() => client.invalidateQueries({ queryKey: ["taskBoard", "lookup"] }));
+  await waitFor(() => expect(result.current.data?.[0]?.title).toBe("Second"));
+  expect(isLookupSummary(result.current.data?.[0])).toBe(true);
+  vi.restoreAllMocks();
+});
+it("waits for a stale item's refetch before looking up shown relations", () => {
+  const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise(() => {}));
+  const parent: BoardTask = {
+    uid: "parent",
+    title: "Parent",
+    "omnigent.ai:source": "example",
+    relatedTo: { far: { relation: { child: true } } },
+  };
+  mount(parent, undefined, false, [parent], false, false, (client) =>
+    client.setQueryData(
+      ["taskBoard", "item", "example", "parent", undefined, undefined, undefined],
+      parent,
+      { updatedAt: 1 },
+    ),
+  );
+  const urls = fetchSpy.mock.calls.map(([input]) => String(input));
+  expect(urls.some((url) => url.includes("/v1/me/tasks/item"))).toBe(true);
+  expect(urls.some((url) => url.includes("/v1/me/tasks/lookup"))).toBe(false);
+  fetchSpy.mockRestore();
+});
+it("lists every linked session, the selected one included, and invents no source-only exits", () => {
   const { container } = mount(task, "session-0");
   expect(container.querySelector(".tb-dc-now")).toBeNull();
-  const footer = container.querySelector(".tb-dc-sessions") as HTMLElement;
-  expect(within(footer).queryByText("Session 0")).toBeNull();
-  expect(footer.querySelectorAll("li")).toHaveLength(3);
-  expect(footer.querySelector("a")).toBeNull();
+  const block = container.querySelector(".tb-card-sessions") as HTMLElement;
+  expect(within(block).getByText("Session 0")).toBeTruthy();
+  expect(block.querySelectorAll("li")).toHaveLength(5);
+  expect(block.querySelector("a")).toBeNull();
 });
-it("selects scoped relations, pages four at a time and closes without executing actions", () => {
+it("selects scoped relations, lists up to ten per side and closes without executing actions", () => {
   const { container, onSelect, onClose } = mount();
-  expect(container.querySelectorAll(".tb-dc-relation")).toHaveLength(4);
+  expect(container.querySelectorAll(".tb-card-rel")).toHaveLength(5);
+  expect(container.querySelector(".tb-card-more")).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: /Upstream task/ }));
   expect(onSelect).toHaveBeenCalledWith(other);
-  fireEvent.click(screen.getByRole("button", { name: "Next page" }));
-  expect(container.querySelectorAll(".tb-dc-relation")).toHaveLength(1);
   fireEvent.click(screen.getByRole("button", { name: "Close" }));
   expect(onClose).toHaveBeenCalledOnce();
 });
@@ -231,7 +319,7 @@ it("keeps missing cost absent and known zero visible without empty footer scaffo
 it("opens a real session outside the board frame in a new tab", () => {
   window.history.replaceState({}, "", "/frame/task-board");
   const { container } = mount(task, "session-0", true);
-  const link = container.querySelector(".tb-dc-sessions a");
+  const link = container.querySelector(".tb-card-sessions a");
   expect(link?.getAttribute("href")).toBe("/c/session-1");
   expect(link?.getAttribute("target")).toBe("_blank");
   expect(link?.getAttribute("rel")).toContain("noopener");
@@ -260,15 +348,19 @@ it.each(["next", "first"])(
       relatedTo: { right: { relation: { [relation]: true, "omnigent.ai:depends-on": true } } },
     };
     const right: BoardTask = { uid: "right", title: "Right", "omnigent.ai:source": "example" };
+    const kinds = (root: HTMLElement) =>
+      [...root.querySelectorAll(".tb-card-rel-kind")].map((node) => node.textContent);
     const view = mount(left, undefined, false, [left, right]);
     const forward = relation === "next";
-    expect(screen.getByText(forward ? "Successor" : "Predecessor")).toBeTruthy();
-    expect(screen.getByText("Depends on")).toBeTruthy();
-    expect(view.container.querySelectorAll(".tb-dc-relation")).toHaveLength(2);
+    expect(kinds(view.container)).toEqual(
+      forward ? ["Depends on 1", "Next 1"] : ["Previous 1", "Depends on 1"],
+    );
+    expect(view.container.querySelectorAll(".tb-card-rel")).toHaveLength(2);
     view.unmount();
-    mount(right, undefined, false, [left, right]);
-    expect(screen.getByText(forward ? "Predecessor" : "Successor")).toBeTruthy();
-    expect(screen.getByText("Blocking")).toBeTruthy();
+    const back = mount(right, undefined, false, [left, right]);
+    expect(kinds(back.container)).toEqual(
+      forward ? ["Previous 1", "Blocks 1"] : ["Next 1", "Blocks 1"],
+    );
     window.history.replaceState({}, "", "/");
   },
 );
@@ -329,7 +421,7 @@ it("shares full-board collision colours even without sessions, and separates log
   expect(
     container.querySelector(".tb-dc-axis .tb-agent-logo.compact svg")?.getAttribute("width"),
   ).toBe("11");
-  expect(container.querySelector(".tb-dc-sessions .tb-identity-mark")).toBeTruthy();
+  expect(container.querySelectorAll(".tb-card-sessions li").length).toBeGreaterThan(0);
   unmount();
   const empty = {
     ...second,

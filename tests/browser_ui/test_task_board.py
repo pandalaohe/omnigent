@@ -413,7 +413,7 @@ def test_task_board_display_switch_and_source_list(
     retry_stop = timeline.locator('.rt-stop[data-route-task="retry"]')
     retry_stop.click()
     expect(detail).to_be_visible()
-    detail.get_by_text("More details", exact=True).click()
+    # Reopening the card keeps the fold as the user left it.
     expect(tiles).to_be_visible()
     close_panel.click()
     expect(retry_stop).to_be_focused()

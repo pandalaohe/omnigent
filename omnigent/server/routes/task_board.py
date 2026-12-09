@@ -72,6 +72,17 @@ class _SourceProjectPatch(BaseModel):
     project_id: str | None = Field(min_length=1, max_length=64)
 
 
+class _TaskRef(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    source: str = Field(min_length=1, max_length=64)
+    uid: str = Field(min_length=1, max_length=255)
+
+
+class _TaskLookup(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    refs: list[_TaskRef] = Field(max_length=50)
+
+
 class _TaskBoardRoute(APIRoute):
     def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
         handler = super().get_route_handler()
@@ -283,6 +294,15 @@ def create_task_board_router(
         if next_cursor is not None:
             payload["cursor"] = next_cursor
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @router.post("/lookup")
+    async def lookup_tasks(request: Request, body: _TaskLookup) -> JSONResponse:
+        """Summaries of up to 50 tasks a card shows as relations, read by primary key."""
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        entries = await asyncio.to_thread(
+            store.lookup_items, owner, [(ref.source, ref.uid) for ref in body.refs]
+        )
+        return JSONResponse({"entries": entries}, headers={"Cache-Control": "no-store"})
 
     @router.get("/history")
     async def read_history(

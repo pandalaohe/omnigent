@@ -670,6 +670,7 @@ def parse_report(body: bytes, content_type: str, limits: TaskBoardLimits) -> Rep
             "unresolved",
             "relatedTargets",
             "relatedSessions",
+            "relationStates",
             "project",
             "sessionWork",
             "workedByDigest",
