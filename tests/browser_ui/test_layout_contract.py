@@ -1744,20 +1744,27 @@ def test_right_panel_docked_file_tree_desktop_and_phone(
     )
     chat_box_docked = chat_surface.bounding_box()
     assert chat_box_docked is not None
-    assert_layout(rail, "docked-tree-at-threshold", shot_dir)
+    file_slot = rail.get_by_test_id("workspace-file-view-slot")
+    tree_box_at = docked_tree.bounding_box()
+    file_box_at = file_slot.bounding_box()
+    assert tree_box_at is not None and file_box_at is not None
+    assert tree_box_at["x"] + tree_box_at["width"] <= file_box_at["x"] + 1
+    assert 798 <= file_box_at["width"] <= 802
+    assert_layout(docked_tree, "docked-tree-at-threshold-tree", shot_dir)
+    assert_layout(file_slot, "docked-tree-at-threshold-viewer", shot_dir)
     page.screenshot(path=str(shot_dir / "docked-tree-at-threshold.png"))
 
     # Above threshold (1400px rail): tree stays fixed at 300px while the file view widens.
     page.set_viewport_size({"width": 2563, "height": 900})
     expect(rail).to_have_css("width", "1400px", timeout=10_000)
     expect(docked_tree).to_have_css("width", "300px", timeout=10_000)
-    file_slot_box = rail.get_by_test_id("workspace-file-view-slot").bounding_box()
+    file_slot_box = file_slot.bounding_box()
     assert file_slot_box is not None and 1096 <= file_slot_box["width"] <= 1102
-    assert_layout(rail, "docked-tree-above-threshold", shot_dir)
+    assert_layout(docked_tree, "docked-tree-above-threshold-tree", shot_dir)
+    assert_layout(file_slot, "docked-tree-above-threshold-viewer", shot_dir)
     page.screenshot(path=str(shot_dir / "docked-tree-above-threshold.png"))
 
     # Clicking a file in the docked tree switches the open file and renders its body on the right.
-    file_slot = rail.get_by_test_id("workspace-file-view-slot")
     docked_tree.get_by_role("button", name="notes.md", exact=True).click()
     expect(page).to_have_url(re.compile(r"file=notes\.md"), timeout=10_000)
     expect(docked_tree.get_by_role("button", name="notes.md", exact=True)).to_have_attribute(

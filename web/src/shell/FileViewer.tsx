@@ -2555,14 +2555,14 @@ function FileViewerBody({
           <div
             ref={toolbarMeasureRef}
             aria-hidden
-            className="pointer-events-none absolute left-[-9999px] top-0 flex flex-nowrap items-center gap-1"
+            className="invisible pointer-events-none absolute left-[-9999px] top-0 flex flex-nowrap items-center gap-1"
           >
             {renderActionButtons(false)}
           </div>
           <span
             ref={toolbarPathMeasureRef}
             aria-hidden
-            className="pointer-events-none absolute left-[-9999px] top-0 font-mono text-sm whitespace-nowrap"
+            className="invisible pointer-events-none absolute left-[-9999px] top-0 font-mono text-sm whitespace-nowrap"
           >
             {path}
           </span>
