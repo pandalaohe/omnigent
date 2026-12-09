@@ -9,6 +9,9 @@ from omnigent.db.enum_codecs import encode_session_live_status
 from omnigent.db.migrations.versions.a82c20261207_drop_legacy_session_todos_column import (
     flush_cockroachdb_schema_change,
 )
+from omnigent.db.migrations.versions.a91f20261209_add_task_board_follows import (
+    preflight_deeper_downgrade,
+)
 
 revision: str = "a93c20261209"
 down_revision: str | Sequence[str] | None = "a91f20261209"
@@ -156,13 +159,14 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    preflight_deeper_downgrade()
     op.drop_index(_WAKE_INDEX, table_name="scheduled_tasks")
     op.drop_index(_INDEX, table_name=_TABLE)
     op.drop_index(_ACTIVITY_INDEX, table_name=_TABLE)
     op.drop_index(_SEED_INDEX, table_name=_TABLE)
     op.drop_index(_EXPIRY_INDEX, table_name=_TABLE)
     flush_cockroachdb_schema_change()
-    for column in (
+    columns = (
         "liveness_last_activity",
         "liveness_seeded",
         "liveness_pending_active",
@@ -181,6 +185,13 @@ def downgrade() -> None:
         "next_wake_at",
         "idle_since",
         "liveness_state",
-    ):
-        op.drop_column(_TABLE, column)
-        flush_cockroachdb_schema_change()
+    )
+    if op.get_context().dialect.name == "cockroachdb":
+        for column in columns:
+            with op.batch_alter_table(_TABLE) as batch_op:
+                batch_op.drop_column(column)
+            flush_cockroachdb_schema_change()
+    else:
+        with op.batch_alter_table(_TABLE) as batch_op:
+            for column in columns:
+                batch_op.drop_column(column)
