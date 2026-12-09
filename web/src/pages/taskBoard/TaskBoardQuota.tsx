@@ -71,9 +71,11 @@ export function moveQuotaOrder(order: string[], shown: string[], id: string, ste
   const visible = new Set(shown);
   const slots = [...order, ...shown.filter((item) => !order.includes(item))];
   let filled = 0;
-  return slots
-    .map((item) => (visible.has(item) ? next[filled++] : item))
-    .slice(0, QUOTA_ORDER_LIMIT);
+  const result = slots.map((item) => (visible.has(item) ? next[filled++] : item));
+  // Over the limit, unread ids give way from the end so the shown order always fits.
+  for (let index = result.length - 1; result.length > QUOTA_ORDER_LIMIT && index >= 0; index--)
+    if (!visible.has(result[index])) result.splice(index, 1);
+  return result.slice(0, QUOTA_ORDER_LIMIT);
 }
 /** The moved row re-renders in a new place; keep focus on its arrow, or the other one at an end. */
 function keepFocus(button: HTMLButtonElement) {

@@ -271,6 +271,12 @@ it("sorts by the user's account order, then by fullest window, and excludes expi
     "a2",
   ]);
   expect(moveQuotaOrder(["A", "B", "C"], ["B", "C"], "C", -1)).toEqual(["A", "C", "B"]);
+  // At the size limit the shown accounts are kept and the last unread slots give way.
+  const unread = Array.from({ length: 64 }, (_, index) => `u${index}`);
+  const full = moveQuotaOrder(unread, ["x", "y"], "y", -1);
+  expect(full).toHaveLength(64);
+  expect(full.slice(-2)).toEqual(["y", "x"]);
+  expect(full.slice(0, 62)).toEqual(unread.slice(0, 62));
   expect(moveQuotaOrder([], ["a1", "a0"], "a1", -1)).toEqual(["a1", "a0"]);
 });
 it("squeezes hosts and usage through one column state", () => {
