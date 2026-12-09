@@ -12,7 +12,16 @@ import pytest
 
 from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
 from omnigent.runner import tool_dispatch
-from omnigent.spec.types import AgentSpec, ExecutorSpec, SharePolicy, ToolsConfig
+from omnigent.spec.types import (
+    AgentSpec,
+    BuiltinToolConfig,
+    ExecutorSpec,
+    SharePolicy,
+    ToolGroupsConfig,
+    ToolsConfig,
+)
+from omnigent.tools.builtins import INSTANTIABLE_BUILTINS
+from omnigent.tools.exposure import meta_tool_schemas
 
 pytestmark = pytest.mark.asyncio
 
@@ -333,6 +342,66 @@ async def test_system_tool_argument_keys_match_each_advertised_schema(
                 assert key in result["error"], (name, key)
 
 
+async def test_advertised_tool_parameters_have_no_top_level_combinator(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Anthropic rejects the whole request when one tool's input schema has these at the top."""
+    monkeypatch.setattr("omnigent.runtime.get_terminal_registry", Mock)
+    spec = AgentSpec(
+        spec_version=1,
+        async_enabled=True,
+        spawn=True,
+        timers=True,
+        agent_session_sharing=SharePolicy.PUBLIC,
+        terminals={"shell": TerminalEnvSpec()},
+        os_env=OSEnvSpec(),
+        tool_groups=ToolGroupsConfig(files=True),
+        tools=ToolsConfig(
+            agents=["worker"],
+            builtins=[BuiltinToolConfig(name=name) for name in sorted(INSTANTIABLE_BUILTINS)],
+        ),
+        sub_agents=[AgentSpec(spec_version=1, name="worker")],
+    )
+    manager = tool_dispatch.ToolManager(
+        spec,
+        peer_messaging_enabled=True,
+        session_open_enabled=True,
+        terminal_access_requests_enabled=True,
+        os_env_schema_only=True,
+        skill_registry=[],
+    )
+    try:
+        manager_schemas = [s["function"] for s in manager.get_tool_schemas()]
+    finally:
+        manager.shutdown()
+    relay = tool_dispatch.build_native_relay_tool_schemas(
+        spec,
+        peer_messaging_enabled=True,
+        session_open_enabled=True,
+        skill_registry=[],
+        terminal_access_requests_enabled=True,
+    )
+    catalogs = {
+        "manager": manager_schemas,
+        "relay": relay,
+        "spec-less relay": tool_dispatch.build_native_relay_tool_schemas(
+            None, peer_messaging_enabled=True, session_open_enabled=True, skill_registry=[]
+        ),
+        "meta": meta_tool_schemas(relay),
+    }
+    assert "sys_cancel_async" in {s["name"] for s in manager_schemas}
+    assert "sys_cancel_async" in {s["name"] for s in relay}
+
+    forbidden = {"anyOf", "oneOf", "allOf", "not", "enum", "if", "then", "else"}
+    offenders = [
+        (catalog, s["name"], sorted(forbidden & set(s["parameters"])))
+        for catalog, schemas in catalogs.items()
+        for s in schemas
+        if forbidden & set(s["parameters"])
+    ]
+    assert offenders == []
+
+
 @pytest.mark.parametrize(
     "extra_schema",
     [
@@ -368,6 +437,16 @@ async def test_cancel_async_accepts_canonical_and_legacy_handle_keys(id_key: str
         assert cancel_event.is_set()
     finally:
         await task
+
+
+async def test_cancel_async_without_a_handle_key_is_an_error() -> None:
+    output = await tool_dispatch.execute_tool(
+        tool_name="sys_cancel_async",
+        arguments=json.dumps({}),
+        agent_spec=AgentSpec(spec_version=1),
+        session_async_tasks={},
+    )
+    assert output == 'Error: sys_cancel_async requires "handle_id"'
 
 
 @pytest.mark.parametrize("harness", ["claude-native", "cursor-native", "kiro-native"])
