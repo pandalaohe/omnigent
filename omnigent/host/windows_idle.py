@@ -40,7 +40,7 @@ class _RawInputHeader(ctypes.Structure):
 
 
 def _watch_raw_input(mark_ready: Callable[[], None], mark_input: Callable[[], None]) -> None:
-    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32 = ctypes.WinDLL("user32", use_last_error=True)  # type: ignore[missing-attribute]
     user32.CreateWindowExW.argtypes = [
         wintypes.DWORD,
         wintypes.LPCWSTR,
@@ -91,7 +91,7 @@ def _watch_raw_input(mark_ready: Callable[[], None], mark_input: Callable[[], No
         0, "STATIC", None, 0, 0, 0, 0, 0, _HWND_MESSAGE, None, None, None
     )
     if not window:
-        raise ctypes.WinError(ctypes.get_last_error())
+        raise ctypes.WinError(ctypes.get_last_error())  # type: ignore[missing-attribute]
     try:
         devices = (_RawInputDevice * 2)(
             _RawInputDevice(0x01, 0x02, _RIDEV_INPUTSINK, window),  # Generic Desktop / Mouse
@@ -100,7 +100,7 @@ def _watch_raw_input(mark_ready: Callable[[], None], mark_input: Callable[[], No
         if not user32.RegisterRawInputDevices(
             devices, len(devices), ctypes.sizeof(_RawInputDevice)
         ):
-            raise ctypes.WinError(ctypes.get_last_error())
+            raise ctypes.WinError(ctypes.get_last_error())  # type: ignore[missing-attribute]
 
         mark_ready()
         message = wintypes.MSG()
@@ -120,7 +120,7 @@ def _watch_raw_input(mark_ready: Callable[[], None], mark_input: Callable[[], No
                 mark_input()
             user32.DefWindowProcW(message.hWnd, message.message, message.wParam, message.lParam)
         if result < 0:
-            raise ctypes.WinError(ctypes.get_last_error())
+            raise ctypes.WinError(ctypes.get_last_error())  # type: ignore[missing-attribute]
     finally:
         user32.DestroyWindow(window)
 
