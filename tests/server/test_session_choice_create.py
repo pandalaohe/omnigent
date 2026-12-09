@@ -1805,6 +1805,58 @@ async def test_create_skips_an_unbindable_agent_before_choosing_next(choice_env,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "refused"),
+    [("gemini-example", True), (None, True), ("claude-example", False)],
+)
+async def test_work_type_create_passes_over_a_link_its_launcher_cannot_admit(
+    choice_env, model, refused
+):
+    from omnigent.host.frames import HARNESS_ADMISSION_MAX_AGE_S, HarnessAdmission, HostHelloFrame
+
+    env = choice_env
+    launched = await create_test_agent(
+        env.client,
+        name="choice-launched",
+        include_llm=False,
+        executor={"type": "omnigent", "config": {"harness": "ag-acp"}},
+    )
+    link = {"agent": launched["id"], "model": model, "meter": "launcher-budget"}
+    env.settings["presets"][0]["links"] = [link]
+    env.settings["hosts"][HOST]["work"][0][0]["links"] = [link]
+    env.prefs.replace_session_choice(
+        RESERVED_USER_LOCAL,
+        env.settings,
+        env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
+    )
+    conn = env.app.state.host_registry.register(
+        HOST, AsyncMock(), HostHelloFrame("test", 1, "sample-host"), RESERVED_USER_LOCAL
+    )
+    full = HarnessAdmission(default=False, models={"gemini-": False, "claude-": True})
+    conn.harness_admission = (time.monotonic(), {"ag-acp": full})
+
+    response = await create(env)
+    assert response.status_code == 201, response.text
+    body = response.json()
+    if refused:
+        assert body["agent_id"] == env.agents[1]["id"], body["session_choice"]
+        assert body["session_choice"]["skipped"][0]["why"] == "launcher_not_ready"
+    else:
+        assert body["agent_id"] == launched["id"], body["session_choice"]
+
+    # A launcher with capacity again, and a report too old to trust, admit the link.
+    for sample in (
+        (time.monotonic(), {"ag-acp": HarnessAdmission(default=True, models={"gemini-": True})}),
+        (time.monotonic() - HARNESS_ADMISSION_MAX_AGE_S, {"ag-acp": full}),
+        (time.monotonic(), {"codex": full}),
+    ):
+        conn.harness_admission = sample
+        response = await create(env)
+        assert response.status_code == 201, response.text
+        assert response.json()["agent_id"] == launched["id"], response.json()["session_choice"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("default_model", [False, True])
 @pytest.mark.parametrize("schema_version", [1, 2])
 async def test_named_reason_checks_cap_but_user_can_override(
