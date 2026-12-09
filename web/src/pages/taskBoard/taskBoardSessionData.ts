@@ -55,6 +55,7 @@ function parseOfferedRawEvents(rawList?: Record<string, unknown>[]): Record<stri
 export function mergeBoardSessionDetail(list: BoardSession, detail?: BoardSession): BoardSession {
   if (!detail || (detail.updated_at ?? 0) < (list.updated_at ?? 0)) return list;
   const listEvents = list.pending_elicitations;
+  const actionableIds = new Set(list.pending_approval_ids ?? []);
   const detailOffered = parseOfferedRawEvents(detail.pending_elicitations);
   let pendingElicitations = listEvents;
   if (detailOffered.length > 0) {
@@ -66,7 +67,11 @@ export function mergeBoardSessionDetail(list: BoardSession, detail?: BoardSessio
     );
     const additions = detailOffered.filter((raw) => {
       const parsed = parseEvent("response.elicitation_request", raw);
-      return parsed?.type === "elicitation_request" && !existingIds.has(parsed.elicitationId);
+      return (
+        parsed?.type === "elicitation_request" &&
+        !existingIds.has(parsed.elicitationId) &&
+        !actionableIds.has(parsed.elicitationId)
+      );
     });
     if (additions.length > 0) {
       pendingElicitations = [...(listEvents ?? []), ...additions];
@@ -76,6 +81,7 @@ export function mergeBoardSessionDetail(list: BoardSession, detail?: BoardSessio
     ...list,
     ...detail,
     status: list.statusFromFrame ? list.status : detail.status,
+    reply_state: list.reply_state !== undefined ? list.reply_state : detail.reply_state,
     parent_session_id: list.parent_session_id,
     runner_online: list.runner_online,
     host_online: list.host_online,
@@ -293,6 +299,7 @@ export function sessionWaitingState(
   row: SessionRow,
   replyTier?: string,
   offline = false,
+  replyTierEnabled = true,
 ): SessionWaitingState {
   const { session, native } = row;
   if (session.status === "archived" || native?.archived || offline) {
@@ -301,18 +308,21 @@ export function sessionWaitingState(
   const pendingEvents = (native?.pending_elicitations ?? [])
     .map((raw) => parseEvent("response.elicitation_request", raw))
     .filter((event): event is ParsedElicitationEvent => event?.type === "elicitation_request");
-  const offeredEvents = pendingEvents.filter((event) => event.triage?.state === "offered");
 
   const hasAuthoritativeIndex = native?.pending_approval_ids !== undefined;
   const indexedIds = native?.pending_approval_ids ?? [];
   const indexedSet = new Set(indexedIds);
-  const offeredIds = new Set(offeredEvents.map((event) => event.elicitationId));
+  // The authoritative pending_approval_ids index always wins over cached offered-to-parent events.
+  const offeredEvents = pendingEvents.filter(
+    (event) =>
+      event.triage?.state === "offered" &&
+      (!hasAuthoritativeIndex || !indexedSet.has(event.elicitationId)),
+  );
   const userEvents = pendingEvents.filter(
     (event) =>
       event.triage?.state !== "offered" &&
       (!hasAuthoritativeIndex || indexedSet.has(event.elicitationId)),
   );
-  const unresolvedIndexed = indexedIds.filter((id) => !offeredIds.has(id));
 
   const explicitQuestions = [
     ...userEvents.map((event) => ({ id: event.elicitationId, text: event.message })),
@@ -330,7 +340,7 @@ export function sessionWaitingState(
   const allPendingOffered =
     offeredEvents.length > 0 &&
     userEvents.length === 0 &&
-    unresolvedIndexed.length === 0 &&
+    indexedIds.length === 0 &&
     !(session.questions?.length ?? 0);
 
   if (allPendingOffered) {
@@ -339,7 +349,7 @@ export function sessionWaitingState(
 
   const hasUserCard =
     userEvents.length > 0 ||
-    unresolvedIndexed.length > 0 ||
+    indexedIds.length > 0 ||
     (session.questions?.length ?? 0) > 0 ||
     (!hasAuthoritativeIndex && (native?.pending_elicitations_count ?? 0) > offeredEvents.length) ||
     (!hasAuthoritativeIndex && Boolean(session.need)) ||
@@ -351,16 +361,18 @@ export function sessionWaitingState(
       needsMe: true,
       kind: "card",
       offeredToParent: false,
-      elicitationId: userEvents[0]?.elicitationId ?? unresolvedIndexed[0],
+      elicitationId: userEvents[0]?.elicitationId ?? indexedIds[0],
       questions: dedupQuestions,
     };
   }
 
   const needsReply =
-    replyTier === "needsReply" ||
-    (!native?.parent_session_id &&
-      native?.status === "idle" &&
-      native?.reply_state === "needs_reply");
+    replyTierEnabled &&
+    (replyTier !== undefined
+      ? replyTier === "needsReply"
+      : !native?.parent_session_id &&
+        native?.status === "idle" &&
+        native?.reply_state === "needs_reply");
 
   if (needsReply) {
     return { needsMe: true, kind: "reply", offeredToParent: false, questions: [] };
@@ -414,6 +426,7 @@ export interface SessionFilterOptions {
   hostLabels: ReadonlyMap<string, string>;
   hostIds?: ReadonlyMap<string, string | undefined>;
   replyTiers?: ReadonlyMap<string, string | undefined>;
+  replyTierEnabled?: boolean;
 }
 
 export function sessionFamilyView(
@@ -428,9 +441,15 @@ export function sessionFamilyView(
   const offlineIds = new Set(
     rows.filter((row) => isSessionOffline(row.native, nativeById)).map((row) => row.session.id),
   );
-  const aliveIds = new Set(
+  const unarchivedIds = new Set(
     rows.filter((row) => row.session.status !== "archived").map((row) => row.session.id),
   );
+  const onlineIds = new Set(
+    rows
+      .filter((row) => row.session.status !== "archived" && !offlineIds.has(row.session.id))
+      .map((row) => row.session.id),
+  );
+  const replyTierEnabled = options.replyTierEnabled ?? true;
   const waitingById = new Map(
     rows.map((row) => [
       row.session.id,
@@ -438,6 +457,7 @@ export function sessionFamilyView(
         row,
         options.replyTiers?.get(row.session.id),
         offlineIds.has(row.session.id),
+        replyTierEnabled,
       ),
     ]),
   );
@@ -487,9 +507,9 @@ export function sessionFamilyView(
 
   const counts: Record<SessionScope, number> = {
     run: rows.filter((row) => isRunningSession(row.session.id)).length,
-    alive: aliveIds.size,
+    alive: onlineIds.size,
     me: rows.filter(
-      (row) => aliveIds.has(row.session.id) && Boolean(waitingById.get(row.session.id)?.needsMe),
+      (row) => onlineIds.has(row.session.id) && Boolean(waitingById.get(row.session.id)?.needsMe),
     ).length,
     all: rows.length,
   };
@@ -533,15 +553,17 @@ export function sessionFamilyView(
   const matchesScope = (row: SessionRow) => {
     if (options.scope === "all") return true;
     if (options.scope === "run") return isRunningSession(row.session.id);
-    if (options.scope === "alive") return aliveIds.has(row.session.id);
-    return aliveIds.has(row.session.id) && Boolean(waitingById.get(row.session.id)?.needsMe);
+    if (options.scope === "alive") return onlineIds.has(row.session.id);
+    return onlineIds.has(row.session.id) && Boolean(waitingById.get(row.session.id)?.needsMe);
   };
 
   const visibleRow = (row: SessionRow) =>
     matchesScope(row) && matchesQuery(row) && matchesHost(row);
 
-  // Build cycle-safe tree over all rows (or alive rows when not in "all" so a live child under an archived parent promotes cleanly).
-  const treeInput = rows.filter((row) => options.scope === "all" || aliveIds.has(row.session.id));
+  // Build cycle-safe tree over unarchived rows (or all in "all") so offline parents remain family context for live children.
+  const treeInput = rows.filter(
+    (row) => options.scope === "all" || unarchivedIds.has(row.session.id),
+  );
   const rank = (row: SessionRow) => {
     const waiting = waitingById.get(row.session.id);
     if (waiting?.needsMe) return 0;
@@ -615,6 +637,31 @@ export function sessionFamilyView(
   });
 
   return { families, counts };
+}
+
+/** Pack session families into pages within both family and visible-row hydration budgets. */
+export function paginateSessionFamilies(
+  families: SessionFamily[],
+  maxFamilies = 20,
+  maxRows = 24,
+  childrenPerPage = 8,
+): SessionFamily[][] {
+  if (families.length === 0) return [];
+  const pages: SessionFamily[][] = [];
+  let page: SessionFamily[] = [];
+  let rowCount = 0;
+  for (const family of families) {
+    const weight = 1 + Math.min(childrenPerPage, family.children.length);
+    if (page.length > 0 && (page.length >= maxFamilies || rowCount + weight > maxRows)) {
+      pages.push(page);
+      page = [];
+      rowCount = 0;
+    }
+    page.push(family);
+    rowCount += weight;
+  }
+  if (page.length > 0) pages.push(page);
+  return pages;
 }
 
 /** S9 reverse-index read: fetched on demand only when a session detail is opened. */

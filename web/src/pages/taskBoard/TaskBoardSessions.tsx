@@ -39,6 +39,7 @@ import {
   fetchSessionBoundTasks,
   isSessionOffline,
   mergeBoardSessionDetail,
+  paginateSessionFamilies,
   sessionFamilyView,
   sessionPlanSummary,
   sessionPreviewText,
@@ -184,6 +185,7 @@ function SessionRowView({
   projectId,
   agentLabel,
   replyTier,
+  replyTierEnabled = true,
   offline = false,
 }: {
   row: SessionRow;
@@ -198,10 +200,11 @@ function SessionRowView({
   projectId?: string;
   agentLabel: string;
   replyTier?: ReturnType<typeof sessionReplyTier>;
+  replyTierEnabled?: boolean;
   offline?: boolean;
 }) {
   const { session, task } = row;
-  const waiting = sessionWaitingState(row, replyTier, offline);
+  const waiting = sessionWaitingState(row, replyTier, offline, replyTierEnabled);
   const state = visualSessionState(row, asOf, waiting.needsMe, offline);
   const plan = sessionPlanSummary(session);
   const preview = sessionPreviewText(row);
@@ -339,7 +342,7 @@ export function TaskBoardSessionDetail({
 }) {
   const client = useQueryClient();
   const hosts = client.getQueryData<SystemStatusView>(["taskBoard", "system"])?.hosts ?? [];
-  const [{ hostAliases }] = useBoardPreferences();
+  const [{ hostAliases, replyTier: replyTierEnabled }] = useBoardPreferences();
   const details = useBoardSessionDetails(
     sessions.some((session) => session.id === sessionId) ? [sessionId] : [],
   );
@@ -381,8 +384,9 @@ export function TaskBoardSessionDetail({
   const offline = isSessionOffline(row.native, nativeById);
   const waiting = sessionWaitingState(
     row,
-    row.native ? sessionReplyTier(row.native) : undefined,
+    replyTierEnabled && row.native ? sessionReplyTier(row.native) : undefined,
     offline,
+    replyTierEnabled,
   );
   const state = visualSessionState(row, asOf, waiting.needsMe, offline);
   const hostId = row.native ? sessionHostId(row.native, nativeById) : undefined;
@@ -693,7 +697,12 @@ export function TaskBoardSessionDetail({
             <ul className="tb-sd-kid-list">
               {childRows.map((child) => {
                 const childOffline = isSessionOffline(child.native, nativeById);
-                const childWaiting = sessionWaitingState(child, undefined, childOffline);
+                const childWaiting = sessionWaitingState(
+                  child,
+                  undefined,
+                  childOffline,
+                  replyTierEnabled,
+                );
                 const childState = visualSessionState(
                   child,
                   child.asOf ?? asOf,
@@ -812,14 +821,18 @@ export function TaskBoardSessions({
     hostLabels,
     hostIds,
     replyTiers,
+    replyTierEnabled: replyTier,
   });
 
-  const totalPages = Math.max(1, Math.ceil(families.length / FAMILIES_PER_PAGE));
-  const currentPage = Math.min(page, totalPages - 1);
-  const familiesOnPage = families.slice(
-    currentPage * FAMILIES_PER_PAGE,
-    (currentPage + 1) * FAMILIES_PER_PAGE,
+  const pages = paginateSessionFamilies(
+    families,
+    FAMILIES_PER_PAGE,
+    MAX_HYDRATED_ROWS,
+    CHILDREN_PER_PAGE,
   );
+  const totalPages = Math.max(1, pages.length);
+  const currentPage = Math.min(page, totalPages - 1);
+  const familiesOnPage = pages[currentPage] ?? [];
 
   const childPageFor = (family: (typeof families)[number]) =>
     Math.min(
@@ -827,6 +840,7 @@ export function TaskBoardSessions({
       Math.max(0, Math.ceil(family.children.length / CHILDREN_PER_PAGE) - 1),
     );
 
+  // Every visible native row on the active page fits within MAX_HYDRATED_ROWS (no incomplete rows).
   const visibleIds = familiesOnPage
     .flatMap((family) => [
       family.root,
@@ -837,8 +851,7 @@ export function TaskBoardSessions({
         )
         .map((child) => child.row),
     ])
-    .flatMap((row) => (row.native ? [row.session.id] : []))
-    .slice(0, MAX_HYDRATED_ROWS);
+    .flatMap((row) => (row.native ? [row.session.id] : []));
 
   // Keep existing per-row detail hydration scoped only to visible native rows (no extra poll).
   const details = useBoardSessionDetails(
@@ -871,6 +884,7 @@ export function TaskBoardSessions({
         projectName={projectId ? projectNames.get(projectId) : undefined}
         agentLabel={activityAgentName(row.session.agentId)}
         replyTier={kind === "root" ? replyTiers?.get(id) : undefined}
+        replyTierEnabled={replyTier}
         offline={isSessionOffline(row.native, nativeById)}
       />
     );

@@ -590,11 +590,12 @@ it("classifies Windows CPU-basis hosts without showing Unknown and renders verti
   const macCard = within(pane).getByRole("heading", { name: "mac-work" }).closest("article")!;
   expect(macCard.textContent).toContain("6.9");
   expect(macCard.textContent).toContain("New sessions paused");
-  expect(macCard.textContent).toContain("automatically");
+  expect(macCard.textContent).toContain("if workspace queuing is enabled");
+  expect(macCard.textContent).not.toContain("queue automatically");
   expect(pane.textContent).not.toContain("Load per core is checked against");
 });
 
-it("explains memory-triggered heavy_hold accurately without claiming running work is paused", () => {
+it("explains memory-triggered heavy_hold accurately without claiming automatic deferral or paused work", () => {
   const memHold: SystemStatusHost = {
     host_id: "h-mem",
     name: "mem-workstation",
@@ -618,6 +619,7 @@ it("explains memory-triggered heavy_hold accurately without claiming running wor
   const pane = screen.getByRole("region", { name: "Hosts" });
   const card = within(pane).getByRole("heading", { name: "mem-work" }).closest("article")!;
   expect(card.textContent).toContain("Memory");
-  expect(card.textContent).toContain("new heavy runs wait automatically");
+  expect(card.textContent).toContain("agents are advised to defer new heavy runs");
+  expect(card.textContent).not.toContain("wait automatically");
   expect(card.textContent).not.toContain("Heavy work paused");
 });

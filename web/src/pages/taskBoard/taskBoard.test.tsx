@@ -1000,6 +1000,8 @@ it("suppresses a removed session tier until the active list reconciles and ignor
   const discovered = { ...reply, id: "discovered", title: "Discovered reply" };
   mocks.sessions = [reply];
   renderBoard();
+  const sessionsRegion = await screen.findByRole("region", { name: "Sessions" });
+  fireEvent.click(within(sessionsRegion).getByRole("button", { name: /Online/ }));
   const treeRow = await screen.findByRole("button", { name: "Session details: Removed reply" });
   expect(treeRow).toHaveAccessibleDescription("Waiting for your reply");
   const heldRead = holdListResponse();

@@ -170,7 +170,7 @@ it("computes D2 plan summaries and distinguishes waiting-on-user from offered-to
         id: "child",
         status: "running",
         parent_session_id: "parent",
-        pending_approval_ids: ["e-1"],
+        pending_approval_ids: [],
         pending_elicitations: [
           {
             elicitation_id: "e-1",
@@ -259,7 +259,7 @@ it("defaults to running scope, keeps active parents visible, aligns D2 plan colu
       host_id: "h-main",
       project_id: "proj-1",
       updated_at: now / 1000 - 20,
-      pending_approval_ids: ["e-1"],
+      pending_approval_ids: [],
       pending_elicitations: [
         {
           elicitation_id: "e-1",
@@ -277,6 +277,7 @@ it("defaults to running scope, keeps active parents visible, aligns D2 plan colu
     },
   ];
   const { container } = mount([], native, {
+    replyTier: true,
     projects: [
       { id: "proj-1", name: "Core App" },
       { id: "proj-2", name: "Docs" },
@@ -731,7 +732,7 @@ it("excludes disconnected sessions from Running and Waiting on me while keeping 
   );
 });
 
-it("bounds recurring detail hydration to at most 24 rows on dense family pages", async () => {
+it("paginates dense family pages within the 24-row hydration budget so every visible row hydrates", async () => {
   const native: BoardSession[] = [];
   for (let f = 0; f < 20; f++) {
     native.push({
@@ -750,10 +751,149 @@ it("bounds recurring detail hydration to at most 24 rows on dense family pages",
       });
     }
   }
-  const { client } = mount([], native);
+  const { client, container } = mount([], native);
   await waitFor(() => expect(client.isFetching()).toBe(0));
-  const detailCalls = fetcher.mock.calls.filter(([url]) => String(url).includes("/v1/sessions/"));
-  expect(detailCalls.length).toBeLessThanOrEqual(24);
+  const renderedIds = [...container.querySelectorAll<HTMLElement>("[data-session-id]")].map(
+    (el) => el.dataset.sessionId!,
+  );
+  const fetchedIds = new Set(
+    fetcher.mock.calls
+      .map(([url]) => String(url).match(/\/v1\/sessions\/([^?]+)/)?.[1])
+      .filter((id): id is string => Boolean(id)),
+  );
+  expect(renderedIds.length).toBeGreaterThan(0);
+  expect(renderedIds.length).toBeLessThanOrEqual(24);
+  expect(fetchedIds.size).toBeLessThanOrEqual(24);
+  for (const id of renderedIds) {
+    expect(fetchedIds.has(id)).toBe(true);
+  }
+});
+
+it("lets pending_approval_ids win when a cached parent offer returns to the user at equal updated_at", () => {
+  const listRow: BoardSession = {
+    id: "child-returned",
+    title: "Returned card child",
+    status: "running",
+    parent_session_id: "mother",
+    updated_at: now / 1000 - 10,
+    pending_approval_ids: ["e-ret"],
+    pending_elicitations_count: 1,
+  };
+  const staleDetail: BoardSession = {
+    ...listRow,
+    pending_elicitations: [
+      {
+        elicitation_id: "e-ret",
+        params: {
+          message: "Needs user now",
+          triage: {
+            offer_id: "off-ret",
+            root_session_id: "mother",
+            mode: "answer",
+            state: "offered",
+          },
+        },
+      },
+    ],
+  };
+  const merged = mergeBoardSessionDetail(listRow, staleDetail);
+  const waiting = sessionWaitingState(boardSessionRows([], [merged])[0]);
+  expect(waiting).toMatchObject({
+    needsMe: true,
+    kind: "card",
+    offeredToParent: false,
+    elicitationId: "e-ret",
+  });
+});
+
+it("respects replyTier=false in Sessions list and detail while keeping question cards actionable", () => {
+  localStorage.setItem("omnigent.taskBoard.preferences.v1", JSON.stringify({ replyTier: false }));
+  try {
+    const native: BoardSession[] = [
+      {
+        id: "reply-only",
+        title: "Idle reply parent",
+        status: "idle",
+        reply_state: "needs_reply",
+        updated_at: now / 1000 - 20,
+      },
+      {
+        id: "card-wait",
+        title: "Card waiting parent",
+        status: "idle",
+        pending_approval_ids: ["e-card"],
+        pending_elicitations_count: 1,
+        updated_at: now / 1000 - 10,
+      },
+    ];
+    const { container } = mount([], native, { replyTier: false });
+    const scopeGroup = screen.getByRole("group", { name: "Session scope" });
+    expect(within(scopeGroup).getByRole("button", { name: /Running/ }).textContent).toContain("1");
+    expect(within(scopeGroup).getByRole("button", { name: /Waiting on me/ }).textContent).toContain(
+      "1",
+    );
+    expect(container.querySelector('[data-session-id="reply-only"]')).toBeNull();
+    expect(container.querySelector('[data-session-id="card-wait"]')?.textContent).toContain(
+      "Question card",
+    );
+
+    // Switch to Online and open reply-only detail: neither row nor detail should show Waiting for reply.
+    fireEvent.click(within(scopeGroup).getByRole("button", { name: /Online/ }));
+    const replyRow = container.querySelector('[data-session-id="reply-only"]')!;
+    expect(replyRow.textContent).not.toContain("Waiting for reply");
+    fireEvent.click(screen.getByRole("button", { name: "Session details: Idle reply parent" }));
+    const side = screen.getByRole("complementary", { name: "Selected item details" });
+    expect(side.textContent).not.toContain("Waiting for your reply");
+  } finally {
+    localStorage.removeItem("omnigent.taskBoard.preferences.v1");
+  }
+});
+
+it("excludes known-offline sessions from Online count and direct matches while keeping offline parents of live children", () => {
+  const native: BoardSession[] = [
+    {
+      id: "online-idle",
+      title: "Online idle",
+      status: "idle",
+      host_id: "h-mac",
+      updated_at: now / 1000 - 10,
+    },
+    {
+      id: "offline-solo",
+      title: "Offline solo",
+      status: "idle",
+      host_id: "h-mac",
+      runner_online: false,
+      updated_at: now / 1000 - 20,
+    },
+    {
+      id: "offline-parent",
+      title: "Offline parent",
+      status: "idle",
+      host_id: "h-mac",
+      runner_online: false,
+      updated_at: now / 1000 - 30,
+    },
+    {
+      id: "online-child",
+      title: "Online child",
+      status: "idle",
+      parent_session_id: "offline-parent",
+      host_id: "h-mac",
+      liveness: { hostId: "h-mac", runnerOnline: true, hostOnline: true },
+      updated_at: now / 1000 - 5,
+    },
+  ];
+  const { container } = mount([], native);
+  const scopeGroup = screen.getByRole("group", { name: "Session scope" });
+  expect(within(scopeGroup).getByRole("button", { name: /Online/ }).textContent).toContain("2");
+  fireEvent.click(within(scopeGroup).getByRole("button", { name: /Online/ }));
+  expect(container.querySelector('[data-session-id="online-idle"]')).toBeTruthy();
+  expect(container.querySelector('[data-session-id="offline-solo"]')).toBeNull();
+  expect(container.querySelector('[data-session-id="offline-parent"]')).toBeTruthy();
+  expect(container.querySelector('[data-session-id="online-child"]')).toBeTruthy();
+  fireEvent.click(within(scopeGroup).getByRole("button", { name: /All/ }));
+  expect(container.querySelector('[data-session-id="offline-solo"]')).toBeTruthy();
 });
 
 it("inherits parent host for native child sessions in labels and host filtering", () => {
@@ -882,16 +1022,21 @@ it("keeps header Resume CTA tied to the explicitly attached task and supports S9
   expect(within(side).queryByRole("alert")).toBeNull();
 });
 
-it("pages 20 families per page and 8 children per family", () => {
-  const supplied = [
-    ...Array.from({ length: 22 }, (_, index) => session(`root-${index}`)),
+it("pages up to 20 standalone families per page and 8 children per family", () => {
+  const standalone = Array.from({ length: 22 }, (_, index) => session(`root-${index}`));
+  const { unmount } = mount([task(standalone)]);
+  let region = screen.getByRole("region", { name: "Sessions" });
+  expect(region.querySelectorAll(".tb-session-line.root")).toHaveLength(20);
+  unmount();
+
+  const familyWithKids = [
+    session("root-0"),
     ...Array.from({ length: 9 }, (_, index) =>
       session(`child-${index}`, { role: "child", parentId: "root-0" }),
     ),
   ];
-  mount([task(supplied)]);
-  const region = screen.getByRole("region", { name: "Sessions" });
-  expect(region.querySelectorAll(".tb-session-line.root")).toHaveLength(20);
+  mount([task(familyWithKids)]);
+  region = screen.getByRole("region", { name: "Sessions" });
   const group = within(region.querySelector('[data-session-group="root-0"]')! as HTMLElement);
   expect(group.getAllByRole("button", { name: /Session details: child-/ })).toHaveLength(8);
   fireEvent.click(group.getByRole("button", { name: "Next page" }));
