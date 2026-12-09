@@ -490,10 +490,12 @@ def test_task_board_status_and_detail_layout(
     side_tl = page.get_by_role("complementary", name="Selected item details")
     expect(side_tl).to_be_visible()
     assert "#tab=tl" in page.url
+    details_box = side_tl.bounding_box()
+    assert details_box
+    assert abs(details_box["y"] + details_box["height"] - height) <= 1, details_box
     if width > 760:
         header_box = page.locator(".tb-page-header").bounding_box()
-        details_box = side_tl.bounding_box()
-        assert header_box and details_box
+        assert header_box
         assert details_box["y"] >= header_box["y"] + header_box["height"] - 1
     side_tl.get_by_role("button", name="Close details panel", exact=True).click()
     assert "#tab=tl" in page.url
@@ -595,6 +597,7 @@ def test_task_board_status_and_detail_layout(
     for row in session_rows:
         browser_contract.json(f"/v1/sessions/{row['id']}", row)
     page.reload()
+    tabs.get_by_role("radio", name="Sessions", exact=True).click()
     waiting = page.get_by_role("button", name="2 Waiting on me", exact=True)
     waiting.click()
     panel = page.get_by_role("region", name="Waiting on me", exact=True)
@@ -613,7 +616,7 @@ def test_task_board_status_and_detail_layout(
     if width == 390:
         panel.get_by_text("Ready for your review", exact=True).last.scroll_into_view_if_needed()
         panel.screenshot(path=str(Path(output_path) / "task-board-reply-tiers-scrolled-390.png"))
-    waiting.click()
+    side.get_by_role("button", name="Close details panel", exact=True).click()
     tree = page.get_by_role("region", name="Sessions", exact=True)
     expect(
         tree.get_by_role("button", name="Session details: Recovery 0")

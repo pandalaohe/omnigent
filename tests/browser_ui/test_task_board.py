@@ -705,6 +705,7 @@ def test_task_board_display_switch_and_source_list(
     history.get_by_role("button", name="Drop the legacy endpoint", exact=True).click()
     expect(history.get_by_text("Archived", exact=True)).to_be_visible()
     assert history_searches and history_searches[0]["state"] == ["cancelled"]
+    close_panel.click()
     history.get_by_role("radio", name="Summary", exact=True).click()
     expect(history.get_by_role("button", name=source_name, exact=True)).to_be_visible()
     assert page.locator("main").last.evaluate(

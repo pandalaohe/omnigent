@@ -587,7 +587,6 @@
 .tb-side-panel {
   display: flex;
   flex-direction: column;
-  align-self: flex-start;
   position: fixed;
   inset: var(--tb-panel-top, var(--omnigent-inset-top, 0px)) 0 var(--omnigent-inset-bottom, 0px)
     auto;
