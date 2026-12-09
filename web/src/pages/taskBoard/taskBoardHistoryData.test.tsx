@@ -2,7 +2,6 @@ import { cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { historyCards, historySort, accountTotals, DAY } from "./taskBoardHistoryData";
 import { TaskBoardToday } from "./TaskBoardToday";
-import { TaskBoardHistoryChart } from "./TaskBoardHistoryChart";
 import { activityMoney } from "./TaskBoardActivityParts";
 import type { BoardTask } from "./taskBoardData";
 import type { SourceCache } from "./taskBoardSnapshotData";
@@ -60,37 +59,6 @@ it("freezes open intervals at their source observation time", () => {
   const later = historyCards([value], [], now + 2 * 3600000, { engineering: c });
   expect(first[0].seconds).toBe(3600);
   expect(later[0].seconds).toBe(first[0].seconds);
-});
-
-it.each([365, 1825])("propagates an unknown account day inside a %s-day chart bucket", (days) => {
-  const from = new Date(2026, 10, 12).getTime() - days * DAY;
-  const view = render(
-    <TaskBoardHistoryChart
-      cards={[]}
-      counts={[]}
-      accounts={
-        new Map([
-          ["2026-11-10", 5],
-          ["2026-11-11", null],
-        ])
-      }
-      from={from}
-      to={now}
-      now={now}
-      historyStart={from}
-      capped={false}
-      sourceColors={new Map()}
-      selectedSources={[]}
-      onSource={() => {}}
-      onRange={vi.fn()}
-    />,
-  );
-  const title = [...view.container.querySelectorAll(".r-hit title")].find(
-    (el) => el.textContent?.includes("2026-11-09") || el.textContent?.includes("2026-11-01"),
-  );
-  expect(title).toBeTruthy();
-  expect(title!.textContent).not.toContain("$5");
-  expect(view.container.querySelector(".r-cost")).toBeNull();
 });
 
 it("uses two money decimals around magnitude boundaries", () => {

@@ -31,6 +31,7 @@ from omnigent.db.db_models import (
     SqlTaskBoardHistory,
     SqlTaskBoardItem,
     SqlTaskBoardItemWorkLabel,
+    SqlTaskBoardProjectCount,
     SqlTaskBoardScopeCount,
     SqlTaskBoardSessionTask,
     SqlTaskBoardSource,
@@ -407,6 +408,8 @@ class _ItemCounterState:
     is_open: bool
     opened_hour: int
     closed_hour: int | None
+    done: bool
+    done_at: float | None
 
 
 def _counter_state(row: SqlTaskBoardItem | None, *, visible: bool) -> _ItemCounterState | None:
@@ -415,23 +418,66 @@ def _counter_state(row: SqlTaskBoardItem | None, *, visible: bool) -> _ItemCount
     is_open = row.progress in OPEN_PROGRESS
     opened_hour = _hour_bucket(_created_timestamp(row.body, row.source_updated))
     closed_hour = None if is_open or row.closed_key is None else _hour_bucket(row.closed_key)
+    done = row.progress == "completed"
     return _ItemCounterState(
         project_key=row.project_key,
         group_id=row.group_id,
         is_open=is_open,
         opened_hour=opened_hour,
         closed_hour=closed_hour,
+        done=done,
+        done_at=row.closed_key if done else None,
     )
+
+
+@dataclass
+class _ProjectDelta:
+    """Pending change to one project's totals; extremes kept as add / remove candidates."""
+
+    open_n: int = 0
+    done_n: int = 0
+    cancelled_n: int = 0
+    added_first: int | None = None
+    removed_first: int | None = None
+    added_done: float | None = None
+    removed_done: float | None = None
+
+    def count(self, state: _ItemCounterState, sign: int) -> None:
+        if state.is_open:
+            self.open_n += sign
+        elif state.done:
+            self.done_n += sign
+        else:
+            self.cancelled_n += sign
+        if sign > 0:
+            if self.added_first is None or state.opened_hour < self.added_first:
+                self.added_first = state.opened_hour
+            if state.done_at is not None and (
+                self.added_done is None or state.done_at > self.added_done
+            ):
+                self.added_done = state.done_at
+        else:
+            if self.removed_first is None or state.opened_hour < self.removed_first:
+                self.removed_first = state.opened_hour
+            if state.done_at is not None and (
+                self.removed_done is None or state.done_at > self.removed_done
+            ):
+                self.removed_done = state.done_at
 
 
 def _record_counter_delta(
     scope_deltas: dict[tuple[str, str], int],
     hour_deltas: dict[tuple[str, int], list[int]],
+    project_deltas: dict[str, _ProjectDelta],
     before: _ItemCounterState | None,
     after: _ItemCounterState | None,
 ) -> None:
     if before == after:
         return
+    if before is not None:
+        project_deltas.setdefault(before.project_key, _ProjectDelta()).count(before, -1)
+    if after is not None:
+        project_deltas.setdefault(after.project_key, _ProjectDelta()).count(after, 1)
     if before is not None:
         o_bucket = hour_deltas.setdefault((before.project_key, before.opened_hour), [0, 0])
         o_bucket[1] -= 1
@@ -657,7 +703,11 @@ def _apply_counter_deltas(
     owner: str,
     scope_deltas: dict[tuple[str, str], int],
     hour_deltas: dict[tuple[str, int], list[int]],
+    project_deltas: dict[str, _ProjectDelta],
+    *,
+    leaving_source: str | None = None,
 ) -> None:
+    """Apply counter deltas; ``leaving_source`` names a source whose items stop counting."""
     ws = current_workspace_id()
     for (project_key, group_id), delta in scope_deltas.items():
         if not delta:
@@ -703,6 +753,126 @@ def _apply_counter_deltas(
         else:
             row.closed_n = new_closed
             row.opened_n = new_opened
+
+    for project_key, delta in project_deltas.items():
+        _apply_project_delta(session, ws, owner, project_key, delta, leaving_source)
+
+
+def _apply_project_delta(
+    session: Session,
+    ws: int,
+    owner: str,
+    project_key: str,
+    delta: _ProjectDelta,
+    leaving_source: str | None,
+) -> None:
+    row = session.get(SqlTaskBoardProjectCount, (ws, owner, project_key))
+    open_n = max(0, (row.open_n if row is not None else 0) + delta.open_n)
+    done_n = max(0, (row.done_n if row is not None else 0) + delta.done_n)
+    cancelled_n = max(0, (row.cancelled_n if row is not None else 0) + delta.cancelled_n)
+    if not (open_n or done_n or cancelled_n):
+        if row is not None:
+            session.delete(row)
+        return
+    # An extreme is re-read only when the item holding it leaves and nothing added replaces it
+    # (closing the earliest task keeps its opened hour; a series move keeps its done time).
+    first_at = row.first_at if row is not None else None
+    if (
+        delta.removed_first is not None
+        and (first_at is None or delta.removed_first <= first_at)
+        and (delta.added_first is None or delta.added_first > delta.removed_first)
+    ):
+        first_at = _first_opened_hour(session, ws, owner, project_key)
+    elif delta.added_first is not None and (first_at is None or delta.added_first < first_at):
+        first_at = delta.added_first
+    last_done_at = row.last_done_at if row is not None else None
+    if not done_n:
+        last_done_at = None
+    elif (
+        delta.removed_done is not None
+        and (last_done_at is None or delta.removed_done >= last_done_at)
+        and (delta.added_done is None or delta.added_done < delta.removed_done)
+    ):
+        last_done_at = _last_done_time(session, ws, owner, project_key, leaving_source)
+    elif delta.added_done is not None and (
+        last_done_at is None or delta.added_done > last_done_at
+    ):
+        last_done_at = delta.added_done
+    if row is None:
+        session.add(
+            SqlTaskBoardProjectCount(
+                workspace_id=ws,
+                owner_id=owner,
+                project_key=project_key,
+                open_n=open_n,
+                done_n=done_n,
+                cancelled_n=cancelled_n,
+                first_at=first_at,
+                last_done_at=last_done_at,
+            )
+        )
+        return
+    row.open_n, row.done_n, row.cancelled_n = open_n, done_n, cancelled_n
+    row.first_at, row.last_done_at = first_at, last_done_at
+
+
+def _first_opened_hour(session: Session, ws: int, owner: str, project_key: str) -> int | None:
+    """Earliest opened hour still counted, read from the close-hour primary key range."""
+    session.flush()
+    hours = SqlTaskBoardCloseHour
+    value = session.scalar(
+        select(hours.hour_utc)
+        .where(
+            hours.workspace_id == ws,
+            hours.owner_id == owner,
+            hours.project_key == project_key,
+            hours.opened_n > 0,
+        )
+        .order_by(hours.hour_utc)
+        .limit(1)
+    )
+    return int(value) if value is not None else None
+
+
+def _last_done_time(
+    session: Session, ws: int, owner: str, project_key: str, leaving_source: str | None
+) -> float | None:
+    """Latest done time among counted items, walking the project's closed-key index backwards."""
+    session.flush()
+    items = SqlTaskBoardItem
+    visible: dict[str, bool] = {}
+    after: tuple[float, str, str] | None = None
+    while True:
+        stmt = (
+            select(items.closed_key, items.uid, items.source_id)
+            .where(
+                items.workspace_id == ws,
+                items.owner_id == owner,
+                items.project_key == project_key,
+                items.closed_key.is_not(None),
+                items.progress == "completed",
+                items.gone_at.is_(None),
+            )
+            .order_by(items.closed_key.desc(), items.uid.desc(), items.source_id.desc())
+            .limit(64)
+        )
+        if leaving_source is not None:
+            stmt = stmt.where(items.source_id != leaving_source)
+        if after is not None:
+            stmt = stmt.where(
+                _keyset((items.closed_key, items.uid, items.source_id), after, descending=True)
+            )
+        batch = session.execute(stmt).all()
+        for closed_key, _uid, source_id in batch:
+            if source_id not in visible:
+                source = session.get(SqlTaskBoardSource, (ws, owner, source_id))
+                visible[source_id] = source is not None and is_counter_visible(source)
+            if visible[source_id]:
+                return float(closed_key)
+        if len(batch) < 64:
+            return None
+        last = batch[-1]
+        after = (float(last[0]), str(last[1]), str(last[2]))
 
 
 def _upsert_session_task(
@@ -1002,6 +1172,7 @@ class TaskBoardStore:
         visible = is_counter_visible(source)
         scope_deltas: dict[tuple[str, str], int] = {}
         hour_deltas: dict[tuple[str, int], list[int]] = {}
+        project_deltas: dict[str, _ProjectDelta] = {}
         last_uid: str | None = None
         while True:
             stmt = (
@@ -1022,10 +1193,10 @@ class TaskBoardStore:
                 before = _counter_state(row, visible=visible)
                 row.project_key = new_key
                 after = _counter_state(row, visible=visible)
-                _record_counter_delta(scope_deltas, hour_deltas, before, after)
+                _record_counter_delta(scope_deltas, hour_deltas, project_deltas, before, after)
             last_uid = batch[-1].uid
         if visible:
-            _apply_counter_deltas(session, owner, scope_deltas, hour_deltas)
+            _apply_counter_deltas(session, owner, scope_deltas, hour_deltas, project_deltas)
             opened_new = {
                 (pk, gid)
                 for (pk, gid), delta in scope_deltas.items()
@@ -1053,6 +1224,7 @@ class TaskBoardStore:
     ) -> dict[tuple[str, str], int]:
         scope_deltas: dict[tuple[str, str], int] = {}
         hour_deltas: dict[tuple[str, int], list[int]] = {}
+        project_deltas: dict[str, _ProjectDelta] = {}
         last_uid: str | None = None
         while True:
             stmt = (
@@ -1073,11 +1245,18 @@ class TaskBoardStore:
             for row in batch:
                 state = _counter_state(row, visible=True)
                 if add:
-                    _record_counter_delta(scope_deltas, hour_deltas, None, state)
+                    _record_counter_delta(scope_deltas, hour_deltas, project_deltas, None, state)
                 else:
-                    _record_counter_delta(scope_deltas, hour_deltas, state, None)
+                    _record_counter_delta(scope_deltas, hour_deltas, project_deltas, state, None)
             last_uid = batch[-1].uid
-        _apply_counter_deltas(session, owner, scope_deltas, hour_deltas)
+        _apply_counter_deltas(
+            session,
+            owner,
+            scope_deltas,
+            hour_deltas,
+            project_deltas,
+            leaving_source=None if add else source_id,
+        )
         return scope_deltas
 
     def _record_source_work_labels(self, session: Session, owner: str, source_id: str) -> None:
@@ -1157,6 +1336,7 @@ class TaskBoardStore:
             def remove_items(rows: list[SqlTaskBoardItem], as_of: float) -> None:
                 scope_deltas: dict[tuple[str, str], int] = {}
                 hour_deltas: dict[tuple[str, int], list[int]] = {}
+                project_deltas: dict[str, _ProjectDelta] = {}
                 removed_closed: set[tuple[str, str]] = set()
                 removed_labels: dict[tuple[str, str], str] = {}
                 for row in rows:
@@ -1166,7 +1346,7 @@ class TaskBoardStore:
                     row.gone_at = row.changed_at = as_of
                     row.planned_key = None
                     after = _counter_state(row, visible=was_visible)
-                    _record_counter_delta(scope_deltas, hour_deltas, before, after)
+                    _record_counter_delta(scope_deltas, hour_deltas, project_deltas, before, after)
                     if was_visible:
                         _record_follow_scope_change(
                             set(), removed_closed, removed_labels, before_open, None, label
@@ -1176,7 +1356,9 @@ class TaskBoardStore:
                             staged_items, staged_labels, row.uid, before_open, None, label
                         )
                 if was_visible:
-                    _apply_counter_deltas(session, owner, scope_deltas, hour_deltas)
+                    _apply_counter_deltas(
+                        session, owner, scope_deltas, hour_deltas, project_deltas
+                    )
                     reconcile_follows_after_write(
                         session,
                         owner,
@@ -1302,6 +1484,7 @@ class TaskBoardStore:
         session_updates: dict[str, tuple[dict[str, tuple[float, float]], bool]] = {}
         scope_deltas: dict[tuple[str, str], int] = {}
         hour_deltas: dict[tuple[str, int], list[int]] = {}
+        project_deltas: dict[str, _ProjectDelta] = {}
         opened_scopes: set[tuple[str, str]] = set()
         closed_scopes: set[tuple[str, str]] = set()
         group_labels: dict[tuple[str, str], str] = {}
@@ -1377,7 +1560,9 @@ class TaskBoardStore:
                 else None
             )
             after_state = _counter_state(item, visible=visible)
-            _record_counter_delta(scope_deltas, hour_deltas, before_state, after_state)
+            _record_counter_delta(
+                scope_deltas, hour_deltas, project_deltas, before_state, after_state
+            )
             after_open = _open_scope(item)
             item_label = _group_label(item.body) or before_label
             if visible:
@@ -1442,7 +1627,9 @@ class TaskBoardStore:
                         item.gone_at = item.changed_at = timestamp
                         item.planned_key = None
                         after_state = _counter_state(item, visible=visible)
-                        _record_counter_delta(scope_deltas, hour_deltas, before_state, after_state)
+                        _record_counter_delta(
+                            scope_deltas, hour_deltas, project_deltas, before_state, after_state
+                        )
                         if visible:
                             _record_follow_scope_change(
                                 opened_scopes,
@@ -1466,7 +1653,7 @@ class TaskBoardStore:
                 source.complete_version = version
                 outcome.complete = "applied"
         if visible:
-            _apply_counter_deltas(session, owner, scope_deltas, hour_deltas)
+            _apply_counter_deltas(session, owner, scope_deltas, hour_deltas, project_deltas)
             reconcile_follows_after_write(
                 session,
                 owner,
@@ -2502,8 +2689,11 @@ class TaskBoardStore:
             after_state = _counter_state(row, visible=True)
             scope_deltas: dict[tuple[str, str], int] = {}
             hour_deltas: dict[tuple[str, int], list[int]] = {}
-            _record_counter_delta(scope_deltas, hour_deltas, before_state, after_state)
-            _apply_counter_deltas(session, owner, scope_deltas, hour_deltas)
+            project_deltas: dict[str, _ProjectDelta] = {}
+            _record_counter_delta(
+                scope_deltas, hour_deltas, project_deltas, before_state, after_state
+            )
+            _apply_counter_deltas(session, owner, scope_deltas, hour_deltas, project_deltas)
             native_opened: set[tuple[str, str]] = set()
             native_closed: set[tuple[str, str]] = set()
             native_group_labels: dict[tuple[str, str], str] = {}
@@ -3727,50 +3917,37 @@ class TaskBoardStore:
         return self._read("read_task_search_options", read)
 
     def read_project_summary(self, owner: str) -> dict[str, Any]:
-        """Per-project task totals from the hourly and open counters, never the items."""
+        """Per-project task totals from the project counter rows, never the items."""
 
         def read(session: Session) -> dict[str, Any]:
-            hours = SqlTaskBoardCloseHour
-            totals: dict[str, dict[str, Any]] = {}
-            for project_key, closed, opened, first_hour, last_closed in session.execute(
+            counts = SqlTaskBoardProjectCount
+            rows = session.execute(
                 select(
-                    hours.project_key,
-                    func.sum(hours.closed_n),
-                    func.sum(hours.opened_n),
-                    func.min(hours.hour_utc),
-                    func.max(case((hours.closed_n > 0, hours.hour_utc), else_=None)),
+                    counts.project_key,
+                    counts.open_n,
+                    counts.done_n,
+                    counts.cancelled_n,
+                    counts.first_at,
+                    counts.last_done_at,
                 )
-                .where(*self._scope(hours, owner))
-                .group_by(hours.project_key)
-            ):
-                totals[str(project_key)] = {
-                    "project": str(project_key),
-                    "opened": int(opened or 0),
-                    "closed": int(closed or 0),
-                    "open": 0,
-                    "firstAt": utc_text(float(first_hour)) if first_hour is not None else None,
-                    "lastClosedAt": (
-                        utc_text(float(last_closed)) if last_closed is not None else None
-                    ),
-                }
-            for project_key, open_n in session.execute(
-                select(SqlTaskBoardScopeCount.project_key, func.sum(SqlTaskBoardScopeCount.open_n))
-                .where(*self._scope(SqlTaskBoardScopeCount, owner))
-                .group_by(SqlTaskBoardScopeCount.project_key)
-            ):
-                row = totals.setdefault(
-                    str(project_key),
+                .where(*self._scope(counts, owner))
+                .order_by(counts.project_key)
+            ).all()
+            return {
+                "projects": [
                     {
                         "project": str(project_key),
-                        "opened": 0,
-                        "closed": 0,
-                        "open": 0,
-                        "firstAt": None,
-                        "lastClosedAt": None,
-                    },
-                )
-                row["open"] = int(open_n or 0)
-            return {"projects": [totals[key] for key in sorted(totals)]}
+                        "open": int(open_n),
+                        "done": int(done_n),
+                        "cancelled": int(cancelled_n),
+                        "firstAt": utc_text(float(first_at)) if first_at is not None else None,
+                        "lastDoneAt": (
+                            utc_text(float(last_done_at)) if last_done_at is not None else None
+                        ),
+                    }
+                    for project_key, open_n, done_n, cancelled_n, first_at, last_done_at in rows
+                ]
+            }
 
         return self._read("read_task_project_summary", read)
 

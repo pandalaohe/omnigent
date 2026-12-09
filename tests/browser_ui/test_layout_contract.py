@@ -613,11 +613,11 @@ def test_task_board_status_and_detail_layout(
             "projects": [
                 {
                     "project": f"src:{long_project}",
-                    "opened": 1208,
-                    "closed": 1065,
                     "open": 62,
+                    "done": 1065,
+                    "cancelled": 81,
                     "firstAt": "2026-09-12T00:00:00Z",
-                    "lastClosedAt": task["updated"],
+                    "lastDoneAt": task["updated"],
                 }
             ]
         },
@@ -635,6 +635,8 @@ def test_task_board_status_and_detail_layout(
                     "cache_write_tokens": 5000,
                     "output_tokens": 25000,
                     "total_tokens": 180000,
+                    "active_seconds": 3258000,
+                    "active_since": "2026-12-09",
                     "first_day": "2026-09-12",
                     "last_day": "2026-11-06",
                     "models": {

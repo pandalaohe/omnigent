@@ -5,11 +5,6 @@ export interface BoardEvent extends TaskHistory {
   source: string;
   uid: string;
 }
-export interface ClosedDay {
-  day: string;
-  source: string;
-  closed: number;
-}
 export const localDay = (value: string | number | Date) => {
   const date = new Date(value);
   return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;

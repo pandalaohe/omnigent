@@ -29,7 +29,7 @@ from collections.abc import (
     Sequence,
 )
 from dataclasses import dataclass
-from datetime import UTC
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, cast
@@ -3455,6 +3455,29 @@ def _resolve_live_child_root_and_project(
     return live_root_id, ""
 
 
+def _project_usage_target(
+    conv: Conversation,
+    conversation_store: ConversationStore,
+    project_id: str | None,
+) -> tuple[str, Any, str] | None:
+    """Resolve ``(owner_id, generation, project_id)`` for a per-project rollup write.
+
+    :returns: ``None`` when the session has no owning account and the server is
+        not in local single-user mode.
+    """
+    live_root_id, resolved_project = _resolve_live_child_root_and_project(
+        conv, conversation_store, project_id
+    )
+    owner = _project_usage_owner_authority(conv, conversation_store, root_id=live_root_id)
+    if owner is not None:
+        return owner.user_id, owner.generation, resolved_project
+    from omnigent.server.auth import RESERVED_USER_LOCAL, local_single_user_enabled
+
+    if not local_single_user_enabled():
+        return None
+    return RESERVED_USER_LOCAL, None, resolved_project
+
+
 def _record_project_usage(
     conv: Conversation | None,
     conversation_store: ConversationStore,
@@ -3483,20 +3506,10 @@ def _record_project_usage(
         )
         if store is None:
             return
-        live_root_id, resolved_project = _resolve_live_child_root_and_project(
-            conv, conversation_store, project_id
-        )
-        owner = _project_usage_owner_authority(conv, conversation_store, root_id=live_root_id)
-        if owner is not None:
-            owner_id = owner.user_id
-            generation = owner.generation
-        else:
-            from omnigent.server.auth import RESERVED_USER_LOCAL, local_single_user_enabled
-
-            if not local_single_user_enabled():
-                return
-            owner_id = RESERVED_USER_LOCAL
-            generation = None
+        target = _project_usage_target(conv, conversation_store, project_id)
+        if target is None:
+            return
+        owner_id, generation, resolved_project = target
         from omnigent.db.account_authority import target_account_scope
 
         with target_account_scope(owner_id, generation):
@@ -3513,6 +3526,52 @@ def _record_project_usage(
         _logger.warning(
             "usage_project_days attribution failed; continuing the turn", exc_info=True
         )
+
+
+def _record_project_active_time(
+    session_id: str,
+    seconds: int,
+    conversation_store: ConversationStore,
+    *,
+    ended_at: float | None = None,
+    project_usage_store: UsageProjectRollupStore | None = None,
+) -> None:
+    """Add one finished turn's running time to its project's day in the usage rollup.
+
+    The turn counts on the UTC day it ended. Never raises: running time is
+    bookkeeping and must not fail the status edge that reported it.
+
+    :param session_id: Session whose running period just ended.
+    :param seconds: Length of the running period.
+    :param conversation_store: Store used to resolve the session's project and owner.
+    :param ended_at: Epoch seconds the period ended; defaults to now.
+    :param project_usage_store: Rollup store; defaults to the conversation store's.
+    """
+    if seconds <= 0:
+        return
+    try:
+        store = (
+            project_usage_store
+            if project_usage_store is not None
+            else conversation_store.project_usage_store
+        )
+        if store is None:
+            return
+        conv = conversation_store.get_conversation(session_id)
+        if conv is None:
+            return
+        target = _project_usage_target(conv, conversation_store, conv.project_id)
+        if target is None:
+            return
+        owner_id, generation, resolved_project = target
+        end = ended_at if ended_at is not None else time.time()
+        day = datetime.fromtimestamp(end, tz=UTC).date().isoformat()
+        from omnigent.db.account_authority import target_account_scope
+
+        with target_account_scope(owner_id, generation):
+            store.add_active_seconds(owner_id, resolved_project, day, int(seconds))
+    except Exception:  # noqa: BLE001 — bookkeeping must never fail the status edge
+        _logger.warning("usage_project_days running time failed; continuing", exc_info=True)
 
 
 def _record_native_hours(
@@ -7213,7 +7272,18 @@ def _note_running_edge(session_id: str, previous_status: str | None, status: str
     :param status: The incoming status.
     """
     if status in ("idle", "failed"):
-        _session_running_since_cache.pop(session_id, None)
+        started = _session_running_since_cache.pop(session_id, None)
+        if started is not None:
+            ended = int(time.time())
+            store = session_live_state.conversation_store()
+            if store is not None and ended > started:
+                session_live_state.submit_bookkeeping(
+                    "project_active_time",
+                    partial(_record_project_active_time, ended_at=float(ended)),
+                    session_id,
+                    ended - started,
+                    store,
+                )
         return
     if status not in ("running", "waiting") or previous_status in ("running", "waiting"):
         return

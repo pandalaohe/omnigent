@@ -1,6 +1,4 @@
 import { authenticatedFetch } from "@/lib/identity";
-import type { ClosedDay } from "./taskBoardActivityData";
-import { localDay } from "./taskBoardActivityData";
 import { readBoardJson, type BoardTask } from "./taskBoardData";
 
 export const HISTORY_PAGE_SIZE = 20;
@@ -118,11 +116,12 @@ export const readHistoryOptions = () =>
 
 export interface ProjectSummaryRow {
   project: string;
-  opened: number;
-  closed: number;
   open: number;
+  done: number;
+  /** Ended without being done: cancelled or failed. */
+  cancelled: number;
   firstAt: string | null;
-  lastClosedAt: string | null;
+  lastDoneAt: string | null;
 }
 
 export const readProjectSummary = () =>
@@ -141,6 +140,10 @@ export interface ProjectUsage {
   cache_write_tokens: number;
   output_tokens: number;
   total_tokens: number;
+  /** Session running time in seconds, recorded at each turn end. */
+  active_seconds: number;
+  /** First UTC day (YYYY-MM-DD) with recorded running time. */
+  active_since: string | null;
   first_day: string;
   last_day: string;
   models: Record<string, ProjectModelUsage>;
@@ -162,32 +165,6 @@ export async function readProjectUsage(): Promise<ProjectUsageResult | null> {
   } | null;
   if (!Array.isArray(payload?.projects)) return null;
   return { projects: payload.projects, truncated: Boolean(payload.truncated) };
-}
-
-export interface ProjectCountHour {
-  hour: string;
-  project: string;
-  closed: number;
-  opened: number;
-}
-
-export const readProjectCounts = (from: number) =>
-  readBoardJson<{ hours: ProjectCountHour[] }>(
-    `/v1/me/tasks/counts?from=${encodeURIComponent(new Date(from).toISOString())}`,
-  );
-
-/** Hourly UTC closing counts folded into local days, keyed by project like a chart source. */
-export function projectClosedDays(hours: ProjectCountHour[]): ClosedDay[] {
-  const days = new Map<string, ClosedDay>();
-  for (const row of hours) {
-    if (!row.closed) continue;
-    const day = localDay(Date.parse(row.hour));
-    const key = day + "\n" + row.project;
-    const found = days.get(key);
-    if (found) found.closed += row.closed;
-    else days.set(key, { day, source: row.project, closed: row.closed });
-  }
-  return [...days.values()].sort((a, b) => a.day.localeCompare(b.day));
 }
 
 export const historyTaskEnd = (task: HistoryTask, state: HistoryState) =>

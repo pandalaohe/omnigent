@@ -556,3 +556,94 @@ def test_cost_per_trigger_flat_with_2000_unrelated_rows(db_uri: str) -> None:
                 and node.get("Index Name") == "ix_usage_project_days_owner_day"
                 for node in day_nodes
             ), day_nodes
+
+
+def test_active_seconds_accumulate_per_project_day_outside_the_model_map(db_uri: str) -> None:
+    """Turn-end running time adds to the project's day; activity-only rows add no model."""
+    store = UsageProjectRollupStore(db_uri)
+    store.add_turn(
+        _OWNER,
+        _PROJ_A,
+        "2026-12-08",
+        "claude-sonnet-4-5",
+        "sess-1",
+        input_tokens=100,
+        cached_tokens=0,
+        cache_write_tokens=0,
+        output_tokens=50,
+        total_tokens=150,
+        cost_usd=0.25,
+    )
+    store.add_active_seconds(_OWNER, _PROJ_A, "2026-12-08", 600)
+    store.add_active_seconds(_OWNER, _PROJ_A, "2026-12-08", 300)
+    store.add_active_seconds(_OWNER, _PROJ_A, "2026-12-09", 120)
+    store.add_active_seconds(_OWNER, _PROJ_B, "2026-12-09", 0)
+    store.add_active_seconds(_OWNER, _PROJ_B, "2026-12-09", -5)
+
+    summaries, truncated = store.summarize_by_project(_OWNER)
+    assert not truncated
+    by_project = {summary.project_id: summary for summary in summaries}
+    assert set(by_project) == {_PROJ_A}
+    project = by_project[_PROJ_A]
+    assert project.active_seconds == 1020
+    assert project.active_since == "2026-12-08"
+    assert set(project.models) == {"claude-sonnet-4-5"}
+    assert project.total_tokens == 150
+    assert project.session_days == 1
+    assert project.cost_usd == pytest.approx(0.25)
+
+    rows, _ = store.list_days(_OWNER, project_id=_PROJ_A)
+    assert sorted((row.day_utc, row.model, row.active_seconds) for row in rows) == [
+        ("2026-12-08", "", 900),
+        ("2026-12-08", "claude-sonnet-4-5", 0),
+        ("2026-12-09", "", 120),
+    ]
+
+
+def test_active_seconds_write_is_one_upsert_with_2000_unrelated_rows(db_uri: str) -> None:
+    store = UsageProjectRollupStore(db_uri)
+    engine = get_or_create_engine(db_uri)
+
+    def measure() -> int:
+        statements: list[str] = []
+
+        def record(_conn, _cursor, statement, _params, _context, _many):
+            if statement.lstrip().upper().startswith(("SELECT", "INSERT", "UPDATE", "DELETE")):
+                statements.append(statement)
+
+        event.listen(engine, "before_cursor_execute", record)
+        try:
+            store.add_active_seconds(_OWNER, _PROJ_A, "2026-12-08", 60)
+        finally:
+            event.remove(engine, "before_cursor_execute", record)
+        return len(statements)
+
+    small = measure()
+    ws_id = current_workspace_id()
+    rows = [
+        {
+            "workspace_id": ws_id,
+            "owner_id": _OWNER,
+            "project_id": f"{index + 1:032x}",
+            "day_utc": f"2026-01-{(index % 28) + 1:02d}",
+            "model": "",
+            "input_tokens": 0,
+            "cached_tokens": 0,
+            "cache_write_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "cost_usd": 0.0,
+            "sessions": 0,
+            "project_sessions": 0,
+            "active_seconds": 30,
+            "updated_at": 1_800_000_000,
+        }
+        for index in range(2100)
+    ]
+    with engine.begin() as conn:
+        for start in range(0, len(rows), 500):
+            conn.execute(insert(SqlUsageProjectDay), rows[start : start + 500])
+    large = measure()
+    assert large == small
+    summaries, _ = store.summarize_by_project(_OWNER, project_id=_PROJ_A)
+    assert summaries[0].active_seconds == 120

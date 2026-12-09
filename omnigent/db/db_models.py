@@ -2296,6 +2296,10 @@ class SqlUsageProjectDay(OmnigentBase):
     project_sessions: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"
     )
+    # Session running time (turn start to turn end) attributed to the turn's end day.
+    active_seconds: Mapped[int] = mapped_column(
+        BigInteger, nullable=False, default=0, server_default="0"
+    )
     updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
     __table_args__ = (
@@ -3337,6 +3341,26 @@ class SqlTaskBoardScopeCount(OmnigentBase):
     project_key: Mapped[str] = mapped_column(_task_board_key(72), primary_key=True)
     group_id: Mapped[str] = mapped_column(_task_board_key(64), primary_key=True)
     open_n: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+
+
+class SqlTaskBoardProjectCount(OmnigentBase):
+    """Per-project task totals for visible items: open, done, cancelled, first and last done."""
+
+    __tablename__ = "task_board_project_counts"
+    workspace_id: Mapped[int] = mapped_column(
+        BigInteger, primary_key=True, default=current_workspace_id, server_default="0"
+    )
+    owner_id: Mapped[str] = mapped_column(_task_board_key(128), primary_key=True)
+    project_key: Mapped[str] = mapped_column(_task_board_key(72), primary_key=True)
+    open_n: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    done_n: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    cancelled_n: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    # Earliest opened hour (epoch seconds) of a counted item.
+    first_at: Mapped[int | None] = mapped_column(BigInteger)
+    # Latest closed_key of a counted completed item.
+    last_done_at: Mapped[float | None] = mapped_column(Double)
 
 
 class SqlTaskBoardSessionTask(OmnigentBase):

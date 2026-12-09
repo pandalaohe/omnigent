@@ -4,8 +4,7 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Segmented } from "@/components/ui/segmented";
 import { useProjects } from "@/hooks/useConversations";
 import { boardIdentityColor } from "./BoardIdentityMark";
-import { TaskBoardHistoryChart } from "./TaskBoardHistoryChart";
-import { activityMoney, activityNumber, ActivitySegments } from "./TaskBoardActivityParts";
+import { activityMoney, activityNumber } from "./TaskBoardActivityParts";
 import { DAY } from "./taskBoardHistoryData";
 import { taskIdentity, type BoardTask, type TaskSource } from "./taskBoardData";
 import { activityTaskKey, activityTaskName, boardMoment } from "./taskBoardPresentation";
@@ -21,10 +20,8 @@ import {
   historyStates,
   historyTaskArchived,
   historyTaskEnd,
-  projectClosedDays,
   readHistoryOptions,
   readHistoryPage,
-  readProjectCounts,
   readProjectSummary,
   readProjectUsage,
   type HistoryDirection,
@@ -39,7 +36,6 @@ import { formatDate, t } from "./taskBoardText";
 import "./taskBoardHistory.css";
 
 type HistoryMode = "query" | "summary";
-const CHART_DAYS = [7, 28, 84, 182, 365] as const;
 
 function useProjectLabels(sources: TaskSource[] | undefined) {
   const { data: projects } = useProjects();
@@ -144,6 +140,26 @@ export function TaskBoardHistory({
   );
 }
 
+function summaryPercent(done: number, open: number) {
+  return done + open > 0 ? Math.round((done / (done + open)) * 100) : 0;
+}
+
+function runningTime(seconds: number) {
+  return seconds < 3600
+    ? t("hq.minutes", { count: Math.round(seconds / 60) })
+    : t("hq.hours", { count: activityNumber(Math.round(seconds / 3600)) });
+}
+
+function SummaryKpi({ label, value, note }: { label: string; value: string; note: string }) {
+  return (
+    <div className="hq-kpi">
+      <span>{label}</span>
+      <b>{value}</b>
+      <small>{note}</small>
+    </div>
+  );
+}
+
 function HistorySummary({
   now,
   projectLabel,
@@ -153,8 +169,6 @@ function HistorySummary({
   projectLabel: (key: string | undefined) => string;
   onProject: (project: string) => void;
 }) {
-  const [days, setDays] = useState<number>(84);
-  const from = +new Date(new Date(now).setHours(0, 0, 0, 0)) - (days - 1) * DAY;
   const summary = useQuery({
     queryKey: ["taskBoard", "historySummary"],
     queryFn: readProjectSummary,
@@ -165,55 +179,47 @@ function HistorySummary({
     queryFn: readProjectUsage,
     retry: false,
   });
-  const counts = useQuery({
-    queryKey: ["taskBoard", "projectCounts", from],
-    queryFn: () => readProjectCounts(from),
-    retry: false,
-  });
   const usageByProject = new Map<string, ProjectUsage>(
     (usage.data?.projects ?? []).map((row) => [row.project_id, row]),
   );
   const rows = [...(summary.data?.projects ?? [])].sort(
-    (a, b) => b.opened - a.opened || a.project.localeCompare(b.project),
+    (a, b) =>
+      b.done + b.open + b.cancelled - (a.done + a.open + a.cancelled) ||
+      a.project.localeCompare(b.project),
   );
-  const closedDays = useMemo(() => projectClosedDays(counts.data?.hours ?? []), [counts.data]);
-  const colors = new Map(rows.map((row) => [row.project, boardIdentityColor(row.project)]));
-  const labels = Object.fromEntries(rows.map((row) => [row.project, projectLabel(row.project)]));
+  const usageReady = usage.isSuccess && usage.data !== null;
   const usageMissing = usage.isSuccess && usage.data === null;
   const usageTruncated = Boolean(usage.data?.truncated);
+  const totals = rows.reduce(
+    (sum, row) => ({
+      done: sum.done + row.done,
+      open: sum.open + row.open,
+      cancelled: sum.cancelled + row.cancelled,
+    }),
+    { done: 0, open: 0, cancelled: 0 },
+  );
+  // Cost and running time cover every project with recorded usage, like their labels say.
+  const spent = (usage.data?.projects ?? []).reduce(
+    (sum, row) => ({
+      cost: sum.cost + row.cost_usd,
+      seconds: sum.seconds + (row.active_seconds ?? 0),
+    }),
+    { cost: 0, seconds: 0 },
+  );
+  const activeSince = (usage.data?.projects ?? [])
+    .map((row) => row.active_since)
+    .filter((day): day is string => Boolean(day))
+    .sort()[0];
+  const sinceNote = activeSince
+    ? t("hq.activeSince", {
+        date: formatDate(Date.parse(`${activeSince}T00:00:00Z`), {
+          dateStyle: "medium",
+          timeZone: "UTC",
+        }),
+      })
+    : "";
   return (
     <section className="hq-summary" aria-label={t("hq.summary")}>
-      <div className="hq-chart-head">
-        <h3>{t("hq.closedPerDay")}</h3>
-        <ActivitySegments
-          value={String(days)}
-          items={CHART_DAYS.map((value) => [String(value), t("history.days", { count: value })])}
-          onChange={(value) => setDays(Number(value))}
-        />
-      </div>
-      {counts.isError && <p role="alert">{t("activity.countsFailed")}</p>}
-      <TaskBoardHistoryChart
-        cards={[]}
-        counts={closedDays}
-        accounts={new Map()}
-        from={from}
-        to={now}
-        now={now}
-        historyStart={from}
-        capped
-        sourceColors={colors}
-        selectedSources={[]}
-        onSource={onProject}
-        sourceLabels={labels}
-      />
-      {usage.isError && (
-        <p role="alert">
-          {t("hq.usageFailed")}{" "}
-          <button type="button" onClick={() => void usage.refetch()}>
-            {t("board.retry")}
-          </button>
-        </p>
-      )}
       {summary.isError && (
         <p role="alert">
           {t("hq.summaryFailed")}{" "}
@@ -222,31 +228,58 @@ function HistorySummary({
           </button>
         </p>
       )}
+      {usage.isError && (
+        <p role="alert">
+          {t("hq.usageFailed")}{" "}
+          <button type="button" onClick={() => void usage.refetch()}>
+            {t("board.retry")}
+          </button>
+        </p>
+      )}
+      <div className="hq-kpis">
+        <SummaryKpi
+          label={t("hq.col.project")}
+          value={activityNumber(rows.length)}
+          note={t("hq.kpi.projects")}
+        />
+        <SummaryKpi
+          label={t("hq.col.tasks")}
+          value={activityNumber(totals.done + totals.open + totals.cancelled)}
+          note={t("hq.kpi.tasks", { done: totals.done, open: totals.open })}
+        />
+        <SummaryKpi
+          label={t("hq.col.progress")}
+          value={`${summaryPercent(totals.done, totals.open)}%`}
+          note={t("hq.kpi.progress")}
+        />
+        <SummaryKpi
+          label={t("hq.col.cost")}
+          value={usageReady ? activityMoney(spent.cost) : "—"}
+          note={t("hq.kpi.cost")}
+        />
+        <SummaryKpi
+          label={t("hq.col.time")}
+          value={usageReady ? runningTime(spent.seconds) : "—"}
+          note={sinceNote ? `${t("hq.kpi.time")} · ${sinceNote}` : t("hq.kpi.time")}
+        />
+      </div>
       <div className="hq-table-wrap">
         <table className="hq-table hq-summary-table">
           <thead>
             <tr>
               <th scope="col">{t("hq.col.project")}</th>
-              <th scope="col">{t("hq.col.active")}</th>
-              <th scope="col">{t("hq.col.tasks")}</th>
               <th scope="col">{t("hq.col.cost")}</th>
-              <th scope="col">{t("hq.col.tokens")}</th>
-              <th scope="col">{t("hq.col.models")}</th>
-              <th scope="col">{t("hq.col.lastClosed")}</th>
+              <th scope="col">{t("hq.col.time")}</th>
+              <th scope="col">{t("hq.col.tasks")}</th>
+              <th scope="col">{t("hq.col.progress")}</th>
+              <th scope="col">{t("hq.col.lastDone")}</th>
             </tr>
           </thead>
           <tbody>
             {rows.map((row) => {
               const spend = usageByProject.get(row.project);
-              const firstAt = [row.firstAt, spend && spend.first_day + "T00:00:00Z"]
-                .filter((value): value is string => Boolean(value))
-                .map(Date.parse)
-                .sort((a, b) => a - b)[0];
-              const models = Object.entries(spend?.models ?? {})
-                .sort(
-                  (a, b) => b[1].cost_usd - a[1].cost_usd || b[1].total_tokens - a[1].total_tokens,
-                )
-                .slice(0, 3);
+              const firstAt = row.firstAt ? Date.parse(row.firstAt) : undefined;
+              const percent = summaryPercent(row.done, row.open);
               return (
                 <tr
                   key={row.project}
@@ -266,47 +299,46 @@ function HistorySummary({
                     >
                       {projectLabel(row.project)}
                     </button>
-                  </th>
-                  <td data-label={t("hq.col.active")}>
-                    {firstAt === undefined ? (
-                      "—"
-                    ) : (
-                      <>
-                        {t("history.days", {
-                          count: Math.max(1, Math.ceil((now - firstAt) / DAY)),
+                    {firstAt !== undefined && (
+                      <small>
+                        {t("hq.workedDays", {
+                          count: Math.max(1, Math.round((now - firstAt) / DAY)),
                         })}
-                        <small>
-                          {t("hq.since", { date: formatDate(firstAt, { dateStyle: "medium" }) })}
-                        </small>
-                      </>
+                      </small>
                     )}
-                  </td>
-                  <td data-label={t("hq.col.tasks")}>
-                    <b>{activityNumber(row.opened)}</b>
-                    <small>
-                      {t("hq.taskSplit", { closed: row.closed, open: row.open })}
-                      {row.closed + row.open > 0
-                        ? ` · ${Math.round((row.closed / (row.closed + row.open)) * 100)}%`
-                        : ""}
-                    </small>
-                  </td>
+                  </th>
                   <td data-label={t("hq.col.cost")}>
                     {spend ? activityMoney(spend.cost_usd) : "—"}
                   </td>
-                  <td data-label={t("hq.col.tokens")}>
-                    {spend ? activityNumber(spend.total_tokens) : "—"}
+                  <td data-label={t("hq.col.time")}>
+                    {spend?.active_seconds ? runningTime(spend.active_seconds) : "—"}
                   </td>
-                  <td data-label={t("hq.col.models")}>
-                    {models.length
-                      ? models.map(([model]) => (
-                          <span key={model} className="hq-chip">
-                            {model}
-                          </span>
-                        ))
-                      : "—"}
+                  <td data-label={t("hq.col.tasks")}>
+                    <b>{activityNumber(row.done + row.open + row.cancelled)}</b>
+                    <small>
+                      {row.cancelled
+                        ? t("hq.taskSplitCancelled", {
+                            done: row.done,
+                            open: row.open,
+                            cancelled: row.cancelled,
+                          })
+                        : t("hq.taskSplit", { done: row.done, open: row.open })}
+                    </small>
                   </td>
-                  <td data-label={t("hq.col.lastClosed")}>
-                    {row.lastClosedAt ? boardMoment(Date.parse(row.lastClosedAt)) : "—"}
+                  <td data-label={t("hq.col.progress")}>
+                    <span
+                      className="hq-progress"
+                      role="img"
+                      aria-label={t("hq.progressLabel", { percent })}
+                    >
+                      <span className="hq-progress-track">
+                        <i style={{ width: `${percent}%` }} />
+                      </span>
+                      <span className="hq-progress-value">{percent}%</span>
+                    </span>
+                  </td>
+                  <td data-label={t("hq.col.lastDone")}>
+                    {row.lastDoneAt ? boardMoment(Date.parse(row.lastDoneAt)) : "—"}
                   </td>
                 </tr>
               );

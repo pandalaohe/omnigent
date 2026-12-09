@@ -68,6 +68,7 @@ def test_migrated_store_has_usage_project_days_tables_and_indexes(db_uri: str) -
         "cost_usd",
         "sessions",
         "project_sessions",
+        "active_seconds",
         "updated_at",
     }
     assert inspector.get_pk_constraint("usage_project_days")["constrained_columns"] == [

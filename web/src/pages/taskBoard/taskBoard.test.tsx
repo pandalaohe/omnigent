@@ -279,6 +279,71 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it("sums project counters, cost and running time in the History summary", async () => {
+  enableBoard("history");
+  mocks.tasks.mockImplementation(async (path: string) => {
+    const url = new URL(path, "https://example.test");
+    if (url.pathname.endsWith("/summary"))
+      return Response.json({
+        projects: [
+          {
+            project: "src:tracker",
+            open: 1,
+            done: 4,
+            cancelled: 2,
+            firstAt: new Date(Date.now() - 10 * 86_400_000).toISOString(),
+            lastDoneAt: new Date().toISOString(),
+          },
+          {
+            project: "src:quiet",
+            open: 1,
+            done: 1,
+            cancelled: 0,
+            firstAt: null,
+            lastDoneAt: null,
+          },
+        ],
+      });
+    if (url.pathname.endsWith("/project-usage"))
+      return Response.json({
+        projects: [
+          {
+            project_id: "src:tracker",
+            cost_usd: 12.5,
+            input_tokens: 10,
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+            output_tokens: 5,
+            total_tokens: 15,
+            active_seconds: 7200,
+            active_since: "2026-12-09",
+            first_day: "2026-12-01",
+            last_day: "2026-12-09",
+            models: {},
+          },
+        ],
+        truncated: false,
+      });
+    return Response.json({ entries: [], sources: [] });
+  });
+  renderBoard();
+  fireEvent.click(await screen.findByRole("radio", { name: "Summary" }));
+  const table = await screen.findByRole("table");
+  await within(table).findByText("4 done · 1 open · 2 cancelled or failed");
+  const tracker = within(table).getByRole("button", { name: "tracker" }).closest("tr")!;
+  expect(within(tracker).getByText("2 h")).toBeTruthy();
+  expect(within(tracker).getByText("Worked 10 days")).toBeTruthy();
+  expect(within(tracker).getByRole("img", { name: "80% done" })).toBeTruthy();
+  const quiet = within(table).getByRole("button", { name: "quiet" }).closest("tr")!;
+  expect(within(quiet).getAllByText("—").length).toBeGreaterThanOrEqual(3);
+  // KPI strip: 2 projects, 9 tasks, 5 done of 7 done-or-open, cost and time since the first day.
+  const kpis = screen.getByText("With task records").closest(".hq-kpis") as HTMLElement;
+  expect(within(kpis).getByText("9")).toBeTruthy();
+  expect(within(kpis).getByText("71%")).toBeTruthy();
+  expect(within(kpis).getByText("2 h")).toBeTruthy();
+  expect(within(kpis).getByText(/Session running time · counted since/)).toBeTruthy();
+});
+
 it("opens the former Log view as History on the Query tab without querying tasks or summary", async () => {
   enableBoard("log");
   mocks.tasks.mockImplementation(async (path: string) => {
@@ -288,11 +353,11 @@ it("opens the former Log view as History on the Query tab without querying tasks
         projects: [
           {
             project: "src:closed-only",
-            opened: 3,
-            closed: 3,
             open: 0,
+            done: 3,
+            cancelled: 0,
             firstAt: "2026-10-01T00:00:00Z",
-            lastClosedAt: "2026-11-01T00:00:00Z",
+            lastDoneAt: "2026-11-01T00:00:00Z",
           },
         ],
       });
@@ -335,10 +400,19 @@ it("opens the former Log view as History on the Query tab without querying tasks
   // Focusing the Series dropdown lazily loads options including archived series.
   fireEvent.focus(screen.getByRole("combobox", { name: "Series" }));
   expect(await screen.findByRole("option", { name: "old-series" })).toBeTruthy();
-  // Switching to Sub-tab 2 (Summary) renders the chart without dead brush sliders.
+  // Switching to Sub-tab 2 (Summary) shows the KPI strip and one row per project from the
+  // counters; without per-project usage, cost and running time read "—".
   fireEvent.click(subTabs[1]);
-  expect(await screen.findByRole("group", { name: "Closed tasks by date" })).toBeTruthy();
+  expect(
+    await screen.findByText(
+      "This server does not record usage per project, so cost and running time are not shown.",
+    ),
+  ).toBeTruthy();
+  const table = await screen.findByRole("table");
+  expect(within(table).getByText("3 done · 0 open")).toBeTruthy();
+  expect(within(table).getByRole("img", { name: "100% done" })).toBeTruthy();
   expect(screen.queryAllByRole("slider")).toHaveLength(0);
+  expect(paths().filter((p) => p === "/v1/me/tasks/counts")).toHaveLength(0);
 });
 
 it("queries history through the real page and opens an archived task", async () => {
@@ -408,11 +482,11 @@ it("queries history through the real page and opens an archived task", async () 
         projects: [
           {
             project: "src:tracker",
-            opened: 5,
-            closed: 4,
             open: 1,
+            done: 4,
+            cancelled: 0,
             firstAt: "2026-10-01T00:00:00Z",
-            lastClosedAt: new Date().toISOString(),
+            lastDoneAt: new Date().toISOString(),
           },
         ],
       });
@@ -436,19 +510,22 @@ it("queries history through the real page and opens an archived task", async () 
   // History opens on Query first; switching to Summary shows the project summary block.
   fireEvent.click(await screen.findByRole("radio", { name: "Summary" }));
   // Failed usage shows an alert with Retry, and truncated usage shows the partial notice.
-  const usageAlert = await screen.findByText("Could not load per-project cost and token usage.");
+  const usageAlert = await screen.findByText("Could not load per-project cost and running time.");
   fireEvent.click(within(usageAlert).getByRole("button", { name: "Try again" }));
   expect(
     await screen.findByText(
-      "Per-project cost, tokens and models are partial because usage reached the server row limit.",
+      "Per-project cost and running time are partial because usage reached the server row limit.",
     ),
   ).toBeTruthy();
-  // Summary chart renders without brush sliders or crosshair class.
-  const river = await screen.findByRole("group", { name: "Closed tasks by date" });
-  expect(river.className).not.toContain("h-river--brush");
-  expect(screen.queryAllByRole("slider")).toHaveLength(0);
+  // Summary reads counters and usage only: no per-day counts request.
+  expect(
+    mocks.tasks.mock.calls.filter(
+      ([path]) => new URL(path, "https://example.test").pathname === "/v1/me/tasks/counts",
+    ),
+  ).toHaveLength(0);
+  expect(screen.getByRole("img", { name: "80% done" })).toBeTruthy();
   // Clicking a non-button cell on a Summary project row jumps to Query for that project.
-  const summaryCell = await screen.findByText(/4 ended · 1 open · 80%/);
+  const summaryCell = within(await screen.findByRole("table")).getByText("4 done · 1 open");
   fireEvent.click(summaryCell);
   expect(await screen.findByRole("button", { name: "Archive recovery" })).toBeTruthy();
   expect(

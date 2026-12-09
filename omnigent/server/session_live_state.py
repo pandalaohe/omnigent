@@ -101,6 +101,7 @@ _executor: ThreadPoolExecutor | None = None
 # Reply classification may read preferences and transcript rows. Keep that work
 # off the worker that updates status, parked reasons and scheduled-run completion.
 _reply_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="session-reply-state")
+_bookkeeping_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="session-bookkeeping")
 # Last status seen per session, for dedupe — the value whose write was
 # enqueued, or (for an unencodable status) the value whose warning was
 # already logged, so repeats of either are suppressed. Unbounded like the
@@ -472,6 +473,26 @@ def submit_reply_work(fn: Callable[[], None]) -> Future[None]:
             _logger.warning("session reply-state update failed", exc_info=True)
 
     return _reply_executor.submit(context.run, run)
+
+
+def submit_bookkeeping(description: str, fn: Callable[..., object], *args: object) -> Future[Any]:
+    """Run best-effort bookkeeping off the live-state writer so it never delays a status write.
+
+    :param description: Log label on failure, e.g. ``"project_active_time"``.
+    :param fn: The callable to run inside a copy of the caller's ``contextvars``.
+    :param args: Arguments for *fn*.
+    :returns: Future of *fn*'s result, or of ``None`` after a logged failure.
+    """
+    context = contextvars.copy_context()
+
+    def run() -> Any:
+        try:
+            return fn(*args)
+        except Exception:
+            _logger.warning("session bookkeeping failed (%s)", description, exc_info=True)
+            return None
+
+    return _bookkeeping_executor.submit(context.run, run)
 
 
 def _reply_message(
