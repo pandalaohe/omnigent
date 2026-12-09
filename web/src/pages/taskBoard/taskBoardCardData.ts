@@ -332,10 +332,13 @@ interface MdastNode {
 function mdastText(node: MdastNode): string {
   if (typeof node.value === "string") return node.value;
   if (!Array.isArray(node.children)) return "";
-  return node.children
-    .filter((child) => child.type !== "list")
-    .map(mdastText)
-    .join("");
+  return node.children.map(mdastText).join("");
+}
+
+function listItemLabel(node: MdastNode): string {
+  const first = node.children?.[0];
+  if (!first || first.type !== "paragraph") return "";
+  return mdastText(first).trim();
 }
 
 function descriptionCheckboxes(markdown: string): { text: string; state: "open" | "done" }[] {
@@ -343,7 +346,7 @@ function descriptionCheckboxes(markdown: string): { text: string; state: "open" 
   const items: { text: string; state: "open" | "done" }[] = [];
   const walk = (node: MdastNode) => {
     if (node.type === "listItem" && typeof node.checked === "boolean") {
-      const text = mdastText(node).trim();
+      const text = listItemLabel(node);
       if (text) items.push({ text, state: node.checked ? "done" : "open" });
     }
     if (Array.isArray(node.children)) {
@@ -366,14 +369,14 @@ function latestCloseChecklist(task: BoardTask): unknown[] | undefined {
   return undefined;
 }
 
-function parseChecklistEntries(raw: unknown): CardChecklistItem[] {
+function parseChecklistEntries(raw: unknown, allowDoneFallback = false): CardChecklistItem[] {
   if (!Array.isArray(raw)) return [];
   return raw.flatMap((item): CardChecklistItem[] => {
     if (!item || typeof item !== "object" || typeof item.text !== "string") return [];
     const candidateState =
       typeof item.state === "string" && ["open", "done", "dropped"].includes(item.state)
         ? (item.state as ChecklistState)
-        : typeof item.done === "boolean"
+        : allowDoneFallback && typeof item.done === "boolean"
           ? item.done
             ? "done"
             : "open"
@@ -404,9 +407,9 @@ export function cardChecklist(task: BoardTask): CardChecklist {
   const items =
     task["omnigent.ai:source"] === "native"
       ? atClose
-        ? parseChecklistEntries(latestCloseChecklist(task))
+        ? parseChecklistEntries(latestCloseChecklist(task), true)
         : []
-      : parseChecklistEntries(task["omnigent.ai:checklist"]);
+      : parseChecklistEntries(task["omnigent.ai:checklist"], false);
   return {
     atClose,
     items,

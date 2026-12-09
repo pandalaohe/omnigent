@@ -281,6 +281,20 @@ describe("card badge, steps, checklist and sessions", () => {
       done: 0,
       total: 0,
     });
+    // Previously stored reported items with an invalid state never fall back to `done: true`.
+    const badReported = task("bad-rep", {
+      progress: "completed",
+      "omnigent.ai:checklist": [
+        { state: "bogus", done: true, text: "Invalid state" },
+        { state: "done", text: "Valid item" },
+      ] as unknown as BoardTask["omnigent.ai:checklist"],
+    });
+    expect(cardChecklist(badReported)).toEqual({
+      atClose: true,
+      items: [{ state: "done", text: "Valid item" }],
+      done: 1,
+      total: 1,
+    });
   });
 
   it("reads the latest close-time checklist snapshot from history on closed native tasks", () => {
@@ -380,6 +394,9 @@ describe("card badge, steps, checklist and sessions", () => {
       description: [
         "## Acceptance",
         "- [ ] Run DB lanes",
+        "  ```sh",
+        "  npm run build",
+        "  ```",
         "1. [ ] Check ordered task list",
         "````md",
         "```md",

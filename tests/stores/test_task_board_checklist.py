@@ -11,7 +11,12 @@ import pytest
 from fastapi import FastAPI
 from sqlalchemy import event
 
-from omnigent.db.db_models import SqlTaskBoardAttention, current_workspace_id
+from omnigent.db.db_models import (
+    SqlTaskBoardAttention,
+    SqlTaskBoardHistory,
+    SqlTaskBoardItem,
+    current_workspace_id,
+)
 from omnigent.db.utils import get_or_create_engine, run_write_transaction
 from omnigent.server.auth import UnifiedAuthProvider
 from omnigent.server.routes.task_board import create_task_board_router
@@ -126,7 +131,7 @@ def test_native_close_empty_checklist_and_reopen_reclose_snapshots(
 
 
 def test_same_disposition_close_retry_preserves_original_snapshot(
-    store: TaskBoardStore, attention: AttentionStore
+    db_uri: str, store: TaskBoardStore, attention: AttentionStore
 ) -> None:
     created = store.native_create(OWNER, ACTOR, {"title": "Idempotent close retry"})
     uid = created["uid"]
@@ -138,21 +143,80 @@ def test_same_disposition_close_retry_preserves_original_snapshot(
     assert len([e for e in first["omnigent.ai:history"] if e["kind"] == "closed"]) == 1
     assert first["omnigent.ai:history"][-1]["checklist"][0]["done"] is False
 
-    # Mutate live checklist, then retry closing with the same disposition: snapshot stays intact.
+    # Mutate live checklist, then retry closing with the same disposition (even carrying the
+    # pre-close sequence from a concurrent caller): snapshot stays intact without conflict.
     attention.checklist_tick(OWNER, ACTOR, ref, line_id, "Done later")
-    retried = store.native_close(OWNER, ACTOR, uid, "done", "Retry", close_gate="remind")
+    retried = store.native_close(
+        OWNER,
+        ACTOR,
+        uid,
+        "done",
+        "Retry",
+        close_gate="remind",
+        expected_sequence=created["sequence"],
+    )
     closed_entries = [e for e in retried["omnigent.ai:history"] if e["kind"] == "closed"]
     assert len(closed_entries) == 1
     assert closed_entries[0]["checklist"][0]["done"] is False
     assert retried["sequence"] == first["sequence"]
 
-    # Changing terminal disposition (done -> cancelled) still records the new close.
-    changed = store.native_close(OWNER, ACTOR, uid, "cancelled", "Actually cancelled")
+    # A different-disposition close still enforces expected_sequence.
+    with pytest.raises(ReportError) as stale_exc:
+        store.native_close(
+            OWNER,
+            ACTOR,
+            uid,
+            "cancelled",
+            "Stale change",
+            expected_sequence=created["sequence"],
+        )
+    assert stale_exc.value.code == "sequence_conflict"
+
+    # Changing terminal disposition (done -> cancelled) with current sequence still records it.
+    changed = store.native_close(
+        OWNER,
+        ACTOR,
+        uid,
+        "cancelled",
+        "Actually cancelled",
+        expected_sequence=first["sequence"],
+    )
     changed_entries = [e for e in changed["omnigent.ai:history"] if e["kind"] == "closed"]
     assert len(changed_entries) == 2
     assert changed["progress"] == "cancelled"
     assert changed["omnigent.ai:resolution"] == "cancelled"
     assert changed_entries[1]["checklist"][0]["done"] is True
+
+    # Changing resolution within the same cancelled progress (cancelled -> duplicate) also records.
+    duplicate = store.native_close(
+        OWNER,
+        ACTOR,
+        uid,
+        "duplicate",
+        "Actually duplicate",
+        expected_sequence=changed["sequence"],
+    )
+    assert duplicate["omnigent.ai:resolution"] == "duplicate"
+    assert len([e for e in duplicate["omnigent.ai:history"] if e["kind"] == "closed"]) == 3
+
+    # A close that fills the last history slot stays idempotent on same-disposition retry,
+    # while a new disposition transition still fails with history_limit.
+    tight_store = TaskBoardStore(db_uri, limits=TaskBoardLimits(max_history_per_task=2))
+    capped = tight_store.native_create(OWNER, ACTOR, {"title": "History cap"})
+    cap_uid = capped["uid"]
+    cap_closed = tight_store.native_close(OWNER, ACTOR, cap_uid, "done", "Fill slot 2")
+    cap_retry = tight_store.native_close(
+        OWNER,
+        ACTOR,
+        cap_uid,
+        "done",
+        "Retry at cap",
+        expected_sequence=capped["sequence"],
+    )
+    assert cap_retry["sequence"] == cap_closed["sequence"]
+    with pytest.raises(ReportError) as cap_exc:
+        tight_store.native_close(OWNER, ACTOR, cap_uid, "cancelled", "Exceeds cap")
+    assert cap_exc.value.code == "history_limit"
 
 
 async def test_checklist_add_done_is_atomic_in_store_and_route(
@@ -350,13 +414,57 @@ def test_close_and_card_read_cost_stays_flat_over_unrelated_rows(
         ws = current_workspace_id()
         now_ts = NOW.timestamp()
 
-        def seed_attention(session: Any) -> None:
+        def seed_native_noise(session: Any) -> None:
+            session.bulk_save_objects(
+                [
+                    SqlTaskBoardItem(
+                        workspace_id=ws,
+                        owner_id=OWNER,
+                        source_id="native",
+                        uid=f"native-noise-{i:04d}",
+                        body={
+                            "@type": "Task",
+                            "uid": f"native-noise-{i:04d}",
+                            "title": f"Native noise {i}",
+                            "progress": "completed" if i % 2 else "needs-action",
+                            "sequence": 1,
+                            "updated": utc_text((NOW - timedelta(minutes=i)).timestamp()),
+                        },
+                        progress="completed" if i % 2 else "needs-action",
+                        group_id="",
+                        project_key="",
+                        source_updated=(NOW - timedelta(minutes=i)).timestamp(),
+                        sequence=1,
+                        changed_at=(NOW - timedelta(minutes=i)).timestamp(),
+                    )
+                    for i in range(2000)
+                ]
+            )
+            session.bulk_save_objects(
+                [
+                    SqlTaskBoardHistory(
+                        workspace_id=ws,
+                        owner_id=OWNER,
+                        source_id="native",
+                        uid=f"native-noise-{i:04d}",
+                        entry_id=f"nh-{i:04d}",
+                        time=(NOW - timedelta(minutes=i)).timestamp(),
+                        kind="closed" if i % 2 else "created",
+                        entry={
+                            "id": f"nh-{i:04d}",
+                            "time": utc_text((NOW - timedelta(minutes=i)).timestamp()),
+                            "kind": "closed" if i % 2 else "created",
+                        },
+                    )
+                    for i in range(2000)
+                ]
+            )
             session.bulk_save_objects(
                 [
                     SqlTaskBoardAttention(
                         workspace_id=ws,
                         owner_id=OWNER,
-                        ref=f"noise/noise-{i:04d}",
+                        ref=f"native/native-noise-{i:04d}",
                         star=0,
                         watch=False,
                         snooze_on_activity=False,
@@ -367,7 +475,7 @@ def test_close_and_card_read_cost_stays_flat_over_unrelated_rows(
                 ]
             )
 
-        run_write_transaction(store._writes, "seed_noise_attention", seed_attention)
+        run_write_transaction(store._writes, "seed_native_noise", seed_native_noise)
 
         large = measure_close_and_read(uid_large)
         assert small == large
@@ -410,11 +518,14 @@ def test_close_and_card_read_cost_stays_flat_over_unrelated_rows(
                 conn.exec_driver_sql("SET LOCAL random_page_cost = 1.1")
                 for sql, params in [*close_selects, *read_selects]:
                     plan = conn.exec_driver_sql(
-                        f"EXPLAIN (FORMAT JSON) {sql}", params
+                        f"EXPLAIN (ANALYZE, FORMAT JSON) {sql}", params
                     ).scalar_one()
                     nodes: list[dict[str, Any]] = []
                     _collect_plan_nodes(plan[0]["Plan"], nodes)
                     types = [node["Node Type"] for node in nodes]
                     assert "Seq Scan" not in types, (sql, types)
+                    for node in nodes:
+                        if "Scan" in node["Node Type"]:
+                            assert node.get("Actual Rows", 0) <= 5, (sql, node)
     finally:
         event.remove(engine, "before_cursor_execute", record)
