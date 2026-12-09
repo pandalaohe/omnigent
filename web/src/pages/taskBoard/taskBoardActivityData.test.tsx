@@ -182,7 +182,7 @@ it("keeps aliases local and requires a named counted confirmation before deletio
         focus: [],
         aliases: {},
         hiddenSources: [],
-        pinnedQuota: [],
+        quotaOrder: [],
       }}
       update={update}
     />,
@@ -218,7 +218,7 @@ it("reports browser storage failures and interpolates issue paths", () => {
         focus: [],
         aliases: {},
         hiddenSources: [],
-        pinnedQuota: [],
+        quotaOrder: [],
       }}
       update={() => false}
     />,
@@ -241,7 +241,7 @@ it("offers an available standards reference before a source is connected", () =>
         focus: [],
         aliases: {},
         hiddenSources: [],
-        pinnedQuota: [],
+        quotaOrder: [],
       }}
       update={vi.fn()}
     />,
@@ -260,7 +260,7 @@ it("uses the effective credential requirement for task sources on one machine", 
     focus: [],
     aliases: {},
     hiddenSources: [],
-    pinnedQuota: [],
+    quotaOrder: [],
   };
   serverInfoState.single_user = true;
   serverInfoState.push_credentials_required = false;

@@ -999,23 +999,90 @@
   color: var(--foreground);
 }
 
-.tb-ov-quota-list {
+.tb-ov-rail-section {
   display: flex;
   flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+/* Squeeze toggle: the opened section takes the column, the other one is not rendered. */
+.tb-ov-rail-toggle {
+  display: flex;
+  align-items: center;
   gap: 6px;
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--card);
+  color: var(--foreground);
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.tb-ov-rail-toggle b {
+  flex: none;
+  align-self: flex-start;
+  font-weight: 600;
+}
+
+.tb-ov-rail-toggle span {
+  flex: 1;
+  min-width: 0;
+  color: var(--muted-foreground);
+}
+
+.tb-ov-rail-toggle svg {
+  margin-left: auto;
+  transition: transform 0.15s;
+}
+
+.tb-ov-rail-toggle[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+
+.tb-ov-usage .tb-ov-rail-toggle {
   margin-top: 8px;
 }
 
-.tb-ov-quota-row {
+.tb-ov-usage-hint {
+  margin: 2px 0 4px;
+  font-size: 11.5px;
+  color: var(--muted-foreground);
+}
+
+.tb-ov-usage-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.tb-ov-usage-item {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 72px 36px;
-  gap: 6px;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
-  border: 0;
-  background: none;
-  padding: 2px 0;
-  text-align: left;
-  font-size: 12px;
+  gap: 2px 8px;
+  font-size: 12.5px;
+}
+
+.tb-ov-usage-item .tb-meter {
+  grid-column: 1 / -1;
+  height: 6px;
+  margin-top: 0;
+}
+
+.tb-ov-usage-item.warm > b {
+  color: var(--warning);
+}
+
+.tb-ov-usage-item.hot > b {
+  color: var(--destructive, #b91c1c);
 }
 
 .tb-ov-quota-name {
@@ -1023,11 +1090,71 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-weight: 600;
 }
 
-.tb-ov-quota-row .tb-meter {
-  margin-top: 0;
-  height: 5px;
+.tb-ov-quota-name small {
+  margin-left: 4px;
+  font-weight: 400;
+  color: var(--muted-foreground);
+}
+
+.tb-ov-usage-sub {
+  grid-column: 1 / -1;
+  font-size: 11px;
+  color: var(--muted-foreground);
+}
+
+.tb-ov-usage-off {
+  margin: 8px 0 0;
+  font-size: 11.5px;
+  color: var(--muted-foreground);
+}
+
+.tb-quota-move {
+  display: inline-flex;
+  gap: 4px;
+}
+
+.tb-quota-move button {
+  display: inline-grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--card);
+  color: var(--foreground);
+  cursor: pointer;
+}
+
+.tb-quota-move button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.tb-quota-order {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.tb-quota-order li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.tb-quota-order li > span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Responsive breakpoints */
@@ -1038,9 +1165,6 @@
   .tb-ov-rail {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-  }
-  .tb-ov-rail-head {
-    grid-column: 1 / -1;
   }
   .tb-ov-kpis {
     grid-template-columns: repeat(3, minmax(0, 1fr));
