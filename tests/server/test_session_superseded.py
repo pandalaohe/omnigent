@@ -91,7 +91,9 @@ async def test_superseded_message_reaches_final_successor_with_attachments(
     store.set_labels(middle, {SUCCEEDED_BY_LABEL_KEY: new})
     store.set_runner_id(old, None)
     dispatch = AsyncMock(
-        return_value=SimpleNamespace(forwarded=True, item_id="accepted", pending_id=None)
+        return_value=SimpleNamespace(
+            forwarded=True, item_id="accepted", pending_id=None, rejected=None
+        )
     )
     monkeypatch.setattr(sessions_facade, "_dispatch_session_event_to_runner", dispatch)
     monkeypatch.setattr(sessions_facade, "_ensure_runner_relay_ready", AsyncMock())
@@ -170,7 +172,9 @@ async def test_undo_accepts_input_on_the_restored_session(
     store.reassign_live_children(old, new, "forward")
     store.reassign_live_children(new, old, "reverse", reverse_of=True)
     dispatch = AsyncMock(
-        return_value=SimpleNamespace(forwarded=True, item_id="accepted", pending_id=None)
+        return_value=SimpleNamespace(
+            forwarded=True, item_id="accepted", pending_id=None, rejected=None
+        )
     )
     monkeypatch.setattr(sessions_facade, "_dispatch_session_event_to_runner", dispatch)
     monkeypatch.setattr(sessions_facade, "_ensure_runner_relay_ready", AsyncMock())

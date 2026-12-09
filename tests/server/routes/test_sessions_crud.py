@@ -169,7 +169,12 @@ async def test_failed_child_create_is_released_from_its_runner(
     assert store.get_conversation(child_id) is None
     release = ("DELETE", f"/v1/sessions/{child_id}")
     if seeded:
-        assert runner.requests == [("POST", f"/v1/sessions/{child_id}/events"), release]
+        # The fork initializes the child on its runner before dispatching its kickoff.
+        assert runner.requests == [
+            ("POST", "/v1/sessions"),
+            ("POST", f"/v1/sessions/{child_id}/events"),
+            release,
+        ]
     else:
         assert runner.requests == [release]
     # Released through the runner it inherited, on the control path.

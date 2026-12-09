@@ -727,7 +727,7 @@ async def test_claude_transfer_recovers_forward_after_successor_uses_pane_and_so
     async def dispatch(session_id: str, conv: Any, body: Any, *args: Any, **kwargs: Any) -> Any:
         assert session_id == owner == new
         pane_inputs.append((pane["metadata"]["instance_id"], body.data["content"][0]["text"]))
-        return SimpleNamespace(forwarded=True, item_id="accepted", pending_id=None)
+        return SimpleNamespace(forwarded=True, item_id="accepted", pending_id=None, rejected=None)
 
     monkeypatch.setattr(runner, "get", get_terminal, raising=False)
     monkeypatch.setattr(runner, "post", post)
@@ -806,7 +806,9 @@ async def test_runner_exit_clears_transfer_record_without_fencing_old_claude_inp
     monkeypatch.setattr(original, "post", transfer)
     monkeypatch.setattr(replacement, "post", replacement_post)
     dispatch = AsyncMock(
-        return_value=SimpleNamespace(forwarded=True, item_id="accepted", pending_id=None)
+        return_value=SimpleNamespace(
+            forwarded=True, item_id="accepted", pending_id=None, rejected=None
+        )
     )
     monkeypatch.setattr(sessions_facade, "_dispatch_session_event_to_runner", dispatch)
     monkeypatch.setattr(sessions_facade, "_ensure_runner_relay_ready", AsyncMock())
@@ -1110,7 +1112,9 @@ async def test_ordinary_succession_forwards_sends_before_the_opening(
     runner_init = AsyncMock(side_effect=initialize_runner)
     monkeypatch.setattr(runner, "post", runner_init)
     dispatch = AsyncMock(
-        return_value=SimpleNamespace(forwarded=True, item_id="accepted", pending_id=None)
+        return_value=SimpleNamespace(
+            forwarded=True, item_id="accepted", pending_id=None, rejected=None
+        )
     )
     monkeypatch.setattr(sessions_facade, "_dispatch_session_event_to_runner", dispatch)
     monkeypatch.setattr(sessions_facade, "_ensure_runner_relay_ready", AsyncMock())
@@ -1159,7 +1163,9 @@ async def test_unconfirmed_claude_transfer_leaves_child_wake_on_the_source(
         return httpx.Response(409, json={"error": {"message": "Target owns a pane"}})
 
     dispatch = AsyncMock(
-        return_value=SimpleNamespace(forwarded=True, item_id="accepted", pending_id=None)
+        return_value=SimpleNamespace(
+            forwarded=True, item_id="accepted", pending_id=None, rejected=None
+        )
     )
     monkeypatch.setattr(sessions_facade, "_dispatch_session_event_to_runner", dispatch)
     monkeypatch.setattr(sessions_facade, "_ensure_runner_relay_ready", AsyncMock())

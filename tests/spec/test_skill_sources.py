@@ -1807,7 +1807,7 @@ def _agent_spec(harness: str) -> AgentSpec:
     return AgentSpec(
         spec_version=1,
         executor=ExecutorSpec(type="omnigent", config={"harness": harness}),
-        tool_groups=ToolGroupsConfig(memory=False),
+        tool_groups=ToolGroupsConfig(memory=False, spaces=False),
     )
 
 
@@ -1901,7 +1901,7 @@ def test_session_registry_survives_a_deleted_cwd(
         spec_version=1,
         executor=ExecutorSpec(type="omnigent", config={"harness": harness}),
         skills=[bundled],
-        tool_groups=ToolGroupsConfig(memory=False),
+        tool_groups=ToolGroupsConfig(memory=False, spaces=False),
     )
     gone = tmp_path / "gone"
     gone.mkdir()

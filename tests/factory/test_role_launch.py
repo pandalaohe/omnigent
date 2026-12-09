@@ -15,6 +15,7 @@ from omnigent.factory.role_launch import (
 from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.stores.conversation_store import (
+    CODEX_NATIVE_PERMISSION_OBSERVATION_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
 )
@@ -213,7 +214,12 @@ async def test_codex_reports_persist_explicit_role_permissions(
         store.set_labels.assert_not_called()
         publish.assert_not_called()
     else:
+        # The fork's explicit mode report also clears any stale producer observation.
         store.set_labels.assert_called_once_with(
-            session.id, {_CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY: mode}
+            session.id,
+            {
+                _CODEX_NATIVE_APPROVAL_MODE_LABEL_KEY: mode,
+                CODEX_NATIVE_PERMISSION_OBSERVATION_LABEL_KEY: "",
+            },
         )
         publish.assert_called_once_with(session.id, mode)

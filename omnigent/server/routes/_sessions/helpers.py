@@ -4579,7 +4579,7 @@ async def _persist_external_codex_approval_mode_change(
     conv: Conversation,
     body: SessionEventInput,
     conversation_store: ConversationStore,
-    runner_router: RunnerRouter | None,
+    runner_router: RunnerRouter | None = None,
 ) -> None:
     """Keep producer readback separate from legacy explicit control fields."""
     if "permission_observation" in body.data:

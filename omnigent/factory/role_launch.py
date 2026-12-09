@@ -101,7 +101,9 @@ def role_codex_report_args(labels: Mapping[str, Any], args: list[str]) -> list[s
             canonical = PERMISSION_LAUNCH_ARGS["codex-native"][mode]
             if args in (canonical[4:], [*profile, *canonical[4:]]):
                 return role_permission_args("codex-native", mode)
-        if args in ([], profile):
+        # The fork's forwarder reports those selectors explicitly instead of omitting them.
+        explicit = PERMISSION_LAUNCH_ARGS["codex-native"]["ask-for-approval"][:4]
+        if args in ([], profile, explicit):
             return role_permission_args("codex-native", "ask-for-approval")
         read_only = PERMISSION_LAUNCH_ARGS["codex-native"]["read-only"]
         read_only_profile = [

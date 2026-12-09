@@ -6800,8 +6800,10 @@ def test_a_loop_timer_fires_its_prompt_as_a_tagged_message() -> None:
     agent = _task(
         kind="timer", name="Timer: check CI", prompt=wake, rrule="FREQ=SECONDLY;INTERVAL=300"
     )
+    # The fork also tags an agent's hidden wake as a trusted runtime notice.
     assert fire_mod._task_event(agent).data == {
         "role": "user",
         "is_meta": True,
+        "_runtime_notice": True,
         "content": [{"type": "input_text", "text": wake}],
     }

@@ -78,6 +78,8 @@ async def cross_host_route(
     flags = FeatureFlags(frozenset({Feature.SESSION_PEER_MESSAGING}) if peer_on else frozenset())
 
     app = FastAPI()
+    # Runner-token posts read the deployment flags for agent session scope.
+    app.state.feature_flags = flags
 
     @app.exception_handler(OmnigentError)
     async def handle_error(request: Request, exc: OmnigentError) -> JSONResponse:

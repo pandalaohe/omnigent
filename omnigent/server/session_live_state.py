@@ -326,7 +326,8 @@ def persist_live_status(
     stamp_settle = status == "idle" and check_real_turn_settle
     transition_at = int(time.time()) if status == "failed" or stamp_settle else None
 
-    def _write() -> None:
+    # Takes the ids as arguments so a failed write logs its session and status.
+    def _write(session_id: str, status: str) -> None:
         if status == "failed":
             try:
                 previous = store.get_conversation(session_id)
@@ -344,7 +345,7 @@ def persist_live_status(
                 )
         store.set_session_live_status(session_id, status)
 
-    submit("live_status", _write, on_failure=_evict)
+    submit("live_status", _write, session_id, status, on_failure=_evict)
 
 
 def persist_running_since(

@@ -25,6 +25,7 @@ from omnigent.runner.app_support import _resolve_forwarded_message_content
 from omnigent.runtime import pending_inputs
 from omnigent.runtime.harnesses._executor_adapter import _normalize_message_content
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, UnifiedAuthProvider
+from omnigent.server.feature_flags import FeatureFlags
 from omnigent.server.routes._sessions.helpers import _publish_session_superseded
 from omnigent.server.routes._sessions.orchestration import (
     _persist_external_conversation_item,
@@ -1472,6 +1473,8 @@ async def test_post_event_tags_only_trusted_internal_runtime_notices(
     app.state.conversation_store = store
     app.state.permission_store = None
     app.state.standing_approval_service = SimpleNamespace(first_message=lambda _conv, b: b)
+    # Runner-token posts read the deployment flags for agent session scope.
+    app.state.feature_flags = FeatureFlags()
     router = create_sessions_router(
         store,
         cast(Any, object()),
@@ -1805,7 +1808,10 @@ def test_scheduled_timer_wake_and_native_event_carry_runtime_notice_flag(db_uri:
     conv = store.create_conversation(title="Native", harness_override="claude-native")
 
     timer_event = _task_event(
-        cast(Any, SimpleNamespace(kind="timer", prompt="[System: timer t1 fired]"))
+        cast(
+            Any,
+            SimpleNamespace(kind="timer", name="Timer: t1", prompt="[System: timer t1 fired]"),
+        )
     )
     assert timer_event.data.get("_runtime_notice") is True
     runner_timer = _build_native_terminal_message_event(conv, timer_event)
