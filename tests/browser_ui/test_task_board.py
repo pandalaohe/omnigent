@@ -2011,6 +2011,18 @@ def test_task_board_tree_accordion_caps_and_470_done(
             if cursor == "cur-p1":
                 return {"entries": done_page_1, "omnigent.ai:cursor": "cur-p2", "updated": now_iso}
             return {"entries": done_page_2, "updated": now_iso}
+        if proj is None:
+            beta_closed = {
+                "uid": "beta-done-1",
+                "title": "Beta unrelated closed item",
+                "progress": "completed",
+                "progressUpdated": (now - timedelta(hours=3)).isoformat().replace("+00:00", "Z"),
+                "omnigent.ai:source": "omn",
+                "omnigent.ai:project": "proj-beta",
+                "omnigent.ai:key": "BET-99",
+                "omnigent.ai:group": {"id": "GW", "name": "Gateway"},
+            }
+            return {"entries": [*done_recent_10[:2], beta_closed], "updated": now_iso}
         return {"entries": open_beta if proj == "proj-beta" else open_omn, "updated": now_iso}
 
     overview_requests: list[str] = []
@@ -2163,8 +2175,13 @@ def test_task_board_tree_accordion_caps_and_470_done(
     earlier_summary.scroll_into_view_if_needed()
     page.screenshot(path=str(output / f"s7-tree-done-{width}.png"), full_page=True)
 
-    # History hand-off navigates to History with project & group prefilled in URL.
+    # History hand-off navigates to History with project & group prefilled AND actively filtered.
     tasks_region.get_by_role("button", name=re.compile("More in History")).click()
-    expect(page.get_by_role("region", name="History", exact=True)).to_be_visible()
+    history_region = page.get_by_role("region", name="History", exact=True)
+    expect(history_region).to_be_visible()
     assert "project=proj-omn" in page.url and "group=OMN" in page.url
+    expect(history_region.get_by_text("Scope: proj-omn / OMN")).to_be_visible()
+    expect(history_region.get_by_text("Beta unrelated closed item")).to_have_count(0)
+    history_region.get_by_role("button", name="Clear scope filter", exact=True).click()
+    expect(history_region.get_by_text("Scope: proj-omn / OMN")).to_have_count(0)
     assert not errors

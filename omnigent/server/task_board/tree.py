@@ -312,7 +312,7 @@ def read_task_board_tree(
                     series_out.append(
                         {
                             "id": gid,
-                            "name": opened_group_names.get(gid) or (gid or None),
+                            "name": opened_group_names.get(gid),
                             "open": open_n,
                             "activeOpen": active_open,
                             "shelved": stats["shelved"],
@@ -325,7 +325,7 @@ def read_task_board_tree(
                     series_out.append(
                         {
                             "id": gid,
-                            "name": gid or None,
+                            "name": None,
                             "open": open_n,
                             "activeOpen": None,
                             "shelved": None,

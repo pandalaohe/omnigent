@@ -83,7 +83,7 @@ export function useScopeOpenTasks(project: string | null, group: string | null, 
       let cursor: string | undefined;
       const seen = new Set<string>();
       for (let page = 0; page < MAX_SCOPE_PAGES; page++) {
-        const params = new URLSearchParams({ state: "open", limit: "1000" });
+        const params = new URLSearchParams({ state: "open", order: "scope", limit: "200" });
         if (project !== null) params.set("project", project);
         if (group !== null) params.set("group", group);
         if (cursor) params.set("cursor", cursor);
@@ -98,7 +98,6 @@ export function useScopeOpenTasks(project: string | null, group: string | null, 
       }
       return { tasks, truncated: Boolean(cursor) };
     },
-    placeholderData: (previous) => previous,
     refetchInterval: cadence,
     refetchOnWindowFocus: false,
     retry: false,

@@ -348,6 +348,242 @@ describe("TaskBoardRoutes S7 project -> series tree", () => {
     expect(onOpenHistory).toHaveBeenCalledWith("proj-alpha", "OMN");
   });
 
+  it("retries the failed done page cursor and preserves page on background tree refresh", async () => {
+    const recent10 = Array.from({ length: 10 }, (_, i) =>
+      makeTask(`r-${i}`, {
+        progress: "completed",
+        progressUpdated: new Date(Date.parse(NOW_ISO) - (i + 1) * 3600_000).toISOString(),
+      }),
+    );
+    const page1 = Array.from({ length: 10 }, (_, i) =>
+      makeTask(`p1-${i}`, {
+        progress: "completed",
+        progressUpdated: new Date(Date.parse(NOW_ISO) - (8 * 24 + i) * 3600_000).toISOString(),
+      }),
+    );
+    const page2 = Array.from({ length: 10 }, (_, i) =>
+      makeTask(`p2-${i}`, {
+        progress: "completed",
+        progressUpdated: new Date(Date.parse(NOW_ISO) - (12 * 24 + i) * 3600_000).toISOString(),
+      }),
+    );
+
+    let failPage2Once = true;
+    const cursorsRequested: (string | null)[] = [];
+    vi.spyOn(Date, "now").mockReturnValue(NOW);
+    mocks.fetch.mockImplementation(async (raw: string) => {
+      const url = new URL(raw, "https://example.com");
+      if (url.pathname === "/v1/me/tasks/tree") {
+        return Response.json({
+          asOf: NOW_ISO,
+          openProject: "proj-retry",
+          openGroup: "OMN-R",
+          projects: [
+            {
+              key: "proj-retry",
+              name: "Retry Project",
+              open: 1,
+              activeOpen: 1,
+              shelved: 0,
+              now: 1,
+              wait: 0,
+              run: 0,
+              nowComputed: true,
+              series: [
+                {
+                  id: "OMN-R",
+                  name: "Retry Core",
+                  open: 1,
+                  activeOpen: 1,
+                  shelved: 0,
+                  now: 1,
+                  wait: 0,
+                  run: 0,
+                },
+              ],
+            },
+          ],
+          seriesDone: { within7d: 28, within30d: 186, hasOlder: true },
+        });
+      }
+      if (url.pathname === "/v1/me/tasks") {
+        if (url.searchParams.get("state") === "closed") {
+          const cursor = url.searchParams.get("cursor");
+          cursorsRequested.push(cursor);
+          if (!cursor) {
+            return Response.json({
+              entries: recent10,
+              "omnigent.ai:cursor": "cur-p1",
+              updated: NOW_ISO,
+            });
+          }
+          if (cursor === "cur-p1") {
+            return Response.json({
+              entries: page1,
+              "omnigent.ai:cursor": "cur-p2",
+              updated: NOW_ISO,
+            });
+          }
+          if (cursor === "cur-p2" && failPage2Once) {
+            failPage2Once = false;
+            return new Response("boom", { status: 500 });
+          }
+          return Response.json({ entries: page2, updated: NOW_ISO });
+        }
+        expect(url.searchParams.get("order")).toBe("scope");
+        expect(url.searchParams.get("limit")).toBe("200");
+        return Response.json({ entries: [makeTask("open-1")], updated: NOW_ISO });
+      }
+      throw new Error(`Unexpected fetch: ${raw}`);
+    });
+
+    renderTree({ initialPath: "/?project=proj-retry&group=OMN-R" });
+    expect(await screen.findByText("Task r-0")).toBeTruthy();
+    fireEvent.click(screen.getByText("Earlier · 176 more within 30 days (10 per page)"));
+    expect(await screen.findByText("Task p1-0")).toBeTruthy();
+
+    // Click Next -> fails once; Retry must retry cur-p2 (Page 2), NOT cur-p1!
+    fireEvent.click(screen.getByRole("button", { name: "Next" }));
+    const retryBtn = await screen.findByRole("button", { name: "Try again" });
+    fireEvent.click(retryBtn);
+    expect(await screen.findByText("Task p2-0")).toBeTruthy();
+    expect(screen.getByText("Page 2 / 18")).toBeTruthy();
+    expect(cursorsRequested).toEqual([null, "cur-p1", "cur-p2", "cur-p2"]);
+  });
+
+  it("expands cross-status children in place and resets timeline fold on project switch", async () => {
+    const parentDoing = makeTask("parent-doing", {
+      "omnigent.ai:project": "proj-cross-a",
+      "omnigent.ai:key": "PAR-1",
+      title: "In-progress Epic",
+      progress: "in-process",
+    });
+    const childFuture = makeTask("child-future", {
+      "omnigent.ai:project": "proj-cross-a",
+      "omnigent.ai:key": "CHD-2",
+      title: "Up-next Child",
+      progress: "needs-action",
+      relatedTo: { "parent-doing": { relation: { parent: true } } },
+      "omnigent.ai:relatedTargets": {
+        "parent-doing": { source: "feed", uid: "parent-doing" },
+      },
+    });
+    const overviewProjects: string[] = [];
+
+    mocks.fetch.mockImplementation(async (raw: string) => {
+      const url = new URL(raw, "https://example.com");
+      if (url.pathname === "/v1/me/tasks/tree") {
+        const openProject = url.searchParams.get("project") ?? "proj-cross-a";
+        return Response.json({
+          asOf: NOW_ISO,
+          openProject,
+          openGroup: null,
+          projects: [
+            {
+              key: "proj-cross-a",
+              name: "Cross Alpha",
+              open: 2,
+              activeOpen: openProject === "proj-cross-a" ? 2 : null,
+              shelved: 0,
+              now: openProject === "proj-cross-a" ? 2 : null,
+              wait: 0,
+              run: 0,
+              nowComputed: openProject === "proj-cross-a",
+              series: [
+                {
+                  id: "OMN",
+                  name: "Omnigent Core",
+                  open: 2,
+                  activeOpen: openProject === "proj-cross-a" ? 2 : null,
+                  shelved: 0,
+                  now: openProject === "proj-cross-a" ? 2 : null,
+                  wait: 0,
+                  run: 0,
+                },
+              ],
+            },
+            {
+              key: "proj-cross-b",
+              name: "Cross Beta",
+              open: 1,
+              activeOpen: openProject === "proj-cross-b" ? 1 : null,
+              shelved: 0,
+              now: openProject === "proj-cross-b" ? 1 : null,
+              wait: 0,
+              run: 0,
+              nowComputed: openProject === "proj-cross-b",
+              series: [],
+            },
+          ],
+          seriesDone: null,
+        });
+      }
+      if (url.pathname === "/v1/me/tasks") {
+        const proj = url.searchParams.get("project");
+        return Response.json({
+          entries:
+            proj === "proj-cross-b"
+              ? [makeTask("beta-1", { "omnigent.ai:project": "proj-cross-b", title: "Beta Work" })]
+              : [parentDoing, childFuture],
+          updated: NOW_ISO,
+        });
+      }
+      if (url.pathname === "/v1/me/tasks/overview") {
+        overviewProjects.push(url.searchParams.get("project") ?? "");
+        return Response.json({
+          asOf: NOW_ISO,
+          project: url.searchParams.get("project"),
+          tiles: {
+            done24: 0,
+            done24Projects: 0,
+            now: 1,
+            otherOpen: 0,
+            shelved: 0,
+            stalled: 0,
+            waitingTasks: 0,
+            runningTasks: 0,
+          },
+          waiting: { decide: [], stalled: [] },
+          now: { total: 0, items: [] },
+          timeline: {
+            pastFrom: NOW_ISO,
+            now: NOW_ISO,
+            futureTo: NOW_ISO,
+            done24Total: 0,
+            started24Total: 0,
+            done6h: [],
+            done2h: [],
+            started6h: [],
+            started3h: [],
+            earlier: { count: 0, items: [] },
+            future12h: { count: 0, items: [] },
+            later: { count: 0, items: [] },
+            unplannedTodo: { count: 0, items: [] },
+            sourcesWithoutPlanned: [],
+          },
+          projects: [],
+        });
+      }
+      throw new Error(`Unexpected fetch: ${raw}`);
+    });
+
+    renderTree();
+    expect(await screen.findByText("In-progress Epic")).toBeTruthy();
+    // In-progress parent exposes expand button for its up-next child loaded in the same scope.
+    const expandBtn = screen.getByRole("button", { name: "Expand child tasks" });
+    fireEvent.click(expandBtn);
+    expect(screen.getAllByText("Up-next Child").length).toBeGreaterThanOrEqual(2);
+
+    // Expand Alpha's timeline fold, then switch to Beta: Beta's fold MUST stay collapsed!
+    fireEvent.click(screen.getByText("Project timeline"));
+    expect(await screen.findByRole("button", { name: "Expand timeline" })).toBeTruthy();
+    expect(overviewProjects).toEqual(["proj-cross-a"]);
+
+    fireEvent.click(screen.getByRole("button", { name: /Cross Beta/ }));
+    expect(await screen.findByText("Beta Work")).toBeTruthy();
+    expect(overviewProjects).toEqual(["proj-cross-a"]);
+  });
+
   it("expands child tasks in place and keeps project timeline lazy until opened", async () => {
     const onExpandTimeline = vi.fn();
     const parent = makeTask("parent-1", {

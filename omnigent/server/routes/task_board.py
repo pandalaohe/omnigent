@@ -197,7 +197,7 @@ def create_task_board_router(
         source: str | None = None,
         group: str | None = None,
         project: str | None = Query(default=None, max_length=72),
-        order: Literal["default", "closed"] = "default",
+        order: Literal["default", "closed", "scope"] = "default",
         state: Literal["open", "closed", "all"] = "all",
         closed_after: str | None = None,
         closed_before: str | None = None,

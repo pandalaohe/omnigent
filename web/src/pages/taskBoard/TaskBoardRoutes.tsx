@@ -139,6 +139,7 @@ function TaskTreeRow({
   onToggleExpand,
   sessionsById,
   onOpenTask,
+  ancestors,
 }: {
   task: BoardTask;
   depth: number;
@@ -149,9 +150,18 @@ function TaskTreeRow({
   onToggleExpand: (id: string) => void;
   sessionsById: ReadonlyMap<string, BoardSession>;
   onOpenTask: (task: BoardTask) => void;
+  ancestors?: ReadonlySet<string>;
 }) {
   const id = taskIdentity(task);
-  const children = childrenByParentId.get(id) ?? EMPTY_TASKS;
+  const rawChildren = childrenByParentId.get(id) ?? EMPTY_TASKS;
+  const children = ancestors
+    ? rawChildren.filter((child) => !ancestors.has(taskIdentity(child)))
+    : rawChildren;
+  const nextAncestors = useMemo(() => {
+    const set = new Set(ancestors);
+    set.add(id);
+    return set;
+  }, [ancestors, id]);
   const isExpanded = expandedIds.has(id);
   const state = routeState(task);
   const cls = treeRowClass(task, now);
@@ -231,6 +241,7 @@ function TaskTreeRow({
             onToggleExpand={onToggleExpand}
             sessionsById={sessionsById}
             onOpenTask={onOpenTask}
+            ancestors={nextAncestors}
           />
         ))}
     </>
@@ -246,6 +257,7 @@ function TaskRowList({
   onToggleExpand,
   sessionsById,
   onOpenTask,
+  scopeChildrenByParentId,
 }: {
   tasks: BoardTask[];
   emptyLabel?: string;
@@ -255,8 +267,11 @@ function TaskRowList({
   onToggleExpand: (id: string) => void;
   sessionsById: ReadonlyMap<string, BoardSession>;
   onOpenTask: (task: BoardTask) => void;
+  scopeChildrenByParentId?: ReadonlyMap<string, BoardTask[]>;
 }) {
-  const { roots, childrenByParentId } = useMemo(() => buildHierarchyRows(tasks), [tasks]);
+  const localHierarchy = useMemo(() => buildHierarchyRows(tasks), [tasks]);
+  const childrenByParentId = scopeChildrenByParentId ?? localHierarchy.childrenByParentId;
+  const roots = localHierarchy.roots;
   if (roots.length === 0) {
     return emptyLabel ? <p className="tb-tree-empty">{emptyLabel}</p> : null;
   }
@@ -366,14 +381,18 @@ function SeriesDonePager({
   const [pageIndex, setPageIndex] = useState(0);
   const [pages, setPages] = useState<Record<number, DonePageState>>({});
   const [loading, setLoading] = useState(false);
-  const [error, setError] = useState(false);
+  const [failedRequest, setFailedRequest] = useState<{ index: number; cursor?: string } | null>(
+    null,
+  );
   const requestSeq = useRef(0);
+  const initialCursorRef = useRef(initialNextCursor);
+  initialCursorRef.current = initialNextCursor;
 
   const loadPage = useCallback(
     async (index: number, cursor?: string) => {
       const seq = ++requestSeq.current;
       setLoading(true);
-      setError(false);
+      setFailedRequest(null);
       try {
         const result = await fetchSeriesDonePage({
           project,
@@ -388,7 +407,7 @@ function SeriesDonePager({
         setPageIndex(index);
       } catch {
         if (requestSeq.current !== seq) return;
-        setError(true);
+        setFailedRequest({ index, cursor });
       } finally {
         if (requestSeq.current === seq) setLoading(false);
       }
@@ -396,22 +415,15 @@ function SeriesDonePager({
     [project, group, monthCutoffIso, weekCutoffIso, earlierUsesInitialCursor],
   );
 
+  // Reset and fetch page 1 only when the browsed series scope or its anchored window changes.
   useEffect(() => {
     setPageIndex(0);
     setPages({});
-    setError(false);
-    const startCursor = earlierUsesInitialCursor ? initialNextCursor : undefined;
+    setFailedRequest(null);
+    const startCursor = earlierUsesInitialCursor ? initialCursorRef.current : undefined;
     if (earlierUsesInitialCursor && !startCursor) return;
     void loadPage(0, startCursor);
-  }, [
-    project,
-    group,
-    monthCutoffIso,
-    weekCutoffIso,
-    earlierUsesInitialCursor,
-    initialNextCursor,
-    loadPage,
-  ]);
+  }, [project, group, monthCutoffIso, weekCutoffIso, earlierUsesInitialCursor, loadPage]);
 
   const current = pages[pageIndex];
   const effectivePages = Math.max(1, totalPages);
@@ -438,22 +450,14 @@ function SeriesDonePager({
     }
   };
 
-  if (error) {
+  if (failedRequest) {
     return (
       <div role="alert" className="tb-tree-inline-error">
         <span>{t("tree.scopeLoadFailed")}</span>
         <Button
           size="sm"
           variant="ghost"
-          onClick={() => {
-            const cursor =
-              pageIndex === 0
-                ? earlierUsesInitialCursor
-                  ? initialNextCursor
-                  : undefined
-                : pages[pageIndex - 1]?.nextCursor;
-            void loadPage(pageIndex, cursor);
-          }}
+          onClick={() => void loadPage(failedRequest.index, failedRequest.cursor)}
         >
           {t("board.retry")}
         </Button>
@@ -576,8 +580,22 @@ export function TaskBoardRoutes({
     return Number.isFinite(parsed) ? parsed : Date.now();
   }, [treeQuery.data?.asOf]);
 
-  const monthCutoffIso = useMemo(() => new Date(now - DONE_MONTH_WINDOW_MS).toISOString(), [now]);
-  const weekCutoffIso = useMemo(() => new Date(now - DONE_RECENT_WINDOW_MS).toISOString(), [now]);
+  // Anchor the 7d/30d done window per opened (project, group) so background tree asOf refreshes
+  // never churn the query key or reset the open 30-day pager back to page 1.
+  const doneScopeKey = `${activeProject ?? ""}::${activeGroup ?? ""}`;
+  const doneAnchorRef = useRef<{ key: string; ms: number }>({ key: doneScopeKey, ms: now });
+  if (doneAnchorRef.current.key !== doneScopeKey) {
+    doneAnchorRef.current = { key: doneScopeKey, ms: now };
+  }
+  const doneAnchorMs = doneAnchorRef.current.ms;
+  const monthCutoffIso = useMemo(
+    () => new Date(doneAnchorMs - DONE_MONTH_WINDOW_MS).toISOString(),
+    [doneAnchorMs],
+  );
+  const weekCutoffIso = useMemo(
+    () => new Date(doneAnchorMs - DONE_RECENT_WINDOW_MS).toISOString(),
+    [doneAnchorMs],
+  );
 
   const parentFilterId = filters.parent ?? null;
   const scopeOpenQuery = useScopeOpenTasks(
@@ -698,6 +716,11 @@ export function TaskBoardRoutes({
         matchesTreeFilters(task, activeFilters, filterOptions.childrenByParentId, sessionsById),
       ),
     [rawScopeOpenTasks, activeFilters, filterOptions.childrenByParentId, sessionsById],
+  );
+
+  const scopeChildrenByParentId = useMemo(
+    () => buildHierarchyRows(filteredOpenTasks).childrenByParentId,
+    [filteredOpenTasks],
   );
 
   const seriesNamesMap = useMemo(() => {
@@ -920,6 +943,7 @@ export function TaskBoardRoutes({
               onToggleExpand={toggleExpand}
               sessionsById={sessionsById}
               onOpenTask={handleOpenTask}
+              scopeChildrenByParentId={scopeChildrenByParentId}
             />
             {!showAll && block.doingMore > 0 && (
               <button
@@ -946,6 +970,7 @@ export function TaskBoardRoutes({
               onToggleExpand={toggleExpand}
               sessionsById={sessionsById}
               onOpenTask={handleOpenTask}
+              scopeChildrenByParentId={scopeChildrenByParentId}
             />
             {!showAll && block.futureMore > 0 && (
               <button
@@ -1406,6 +1431,7 @@ export function TaskBoardRoutes({
 
               <div className="tb-tree-pane-body">
                 <TaskBoardFold
+                  key={`proj-tl:${activeProject}`}
                   id={`proj-tl:${activeProject}`}
                   lazy
                   className="tb-tree-tl-fold"
@@ -1454,6 +1480,7 @@ export function TaskBoardRoutes({
                           onToggleExpand={toggleExpand}
                           sessionsById={sessionsById}
                           onOpenTask={handleOpenTask}
+                          scopeChildrenByParentId={scopeChildrenByParentId}
                         />
                       </div>
                     )}
@@ -1491,6 +1518,7 @@ export function TaskBoardRoutes({
                           onToggleExpand={toggleExpand}
                           sessionsById={sessionsById}
                           onOpenTask={handleOpenTask}
+                          scopeChildrenByParentId={scopeChildrenByParentId}
                         />
                       </TaskBoardFold>
                     )}
@@ -1521,6 +1549,7 @@ export function TaskBoardRoutes({
                           onToggleExpand={toggleExpand}
                           sessionsById={sessionsById}
                           onOpenTask={handleOpenTask}
+                          scopeChildrenByParentId={scopeChildrenByParentId}
                         />
                       </div>
                     )}
@@ -1542,6 +1571,7 @@ export function TaskBoardRoutes({
                         onToggleExpand={toggleExpand}
                         sessionsById={sessionsById}
                         onOpenTask={handleOpenTask}
+                        scopeChildrenByParentId={scopeChildrenByParentId}
                       />
                       {seriesPane.doingRest.length > 0 && (
                         <TaskBoardFold
@@ -1558,6 +1588,7 @@ export function TaskBoardRoutes({
                             onToggleExpand={toggleExpand}
                             sessionsById={sessionsById}
                             onOpenTask={handleOpenTask}
+                            scopeChildrenByParentId={scopeChildrenByParentId}
                           />
                         </TaskBoardFold>
                       )}
@@ -1580,6 +1611,7 @@ export function TaskBoardRoutes({
                         onToggleExpand={toggleExpand}
                         sessionsById={sessionsById}
                         onOpenTask={handleOpenTask}
+                        scopeChildrenByParentId={scopeChildrenByParentId}
                       />
                     </div>
 
@@ -1611,6 +1643,7 @@ export function TaskBoardRoutes({
                             />
                             {seriesDoneSplit.earlierCount > 0 && (
                               <TaskBoardFold
+                                key={`ser-done30:${activeProject}:${activeGroup}`}
                                 id={`ser-done30:${activeProject}:${activeGroup}`}
                                 lazy
                                 summary={t("tree.doneEarlierSummary", {

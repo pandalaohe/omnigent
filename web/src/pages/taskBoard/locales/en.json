@@ -189,6 +189,8 @@
   "history.allMonths": "All months",
   "history.monthCount": "{{month}} · {{count}} closed",
   "history.outsideHold": "This month is outside the retained task window. Its closing counts are shown above.",
+  "history.scopeFilter": "Scope: {{scope}}",
+  "history.clearScope": "Clear scope filter",
   "today.closed": "Closed today",
   "today.sessions": "Active sessions today",
   "sources.empty": "No connected sources. Native sessions remain available.",

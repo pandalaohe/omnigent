@@ -12,12 +12,16 @@ import pytest
 from fastapi import FastAPI
 from sqlalchemy import event
 
+from omnigent.db.db_models import SqlUser, workspace_scope
 from omnigent.db.utils import get_or_create_engine
-from omnigent.server.auth import UnifiedAuthProvider
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
 from omnigent.server.routes.task_board import create_task_board_router
-from omnigent.server.task_board.models import TaskBoardLimits, parse_report, utc_text
+from omnigent.server.task_board.models import ReportError, TaskBoardLimits, parse_report, utc_text
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
-from omnigent.stores.task_board_store import TaskBoardStore
+from omnigent.stores.task_board_store import ItemQuery, TaskBoardStore
 
 NOW = datetime(2026, 12, 9, 12, 0, 0, tzinfo=UTC)
 OWNER = "tree-owner@example.test"
@@ -373,6 +377,12 @@ async def test_tree_cost_flat_and_indexed_across_2000_noise_rows(
             **{"omnigent.ai:group": {"id": "SER1", "name": "Series One"}},
         ),
         _task(
+            "t-open-2",
+            updated=NOW - timedelta(hours=1),
+            progress="needs-action",
+            **{"omnigent.ai:group": {"id": "SER1", "name": "Series One"}},
+        ),
+        _task(
             "t-closed-1",
             updated=NOW - timedelta(days=2),
             progress="completed",
@@ -433,7 +443,6 @@ async def test_tree_cost_flat_and_indexed_across_2000_noise_rows(
         plan_nodes: list[str] = []
         if is_pg and explain:
             with engine.begin() as conn:
-                conn.exec_driver_sql("SET LOCAL random_page_cost = 1.1")
                 for stmt, params in statements:
                     if "task_board_items" not in stmt and "task_board_scope_counts" not in stmt:
                         continue
@@ -473,8 +482,52 @@ async def test_tree_cost_flat_and_indexed_across_2000_noise_rows(
     if is_pg:
         assert any("Index" in node for node in tree_nodes + open_nodes)
 
+    # Also prove order="scope" indexed keyset pagination on open project items (2,202 rows).
+    scope_stmts: list[tuple[str, Any]] = []
+
+    def _before_scope(_c: Any, _cur: Any, stmt: str, params: Any, _ctx: Any, _many: bool) -> None:
+        if stmt.lstrip().upper().startswith("SELECT"):
+            scope_stmts.append((stmt, params))
+
+    event.listen(engine, "before_cursor_execute", _before_scope)
+    try:
+        p1, cur1 = store.list_items(
+            OWNER,
+            ItemQuery(project="src:target-src", state="open", order="scope", limit=1),
+        )
+        assert len(p1) == 1 and cur1 is not None
+        p2, cur2 = store.list_items(
+            OWNER,
+            ItemQuery(project="src:target-src", state="open", order="scope", limit=1, cursor=cur1),
+        )
+        assert len(p2) == 1 and cur2 is None
+        assert {p1[0]["uid"], p2[0]["uid"]} == {"t-open-1", "t-open-2"}
+    finally:
+        event.remove(engine, "before_cursor_execute", _before_scope)
+
+    if is_pg:
+        with engine.begin() as conn:
+            for stmt, params in scope_stmts:
+                if "task_board_items" not in stmt:
+                    continue
+                rows = conn.exec_driver_sql(
+                    f"EXPLAIN (ANALYZE, FORMAT JSON) {stmt}", params
+                ).scalar()
+                if isinstance(rows, list) and rows and isinstance(rows[0], dict):
+                    scans = []
+                    _collect_scan_work(rows[0]["Plan"], scans)
+                    for scan_type, work in scans:
+                        assert "Seq Scan" not in scan_type, f"order=scope used Seq Scan: {stmt}"
+                        assert work < 50, f"order=scope scanned too many rows ({work}): {stmt}"
+
+    with pytest.raises(ReportError):
+        store.list_items(OWNER, ItemQuery(state="open", order="scope"))
+    with pytest.raises(ReportError):
+        store.list_items(OWNER, ItemQuery(project="src:target-src", state="closed", order="scope"))
+
 
 async def test_tree_large_project_fallback_uses_changed_and_planned_ranges(
+    db_uri: str,
     store: TaskBoardStore,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -511,6 +564,22 @@ async def test_tree_large_project_fallback_uses_changed_and_planned_ranges(
         _parse(_group(*entries, title="Big Project")),
         NOW - timedelta(days=10),
     )
+    # Seed 1,200 unrelated rows (including recent and planned rows in another source)
+    # to prove fallback queries remain indexed and ignore other projects.
+    unrelated = [
+        _task(
+            f"other-{i:04d}",
+            updated=NOW - timedelta(days=30),
+            progress="completed" if i % 2 == 0 else "in-process",
+            **(
+                {"progressUpdated": utc_text((NOW - timedelta(days=30)).timestamp())}
+                if i % 2 == 0
+                else {}
+            ),
+        )
+        for i in range(1200)
+    ]
+    store.write(OWNER, "other-noise", _parse(_group(*unrelated)), NOW - timedelta(days=30))
     # Write one recently changed item so changed_at >= now - 24h picks it up.
     entries.append(
         _task(
@@ -526,9 +595,45 @@ async def test_tree_large_project_fallback_uses_changed_and_planned_ranges(
         _parse(_group(*entries, title="Big Project")),
         NOW - timedelta(hours=2),
     )
+    # Also seed a recently changed & planned item in an unrelated project.
+    store.write(
+        OWNER,
+        "other-recent",
+        _parse(
+            _group(
+                _task(
+                    "other-live",
+                    updated=NOW - timedelta(hours=1),
+                    progress="needs-action",
+                    start="2026-12-09T14:00:00",
+                    timeZone="UTC",
+                )
+            )
+        ),
+        NOW - timedelta(hours=1),
+    )
 
-    result = tree_mod.read_task_board_tree(store, OWNER, project="src:big-src", now=now_ts)
-    proj = result["projects"][0]
+    engine = get_or_create_engine(db_uri)
+    is_pg = engine.dialect.name == "postgresql"
+    if is_pg:
+        with engine.begin() as conn:
+            conn.exec_driver_sql("ANALYZE task_board_items")
+            conn.exec_driver_sql("ANALYZE task_board_scope_counts")
+            conn.exec_driver_sql("ANALYZE task_board_sources")
+
+    fb_stmts: list[tuple[str, Any]] = []
+
+    def _before_fb(_c: Any, _cur: Any, stmt: str, params: Any, _ctx: Any, _many: bool) -> None:
+        if stmt.lstrip().upper().startswith("SELECT"):
+            fb_stmts.append((stmt, params))
+
+    event.listen(engine, "before_cursor_execute", _before_fb)
+    try:
+        result = tree_mod.read_task_board_tree(store, OWNER, project="src:big-src", now=now_ts)
+    finally:
+        event.remove(engine, "before_cursor_execute", _before_fb)
+
+    proj = next(p for p in result["projects"] if p["key"] == "src:big-src")
     assert proj["nowComputed"] is True
     assert proj["open"] == 4
     assert proj["now"] == 2
@@ -536,3 +641,135 @@ async def test_tree_large_project_fallback_uses_changed_and_planned_ranges(
     assert by_series["ACTIVE"]["now"] == 1
     assert by_series["PLAN"]["now"] == 1
     assert by_series["OLD"]["now"] == 0
+
+    if is_pg:
+        with engine.begin() as conn:
+            for stmt, params in fb_stmts:
+                if "task_board_items" not in stmt:
+                    continue
+                rows = conn.exec_driver_sql(
+                    f"EXPLAIN (ANALYZE, FORMAT JSON) {stmt}", params
+                ).scalar()
+                if isinstance(rows, list) and rows and isinstance(rows[0], dict):
+                    scans = []
+                    _collect_scan_work(rows[0]["Plan"], scans)
+                    for scan_type, work in scans:
+                        assert "Seq Scan" not in scan_type, f"Fallback used Seq Scan: {stmt}"
+                        assert work < 50, f"Fallback scanned too many rows ({work}): {stmt}"
+
+
+@pytest.mark.asyncio
+async def test_tree_http_auth_owner_workspace_and_batched_session_permissions(
+    db_uri: str,
+    store: TaskBoardStore,
+    project_store: SqlAlchemyProjectStore,
+) -> None:
+    """Enforce 401 auth, owner/workspace isolation, and batched session permission lookup."""
+    from omnigent.server.task_board.tree import read_task_board_tree
+
+    owner_a = "alice-tree@example.test"
+    owner_b = "bob-tree@example.test"
+    proj_a = project_store.create(
+        "cccccccccccccccccccccccccccccccc", "Alice Private Project", owner_a
+    )
+    store.write(
+        owner_a,
+        "alice-src",
+        _parse(_group(_task("a-1", updated=NOW - timedelta(hours=1), progress="in-process"))),
+        NOW,
+    )
+    assert store.assign_source_project(owner_a, "alice-src", proj_a.id) is not None
+
+    store.write(
+        owner_b,
+        "bob-src",
+        _parse(_group(_task("b-1", updated=NOW - timedelta(hours=1), progress="in-process"))),
+        NOW,
+    )
+    # Bob assigns Alice's project UUID to his own source; Alice's project name must NOT leak.
+    assert store.assign_source_project(owner_b, "bob-src", proj_a.id) is not None
+
+    # Workspace isolation: workspace 2 sees zero projects from workspace 0.
+    ws0 = read_task_board_tree(store, owner_a, project_owner=owner_a, now=NOW.timestamp())
+    assert len(ws0["projects"]) == 1
+    with workspace_scope(2):
+        ws2 = read_task_board_tree(store, owner_a, project_owner=owner_a, now=NOW.timestamp())
+        assert ws2["projects"] == []
+
+    # Auth enforcement + cross-owner isolation over HTTP.
+    auth = UnifiedAuthProvider(source="header", local_single_user=False)
+    app = FastAPI()
+    app.state.project_store = project_store
+    app.include_router(create_task_board_router(store, auth_provider=auth), prefix="/v1")
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        with pytest.raises(OmnigentError) as exc_info:
+            await client.get("/v1/me/tasks/tree")
+        assert exc_info.value.code == ErrorCode.UNAUTHORIZED
+
+        resp_a = await client.get(
+            "/v1/me/tasks/tree",
+            params={"project": proj_a.id},
+            headers={"X-Forwarded-Email": owner_a},
+        )
+        assert resp_a.status_code == 200
+        body_a = resp_a.json()
+        assert [p["key"] for p in body_a["projects"]] == [proj_a.id]
+        assert body_a["projects"][0]["name"] == "Alice Private Project"
+
+        resp_b = await client.get(
+            "/v1/me/tasks/tree",
+            params={"project": proj_a.id},
+            headers={"X-Forwarded-Email": owner_b},
+        )
+        assert resp_b.status_code == 200
+        body_b = resp_b.json()
+        assert body_b["projects"][0]["name"] != "Alice Private Project"
+
+    # Batched permission lookup via production helper: 15 distinct roots -> 1 SELECT.
+    from omnigent.server.app import build_owned_task_session_lookup
+
+    conv_store = SqlAlchemyConversationStore(db_uri)
+    perm_store = SqlAlchemyPermissionStore(db_uri)
+    with store._writes("test_seed_user") as session:
+        if session.get(SqlUser, (0, owner_a)) is None:
+            session.add(SqlUser(id=owner_a, is_admin=False))
+    root_ids: list[str] = []
+    for idx in range(15):
+        sid = f"{idx + 1:032x}"
+        root_ids.append(sid)
+        conv_store.create_conversation(conversation_id=sid, title=f"Root {idx}")
+        perm_store.grant(owner_a, sid, LEVEL_OWNER)
+
+    store.session_lookup = build_owned_task_session_lookup(conv_store, auth, perm_store)
+    proj_spans = project_store.create(
+        "dddddddddddddddddddddddddddddddd", "Alice Spans Project", owner_a
+    )
+    for idx, sid in enumerate(root_ids):
+        store.native_create(
+            owner_a,
+            f"session:{sid}",
+            {
+                "title": f"Native span {idx}",
+                "progress": "in-process",
+                "omnigent.ai:project": proj_spans.id,
+            },
+        )
+
+    engine = get_or_create_engine(db_uri)
+    perm_selects: list[str] = []
+
+    def _rec_perm(_c: Any, _cur: Any, sql: str, _p: Any, _ctx: Any, _em: Any) -> None:
+        if sql.lstrip().upper().startswith("SELECT") and "session_permissions" in sql:
+            perm_selects.append(sql)
+
+    event.listen(engine, "before_cursor_execute", _rec_perm)
+    try:
+        spanned = read_task_board_tree(
+            store, owner_a, project=proj_spans.id, project_owner=owner_a, now=NOW.timestamp()
+        )
+    finally:
+        event.remove(engine, "before_cursor_execute", _rec_perm)
+    span_proj = next(p for p in spanned["projects"] if p["key"] == proj_spans.id)
+    assert span_proj["run"] == 15
+    assert len(perm_selects) == 1, f"Expected 1 batched permission query, got {len(perm_selects)}"

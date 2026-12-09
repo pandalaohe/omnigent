@@ -34976,7 +34976,8 @@
               "default": "default",
               "enum": [
                 "default",
-                "closed"
+                "closed",
+                "scope"
               ],
               "title": "Order",
               "type": "string"

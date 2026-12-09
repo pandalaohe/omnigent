@@ -2158,6 +2158,37 @@ def _ensure_default_polly_agent(
     return owned
 
 
+def build_owned_task_session_lookup(
+    conversation_store: Any,
+    auth_provider: AuthProvider | None,
+    permission_store: Any | None,
+) -> Callable[[Session, str, set[str]], dict[str, int | None]]:
+    """Build a batched session ownership lookup for task board work-span reconciliation."""
+
+    def owned_task_sessions(session: Session, owner: str, ids: set[str]) -> dict[str, int | None]:
+        rows = conversation_store.task_board_session_rows(session, ids)
+        if owner == RESERVED_USER_LOCAL or auth_provider is None or permission_store is None:
+            return {session_id: archived_at for session_id, _, archived_at in rows}
+        distinct_roots = sorted({root for _, root, _ in rows})
+        grants_by_root = (
+            permission_store.list_for_sessions(distinct_roots, user_id=owner)
+            if distinct_roots
+            else {}
+        )
+        owned_roots = {
+            root
+            for root, grants in grants_by_root.items()
+            if any(grant.user_id == owner and grant.level >= LEVEL_OWNER for grant in grants)
+        }
+        return {
+            session_id: archived_at
+            for session_id, root, archived_at in rows
+            if root in owned_roots
+        }
+
+    return owned_task_sessions
+
+
 def create_app(
     agent_store: AgentStore,
     file_store: FileStore,
@@ -3614,29 +3645,9 @@ def create_app(
             from omnigent.server.routes._auth_helpers import get_session_owner_id
 
             sqlalchemy_conversations = conversation_store
-
-            def owned_task_sessions(
-                session: Session, owner: str, ids: set[str]
-            ) -> dict[str, int | None]:
-                rows = sqlalchemy_conversations.task_board_session_rows(session, ids)
-                if (
-                    owner == RESERVED_USER_LOCAL
-                    or auth_provider is None
-                    or permission_store is None
-                ):
-                    return {session_id: archived_at for session_id, _, archived_at in rows}
-                owned_roots = {
-                    root
-                    for root in {root for _, root, _ in rows}
-                    if (grant := permission_store.get(owner, root)) is not None
-                    and grant.user_id == owner
-                    and grant.level >= LEVEL_OWNER
-                }
-                return {
-                    session_id: archived_at
-                    for session_id, root, archived_at in rows
-                    if root in owned_roots
-                }
+            owned_task_sessions = build_owned_task_session_lookup(
+                sqlalchemy_conversations, auth_provider, permission_store
+            )
 
             def close_task_work_spans(
                 session: Session, rows: list[SqlConversation], archive_time: int | None

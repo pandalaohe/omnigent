@@ -19,6 +19,15 @@ export const DONE_PAGE = 10;
 export const DONE_RECENT_WINDOW_MS = 7 * DAY;
 export const DONE_MONTH_WINDOW_MS = 30 * DAY;
 
+/** Canonical project scope key matching server `project_key` derivation. */
+export function taskScopeProjectKey(task: BoardTask): string {
+  const project = task["omnigent.ai:project"]?.trim();
+  if (project) return project;
+  const source = task["omnigent.ai:source"]?.trim();
+  if (!source || source === "native") return "";
+  return `src:${source}`;
+}
+
 export type TreeRowClass = "wait" | "run" | "doing" | "stall" | "todo" | "shelf" | "done";
 
 export interface TreeTaskFilters {
