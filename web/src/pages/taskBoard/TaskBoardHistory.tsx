@@ -346,7 +346,9 @@ function HistorySummary({
                       <span className="hq-progress-track">
                         <i style={{ width: `${percent}%` }} />
                       </span>
-                      <span className="hq-progress-value">{percent}%</span>
+                      <span className="hq-progress-value">
+                        {t("hq.progressValue", { percent })}
+                      </span>
                     </span>
                   </td>
                   <td data-label={t("hq.col.lastDone")}>

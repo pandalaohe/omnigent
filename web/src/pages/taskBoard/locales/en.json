@@ -1399,6 +1399,7 @@
   "hq.taskSplit": "{{done}} done · {{open}} open",
   "hq.taskSplitCancelled": "{{done}} done · {{open}} open · {{cancelled}} cancelled or failed",
   "hq.progressLabel": "{{percent}}% done",
+  "hq.progressValue": "{{percent}}%",
   "hq.hours": "{{count}} h",
   "hq.minutes": "{{count}} min",
   "hq.activeSince": "counted since {{date}}",
