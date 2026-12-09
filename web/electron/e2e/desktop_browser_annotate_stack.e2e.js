@@ -116,15 +116,16 @@ async function annotateOverlay(electronApp) {
  * One step's screenshots: the app window, the page and the overlay, with the views' boxes,
  * so the acceptance page can lay them over each other as the user sees them.
  */
-async function shoot(shotsDir, name, { electronApp, window, page, overlay }) {
+async function shoot(shotsDir, name, { window, page, overlay }) {
   if (!shotsDir) return;
-  const views = await electronApp.evaluate(({ BrowserWindow }) => {
-    const win = BrowserWindow.getAllWindows()[0];
-    const [width, height] = win.getContentSize();
-    const children = win.contentView?.children ?? [];
+  // The native page and the tools' overlay paint over the pane's measuring box.
+  const layout = await window.evaluate(() => {
+    const box = document
+      .querySelector("[data-browser-pane-conversation] .ml-1")
+      ?.getBoundingClientRect();
     return {
-      window: { width, height },
-      views: children.map((view) => ({ id: view.webContents?.id, bounds: view.getBounds() })),
+      window: { width: innerWidth, height: innerHeight },
+      pane: box ? { x: box.x, y: box.y, width: box.width, height: box.height } : null,
     };
   });
   const files = { window: `${name}-window.png` };
@@ -137,12 +138,9 @@ async function shoot(shotsDir, name, { electronApp, window, page, overlay }) {
     files.overlay = `${name}-overlay.png`;
     await overlay.screenshot({ path: path.join(shotsDir, files.overlay), omitBackground: true });
   }
-  const pageBox = page
-    ? await page.evaluate(() => ({ width: innerWidth, height: innerHeight }))
-    : null;
   fs.writeFileSync(
     path.join(shotsDir, `${name}.json`),
-    JSON.stringify({ name, files, pageBox, ...views }, null, 2),
+    JSON.stringify({ name, files, ...layout }, null, 2),
   );
 }
 
@@ -211,12 +209,12 @@ describe(
         const page = await visit(electronApp, window, fixture.url);
         await page.locator("#buy").waitFor();
         const sentBefore = messages.length;
-        await shoot(shotsDir, "01-page", { electronApp, window, page });
+        await shoot(shotsDir, "01-page", { window, page });
 
         await window.getByRole("button", { name: "Annotate an element", exact: true }).click();
         const overlay = await annotateOverlay(electronApp);
         await overlay.getByText("Click an element or drag a box").waitFor();
-        await shoot(shotsDir, "02-annotate-on", { electronApp, window, page, overlay });
+        await shoot(shotsDir, "02-annotate-on", { window, page, overlay });
 
         // A box round the product cards.
         const cards = await page.locator("#cards").boundingBox();
@@ -230,7 +228,7 @@ describe(
         await composer.waitFor();
         assert.match(await composer.innerText(), /page region/);
         await composer.getByRole("textbox").fill("Cards need more space between them.");
-        await shoot(shotsDir, "03-box-note", { electronApp, window, page, overlay });
+        await shoot(shotsDir, "03-box-note", { window, page, overlay });
         await composer.getByRole("button", { name: /Stack/ }).click();
 
         // The page's comments open by themselves, with the stacked note.
@@ -242,7 +240,7 @@ describe(
         await window.getByText("Cards need more space between them.").waitFor();
         assert.equal(messages.length, sentBefore, "Stack sends nothing");
         await composer.waitFor({ state: "detached" });
-        await shoot(shotsDir, "04-stacked", { electronApp, window, page, overlay });
+        await shoot(shotsDir, "04-stacked", { window, page, overlay });
 
         // Then an element, sent with the stacked box.
         const buy = await eventually(async () => {
@@ -253,7 +251,7 @@ describe(
         await composer.waitFor();
         assert.match(await composer.innerText(), /Checkout/);
         await composer.getByRole("textbox").fill("Make the checkout button green.");
-        await shoot(shotsDir, "05-element-note", { electronApp, window, page, overlay });
+        await shoot(shotsDir, "05-element-note", { window, page, overlay });
         const [response] = await Promise.all([
           window.waitForResponse(
             (result) =>
@@ -280,7 +278,7 @@ describe(
           "mock agent reply in the real chat",
           45_000,
         );
-        await shoot(shotsDir, "06-sent", { electronApp, window, page, overlay });
+        await shoot(shotsDir, "06-sent", { window, page, overlay });
         if (shotsDir)
           fs.writeFileSync(
             path.join(shotsDir, "sent-message.json"),
@@ -322,10 +320,52 @@ describe(
         await composer.waitFor();
         assert.equal(await composer.getAttribute("data-docked"), "true");
         await composer.getByRole("textbox").fill("Title too close to the edge on narrow screens.");
-        await shoot(shotsDir, "07-narrow-note", { electronApp, window, page, overlay });
+        await shoot(shotsDir, "07-narrow-note", { window, page, overlay });
         await composer.getByRole("button", { name: /Stack/ }).click();
         await window.getByText("Title too close to the edge on narrow screens.").waitFor();
-        await shoot(shotsDir, "08-narrow-stacked", { electronApp, window, page, overlay });
+        // The comments sit under the page, which keeps its own room above them.
+        const geometry = await window.evaluate(() => {
+          const pane = document
+            .querySelector("[data-browser-pane-conversation] .ml-1")
+            ?.getBoundingClientRect();
+          const panel = [...document.querySelectorAll("span")]
+            .find((node) => node.textContent === "Comments")
+            ?.closest(".relative.flex")
+            ?.getBoundingClientRect();
+          return pane && panel
+            ? { paneBottom: pane.bottom, paneHeight: pane.height, panelTop: panel.top }
+            : null;
+        });
+        assert.ok(geometry, "the page box and the comments panel are on screen");
+        assert.ok(geometry.panelTop >= geometry.paneBottom - 1, JSON.stringify(geometry));
+        assert.ok(geometry.paneHeight >= 128, JSON.stringify(geometry));
+        await composer.waitFor({ state: "detached" });
+        await shoot(shotsDir, "08-narrow-stacked", { window, page, overlay });
+
+        // An element too, then Send: both go in one message.
+        const sentBefore = messages.length;
+        await page.locator("#buy").scrollIntoViewIfNeeded();
+        const shown = await centre(page.locator("#buy"));
+        await overlay.mouse.click(shown.x, shown.y);
+        await composer.waitFor();
+        assert.equal(await composer.getAttribute("data-docked"), "true");
+        await composer.getByRole("textbox").fill("Checkout must stay visible on narrow screens.");
+        await shoot(shotsDir, "09-narrow-element-note", { window, page, overlay });
+        await Promise.all([
+          window.waitForResponse(
+            (result) =>
+              result.request().method() === "POST" &&
+              result.url() === `${backend.serverUrl}/v1/sessions/${backend.sessionId}/events` &&
+              result.request().postDataJSON()?.type === "message",
+            { timeout: 45_000 },
+          ),
+          composer.getByRole("button", { name: /Send/ }).click(),
+        ]);
+        assert.equal(messages.length, sentBefore + 1, "one chat message for the narrow batch");
+        const sent = JSON.stringify(messages[sentBefore]);
+        assert.ok(sent.includes("Title too close to the edge on narrow screens."), sent);
+        assert.ok(sent.includes("Checkout must stay visible on narrow screens."), sent);
+        await shoot(shotsDir, "10-narrow-sent", { window, page, overlay });
       },
     );
   },
