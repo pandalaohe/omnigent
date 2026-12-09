@@ -792,6 +792,8 @@ export interface CodeViewerProps {
   attachToAgent?: boolean;
   /** Reports content-derived preferred panel width for fitted renderers (PDF, image, HTML). */
   onContentFitWidth?: (width: number | null) => void;
+  /** Extra undocked width (e.g. a docked file tree) added to HTML fit overflow checks. */
+  contentFitBaselineOffsetPx?: number;
 }
 
 export function CodeViewer({
@@ -830,6 +832,7 @@ export function CodeViewer({
   previewKey,
   attachToAgent = false,
   onContentFitWidth,
+  contentFitBaselineOffsetPx = 0,
 }: CodeViewerProps) {
   const canEdit = useCanEdit(conversationId);
   const activeCommentId = activeSelection?.comment_id;
@@ -1581,6 +1584,7 @@ export function CodeViewer({
         onAnnotateControlChange={onAnnotateControlChange}
         onAnnotationStacked={onAnnotationStacked}
         onContentFitWidth={onContentFitWidth}
+        contentFitBaselineOffsetPx={contentFitBaselineOffsetPx}
       />
     );
   }

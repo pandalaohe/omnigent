@@ -48,6 +48,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { type ChangedSort, FlatFileList } from "./FlatFileList";
+import { activeFileTreePath } from "@/shell/fileTree/activeFileTreePath";
 import { FolderTree } from "./FolderTree";
 import { RunnerAsleepHint } from "./RunnerAsleepHint";
 import { useScrollRestore } from "./useScrollRestore";
@@ -87,6 +88,8 @@ interface FilesPanelProps {
    * split layout rather than a drawer.
    */
   frameless?: boolean;
+  /** Currently open file path, highlighted in the folder tree when docked beside a viewer. */
+  activeFilePath?: string | null;
 }
 
 interface QueryStatus {
@@ -287,6 +290,7 @@ export function FilesPanel({
   onSortChange,
   onClose,
   frameless,
+  activeFilePath = null,
 }: FilesPanelProps) {
   const { conversationId: routeId } = useParams<{ conversationId: string }>();
   const conversationId = sessionId ?? routeId;
@@ -368,6 +372,7 @@ export function FilesPanel({
   // absolute path for a subfolder would 403 every collaborator browsing the
   // workspace they can already read.
   const locationParam = relativizeToWorkspace(browseLocation, workspaceRoot);
+  const activeTreePath = activeFileTreePath(activeFilePath, locationParam, workspaceRoot);
 
   const navigateTo = useCallback(
     (absolutePath: string) => {
@@ -861,6 +866,7 @@ export function FilesPanel({
             onExitSearch={exitTreeSearch}
             scrollParentRef={scrollRef}
             refreshToken={directoryRefreshToken}
+            activePath={activeTreePath}
           />
         )}
       </section>

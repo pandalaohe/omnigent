@@ -67,11 +67,16 @@ afterEach(() => {
 
 function Pane({ spec, containerWidth }: { spec: PaneWidthSpec; containerWidth: number | null }) {
   const container = useRef<HTMLDivElement>(null);
-  const { width, handleProps } = useRememberedPaneWidth(spec, container, containerWidth);
+  const { width, preferredWidth, handleProps } = useRememberedPaneWidth(
+    spec,
+    container,
+    containerWidth,
+  );
   return (
     <div ref={container}>
       <div {...handleProps} />
       <output aria-label={spec.label}>{width}</output>
+      <output data-testid={`preferred:${spec.label}`}>{preferredWidth}</output>
     </div>
   );
 }
@@ -117,6 +122,7 @@ describe("useRememberedPaneWidth", () => {
 
     view.rerender(<Pane spec={PIXEL_TREE} containerWidth={500} />);
     expect(widthOf(PIXEL_TREE)).toBe(240);
+    expect(screen.getByTestId(`preferred:${PIXEL_TREE.label}`).textContent).toBe("340");
     expect(handleOf(PIXEL_TREE)).toHaveAttribute("aria-valuemax", "240");
     expect(readPanelSizePreference("filesTreeWidthPx")).toBe(340);
 

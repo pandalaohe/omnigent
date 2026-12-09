@@ -688,3 +688,19 @@ describe("FolderTree truncated search", () => {
     ).toBeInTheDocument();
   });
 });
+
+describe("FolderTree active file highlight", () => {
+  it("marks only the matching open file row as active", () => {
+    renderTree({
+      files: [file("README.md"), file("notes.md")],
+      activePath: "notes.md",
+    });
+
+    const notesBtn = screen.getByRole("button", { name: "notes.md" });
+    const readmeBtn = screen.getByRole("button", { name: "README.md" });
+    expect(notesBtn).toHaveAttribute("aria-current", "page");
+    expect(notesBtn.parentElement).toHaveAttribute("data-active", "true");
+    expect(readmeBtn).not.toHaveAttribute("aria-current");
+    expect(readmeBtn.parentElement).not.toHaveAttribute("data-active");
+  });
+});

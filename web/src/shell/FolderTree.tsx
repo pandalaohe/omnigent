@@ -427,6 +427,7 @@ function FolderTreeInner({
   onExitSearch,
   scrollParentRef,
   refreshToken = 0,
+  activePath = null,
 }: {
   files: WorkspaceFile[] | undefined;
   isLoading: boolean;
@@ -485,6 +486,8 @@ function FolderTreeInner({
   scrollParentRef?: RefObject<HTMLElement | null>;
   /** Changes when the user explicitly refreshes expanded directory listings. */
   refreshToken?: number;
+  /** Currently open file path relative to the browsed location, highlighted when shown. */
+  activePath?: string | null;
 }) {
   // Initialise from the module-level cache so expanded state survives
   // unmount/remount (e.g. opening the FileViewer and navigating back).
@@ -817,6 +820,7 @@ function FolderTreeInner({
               onRevealDir={revealDirectory}
               conversationId={conversationId}
               changedFileMap={changedFileMap}
+              active={activePath !== null && file.path === activePath}
             />
           ))}
         </ul>
@@ -901,6 +905,11 @@ function FolderTreeInner({
                   dirtyDirMap={dirtyDirMap}
                   onNavigateDir={onNavigateDir}
                   highlighted={row.kind === "node" && row.key === revealedPath}
+                  active={
+                    activePath !== null &&
+                    row.node.type === "file" &&
+                    row.node.file.path === activePath
+                  }
                 />
               )}
             </div>
@@ -946,6 +955,7 @@ function FileRowItem({
   bytes,
   onFileSelect,
   conversationId,
+  active = false,
 }: {
   /** Canonical workspace-relative path, used for the download button and title. */
   path: string;
@@ -961,6 +971,7 @@ function FileRowItem({
   bytes: number | null;
   onFileSelect: (path: string) => void;
   conversationId: string | undefined;
+  active?: boolean;
 }) {
   const isDeleted = fileStatus === "deleted";
   const fileColorClass =
@@ -976,15 +987,21 @@ function FileRowItem({
     <li className="list-none">
       <div
         onContextMenu={reveal.onContextMenu}
+        data-active={active || undefined}
         className={cn(
           "group relative flex w-full min-w-0 items-center gap-1.5 rounded-md py-0.5 pr-1",
-          isDeleted ? "opacity-50" : "hover:bg-muted",
+          isDeleted
+            ? "opacity-50"
+            : active
+              ? "bg-accent/70 text-accent-foreground"
+              : "hover:bg-muted",
         )}
         style={{ paddingLeft: `${indentFor(depth)}px` }}
       >
         <IndentGuides depth={depth} />
         <button
           type="button"
+          aria-current={active ? "page" : undefined}
           className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 text-left"
           onClick={() => !isDeleted && onFileSelect(path)}
           disabled={isDeleted}
@@ -1060,6 +1077,7 @@ function SearchResultRow({
   onRevealDir,
   conversationId,
   changedFileMap,
+  active = false,
 }: {
   file: WorkspaceFile;
   onFileSelect: (path: string) => void;
@@ -1067,6 +1085,7 @@ function SearchResultRow({
   onRevealDir: (path: string) => void;
   conversationId: string | undefined;
   changedFileMap: Map<string, WorkspaceChangedFile["status"]>;
+  active?: boolean;
 }) {
   if (file.type === "directory") {
     return <SearchDirRow file={file} onRevealDir={onRevealDir} />;
@@ -1080,6 +1099,7 @@ function SearchResultRow({
       bytes={file.bytes}
       onFileSelect={onFileSelect}
       conversationId={conversationId}
+      active={active}
     />
   );
 }
@@ -1142,12 +1162,14 @@ function TreeFileRow({
   onFileSelect,
   conversationId,
   fileStatus,
+  active = false,
 }: {
   node: FileNode;
   depth: number;
   onFileSelect: (path: string) => void;
   conversationId: string | undefined;
   fileStatus: WorkspaceChangedFile["status"] | undefined;
+  active?: boolean;
 }) {
   return (
     <FileRowItem
@@ -1158,6 +1180,7 @@ function TreeFileRow({
       bytes={node.file.bytes}
       onFileSelect={onFileSelect}
       conversationId={conversationId}
+      active={active}
     />
   );
 }
@@ -1184,6 +1207,7 @@ const TreeNodeRow = memo(function TreeNodeRow({
   dirtyDirMap,
   onNavigateDir,
   highlighted = false,
+  active = false,
 }: {
   node: TreeNode;
   depth: number;
@@ -1197,6 +1221,7 @@ const TreeNodeRow = memo(function TreeNodeRow({
   onNavigateDir?: (relativePath: string) => void;
   /** Briefly flash this row — used when a folder is revealed from search. */
   highlighted?: boolean;
+  active?: boolean;
 }) {
   const reveal = useRevealMenu(node.type === "file" ? null : node.path, true);
   if (node.type === "file") {
@@ -1207,6 +1232,7 @@ const TreeNodeRow = memo(function TreeNodeRow({
         onFileSelect={onFileSelect}
         conversationId={conversationId}
         fileStatus={changedFileMap.get(node.file.path)}
+        active={active}
       />
     );
   }

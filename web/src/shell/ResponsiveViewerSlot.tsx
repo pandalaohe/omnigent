@@ -1,8 +1,8 @@
 import { type ReactNode, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
-const FILL_HOST = "flex min-h-0 flex-1 flex-col overflow-hidden";
-const FILL_TARGET = "flex min-h-0 flex-1 flex-col";
+const FILL_HOST = "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden";
+const FILL_TARGET = "flex min-h-0 min-w-0 flex-1 flex-col";
 
 /**
  * Move one portal host between layouts without remounting its editor or drafts. `contents`

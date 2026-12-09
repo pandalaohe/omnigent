@@ -35,6 +35,9 @@ import {
 } from "react";
 import { cn } from "@/lib/utils";
 import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
+import { PaneResizeHandle } from "@/components/PaneResizeHandle";
+import { useElementWidth } from "@/hooks/useElementWidth";
+import { useRememberedPaneWidth } from "@/hooks/useRememberedPaneWidth";
 import {
   CompactShortcutKeys,
   ESC_KEY,
@@ -125,6 +128,11 @@ import {
   type WorkspaceTabStripLayoutInfo,
 } from "./WorkspaceTabsScroller";
 import { FilesPanel } from "./FilesPanel";
+import {
+  DOCKED_FILE_TREE_MIN_WIDTH_PX,
+  DOCKED_FILE_TREE_WIDTH_SPEC,
+  shouldDockFileTree,
+} from "./workspaceDockedFileTree";
 import { resolveWorkspaceActiveView } from "./workspaceActiveView";
 import { ContentSearchPanel } from "./ContentSearchPanel";
 import { FileViewer } from "./FileViewer";
@@ -1214,6 +1222,7 @@ function WorkspacePanelImpl({
   const [contentSearchFocusSession, setContentSearchFocusSession] = useState<string | null>(null);
   const railRef = useRef<HTMLElement | null>(null);
   const railContentRef = useRef<HTMLDivElement | null>(null);
+  const measuredContentWidth = useElementWidth(railContentRef);
   const browsers = useBrowserTabs(conversationId);
   const browserViewIds = useMemo(
     () => browsers.tabs.map((id) => browserViewId(conversationId, id)),
@@ -1699,9 +1708,11 @@ function WorkspacePanelImpl({
         return;
       event.preventDefault();
       event.stopPropagation();
-      onRightRailTabChange("content-search");
-      onReveal?.();
-      setContentSearchFocusSession(conversationId);
+      leaveFileRef.current(null, () => {
+        onRightRailTabChange("content-search");
+        onReveal?.();
+        setContentSearchFocusSession(conversationId);
+      });
     };
     // Capture so workspace search also works from Monaco and terminal inputs.
     window.addEventListener("keydown", handleKeyDown, true);
@@ -1917,7 +1928,7 @@ function WorkspacePanelImpl({
       action && isShortcutActionEnabled(action) ? resolveShortcutBindings(action)[0] : undefined;
     return binding ? shortcutAriaKeys(binding) : undefined;
   };
-  const selectPermanentTab = (
+  const commitPermanentTab = (
     tab: RightRailTab,
     onSelect: (tab: RightRailTab) => void = onRightRailTabChange,
   ) => {
@@ -1927,6 +1938,12 @@ function WorkspacePanelImpl({
       requestSandboxWake(conversationId);
     }
     onSelect(tab);
+  };
+  const selectPermanentTab = (
+    tab: RightRailTab,
+    onSelect: (tab: RightRailTab) => void = onRightRailTabChange,
+  ) => {
+    leaveFileRef.current(null, () => commitPermanentTab(tab, onSelect));
   };
   useWorkspaceTabHotkeys((tabNumber) => {
     const tab = visiblePermanentTabs[tabNumber - 1];
@@ -2072,7 +2089,13 @@ function WorkspacePanelImpl({
   const markPickerKeyboard = useCallback(() => {
     pickerInputRef.current = "keyboard";
   }, []);
-  const panelOptions = [
+  const panelOptions: {
+    key: string;
+    label: string;
+    active: boolean;
+    select: () => void;
+    disabled: boolean;
+  }[] = [
     ...[...visiblePermanentTabs, ...visibleOpenPanels].map((tab) => ({
       key: tab,
       label: WORKSPACE_PANEL_TABS[tab].label,
@@ -2082,7 +2105,7 @@ function WorkspacePanelImpl({
         !browserSelected &&
         !sideChatSelected &&
         rightRailTab === tab,
-      select: () => selectPermanentTab(tab),
+      select: () => commitPermanentTab(tab),
       disabled: false,
     })),
     ...openFiles.map((path) => ({
@@ -2160,9 +2183,72 @@ function WorkspacePanelImpl({
   const frontFilePath = activeView.filePath;
   const fileViewerInFront = !pending && frontTerminalKey === null && frontFilePath !== null;
   const [unsafeToUnmount, setUnsafeToUnmount] = useState(false);
+  const effectivePanelWidth = !open
+    ? 0
+    : maximized
+      ? measuredContentWidth > 0
+        ? measuredContentWidth
+        : width
+      : width;
+  const dockedTreeResize = useRememberedPaneWidth(
+    DOCKED_FILE_TREE_WIDTH_SPEC,
+    railContentRef,
+    effectivePanelWidth > 0 ? effectivePanelWidth : null,
+  );
+  // Dock the file tree beside the open file only when the right panel already has room for both.
+  // Keep docked during an active drag while the panel can still fit the minimum tree and viewer.
+  const canDockFileTree = showFilesPanel && !pending && fileViewerInFront && !isMobile && open;
+  const fileTreeDocked =
+    canDockFileTree &&
+    ((dockedTreeResize.resizing &&
+      shouldDockFileTree(effectivePanelWidth, DOCKED_FILE_TREE_MIN_WIDTH_PX)) ||
+      shouldDockFileTree(effectivePanelWidth, dockedTreeResize.preferredWidth));
+  // Latch the full tree once shown while a file stays open so undocking preserves expansion,
+  // scroll, and search/filter inputs; Changes stays mounted independently with its own state.
+  const [dockedTreeLatch, setDockedTreeLatch] = useState<{
+    conversationId: string;
+    active: boolean;
+  }>({ conversationId, active: false });
+  useEffect(() => {
+    if (!fileViewerInFront) {
+      setDockedTreeLatch((prev) =>
+        prev.active || prev.conversationId !== conversationId
+          ? { conversationId, active: false }
+          : prev,
+      );
+      return;
+    }
+    if (fileTreeDocked) {
+      setDockedTreeLatch((prev) =>
+        prev.active && prev.conversationId === conversationId
+          ? prev
+          : { conversationId, active: true },
+      );
+      return;
+    }
+    setDockedTreeLatch((prev) =>
+      prev.conversationId !== conversationId ? { conversationId, active: false } : prev,
+    );
+  }, [fileViewerInFront, fileTreeDocked, conversationId]);
+  const dockedTreeLatched =
+    dockedTreeLatch.active &&
+    dockedTreeLatch.conversationId === conversationId &&
+    fileViewerInFront;
+  const changesPanelMounted =
+    showFilesPanel && !pending && scopeView === "files" && activeView.flat;
+  const changesPanelVisible = changesPanelMounted && !terminalShown && selectedFilePath === null;
   // Stays mounted behind a file or shell to keep tree expansion, listing and scroll.
-  const filesPanelMounted = showFilesPanel && !pending && scopeView === "files";
-  const filesPanelActive = filesPanelMounted && !terminalShown && selectedFilePath === null;
+  const fullTreeMounted =
+    showFilesPanel &&
+    !pending &&
+    ((scopeView === "files" && !activeView.flat) || fileTreeDocked || dockedTreeLatched);
+  const fullTreeActive =
+    fullTreeMounted &&
+    scopeView === "files" &&
+    !activeView.flat &&
+    !terminalShown &&
+    selectedFilePath === null;
+  const fullTreeVisible = fullTreeActive || fileTreeDocked;
   // Desktop Close (⌘W / Ctrl+W) while the rail, or its embedded browser view,
   // has focus: close the tab on screen. A fixed page consumes Close so
   // only the workspace collapse control and shortcut can hide the rail.
@@ -2398,7 +2484,7 @@ function WorkspacePanelImpl({
       // This reopen is shown now, so an earlier browser reopen still loading stays behind it.
       shownReopenRef.current = reopenId;
       if (closed.kind === "file") openFileViewer(closed.path);
-      else if (closed.kind === "panel") selectPermanentTab(closed.tab);
+      else if (closed.kind === "panel") commitPermanentTab(closed.tab);
       else {
         browsers.add();
         onRightRailTabChange("browser");
@@ -2694,7 +2780,10 @@ function WorkspacePanelImpl({
                     {panelOptions.map((option) => (
                       <DropdownMenuItem
                         key={option.key}
-                        onSelect={option.select}
+                        onSelect={() => {
+                          if (option.key.startsWith("file:")) option.select();
+                          else leaveFileRef.current(null, option.select);
+                        }}
                         disabled={option.disabled}
                         title={option.label}
                         aria-current={option.active ? "true" : undefined}
@@ -2751,13 +2840,16 @@ function WorkspacePanelImpl({
             </WorkspaceTabTooltip>
           </div>
         </div>
-        {/* Single content slot: an open shell or file tab, else the selected tab's view. */}
+        {/* Content slot: docked file tree + file viewer when wide, else one active view. */}
         <div
           ref={railContentRef}
           data-workspace-panel-content
           // A click on any part of a tab focuses the rail, so Close (⌘W) closes that tab.
           tabIndex={-1}
-          className="relative flex min-h-0 flex-1 flex-col overflow-hidden focus:outline-none"
+          className={cn(
+            "relative flex min-h-0 flex-1 overflow-hidden focus:outline-none",
+            fileTreeDocked ? "flex-row" : "flex-col",
+          )}
         >
           <DeferredWorkspaceContent
             conversationId={conversationId}
@@ -2808,30 +2900,65 @@ function WorkspacePanelImpl({
                   </RenderErrorBoundary>
                 </div>
               )}
-              {filesPanelMounted && (
+              {changesPanelMounted && (
                 <div
                   className={cn(
                     "flex min-h-0 flex-1 flex-col",
-                    // Not display:none: hidden rows would measure 0px and collapse
-                    // the virtualized tree's height, losing its scroll position.
-                    !filesPanelActive && "invisible absolute inset-0",
+                    !changesPanelVisible && "invisible absolute inset-0",
                   )}
                 >
                   <RenderErrorBoundary
                     name="this workspace pane"
-                    resetKey={JSON.stringify([conversationId, activeView.flat])}
+                    resetKey={JSON.stringify([conversationId, "changes"])}
                   >
                     <FilesPanel
                       conversationId={contained ? conversationId : undefined}
                       frameless
                       onFileSelect={openFileViewer}
-                      flatView={activeView.flat}
+                      flatView
                       showHidden={filesPanelShowHidden}
                       onShowHiddenChange={onShowHiddenChange}
                       sort={filesPanelSort}
                       onSortChange={onSortChange}
                     />
                   </RenderErrorBoundary>
+                </div>
+              )}
+              {fullTreeMounted && (
+                <div
+                  data-testid={fileTreeDocked ? "workspace-docked-file-tree" : undefined}
+                  className={cn(
+                    "flex min-h-0 flex-col",
+                    fileTreeDocked ? "relative shrink-0 border-r border-border" : "flex-1",
+                    // Not display:none: hidden rows would measure 0px and collapse
+                    // the virtualized tree's height, losing its scroll position.
+                    !fullTreeVisible && "invisible absolute inset-0",
+                  )}
+                  style={fileTreeDocked ? { width: dockedTreeResize.width } : undefined}
+                >
+                  <RenderErrorBoundary
+                    name="this workspace pane"
+                    resetKey={JSON.stringify([conversationId, "files"])}
+                  >
+                    <FilesPanel
+                      conversationId={contained ? conversationId : undefined}
+                      frameless
+                      onFileSelect={openFileViewer}
+                      flatView={false}
+                      showHidden={filesPanelShowHidden}
+                      onShowHiddenChange={onShowHiddenChange}
+                      sort={filesPanelSort}
+                      onSortChange={onSortChange}
+                      activeFilePath={fileTreeDocked ? frontFilePath : null}
+                    />
+                  </RenderErrorBoundary>
+                  {fileTreeDocked && (
+                    <PaneResizeHandle
+                      resize={dockedTreeResize}
+                      testId="workspace-docked-file-tree-resize-handle"
+                      grip
+                    />
+                  )}
                 </div>
               )}
               {pending ? (
@@ -2851,31 +2978,42 @@ function WorkspacePanelImpl({
                   autoFocus={autoFocusSelectedTerminal}
                 />
               ) : frontFilePath !== null ? (
-                <ResponsiveViewerSlot mobile={isMobile} mobileTarget={mobileFileTarget}>
-                  <FileViewer
-                    syncUrl={!contained}
-                    agentId={agentId}
-                    mobileOverlay={isMobile}
-                    frameless
-                    open
-                    mediaActive={isMobile ? mobileFileTarget != null : open}
-                    conversationId={conversationId}
-                    path={frontFilePath}
-                    position={filePosition}
-                    onClose={isMobile && onMobileFileClose ? onMobileFileClose : onShowScopeView}
-                    onCloseTab={isMobile && onMobileFileClose ? onMobileFileClose : handleCloseTab}
-                    onExitFullScreen={maximized && !isMobile ? onToggleMaximized : undefined}
-                    onNavigateTo={openFileViewer}
-                    permissionLevel={permissionLevel}
-                    onCommentsOpenChange={onCommentsOpenChange}
-                    onUnsafeToUnmountChange={setUnsafeToUnmount}
-                    onFilePresentationChange={handleFilePresentationChange}
-                    onContentFitWidth={handleFileContentFitWidth}
-                    onShare={onShareFile}
-                    shareDisabledReason={shareDisabledReason}
-                    sort={filesPanelSort}
-                  />
-                </ResponsiveViewerSlot>
+                <div
+                  data-testid="workspace-file-view-slot"
+                  className={cn(
+                    "flex min-h-0 min-w-0 flex-1 flex-col",
+                    dockedTreeResize.resizing && "pointer-events-none",
+                  )}
+                >
+                  <ResponsiveViewerSlot mobile={isMobile} mobileTarget={mobileFileTarget}>
+                    <FileViewer
+                      syncUrl={!contained}
+                      agentId={agentId}
+                      mobileOverlay={isMobile}
+                      frameless
+                      open
+                      mediaActive={isMobile ? mobileFileTarget != null : open}
+                      conversationId={conversationId}
+                      path={frontFilePath}
+                      position={filePosition}
+                      onClose={isMobile && onMobileFileClose ? onMobileFileClose : onShowScopeView}
+                      onCloseTab={
+                        isMobile && onMobileFileClose ? onMobileFileClose : handleCloseTab
+                      }
+                      onExitFullScreen={maximized && !isMobile ? onToggleMaximized : undefined}
+                      onNavigateTo={openFileViewer}
+                      permissionLevel={permissionLevel}
+                      onCommentsOpenChange={onCommentsOpenChange}
+                      onUnsafeToUnmountChange={setUnsafeToUnmount}
+                      onFilePresentationChange={handleFilePresentationChange}
+                      onContentFitWidth={handleFileContentFitWidth}
+                      contentFitBaselineOffsetPx={fileTreeDocked ? dockedTreeResize.width : 0}
+                      onShare={onShareFile}
+                      shareDisabledReason={shareDisabledReason}
+                      sort={filesPanelSort}
+                    />
+                  </ResponsiveViewerSlot>
+                </div>
               ) : rightRailTab === "archive" ? (
                 <ArchiveLibraryRail
                   activeConversationId={conversationId}

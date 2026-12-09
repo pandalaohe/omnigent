@@ -207,6 +207,7 @@ export function useRememberedPaneWidth(
   );
   const getPreferred = useCallback(() => store.preferred, [store]);
   const preferred = useSyncExternalStore(subscribe, getPreferred, getPreferred);
+  const preferredWidth = clampPaneWidth(spec, requestedWidth(spec, store, preferred, null), null);
   const width = clampPaneWidth(
     spec,
     requestedWidth(spec, store, preferred, containerWidth),
@@ -329,6 +330,8 @@ export function useRememberedPaneWidth(
 
   return {
     width,
+    /** Remembered (or default) pixel width clamped to spec min/max without container-room shrink. */
+    preferredWidth,
     resizing,
     /** A release now would collapse the pane. */
     collapsing,

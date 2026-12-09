@@ -1,7 +1,18 @@
 import { type RefObject, useLayoutEffect, useRef, useState } from "react";
 
 /**
- * The element's inner width (its `clientWidth`), kept current as it resizes. Measured
+ * The element's inner width (border- and scrollbar-excluded), preserving fractional pixels
+ * when layout geometry is available and falling back to `clientWidth` in jsdom tests.
+ */
+function readElementInnerWidth(element: HTMLElement): number {
+  const rectWidth = element.getBoundingClientRect().width;
+  if (!(rectWidth > 0)) return element.clientWidth;
+  const chromeWidth = Math.max(0, element.offsetWidth - element.clientWidth);
+  return Math.max(0, rectWidth - chromeWidth);
+}
+
+/**
+ * The element's inner width, kept current as it resizes. Measured
  * before the first paint, so a layout chosen from it doesn't flash; 0 until mounted.
  */
 export function useElementWidth(ref: RefObject<HTMLElement | null>): number {
@@ -24,9 +35,11 @@ export function useElementWidth(ref: RefObject<HTMLElement | null>): number {
       measuredRender.current = false;
       return;
     }
-    if (!element || element.clientWidth === width) return;
+    if (!element) return;
+    const nextWidth = readElementInnerWidth(element);
+    if (nextWidth === width) return;
     measuredRender.current = true;
-    setWidth(element.clientWidth);
+    setWidth(nextWidth);
   });
   useLayoutEffect(
     () => () => {
@@ -40,7 +53,7 @@ export function useElementWidth(ref: RefObject<HTMLElement | null>): number {
 
 function observeWidth(element: HTMLElement, setWidth: (width: number) => void) {
   if (typeof ResizeObserver === "undefined") return null;
-  const observer = new ResizeObserver(() => setWidth(element.clientWidth));
+  const observer = new ResizeObserver(() => setWidth(readElementInnerWidth(element)));
   observer.observe(element);
   return observer;
 }

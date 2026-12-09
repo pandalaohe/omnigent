@@ -105,6 +105,7 @@ describe("panelSizePreferences", () => {
     writePanelSizePreference("sidebarWidthPx", 300);
     writePanelSizePreference("inlinePanelChatReserveWidthPx", 900);
     writePanelSizePreference("chatPreferredWidthPx", 1200);
+    writePanelSizePreference("dockedFileTreeWidthPx", 380);
     writePanelSharePreference("filesTreeShare", 0.3);
 
     resetInlinePanelWidths();
@@ -113,6 +114,7 @@ describe("panelSizePreferences", () => {
       sidebarWidthPx: 300,
       inlinePanelChatReserveWidthPx: 900,
       chatPreferredWidthPx: 1200,
+      dockedFileTreeWidthPx: 380,
       filesTreeShare: 0.3,
     });
   });
@@ -187,13 +189,19 @@ describe("panelSizePreferences", () => {
         inlinePanelWidthPx: -1,
         commentsPanelWidthPx: "wide",
         filesTreeWidthPx: 300,
+        dockedFileTreeWidthPx: 420,
         unknownWidthPx: 9,
       }),
     );
 
-    expect(readPanelSizePreferences()).toEqual({ pushPanelWidthPx: 700, filesTreeWidthPx: 300 });
+    expect(readPanelSizePreferences()).toEqual({
+      pushPanelWidthPx: 700,
+      filesTreeWidthPx: 300,
+      dockedFileTreeWidthPx: 420,
+    });
     expect(readPanelSizePreference("inlinePanelWidthPx")).toBeNull();
     expect(readPanelSizePreference("filesTreeWidthPx")).toBe(300);
+    expect(readPanelSizePreference("dockedFileTreeWidthPx")).toBe(420);
   });
 
   it("keeps a tree's share of its page apart from pixel widths, each kept by the other's writes", () => {
