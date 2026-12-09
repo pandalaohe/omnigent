@@ -124,7 +124,7 @@ def _read_cursor(owner: str, kind: str, query: Any) -> tuple[str, dict[str, Any]
             or not all(isinstance(v, str) for v in position)
         ):
             raise ValueError
-        if kind in {"items", "changes", "closed"}:
+        if kind in {"items", "changes", "closed", "scope"}:
             utc_timestamp(cursor["through"])
         if kind in {"history", "changes"}:
             utc_timestamp(position[0] + "Z")
@@ -1563,7 +1563,11 @@ class TaskBoardStore:
                     SqlTaskBoardItem.source_id,
                 )
                 if cursor:
-                    statement = statement.where(_keyset(keys, list(cursor["position"])))
+                    c_uid = cursor["position"][0]
+                    statement = statement.where(
+                        SqlTaskBoardItem.uid >= c_uid,
+                        _keyset(keys, list(cursor["position"])),
+                    )
                 order_exprs = keys
             else:
                 created = func.coalesce(

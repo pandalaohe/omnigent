@@ -27,8 +27,12 @@ export interface SavedBoardFilter {
 const EMPTY_SAVED_FILTERS: SavedBoardFilter[] = [];
 
 export function readBoardFilters(params: URLSearchParams): BoardFilters {
+  const hasProject = Boolean(params.get("project"));
   return Object.fromEntries(
     boardFilterFields.flatMap((key) => {
+      if (key === "group" && hasProject && params.has("group")) {
+        return [["group", params.get("group") ?? ""]];
+      }
       const value = params.get(key);
       return value ? [[key, value]] : [];
     }),
@@ -39,8 +43,13 @@ export function writeBoardFilters(params: URLSearchParams, filters: BoardFilters
   const next = new URLSearchParams(params);
   for (const key of boardFilterFields) {
     const value = filters[key];
-    if (value) next.set(key, value);
-    else next.delete(key);
+    if (key === "group" && value === "" && filters.project) {
+      next.set(key, "");
+    } else if (value) {
+      next.set(key, value);
+    } else {
+      next.delete(key);
+    }
   }
   return next;
 }

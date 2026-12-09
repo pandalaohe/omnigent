@@ -752,12 +752,12 @@ export function TaskBoardRoutes({
         sessionsById,
       ),
     );
-    return splitSeriesDone(filteredInitial, treeQuery.data?.seriesDone ?? null, now);
+    return splitSeriesDone(filteredInitial, treeQuery.data?.seriesDone ?? null, doneAnchorMs);
   }, [
     activeGroup,
     rawSeriesDoneInitial,
     treeQuery.data?.seriesDone,
-    now,
+    doneAnchorMs,
     searchText,
     filters.host,
     filters.agent,

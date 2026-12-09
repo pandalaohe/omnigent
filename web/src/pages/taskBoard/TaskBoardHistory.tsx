@@ -32,7 +32,7 @@ import { BoardAgentLogo, BoardIdentityMark } from "./BoardIdentityMark";
 import { TaskBoardDetail, taskTitle } from "./TaskBoardDetail";
 import { taskRef, type AttentionRowRecord } from "./taskAttentionApi";
 import { HistoryUntickedBadge } from "./TaskAttentionGlyphs";
-import { taskScopeProjectKey } from "./taskBoardTreeModel";
+import { taskScopeGroupId, taskScopeProjectKey } from "./taskBoardTreeModel";
 import { t, formatDate } from "./taskBoardText";
 import { boardExitProps } from "@/lib/boardFrame";
 import { Link } from "@/lib/routing";
@@ -291,9 +291,10 @@ export function TaskBoardHistory({
   const sourceColor = (source: string) => sourceColors.get(source) ?? "var(--muted-foreground)";
   const all = historyCards([...merged.values()], sessions, now, caches),
     inRange = all.filter((c) => c.end >= from && c.end <= to);
+  const hasScope = Boolean(scopeProject || scopeGroup !== undefined);
   const matches = (c: HistoryCard) =>
     (!scopeProject || taskScopeProjectKey(c.task) === scopeProject) &&
-    (scopeGroup === undefined || (c.task["omnigent.ai:group"]?.id ?? "") === scopeGroup) &&
+    (scopeGroup === undefined || taskScopeGroupId(c.task) === scopeGroup) &&
     (!sets.source.length || sets.source.includes(c.source)) &&
     (!sets.agent.length || c.agents.some((a) => sets.agent.includes(a))) &&
     (!sets.outcome.length || sets.outcome.includes(c.outcome)) &&
@@ -522,13 +523,19 @@ export function TaskBoardHistory({
       <TaskBoardHistoryChart
         cards={all.filter(matches)}
         legendSources={[...sourceColors.keys()]}
-        counts={counts.filter((c) => !sets.source.length || sets.source.includes(c.source))}
+        counts={
+          hasScope
+            ? []
+            : counts.filter((c) => !sets.source.length || sets.source.includes(c.source))
+        }
         accounts={daily}
         from={from}
         to={to}
         now={now}
         historyStart={historyStart}
-        capped={hasOldMonths && !sets.agent.length && !sets.outcome.length && cost === "all"}
+        capped={
+          !hasScope && hasOldMonths && !sets.agent.length && !sets.outcome.length && cost === "all"
+        }
         sourceColors={sourceColors}
         selectedSources={sets.source}
         onSource={(source) =>

@@ -2181,7 +2181,15 @@ def test_task_board_tree_accordion_caps_and_470_done(
     expect(history_region).to_be_visible()
     assert "project=proj-omn" in page.url and "group=OMN" in page.url
     expect(history_region.get_by_text("Scope: proj-omn / OMN")).to_be_visible()
+    # Expand source and series in History: OMN items appear while Beta item stays filtered out.
+    history_region.locator(".h-row.h-p").first.click()
+    history_region.locator(".h-row.h-srow", has_text="Omnigent Core").click()
+    expect(history_region.get_by_text("Recent finished item 0", exact=True)).to_be_visible()
+    expect(history_region.locator(".h-row.h-srow", has_text="Gateway")).to_have_count(0)
     expect(history_region.get_by_text("Beta unrelated closed item")).to_have_count(0)
+    # Clear scope filter -> Gateway series / Beta unrelated closed item becomes visible.
     history_region.get_by_role("button", name="Clear scope filter", exact=True).click()
     expect(history_region.get_by_text("Scope: proj-omn / OMN")).to_have_count(0)
+    history_region.locator(".h-row.h-srow", has_text="Gateway").click()
+    expect(history_region.get_by_text("Beta unrelated closed item", exact=True)).to_be_visible()
     assert not errors

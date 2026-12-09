@@ -372,7 +372,7 @@ function TaskBoardContent({
       boardFilters.onFilterChange({
         ...boardFilters.filters,
         project: projectKey || undefined,
-        group: groupId || undefined,
+        group: projectKey ? groupId : groupId || undefined,
       });
       switchTab("history");
     },

@@ -4,7 +4,8 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as IdentityModule from "@/lib/identity";
 import { TaskBoardRoutes } from "./TaskBoardRoutes";
-import { useBoardFilters } from "./BoardFilterBar";
+import { readBoardFilters, useBoardFilters, writeBoardFilters } from "./BoardFilterBar";
+import { taskScopeGroupId } from "./taskBoardTreeModel";
 import { SidePanel, useBoardSidePanel } from "./SidePanel";
 import { useBoardPreferences, BOARD_PREFERENCES_KEY } from "./taskBoardPreferences";
 import { taskIdentity, type BoardTask } from "./taskBoardData";
@@ -352,7 +353,13 @@ describe("TaskBoardRoutes S7 project -> series tree", () => {
     const recent10 = Array.from({ length: 10 }, (_, i) =>
       makeTask(`r-${i}`, {
         progress: "completed",
-        progressUpdated: new Date(Date.parse(NOW_ISO) - (i + 1) * 3600_000).toISOString(),
+        // Put the 10th recent item 10 minutes inside the 7-day boundary so a +30m asOf refresh
+        // crosses its 7-day cutoff without resetting the anchored done pager.
+        progressUpdated: new Date(
+          i === 9
+            ? Date.parse(NOW_ISO) - (7 * 24 * 60 - 10) * 60_000
+            : Date.parse(NOW_ISO) - (i + 1) * 3600_000,
+        ).toISOString(),
       }),
     );
     const page1 = Array.from({ length: 10 }, (_, i) =>
@@ -369,13 +376,14 @@ describe("TaskBoardRoutes S7 project -> series tree", () => {
     );
 
     let failPage2Once = true;
+    let currentAsOf = NOW_ISO;
     const cursorsRequested: (string | null)[] = [];
     vi.spyOn(Date, "now").mockReturnValue(NOW);
     mocks.fetch.mockImplementation(async (raw: string) => {
       const url = new URL(raw, "https://example.com");
       if (url.pathname === "/v1/me/tasks/tree") {
         return Response.json({
-          asOf: NOW_ISO,
+          asOf: currentAsOf,
           openProject: "proj-retry",
           openGroup: "OMN-R",
           projects: [
@@ -414,25 +422,25 @@ describe("TaskBoardRoutes S7 project -> series tree", () => {
             return Response.json({
               entries: recent10,
               "omnigent.ai:cursor": "cur-p1",
-              updated: NOW_ISO,
+              updated: currentAsOf,
             });
           }
           if (cursor === "cur-p1") {
             return Response.json({
               entries: page1,
               "omnigent.ai:cursor": "cur-p2",
-              updated: NOW_ISO,
+              updated: currentAsOf,
             });
           }
           if (cursor === "cur-p2" && failPage2Once) {
             failPage2Once = false;
             return new Response("boom", { status: 500 });
           }
-          return Response.json({ entries: page2, updated: NOW_ISO });
+          return Response.json({ entries: page2, updated: currentAsOf });
         }
         expect(url.searchParams.get("order")).toBe("scope");
         expect(url.searchParams.get("limit")).toBe("200");
-        return Response.json({ entries: [makeTask("open-1")], updated: NOW_ISO });
+        return Response.json({ entries: [makeTask("open-1")], updated: currentAsOf });
       }
       throw new Error(`Unexpected fetch: ${raw}`);
     });
@@ -448,7 +456,30 @@ describe("TaskBoardRoutes S7 project -> series tree", () => {
     fireEvent.click(retryBtn);
     expect(await screen.findByText("Task p2-0")).toBeTruthy();
     expect(screen.getByText("Page 2 / 18")).toBeTruthy();
+
+    // Advance tree asOf by 30 minutes across the 7-day boundary of the 10th recent item
+    // and refetch treeQuery: Page 2 MUST stay open with zero reset or extra closed fetch!
+    currentAsOf = new Date(Date.parse(NOW_ISO) + 30 * 60_000).toISOString();
+    await clients[0].invalidateQueries({ queryKey: ["taskBoard", "tree"] });
+    await waitFor(() => expect(screen.getByText("Page 2 / 18")).toBeTruthy());
+    expect(screen.getByText("Task p2-0")).toBeTruthy();
     expect(cursorsRequested).toEqual([null, "cur-p1", "cur-p2", "cur-p2"]);
+
+    // Verify URL filter helpers preserve explicit empty group="" for Ungrouped History handoff
+    // and taskScopeGroupId maps native compatibility group.id === project back to "".
+    const written = writeBoardFilters(new URLSearchParams(), { project: "proj-retry", group: "" });
+    expect(written.get("project")).toBe("proj-retry");
+    expect(written.has("group")).toBe(true);
+    expect(readBoardFilters(written)).toEqual({ project: "proj-retry", group: "" });
+    expect(
+      taskScopeGroupId(
+        makeTask("nat-1", {
+          "omnigent.ai:source": "native",
+          "omnigent.ai:project": "proj-native-1",
+          "omnigent.ai:group": { id: "proj-native-1", name: "Native Project" },
+        }),
+      ),
+    ).toBe("");
   });
 
   it("expands cross-status children in place and resets timeline fold on project switch", async () => {

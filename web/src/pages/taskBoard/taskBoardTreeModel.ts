@@ -28,6 +28,19 @@ export function taskScopeProjectKey(task: BoardTask): string {
   return `src:${source}`;
 }
 
+/** Stored series ID matching server `group_id` (stripping native compatibility group). */
+export function taskScopeGroupId(task: BoardTask): string {
+  const gid = task["omnigent.ai:group"]?.id ?? "";
+  if (
+    task["omnigent.ai:source"] === "native" &&
+    gid &&
+    gid === (task["omnigent.ai:project"]?.trim() ?? "")
+  ) {
+    return "";
+  }
+  return gid;
+}
+
 export type TreeRowClass = "wait" | "run" | "doing" | "stall" | "todo" | "shelf" | "done";
 
 export interface TreeTaskFilters {

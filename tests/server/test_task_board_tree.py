@@ -529,26 +529,23 @@ async def test_tree_cost_flat_and_indexed_across_2000_noise_rows(
 async def test_tree_large_project_fallback_uses_changed_and_planned_ranges(
     db_uri: str,
     store: TaskBoardStore,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Above the direct open cap, tree scans only changed<=24h and planned<=12h ranges."""
+    """Above the real 500 open cap, tree scans only changed<=24h and planned<=12h ranges."""
+    import base64
+
     from omnigent.server.task_board import tree as tree_mod
 
-    monkeypatch.setattr(tree_mod, "_DIRECT_PROJECT_OPEN_CAP", 2)
     now_ts = NOW.timestamp()
     entries = [
-        _task(
-            "stale-1",
-            updated=NOW - timedelta(days=10),
-            progress="in-process",
-            **{"omnigent.ai:group": {"id": "OLD", "name": "Old Series"}},
-        ),
-        _task(
-            "stale-2",
-            updated=NOW - timedelta(days=10),
-            progress="in-process",
-            **{"omnigent.ai:group": {"id": "OLD", "name": "Old Series"}},
-        ),
+        *[
+            _task(
+                f"stale-{i:04d}",
+                updated=NOW - timedelta(days=10),
+                progress="in-process",
+                **{"omnigent.ai:group": {"id": "OLD", "name": "Old Series"}},
+            )
+            for i in range(505)
+        ],
         _task(
             "planned-soon",
             updated=NOW - timedelta(days=10),
@@ -635,7 +632,7 @@ async def test_tree_large_project_fallback_uses_changed_and_planned_ranges(
 
     proj = next(p for p in result["projects"] if p["key"] == "src:big-src")
     assert proj["nowComputed"] is True
-    assert proj["open"] == 4
+    assert proj["open"] == 507
     assert proj["now"] == 2
     by_series = {s["id"]: s for s in proj["series"]}
     assert by_series["ACTIVE"]["now"] == 1
@@ -656,6 +653,84 @@ async def test_tree_large_project_fallback_uses_changed_and_planned_ranges(
                     for scan_type, work in scans:
                         assert "Seq Scan" not in scan_type, f"Fallback used Seq Scan: {stmt}"
                         assert work < 50, f"Fallback scanned too many rows ({work}): {stmt}"
+
+    # Verify order=scope cursor range seek across 507 open rows (page 2 & 3 must seek, not rescan).
+    p1, cur1 = store.list_items(
+        OWNER,
+        ItemQuery(project="src:big-src", state="open", order="scope", limit=200, read_at=now_ts),
+    )
+    assert len(p1) == 200 and cur1 is not None
+
+    seek_stmts: list[tuple[str, Any]] = []
+
+    def _before_seek(_c: Any, _cur: Any, stmt: str, params: Any, _ctx: Any, _many: bool) -> None:
+        if stmt.lstrip().upper().startswith("SELECT"):
+            seek_stmts.append((stmt, params))
+
+    event.listen(engine, "before_cursor_execute", _before_seek)
+    try:
+        p2, cur2 = store.list_items(
+            OWNER,
+            ItemQuery(
+                project="src:big-src",
+                state="open",
+                order="scope",
+                limit=200,
+                cursor=cur1,
+                read_at=now_ts,
+            ),
+        )
+        assert len(p2) == 200 and cur2 is not None
+        p3, cur3 = store.list_items(
+            OWNER,
+            ItemQuery(
+                project="src:big-src",
+                state="open",
+                order="scope",
+                limit=200,
+                cursor=cur2,
+                read_at=now_ts,
+            ),
+        )
+        assert len(p3) == 107 and cur3 is None
+    finally:
+        event.remove(engine, "before_cursor_execute", _before_seek)
+
+    seen_uids = {item["uid"] for item in [*p1, *p2, *p3]}
+    assert len(seen_uids) == 507
+
+    if is_pg:
+        page_works: list[int] = []
+        with engine.begin() as conn:
+            for stmt, params in seek_stmts:
+                if "task_board_items" not in stmt:
+                    continue
+                rows = conn.exec_driver_sql(
+                    f"EXPLAIN (ANALYZE, FORMAT JSON) {stmt}", params
+                ).scalar()
+                if isinstance(rows, list) and rows and isinstance(rows[0], dict):
+                    scans = []
+                    _collect_scan_work(rows[0]["Plan"], scans)
+                    for scan_type, work in scans:
+                        assert "Seq Scan" not in scan_type, f"Scope seek used Seq Scan: {stmt}"
+                        page_works.append(work)
+        # Page 2 skips the first 200 rows (<= 315 of 507); Page 3 skips the first 400 (<= 115).
+        assert len(page_works) >= 2
+        assert max(page_works) <= 320, f"Scope seek scanned too many rows: {page_works}"
+        assert min(page_works) <= 120, f"Page 3 did not seek past first 400 rows: {page_works}"
+
+    # Malformed `through` timestamp in a scope cursor must return 422 ReportError (never 500).
+    raw_cursor = json.loads(base64.urlsafe_b64decode(cur1.encode()))
+    raw_cursor["through"] = "not-a-timestamp"
+    bad_cursor = base64.urlsafe_b64encode(json.dumps(raw_cursor).encode()).decode()
+    with pytest.raises(ReportError) as bad_err:
+        store.list_items(
+            OWNER,
+            ItemQuery(
+                project="src:big-src", state="open", order="scope", limit=200, cursor=bad_cursor
+            ),
+        )
+    assert bad_err.value.code == "bad_value" and bad_err.value.path == "cursor"
 
 
 @pytest.mark.asyncio
