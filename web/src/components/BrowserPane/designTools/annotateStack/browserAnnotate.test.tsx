@@ -70,6 +70,24 @@ describe("browserAnchor", () => {
     expect(browserCommentPath("not a url")).toBe("");
   });
 
+  it("reads the shell's own '#id' and '.a.b' forms without doubling them", () => {
+    const shell = {
+      tag: "button",
+      id: "#buy",
+      classes: ".btn.primary.wide.extra",
+      text: "Checkout",
+    };
+    expect(elementSelector(shell)).toBe("button#buy.btn.primary.wide");
+    const anchor = buildBrowserAnchor({
+      url: PAGE,
+      kind: "element",
+      box: { x: 1, y: 2, w: 3, h: 4 },
+      hit: { element: shell, rect: { x: 1, y: 2, width: 3, height: 4 } },
+      viewport: { width: 800, height: 600 },
+    });
+    expect(anchor?.target).toMatchObject({ id: "buy", css: "button#buy.btn.primary.wide" });
+  });
+
   it("names an element by tag, id and its first three classes", () => {
     expect(elementSelector(HIT.element)).toBe("button#checkout.btn.primary.wide");
     expect(elementSelector({ tag: "DIV" })).toBe("div");

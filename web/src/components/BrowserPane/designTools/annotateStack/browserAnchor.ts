@@ -19,12 +19,17 @@ export interface PageBox {
 const MAX_SELECTOR_CLASSES = 3;
 const MAX_TEXT = 500;
 
-/** A short selector from the element's tag, id and first classes. */
+/** The element's id without the shell's leading "#". */
+function bareId(element: DesignModeElement): string {
+  return (element.id ?? "").replace(/^#/, "");
+}
+
+/** A short selector from the element's tag, id and first classes (the shell sends "#id", ".a.b"). */
 export function elementSelector(element: DesignModeElement): string {
   const tag = (element.tag || "").toLowerCase();
-  const id = element.id ? `#${element.id}` : "";
+  const id = bareId(element) ? `#${bareId(element)}` : "";
   const classes = (element.classes ?? "")
-    .split(/\s+/)
+    .split(/[\s.]+/)
     .filter(Boolean)
     .slice(0, MAX_SELECTOR_CLASSES)
     .map((name) => `.${name}`)
@@ -87,7 +92,7 @@ export function buildBrowserAnchor(input: {
       label: browserAnnotationLabel(kind, hit),
       css: hit && kind === "element" ? elementSelector(element) : "",
       tag: (element.tag ?? "").toLowerCase(),
-      id: element.id ?? "",
+      id: bareId(element),
       role: element.role ?? "",
       ariaLabel: element.ariaLabel ?? "",
       text,
