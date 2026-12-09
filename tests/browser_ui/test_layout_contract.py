@@ -568,6 +568,293 @@ def test_task_board_status_and_detail_layout(
     assert seen == {row["id"] for row in session_rows}
 
 
+def _rail_usage_account(
+    index: int, name: str, percent: float | None, now_epoch: float
+) -> dict[str, Any]:
+    def window(window_id: str, used: float | None, minutes: int) -> dict[str, Any]:
+        return {
+            "id": window_id,
+            "kind": "weekly" if window_id == "7d" else "session",
+            "label": window_id,
+            "group": None,
+            "percent_used": used,
+            "remaining_pct": None if used is None else 100 - used,
+            "window_minutes": minutes,
+            "resets_at": int(now_epoch + 3 * 3600),
+            "time_left_s": 3 * 3600,
+            "pace_pct": None,
+            "state": "ok",
+            "ahead_pts": None,
+            "used_value": None,
+        }
+
+    fresh = percent is not None
+    return {
+        "id": f"account-{index}",
+        "kind": "native",
+        "display_name": name,
+        "plan": "Pro" if index % 2 else None,
+        "band": None,
+        "product": "codex",
+        "details_url": None,
+        "renews_at": None,
+        "state": "ok" if fresh else "stale",
+        "reason": None if fresh else "stale_report",
+        "deciding_window": "7d",
+        "pace_pct": None,
+        "read_at": int(now_epoch - 60),
+        "age_s": 60,
+        "freshness": "fresh" if fresh else "old",
+        "mark": None,
+        "period": None,
+        "windows": [window("7d", percent, 10_080), window("5h", 9.0, 300)] if fresh else [],
+        "hosts": [],
+    }
+
+
+def _rail_host(host_id: str, level: str, now_epoch: float, *, cpu_basis: bool = False) -> dict:
+    return {
+        "host_id": host_id,
+        "owner": None,
+        "name": f"{host_id}.example.test",
+        "state": "online",
+        "since": int(now_epoch - 3600),
+        "last_snapshot": None,
+        "last_runner_count": 1,
+        "load_per_core": None if cpu_basis else 0.6,
+        "cpu_count": 8,
+        "cpu_pct": {"10s": 30.0, "60s": 28.0},
+        "level_basis": "cpu" if cpu_basis else "load",
+        "level": level,
+        "lines": {"heavy": 4.0, "new_session": 5.0},
+        "cpu_lines": {"heavy": 85.0, "new_session": 95.0},
+        "queued_children": 0,
+        "mem_pct": 48.0,
+    }
+
+
+@pytest.mark.parametrize(("width", "height"), [*_VIEWPORTS, (1440, 900)])
+def test_task_board_overview_rail_squeeze_and_account_order(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    """Hosts and Usage squeeze each other in the Overview rail; the account order is per user."""
+    now_epoch = time.time()
+    now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch))
+
+    def buckets(count: int, hours: int) -> list[dict[str, Any]]:
+        start = now_epoch - 86_400
+        return [
+            {
+                "index": index,
+                "from": time.strftime(
+                    "%Y-%m-%dT%H:%M:%SZ", time.gmtime(start + index * hours * 3600)
+                ),
+                "to": time.strftime(
+                    "%Y-%m-%dT%H:%M:%SZ", time.gmtime(start + (index + 1) * hours * 3600)
+                ),
+                "count": 0,
+                "items": [],
+            }
+            for index in range(count)
+        ]
+
+    empty = {"count": 0, "items": []}
+    browser_contract.json(
+        "/v1/me/tasks/overview",
+        {
+            "asOf": now_iso,
+            "project": None,
+            "tiles": dict.fromkeys(
+                (
+                    "done24",
+                    "done24Projects",
+                    "now",
+                    "otherOpen",
+                    "shelved",
+                    "stalled",
+                    "waitingTasks",
+                    "runningTasks",
+                ),
+                0,
+            ),
+            "waiting": {"decide": [], "stalled": []},
+            "now": {"total": 0, "items": []},
+            "timeline": {
+                "pastFrom": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch - 86_400)),
+                "now": now_iso,
+                "futureTo": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch + 43_200)),
+                "done24Total": 0,
+                "started24Total": 0,
+                "done6h": buckets(4, 6),
+                "done2h": buckets(12, 2),
+                "started6h": buckets(4, 6),
+                "started3h": buckets(8, 3),
+                "earlier": empty,
+                "future12h": empty,
+                "later": empty,
+                "unplannedTodo": empty,
+                "sourcesWithoutPlanned": [],
+            },
+            "projects": [],
+        },
+    )
+    browser_contract.json("/v1/me/tasks/attention", {"items": []})
+    browser_contract.json(
+        "/v1/info",
+        {
+            "task_board_enabled": True,
+            "task_board_native_attention_enabled": True,
+            "single_user": True,
+            "features": {},
+        },
+    )
+    browser_contract.json("/v1/me/tasks/sources", {"sources": []})
+    browser_contract.json("/v1/me/tasks", {"entries": [], "updated": now_iso})
+    browser_contract.json("/v1/me/tasks/history", {"entries": []})
+    browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
+    browser_contract.json(
+        "/v1/system/status",
+        {
+            "hosts": [
+                _rail_host("alpha", "spare", now_epoch),
+                _rail_host("bravo", "spare", now_epoch, cpu_basis=True),
+                _rail_host("charlie", "heavy_hold", now_epoch),
+                _rail_host("delta", "new_session_hold", now_epoch),
+                _rail_host("echo", "normal", now_epoch),
+            ],
+            "findings": [],
+            "level": "ok",
+        },
+    )
+    names = [
+        "Codex team workspace",
+        "Claude personal plan with a long account name",
+        "Gemini",
+        "Kimi Code",
+        "DeepSeek gateway",
+        "Example research pool",
+        "Example batch pool",
+    ]
+    accounts = [
+        _rail_usage_account(index, name, [98, 44, 31, 21.5, 12, 6, 3][index], now_epoch)
+        for index, name in enumerate(names)
+    ]
+    accounts.append(_rail_usage_account(7, "Stale example", None, now_epoch))
+    browser_contract.json(
+        "/v1/me/usage",
+        {
+            "schema_version": 1,
+            "generated_at": int(now_epoch),
+            "tiers": {},
+            "accounts": accounts,
+            "agents": {},
+        },
+    )
+    # The account order is stored with the board preferences on the server.
+    stored: dict[str, Any] = {"defaultView": "overview"}
+
+    def me(_request: Any) -> dict[str, Any]:
+        return {
+            "user_id": "local",
+            "is_admin": True,
+            "preferences": {"version": 1, "settings": {"task_board": dict(stored)}},
+        }
+
+    def save(request: Any) -> dict[str, Any]:
+        stored.update(json.loads(request.post_data)["value"])
+        return {"version": 1, "settings": {"task_board": dict(stored)}}
+
+    browser_contract.json("/v1/me", me)
+    browser_contract.json("/v1/me/preferences", lambda request: me(request)["preferences"])
+    browser_contract.json("/v1/me/preferences/task_board", save, method="PATCH")
+
+    page.set_viewport_size({"width": width, "height": height})
+    page.goto(appearance_url + "/frame/task-board")
+    rail = page.get_by_role("complementary", name="Hosts and usage", exact=True)
+    hosts = rail.get_by_role("region", name="Hosts", exact=True)
+    usage = rail.get_by_role("region", name="Usage", exact=True)
+    expect(usage).to_be_visible()
+    shots = Path(output_path)
+
+    def shoot(name: str) -> None:
+        # The rail can be taller than the viewport; shoot it whole, then restore the contract size.
+        page.set_viewport_size({"width": width, "height": 2400})
+        rail.screenshot(path=str(shots / f"task-board-rail-{name}-{width}.png"))
+        page.set_viewport_size({"width": width, "height": height})
+
+    def toggle_box_ok(name: str) -> None:
+        box = rail.get_by_role("button", name=re.compile(name)).bounding_box()
+        assert box is not None and box["height"] >= 34, box
+
+    # Folded: two hosts (those needing a look first) and five accounts; no links anywhere.
+    expect(hosts.get_by_role("article")).to_have_count(2)
+    expect(hosts.get_by_role("article").first).to_contain_text("charlie")
+    expect(usage.get_by_role("listitem")).to_have_count(5)
+    expect(rail.get_by_role("link")).to_have_count(0)
+    host_toggle = rail.get_by_role("button", name=re.compile("3 more hosts"))
+    expect(host_toggle).to_have_attribute("aria-expanded", "false")
+    expect(host_toggle).to_contain_text("usage steps aside while open")
+    usage_toggle = rail.get_by_role("button", name=re.compile("2 more accounts"))
+    expect(usage_toggle).to_contain_text("1 without a reading")
+    toggle_box_ok("3 more hosts")
+    toggle_box_ok("2 more accounts")
+    assert_layout(rail, f"task-board-rail-folded-{width}", shots)
+    shoot("folded")
+
+    # Hosts take the column; the usage block is not rendered.
+    host_toggle.click()
+    expect(usage).to_have_count(0)
+    expect(hosts.get_by_role("article")).to_have_count(5)
+    fold_hosts = rail.get_by_role("button", name=re.compile("Fold hosts"))
+    expect(fold_hosts).to_be_focused()
+    assert_layout(rail, f"task-board-rail-hosts-open-{width}", shots)
+    shoot("hosts-open")
+    fold_hosts.click()
+    expect(usage).to_be_visible()
+
+    # Usage takes the column from the top; the hosts are not rendered.
+    rail.get_by_role("button", name=re.compile("2 more accounts")).click()
+    expect(hosts).to_have_count(0)
+    expect(usage.get_by_role("listitem")).to_have_count(7)
+    expect(usage.get_by_text(re.compile("No reading: Stale example"))).to_be_visible()
+    fold_usage = rail.get_by_role("button", name=re.compile("Fold usage"))
+    expect(fold_usage).to_be_focused()
+    assert_layout(rail, f"task-board-rail-usage-open-{width}", shots)
+    shoot("usage-open")
+    fold_usage.click()
+    expect(hosts).to_be_visible()
+
+    # Reorder: arrows on every account; the order is saved and survives a reload.
+    usage.get_by_role("button", name="Reorder", exact=True).click()
+    expect(usage.get_by_role("listitem")).to_have_count(7)
+    expect(usage.get_by_role("button", name=f"Move {names[0]} up")).to_be_disabled()
+    move = usage.get_by_role("button", name="Move Kimi Code up")
+    move.click()
+    expect(usage.get_by_role("button", name="Move Kimi Code up")).to_be_focused()
+    assert_layout(rail, f"task-board-rail-order-{width}", shots)
+    shoot("order")
+    usage.get_by_role("button", name="Done", exact=True).click()
+    expect(usage.get_by_role("listitem").nth(2)).to_contain_text("Kimi Code")
+    deadline = time.monotonic() + 10
+    while "quotaOrder" not in stored and time.monotonic() < deadline:
+        page.wait_for_timeout(100)
+    assert stored.get("quotaOrder", [])[:4] == [
+        "account-0",
+        "account-1",
+        "account-3",
+        "account-2",
+    ], stored
+    assert stored.get("pinnedQuota") == []
+    page.reload()
+    expect(usage.get_by_role("listitem").nth(2)).to_contain_text("Kimi Code")
+    page.screenshot(path=str(shots / f"task-board-rail-page-{width}.png"), full_page=True)
+
+
 @pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
 def test_usage_pool_spend_layout(
     page: Page,

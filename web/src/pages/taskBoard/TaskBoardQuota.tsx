@@ -70,6 +70,12 @@ export function moveQuotaOrder(order: string[], shown: string[], id: string, ste
   if (from >= 0 && to >= 0 && to < next.length) [next[from], next[to]] = [next[to], next[from]];
   return [...next, ...order.filter((item) => !shown.includes(item))].slice(0, QUOTA_ORDER_LIMIT);
 }
+/** The moved row re-renders in a new place; keep focus on the arrow that moved it. */
+function keepFocus(button: HTMLButtonElement) {
+  requestAnimationFrame(() => {
+    if (button.isConnected && !button.disabled) button.focus();
+  });
+}
 export function QuotaMoveButtons({
   name,
   first,
@@ -87,7 +93,10 @@ export function QuotaMoveButtons({
         type="button"
         aria-label={t("quota.moveUp", { name })}
         disabled={first}
-        onClick={() => onMove(-1)}
+        onClick={(event) => {
+          keepFocus(event.currentTarget);
+          onMove(-1);
+        }}
       >
         <ArrowUpIcon className="size-3.5" aria-hidden="true" />
       </button>
@@ -95,7 +104,10 @@ export function QuotaMoveButtons({
         type="button"
         aria-label={t("quota.moveDown", { name })}
         disabled={last}
-        onClick={() => onMove(1)}
+        onClick={(event) => {
+          keepFocus(event.currentTarget);
+          onMove(1);
+        }}
       >
         <ArrowDownIcon className="size-3.5" aria-hidden="true" />
       </button>

@@ -1025,15 +1025,13 @@
 
 .tb-ov-rail-toggle b {
   flex: none;
+  align-self: flex-start;
   font-weight: 600;
 }
 
 .tb-ov-rail-toggle span {
   flex: 1;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   color: var(--muted-foreground);
 }
 
