@@ -1,10 +1,11 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Link, MemoryRouter, Route, Routes, useNavigate } from "react-router-dom";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { SESSION_NAVIGATION_STORAGE_KEY } from "@/lib/sessionNavigationPreferences";
 import { TASK_BOARD_PREFERENCES_EVENT } from "@/lib/userPreferencesSync";
 import type * as IdentityModule from "@/lib/identity";
+import type * as HostModule from "@/lib/host";
 import { TaskBoardRoute } from "./TaskBoardRoute";
 import { TaskBoardSettings } from "./TaskBoardSettings";
 import { createTaskBoardText } from "./taskBoardText";
@@ -27,11 +28,24 @@ const mocks = vi.hoisted(() => ({
   promptRevisions: {} as Record<string, string>,
   quota: null as UsageOverview | null,
   hosts: [] as { host_id: string; name: string }[],
+  server: "server-a",
+  viewer: "viewer-a" as string | null,
+  identityListeners: new Set<() => void>(),
 }));
 vi.mock("@/lib/CapabilitiesContext", () => ({ useServerInfo: () => mocks.info }));
 vi.mock("@/lib/identity", async (importOriginal) => ({
   ...(await importOriginal<typeof IdentityModule>()),
   authenticatedFetch: (...args: unknown[]) => mocks.fetch(...args),
+  getCurrentUserId: () => mocks.viewer,
+  resolveIdentity: async () => mocks.viewer,
+  subscribeIdentity: (listener: () => void) => {
+    mocks.identityListeners.add(listener);
+    return () => mocks.identityListeners.delete(listener);
+  },
+}));
+vi.mock("@/lib/host", async (importOriginal) => ({
+  ...(await importOriginal<typeof HostModule>()),
+  getOmnigentServerIdentity: () => mocks.server,
 }));
 const clients: QueryClient[] = [];
 const sockets: { send: ReturnType<typeof vi.fn>; onmessage?: (event: { data: string }) => void }[] =
@@ -211,6 +225,8 @@ function report(
 }
 beforeEach(() => {
   mocks.info = { task_board_enabled: true };
+  mocks.server = "server-a";
+  mocks.viewer = "viewer-a";
   mocks.fetch.mockReset();
   mocks.tasks.mockReset();
   mocks.sessions = [];
@@ -790,7 +806,13 @@ it("maps source tasks to routes and keeps unsafe source URLs as text", async () 
   expect(within(noPage).queryByRole("link", { name: "Open report" })).toBeNull();
   expect(await within(noPage).findByText("This task is closed.")).toBeTruthy();
   expect(document.querySelector('a[href^="javascript:"]')).toBeNull();
-  expect(mocks.fetch.mock.calls.every((call) => call.length === 1)).toBe(true);
+  for (const [path, options] of mocks.fetch.mock.calls) {
+    expect(options).toEqual(
+      String(path).startsWith("/v1/me/tasks/tree")
+        ? { signal: expect.any(AbortSignal) }
+        : undefined,
+    );
+  }
 });
 it("joins task waits with native prompts and opens real session links", async () => {
   enableBoard();
@@ -814,9 +836,10 @@ it("joins task waits with native prompts and opens real session links", async ()
   ).toBe("/c/child?elicitation=retry");
   const trigger = within(waiting).getByRole("button", { name: /Choose the retry budget/ });
   expect(trigger).toHaveAttribute("aria-expanded", "false");
+  const panelId = trigger.getAttribute("aria-controls")!;
   fireEvent.click(trigger);
-  expect(trigger).toHaveAttribute("aria-expanded", "true");
-  expect(document.getElementById(trigger.getAttribute("aria-controls")!)).toBe(
+  expect(waiting).not.toBeInTheDocument();
+  expect(document.getElementById(panelId)).toBe(
     screen.getByRole("complementary", { name: "Selected item details" }),
   );
   const detail = await screen.findByRole("region", { name: "Details: Choose the retry budget" });
@@ -828,6 +851,12 @@ it("joins task waits with native prompts and opens real session links", async ()
   });
   expect(within(changed).queryByText("65%")).toBeNull();
   expect(await within(changed).findByText("$1.90")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Back in details" }));
+  expect(
+    await screen.findByRole("region", { name: "Details: Choose the retry budget" }),
+  ).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "Back in details" }));
+  expect(await screen.findByRole("region", { name: "Waiting on me" })).toBeVisible();
 });
 
 it("uses socket liveness for file links and prefers live sessions over unknown ones", async () => {
@@ -875,7 +904,6 @@ it("uses socket liveness for file links and prefers live sessions over unknown o
     "href",
     "/c/first?file=%2Fworkspace%2Fstation.md",
   );
-  expect(waiting.getByRole("link", { name: "Open session: First runner" })).toBeTruthy();
 
   const relocated = { ...first, host_id: "other", updated_at: 10 };
   mocks.sessions = [relocated, second];
@@ -883,7 +911,6 @@ it("uses socket liveness for file links and prefers live sessions over unknown o
   await waitFor(() =>
     expect(detail.queryByRole("link", { name: "Open file in panel" })).toBeNull(),
   );
-  expect(waiting.getByRole("link", { name: "Open session: Second runner" })).toBeTruthy();
 
   // A move invalidates the original observation even after a return to the same host.
   mocks.sessions = [{ ...first, updated_at: 11 }, second];
@@ -904,7 +931,12 @@ it("uses socket liveness for file links and prefers live sessions over unknown o
   await waitFor(() =>
     expect(detail.queryByRole("link", { name: "Open file in panel" })).toBeNull(),
   );
-  expect(waiting.queryByRole("link", { name: /^Open session: .* runner$/ })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Back in details" }));
+  expect(
+    within(screen.getByRole("region", { name: "Waiting on me" })).queryByRole("link", {
+      name: /^Open session: .* runner$/,
+    }),
+  ).toBeNull();
 });
 it("counts user-visible cards once and updates after a parent passes an approval", async () => {
   enableBoard();
@@ -1589,7 +1621,7 @@ it("steps through the visible session rows with j and k", async () => {
   expect(within(panel).getByRole("region", { name: "Session details: First" })).toBeTruthy();
 });
 
-it("defaults to Overview with one task request and opens/closes Timeline #tab=tl", async () => {
+it("defaults to Overview with one task request and opens Timeline as a board tab", async () => {
   localStorage.setItem(SESSION_NAVIGATION_STORAGE_KEY, JSON.stringify({ showTaskBoard: true }));
   renderBoard();
   const overview = await screen.findByRole("region", { name: "Overview" });
@@ -1601,12 +1633,259 @@ it("defaults to Overview with one task request and opens/closes Timeline #tab=tl
   const tlPage = await screen.findByRole("region", { name: "Timeline · All projects" });
   expect(tlPage).toBeVisible();
 
-  // Close button uses React Router back navigation and returns cleanly to Overview.
-  fireEvent.click(within(tlPage).getByRole("button", { name: "Close timeline and return" }));
+  expect(screen.getByRole("radio", { name: "Timeline" })).toBeChecked();
+  fireEvent.click(screen.getByRole("radio", { name: "Overview" }));
   expect(await screen.findByRole("region", { name: "Overview" })).toBeVisible();
 });
 
-it("keeps Timeline close button visible on direct-link failure and avoids infinite detail spinner", async () => {
+it("restores the Sessions filter after another tab is opened", async () => {
+  enableBoard("sessions");
+  mocks.sessions = [{ id: "first", title: "First runner", status: "running" }];
+  renderBoard();
+  const search = await screen.findByRole("searchbox", { name: "Search sessions" });
+  fireEvent.change(search, { target: { value: "runner" } });
+  fireEvent.click(screen.getByRole("radio", { name: "History" }));
+  expect(await screen.findByRole("radio", { name: "Query" })).toBeChecked();
+  fireEvent.click(screen.getByRole("radio", { name: "Sessions" }));
+  expect(await screen.findByRole("searchbox", { name: "Search sessions" })).toHaveValue("runner");
+});
+
+it("restores the tab filter and scroll after Back from a real session route", async () => {
+  enableBoard("sessions");
+  mocks.sessions = [{ id: "first", title: "First runner", status: "running" }];
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  clients.push(client);
+  function SessionRoute() {
+    const navigate = useNavigate();
+    return (
+      <button type="button" onClick={() => navigate(-1)}>
+        Return to task board
+      </button>
+    );
+  }
+  render(
+    <QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={["/task-board"]}>
+        <Routes>
+          <Route
+            path="/task-board"
+            element={
+              <>
+                <Link to="/c/first">Open test session</Link>
+                <TaskBoardRoute />
+              </>
+            }
+          />
+          <Route path="/c/:id" element={<SessionRoute />} />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  fireEvent.change(await screen.findByRole("searchbox", { name: "Search sessions" }), {
+    target: { value: "runner" },
+  });
+  fireEvent.scroll(screen.getByTestId("task-board-scroll"), { target: { scrollTop: 120 } });
+  fireEvent.click(screen.getByRole("link", { name: "Open test session" }));
+  expect(screen.queryByRole("searchbox", { name: "Search sessions" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Return to task board" }));
+  expect(await screen.findByRole("searchbox", { name: "Search sessions" })).toHaveValue("runner");
+  expect(screen.getByTestId("task-board-scroll").scrollTop).toBe(120);
+});
+
+it("keeps a user's new scroll position when a short returned tab grows later", async () => {
+  enableBoard("sessions");
+  mocks.sessions = [{ id: "first", title: "First runner", status: "running" }];
+  let room = 200;
+  const offsets = new WeakMap<HTMLElement, number>();
+  const observers = new Set<() => void>();
+  function TestResizeObserver(callback: () => void) {
+    return {
+      observe: () => observers.add(callback),
+      disconnect: () => observers.delete(callback),
+    };
+  }
+  const height = vi
+    .spyOn(HTMLElement.prototype, "scrollHeight", "get")
+    .mockImplementation(() => room);
+  const top = Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop")!;
+  Object.defineProperty(Element.prototype, "scrollTop", {
+    configurable: true,
+    get(this: HTMLElement) {
+      return offsets.get(this) ?? 0;
+    },
+    set(this: HTMLElement, value: number) {
+      offsets.set(this, Math.min(value, room));
+    },
+  });
+  const originalObserver = globalThis.ResizeObserver;
+  globalThis.ResizeObserver = TestResizeObserver as unknown as typeof ResizeObserver;
+  onTestFinished(() => {
+    height.mockRestore();
+    Object.defineProperty(Element.prototype, "scrollTop", top);
+    globalThis.ResizeObserver = originalObserver;
+  });
+
+  renderBoard();
+  await screen.findByRole("searchbox", { name: "Search sessions" });
+  const scroll = screen.getByTestId("task-board-scroll");
+  const clickTab = (name: string) => fireEvent.click(screen.getByRole("radio", { name }));
+  fireEvent.scroll(scroll, { target: { scrollTop: 120 } });
+  clickTab("History");
+  room = 60;
+  clickTab("Sessions");
+  expect(scroll.scrollTop).toBe(60);
+  fireEvent.scroll(scroll, { target: { scrollTop: 20 } });
+  room = 200;
+  act(() => {
+    for (const callback of observers) callback();
+  });
+  expect(scroll.scrollTop).toBe(20);
+  clickTab("History");
+  clickTab("Sessions");
+  expect(scroll.scrollTop).toBe(20);
+});
+
+it("lists Timeline series whose last task closed today", async () => {
+  enableBoard("timeline");
+  const payload = emptyOverviewPayload();
+  const project = "finished-project";
+  const group = "released";
+  mocks.tasks.mockImplementation(async (path: string) => {
+    const url = new URL(path, "https://example.test");
+    if (url.pathname.endsWith("/overview")) {
+      return Response.json({
+        ...payload,
+        project: url.searchParams.get("project"),
+        timeline: {
+          ...payload.timeline,
+          closedScopes: [{ projectKey: project, groupId: group, name: "Released" }],
+        },
+        projects: [{ key: project, name: "Finished project", done24: 1 }],
+      });
+    }
+    return Response.json({ projects: [] });
+  });
+  renderBoard();
+  const choice = await screen.findByRole("option", { name: "Finished project" });
+  expect(choice).toHaveValue(project);
+  fireEvent.change(screen.getByRole("combobox", { name: "Timeline project" }), {
+    target: { value: project },
+  });
+  const series = await screen.findByRole("option", { name: "Released" });
+  expect(series).toHaveValue(`series:${group}`);
+  fireEvent.change(screen.getByRole("combobox", { name: "Timeline series" }), {
+    target: { value: `series:${group}` },
+  });
+  await waitFor(() =>
+    expect(mocks.tasks).toHaveBeenCalledWith(
+      `/v1/me/tasks/overview?project=${project}&group=${group}`,
+    ),
+  );
+});
+
+it("loads Overview and Timeline for a resolved anonymous viewer", async () => {
+  enableBoard("overview");
+  mocks.viewer = null;
+  const payload = emptyOverviewPayload();
+  mocks.tasks.mockImplementation(async (path: string) => {
+    if (path.startsWith("/v1/me/tasks/overview")) return Response.json(payload);
+    return Response.json({
+      projects: [{ key: "local-project", name: "Local project", series: [] }],
+    });
+  });
+  renderBoard();
+  expect(await screen.findByRole("region", { name: "Overview" })).toBeVisible();
+  fireEvent.click(screen.getByRole("radio", { name: "Timeline" }));
+  expect(await screen.findByRole("option", { name: "Local project" })).toBeVisible();
+  const timeline = screen.getByRole("region", { name: "Timeline · All projects" });
+  expect(timeline.querySelector(".tb-tl")).toBeVisible();
+  expect(mocks.tasks).toHaveBeenCalledWith("/v1/me/tasks/overview");
+  expect(mocks.tasks).toHaveBeenCalledWith("/v1/me/tasks/tree");
+});
+
+it("shares one query cache entry for the Tasks tree and Timeline selector", async () => {
+  enableBoard("routes");
+  const payload = emptyOverviewPayload();
+  mocks.tasks.mockImplementation(async (path: string) =>
+    Response.json(path.startsWith("/v1/me/tasks/overview") ? payload : { projects: [] }),
+  );
+  renderBoard();
+  await waitFor(() => expect(mocks.tasks).toHaveBeenCalledWith("/v1/me/tasks/tree"));
+  fireEvent.click(screen.getByRole("radio", { name: "Timeline" }));
+  expect(await screen.findByRole("region", { name: "Timeline · All projects" })).toBeVisible();
+  expect(clients[0].getQueryCache().findAll({ queryKey: ["taskBoard", "tree"] })).toHaveLength(1);
+});
+
+it.each(["server", "viewer"] as const)(
+  "clears the previous Timeline selector data when the %s changes",
+  async (dimension) => {
+    enableBoard("timeline");
+    const payload = emptyOverviewPayload();
+    const changeIdentity = (viewer: string | null) =>
+      act(() => {
+        mocks.viewer = viewer;
+        for (const listener of mocks.identityListeners) listener();
+      });
+    mocks.tasks.mockImplementation(async (path: string) => {
+      const query = new URL(path, "https://example.test");
+      const oldIdentity = mocks.server === "server-a" && mocks.viewer === "viewer-a";
+      if (query.pathname.endsWith("/overview")) {
+        const project = query.searchParams.get("project");
+        return Response.json({
+          ...payload,
+          project,
+          timeline: {
+            ...payload.timeline,
+            closedScopes:
+              oldIdentity && !project
+                ? [{ projectKey: "shared", groupId: "old-series", name: "Previous viewer series" }]
+                : [],
+          },
+          projects:
+            oldIdentity && !project
+              ? [
+                  { key: "previous", name: "Previous viewer project" },
+                  { key: "shared", name: "Shared" },
+                ]
+              : [{ key: "shared", name: "Shared" }],
+        });
+      }
+      return Response.json({
+        projects: [
+          {
+            key: "shared",
+            name: "Shared",
+            series: oldIdentity ? [{ id: "old-open", name: "Previous viewer open series" }] : [],
+          },
+        ],
+      });
+    });
+    renderBoard();
+    expect(await screen.findByRole("option", { name: "Previous viewer project" })).toBeVisible();
+    fireEvent.change(screen.getByRole("combobox", { name: "Timeline project" }), {
+      target: { value: "shared" },
+    });
+    expect(await screen.findByRole("option", { name: "Previous viewer series" })).toBeVisible();
+    expect(
+      await screen.findByRole("option", { name: "Previous viewer open series" }),
+    ).toBeVisible();
+    changeIdentity(null);
+    expect(screen.queryByRole("option", { name: "Previous viewer project" })).toBeNull();
+    expect(screen.queryByRole("option", { name: "Previous viewer series" })).toBeNull();
+    expect(screen.queryByRole("option", { name: "Previous viewer open series" })).toBeNull();
+    mocks.tasks.mockClear();
+    if (dimension === "server") mocks.server = "server-b";
+    changeIdentity(dimension === "server" ? "viewer-a" : "viewer-b");
+    await waitFor(() =>
+      expect(mocks.tasks).toHaveBeenCalledWith("/v1/me/tasks/overview?project=shared"),
+    );
+    expect(screen.queryByRole("option", { name: "Previous viewer project" })).toBeNull();
+    expect(screen.queryByRole("option", { name: "Previous viewer series" })).toBeNull();
+    expect(screen.queryByRole("option", { name: "Previous viewer open series" })).toBeNull();
+  },
+);
+
+it("keeps Timeline navigation available on direct-link failure and avoids infinite detail spinner", async () => {
   localStorage.setItem(SESSION_NAVIGATION_STORAGE_KEY, JSON.stringify({ showTaskBoard: true }));
   mocks.tasks.mockImplementation((path: string) => {
     if (path.startsWith("/v1/me/tasks/overview")) return Promise.reject(new Error("boom"));
@@ -1623,7 +1902,8 @@ it("keeps Timeline close button visible on direct-link failure and avoids infini
     </QueryClientProvider>,
   );
   const tlPage = await screen.findByRole("region", { name: "Timeline · All projects" });
-  expect(within(tlPage).getByRole("button", { name: "Close timeline and return" })).toBeVisible();
+  expect(within(tlPage).getByRole("combobox", { name: "Timeline project" })).toBeVisible();
+  expect(screen.getByRole("radio", { name: "Overview" })).toBeVisible();
   const panel = screen.getByRole("complementary", { name: "Selected item details" });
   expect(await within(panel).findByRole("alert")).toBeVisible();
 });

@@ -5,6 +5,7 @@ import { lazy, Suspense, useState } from "react";
 import { useProjects } from "@/hooks/useConversations";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { useBoardModal } from "./taskBoardLayers";
 import { Spinner } from "@/components/ui/spinner";
 
 const Composer = lazy(() =>
@@ -69,6 +70,7 @@ export function TaskBoardActions({
       : [{ kind: "new-session", label: t("actions.continueNew"), prompt: fallbackPrompt }];
   const inFrame = isFramePath();
   const [creating, setCreating] = useState(false);
+  const modal = useBoardModal();
   const [draft, setDraft] = useState<{ label: string; project: string; prompt: string } | null>(
     null,
   );
@@ -120,12 +122,21 @@ export function TaskBoardActions({
               project: projectName(action),
               prompt: action.prompt,
             });
+            modal.open();
           }}
         >
           {actionLabel ?? action.label}
         </Button>
       ))}
-      <Dialog open={draft !== null} onOpenChange={(open) => !open && !creating && setDraft(null)}>
+      <Dialog
+        open={draft !== null && modal.visible}
+        onOpenChange={(open) => {
+          if (!open && !creating) {
+            setDraft(null);
+            modal.close();
+          }
+        }}
+      >
         <DialogContent
           className="max-h-[90dvh] overflow-y-auto sm:max-w-4xl"
           aria-describedby={undefined}

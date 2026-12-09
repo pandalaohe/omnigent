@@ -1,15 +1,21 @@
-import { CalendarClockIcon, CheckIcon, ClockIcon, PlayIcon, XIcon } from "lucide-react";
+import { CalendarClockIcon, CheckIcon, ClockIcon, PlayIcon } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import * as PopoverPrimitive from "radix-ui/popover";
+import { useQueryClient } from "@tanstack/react-query";
 import { boardExitProps } from "@/lib/boardFrame";
 import { Link } from "@/lib/routing";
 import {
   buildNarrowTimelineModel,
   buildWideTimelineModel,
+  boardOverviewKey,
+  type OverviewResponse,
   type OverviewClosedItem,
   type OverviewTaskItem,
   type OverviewTimeline,
 } from "./taskBoardOverviewData";
 import { HOUR } from "./taskBoardRouteData";
+import { useTaskBoardTree } from "./taskBoardTreeData";
+import { useBoardReadScope } from "./taskBoardRead";
 import { formatDate, formatNumber, t } from "./taskBoardText";
 
 export interface TimelineTarget {
@@ -59,14 +65,16 @@ function BucketPopoverList({
           <ul>
             {doneItems.map((item) => (
               <li key={`${item.source}:${item.uid}`}>
-                <button
-                  type="button"
-                  onClick={() => onSelectTask({ source: item.source, uid: item.uid })}
-                >
-                  {item.key && <span className="tb-ov-key">{item.key}</span>}
-                  <span className="tb-tl-pop-title">{item.title}</span>
-                  <span className="tb-tl-pop-time">{shortClock(Date.parse(item.closedAt))}</span>
-                </button>
+                <PopoverPrimitive.Close asChild>
+                  <button
+                    type="button"
+                    onClick={() => onSelectTask({ source: item.source, uid: item.uid })}
+                  >
+                    {item.key && <span className="tb-ov-key">{item.key}</span>}
+                    <span className="tb-tl-pop-title">{item.title}</span>
+                    <span className="tb-tl-pop-time">{shortClock(Date.parse(item.closedAt))}</span>
+                  </button>
+                </PopoverPrimitive.Close>
               </li>
             ))}
           </ul>
@@ -92,18 +100,20 @@ function BucketPopoverList({
                     )}
                   </Link>
                 ) : (
-                  <button
-                    type="button"
-                    onClick={() => onSelectTask({ source: item.source, uid: item.uid })}
-                  >
-                    {item.key && <span className="tb-ov-key">{item.key}</span>}
-                    <span className="tb-tl-pop-title">{item.title}</span>
-                    {item.plannedAt && (
-                      <span className="tb-tl-pop-time">
-                        {shortClock(Date.parse(item.plannedAt))}
-                      </span>
-                    )}
-                  </button>
+                  <PopoverPrimitive.Close asChild>
+                    <button
+                      type="button"
+                      onClick={() => onSelectTask({ source: item.source, uid: item.uid })}
+                    >
+                      {item.key && <span className="tb-ov-key">{item.key}</span>}
+                      <span className="tb-tl-pop-title">{item.title}</span>
+                      {item.plannedAt && (
+                        <span className="tb-tl-pop-time">
+                          {shortClock(Date.parse(item.plannedAt))}
+                        </span>
+                      )}
+                    </button>
+                  </PopoverPrimitive.Close>
                 )}
               </li>
             ))}
@@ -704,23 +714,64 @@ export function TaskBoardTimeline({
 
 export function TaskBoardTimelinePage({
   timeline,
+  overview,
   scopeTitle,
   loading,
   error,
   onRetry,
-  onClose,
+  project,
+  series,
+  onScopeChange,
   onSelectTask,
 }: {
   timeline: OverviewTimeline | null;
+  overview?: OverviewResponse;
   scopeTitle?: string | null;
   loading?: boolean;
   error?: boolean;
   onRetry?: () => void;
-  onClose: () => void;
+  project: string | null;
+  series: string | null;
+  onScopeChange: (project: string | null, series?: string | null) => void;
   onSelectTask: (target: TimelineTarget) => void;
 }) {
+  const viewerScope = useBoardReadScope();
+  const tree = useTaskBoardTree(project, null);
+  const client = useQueryClient();
+  const projects = new Map<string, string | null>();
+  const groups = new Map<string, string | null>();
+  // Broader projections may already be cached from before the user narrowed the
+  // scope. Keep their choices available without issuing a broader request.
+  const cached = (key?: string) =>
+    client.getQueryData<OverviewResponse>(boardOverviewKey(viewerScope, key));
+  const readings = [cached(), project ? cached(project) : undefined, overview];
+  for (const reading of new Set(readings)) {
+    for (const { key, name } of reading?.projects ?? []) projects.set(key, name);
+    for (const scope of reading?.timeline?.closedScopes ?? []) {
+      if (!projects.has(scope.projectKey)) projects.set(scope.projectKey, null);
+      if (scope.projectKey === project && (!groups.has(scope.groupId) || scope.name)) {
+        groups.set(scope.groupId, scope.name);
+      }
+    }
+  }
+  for (const entry of tree.data?.projects ?? []) {
+    if (entry.name || !projects.has(entry.key)) projects.set(entry.key, entry.name);
+    if (entry.key !== project) continue;
+    for (const { id, name } of entry.series) {
+      if (name || !groups.has(id)) groups.set(id, name);
+    }
+  }
+  const hasProject = project !== null && projects.has(project);
+  const projectLabel =
+    (project && projects.get(project)) ||
+    scopeTitle ||
+    project ||
+    t("overview.timeline.allProjects");
   const heading = t("overview.timeline.pageTitle", {
-    scope: scopeTitle || t("overview.timeline.allProjects"),
+    scope:
+      series === null
+        ? projectLabel
+        : `${projectLabel} › ${groups.get(series) || series || t("tree.ungroupedSeries")}`,
   });
   return (
     <section className="tb-tl-page" aria-label={heading}>
@@ -730,15 +781,42 @@ export function TaskBoardTimelinePage({
           {heading}
         </h2>
         <span className="tb-ov-muted tb-ov-hide-sm">{t("overview.timeline.wideHint")}</span>
-        <button
-          type="button"
-          className="tb-tl-page-close"
-          aria-label={t("overview.timeline.close")}
-          title={t("overview.timeline.close")}
-          onClick={onClose}
+        <select
+          className="tb-filter-control"
+          aria-label={t("overview.timeline.project")}
+          value={project ?? ""}
+          onChange={(event) => onScopeChange(event.target.value || null)}
         >
-          <XIcon className="size-4" aria-hidden="true" />
-        </button>
+          <option value="">{t("overview.timeline.allProjects")}</option>
+          {project && !hasProject && <option value={project}>{projectLabel}</option>}
+          {[...projects]
+            .filter(([key]) => key !== "")
+            .map(([key, name]) => (
+              <option key={key} value={key}>
+                {name || key}
+              </option>
+            ))}
+        </select>
+        {project && (
+          <select
+            className="tb-filter-control"
+            aria-label={t("overview.timeline.series")}
+            value={series === null ? "" : `series:${series}`}
+            onChange={(event) =>
+              onScopeChange(project, event.target.value ? event.target.value.slice(7) : null)
+            }
+          >
+            <option value="">{t("overview.timeline.allSeries")}</option>
+            {series !== null && !groups.has(series) && (
+              <option value={`series:${series}`}>{series || t("tree.ungroupedSeries")}</option>
+            )}
+            {[...groups].map(([id, name]) => (
+              <option key={id} value={`series:${id}`}>
+                {name || id || t("tree.ungroupedSeries")}
+              </option>
+            ))}
+          </select>
+        )}
       </div>
       <div className="tb-ov-sect">
         <div className="tb-ov-sect-body">

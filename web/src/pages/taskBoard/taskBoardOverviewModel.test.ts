@@ -450,5 +450,11 @@ describe("overview timeline bucketing and session merge", () => {
     expect(parseTimelineHash("")).toEqual({ active: false, scope: null });
     expect(formatTimelineHash(null)).toBe("#tab=tl");
     expect(formatTimelineHash("proj-1")).toBe("#tab=tl&scope=project%3Aproj-1");
+    expect(parseTimelineHash(formatTimelineHash("parent:project", "series/blue"))).toEqual({
+      active: true,
+      scope: "parent:project",
+      series: "series/blue",
+    });
+    expect(parseTimelineHash(formatTimelineHash("proj-1", ""))).toMatchObject({ series: "" });
   });
 });

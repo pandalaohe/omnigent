@@ -2,6 +2,7 @@ import { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { QueryClientContext } from "@tanstack/react-query";
 import { PlusIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { useProjects } from "@/hooks/useConversations";
 import { taskBoardNativeAttentionAvailable } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -16,6 +17,7 @@ import {
 import type { BoardTask } from "./taskBoardData";
 import type { BoardSession } from "./taskBoardNative";
 import { t } from "./taskBoardText";
+import { useBoardModal } from "./taskBoardLayers";
 import {
   MAX_DISPLAY_CODE_POINTS,
   MAX_DISPLAY_COLUMNS,
@@ -78,7 +80,8 @@ function TaskNativeCreateBody({
 }) {
   const { data: projectsData, isSuccess: projectsLoaded } = useProjects({ enabled: true });
   const invalidate = useInvalidateAttention();
-  const titleInputRef = useRef<HTMLInputElement | null>(null);
+  const handledRequest = useRef<number | undefined>(undefined);
+  const { visible: modalVisible, open: openModal, close: closeModal } = useBoardModal();
 
   const [quickTitle, setQuickTitle] = useState("");
   const [expanded, setExpanded] = useState(false);
@@ -97,10 +100,11 @@ function TaskNativeCreateBody({
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!createRequest) return;
+    if (!createRequest || handledRequest.current === createRequest.seq) return;
+    handledRequest.current = createRequest.seq;
+    setExpanded(true);
+    openModal();
     if (pendingCommit) {
-      setExpanded(true);
-      titleInputRef.current?.focus();
       return;
     }
     setProjectId(createRequest.projectId);
@@ -108,9 +112,7 @@ function TaskNativeCreateBody({
     setSeriesChoice("");
     setNewSeriesName("");
     setError(null);
-    setExpanded(true);
-    titleInputRef.current?.focus();
-  }, [createRequest, pendingCommit]);
+  }, [createRequest, pendingCommit, openModal]);
 
   const projects = (Array.isArray(projectsData) ? projectsData : []).filter(
     (project): project is typeof project & { id: string } =>
@@ -173,6 +175,7 @@ function TaskNativeCreateBody({
     setPendingCommit(null);
     setError(null);
     setExpanded(false);
+    closeModal();
   };
 
   const submitCreate = async (titleInput: string, full: boolean) => {
@@ -330,202 +333,235 @@ function TaskNativeCreateBody({
     }
   };
 
-  return (
-    <div className="tb-qadd-wrap">
-      <form
-        className="tb-qadd-bar"
-        onSubmit={(event) => {
-          event.preventDefault();
-          void submitCreate(quickTitle, expanded);
-        }}
-      >
-        <input
-          ref={titleInputRef}
-          type="text"
-          aria-label={t("attn.create.quickLabel")}
-          placeholder={t("attn.create.quickPlaceholder")}
-          value={quickTitle}
-          disabled={busy}
-          onChange={(event) => setQuickTitle(event.target.value)}
-        />
-        <Button
-          size="sm"
-          type="button"
-          variant={expanded ? "secondary" : "default"}
-          aria-expanded={expanded}
-          onClick={() => setExpanded(!expanded)}
-        >
-          <PlusIcon size={14} aria-hidden="true" />
-          {t("attn.create.newTask")}
-        </Button>
-      </form>
+  const dialogOpen = expanded && modalVisible;
+  const titleField = (
+    <input
+      type="text"
+      aria-label={t("attn.create.quickLabel")}
+      placeholder={t("attn.create.quickPlaceholder")}
+      value={quickTitle}
+      disabled={busy}
+      onChange={(event) => setQuickTitle(event.target.value)}
+    />
+  );
+  const errorMessage = error && (
+    <p role="alert" className="tb-attn-error">
+      {error}
+    </p>
+  );
 
-      {expanded && (
-        <div className="tb-qadd-form">
-          <div className="tb-qadd-grid">
-            <label className="tb-qadd-field">
-              <span className="tb-qadd-label-row">
-                <span>{t("attn.create.key")}</span>
-                <span
-                  className={`tb-qadd-col-counter${keyOver ? " is-over" : ""}`}
-                  data-testid="native-create-key-counter"
-                >
-                  {t("attn.create.colCounter", { used: keyWidth, limit: MAX_DISPLAY_COLUMNS })}
-                </span>
-              </span>
-              <input
-                type="text"
-                placeholder={t("attn.create.keyPlaceholder")}
-                value={keyText}
-                aria-invalid={Boolean(keyFieldError) || undefined}
-                onChange={(event) => setKeyText(event.target.value)}
-              />
-              {keyFieldError && (
-                <span role="alert" className="tb-qadd-field-err">
-                  {keyFieldError}
-                </span>
-              )}
-            </label>
-            <label className="tb-qadd-field">
-              {t("attn.create.project")}
-              <select
-                value={projectId}
-                onChange={(event) => {
-                  setProjectId(event.target.value);
-                  setSeriesChoice("");
-                }}
-              >
-                <option value="">{t("tag.noProject")}</option>
-                {projectId && !projects.some((p) => p.id === projectId) && requestedProjectName && (
-                  <option value={projectId}>{requestedProjectName}</option>
-                )}
-                {projects.map((project) => (
-                  <option key={project.id} value={project.id}>
-                    {project.name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="tb-qadd-field">
-              {t("attn.create.series")}
-              <select
-                value={seriesChoice}
-                onChange={(event) => setSeriesChoice(event.target.value)}
-              >
-                <option value="">{t("attn.create.noSeries")}</option>
-                {availableSeries.map((series) => (
-                  <option key={series.id} value={series.id}>
-                    {clipDisplayWidth(series.name)}
-                  </option>
-                ))}
-                <option value={NEW_SERIES_VALUE}>{t("attn.create.newSeries")}</option>
-              </select>
-            </label>
-            {isNewSeries && (
+  return (
+    <Dialog
+      open={dialogOpen}
+      onOpenChange={(open) => {
+        setExpanded(open);
+        if (open) openModal();
+        else closeModal();
+      }}
+    >
+      <div className="tb-qadd-wrap">
+        <form
+          className="tb-qadd-bar"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void submitCreate(quickTitle, false);
+          }}
+        >
+          {!dialogOpen && titleField}
+          <DialogTrigger asChild>
+            <Button size="sm" type="button" disabled={busy}>
+              <PlusIcon size={14} aria-hidden="true" />
+              {t("attn.create.newTask")}
+            </Button>
+          </DialogTrigger>
+        </form>
+
+        <DialogContent
+          aria-describedby={undefined}
+          className="max-h-[90dvh] overflow-y-auto sm:max-w-xl max-sm:max-w-[calc(100%-24px)]"
+        >
+          <DialogTitle>{t("attn.create.newTask")}</DialogTitle>
+          <form
+            className="tb-qadd-form"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void submitCreate(quickTitle, true);
+            }}
+          >
+            <label className="tb-qadd-field">{titleField}</label>
+            <div className="tb-qadd-grid">
               <label className="tb-qadd-field">
                 <span className="tb-qadd-label-row">
-                  <span>{t("attn.create.newSeriesName")}</span>
+                  <span>{t("attn.create.key")}</span>
                   <span
-                    className={`tb-qadd-col-counter${seriesOver ? " is-over" : ""}`}
-                    data-testid="native-create-series-counter"
+                    className={`tb-qadd-col-counter${keyOver ? " is-over" : ""}`}
+                    data-testid="native-create-key-counter"
                   >
-                    {t("attn.create.colCounter", { used: seriesWidth, limit: MAX_DISPLAY_COLUMNS })}
+                    {t("attn.create.colCounter", { used: keyWidth, limit: MAX_DISPLAY_COLUMNS })}
                   </span>
                 </span>
                 <input
                   type="text"
-                  placeholder={t("attn.create.newSeriesPlaceholder")}
-                  value={newSeriesName}
-                  aria-invalid={Boolean(seriesFieldError) || undefined}
-                  onChange={(event) => setNewSeriesName(event.target.value)}
+                  placeholder={t("attn.create.keyPlaceholder")}
+                  value={keyText}
+                  aria-invalid={Boolean(keyFieldError) || undefined}
+                  onChange={(event) => setKeyText(event.target.value)}
                 />
-                {seriesFieldError && (
+                {keyFieldError && (
                   <span role="alert" className="tb-qadd-field-err">
-                    {seriesFieldError}
+                    {keyFieldError}
                   </span>
                 )}
               </label>
-            )}
-            <label className="tb-qadd-field">
-              {t("attn.owner.label")}
-              <select value={owner} onChange={(event) => setOwner(event.target.value)}>
-                <option value="user">{t("attn.owner.me")}</option>
-                {liveSessions.map((session) => (
-                  <option key={session.id} value={`session:${session.id}`}>
-                    {session.title || session.id}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="tb-qadd-field">
-              {t("attn.expected.label")}
-              <select
-                value={expectedPreset}
-                onChange={(event) => setExpectedPreset(event.target.value)}
-              >
-                <option value="default">{t("attn.create.expectedDefault")}</option>
-                <option value="4h">{t("attn.create.expected4h")}</option>
-                <option value="24h">{t("attn.create.expected24h")}</option>
-                <option value="72h">{t("attn.create.expected72h")}</option>
-                <option value="custom">{t("attn.create.expectedCustom")}</option>
-              </select>
-            </label>
-            {expectedPreset === "custom" && (
               <label className="tb-qadd-field">
-                {t("attn.create.expectedCustom")}
-                <input
-                  type="datetime-local"
-                  value={expectedCustom}
-                  onChange={(event) => setExpectedCustom(event.target.value)}
-                />
+                {t("attn.create.project")}
+                <select
+                  value={projectId}
+                  onChange={(event) => {
+                    setProjectId(event.target.value);
+                    setSeriesChoice("");
+                  }}
+                >
+                  <option value="">{t("tag.noProject")}</option>
+                  {projectId &&
+                    !projects.some((p) => p.id === projectId) &&
+                    requestedProjectName && (
+                      <option value={projectId}>{requestedProjectName}</option>
+                    )}
+                  {projects.map((project) => (
+                    <option key={project.id} value={project.id}>
+                      {project.name}
+                    </option>
+                  ))}
+                </select>
               </label>
-            )}
-          </div>
-          <label className="tb-qadd-field">
-            {t("attn.create.tags")}
-            <input
-              type="text"
-              placeholder={t("attn.create.tagsPlaceholder")}
-              value={tagsText}
-              onChange={(event) => setTagsText(event.target.value)}
-            />
-          </label>
-          <label className="tb-qadd-field">
-            {t("attn.create.checklist")}
-            <textarea
-              rows={2}
-              placeholder={t("attn.create.checklistPlaceholder")}
-              value={checklistText}
-              onChange={(event) => setChecklistText(event.target.value)}
-            />
-          </label>
-          <div className="tb-qadd-actions">
-            {pendingCommit ? (
-              <Button size="sm" variant="ghost" type="button" onClick={resetForm}>
-                {t("attn.create.startNew")}
+              <label className="tb-qadd-field">
+                {t("attn.create.series")}
+                <select
+                  value={seriesChoice}
+                  onChange={(event) => setSeriesChoice(event.target.value)}
+                >
+                  <option value="">{t("attn.create.noSeries")}</option>
+                  {availableSeries.map((series) => (
+                    <option key={series.id} value={series.id}>
+                      {clipDisplayWidth(series.name)}
+                    </option>
+                  ))}
+                  <option value={NEW_SERIES_VALUE}>{t("attn.create.newSeries")}</option>
+                </select>
+              </label>
+              {isNewSeries && (
+                <label className="tb-qadd-field">
+                  <span className="tb-qadd-label-row">
+                    <span>{t("attn.create.newSeriesName")}</span>
+                    <span
+                      className={`tb-qadd-col-counter${seriesOver ? " is-over" : ""}`}
+                      data-testid="native-create-series-counter"
+                    >
+                      {t("attn.create.colCounter", {
+                        used: seriesWidth,
+                        limit: MAX_DISPLAY_COLUMNS,
+                      })}
+                    </span>
+                  </span>
+                  <input
+                    type="text"
+                    placeholder={t("attn.create.newSeriesPlaceholder")}
+                    value={newSeriesName}
+                    aria-invalid={Boolean(seriesFieldError) || undefined}
+                    onChange={(event) => setNewSeriesName(event.target.value)}
+                  />
+                  {seriesFieldError && (
+                    <span role="alert" className="tb-qadd-field-err">
+                      {seriesFieldError}
+                    </span>
+                  )}
+                </label>
+              )}
+              <label className="tb-qadd-field">
+                {t("attn.owner.label")}
+                <select value={owner} onChange={(event) => setOwner(event.target.value)}>
+                  <option value="user">{t("attn.owner.me")}</option>
+                  {liveSessions.map((session) => (
+                    <option key={session.id} value={`session:${session.id}`}>
+                      {session.title || session.id}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="tb-qadd-field">
+                {t("attn.expected.label")}
+                <select
+                  value={expectedPreset}
+                  onChange={(event) => setExpectedPreset(event.target.value)}
+                >
+                  <option value="default">{t("attn.create.expectedDefault")}</option>
+                  <option value="4h">{t("attn.create.expected4h")}</option>
+                  <option value="24h">{t("attn.create.expected24h")}</option>
+                  <option value="72h">{t("attn.create.expected72h")}</option>
+                  <option value="custom">{t("attn.create.expectedCustom")}</option>
+                </select>
+              </label>
+              {expectedPreset === "custom" && (
+                <label className="tb-qadd-field">
+                  {t("attn.create.expectedCustom")}
+                  <input
+                    type="datetime-local"
+                    value={expectedCustom}
+                    onChange={(event) => setExpectedCustom(event.target.value)}
+                  />
+                </label>
+              )}
+            </div>
+            <label className="tb-qadd-field">
+              {t("attn.create.tags")}
+              <input
+                type="text"
+                placeholder={t("attn.create.tagsPlaceholder")}
+                value={tagsText}
+                onChange={(event) => setTagsText(event.target.value)}
+              />
+            </label>
+            <label className="tb-qadd-field">
+              {t("attn.create.checklist")}
+              <textarea
+                rows={2}
+                placeholder={t("attn.create.checklistPlaceholder")}
+                value={checklistText}
+                onChange={(event) => setChecklistText(event.target.value)}
+              />
+            </label>
+            <div className="tb-qadd-actions">
+              {pendingCommit ? (
+                <Button size="sm" variant="ghost" type="button" onClick={resetForm}>
+                  {t("attn.create.startNew")}
+                </Button>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  type="button"
+                  onClick={() => {
+                    setExpanded(false);
+                    closeModal();
+                  }}
+                >
+                  {t("attn.cancel")}
+                </Button>
+              )}
+              <Button
+                size="sm"
+                type="submit"
+                disabled={busy || (!pendingCommit && (!quickTitle.trim() || formBlocked))}
+              >
+                {pendingCommit ? t("attn.create.retryRemaining") : t("attn.create.submit")}
               </Button>
-            ) : (
-              <Button size="sm" variant="ghost" type="button" onClick={() => setExpanded(false)}>
-                {t("attn.cancel")}
-              </Button>
-            )}
-            <Button
-              size="sm"
-              type="button"
-              disabled={busy || (!pendingCommit && (!quickTitle.trim() || formBlocked))}
-              onClick={() => void submitCreate(quickTitle, true)}
-            >
-              {pendingCommit ? t("attn.create.retryRemaining") : t("attn.create.submit")}
-            </Button>
-          </div>
-        </div>
-      )}
-
-      {error && (
-        <p role="alert" className="tb-attn-error">
-          {error}
-        </p>
-      )}
-    </div>
+            </div>
+            {errorMessage}
+          </form>
+        </DialogContent>
+        {!dialogOpen && errorMessage}
+      </div>
+    </Dialog>
   );
 }

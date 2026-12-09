@@ -1,4 +1,3 @@
-import { useState } from "react";
 import {
   ActivityIcon,
   CheckIcon,
@@ -24,6 +23,7 @@ import type {
 import { TaskBoardHostRail } from "./TaskBoardHostRail";
 import { TaskBoardTimeline, type TimelineTarget } from "./TaskBoardTimeline";
 import { formatNumber, t } from "./taskBoardText";
+import { useBoardTabState } from "./taskBoardTabState";
 
 const WAIT_KIND_ICONS = {
   card: MessageSquareIcon,
@@ -111,7 +111,7 @@ export function TaskBoardOverview({
   onSelectSession: (sessionId: string) => void;
   onSelectProject: (projectKey: string) => void;
 }) {
-  const [quietOpen, setQuietOpen] = useState(false);
+  const [quietOpen, setQuietOpen] = useBoardTabState("overview.quietOpen", false);
   const { overview, waitKinds, waitCount, stalledCount, activeProjects, quietProjects } = merged;
   const tiles = overview.tiles;
   const cardCount = waitKinds.find((k) => k.id === "card")?.items.length ?? 0;

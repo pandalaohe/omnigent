@@ -23,6 +23,7 @@ vi.mock("@/lib/CapabilitiesContext", () => ({ useServerInfo: () => mocks.info })
 vi.mock("@/lib/identity", async (importOriginal) => ({
   ...(await importOriginal<typeof IdentityModule>()),
   authenticatedFetch: (...args: unknown[]) => mocks.fetch(...args),
+  getCurrentUserId: () => "viewer",
 }));
 
 const clients: QueryClient[] = [];

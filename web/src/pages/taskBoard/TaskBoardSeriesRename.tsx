@@ -1,6 +1,7 @@
 import { useRef, useState } from "react";
 import { PencilIcon } from "lucide-react";
 import { useQueryClient } from "@tanstack/react-query";
+import { Dialog, DialogContent, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import {
   formatAttentionError,
   renameNativeSeries,
@@ -14,6 +15,7 @@ import {
   hasInvalidDisplayChars,
 } from "./taskBoardWidth";
 import { t } from "./taskBoardText";
+import { useBoardModal } from "./taskBoardLayers";
 
 interface RenameDraft {
   reqId: number;
@@ -23,7 +25,6 @@ interface RenameDraft {
   error: string | null;
 }
 
-/** Inline rename of one native series: pencil toggle plus a form with the 20-column counter. */
 export function TaskBoardSeriesRename({
   projectId,
   seriesId,
@@ -38,6 +39,7 @@ export function TaskBoardSeriesRename({
   const reqSeq = useRef(0);
   const invalidateAttention = useInvalidateAttention();
   const client = useQueryClient();
+  const modal = useBoardModal();
   const open = renaming?.target === target ? renaming : null;
   const trimmed = open ? open.draft.trim() : "";
   const width = open ? displayWidth(trimmed) : 0;
@@ -67,7 +69,7 @@ export function TaskBoardSeriesRename({
       curr !== null && curr.target === submitted.target && curr.reqId === submitted.reqId;
     try {
       await renameNativeSeries({ project: projectId, series_id: seriesId, name: trimmed });
-      setRenaming((curr) => (same(curr) ? null : curr));
+      if (reqSeq.current === submitted.reqId) close();
       invalidateAttention();
       void client.invalidateQueries({ queryKey: ["taskBoard", "tree"] });
       void client.invalidateQueries({ queryKey: ["taskBoard", "scopeOpen"] });
@@ -77,68 +79,85 @@ export function TaskBoardSeriesRename({
       );
     }
   };
+  const close = () => {
+    setRenaming(null);
+    modal.close();
+  };
   return (
-    <>
-      <button
-        type="button"
-        className="rt-route-pin"
-        aria-label={t("attn.series.rename")}
-        title={t("attn.series.rename")}
-        onClick={() =>
-          setRenaming(
-            open
-              ? null
-              : { reqId: ++reqSeq.current, target, draft: name, busy: false, error: null },
-          )
+    <Dialog
+      open={open !== null && modal.visible}
+      onOpenChange={(visible) => {
+        if (!visible) {
+          close();
+          return;
         }
-      >
-        <PencilIcon size={13} aria-hidden="true" />
-      </button>
-      {open && (
-        <form
-          className="rt-series-rename"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void submit();
-          }}
+        setRenaming({ reqId: ++reqSeq.current, target, draft: name, busy: false, error: null });
+        modal.open();
+      }}
+    >
+      <DialogTrigger asChild>
+        <button
+          type="button"
+          className="rt-route-pin"
+          aria-label={t("attn.series.rename")}
+          title={t("attn.series.rename")}
         >
-          <div className="rt-series-rename-row">
-            <input
-              type="text"
-              aria-label={t("attn.series.renameLabel")}
-              value={open.draft}
-              disabled={open.busy}
-              aria-invalid={Boolean(fieldError || open.error) || undefined}
-              onChange={(event) => setRenaming({ ...open, draft: event.target.value, error: null })}
-            />
-            <span className={`tb-qadd-col-counter${over ? " is-over" : ""}`}>
-              {t("attn.create.colCounter", { used: width, limit: MAX_DISPLAY_COLUMNS })}
-            </span>
-          </div>
-          {(fieldError || open.error) && (
-            <p role="alert" className="tb-qadd-field-err">
-              {fieldError ?? open.error}
-            </p>
-          )}
-          <div className="rt-series-rename-actions">
-            <button
-              type="submit"
-              className="tb-filter-control"
-              disabled={open.busy || !trimmed || Boolean(fieldError)}
-            >
-              {t("attn.series.save")}
-            </button>
-            <button
-              type="button"
-              className="tb-filter-control"
-              disabled={open.busy}
-              onClick={() => setRenaming(null)}
-            >
-              {t("attn.cancel")}
-            </button>
-          </div>
-        </form>
+          <PencilIcon size={13} aria-hidden="true" />
+        </button>
+      </DialogTrigger>
+      {open && (
+        <DialogContent
+          aria-describedby={undefined}
+          className="max-h-[90dvh] overflow-y-auto max-sm:max-w-[calc(100%-24px)]"
+        >
+          <DialogTitle>{t("attn.series.rename")}</DialogTitle>
+          <form
+            className="rt-series-rename"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void submit();
+            }}
+          >
+            <div className="rt-series-rename-row">
+              <input
+                type="text"
+                aria-label={t("attn.series.renameLabel")}
+                value={open.draft}
+                disabled={open.busy}
+                aria-invalid={Boolean(fieldError || open.error) || undefined}
+                onChange={(event) =>
+                  setRenaming({ ...open, draft: event.target.value, error: null })
+                }
+              />
+              <span className={`tb-qadd-col-counter${over ? " is-over" : ""}`}>
+                {t("attn.create.colCounter", { used: width, limit: MAX_DISPLAY_COLUMNS })}
+              </span>
+            </div>
+            {(fieldError || open.error) && (
+              <p role="alert" className="tb-qadd-field-err">
+                {fieldError ?? open.error}
+              </p>
+            )}
+            <div className="rt-series-rename-actions">
+              <button
+                type="submit"
+                className="tb-filter-control"
+                disabled={open.busy || !trimmed || Boolean(fieldError)}
+              >
+                {t("attn.series.save")}
+              </button>
+              <button
+                type="button"
+                className="tb-filter-control"
+                disabled={open.busy}
+                onClick={close}
+              >
+                {t("attn.cancel")}
+              </button>
+            </div>
+          </form>
+        </DialogContent>
       )}
-    </>
+    </Dialog>
   );
 }

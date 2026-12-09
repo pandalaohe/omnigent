@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { authenticatedFetch } from "@/lib/identity";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { useBoardModal } from "./taskBoardLayers";
 import { Link } from "@/lib/routing";
 import { boardExitProps } from "@/lib/boardFrame";
 import { isOpenTask, taskIdentity, type BoardTask } from "./taskBoardData";
@@ -466,6 +467,11 @@ export function TaskRelationsBlock({
   onSelect: (task: BoardTask) => void;
 }) {
   const [overlay, setOverlay] = useState<"up" | "down" | null>(null);
+  const modal = useBoardModal();
+  const show = (side: "up" | "down") => {
+    setOverlay(side);
+    modal.open();
+  };
   const refs = relationLookupRefs([...base.up.shown, ...base.down.shown]);
   const lookup = useTaskLookup(refs, ready);
   const sides = useMemo(
@@ -487,17 +493,25 @@ export function TaskRelationsBlock({
             name={t("card.upstream")}
             side={sides.up}
             onSelect={onSelect}
-            onMore={() => setOverlay("up")}
+            onMore={() => show("up")}
           />
           <RelationSide
             name={t("card.downstream")}
             side={sides.down}
             onSelect={onSelect}
-            onMore={() => setOverlay("down")}
+            onMore={() => show("down")}
           />
         </div>
       )}
-      <Dialog open={overlay !== null} onOpenChange={(open) => !open && setOverlay(null)}>
+      <Dialog
+        open={overlay !== null && modal.visible}
+        onOpenChange={(open) => {
+          if (!open) {
+            setOverlay(null);
+            modal.close();
+          }
+        }}
+      >
         <DialogContent
           className="tb-card-overlay max-h-[85dvh] overflow-y-auto sm:max-w-2xl"
           aria-describedby={undefined}

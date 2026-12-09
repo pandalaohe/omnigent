@@ -175,6 +175,7 @@ import {
   useSearchParams,
 } from "@/lib/routing";
 import { SidebarHeaderActions, SidebarSearchButton } from "./SidebarHeaderActions";
+import { stripBasePath } from "@/lib/basePath";
 import omnigentWordmark from "@/assets/omnigent-wordmark.svg";
 import { Button } from "@/components/ui/button";
 import { OmniGlassSurface } from "@/components/OmniGlassSurface";
@@ -692,6 +693,7 @@ type SelectionScope = "sessions" | "projects";
 interface SidebarProps {
   open: boolean;
   onClose: () => void;
+  replaceOverlayOnNavigate?: boolean;
   /**
    * Pin a peeking sidebar fully open (the in-sidebar toggle shown while
    * peeking). Optional (defaults to a no-op) so the sidebar renders standalone
@@ -1003,6 +1005,7 @@ function inboxBadgeLabel(count: number, incomplete: boolean, capped: boolean): s
 function SidebarImpl({
   open,
   onClose,
+  replaceOverlayOnNavigate,
   onOpen,
   dragProgress = null,
   onOpenSearch,
@@ -1176,6 +1179,12 @@ function SidebarImpl({
     if (e.defaultPrevented) return;
     if (e.button !== 0) return;
     if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    if (replaceOverlayOnNavigate && e.currentTarget.origin === window.location.origin) {
+      const { pathname, search, hash } = e.currentTarget;
+      e.preventDefault();
+      navigate({ pathname: stripBasePath(pathname), search, hash }, { replace: true });
+      return;
+    }
     if (isMobileViewport() && !isSideBySideSidebarViewport()) onClose();
   });
   // A search result that opens its row closes the phone's menu, as a section link does.

@@ -262,6 +262,9 @@ def test_card_shows_ten_relations_and_pages_the_rest(card_page, page: Page, widt
     # One lookup per page of 50, only for folds that are open.
     assert all(len(refs) <= 50 for refs in calls[before:]), calls[before:]
     assert len(calls) - before == 2, calls[before:]
+    page.go_back()
+    expect(overlay).not_to_be_visible()
+    expect(card).to_be_visible()
 
 
 PROBE = """([root, i, block]) => {

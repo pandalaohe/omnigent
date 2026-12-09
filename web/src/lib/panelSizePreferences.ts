@@ -32,6 +32,8 @@ export interface PanelSizePreferences {
   projectSessionPanelWidthPx?: number;
   /** Width for the Files tree docked beside a file in the workspace. */
   filesTreeWidthPx?: number;
+  taskBoardTreeWidthPx?: number;
+  taskBoardDocsTreeWidthPx?: number;
   /** The Files tree's share of the page it's docked in, between 0 and 1. */
   filesTreeShare?: number;
   /** The share of a session's Changes review that its file tree takes. */
@@ -50,6 +52,8 @@ const WIDTH_KEYS = [
   "commentsPanelWidthPx",
   "projectSessionPanelWidthPx",
   "filesTreeWidthPx",
+  "taskBoardTreeWidthPx",
+  "taskBoardDocsTreeWidthPx",
 ] as const satisfies readonly (keyof PanelSizePreferences)[];
 
 const SHARE_KEYS = [

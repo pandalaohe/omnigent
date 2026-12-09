@@ -19,6 +19,7 @@ import {
   XIcon,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { PaneResizeHandle } from "@/components/PaneResizeHandle";
 import { Segmented } from "@/components/ui/segmented";
 import { Spinner } from "@/components/ui/spinner";
 import { showToast } from "@/components/ui/toast";
@@ -84,6 +85,8 @@ import {
   type TaskBoardFollowsPayload,
 } from "./taskBoardFollowsData";
 import { formatDate, formatNumber, t } from "./taskBoardText";
+import { useTaskBoardPaneWidth } from "./useTaskBoardPaneWidth";
+import { useBoardTabState } from "./taskBoardTabState";
 import "./taskBoardRoutes.css";
 
 export { BoardPager } from "./BoardPane";
@@ -364,18 +367,20 @@ function TaskRowList({
 
 function ProjectTimelineFoldBody({
   projectKey,
+  seriesId,
   sessions,
   scheduled,
   onSelectTask,
   onExpandTimeline,
 }: {
   projectKey: string;
+  seriesId: string | null;
   sessions: BoardSession[];
   scheduled: BoardSchedule[];
   onSelectTask: (target: TimelineTarget) => void;
-  onExpandTimeline?: (projectKey: string | null) => void;
+  onExpandTimeline?: (projectKey: string | null, seriesId?: string | null) => void;
 }) {
-  const overviewQuery = useTaskBoardOverview(projectKey, true);
+  const overviewQuery = useTaskBoardOverview(projectKey, true, seriesId);
   const merged = useMemo(() => {
     const raw = overviewQuery.data;
     if (!raw || !raw.waiting || !raw.timeline || !raw.tiles) return null;
@@ -401,7 +406,15 @@ function ProjectTimelineFoldBody({
       <TaskBoardTimeline timeline={merged.timeline} mode="narrow" onSelectTask={onSelectTask} />
       {onExpandTimeline && (
         <div className="tb-tree-tl-actions">
-          <button type="button" className="tb-ov-btn" onClick={() => onExpandTimeline(projectKey)}>
+          <button
+            type="button"
+            className="tb-ov-btn"
+            onClick={() =>
+              seriesId === null
+                ? onExpandTimeline(projectKey)
+                : onExpandTimeline(projectKey, seriesId)
+            }
+          >
             <ExpandIcon className="size-3.5" aria-hidden="true" />
             {t("tree.timelineExpand")}
           </button>
@@ -572,7 +585,7 @@ export interface TaskBoardRoutesProps {
   onSelect: (task: BoardTask, contextTasks?: BoardTask[]) => void;
   onSelectTaskRef?: (target: TimelineTarget) => void;
   onScopeTasksChange?: (tasks: BoardTask[]) => void;
-  onExpandTimeline?: (projectKey: string | null) => void;
+  onExpandTimeline?: (projectKey: string | null, seriesId?: string | null) => void;
   onOpenHistory?: (projectKey: string, groupId: string) => void;
 }
 
@@ -588,6 +601,7 @@ export function TaskBoardRoutes({
   onExpandTimeline,
   onOpenHistory,
 }: TaskBoardRoutesProps) {
+  const { container, resize } = useTaskBoardPaneWidth("tasks");
   const queryClient = useQueryClient();
   const info = useServerInfo();
   const nativeAttentionOn = taskBoardNativeAttentionAvailable(info);
@@ -603,10 +617,13 @@ export function TaskBoardRoutes({
   const [selectedGroup, setSelectedGroup] = useState<string | null>(
     filters.project !== undefined && filters.group !== undefined ? filters.group : null,
   );
-  const [searchText, setSearchText] = useState("");
-  const [watchingOnly, setWatchingOnly] = useState(false);
-  const [mobileTreeOpen, setMobileTreeOpen] = useState(false);
-  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
+  const [searchText, setSearchText] = useBoardTabState("tasks.search", "");
+  const [watchingOnly, setWatchingOnly] = useBoardTabState("tasks.watchingOnly", false);
+  const [mobileTreeOpen, setMobileTreeOpen] = useBoardTabState("tasks.mobileTreeOpen", false);
+  const [expandedIds, setExpandedIds] = useBoardTabState<Set<string>>(
+    "tasks.expanded",
+    () => new Set(),
+  );
   const [displayedNotices, setDisplayedNotices] = useState<TaskBoardFollowNotice[]>([]);
   const ackedNoticeKeysRef = useRef<Set<string>>(new Set());
   const serverAckedKeysRef = useRef<Set<string>>(new Set());
@@ -625,12 +642,15 @@ export function TaskBoardRoutes({
 
   // Sync URL filter changes (e.g. clicking a project on Overview) into tree selection.
   useEffect(() => {
-    if (filters.project !== undefined && filters.project !== selectedProject) {
+    if (
+      filters.project !== undefined &&
+      (filters.project !== selectedProject || (filters.group ?? null) !== selectedGroup)
+    ) {
       userSelectedScopeRef.current = true;
       setSelectedProject(filters.project);
       setSelectedGroup(filters.group !== undefined ? filters.group : null);
     }
-  }, [filters.project, filters.group, selectedProject]);
+  }, [filters.project, filters.group, selectedProject, selectedGroup]);
 
   const treeQuery = useTaskBoardTree(selectedProject, selectedGroup, true);
   const followsQuery = useTaskBoardFollows(true);
@@ -907,7 +927,7 @@ export function TaskBoardRoutes({
         parent: undefined,
       });
     },
-    [filters, onFilterChange],
+    [filters, onFilterChange, setMobileTreeOpen],
   );
 
   const selectSeries = useCallback(
@@ -923,7 +943,7 @@ export function TaskBoardRoutes({
         parent: undefined,
       });
     },
-    [filters, onFilterChange],
+    [filters, onFilterChange, setMobileTreeOpen],
   );
 
   const followedKeys = useMemo(
@@ -1017,14 +1037,17 @@ export function TaskBoardRoutes({
     [dismissingNoticeId, queryClient],
   );
 
-  const toggleExpand = useCallback((id: string) => {
-    setExpandedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  }, []);
+  const toggleExpand = useCallback(
+    (id: string) => {
+      setExpandedIds((prev) => {
+        const next = new Set(prev);
+        if (next.has(id)) next.delete(id);
+        else next.add(id);
+        return next;
+      });
+    },
+    [setExpandedIds],
+  );
 
   const handleOpenTask = useCallback(
     (task: BoardTask) => {
@@ -1510,11 +1533,18 @@ export function TaskBoardRoutes({
           </Link>
         </section>
       ) : (
-        <div className="tb-tree-layout">
+        <div
+          ref={container}
+          className="tb-tree-layout"
+          style={{ "--tb-tree-width": `${resize.width}px` } as React.CSSProperties}
+        >
           <nav
             className={`tb-tree-nav ${mobileTreeOpen ? "mopen" : ""}`}
             aria-label={t("tree.navLabel")}
           >
+            <div className="tb-tree-resize">
+              <PaneResizeHandle resize={resize} grip />
+            </div>
             <div className="tb-tree-follows-slot" data-tree-follows-slot="true">
               <section className="tb-tree-follows" aria-label={t("tree.followsHeading")}>
                 <div className="tb-tree-sec-head">
@@ -1827,6 +1857,7 @@ export function TaskBoardRoutes({
                 >
                   <ProjectTimelineFoldBody
                     projectKey={activeProject}
+                    seriesId={activeGroup}
                     sessions={sessions}
                     scheduled={scheduled}
                     onSelectTask={handleTimelineSelectTask}

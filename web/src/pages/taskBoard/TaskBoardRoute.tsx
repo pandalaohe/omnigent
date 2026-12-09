@@ -36,6 +36,7 @@ function TaskBoardContent() {
 export function TaskBoardRoute() {
   return (
     <PageScroll
+      data-testid="task-board-scroll"
       maxWidthClassName="max-w-none"
       className="flex flex-col"
       contentClassName="flex flex-1 flex-col px-3 sm:px-6"

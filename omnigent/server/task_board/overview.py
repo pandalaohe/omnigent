@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import Integer, cast, func, or_, select
+from sqlalchemy import Integer, cast, func, null, or_, select
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import (
@@ -325,6 +325,15 @@ def _source_last_write_time(source: SqlTaskBoardSource) -> str | None:
     return None
 
 
+def _group_display_name(body: Mapping[str, Any]) -> str | None:
+    group = body.get("omnigent.ai:group")
+    if isinstance(group, Mapping):
+        raw = group.get("name")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return None
+
+
 class OverviewOpenIndex:
     """Per-workspace-and-owner incremental index of open visible task summaries.
 
@@ -373,6 +382,7 @@ class OverviewOpenIndex:
         wall_now: float,
         *,
         project: str | None = None,
+        group: str | None = None,
     ) -> tuple[list[_OpenItemSummary], _OwnerOverviewState | None]:
         """Synchronize and return (open_items, pending_state); publish via ``commit``."""
         key = (current_workspace_id(), owner)
@@ -396,21 +406,24 @@ class OverviewOpenIndex:
             )
             return [], empty_state
 
-        # Cold single-project read uses ix_task_board_items_project_closed.
-        if project is not None and (full or state is None):
-            rows = list(
-                session.scalars(
-                    select(SqlTaskBoardItem).where(
-                        *scope_fn(SqlTaskBoardItem, owner),
-                        SqlTaskBoardItem.project_key == project,
-                        SqlTaskBoardItem.closed_key.is_(None),
-                        SqlTaskBoardItem.gone_at.is_(None),
-                        SqlTaskBoardItem.source_id.in_(visible_ids),
-                    )
-                )
+        # A selected series uses the project/group/closed index even when the
+        # owner-wide cache is warm. Synchronizing that cache would walk unrelated work.
+        if project is not None and (group is not None or full):
+            stmt = select(SqlTaskBoardItem).where(
+                *scope_fn(SqlTaskBoardItem, owner),
+                SqlTaskBoardItem.project_key == project,
+                SqlTaskBoardItem.closed_key.is_(None),
+                SqlTaskBoardItem.gone_at.is_(None),
+                SqlTaskBoardItem.source_id.in_(visible_ids),
             )
+            if group is not None:
+                stmt = stmt.where(SqlTaskBoardItem.group_id == group)
             return (
-                [_summarize_open_row(row) for row in rows if row.progress in OPEN_PROGRESS],
+                [
+                    _summarize_open_row(row)
+                    for row in session.scalars(stmt)
+                    if row.progress in OPEN_PROGRESS
+                ],
                 None,
             )
 
@@ -585,6 +598,7 @@ def read_task_board_overview(
     owner: str,
     *,
     project: str | None = None,
+    group: str | None = None,
     project_owner: str | None = None,
     include_unowned_projects: bool = False,
     now: float | None = None,
@@ -605,6 +619,7 @@ def read_task_board_overview(
                 index,
                 owner,
                 project=project,
+                group=group,
                 project_owner=project_owner,
                 include_unowned_projects=include_unowned_projects,
                 session_lookup=store.session_lookup,
@@ -848,6 +863,7 @@ def _build_overview_with_state(
     owner: str,
     *,
     project: str | None = None,
+    group: str | None = None,
     project_owner: str | None = None,
     include_unowned_projects: bool = False,
     session_lookup: Callable[[Session, str, set[str]], dict[str, int | None]] | None = None,
@@ -876,7 +892,7 @@ def _build_overview_with_state(
     visible_ids = sorted(visible_sources)
 
     open_items, pending_state = open_index.sync(
-        session, scope_fn, owner, visible_sources, wall_now, project=project
+        session, scope_fn, owner, visible_sources, wall_now, project=project, group=group
     )
 
     # Indexed planned_key read for the next-12h window (ix_task_board_items_planned_key).
@@ -898,6 +914,8 @@ def _build_overview_with_state(
         )
         if project is not None:
             planned_stmt = planned_stmt.where(SqlTaskBoardItem.project_key == project)
+        if group is not None:
+            planned_stmt = planned_stmt.where(SqlTaskBoardItem.group_id == group)
         for row in session.scalars(planned_stmt):
             if row.progress in OPEN_PROGRESS:
                 planned_window_items[(row.source_id, row.uid)] = _summarize_open_row(row)
@@ -924,6 +942,7 @@ def _build_overview_with_state(
 
     # Read past-24h closed detail items via ix_task_board_items_closed_key / project_closed.
     closed_items: list[tuple[SqlTaskBoardItem, float]] = []
+    closed_scopes: dict[tuple[str, str], str | None] = {}
     closed_truncated = False
     if visible_ids:
         closed_stmt = select(SqlTaskBoardItem).where(
@@ -936,6 +955,8 @@ def _build_overview_with_state(
         )
         if project is not None:
             closed_stmt = closed_stmt.where(SqlTaskBoardItem.project_key == project)
+        if group is not None:
+            closed_stmt = closed_stmt.where(SqlTaskBoardItem.group_id == group)
         fetched_closed = list(
             session.scalars(
                 closed_stmt.order_by(
@@ -952,6 +973,9 @@ def _build_overview_with_state(
             if row.progress in OPEN_PROGRESS or row.closed_key is None:
                 continue
             closed_items.append((row, float(row.closed_key)))
+            scope = (row.project_key or "", row.group_id or "")
+            if closed_scopes.get(scope) is None:
+                closed_scopes[scope] = _group_display_name(row.body or {})
 
     # Project stats aggregation.
     proj_stats: dict[str, dict[str, int]] = {}
@@ -974,35 +998,38 @@ def _build_overview_with_state(
 
     exact_done2h_counts: list[int] | None = None
     if closed_truncated and visible_ids:
-        # Single indexed aggregate over [past_from, as_of] on ix_task_board_items_closed_key /
-        # ix_task_board_items_project_closed yields exact 24h totals, per-project totals,
-        # and exact 2h/6h timeline buckets in one query even for non-hour-aligned cutoffs.
-        bucket_expr = cast(
-            func.floor((SqlTaskBoardItem.closed_key - past_from) / 7200.0),
-            Integer,
-        )
-        agg_stmt = (
-            select(SqlTaskBoardItem.project_key, bucket_expr, func.count())
-            .where(
-                *scope_fn(SqlTaskBoardItem, owner),
-                SqlTaskBoardItem.closed_key.is_not(None),
-                SqlTaskBoardItem.closed_key >= past_from,
-                SqlTaskBoardItem.closed_key <= as_of,
-                SqlTaskBoardItem.gone_at.is_(None),
-                SqlTaskBoardItem.source_id.in_(visible_ids),
-                SqlTaskBoardItem.progress.notin_(tuple(OPEN_PROGRESS)),
-            )
-            .group_by(SqlTaskBoardItem.project_key, bucket_expr)
+        # Both summaries share the same indexed 24h range. Keep bucket counts
+        # and distinct series separate so their result sizes do not multiply.
+        recent = select(
+            SqlTaskBoardItem.project_key, SqlTaskBoardItem.group_id, SqlTaskBoardItem.closed_key
+        ).where(
+            *scope_fn(SqlTaskBoardItem, owner),
+            SqlTaskBoardItem.closed_key >= past_from,
+            SqlTaskBoardItem.closed_key <= as_of,
+            SqlTaskBoardItem.gone_at.is_(None),
+            SqlTaskBoardItem.source_id.in_(visible_ids),
+            SqlTaskBoardItem.progress.notin_(tuple(OPEN_PROGRESS)),
         )
         if project is not None:
-            agg_stmt = agg_stmt.where(SqlTaskBoardItem.project_key == project)
+            recent = recent.where(SqlTaskBoardItem.project_key == project)
+        if group is not None:
+            recent = recent.where(SqlTaskBoardItem.group_id == group)
+        closures = recent.cte("recent_closures")
+        bucket_expr = cast(func.floor((closures.c.closed_key - past_from) / 7200.0), Integer)
+        bucket_counts = select(closures.c.project_key, null(), bucket_expr, func.count()).group_by(
+            closures.c.project_key, bucket_expr
+        )
+        series = select(closures.c.project_key, closures.c.group_id, null(), null()).distinct()
         exact_by_project: dict[str, int] = {}
         exact_done2h_counts = [0] * 12
-        for raw_pk, raw_idx, raw_cnt in session.execute(agg_stmt):
-            cnt = int(raw_cnt)
-            if cnt <= 0:
-                continue
+        for raw_pk, raw_group, raw_idx, raw_cnt in session.execute(
+            bucket_counts.union_all(series)
+        ):
             pk = str(raw_pk or "")
+            if raw_cnt is None:
+                closed_scopes.setdefault((pk, str(raw_group or "")), None)
+                continue
+            cnt = int(raw_cnt)
             exact_by_project[pk] = exact_by_project.get(pk, 0) + cnt
             if raw_idx is not None:
                 idx2 = max(0, min(11, int(raw_idx)))
@@ -1310,6 +1337,10 @@ def _build_overview_with_state(
             "futureTo": utc_text(future_to),
             "done24Total": done24_total,
             "started24Total": len(started_recent),
+            "closedScopes": [
+                {"projectKey": key, "groupId": group_id, "name": name}
+                for (key, group_id), name in sorted(closed_scopes.items())
+            ],
             "done6h": done_6h,
             "done2h": done_2h,
             "started6h": started_6h,

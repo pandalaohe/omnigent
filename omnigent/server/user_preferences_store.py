@@ -2343,7 +2343,9 @@ class _BoardDocFilter(BaseModel):
 
 @with_config(ConfigDict(extra="forbid", strict=True))
 class _BoardPreferences(TypedDict, total=False):
-    defaultView: Literal["sessions", "routes", "log", "history", "today"]
+    defaultView: Literal[
+        "overview", "sessions", "routes", "timeline", "documents", "history", "log", "today"
+    ]
     defaultMode: _BoardRouteMode
     theme: Literal["system", "light", "dark"]
     palette: Literal["omni", "dracula", "github", "catppuccin", "gruvbox", "solarized", "nord"]

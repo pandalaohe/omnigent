@@ -1,7 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { authenticatedFetch } from "@/lib/identity";
 import type { BoardTask } from "./taskBoardData";
-import { readBoardJson } from "./taskBoardRead";
+import { readBoardJson, useBoardReadScope } from "./taskBoardRead";
 import { useBoardCadence } from "./taskBoardPreferences";
 import { markLookupSummary, type TaskRef } from "./taskBoardCardData";
 
@@ -53,19 +53,22 @@ const MAX_SCOPE_PAGES = 2;
 
 export function useTaskBoardTree(project: string | null, group: string | null, enabled = true) {
   const cadence = useBoardCadence();
+  const viewerScope = useBoardReadScope();
   return useQuery({
-    queryKey: ["taskBoard", "tree", project, group],
+    queryKey: ["taskBoard", "tree", viewerScope, project, group],
     enabled,
-    queryFn: () => {
+    queryFn: ({ signal }) => {
       const params = new URLSearchParams();
       if (project !== null) params.set("project", project);
       if (project !== null && group !== null) params.set("group", group);
       const query = params.toString();
       return readBoardJson<TaskBoardTreePayload>(
         query ? `/v1/me/tasks/tree?${query}` : "/v1/me/tasks/tree",
+        signal,
       );
     },
-    placeholderData: (previous) => previous,
+    placeholderData: (previous, query) =>
+      query?.queryKey[2] === viewerScope ? previous : undefined,
     refetchInterval: cadence,
     refetchOnWindowFocus: false,
     retry: false,

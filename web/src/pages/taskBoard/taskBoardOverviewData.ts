@@ -1,5 +1,6 @@
 import { useQuery } from "@tanstack/react-query";
-import { readBoardJson, type BoardTask, type TaskProgress } from "./taskBoardData";
+import type { BoardTask, TaskProgress } from "./taskBoardData";
+import { readBoardJson, useBoardReadScope } from "./taskBoardRead";
 import type { BoardSchedule, BoardSession } from "./taskBoardNative";
 import { useBoardCadence } from "./taskBoardPreferences";
 import { DAY, HOUR } from "./taskBoardRouteData";
@@ -55,12 +56,19 @@ export interface OverviewTimelineList<T = OverviewTaskItem> {
   items: T[];
 }
 
+export interface OverviewClosedScope {
+  projectKey: string;
+  groupId: string;
+  name: string | null;
+}
+
 export interface OverviewTimeline {
   pastFrom: string;
   now: string;
   futureTo: string;
   done24Total: number;
   started24Total: number;
+  closedScopes?: OverviewClosedScope[];
   done6h: OverviewTimelineBucket<OverviewClosedItem>[];
   done2h: OverviewTimelineBucket<OverviewClosedItem>[];
   started6h: OverviewTimelineBucket<OverviewTaskItem>[];
@@ -144,6 +152,7 @@ export interface MergedOverview {
 export interface TimelineHashState {
   active: boolean;
   scope: string | null;
+  series?: string | null;
 }
 
 export function parseTimelineHash(hash: string): TimelineHashState {
@@ -154,12 +163,17 @@ export function parseTimelineHash(hash: string): TimelineHashState {
   const rawScope = params.get("scope");
   if (!rawScope) return { active: true, scope: null };
   const scope = rawScope.startsWith("project:") ? rawScope.slice("project:".length) : rawScope;
-  return { active: true, scope: scope || null };
+  return {
+    active: true,
+    scope: scope || null,
+    ...(scope && params.has("series") ? { series: params.get("series") } : {}),
+  };
 }
 
-export function formatTimelineHash(scope: string | null): string {
+export function formatTimelineHash(scope: string | null, series?: string | null): string {
   if (!scope) return "#tab=tl";
-  return `#tab=tl&scope=${encodeURIComponent(`project:${scope}`)}`;
+  const group = series == null ? "" : `&series=${encodeURIComponent(series)}`;
+  return `#tab=tl&scope=${encodeURIComponent(`project:${scope}`)}${group}`;
 }
 
 export function mergeOverviewWithSessions(
@@ -669,16 +683,26 @@ export function buildWideTimelineModel(
 }
 
 /** Fixed-schedule poll of GET /v1/me/tasks/overview (no WS re-list invalidations). */
-export function useTaskBoardOverview(project?: string | null, enabled = true) {
+export function boardOverviewKey(scope: string, project?: string | null, series?: string | null) {
+  return ["taskBoard", "overview", scope, project ?? "", series ?? null] as const;
+}
+
+export function useTaskBoardOverview(
+  project?: string | null,
+  enabled = true,
+  series?: string | null,
+) {
   const cadence = useBoardCadence();
+  const scope = useBoardReadScope();
   return useQuery({
-    queryKey: ["taskBoard", "overview", project ?? ""],
+    queryKey: boardOverviewKey(scope, project, series),
     enabled,
-    queryFn: () => {
+    queryFn: ({ signal }) => {
       const params = new URLSearchParams();
       if (project) params.set("project", project);
+      if (project && series != null) params.set("group", series);
       const qs = params.toString();
-      return readBoardJson<OverviewResponse>(`/v1/me/tasks/overview${qs ? `?${qs}` : ""}`);
+      return readBoardJson<OverviewResponse>(`/v1/me/tasks/overview${qs ? `?${qs}` : ""}`, signal);
     },
     refetchInterval: () => {
       const configured = cadence();

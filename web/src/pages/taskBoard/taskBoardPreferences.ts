@@ -19,17 +19,35 @@ import { DEFAULT_PAGE_UNITS } from "./boardPaging";
 
 export const BOARD_PREFERENCES_KEY = TASK_BOARD_STORAGE_KEY;
 export const QUOTA_ORDER_LIMIT = 64;
-export const boardViews = ["overview", "sessions", "routes", "history"] as const;
+export const boardViews = [
+  "overview",
+  "sessions",
+  "routes",
+  "timeline",
+  "documents",
+  "history",
+] as const;
 export const legacyBoardViews = ["log", "today"] as const;
 export const routeModes = ["group", "project", "host", "time"] as const;
 export type BoardView = (typeof boardViews)[number];
 export type AnyBoardView = BoardView | (typeof legacyBoardViews)[number];
+export type BoardPage = AnyBoardView | "settings";
+
+export function boardPageFromHash(hash: string): BoardPage | undefined {
+  const tab = new URLSearchParams(hash.slice(1)).get("tab");
+  if (tab === "tl") return "timeline";
+  if (tab === "settings") return tab;
+  return boardViews.find((view) => view === tab) ?? legacyBoardViews.find((view) => view === tab);
+}
 export interface SavedBoardView extends SavedBoardFilter {
   mode: RouteMode;
   foldShelved?: boolean;
   foldedLanes?: string[];
 }
-export type BoardViewControls = ReturnType<typeof useBoardFilters> & {
+export type BoardViewControls = Pick<
+  ReturnType<typeof useBoardFilters>,
+  "filters" | "onFilterChange"
+> & {
   sidePanel: ReturnType<typeof useBoardSidePanel>;
   preferences: BoardPreferences;
   updatePreferences: (change: BoardPreferenceChange) => boolean;
