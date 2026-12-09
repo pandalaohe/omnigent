@@ -18,6 +18,7 @@ import type { useBoardSidePanel } from "./SidePanel";
 import { DEFAULT_PAGE_UNITS } from "./boardPaging";
 
 export const BOARD_PREFERENCES_KEY = TASK_BOARD_STORAGE_KEY;
+export const QUOTA_ORDER_LIMIT = 64;
 export const boardViews = ["overview", "sessions", "routes", "history"] as const;
 export const legacyBoardViews = ["log", "today"] as const;
 export const routeModes = ["group", "project", "host", "time"] as const;
@@ -48,7 +49,8 @@ export interface BoardPreferences {
   focus: string[];
   aliases: Record<string, string>;
   hiddenSources: string[];
-  pinnedQuota: string[];
+  /** Usage account ids in the user's order; unplaced accounts follow by highest use. */
+  quotaOrder: string[];
   hostAliases: Record<string, string>;
   pins: RoutePins;
   laneOrder: string[];
@@ -70,7 +72,7 @@ export const boardDefaults: BoardPreferences = {
   focus: [],
   aliases: {},
   hiddenSources: [],
-  pinnedQuota: [],
+  quotaOrder: [],
   defaultView: "overview",
   defaultMode: "group",
   theme: "system",
@@ -200,7 +202,10 @@ function readPreferences(): { preferences: BoardPreferences; storage: StorageSta
         watch: choice(value.watch, [60, 70, 75, 80, 85, 90], 80),
         focus: strings(value.focus),
         hiddenSources: strings(value.hiddenSources),
-        pinnedQuota: [...new Set(strings(value.pinnedQuota))].slice(0, 4),
+        // Accounts pinned by earlier versions lead the order until the next order save clears them.
+        quotaOrder: [
+          ...new Set([...strings(value.pinnedQuota), ...strings(value.quotaOrder)]),
+        ].slice(0, QUOTA_ORDER_LIMIT),
         aliases: stringRecord(value.aliases),
         hostAliases: stringRecord(value.hostAliases),
         pins: { groups: strings(value.pins?.groups), tasks: strings(value.pins?.tasks) },
@@ -262,7 +267,11 @@ export function useBoardPreferences() {
       return state.storage !== "memory";
     }
     try {
-      queueUserPreferencePatch("task_board", { ...change, ...(hostAliases && { hostAliases }) });
+      queueUserPreferencePatch("task_board", {
+        ...change,
+        ...(change.quotaOrder && { pinnedQuota: [] }),
+        ...(hostAliases && { hostAliases }),
+      });
       const fresh = readPreferences();
       setState({ ...fresh, preferences: { ...fresh.preferences, ...selection.current } });
       return true;

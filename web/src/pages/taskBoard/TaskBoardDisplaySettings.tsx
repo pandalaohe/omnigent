@@ -17,7 +17,7 @@ import type { TaskSource } from "./taskBoardData";
 import type { UsageAccountView } from "@/pages/usageBoard/usageBoardData";
 import { formatDate, t } from "./taskBoardText";
 import { BoardIdentityMark, BoardProjectBullet } from "./BoardIdentityMark";
-import { quotaAccounts } from "./TaskBoardQuota";
+import { moveQuotaOrder, QuotaMoveButtons, quotaAccounts } from "./TaskBoardQuota";
 import { hostLabel } from "./boardTags";
 import { PersonalAttentionSettingsSection } from "./TaskAttentionSettings";
 
@@ -150,6 +150,7 @@ export function TaskBoardDisplaySettings({
   accounts: UsageAccountView[];
   hosts?: SystemStatusHost[];
 }) {
+  const ordered = quotaAccounts(accounts, preferences.quotaOrder);
   const pick = (
     key: "lodStation" | "lodPhase" | "boardHours" | "watch",
     options: number[],
@@ -311,34 +312,38 @@ export function TaskBoardDisplaySettings({
         <PersonalAttentionSettingsSection />
         <section>
           <h2>{t("band.quota")}</h2>
-          <Row label={t("display.pins")} hint={t("display.pinsHint")}>
-            <div className="tb-setting-chips">
-              {quotaAccounts(accounts, []).map((account) => {
-                const pinned = preferences.pinnedQuota.includes(account.id);
-                return (
-                  <button
-                    type="button"
-                    key={account.id}
-                    aria-pressed={pinned}
-                    disabled={!pinned && preferences.pinnedQuota.length >= 4}
-                    onClick={() =>
-                      update({
-                        pinnedQuota: pinned
-                          ? preferences.pinnedQuota.filter((id) => id !== account.id)
-                          : [...preferences.pinnedQuota, account.id],
-                      })
-                    }
-                  >
+          <Row label={t("display.quotaOrder")} hint={t("display.quotaOrderHint")}>
+            {ordered.length ? (
+              <ol className="tb-quota-order" aria-label={t("display.quotaOrder")}>
+                {ordered.map((account, index) => (
+                  <li key={account.id}>
                     <BoardIdentityMark
                       id={account.id}
                       label={account.display_name}
                       product={account.product}
                     />
-                    {account.display_name}
-                  </button>
-                );
-              })}
-            </div>
+                    <span>{account.display_name}</span>
+                    <QuotaMoveButtons
+                      name={account.display_name}
+                      first={index === 0}
+                      last={index === ordered.length - 1}
+                      onMove={(step) =>
+                        update({
+                          quotaOrder: moveQuotaOrder(
+                            preferences.quotaOrder,
+                            ordered.map((item) => item.id),
+                            account.id,
+                            step,
+                          ),
+                        })
+                      }
+                    />
+                  </li>
+                ))}
+              </ol>
+            ) : (
+              <span>{t("quota.empty")}</span>
+            )}
           </Row>
           <Row label={t("display.watch")} hint={t("display.watchHint")}>
             {pick("watch", [60, 70, 75, 80, 85, 90], "%")}

@@ -8,8 +8,6 @@ import { parseEvent } from "@/lib/sse";
 import type { SessionUpdatesFrame } from "@/lib/sessionUpdatesSocket";
 import type { SystemStatusView } from "@/hooks/useSystemStatus";
 import type { UsageOverview } from "@/pages/usageBoard/usageBoardData";
-import type { UsageActivity } from "@/pages/usageBoard/usageActivityData";
-import { usageRangeQuery } from "@/pages/usageBoard/UsageRangeControl";
 import { readBoardJson } from "./taskBoardData";
 
 export type ReplyState = "needs_reply" | "done_for_review" | "background_running" | "unknown";
@@ -486,18 +484,6 @@ export function useBoardSchedule() {
   return useQuery({
     queryKey: ["taskBoard", "schedule"],
     queryFn: () => readBoardJson<{ scheduled_tasks: BoardSchedule[] }>("/v1/scheduled-tasks"),
-    refetchInterval: cadence,
-    retry: false,
-  });
-}
-
-export function useBoardQuotaCosts(enabled: boolean) {
-  const cadence = useBoardCadence();
-  return useQuery({
-    queryKey: ["taskBoard", "quotaCosts", new Date().toDateString()],
-    queryFn: () =>
-      readBoardJson<UsageActivity>(`/v1/me/usage/activity?${usageRangeQuery({ key: "today" })}`),
-    enabled,
     refetchInterval: cadence,
     retry: false,
   });

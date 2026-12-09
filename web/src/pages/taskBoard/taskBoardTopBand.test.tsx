@@ -10,6 +10,7 @@ import {
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   boardDefaults,
+  type BoardPreferenceChange,
   BOARD_PREFERENCES_KEY,
   BoardRefreshContext,
   useBoardCadence,
@@ -17,7 +18,9 @@ import {
 } from "./taskBoardPreferences";
 import { TaskBoardDisplaySettings } from "./TaskBoardDisplaySettings";
 import { readRouteView } from "./taskBoardRouteView";
-import { quotaAccounts, TaskBoardQuotaBand, TaskBoardQuotaPanel } from "./TaskBoardQuota";
+import { moveQuotaOrder, quotaAccounts } from "./TaskBoardQuota";
+import { TaskBoardHostRail } from "./TaskBoardHostRail";
+import type { UsageAccountView } from "@/pages/usageBoard/usageBoardData";
 import { hostReading, rankedHosts, TaskBoardHostsPanel } from "./TaskBoardHosts";
 import { boardAttention } from "./boardAttentionData";
 import { usageBoardData } from "@/pages/usageBoard/usageBoardFixtures";
@@ -178,19 +181,69 @@ it("falls back from unsupported saved values with a visible storage explanation"
   expect(hook.result.current[0]).toMatchObject({ view: "overview", refresh: 60 });
   expect(hook.result.current[2]).toBe("invalid");
 });
-it("uses pin order then fullest window and excludes expired readings", () => {
+function railAccounts(count: number, extra: Partial<UsageAccountView>[] = []) {
   const base = usageBoardData().accounts[0];
-  const accounts = Array.from({ length: 5 }, (_, index) => ({
-    ...base,
-    id: `a${index}`,
-    display_name: `Account ${index}`,
-    windows: base.windows.map((window, wi) => ({
-      ...window,
-      percent_used: wi === 0 ? 10 : 50 + index,
-      past_reset: false,
-      state: "ok",
+  return [
+    ...Array.from({ length: count }, (_, index) => ({
+      ...base,
+      id: `a${index}`,
+      display_name: `Account ${index}`,
+      freshness: "fresh" as const,
+      state: "ok" as const,
+      windows: base.windows.map((window, wi) => ({
+        ...window,
+        percent_used: wi === 0 ? 10 : 50 + index,
+        past_reset: false,
+        state: "ok",
+      })),
     })),
-  }));
+    ...extra.map((change, index) => ({ ...base, id: `off${index}`, ...change })),
+  ] as UsageAccountView[];
+}
+function railHost(
+  id: string,
+  level: SystemStatusHost["level"],
+  state = "online",
+): SystemStatusHost {
+  return {
+    host_id: id,
+    owner: null,
+    name: `${id}.example.test`,
+    state: state as SystemStatusHost["state"],
+    since: null,
+    last_snapshot: null,
+    last_runner_count: 0,
+    load_per_core: 0.5,
+    cpu_count: 8,
+    level_basis: "load",
+    level,
+  };
+}
+function Rail({
+  hosts,
+  accounts,
+  preferences = boardDefaults,
+  update = vi.fn(),
+}: {
+  hosts: SystemStatusHost[];
+  accounts: UsageAccountView[];
+  preferences?: typeof boardDefaults;
+  update?: (change: BoardPreferenceChange) => boolean;
+}) {
+  return (
+    <TaskBoardHostRail
+      hosts={hosts}
+      accounts={accounts}
+      preferences={preferences}
+      updatePreferences={update}
+      hostsLoading={false}
+      hostsFailed={false}
+      onRetryHosts={vi.fn()}
+    />
+  );
+}
+it("sorts by the user's account order, then by fullest window, and excludes expired readings", () => {
+  const accounts = railAccounts(5);
   expect(quotaAccounts(accounts, ["a2", "a0"]).map((account) => account.id)).toEqual([
     "a2",
     "a0",
@@ -198,35 +251,7 @@ it("uses pin order then fullest window and excludes expired readings", () => {
     "a3",
     "a1",
   ]);
-  const open = vi.fn();
-  render(
-    <TaskBoardQuotaBand
-      accounts={accounts}
-      preferences={{ ...boardDefaults, pinnedQuota: ["a2", "a0"] }}
-      onOpen={open}
-      loading={false}
-      failed={false}
-      retry={vi.fn()}
-    />,
-  );
-  const slots = screen.getByRole("region", { name: "Quota" });
-  expect(within(slots).getAllByRole("button")[1].textContent).toContain("Account 2");
-  fireEvent.click(within(slots).getAllByRole("button")[1]);
-  expect(open).toHaveBeenCalledOnce();
-  cleanup();
-  const update = vi.fn();
-  render(
-    <TaskBoardQuotaPanel
-      accounts={accounts}
-      preferences={{ ...boardDefaults, pinnedQuota: ["a0", "a1", "a2", "a3"] }}
-      update={update}
-    />,
-  );
-  expect(
-    (screen.getByRole("button", { name: "Pin Account 4" }) as HTMLButtonElement).disabled,
-  ).toBe(true);
-  fireEvent.click(screen.getByRole("button", { name: "Unpin Account 0" }));
-  expect(update).toHaveBeenCalledWith({ pinnedQuota: ["a1", "a2", "a3"] });
+  const base = usageBoardData().accounts[0];
   expect(
     quotaAccounts(
       [
@@ -236,6 +261,141 @@ it("uses pin order then fullest window and excludes expired readings", () => {
       [],
     ),
   ).toEqual([]);
+  // A move saves the visible order and keeps remembered ids that have no reading now.
+  expect(moveQuotaOrder(["gone", "a1"], ["a1", "a0", "a2"], "a0", -1)).toEqual([
+    "a0",
+    "a1",
+    "a2",
+    "gone",
+  ]);
+  expect(moveQuotaOrder([], ["a1", "a0"], "a1", -1)).toEqual(["a1", "a0"]);
+});
+it("squeezes hosts and usage through one column state", () => {
+  const hosts = [
+    railHost("alpha", "spare"),
+    railHost("bravo", "spare"),
+    railHost("charlie", "heavy_hold"),
+    railHost("delta", "normal", "offline"),
+  ];
+  const accounts = railAccounts(7, [
+    { display_name: "Stale account", freshness: "old" } as Partial<UsageAccountView>,
+  ]);
+  render(<Rail hosts={hosts} accounts={accounts} />);
+  const hostSection = () => screen.queryByRole("region", { name: "Hosts" });
+  const usage = () => screen.queryByRole("region", { name: "Usage" });
+  // Folded: hosts needing a look come first; two shown; five accounts shown.
+  expect(
+    within(hostSection()!)
+      .getAllByRole("article")
+      .map((item) => item.textContent),
+  ).toEqual([expect.stringContaining("charlie"), expect.stringContaining("delta")]);
+  const hostToggle = screen.getByRole("button", { name: /2 more hosts/ });
+  expect(hostToggle.getAttribute("aria-expanded")).toBe("false");
+  expect(hostToggle.textContent).toContain("all spare");
+  expect(within(usage()!).getAllByRole("listitem")).toHaveLength(5);
+  const usageToggle = screen.getByRole("button", { name: /2 more accounts/ });
+  expect(usageToggle.textContent).toContain("highest 51%");
+  expect(usageToggle.textContent).toContain("1 without a reading");
+  expect(within(usage()!).queryByText(/Stale account/)).toBeNull();
+  // Opening hosts removes the usage block entirely and keeps focus on the toggle.
+  fireEvent.click(hostToggle);
+  expect(usage()).toBeNull();
+  expect(within(hostSection()!).getAllByRole("article")).toHaveLength(4);
+  const foldHosts = screen.getByRole("button", { name: /Fold hosts/ });
+  expect(foldHosts.getAttribute("aria-expanded")).toBe("true");
+  expect(document.activeElement).toBe(foldHosts);
+  fireEvent.click(foldHosts);
+  expect(usage()).not.toBeNull();
+  // Opening usage removes the hosts entirely; every account and the unreadable line show.
+  fireEvent.click(screen.getByRole("button", { name: /2 more accounts/ }));
+  expect(hostSection()).toBeNull();
+  expect(within(usage()!).getAllByRole("listitem")).toHaveLength(7);
+  expect(within(usage()!).getByText(/Stale account/)).toBeTruthy();
+  const foldUsage = screen.getByRole("button", { name: /Fold usage/ });
+  expect(document.activeElement).toBe(foldUsage);
+  fireEvent.click(foldUsage);
+  expect(hostSection()).not.toBeNull();
+  expect(screen.queryByRole("link")).toBeNull();
+});
+it("shows no fold row for two hosts and five accounts, and no usage block when usage is off", () => {
+  render(
+    <Rail
+      hosts={[railHost("alpha", "spare"), railHost("bravo", "normal")]}
+      accounts={railAccounts(5)}
+    />,
+  );
+  expect(screen.queryByRole("button", { name: /more hosts|more accounts/ })).toBeNull();
+  expect(
+    within(screen.getByRole("region", { name: "Usage" })).getAllByRole("listitem"),
+  ).toHaveLength(5);
+  cleanup();
+  render(<Rail hosts={["a", "b", "c"].map((id) => railHost(id, "spare"))} accounts={[]} />);
+  expect(screen.queryByRole("region", { name: "Usage" })).toBeNull();
+  const toggle = screen.getByRole("button", { name: /1 more host/ });
+  expect(toggle.textContent).not.toContain("usage");
+  fireEvent.click(toggle);
+  expect(
+    within(screen.getByRole("region", { name: "Hosts" })).getAllByRole("article"),
+  ).toHaveLength(3);
+});
+it("reorders accounts in the block and saves the order to the board preferences", () => {
+  const update = vi.fn(() => true);
+  render(
+    <Rail
+      hosts={[railHost("alpha", "spare")]}
+      accounts={railAccounts(7)}
+      preferences={{ ...boardDefaults, quotaOrder: ["a1"] }}
+      update={update}
+    />,
+  );
+  const usage = screen.getByRole("region", { name: "Usage" });
+  expect(within(usage).getAllByRole("listitem")[0].textContent).toContain("Account 1");
+  fireEvent.click(within(usage).getByRole("button", { name: "Reorder" }));
+  expect(within(usage).getAllByRole("listitem")).toHaveLength(7);
+  expect(within(usage).queryByRole("button", { name: /more accounts/ })).toBeNull();
+  const up = within(usage).getByRole("button", { name: "Move Account 1 up" }) as HTMLButtonElement;
+  expect(up.disabled).toBe(true);
+  const lastDown = within(usage).getByRole("button", {
+    name: "Move Account 0 down",
+  }) as HTMLButtonElement;
+  expect(lastDown.disabled).toBe(true);
+  fireEvent.click(within(usage).getByRole("button", { name: "Move Account 6 up" }));
+  expect(update).toHaveBeenCalledWith({
+    quotaOrder: ["a6", "a1", "a5", "a4", "a3", "a2", "a0"],
+  });
+  fireEvent.click(within(usage).getByRole("button", { name: "Done" }));
+  expect(within(usage).queryByRole("button", { name: /Move / })).toBeNull();
+});
+it("migrates pinned accounts into the account order and clears them on the next save", () => {
+  localStorage.setItem(
+    BOARD_PREFERENCES_KEY,
+    JSON.stringify({ pinnedQuota: ["x", "y"], quotaOrder: ["y", "z"] }),
+  );
+  const hook = renderHook(useBoardPreferences);
+  expect(hook.result.current[0].quotaOrder).toEqual(["x", "y", "z"]);
+  act(() => {
+    hook.result.current[1]({ quotaOrder: ["z", "y", "x"] });
+  });
+  const stored = JSON.parse(localStorage.getItem(BOARD_PREFERENCES_KEY)!);
+  expect(stored.quotaOrder).toEqual(["z", "y", "x"]);
+  expect(stored.pinnedQuota).toEqual([]);
+  expect(hook.result.current[0].quotaOrder).toEqual(["z", "y", "x"]);
+});
+it("orders usage accounts in the display settings with the same list", () => {
+  const update = vi.fn(() => true);
+  render(
+    <TaskBoardDisplaySettings
+      preferences={{ ...boardDefaults, quotaOrder: ["a2"] }}
+      update={update}
+      storage="local"
+      sources={[]}
+      accounts={railAccounts(3)}
+    />,
+  );
+  const usage = screen.getByRole("list", { name: "Account order" });
+  expect(within(usage).getAllByRole("listitem")[0].textContent).toContain("Account 2");
+  fireEvent.click(within(usage).getByRole("button", { name: "Move Account 1 up" }));
+  expect(update).toHaveBeenCalledWith({ quotaOrder: ["a1", "a2", "a0"] });
 });
 it("ranks host load against its own threshold and keeps all short names in the host pane", () => {
   localStorage.setItem(BOARD_PREFERENCES_KEY, JSON.stringify({ hostAliases: { h9: "bench" } }));
@@ -461,36 +621,6 @@ it("uses a failure transition timestamp across later session and task edits", ()
     now,
   );
   expect(result.anomalies.map((row) => row.id)).toEqual(["recent:failed"]);
-});
-
-it("keeps same-brand quota accounts distinct only when both occupy a visible slot", () => {
-  const base = usageBoardData().accounts[0];
-  const accounts = ["Claude Code（Team）", "Claude Code (Personal)", "Codex (Work)"].map(
-    (display_name, index) => ({
-      ...base,
-      id: `account-${index}`,
-      display_name,
-      windows: base.windows.map((window) => ({
-        ...window,
-        past_reset: false,
-        state: "ok",
-        percent_used: 50,
-      })),
-    }),
-  );
-  render(
-    <TaskBoardQuotaBand
-      accounts={accounts}
-      preferences={boardDefaults}
-      onOpen={vi.fn()}
-      loading={false}
-      failed={false}
-      retry={vi.fn()}
-    />,
-  );
-  expect(screen.getByRole("button", { name: /Claude Code.*Team/ })).toBeTruthy();
-  expect(screen.getByRole("button", { name: /Claude Code.*Personal/ })).toBeTruthy();
-  expect(screen.getByRole("button", { name: /Codex/ }).textContent).not.toContain("Work");
 });
 
 it("picks an online linked session over a later disconnected one for a waiting task", () => {

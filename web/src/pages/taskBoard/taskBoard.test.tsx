@@ -466,7 +466,7 @@ it("checks a quiet running session before reporting an exception and exempts a l
   expect(within(panel).getByRole("link", { name: /Quiet session/ })).toBeTruthy();
   expect(within(panel).queryByRole("link", { name: /Tool session/ })).toBeNull();
 });
-it("prioritizes quota attention, exposes every account and saves pins locally", async () => {
+it("shows the usage block on the overview, keeps the last reading on a failed read and saves the order", async () => {
   enableBoard("overview");
   const overview = usageBoardData(),
     base = overview.accounts[0];
@@ -483,15 +483,44 @@ it("prioritizes quota attention, exposes every account and saves pins locally", 
     })),
   };
   renderBoard();
-  const quota = await screen.findByRole("region", { name: "Quota" });
-  expect(await within(quota).findByRole("button", { name: /Account 5\s*93%/ })).toBeTruthy();
-  fireEvent.click(within(quota).getByRole("button", { name: "Show all 5 accounts" }));
-  expect(await screen.findByText(/Today’s estimate \$123.46/)).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: "Pin Account 1" }));
-  expect(JSON.parse(localStorage.getItem(BOARD_PREFERENCES_KEY)!).pinnedQuota).toEqual([
+  const usage = await screen.findByRole("region", { name: "Usage" });
+  expect(within(usage).getAllByRole("listitem")[0].textContent).toMatch(/Account 5.*93%/);
+  fireEvent.click(within(usage).getByRole("button", { name: "Reorder" }));
+  fireEvent.click(within(usage).getByRole("button", { name: "Move Account 4 up" }));
+  expect(JSON.parse(localStorage.getItem(BOARD_PREFERENCES_KEY)!).quotaOrder).toEqual([
+    "account-3",
+    "account-4",
+    "account-2",
+    "account-1",
     "account-0",
   ]);
-  expect(within(quota).getAllByRole("button")[1].textContent).toContain("Account 1");
+  expect(within(usage).getAllByRole("listitem")[0].textContent).toContain("Account 4");
+  // A failed refresh keeps the last good reading on screen.
+  const usageReads = () =>
+    mocks.fetch.mock.calls.filter(([path]) => String(path).startsWith("/v1/me/usage")).length;
+  const before = usageReads();
+  mocks.fetch.mockImplementationOnce(async () => new Response("down", { status: 503 }));
+  await act(async () => {
+    await clients.at(-1)!.refetchQueries({ queryKey: ["taskBoard", "quota"] });
+  });
+  expect(usageReads()).toBe(before + 1);
+  expect(screen.getByRole("region", { name: "Usage" })).toBeTruthy();
+});
+it("hides the usage block when usage is switched off for the server", async () => {
+  enableBoard("overview");
+  mocks.hosts = [{ host_id: "alpha", name: "alpha.example.test" }];
+  const fetch = mocks.fetch.getMockImplementation()!;
+  mocks.fetch.mockImplementation(async (path: string, ...rest: unknown[]) =>
+    String(path).startsWith("/v1/me/usage")
+      ? new Response("{}", { status: 404 })
+      : fetch(path, ...rest),
+  );
+  renderBoard();
+  expect(await screen.findByRole("region", { name: "Hosts" })).toBeTruthy();
+  await waitFor(() =>
+    expect(mocks.fetch.mock.calls.some(([path]) => String(path) === "/v1/me/usage")).toBe(true),
+  );
+  expect(screen.queryByRole("region", { name: "Usage" })).toBeNull();
 });
 it("maps source tasks to routes and keeps unsafe source URLs as text", async () => {
   enableBoard("routes");
