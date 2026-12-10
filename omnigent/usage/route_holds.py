@@ -1,0 +1,166 @@
+"""Durable route states in the existing owner-scoped usage snapshot store."""
+
+from __future__ import annotations
+
+import hashlib
+import logging
+import threading
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Literal
+
+from pydantic import BaseModel, ConfigDict, FiniteFloat, ValidationError
+
+if TYPE_CHECKING:
+    from omnigent.stores.usage_snapshot_store import UsageSnapshotStore
+
+_logger = logging.getLogger(__name__)
+_PREFIX = "usage.route."
+_DAY = 86400
+_RETENTION_SWEEP = 3600
+ROUTE_PROBE_INTERVAL = 600
+
+
+class RouteHold(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    route: str
+    state: Literal["limited", "stopped"] | None = None
+    until: FiniteFloat | None = None
+    probe_after: FiniteFloat | None = None
+    code: str | None = None
+    observed_at: FiniteFloat
+    last_success_at: FiniteFloat | None = None
+
+    def active(self, now: float) -> bool:
+        return (
+            self.state is not None
+            and (self.last_success_at is None or self.last_success_at <= self.observed_at)
+            and (self.until is None or self.until > now)
+        )
+
+    def status(self, now: float) -> Literal["usable", "limited", "stopped", "unknown"]:
+        if self.state is not None and self.active(now):
+            return self.state
+        if self.last_success_at is not None and (
+            self.state is None or self.last_success_at > self.observed_at
+        ):
+            return "usable"
+        return "unknown"
+
+    def blocks(self, now: float) -> bool:
+        return self.active(now) and (self.probe_after is None or self.probe_after > now)
+
+    def storage_key(self) -> str:
+        return _PREFIX + hashlib.sha256(self.route.encode()).hexdigest()
+
+
+class RouteHolds:
+    """Hydrate each owner lazily and write only the route an attempt touched."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._hydrated: set[str] = set()
+        self._holds: dict[str, dict[str, RouteHold]] = {}
+        self._expired: dict[str, list[str]] = {}
+        self._next_sweep: dict[str, float] = {}
+
+    def hydrate(
+        self,
+        owner: str,
+        store: UsageSnapshotStore | None,
+        now: float,
+        *,
+        prune: bool = True,
+        visible: Callable[[str], bool] | None = None,
+    ) -> None:
+        if store is None:
+            return
+        with self._lock:
+            if owner not in self._hydrated:
+                self._load(owner, store, now, visible)
+            if prune:
+                if now >= self._next_sweep.get(owner, 0):
+                    self._next_sweep[owner] = now + _RETENTION_SWEEP
+                    owner_holds = self._holds.get(owner, {})
+                    for route, hold in tuple(owner_holds.items()):
+                        if self._expired_at(hold, now, visible):
+                            self._expired.setdefault(owner, []).append(hold.storage_key())
+                            del owner_holds[route]
+                for key in self._expired.pop(owner, []):
+                    try:
+                        store.delete(owner, key)
+                    except Exception:
+                        _logger.warning("Could not prune an expired route hold", exc_info=True)
+                        self._expired.setdefault(owner, []).append(key)
+
+    @staticmethod
+    def _expired_at(hold: RouteHold, now: float, visible: Callable[[str], bool] | None) -> bool:
+        unseen = now - max(hold.observed_at, hold.last_success_at or 0) > 30 * _DAY
+        return (unseen and (visible is None or not visible(hold.route))) or (
+            hold.until is not None
+            and now - hold.until > 7 * _DAY
+            and (hold.last_success_at is None or hold.last_success_at <= hold.until)
+        )
+
+    def _load(
+        self,
+        owner: str,
+        store: UsageSnapshotStore,
+        now: float,
+        visible: Callable[[str], bool] | None,
+    ) -> None:
+        try:
+            rows = store.read(owner)
+        except Exception:
+            _logger.warning("Could not hydrate usage route holds", exc_info=True)
+            return
+        owner_holds = self._holds.setdefault(owner, {})
+        for key, payload in rows.items():
+            if not key.startswith(_PREFIX):
+                continue
+            try:
+                hold = RouteHold.model_validate(payload)
+            except ValidationError:
+                continue
+            if key != hold.storage_key() or hold.route in owner_holds:
+                continue
+            if self._expired_at(hold, now, visible):
+                self._expired.setdefault(owner, []).append(key)
+                continue
+            owner_holds[hold.route] = hold
+        self._hydrated.add(owner)
+
+    def get(self, owner: str, route: str) -> RouteHold | None:
+        with self._lock:
+            return self._holds.get(owner, {}).get(route)
+
+    def has_routes(self, owner: str) -> bool:
+        with self._lock:
+            return bool(self._holds.get(owner))
+
+    def record(self, owner: str, hold: RouteHold, store: UsageSnapshotStore | None) -> bool:
+        with self._lock:
+            if store is not None:
+                key = hold.storage_key()
+                try:
+                    store.write(owner, key, hold.model_dump())
+                except Exception:
+                    _logger.warning("Could not persist a usage route hold", exc_info=True)
+                    return False
+                if key in (expired := self._expired.get(owner, [])):
+                    expired.remove(key)
+            self._holds.setdefault(owner, {})[hold.route] = hold
+        return True
+
+    def claim_probe(
+        self, owner: str, route: str, store: UsageSnapshotStore | None, now: float
+    ) -> bool:
+        """Called under the owner admission lock, only for the selected launch."""
+        hold = self.get(owner, route)
+        if hold is None or not hold.active(now):
+            return True
+        if hold.blocks(now):
+            return False
+        return self.record(
+            owner, hold.model_copy(update={"probe_after": now + ROUTE_PROBE_INTERVAL}), store
+        )

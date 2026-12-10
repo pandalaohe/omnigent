@@ -53,22 +53,28 @@ def external_admission_for(
 
 
 _HTTP_FAILURE = re.compile(
-    r"^(?:ERROR: )?unexpected status \d{3}(?: [A-Za-z][A-Za-z ]*)?: (.*)$", re.DOTALL
+    r"^(?:(?:ERROR: )?unexpected status \d{3}(?: [A-Za-z][A-Za-z ]*)?: |"
+    r"API Error: \d{3}\s*:?\s*)(.*)$",
+    re.DOTALL,
+)
+_RELAY_MARKER = re.compile(
+    r"^\[[\w.-]{1,128}-refused:[\w.-]{1,128} clears_at=([^\s\]]{1,64})\]",
+    re.ASCII,
 )
 
 
-def refusal_until(message: str, rule: ExternalAdmission, now: float) -> float | None:
-    """Read a header at the failure/body start, never a substring of diagnostic prose."""
-    if not rule.refusal_prefix or not rule.exhaustion_code:
-        return None
+def provider_failure_body(message: str) -> str | None:
+    """Unwrap a provider error message before matching anchored refusal forms."""
     body = message.removeprefix("stream error: ")
     wrapped = _HTTP_FAILURE.fullmatch(body)
     if wrapped:
         body = wrapped[1]
     if body.startswith("{"):
+        if len(body) > 16_384:
+            return None
         try:
             payload, end = json.JSONDecoder().raw_decode(body)
-        except ValueError:
+        except (ValueError, RecursionError):
             return None
         # Codex's HTTP diagnostic appends its URL after the upstream JSON body.
         if body[end:] and not body[end:].startswith(", url: "):
@@ -79,8 +85,29 @@ def refusal_until(message: str, rule: ExternalAdmission, now: float) -> float | 
         if not isinstance(error, dict) or not isinstance(error.get("message"), str):
             return None
         body = error["message"]
+    return body
+
+
+def relay_reset_at(message: str, now: float) -> float | None:
+    body = provider_failure_body(message)
+    marker = _RELAY_MARKER.match(body) if body is not None else None
+    if marker is None:
+        return None
+    try:
+        parsed = datetime.fromisoformat(marker[1].replace("Z", "+00:00"))
+        until = parsed.timestamp() if parsed.tzinfo is not None else now
+    except (ValueError, OverflowError):
+        return None
+    return until if 0 < until - now <= 366 * 86400 else None
+
+
+def refusal_until(message: str, rule: ExternalAdmission, now: float) -> float | None:
+    """Read a header at the failure/body start, never a substring of diagnostic prose."""
+    if not rule.refusal_prefix or not rule.exhaustion_code:
+        return None
+    body = provider_failure_body(message)
     prefix = f"[{rule.refusal_prefix}:{rule.exhaustion_code} clears_at="
-    if not body.startswith(prefix):
+    if body is None or not body.startswith(prefix):
         return None
     timestamp, closing, _ = body[len(prefix) :].partition("]")
     if not closing:
