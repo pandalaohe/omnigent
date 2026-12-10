@@ -284,8 +284,18 @@ def create_agent_quota_router(
         )
         from omnigent.server.session_choice import state_for
 
+        now = time.time()
+        # One pool read serves both the lines and the running-session targets.
+        readings = await asyncio.to_thread(
+            service.pool_readings, QuotaContext(owner, None), now=now
+        )
         result = await asyncio.to_thread(
-            service.tile_lines, owner, settings=settings, choice_state=state_for(request.app)
+            service.tile_lines,
+            owner,
+            now=now,
+            settings=settings,
+            choice_state=state_for(request.app),
+            readings=dict(readings),
         )
         result["savedRevision"] = saved.revision
         result["limitsVaryByCandidate"] = bool(
@@ -311,7 +321,6 @@ def create_agent_quota_router(
             )
             result["scoped"]["savedRevision"] = saved.revision
         if running:
-            readings = await asyncio.to_thread(service.pool_readings, QuotaContext(owner, None))
             products = await asyncio.to_thread(session_products, request.app, settings)
             targets = await asyncio.to_thread(
                 stop_targets,

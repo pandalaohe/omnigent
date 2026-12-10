@@ -72,6 +72,18 @@ def stop_env(app, db_uri):
     )
 
 
+def _count_pool_reads(env, monkeypatch):
+    reads = [0]
+    original = env.service.pool_readings
+
+    def counted(*args, **kwargs):
+        reads[0] += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(env.service, "pool_readings", counted)
+    return reads
+
+
 def test_live_refusal_release_and_unknown_fail_open(stop_env):
     env = stop_env
     assert stopped_line(env.app, env.conv).state == "stop"
@@ -195,7 +207,10 @@ async def test_unreachable_stop_retries_next_round(stop_env, monkeypatch):
 
     post = AsyncMock(side_effect=send)
     monkeypatch.setattr(env.app.state, "quota_stop_post_event", post)
+    reads = _count_pool_reads(env, monkeypatch)
     await enforce_stop_lines(env.app)
+    # One pool read per owner round, however many sessions it stops.
+    assert reads == [1]
     assert env.store.list_items(env.conv.id).data == []
     assert len(env.store.list_items(other.id).data) == 1
     await enforce_stop_lines(env.app)
@@ -223,8 +238,10 @@ async def test_lines_route_running_counts_and_no_listing_by_default(stop_env, cl
     assert body["schema"] == 1
     assert body["tiles"]["account-a"]["state"] == "stop"
     assert "running" not in body["tiles"]["account-a"]
+    reads = _count_pool_reads(env, monkeypatch)
     running = await client.get("/v1/me/usage/lines?running=1")
     assert running.json()["tiles"]["account-a"]["running"] == [env.conv.id]
+    assert reads == [1]
 
 
 @pytest.mark.asyncio

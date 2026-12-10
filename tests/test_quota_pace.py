@@ -190,6 +190,16 @@ def test_quota_line_uses_current_tiers_and_reports_unknown_and_exhausted() -> No
     assert quota_line({}, tiers, NOW) is None
 
 
+def test_quota_line_shows_what_is_left_beside_an_ok_pace() -> None:
+    tiers = QuotaTiers()
+    # 2% left with 6 hours of a week to go is an ok pace; the line still says how little remains.
+    quota = agent_quota([window("7d", 98, 7 * 86400, 6 * 3600)], tiers, NOW)
+    line = quota_line({"codex": quota}, tiers, NOW)
+    assert line is not None
+    assert "codex: ok" in line
+    assert "(7d, 2% left, resets in 6.0h)" in line
+
+
 @pytest.mark.parametrize(
     ("used", "reset", "state"),
     [(100, NOW + 60, "exhausted"), (100, NOW, "unknown"), (80, NOW + 60, "unknown")],
