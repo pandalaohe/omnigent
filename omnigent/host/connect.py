@@ -330,6 +330,7 @@ from omnigent.runtime.websocket_metrics import (
     websocket_close_reason,
 )
 from omnigent.scheduled_context import current_scheduled_run, scheduled_run_scope
+from omnigent.usage.routes import HarnessRoutes, read_host_routes
 from omnigent.util.atomic_json import atomic_write_json
 from omnigent.util.console_output import decode_console_output
 from omnigent.util.env_credentials import env_names_with_omnigent_prefix
@@ -6940,6 +6941,7 @@ class HostProcess:
                 return matched
 
             agy_acp_harnesses.update(await asyncio.to_thread(_builtin_agy_acp_harnesses))
+        routes = await asyncio.to_thread(read_host_routes, configured_map)
         hello = HostHelloFrame(
             version=VERSION,
             frame_protocol_version=1,
@@ -6977,6 +6979,7 @@ class HostProcess:
             workspace_socket=str(listener.path) if (listener := self._workspace_socket) else None,
             workspace_token_key=listener.token_key if listener else None,
             recover_interrupted_sessions=self._recover_interrupted_sessions,
+            routes=routes,
         )
         try:
             encoded_hello = self._encode_frame(hello)
@@ -6989,7 +6992,7 @@ class HostProcess:
         # the server is offline. Successful or in-flight work is retained.
         self._ensure_model_options_prewarm()
         self._ws = ws
-        readiness_task = asyncio.create_task(self._harness_readiness_loop(ws))
+        readiness_task = asyncio.create_task(self._harness_readiness_loop(ws, routes))
         rate_limits_task = asyncio.create_task(
             self._codex_rate_limits_loop(ws), name="host-codex-rate-limits"
         )
@@ -7102,10 +7105,16 @@ class HostProcess:
     async def _harness_readiness_loop(
         self,
         ws: websockets.asyncio.client.ClientConnection,
+        published_routes: dict[str, HarnessRoutes] | None = None,
     ) -> None:
         """Refresh advisory capabilities without endangering the tunnel."""
         published_configured = self._configured_harnesses
         published_gateway = self._gateway_inference
+        if published_routes is None:
+            published_routes = await asyncio.to_thread(
+                read_host_routes, published_configured or {}
+            )
+        routes = published_routes
         loop = asyncio.get_running_loop()
         next_quick = loop.time() + HARNESS_READINESS_REFRESH_INTERVAL_S
         next_full = loop.time() + HARNESS_READINESS_FULL_REFRESH_INTERVAL_S
@@ -7137,8 +7146,12 @@ class HostProcess:
                     self._replace_capabilities(new_configured, new_gateway)
             configured = self._configured_harnesses
             gateway = self._gateway_inference
+            if refresh_full:
+                routes = await asyncio.to_thread(read_host_routes, configured or {})
             if configured is not None and (
-                configured != published_configured or gateway != published_gateway
+                configured != published_configured
+                or gateway != published_gateway
+                or routes != published_routes
             ):
                 await self._send_text(
                     ws,
@@ -7147,11 +7160,13 @@ class HostProcess:
                             configured_harnesses=configured,
                             harness_accounts=self._harness_accounts,
                             gateway_inference=gateway,
+                            routes=routes,
                         )
                     ),
                 )
                 published_configured = configured
                 published_gateway = gateway
+                published_routes = routes
 
     async def _harness_admission_loop(
         self,

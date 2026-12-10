@@ -7517,6 +7517,7 @@ def register_core_routes(
                 scalar_keys[0]
             )
         from omnigent.server.model_resolution import LAUNCHED_MODEL_LABEL
+        from omnigent.usage.routes import LAUNCHED_ENDPOINT_LABEL
 
         launched_keys = [
             key
@@ -7530,6 +7531,29 @@ def register_core_routes(
             )
         if launched_keys:
             labels_to_set[LAUNCHED_MODEL_LABEL] = labels_to_set.pop(launched_keys[0])
+        endpoint_keys = [
+            key
+            for key in labels_to_set
+            if _may_collate_to(key, LAUNCHED_ENDPOINT_LABEL, prefix=False)
+        ]
+        if endpoint_keys:
+            from omnigent.runner.identity import token_bound_runner_id
+
+            conv_for_endpoint = await asyncio.to_thread(
+                conversation_store.get_conversation, session_id
+            )
+            token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
+            bound = token_bound_runner_id(token) if token else None
+            if conv_for_endpoint is None or not bound or bound != conv_for_endpoint.runner_id:
+                raise OmnigentError(
+                    "The launched endpoint is runner-owned", code=ErrorCode.INVALID_INPUT
+                )
+            value = labels_to_set[endpoint_keys[0]]
+            if len(endpoint_keys) != 1 or (
+                value not in {"", "default"} and re.fullmatch(r"ep-[0-9a-f]{12}", value) is None
+            ):
+                raise OmnigentError("Invalid launched endpoint", code=ErrorCode.INVALID_INPUT)
+            labels_to_set[LAUNCHED_ENDPOINT_LABEL] = labels_to_set.pop(endpoint_keys[0])
         from omnigent.server.session_collab import (
             AGENT_SESSION_HEADER,
             require_session_action_allowed,
@@ -7700,6 +7724,9 @@ def register_core_routes(
                 "Antigravity permission tier is server-owned", code=ErrorCode.INVALID_INPUT
             )
         if body.labels:
+            client_labels = {
+                key: value for key, value in body.labels.items() if key not in endpoint_keys
+            }
             if LAUNCHED_MODEL_LABEL in labels_to_set:
                 from omnigent.server.routes._sessions.helpers import _has_runner_tunnel_authority
 
@@ -7716,12 +7743,12 @@ def register_core_routes(
                 _reject_server_reserved_label_seed(
                     {
                         k: v
-                        for k, v in body.labels.items()
+                        for k, v in client_labels.items()
                         if not _may_collate_to(k, LAUNCHED_MODEL_LABEL, prefix=False)
                     }
                 )
             else:
-                _reject_server_reserved_label_seed(body.labels)
+                _reject_server_reserved_label_seed(client_labels)
             # Advisor-owned cost_control.* labels are written only by the
             # session's bound runner; gate them on runner proof BEFORE any
             # store mutation so a rejected request leaves the session untouched.
@@ -9602,6 +9629,7 @@ def register_core_routes(
             pinned_label_key(user_id),
             muted_label_key(user_id),
             LAUNCHED_MODEL_LABEL,
+            LAUNCHED_ENDPOINT_LABEL,
         ):
             if labels_to_set.get(_clear_key) == "":
                 labels_to_set = {k: v for k, v in labels_to_set.items() if k != _clear_key}
@@ -10290,6 +10318,7 @@ def register_core_routes(
             _resolution_label_keys,
             resolution_labels,
         )
+        from omnigent.usage.routes import LAUNCHED_ENDPOINT_LABEL
 
         fork_label_updates: dict[str, str] = {}
         drop_source_provenance = new_model_selection
@@ -10313,7 +10342,11 @@ def register_core_routes(
         # labels from the fork; otherwise the copied label would shadow the
         # freshly chosen mode. Only on an explicit pick: an untouched picker
         # sends no launch args and the label carries over as before.
-        dropped_label_keys_set: set[str] = {LAUNCHED_MODEL_LABEL, ACP_SESSION_ID_LABEL_KEY}
+        dropped_label_keys_set: set[str] = {
+            LAUNCHED_MODEL_LABEL,
+            LAUNCHED_ENDPOINT_LABEL,
+            ACP_SESSION_ID_LABEL_KEY,
+        }
         if drop_source_provenance:
             dropped_label_keys_set.update(_resolution_label_keys(source.labels))
         if launch_args_set:

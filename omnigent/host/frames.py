@@ -78,6 +78,7 @@ from omnigent.startup_protocol import (
     host_context_scope_v2,
 )
 from omnigent.usage.contract import UsageReport
+from omnigent.usage.routes import HarnessRoutes, decode_harness_routes
 from omnigent.util.json_types import JsonObject as _JsonObject
 from omnigent.util.tunnel_limits import RUNNER_TUNNEL_MAX_MESSAGE_BYTES
 
@@ -488,6 +489,7 @@ class HostHelloFrame:
     workspace_socket: str | None = None
     workspace_token_key: str | None = field(default=None, repr=False)
     recover_interrupted_sessions: bool = False
+    routes: dict[str, HarnessRoutes] = field(default_factory=dict)
 
 
 @dataclass
@@ -552,6 +554,7 @@ class HostHarnessReadinessFrame:
     configured_harnesses: dict[str, HarnessAvailability]
     harness_accounts: HarnessAccounts | None = None
     gateway_inference: dict[str, bool] | None = None
+    routes: dict[str, HarnessRoutes] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -2524,6 +2527,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 **({"platform": frame.platform} if frame.platform is not None else {}),
                 "harness_accounts": frame.harness_accounts,
                 "gateway_inference": frame.gateway_inference,
+                "routes": {product: asdict(route) for product, route in frame.routes.items()},
                 "interactive_shells": frame.interactive_shells,
                 "telemetry_opt_out": frame.telemetry_opt_out,
                 "installation_id": frame.installation_id,
@@ -2570,6 +2574,7 @@ def encode_host_frame(frame: HostFrame) -> str:
                 **_encode_configured_harnesses(frame.configured_harnesses),
                 "harness_accounts": frame.harness_accounts,
                 "gateway_inference": frame.gateway_inference,
+                "routes": {product: asdict(route) for product, route in frame.routes.items()},
             }
         )
     if isinstance(frame, HostHarnessAdmissionFrame):
@@ -4295,6 +4300,7 @@ def _decode_host_hello(msg: _JsonObject) -> HostHelloFrame:
         workspace_socket=_optional_nullable_str(msg, "workspace_socket"),
         workspace_token_key=_optional_nullable_str(msg, "workspace_token_key"),
         recover_interrupted_sessions=_optional_bool(msg, "recover_interrupted_sessions"),
+        routes=decode_harness_routes(msg.get("routes")),
     )
 
 
@@ -4333,6 +4339,7 @@ def _decode_harness_readiness(msg: _JsonObject) -> HostHarnessReadinessFrame:
         configured_harnesses=configured_harnesses,
         harness_accounts=normalize_harness_accounts(msg.get("harness_accounts")),
         gateway_inference=optional_str_bool_map(msg, "gateway_inference"),
+        routes=decode_harness_routes(msg.get("routes")),
     )
 
 

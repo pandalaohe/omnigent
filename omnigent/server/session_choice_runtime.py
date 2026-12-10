@@ -73,6 +73,7 @@ from omnigent.server.session_choice_external import (
     route_states,
 )
 from omnigent.server.user_preferences_store import SessionChoiceSnapshot
+from omnigent.usage.routes import LAUNCHED_ENDPOINT_LABEL
 from omnigent.util.reasoning_effort import efforts_for_harness, validate_effort
 
 CHOICE_PROTOCOL_HEADER = "x-omnigent-session-choice"
@@ -216,6 +217,23 @@ def session_identity(app, session, settings: SessionChoice | None = None):
         routing_host_id(session, app.state.conversation_store),
         model,
         product=product,
+    )
+
+
+def _session_provider_route(app, session, identity, model, route_pools, groups) -> str:
+    endpoint = session.labels.get(LAUNCHED_ENDPOINT_LABEL)
+    if endpoint:
+        return json.dumps([identity.host, identity.agent, endpoint])
+    registry = getattr(app.state, "host_registry", None)
+    connection = registry.get(identity.host) if registry is not None and identity.host else None
+    return provider_route(
+        identity.host,
+        identity.agent,
+        model,
+        route_pools=route_pools,
+        product=identity.product,
+        groups=groups,
+        host_routes=getattr(connection.hello, "routes", {}) if connection is not None else None,
     )
 
 
@@ -695,13 +713,13 @@ async def record_quota_exhaustion(
             return
         current = session_identity(app, session)
         key = (owner, attempt.pool, attempt.route)
-        if provider_route(
-            current.host,
-            current.agent,
+        if _session_provider_route(
+            app,
+            session,
+            current,
             current.model,
-            route_pools=attempt.route_pools,
-            product=current.product,
-            groups=attempt.provider_groups,
+            attempt.route_pools,
+            attempt.provider_groups,
         ) != attempt.observed_route or attempt.started_at <= state.provider_recoveries.get(
             key, float("-inf")
         ):
@@ -746,22 +764,10 @@ async def record_provider_recovery(
         )
         current = session_identity(app, session)
         route_pools = settings.codex_route_pools
-        route = provider_route(
-            current.host,
-            current.agent,
-            current.model,
-            route_pools=route_pools,
-            product=current.product,
-            groups=groups,
-        )
+        route = _session_provider_route(app, session, current, current.model, route_pools, groups)
         model = record.get("model") if record else None
-        if isinstance(model, str) and route != provider_route(
-            current.host,
-            current.agent,
-            model,
-            route_pools=route_pools,
-            product=current.product,
-            groups=groups,
+        if isinstance(model, str) and route != _session_provider_route(
+            app, session, current, model, route_pools, groups
         ):
             return
         # Recheck the watermark after loading settings. Duplicate or superseded starts
@@ -775,7 +781,8 @@ async def record_provider_recovery(
                 saved_route = None
             route_key = route
             if (
-                isinstance(saved_route, list)
+                not session.labels.get(LAUNCHED_ENDPOINT_LABEL)
+                and isinstance(saved_route, list)
                 and len(saved_route) == 3
                 and isinstance(saved_route[2], str)
             ):
@@ -801,13 +808,13 @@ async def record_provider_recovery(
         return
     current = session_identity(app, session)
     if (
-        provider_route(
-            current.host,
-            current.agent,
+        _session_provider_route(
+            app,
+            session,
+            current,
             current.model,
-            route_pools=attempt.route_pools,
-            product=current.product,
-            groups=attempt.provider_groups,
+            attempt.route_pools,
+            attempt.provider_groups,
         )
         != attempt.observed_route
     ):
@@ -1445,6 +1452,11 @@ def _context_request(
         managed_models=managed_models,
         routing_host_unready=frozenset(routing_host_unready),
         launcher_admission=launcher_admission,
+        host_routes=(
+            getattr(connection.hello, "routes", {})
+            if connection is not None and check_launcher_admission
+            else {}
+        ),
     )
     return replace(
         request,
@@ -2592,6 +2604,7 @@ async def admit_create(
                 route_pools=settings.codex_route_pools,
                 product=product,
                 groups=request.provider_groups,
+                host_routes=request.host_routes,
             ),
             plan.lock if not named else None,
             permission_tier_source=tier_source,

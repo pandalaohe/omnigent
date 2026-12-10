@@ -3306,6 +3306,7 @@ async def test_codex_success_keeps_route_healthy_after_delayed_old_failure(
     from omnigent.harnesses.codex_native import forwarder as fwd
     from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
     from omnigent.server.session_choice import state_for
+    from omnigent.usage.routes import LAUNCHED_ENDPOINT_LABEL
 
     env = quota_runner
     first = (await create(env)).json()
@@ -3313,7 +3314,14 @@ async def test_codex_success_keeps_route_healthy_after_delayed_old_failure(
     binding = "test-provider-recovery-runner"
     env.store.clear_runner_id(sid)
     assert env.store.set_runner_id(sid, token_bound_runner_id(binding))
+    endpoint = "ep-0123456789ab"
+    labels = {"labels": {LAUNCHED_ENDPOINT_LABEL: endpoint}}
+    rejected = await env.client.patch(f"/v1/sessions/{sid}", json=labels)
+    assert rejected.status_code == 400, rejected.text
     env.client.headers[RUNNER_TUNNEL_TOKEN_HEADER] = binding
+    recorded = await env.client.patch(f"/v1/sessions/{sid}", json=labels)
+    assert recorded.status_code == 200, recorded.text
+    assert env.store.get_conversation(sid).labels[LAUNCHED_ENDPOINT_LABEL] == endpoint
     state = state_for(env.app)
 
     async def start(turn, generation):
@@ -3343,6 +3351,7 @@ async def test_codex_success_keeps_route_healthy_after_delayed_old_failure(
     await start("failure", 2)
     await fail("failure", 2)
     assert state.refusals
+    assert json.loads(next(iter(state.refusals))[2])[-1] == endpoint
     await start("success", 3)
     if delivery == "resume":
         assert await fwd._post_status(

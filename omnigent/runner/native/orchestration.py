@@ -6829,6 +6829,7 @@ async def _auto_create_codex_terminal(
         fresh_codex_launch_catalog,
         is_missing_rollout_error,
         is_unreadable_thread_error,
+        native_codex_launch_base_url,
         native_codex_launch_pins_model_provider,
         preload_codex_thread_for_resume,
         resolve_native_codex_launch,
@@ -7677,6 +7678,28 @@ async def _auto_create_codex_terminal(
                     else None,
                 ),
             )
+        if server_client is not None and callable(getattr(server_client, "patch", None)):
+            from omnigent.usage.routes import (
+                LAUNCHED_ENDPOINT_LABEL,
+                endpoint_id,
+                read_harness_routes,
+            )
+
+            url = native_codex_launch_base_url(_codex_launch)
+            endpoint = endpoint_id(url) if url is not None else None
+            if url is None and codex_session_meta_model_provider(_codex_launch) == "openai":
+                routes = read_harness_routes("codex", codex_home)
+                endpoint = routes.providers.get("openai", "default")
+            try:
+                response = await server_client.patch(
+                    f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",
+                    json={"labels": {LAUNCHED_ENDPOINT_LABEL: endpoint or ""}},
+                    params={"include_usage": "false"},
+                    timeout=2.0,
+                )
+                response.raise_for_status()
+            except (httpx.HTTPError, RuntimeError):
+                _logger.debug("Could not record the launched Codex endpoint for %s", session_id)
         launched = await _launch_codex_native_tui(
             session_id,
             resource_registry,

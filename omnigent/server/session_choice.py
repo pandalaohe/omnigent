@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from omnigent.entities import Conversation
     from omnigent.host.frames import HarnessAdmission
     from omnigent.usage.contract import UsageAccountView, UsageWindowView
+    from omnigent.usage.routes import HarnessRoutes
 
 CHOICE_LABEL = "omnigent.session_choice"
 SLOT_LABEL = "omnigent.startup.session_choice"
@@ -1290,6 +1291,7 @@ class ChoiceRequest:
     launcher_admission: Mapping[str, tuple[HarnessAdmission, str | None]] = field(
         default_factory=dict
     )
+    host_routes: Mapping[str, HarnessRoutes] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1405,6 +1407,7 @@ def candidate_lines(settings, link, request, readings, floor_off, now):
                 route_pools=settings.codex_route_pools,
                 product=product,
                 groups=request.provider_groups,
+                host_routes=request.host_routes,
             ),
         )
         readings = readings.for_routes(routes)
@@ -2519,6 +2522,7 @@ def plan_choice(
                     route_pools=settings.codex_route_pools,
                     product=request.products.get(link.agent_id, link.agent_id),
                     groups=request.provider_groups,
+                    host_routes=request.host_routes,
                 ),
             )
             new_lock = revalidate_drain_locks(settings, (proposed,), settings_revision).get(key)
@@ -2672,11 +2676,21 @@ def provider_route(
     route_pools: Mapping[str, str] | None = None,
     product: str | None = None,
     groups: ProviderGroups | None = None,
+    host_routes: Mapping[str, HarnessRoutes] | None = None,
 ) -> str:
     """Use the host's provider binding, shared by models on that provider."""
     prefix, separator, name = (model or "").partition("/")
     pool = route_pools.get(prefix) if route_pools and product == "codex" and name else None
     provider = canonical_pool(pool, groups or {}) if pool else (prefix if separator else "default")
+    discovered = host_routes.get(product or "") if host_routes else None
+    if discovered is not None:
+        endpoint = discovered.providers.get(prefix if separator else discovered.default_provider)
+        if endpoint is None and product == "claude":
+            endpoint = discovered.providers.get(discovered.default_provider)
+        if endpoint is not None:
+            provider = endpoint
+        elif discovered.launcher:
+            provider = "launcher"
     return json.dumps([host, agent, provider])
 
 

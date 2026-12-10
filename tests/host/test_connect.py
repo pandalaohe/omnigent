@@ -3764,6 +3764,32 @@ async def test_live_host_repushes_when_only_gateway_inference_changes(
     _cleanup_host(host)
 
 
+async def test_live_host_resends_after_endpoint_switch(monkeypatch: pytest.MonkeyPatch) -> None:
+    from omnigent.usage.routes import HarnessRoutes
+
+    previous = {"codex": HarnessRoutes(providers={"default": "ep-111111111111"})}
+    current = {"codex": HarnessRoutes(providers={"default": "ep-222222222222"})}
+    monkeypatch.setattr("omnigent.host.connect.read_host_routes", lambda configured: current)
+    monkeypatch.setattr("omnigent.host.connect.configured_harness_map", lambda: {"codex": True})
+    monkeypatch.setattr("omnigent.host.connect.gateway_inference_map", lambda: {"codex": False})
+    monkeypatch.setattr("omnigent.host.connect.HARNESS_READINESS_FULL_REFRESH_INTERVAL_S", 0.01)
+    host = _make_host_process()
+    host._configured_harnesses = {"codex": True}
+    host._gateway_inference = {"codex": False}
+    ws = _RecordingWS()
+    task = asyncio.create_task(host._harness_readiness_loop(ws, previous))
+    try:
+        await asyncio.wait_for(ws.first_send.wait(), timeout=2.0)
+    finally:
+        await _cancel(task)
+        _cleanup_host(host)
+    assert len(ws.sent) == 1
+    frame = decode_host_frame(ws.sent[0])
+    assert isinstance(frame, HostHarnessReadinessFrame)
+    assert frame.configured_harnesses == {"codex": True}
+    assert frame.routes == current
+
+
 async def test_handle_launch_immediate_exit_reports_exit_code_and_log_tail(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
