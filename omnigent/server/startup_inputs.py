@@ -195,6 +195,10 @@ class StartupInputContext:
     recovery_id: str | None = None
     recovery_deadline: float | None = None
     receipt_deadline: float | None = None
+    # Notice provenance the event route accepted with the saved input.
+    runtime_notice: bool = False
+    notice_item: bool = False
+    notice_turn: bool = False
 
     async def is_disconnected(self) -> bool:
         return False
@@ -410,12 +414,16 @@ class ManagedStartupInputs:
         held_runner_id: str | None = None,
         automatic: str | None = None,
         runtime_notice: bool = False,
+        notice_markers: bool = False,
     ) -> ConversationItem:
         """Save *event* as the session's next input, to be delivered in order.
 
         :param automatic: What sends an input nobody typed, e.g. ``"ticket_update"``.
             Set it only when what the input says is kept elsewhere: such an input that
             can't be delivered is dropped quietly instead of shown as undelivered.
+        :param runtime_notice: The server's own notice; it leaves turn recovery alone.
+        :param notice_markers: The event route validated *event*'s notice markers, so
+            its replay keeps them.
         """
         from omnigent.server.background_session_titles import background_session_titles_enabled
         from omnigent.server.routes._sessions.helpers import (
@@ -473,6 +481,9 @@ class ManagedStartupInputs:
                     scheduled_run=current_scheduled_run(),
                     cancel_generation=cancel_generation,
                     automatic=automatic,
+                    runtime_notice=runtime_notice,
+                    notice_item=notice_markers and event.data.get("runtime_notice") is True,
+                    notice_turn=notice_markers and event.data.get("_runtime_notice") is True,
                 )
             }
         )
@@ -492,6 +503,9 @@ class ManagedStartupInputs:
                     options.managed_move_attempt = (
                         saved_options.managed_move_attempt if saved_options is not None else None
                     )
+                    # It also keeps the notice provenance it was accepted with.
+                    for name in ("runtime_notice", "notice_item", "notice_turn"):
+                        setattr(options, name, getattr(saved_options, name, False))
             if not _stable_id_reuse_is_exact_retry(saved[0], item):
                 raise OmnigentError(
                     "This input id already belongs to a different message", code=ErrorCode.CONFLICT
@@ -1226,6 +1240,9 @@ class ManagedStartupInputs:
                 item.created_by,
                 item.id,
                 recovery_id=options.recovery_id if options else None,
+                runtime_notice=bool(options and options.runtime_notice),
+                notice_item=bool(options and options.notice_item),
+                notice_turn=bool(options and options.notice_turn),
             )
             event_data: dict[str, Any] = {
                 **item.data.model_dump(

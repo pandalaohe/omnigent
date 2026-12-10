@@ -1739,6 +1739,12 @@ def register_events_routes(
         runner_id = getattr(conv, "runner_id", None)
         return isinstance(runner_id, str) and token_bound_runner_id(token) == runner_id
 
+    def _server_notice(request: Request | _RunnerEventContext | StartupInputContext) -> bool:
+        """Whether *request* is the server's own runtime notice, live or replayed."""
+        if isinstance(request, StartupInputContext):
+            return request.runtime_notice
+        return isinstance(request, Request) and getattr(request.state, "runtime_notice", False)
+
     def _reporting_runner_id(
         request: Request | _RunnerEventContext | StartupInputContext,
     ) -> str | None:
@@ -2571,9 +2577,10 @@ def register_events_routes(
             answer_id = body.data.pop("workflow_answer", None)
             # Only the server's own notices and a bound runner may mark a runtime notice.
             claimed_notice = body.data.pop("runtime_notice", None) is True
-            if (claimed_notice and _has_bound_runner_authority(request, conv)) or (
-                isinstance(request, Request) and getattr(request.state, "runtime_notice", False)
-            ):
+            replayed_item = isinstance(request, StartupInputContext) and request.notice_item
+            if (
+                claimed_notice and (replayed_item or _has_bound_runner_authority(request, conv))
+            ) or _server_notice(request):
                 body.data["runtime_notice"] = True
             # Retired retry keys stay scrubbed so an older runner never sees caller values.
             for key in (
@@ -2626,8 +2633,9 @@ def register_events_routes(
                 )
             )
             if not body.data.get("peer_message_id") and (
-                (isinstance(request, Request) and getattr(request.state, "runtime_notice", False))
+                _server_notice(request)
                 or runner_runtime_notice
+                or (isinstance(request, StartupInputContext) and request.notice_turn)
             ):
                 body.data["_runtime_notice"] = True
         opens_codex_side_chat = body.type == "message" and await _opens_codex_side_chat(conv, body)
@@ -3271,7 +3279,7 @@ def register_events_routes(
             (body.type == "message" and body.data.get("role", "user") == "user")
             or body.type in (_INTERRUPT_TYPE, _STOP_SESSION_TYPE, _CLEAR_TYPE)
         ) and not (
-            (isinstance(request, Request) and getattr(request.state, "runtime_notice", False))
+            _server_notice(request)
             or (isinstance(request, StartupInputContext) and request.recovery_id is not None)
         ):
             from omnigent.server.turn_recovery import cancel_turn_recovery
@@ -3292,10 +3300,8 @@ def register_events_routes(
                         headers=request.headers,
                         first=False,
                         while_label=LABEL,
-                        runtime_notice=(
-                            isinstance(request, Request)
-                            and getattr(request.state, "runtime_notice", False)
-                        ),
+                        runtime_notice=_server_notice(request),
+                        notice_markers=True,
                     )
                 except ConversationLabelConditionFailed:
                     refreshed = await asyncio.to_thread(
@@ -3418,10 +3424,8 @@ def register_events_routes(
                 headers=request.headers,
                 first=False,
                 held_runner_id=current.runner_id,
-                runtime_notice=(
-                    isinstance(request, Request)
-                    and getattr(request.state, "runtime_notice", False)
-                ),
+                runtime_notice=_server_notice(request),
+                notice_markers=True,
             )
             await startup.deliver_pending(request.app, session_id, current)
             return {

@@ -730,6 +730,68 @@ async def test_runtime_notice_skips_human_input_and_cancel_turn_recovery(tmp_pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("sender", ["server", "runner"])
+async def test_saved_runtime_notice_replays_with_its_notice_markers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sender: str
+) -> None:
+    from omnigent.entities.conversation import MessageData
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+    from omnigent.server.host_load_queue import LABEL as HOST_LOAD_LABEL
+    from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
+
+    app = _build_app(f"sqlite:///{tmp_path / 'replay.db'}", tmp_path)
+    conv_store: SqlAlchemyConversationStore = app.state.conversation_store
+    sid = "7777777777777777777777777777777a"
+    token = "fixture-runner-token"
+    _make_conv(
+        conv_store,
+        sid,
+        runner_id=token_bound_runner_id(token),
+        labels={HOST_LOAD_LABEL: f"queued@{_HOST_A}"},
+    )
+    request = PeerSweeper._synthetic_request(sid, app, runtime_notice=sender == "server")
+    if sender == "runner":
+        request.scope["headers"] = [(RUNNER_TUNNEL_TOKEN_HEADER.lower().encode(), token.encode())]
+    text = "[System: sub-agent child finished]"
+    body = SessionEventInput(
+        type="message",
+        data={
+            "role": "user",
+            "content": [{"type": "input_text", "text": text}],
+            "runtime_notice": True,
+        },
+    )
+    ack = await app.state.attention_post_event(
+        request, sid, body, acting_user_id=RESERVED_USER_LOCAL
+    )
+    assert ack["queued"] is True and ack["pending_id"]
+    conv_store.delete_label(sid, HOST_LOAD_LABEL)
+
+    forwarded: list[dict[str, Any]] = []
+    runner = _stub_runner(monkeypatch, forwarded)
+    monkeypatch.setattr("omnigent.server.routes.sessions._ensure_runner_relay_ready", AsyncMock())
+    try:
+        with patch(
+            "omnigent.server.turn_recovery.cancel_turn_recovery", new_callable=AsyncMock
+        ) as cancel_mock:
+            assert await app.state.host_load_inputs.deliver_session(app, sid) == 1
+        # The replay reaches the runner and the transcript as the notice it was accepted as.
+        [turn] = [event for event in forwarded if text in json.dumps(event)]
+        assert turn.get("runtime_notice") is True
+        [saved] = [
+            item
+            for item in conv_store.list_items(sid).data
+            if isinstance(item.data, MessageData) and text in json.dumps(item.data.content)
+        ]
+        assert saved.data.runtime_notice is True
+        if sender == "server":
+            cancel_mock.assert_not_awaited()
+        assert conv_store.list_pending_inputs(sid) == []
+    finally:
+        await runner.aclose()
+
+
+@pytest.mark.asyncio
 async def test_sys_schedule_tool_registration_permissions_catalog_and_dispatch(
     tmp_path: Path,
 ) -> None:
