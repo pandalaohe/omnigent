@@ -851,3 +851,48 @@ async def test_server_status_d_notices_skip_non_admin_parents(enabled_notices):
     _write_server_status(h, "door", "queue", "2/4 run")
     await _status_tick(h)
     assert [post[0] for post in h.posts] == [admin_parent.id]
+
+
+async def test_server_status_d_reuses_app_poll_and_holds_on_transient_io_error(
+    enabled_notices, monkeypatch: pytest.MonkeyPatch
+):
+    """A pre-polled tick does not re-poll, and ok=False avoids false removal notices."""
+    h = enabled_notices
+    parent = _parent(h)
+    await _status_tick(h)  # empty server-status.d baseline
+
+    h.clock.now += 60
+    _write_server_status(h, "door", "queue", "1/4 run")
+    await _status_tick(h)
+    assert len(h.posts) == 1
+    assert "queue=1/4 run" in h.posts[0][1]
+
+    # Trigger a change inside the 60s cooldown so delivery stays pending, then simulate
+    # a transient directory I/O failure (ok=False) supplied by the outer tick loop.
+    h.clock.now += 15
+    _write_server_status(h, "door", "queue", "2/4 run")
+    await _status_tick(h)
+    assert len(h.posts) == 1
+
+    calls: list[float] = []
+    monkeypatch.setattr(
+        h.hub,
+        "poll_server_status",
+        lambda *, now: calls.append(now) or ([], False),
+    )
+    h.clock.now += 60
+    poll_res = h.hub.poll_server_status(now=h.clock.now)
+    assert len(calls) == 1
+    await h.notifier.tick(h.hub, None, server_status_poll=poll_res)
+    await asyncio.sleep(0)
+    assert len(calls) == 1  # notifier did not re-poll when given server_status_poll
+    assert len(h.posts) == 1  # no false "No longer reported" notice during ok=False
+
+    # Recovery with ok=True delivers the real pending value.
+    monkeypatch.undo()
+    h.clock.now += 60
+    _write_server_status(h, "door", "queue", "2/4 run")
+    await _status_tick(h)
+    assert len(h.posts) == 2
+    assert "queue=2/4 run" in h.posts[1][1]
+    assert parent.id == h.posts[1][0]

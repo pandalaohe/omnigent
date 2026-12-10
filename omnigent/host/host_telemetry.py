@@ -843,9 +843,14 @@ def _read_bounded_from_lstat(
         os.close(fd)
 
 
+def _lstat_rel(name: str, *, dir_fd: int) -> os.stat_result:
+    """Stat *name* relative to *dir_fd* without following symlinks."""
+    return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+
+
 def _read_bounded_regular_file_at(name: str, *, dir_fd: int, max_bytes: int) -> bytes | None:
     """Open *name* relative to verified *dir_fd* without following symlinks."""
-    lstat_res = os.lstat(name, dir_fd=dir_fd)
+    lstat_res = _lstat_rel(name, dir_fd=dir_fd)
     return _read_bounded_from_lstat(name, lstat_res, max_bytes=max_bytes, dir_fd=dir_fd)
 
 
@@ -853,7 +858,8 @@ _SUPPORTS_DIR_FD = (
     hasattr(os, "O_DIRECTORY")
     and hasattr(os, "O_NOFOLLOW")
     and os.open in os.supports_dir_fd
-    and os.lstat in os.supports_dir_fd
+    and os.stat in os.supports_dir_fd
+    and os.stat in os.supports_follow_symlinks
     and os.listdir in os.supports_fd
 )
 
@@ -1082,13 +1088,13 @@ class StatusHookSetCache:
 def _candidates_stat_key(
     candidates: list[Path], *, dir_fd: int | None = None
 ) -> tuple[tuple[str, int, int, int, int], ...] | None:
-    """No-follow stat tuple per capped candidate; ``None`` if any ``lstat`` fails."""
+    """No-follow stat tuple per capped candidate; ``None`` if any stat fails."""
     items: list[tuple[str, int, int, int, int]] = []
-    use_dir_fd = dir_fd is not None and os.lstat in os.supports_dir_fd
+    use_dir_fd = dir_fd is not None and _SUPPORTS_DIR_FD
     for path in candidates:
         try:
             st = (
-                os.lstat(path.name, dir_fd=dir_fd)
+                _lstat_rel(path.name, dir_fd=dir_fd)
                 if use_dir_fd and dir_fd is not None
                 else os.lstat(path)
             )

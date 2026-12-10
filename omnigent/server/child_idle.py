@@ -275,6 +275,10 @@ class ChildIdleSweeper:
         post_notice: Callable[[str, str, str], Awaitable[NoticeOutcome]],
         liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]] | None = None,
         resume_child: Callable[[Conversation, str], Awaitable[NoticeOutcome]] | None = None,
+        post_checkin: (
+            Callable[[str, Callable[[str | None], Awaitable[str]], str], Awaitable[NoticeOutcome]]
+            | None
+        ) = None,
         clock: Callable[[], int] = now_epoch,
         interval: float = 60,
     ) -> None:
@@ -282,6 +286,7 @@ class ChildIdleSweeper:
         self._permissions = permission_store
         self._owns_parent = owns_parent
         self._post_notice = post_notice
+        self._post_checkin = post_checkin
         self._liveness_lookup = liveness_lookup
         self._resume_child = resume_child
         self._clock = clock
@@ -951,37 +956,8 @@ class ChildIdleSweeper:
             from omnigent.server.auth import effective_admin
             from omnigent.server.host_load_notices import child_host_ids, hosts_line
 
-            host_summary: list[str] = []
-            hub = getattr(self._app.state, "system_status", None)
-            if hub is not None:
-                try:
-
-                    def _server_entries_for_parent() -> list[Any]:
-                        if self._permissions is not None:
-                            owner = collab_owner_for(parent, self._store, self._permissions)
-                            if owner is None or not effective_admin(
-                                self._permissions.is_admin(owner)
-                            ):
-                                return []
-                        return hub.server_status_entries(now=now)
-
-                    hosts = await asyncio.to_thread(child_host_ids, self._store, children)
-                    server_entries = await asyncio.to_thread(_server_entries_for_parent)
-                    if hosts or server_entries:
-                        host_summary.append(
-                            hosts_line(
-                                hub,
-                                current_workspace_id(),
-                                hosts,
-                                now,
-                                include_server=bool(server_entries),
-                                server_entries=server_entries,
-                            )
-                        )
-                except Exception:
-                    _logger.warning("Child check-in host summary unavailable", exc_info=True)
             delivered_ids = {sid for sid, _, _ in previous}
-            text = build_checkin_text(
+            base_text = build_checkin_text(
                 policy.instructions,
                 [lines[sid] for sid, _, _ in previous],
                 [line for sid, line in roster.items() if sid not in delivered_ids],
@@ -998,16 +974,63 @@ class ChildIdleSweeper:
                     for item in followups.values()
                 ],
             )
-            text = "\n".join([text, *host_summary])
+            hub = getattr(self._app.state, "system_status", None)
+            workspace_id = current_workspace_id()
+
+            async def _render_checkin_text(acting_user: str | None) -> str:
+                if hub is None:
+                    return base_text
+                try:
+                    hosts = await asyncio.to_thread(child_host_ids, self._store, children)
+                    is_admin_owner = (
+                        True
+                        if self._permissions is None
+                        else (
+                            acting_user is not None
+                            and effective_admin(self._permissions.is_admin(acting_user))
+                        )
+                    )
+                    server_entries = (
+                        await asyncio.to_thread(hub.server_status_entries, now=now)
+                        if is_admin_owner
+                        else []
+                    )
+                    if not hosts and not server_entries:
+                        return base_text
+                    summary_line = hosts_line(
+                        hub,
+                        workspace_id,
+                        hosts,
+                        now,
+                        include_server=bool(server_entries),
+                        server_entries=server_entries,
+                    )
+                except Exception:
+                    _logger.warning("Child check-in host summary unavailable", exc_info=True)
+                    return base_text
+                return f"{base_text}\n{summary_line}"
+
             # Preparation and posting share the reserved delivery deadline.
             remaining = int(reserved_last) - self._clock()
-            outcome = (
-                await asyncio.wait_for(
-                    self._post_notice(parent_id, text, claim), timeout=remaining
+            if remaining <= 0:
+                outcome = "deferred"
+            elif self._post_checkin is not None:
+                outcome = await asyncio.wait_for(
+                    self._post_checkin(parent_id, _render_checkin_text, claim), timeout=remaining
                 )
-                if remaining > 0
-                else "deferred"
-            )
+            else:
+                owner = await asyncio.to_thread(
+                    collab_owner_for, parent, self._store, self._permissions
+                )
+                text = await asyncio.wait_for(_render_checkin_text(owner), timeout=remaining)
+                remaining = int(reserved_last) - self._clock()
+                outcome = (
+                    await asyncio.wait_for(
+                        self._post_notice(parent_id, text, claim), timeout=remaining
+                    )
+                    if remaining > 0
+                    else "deferred"
+                )
         except Exception:
             _logger.warning("Idle-child notice outcome uncertain for %s", parent_id, exc_info=True)
             outcome = "uncertain"

@@ -25,7 +25,7 @@ import os
 import tempfile
 import time
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -42,6 +42,7 @@ from omnigent.host.host_telemetry import (
     SERVER_STATUS_HOOK_DIR_NAME,
     StatusHookEntry,
     StatusHookSetCache,
+    filter_unexpired_status_hooks,
     validate_status_hook_dict,
 )
 from omnigent.host.load_level import (
@@ -815,6 +816,7 @@ class SystemStatusHub:
         own_offline_hosts: list[dict[str, Any]],
         workspace_id: int,
         summary: bool,
+        server_status_entries: Sequence[StatusHookEntry] | None = None,
     ) -> dict[str, Any]:
         """Build the system-status view for one caller.
 
@@ -826,6 +828,8 @@ class SystemStatusHub:
             added when the hub has no entry for them.
         :param workspace_id: Workspace to read.
         :param summary: When true, return only revision / level / findings.
+        :param server_status_entries: Pre-fetched server hook entries so async
+            routes avoid filesystem I/O and cache locking on the event loop.
         :returns: The view payload.
         """
         started = time.thread_time()
@@ -888,6 +892,11 @@ class SystemStatusHub:
             if is_admin:
                 last_snap = self._metrics.last_snapshot if self._metrics is not None else None
                 last_point = self._server_points[-1] if self._server_points else None
+                resolved_entries = (
+                    self.server_status_entries(now=now)
+                    if server_status_entries is None
+                    else filter_unexpired_status_hooks(list(server_status_entries), now=now)
+                )
                 server = {
                     "state": _STATE_ONLINE,
                     "since": self._started_at,
@@ -895,9 +904,7 @@ class SystemStatusHub:
                     "last_point": last_point,
                     "responsiveness": server_responsiveness(last_snap),
                     "machine": _server_machine_view(last_snap, last_point, self._server_cpu_count),
-                    "status_entries": [
-                        asdict(item) for item in self.server_status_entries(now=now)
-                    ],
+                    "status_entries": [asdict(item) for item in resolved_entries],
                 }
             return {
                 "revision": self._revision,
@@ -1441,11 +1448,11 @@ class SystemStatusHub:
         effective_now = time.time() if now is None else now
         return self._server_status_cache.entries(self._data_dir, now=effective_now)
 
-    def poll_server_status(self, *, now: float) -> list[StatusHookEntry]:
-        """Refresh server status entries and queue notices when entry values change."""
+    def poll_server_status(self, *, now: float) -> tuple[list[StatusHookEntry], bool]:
+        """Refresh server status entries, queue change notices, and report availability."""
         entries, ok = self._server_status_cache.poll(self._data_dir, now=now)
         if not ok:
-            return entries
+            return entries, False
         values = {(item.writer, item.label): item.value for item in entries}
         previous = self._server_status_values
         self._server_status_values = values
@@ -1454,7 +1461,7 @@ class SystemStatusHub:
                 self._status_changes.append(
                     StatusChange(workspace_id, SERVER_STATUS_TARGET, now, is_server=True)
                 )
-        return entries
+        return entries, True
 
     def drain_status_changes(self) -> list[StatusChange]:
         """Transfer pending status-value changes to the notifier once per tick."""

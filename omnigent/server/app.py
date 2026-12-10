@@ -3089,14 +3089,18 @@ def create_app(
                     try:
                         tick_now = time.time()
                         server_disk_pct = await asyncio.to_thread(system_status_hub.disk_usage_pct)
-                        await asyncio.to_thread(system_status_hub.poll_server_status, now=tick_now)
+                        server_status_poll = await asyncio.to_thread(
+                            system_status_hub.poll_server_status, now=tick_now
+                        )
                         system_status_hub.tick(
                             tick_now, server_disk_pct=server_disk_pct, poll_server=False
                         )
                         await app_inst.state.host_load_queue.tick(system_status_hub, app_inst)
                         host_load_notices = getattr(app_inst.state, "host_load_notices", None)
                         if host_load_notices is not None:
-                            await host_load_notices.tick(system_status_hub, app_inst)
+                            await host_load_notices.tick(
+                                system_status_hub, app_inst, server_status_poll=server_status_poll
+                            )
                         linked_terminals = getattr(app_inst.state, "linked_host_terminals", None)
                         if linked_terminals is not None:
                             await linked_terminals.sweep()

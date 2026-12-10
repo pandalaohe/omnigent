@@ -871,3 +871,44 @@ def test_server_status_hooks_reject_symlinked_run_dir_and_expire_on_io_error(
     )
     assert len(cache.entries(cache_root, now=now + 10)) == 1
     assert cache.entries(cache_root, now=now + 31) == []
+
+
+def test_status_hook_reader_selects_dir_fd_path_on_posix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """POSIX runtimes (including macOS Python 3.12) select descriptor-relative reads."""
+    import os
+
+    if os.name != "posix":
+        return
+
+    from omnigent.host.host_telemetry import SERVER_STATUS_HOOK_DIR_NAME, read_status_hooks
+
+    assert telemetry_mod._SUPPORTS_DIR_FD is True
+    now = 1_800_000_000.0
+    hook_dir = tmp_path / "run" / SERVER_STATUS_HOOK_DIR_NAME
+    hook_dir.mkdir(parents=True)
+    (hook_dir / "door.json").write_text(
+        json.dumps({"label": "queue", "value": "3", "expires_at": _utc_iso(now + 60)}),
+        encoding="utf-8",
+    )
+
+    at_calls: list[tuple[str, int]] = []
+    real_at = telemetry_mod._read_bounded_regular_file_at
+
+    def spy_at(name: str, *, dir_fd: int, max_bytes: int) -> bytes | None:
+        at_calls.append((name, dir_fd))
+        return real_at(name, dir_fd=dir_fd, max_bytes=max_bytes)
+
+    def fail_path_fallback(*_args, **_kwargs):
+        raise AssertionError("path fallback should not run when _SUPPORTS_DIR_FD is True")
+
+    monkeypatch.setattr(telemetry_mod, "_read_bounded_regular_file_at", spy_at)
+    monkeypatch.setattr(telemetry_mod, "_list_status_hook_candidates", fail_path_fallback)
+
+    entries = read_status_hooks(tmp_path, now=now, dir_name=SERVER_STATUS_HOOK_DIR_NAME)
+    assert len(entries) == 1
+    assert entries[0].value == "3"
+    assert len(at_calls) == 1
+    assert at_calls[0][0] == "door.json"
+    assert isinstance(at_calls[0][1], int)

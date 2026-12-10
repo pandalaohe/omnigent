@@ -114,6 +114,11 @@ def create_system_status_router(
         hub = _hub(request)
         user_id, is_admin, own_host_ids, own_offline_hosts = await _caller_scope(request)
         workspace_id = current_workspace_id()
+        server_status_entries = (
+            await asyncio.to_thread(hub.server_status_entries, now=time.time())
+            if is_admin and not summary
+            else ()
+        )
         view = hub.view(
             user_id=user_id,
             is_admin=is_admin,
@@ -121,6 +126,7 @@ def create_system_status_router(
             own_offline_hosts=own_offline_hosts,
             workspace_id=workspace_id,
             summary=bool(summary),
+            server_status_entries=server_status_entries,
         )
         if live and not summary:
             host_ids = [host["host_id"] for host in view.get("hosts", [])]
@@ -159,6 +165,7 @@ def create_system_status_router(
         user_id, _admin, _own_host_ids, own_offline_hosts = await _caller_scope(request)
         workspace_id = current_workspace_id()
         now = time.time()
+        server_status_entries = await asyncio.to_thread(hub.server_status_entries, now=now)
         view = hub.view(
             user_id=user_id,
             is_admin=True,
@@ -166,6 +173,7 @@ def create_system_status_router(
             own_offline_hosts=own_offline_hosts,
             workspace_id=workspace_id,
             summary=False,
+            server_status_entries=server_status_entries,
         )
         host_ids = [host["host_id"] for host in view.get("hosts", [])]
         text = hub.brief(

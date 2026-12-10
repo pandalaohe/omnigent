@@ -234,6 +234,7 @@ class HostLoadNotices:
         self._status_scanned_at: dict[int, float] = {}
         self._status_changed: dict[int, set[str]] = {}
         self._tick_server_entries: list[StatusHookEntry] = []
+        self._tick_server_ok = True
         self._slots = asyncio.Semaphore(4)
 
     def _recipients(self, host: str) -> set[str]:
@@ -304,7 +305,13 @@ class HostLoadNotices:
                 return False
             after = page.last_id
 
-    async def tick(self, hub: SystemStatusHub, app: Any) -> None:
+    async def tick(
+        self,
+        hub: SystemStatusHub,
+        app: Any,
+        *,
+        server_status_poll: tuple[list[StatusHookEntry], bool] | None = None,
+    ) -> None:
         for change in hub.drain_level_changes():
             # Spare/normal changes alone are visible in queries and check-ins.
             if change.old not in _HOLDS and change.new not in _HOLDS:
@@ -325,12 +332,14 @@ class HostLoadNotices:
             self._tasks[key] = asyncio.create_task(
                 self._run_delivery(hub, app, key, delivery), name="host-load-notice"
             )
-        await self._tick_status(hub, app)
+        await self._tick_status(hub, app, server_status_poll=server_status_poll)
 
     def _current_entries(
         self, hub: SystemStatusHub, workspace: int, target: str, *, now: float
     ) -> list[StatusHookEntry] | None:
         if target == _SERVER_TARGET:
+            if not self._tick_server_ok:
+                return None
             return filter_unexpired_status_hooks(self._tick_server_entries, now=now)
         return hub.current_status_entries(workspace, target, now=now)
 
@@ -338,9 +347,19 @@ class HostLoadNotices:
     def _target_name(hub: SystemStatusHub, workspace: int, target: str) -> str:
         return "Server" if target == _SERVER_TARGET else hub.host_name(workspace, target)
 
-    async def _tick_status(self, hub: SystemStatusHub, app: Any) -> None:
+    async def _tick_status(
+        self,
+        hub: SystemStatusHub,
+        app: Any,
+        *,
+        server_status_poll: tuple[list[StatusHookEntry], bool] | None = None,
+    ) -> None:
         poll_now = self._clock()
-        self._tick_server_entries = await asyncio.to_thread(hub.poll_server_status, now=poll_now)
+        self._tick_server_entries, self._tick_server_ok = (
+            server_status_poll
+            if server_status_poll is not None
+            else await asyncio.to_thread(hub.poll_server_status, now=poll_now)
+        )
         # Changed targets stay queued until a recipient scan for them succeeds.
         for change in hub.drain_status_changes():
             target = _SERVER_TARGET if change.is_server else change.host_id

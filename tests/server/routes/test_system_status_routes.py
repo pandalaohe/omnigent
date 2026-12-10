@@ -586,7 +586,7 @@ def test_put_cpu_load_lines_pushes_updated_frame(tmp_path: Path) -> None:
 
 
 def test_status_admin_sees_server_machine_and_status_entries_while_member_sees_none(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch
 ) -> None:
     """Admin status includes server machine and server-status.d; members see server=None."""
     from datetime import UTC
@@ -632,15 +632,29 @@ def test_status_admin_sees_server_machine_and_status_entries_while_member_sees_n
 
     client, hub = _build(tmp_path)
     hub._metrics = metrics
+    orig_view = hub.view
+    observed_prefetched: list[int] = []
+
+    def spy_view(*args, **kwargs):
+        observed_prefetched.append(len(kwargs["server_status_entries"]))
+        return orig_view(*args, **kwargs)
+
+    monkeypatch.setattr(hub, "view", spy_view)
     try:
         admin = client.get("/v1/system/status", headers={"X-Test-User": "admin@example.com"})
         assert admin.status_code == 200
         server = admin.json()["server"]
         assert server["machine"]["cpu_pct"] == 48.0
         assert server["status_entries"][0]["writer"] == "door"
+        assert observed_prefetched[-1] == 1
 
         member = client.get("/v1/system/status", headers={"X-Test-User": _BOB})
         assert member.status_code == 200
         assert member.json()["server"] is None
+        assert observed_prefetched[-1] == 0
+
+        brief = client.get("/v1/system/brief", headers={"X-Test-User": "admin@example.com"})
+        assert brief.status_code == 200
+        assert observed_prefetched[-1] == 1
     finally:
         hub.close()

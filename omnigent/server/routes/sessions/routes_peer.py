@@ -2481,12 +2481,12 @@ def register_peer_routes(
             and batch_claim_valid(parent, claim, int(time.time()))
         )
 
-    async def _post_idle_notice(parent_id: str, text: str, claim: str) -> NoticeOutcome:
-        from omnigent.server.peer_sweeper import PeerSweeper
-
+    async def _ready_idle_notice(
+        parent_id: str, claim: str
+    ) -> tuple[Conversation, str | None] | None:
         parent = await asyncio.to_thread(conversation_store.get_conversation, parent_id)
         if parent is None or not await _idle_notice_eligible(parent, claim):
-            return "deferred"
+            return None
         state, _online = await _true_state(parent)
         fresh = await asyncio.to_thread(conversation_store.get_conversation, parent_id)
         if (
@@ -2496,7 +2496,17 @@ def register_peer_routes(
             or fresh.archive_revision != parent.archive_revision
             or not await _idle_notice_eligible(fresh, claim)
         ):
-            return "deferred"
+            return None
+        acting_user = await asyncio.to_thread(
+            effective_owner_id, fresh, conversation_store, permission_store
+        )
+        return fresh, acting_user
+
+    async def _deliver_idle_notice(
+        parent_id: str, text: str, acting_user: str | None
+    ) -> NoticeOutcome:
+        from omnigent.server.peer_sweeper import PeerSweeper
+
         try:
             result = await post_event_impl(
                 PeerSweeper._synthetic_request(parent_id, child_idle._app, runtime_notice=True),
@@ -2505,7 +2515,7 @@ def register_peer_routes(
                     type="message",
                     data={"role": "user", "content": [{"type": "input_text", "text": text}]},
                 ),
-                acting_user_id=effective_owner_id(fresh, conversation_store, permission_store),
+                acting_user_id=acting_user,
             )
         except Exception:
             _logger.warning("Idle-child notice acceptance uncertain", exc_info=True)
@@ -2515,6 +2525,26 @@ def register_peer_routes(
         if isinstance(result, dict) and result.get("forwarded") is True:
             return "accepted"
         return "uncertain"
+
+    async def _post_idle_notice(parent_id: str, text: str, claim: str) -> NoticeOutcome:
+        ready = await _ready_idle_notice(parent_id, claim)
+        if ready is None:
+            return "deferred"
+        _fresh, acting_user = ready
+        return await _deliver_idle_notice(parent_id, text, acting_user)
+
+    async def _post_idle_checkin(
+        parent_id: str,
+        render_text: Callable[[str | None], Awaitable[str]],
+        claim: str,
+    ) -> NoticeOutcome:
+        ready = await _ready_idle_notice(parent_id, claim)
+        if ready is None:
+            return "deferred"
+        _fresh, acting_user = ready
+        # Render protected server summaries only against the freshly resolved owner.
+        text = await render_text(acting_user)
+        return await _deliver_idle_notice(parent_id, text, acting_user)
 
     async def _resume_frozen_child(child: Conversation, claim: str) -> NoticeOutcome:
         from omnigent.server.peer_sweeper import PeerSweeper
@@ -2611,6 +2641,7 @@ def register_peer_routes(
         permission_store=permission_store,
         owns_parent=_owns_idle_parent,
         post_notice=_post_idle_notice,
+        post_checkin=_post_idle_checkin,
         liveness_lookup=liveness_lookup,
         resume_child=_resume_frozen_child,
     )
