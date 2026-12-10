@@ -174,6 +174,7 @@ async def restore_pending_inputs(
                 created_by=item.created_by,
                 origin=item.data.origin if isinstance(item.data, MessageData) else None,
                 background_titles_enabled=bool(options and options.background_titles_enabled),
+                notice_item=bool(options and options.notice_item),
             )
             conv = await asyncio.to_thread(store.get_conversation, session_id)
             if conv is not None and conv.labels.get(STARTUP_LABEL) == "cancelled":

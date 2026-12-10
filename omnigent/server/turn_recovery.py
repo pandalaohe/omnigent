@@ -201,6 +201,12 @@ async def ensure_turn_recovery_input(store: ConversationStore, conversation: Con
         return
     if any(
         item.status != "failed"
+        # The server's own notice leaves turn recovery alone, as when it was accepted.
+        and not (
+            isinstance(item.data, MessageData)
+            and item.data.startup_options is not None
+            and item.data.startup_options.runtime_notice
+        )
         for item in await asyncio.to_thread(store.list_pending_inputs, conversation.id)
     ):
         await cancel_turn_recovery(store, conversation.id)

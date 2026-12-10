@@ -792,6 +792,91 @@ async def test_saved_runtime_notice_replays_with_its_notice_markers(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("server_notice", [True, False])
+async def test_a_saved_server_notice_leaves_an_unfinished_turn_recovery_alone(
+    tmp_path: Path, server_notice: bool
+) -> None:
+    from omnigent.entities.conversation import (
+        MessageData,
+        NewConversationItem,
+        StartupInputOptions,
+    )
+    from omnigent.server.turn_recovery import RECOVERY_INPUT_LABEL, ensure_turn_recovery_input
+    from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
+
+    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'recovery.db'}")
+    recovery_id = "c" * 32
+    conv = store.create_conversation(
+        agent_id="agent_fixture", labels={RECOVERY_INPUT_LABEL: recovery_id}
+    )
+    notice = MessageData(
+        role="user",
+        content=[{"type": "input_text", "text": "[System: attention 09:30]"}],
+        runtime_notice=server_notice,
+        startup_options=StartupInputOptions(
+            runtime_notice=server_notice, notice_item=server_notice
+        ),
+    )
+    store.append(
+        conv.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                status="in_progress",
+                data=notice,
+            )
+        ],
+    )
+    await ensure_turn_recovery_input(store, conv)
+    label = store.get_conversation(conv.id).labels[RECOVERY_INPUT_LABEL]
+    if server_notice:
+        # The interrupted turn's continuation is still saved behind the notice.
+        assert label == recovery_id
+        assert store.get_item(conv.id, recovery_id) is not None
+    else:
+        assert label.startswith("cancelled:")
+
+
+@pytest.mark.asyncio
+async def test_a_restart_keeps_a_submitted_notice_marker(tmp_path: Path) -> None:
+    from omnigent.entities.conversation import (
+        MessageData,
+        NewConversationItem,
+        StartupInputOptions,
+    )
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.startup_inputs import restore_pending_inputs
+    from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
+
+    store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'restore.db'}")
+    conv = store.create_conversation()
+    [saved] = store.append(
+        conv.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                status="incomplete",
+                stable_id="d" * 32,
+                data=MessageData(
+                    role="user",
+                    content=[{"type": "input_text", "text": "[System: sub-agent finished]"}],
+                    runtime_notice=True,
+                    startup_options=StartupInputOptions(notice_item=True, notice_turn=True),
+                ),
+            )
+        ],
+    )
+    await restore_pending_inputs(store, conv.id)
+    pending_id = pending_inputs.pending_id_for_stable_id(conv.id, saved.id)
+    assert pending_id is not None
+    restored = pending_inputs.resolve(conv.id, pending_id)
+    # The native echo of a notice sent before the restart still lands as a notice.
+    assert restored is not None and restored.notice_item is True
+
+
+@pytest.mark.asyncio
 async def test_sys_schedule_tool_registration_permissions_catalog_and_dispatch(
     tmp_path: Path,
 ) -> None:
