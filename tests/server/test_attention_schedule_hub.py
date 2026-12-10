@@ -792,9 +792,11 @@ async def test_saved_runtime_notice_replays_with_its_notice_markers(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("server_notice", [True, False])
+@pytest.mark.parametrize(
+    "server_notice, queued", [(True, 1), (False, 1), (True, 100)], ids=["notice", "user", "full"]
+)
 async def test_a_saved_server_notice_leaves_an_unfinished_turn_recovery_alone(
-    tmp_path: Path, server_notice: bool
+    tmp_path: Path, server_notice: bool, queued: int
 ) -> None:
     from omnigent.entities.conversation import (
         MessageData,
@@ -802,7 +804,7 @@ async def test_a_saved_server_notice_leaves_an_unfinished_turn_recovery_alone(
         StartupInputOptions,
     )
     from omnigent.server.turn_recovery import RECOVERY_INPUT_LABEL, ensure_turn_recovery_input
-    from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
+    from omnigent.stores.conversation_store import MAX_PENDING_INPUTS, PENDING_INPUT_RESPONSE_ID
 
     store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'recovery.db'}")
     recovery_id = "c" * 32
@@ -824,16 +826,17 @@ async def test_a_saved_server_notice_leaves_an_unfinished_turn_recovery_alone(
                 status="in_progress",
                 data=notice,
             )
+            for _ in range(queued)
         ],
     )
     await ensure_turn_recovery_input(store, conv)
     label = store.get_conversation(conv.id).labels[RECOVERY_INPUT_LABEL]
-    if server_notice:
-        # The interrupted turn's continuation is still saved behind the notice.
-        assert label == recovery_id
-        assert store.get_item(conv.id, recovery_id) is not None
-    else:
+    if not server_notice:
         assert label.startswith("cancelled:")
+        return
+    assert label == recovery_id
+    # The continuation is saved behind the notices, or once a full queue drains.
+    assert (store.get_item(conv.id, recovery_id) is not None) == (queued < MAX_PENDING_INPUTS)
 
 
 @pytest.mark.asyncio
