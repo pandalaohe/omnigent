@@ -66,7 +66,7 @@ from omnigent.server.session_reply_state import (
     classify_reply_state,
     reply_generation,
 )
-from omnigent.session_liveness import RunnerLivenessEdge
+from omnigent.session_liveness import LivenessInputs, RunnerLivenessEdge
 from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
@@ -161,10 +161,10 @@ _pending_work: WorkspaceScopedCache[str, dict[str, tuple[int, int, PendingWork]]
 )
 
 
-def _refresh_liveness(session_id: str) -> None:
+def _refresh_liveness(session_id: str, known: LivenessInputs | None = None) -> None:
     store = _liveness_store
     if store is not None:
-        store.refresh(session_id)
+        store.refresh(session_id, known=known)
 
 
 def _refresh_liveness_prompt(session_id: str) -> None:
@@ -189,9 +189,9 @@ def online_liveness_hosts(host_store: HostStore | None = None) -> set[str]:
     return set(registry.online_host_ids()) if registry is not None else set()
 
 
-def note_liveness_edge(session_id: str) -> None:
+def note_liveness_edge(session_id: str, *, known: LivenessInputs | None = None) -> None:
     if _liveness_store is not None:
-        submit("session_liveness", _refresh_liveness, session_id)
+        submit("session_liveness", _refresh_liveness, session_id, known)
 
 
 def note_reminder_liveness(target: str) -> None:

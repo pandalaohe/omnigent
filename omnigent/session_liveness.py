@@ -37,6 +37,17 @@ class Liveness:
 
 
 @dataclass(frozen=True, slots=True)
+class LivenessInputs:
+    """The conversation fields a refresh reads, when the caller already holds them."""
+
+    archived: bool
+    root_conversation_id: str
+    parent_conversation_id: str | None
+    updated_at: int
+    agent_id: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class RunnerLivenessEdge:
     runner_id: str
     reported_at: int

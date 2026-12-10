@@ -31,6 +31,7 @@ from omnigent.session_liveness import (
     STUCK_SECONDS,
     WAKE_WINDOW_SECONDS,
     Liveness,
+    LivenessInputs,
     RunnerLivenessEdge,
     SessionLiveness,
     StoredState,
@@ -79,8 +80,12 @@ class SessionLivenessStore:
         runner_edge: RunnerLivenessEdge | None = None,
         now: float | None = None,
         seed: bool = False,
+        known: LivenessInputs | None = None,
     ) -> bool:
         """Refresh the changed session and the affected ancestry in one transaction.
+
+        *known* carries the changed session's own conversation fields when the caller
+        just wrote them (a create), so the refresh does not read that row back.
 
         Lock each metadata row before reading its children. Concurrent changes
         serialize at the first common ancestor, with locks always leaf to root.
@@ -105,15 +110,19 @@ class SessionLivenessStore:
                     return True
                 row.liveness_seeded = True
                 with self._conversation_rows(session) as ap_session:
-                    own = ap_session.execute(
-                        select(
-                            conv.archived,
-                            conv.root_conversation_id,
-                            conv.parent_conversation_id,
-                            conv.updated_at,
-                            conv.agent_id,
-                        ).where(conv.workspace_id == workspace, conv.id == current)
-                    ).one_or_none()
+                    own = (
+                        known
+                        if known is not None and current == session_id
+                        else ap_session.execute(
+                            select(
+                                conv.archived,
+                                conv.root_conversation_id,
+                                conv.parent_conversation_id,
+                                conv.updated_at,
+                                conv.agent_id,
+                            ).where(conv.workspace_id == workspace, conv.id == current)
+                        ).one_or_none()
+                    )
                     if own is None or own.agent_id is None:
                         return runner_edge is None
                     child_ids = (
