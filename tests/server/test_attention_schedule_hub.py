@@ -806,9 +806,7 @@ async def test_a_saved_server_notice_leaves_an_unfinished_turn_recovery_alone(
 
     store = SqlAlchemyConversationStore(f"sqlite:///{tmp_path / 'recovery.db'}")
     recovery_id = "c" * 32
-    conv = store.create_conversation(
-        agent_id="agent_fixture", labels={RECOVERY_INPUT_LABEL: recovery_id}
-    )
+    conv = store.create_conversation(agent_id="a" * 32, labels={RECOVERY_INPUT_LABEL: recovery_id})
     notice = MessageData(
         role="user",
         content=[{"type": "input_text", "text": "[System: attention 09:30]"}],
