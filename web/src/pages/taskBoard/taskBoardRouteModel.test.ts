@@ -547,5 +547,72 @@ describe("S16c task state order from S16a liveness", () => {
         byId,
       ),
     ).toBe("queued");
+
+    // Unended workedBy span or running source session whose session in sessionsById is archived/offline/stopped
+    // must NOT promote the task to running.
+    const withDead = new Map<string, BoardSession>([
+      ...byId,
+      [
+        "s-arch",
+        {
+          id: "s-arch",
+          title: "Archived",
+          status: "archived",
+          archived: true,
+        } as BoardSession,
+      ],
+      [
+        "s-off",
+        {
+          id: "s-off",
+          title: "Offline",
+          status: "idle",
+          host_online: false,
+        } as BoardSession,
+      ],
+    ]);
+    expect(
+      routeState(
+        baseTask("arch-span", {
+          "omnigent.ai:workedBy": [{ session: "s-arch", from: "2026-12-10T09:00:00Z" }],
+          "omnigent.ai:sourceDisplay": {
+            version: 1,
+            sessions: [
+              {
+                id: "s-arch",
+                task: { source: "native", uid: "arch-span" },
+                role: "root",
+                agentId: "codex",
+                label: "Codex",
+                title: "Archived",
+                status: "running",
+                createdAt: "2026-12-10T09:00:00Z",
+                lastActivityAt: "2026-12-10T09:30:00Z",
+              },
+            ],
+          },
+        }),
+        withDead,
+        sNow,
+      ),
+    ).toBe("held");
+    expect(
+      routeState(
+        baseTask("off-span", {
+          "omnigent.ai:workedBy": [{ session: "s-off", from: "2026-12-10T09:00:00Z" }],
+        }),
+        withDead,
+        sNow,
+      ),
+    ).toBe("held");
+    expect(
+      routeState(
+        baseTask("stop-span", {
+          "omnigent.ai:workedBy": [{ session: "s-stopped", from: "2026-12-10T09:00:00Z" }],
+        }),
+        withDead,
+        sNow,
+      ),
+    ).toBe("stopped");
   });
 });

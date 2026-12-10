@@ -151,6 +151,7 @@ export function TaskBoardDetail({
   selectedSessionId,
   inSidePanel = false,
   followSeries,
+  boardMark,
 }: {
   task: BoardTask;
   tasks: BoardTask[];
@@ -166,6 +167,7 @@ export function TaskBoardDetail({
     pending?: boolean;
     onToggle: () => void;
   };
+  boardMark?: "shelved" | "closed" | null;
 }) {
   const [clearingWaitingNote, setClearingWaitingNote] = useState(false);
   const cadence = useBoardCadence();
@@ -238,13 +240,20 @@ export function TaskBoardDetail({
     ]),
   ];
   const legacyIds = new Set(current["omnigent.ai:workedBy"]?.map((span) => span.session) ?? []);
-  const details = useBoardSessionDetails(ids.filter((id) => sessions.some((s) => s.id === id)));
+  const details = useBoardSessionDetails(
+    ids.filter(
+      (id) =>
+        sessions.some((s) => s.id === id) ||
+        current["omnigent.ai:source"] === "native" ||
+        /^[0-9a-f]{32}$/.test(id),
+    ),
+  );
   const baseById = useMemo(() => new Map(sessions.map((s) => [s.id, s])), [sessions]);
   const byId = new Map(baseById);
   details.forEach((detail) => {
     if (detail.data) {
       const list = byId.get(detail.data.id);
-      if (list) byId.set(detail.data.id, mergeBoardSessionDetail(list, detail.data));
+      byId.set(detail.data.id, list ? mergeBoardSessionDetail(list, detail.data) : detail.data);
     }
   });
   const groupColor = boardGroupColors(tasks).get(taskIdentity(current));
@@ -617,7 +626,15 @@ export function TaskBoardDetail({
       setClearingWaitingNote(false);
     }
   };
-  const stateBlock = <TaskStateBlock task={current} live={liveSessions} now={end} />;
+  const stateBlock = (
+    <TaskStateBlock
+      task={current}
+      live={liveSessions}
+      now={end}
+      sessionsById={byId}
+      boardMark={boardMark}
+    />
+  );
   const sessionsBlock = (
     <TaskSessionsBlock
       taskId={id}

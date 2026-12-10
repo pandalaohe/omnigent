@@ -6,6 +6,7 @@ import { ApiError, apiErrorFromResponse, postEvent } from "@/lib/sessionsApi";
 import type { BoardEvent } from "./taskBoardActivityData";
 import { isOpenTask, type BoardTask } from "./taskBoardData";
 import { useBoardCadence } from "./taskBoardPreferences";
+import { useBoardReadScope } from "./taskBoardRead";
 import { t } from "./taskBoardText";
 
 export type AttentionFilter =
@@ -287,6 +288,7 @@ export interface NativeTaskCreateInput {
   description?: string;
   progress?: "needs-action" | "in-process";
   keywords?: Record<string, boolean>;
+  shelved?: boolean;
   project?: string | null;
   key?: string | null;
   series?: string | null;
@@ -570,11 +572,13 @@ export function useUnifiedSchedule(
 ) {
   const info = useServerInfo();
   const cadence = useBoardCadence();
+  const viewerScope = useBoardReadScope();
   const enabled = enabledOverride ?? attentionHubAvailable(info);
   return useQuery({
     queryKey: [
       "taskBoard",
       "schedule",
+      viewerScope,
       target ?? "all",
       includeHistory ? "history" : "upcoming",
       includeInactive ? "all-rem" : "active-rem",

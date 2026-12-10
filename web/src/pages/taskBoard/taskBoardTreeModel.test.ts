@@ -255,4 +255,29 @@ describe("buildHierarchyRows & filters & partitionTreeSeries", () => {
     expect(result.rest.map((s) => s.id)).toEqual(["B"]);
     expect(result.shelvedOnly.map((s) => s.id)).toEqual(["C"]);
   });
+
+  it("places active board_mark='shelved' rows in shelved and omits active 'closed' rows from panes", () => {
+    const active = makeTask("t-act", { "omnigent.ai:group": { id: "S1", name: "S1" } });
+    const markedShelved = makeTask("t-sh", { "omnigent.ai:group": { id: "S1", name: "S1" } });
+    const markedClosed = makeTask("t-cl", { "omnigent.ai:group": { id: "S1", name: "S1" } });
+    const marks = new Map([
+      ["feed/t-sh", { board_mark: "shelved" as const, board_mark_active: true }],
+      ["feed/t-cl", { board_mark: "closed" as const, board_mark_active: true }],
+    ]);
+    const proj = buildProjectRightPane(
+      [active, markedShelved, markedClosed],
+      new Map([["S1", "S1"]]),
+      NOW,
+      new Map(),
+      marks,
+    );
+    expect(proj.doingCount).toBe(1);
+    expect(proj.shelved.map((t) => t.uid)).toEqual(["t-sh"]);
+    expect(proj.activeSeries[0]?.allDoing.map((t) => t.uid)).toEqual(["t-act"]);
+
+    const ser = buildSeriesRightPane([active, markedShelved, markedClosed], NOW, new Map(), marks);
+    expect(ser.doingCount).toBe(1);
+    expect(ser.shelved.map((t) => t.uid)).toEqual(["t-sh"]);
+    expect(ser.doingNow.map((t) => t.uid)).toEqual(["t-act"]);
+  });
 });

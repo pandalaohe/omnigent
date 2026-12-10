@@ -70,7 +70,7 @@ import {
 import { SidePanel, useBoardSidePanel } from "./SidePanel";
 import { isLookupSummary } from "./taskBoardCardData";
 import { BoardLegend } from "./boardTags";
-import { useAttentionList, type AttentionRowRecord } from "./taskAttentionApi";
+import { taskRef, useAttentionList, type AttentionRowRecord } from "./taskAttentionApi";
 import {
   formatTimelineHash,
   mergeOverviewWithSessions,
@@ -792,6 +792,7 @@ function TaskBoardContent({
               merged={mergedOverview}
               filterKind={overviewWaitKind}
               tasks={tasks}
+              nativeAttentionOn={nativeAttentionOn}
               onClose={sidePanel.close}
               onSelectTask={({ source, uid }) =>
                 sidePanel.openNested(JSON.stringify([source, uid]))
@@ -832,6 +833,10 @@ function TaskBoardContent({
               tasks={sidePanelTasks.length ? sidePanelTasks : [linkedTask]}
               sessions={prompts.sessions}
               followSeries={cardFollowAction}
+              boardMark={(() => {
+                const row = attentionByRef.get(taskRef(linkedTask));
+                return row && row.board_mark_active !== false ? (row.board_mark ?? null) : null;
+              })()}
               onOpenSession={(sessionId) => sidePanel.openNested(sessionPanelId(sessionId))}
               onSelect={(task) => {
                 // A related task the board has not loaded joins the panel's context to open.

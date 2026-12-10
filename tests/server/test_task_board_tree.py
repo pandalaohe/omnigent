@@ -848,3 +848,77 @@ async def test_tree_http_auth_owner_workspace_and_batched_session_permissions(
     span_proj = next(p for p in spanned["projects"] if p["key"] == proj_spans.id)
     assert span_proj["run"] == 15
     assert len(perm_selects) == 1, f"Expected 1 batched permission query, got {len(perm_selects)}"
+
+
+def test_tree_large_project_counts_older_stopped_session(db_uri: str) -> None:
+    from omnigent.db.db_models import SqlConversation, SqlConversationMetadata
+    from omnigent.server.task_board import tree as tree_mod
+    from omnigent.stores.session_liveness_store import SessionLivenessStore
+
+    now_dt = NOW
+    now_ts = now_dt.timestamp()
+    stale_dt = now_dt - timedelta(days=5)
+    store = TaskBoardStore(db_uri)
+    convs = SqlAlchemyConversationStore(db_uri)
+    liveness = SessionLivenessStore(convs)
+
+    sid = "beef" * 8
+    host_uuid = "bbbb" * 8
+    perm_store = SqlAlchemyPermissionStore(db_uri)
+    engine = get_or_create_engine(db_uri)
+    with store._writes("test_seed_stopped") as db:
+        if db.get(SqlUser, (0, OWNER)) is None:
+            db.add(SqlUser(id=OWNER, is_admin=False))
+        db.add(
+            SqlConversation(
+                id=sid,
+                root_conversation_id=sid,
+                agent_id="aaaa" * 8,
+                title="Stopped worker",
+                created_at=int(stale_dt.timestamp()),
+                updated_at=int(stale_dt.timestamp()),
+            )
+        )
+        db.add(
+            SqlConversationMetadata(
+                id=sid,
+                host_id=host_uuid,
+                workspace="/tmp/w",
+            )
+        )
+    perm_store.grant(OWNER, sid, LEVEL_OWNER)
+    assert liveness.refresh(sid, now=stale_dt.timestamp())
+
+    entries = [_task(f"idle-{i:03d}", updated=stale_dt, progress="in-process") for i in range(505)]
+    entries.append(
+        _task(
+            "stopped-old-1",
+            updated=stale_dt,
+            progress="in-process",
+            **{"omnigent.ai:workedBy": [{"session": sid, "from": utc_text(stale_dt.timestamp())}]},
+        )
+    )
+    store.write(
+        OWNER,
+        "huge-stopped-src",
+        parse_report(
+            json.dumps(_group(*entries, title="Huge Stopped Project")).encode(),
+            "application/jscalendar+json",
+            TaskBoardLimits(),
+        ),
+        stale_dt,
+    )
+
+    result = tree_mod.read_task_board_tree(
+        store,
+        OWNER,
+        project="src:huge-stopped-src",
+        now=now_ts,
+        liveness_store=liveness,
+        online_hosts={host_uuid},
+    )
+    proj = next(p for p in result["projects"] if p["key"] == "src:huge-stopped-src")
+    assert proj["nowComputed"] is True
+    assert proj["open"] == 506
+    assert proj["stopped"] == 1
+    assert engine is not None

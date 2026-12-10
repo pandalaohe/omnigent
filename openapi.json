@@ -9520,6 +9520,17 @@
             ],
             "title": "Series"
           },
+          "shelved": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Shelved"
+          },
           "start": {
             "anyOf": [
               {
@@ -9786,6 +9797,17 @@
               }
             ],
             "title": "Series"
+          },
+          "shelved": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Shelved"
           },
           "start": {
             "anyOf": [

@@ -53,6 +53,7 @@ class NativeFields(_Body):
     group: dict[str, Any] | None = None
     owner: str | None = None
     waiting: dict[str, Any] | None = None
+    shelved: bool | None = None
 
 
 class NativePatch(NativeFields):

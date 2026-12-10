@@ -2361,42 +2361,84 @@ describe("D4 reminders: who/what/when/how and receipts", () => {
       ],
     } as unknown as MergedOverview;
 
+    const toasts: unknown[] = [];
+    const onToast = (event: Event) => {
+      toasts.push((event as CustomEvent<{ content: unknown }>).detail?.content);
+    };
+    window.addEventListener("omnigent:toast", onToast);
     const onSelectTask = vi.fn();
-    renderWithQuery(
-      <TaskBoardOverviewWaitDrawer
-        merged={merged}
-        filterKind="stall"
-        tasks={[nativeTask, reportedTask]}
-        onClose={vi.fn()}
-        onSelectTask={onSelectTask}
-        onSelectSession={vi.fn()}
-      />,
-    );
+    try {
+      renderWithQuery(
+        <TaskBoardOverviewWaitDrawer
+          merged={merged}
+          filterKind="stall"
+          tasks={[nativeTask, reportedTask]}
+          onClose={vi.fn()}
+          onSelectTask={onSelectTask}
+          onSelectSession={vi.fn()}
+        />,
+      );
 
-    const resumeButtons = screen.getAllByRole("button", { name: "Resume" });
-    fireEvent.click(resumeButtons[0]);
-    expect(onSelectTask).toHaveBeenCalledWith({ source: "native", uid: "nat-1" });
+      const resumeButtons = screen.getAllByRole("button", { name: "Resume" });
+      fireEvent.click(resumeButtons[0]);
+      expect(onSelectTask).toHaveBeenCalledWith({ source: "native", uid: "nat-1" });
 
-    // Native task -> Shelve writes keywords.shelved=true.
-    const shelveButtons = screen.getAllByRole("button", { name: "Shelve" });
-    fireEvent.click(shelveButtons[0]);
-    await waitFor(() =>
-      expect(calls).toContainEqual({
-        url: "/v1/me/tasks/native?uid=nat-1",
-        method: "PATCH",
-        body: { keywords: { shelved: true } },
-      }),
-    );
+      // Native task -> Shelve writes atomic shelved=true without clobbering existing keywords.
+      const shelveButtons = screen.getAllByRole("button", { name: "Shelve" });
+      fireEvent.click(shelveButtons[0]);
+      await waitFor(() =>
+        expect(calls).toContainEqual({
+          url: "/v1/me/tasks/native?uid=nat-1",
+          method: "PATCH",
+          body: { shelved: true },
+        }),
+      );
 
-    // Reported task -> Close sets board_mark="closed" via attention endpoint (shelve removed nat-1, so rep-1 Close is index 1).
-    const closeButtons = screen.getAllByRole("button", { name: "Close" });
-    fireEvent.click(closeButtons[1]);
-    await waitFor(() =>
-      expect(calls).toContainEqual({
-        url: "/v1/me/tasks/attention/item?ref=tracker-a%2Frep-1",
-        method: "PATCH",
-        body: { board_mark: "closed" },
-      }),
-    );
+      // Native shelve undo sends shelved=false.
+      await waitFor(() => expect(toasts.length).toBeGreaterThanOrEqual(1));
+      const { unmount } = render(toasts[toasts.length - 1] as React.ReactElement);
+      fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+      unmount();
+      await waitFor(() =>
+        expect(calls).toContainEqual({
+          url: "/v1/me/tasks/native?uid=nat-1",
+          method: "PATCH",
+          body: { shelved: false },
+        }),
+      );
+
+      // Reported task -> Close sets board_mark="closed" via attention endpoint without client hiding.
+      // closeButtons[0] is the drawer header Close button, [1] is nat-1, [2] is rep-1.
+      const closeButtons = screen.getAllByRole("button", { name: "Close" });
+      fireEvent.click(closeButtons[2]);
+      await waitFor(() =>
+        expect(calls).toContainEqual({
+          url: "/v1/me/tasks/attention/item?ref=tracker-a%2Frep-1",
+          method: "PATCH",
+          body: { board_mark: "closed" },
+        }),
+      );
+      expect(screen.getByText("Reported stalled work")).toBeInTheDocument();
+
+      // Shelve / Close stay hidden when native attention capability is disabled.
+      cleanup();
+      renderWithQuery(
+        <TaskBoardOverviewWaitDrawer
+          merged={merged}
+          filterKind="stall"
+          tasks={[nativeTask, reportedTask]}
+          nativeAttentionOn={false}
+          onClose={vi.fn()}
+          onSelectTask={onSelectTask}
+          onSelectSession={vi.fn()}
+        />,
+      );
+      expect(screen.getAllByRole("button", { name: "Resume" })).toHaveLength(2);
+      expect(screen.queryByRole("button", { name: "Shelve" })).toBeNull();
+      // Only the drawer header Close button remains (no stalled-item Close buttons).
+      expect(screen.getAllByRole("button", { name: "Close" })).toHaveLength(1);
+    } finally {
+      window.removeEventListener("omnigent:toast", onToast);
+    }
   });
 });

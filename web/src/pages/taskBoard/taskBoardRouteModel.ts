@@ -88,19 +88,25 @@ export function taskLinkedSessionIds(task: BoardTask): string[] {
 }
 
 /** A card runs only while a session works on it: a running source session or an open work span. */
-export const routeLive = (task: BoardTask, sessionsById?: ReadonlyMap<string, BoardSession>) => {
+export const routeLive = (
+  task: BoardTask,
+  sessionsById?: ReadonlyMap<string, BoardSession>,
+  now?: number,
+) => {
   if (sessionsById && sessionsById.size > 0) {
     for (const sid of taskLinkedSessionIds(task)) {
       const sess = sessionsById.get(sid);
-      const live = sess && sessionEffectiveLiveness(sess);
+      const live = sess && sessionEffectiveLiveness(sess, now);
       if (live && TASK_MOVING_LIVENESS.has(live)) return true;
     }
   }
-  return (
-    !!task["omnigent.ai:sourceDisplay"]?.sessions?.some(
-      (session) => session.status === "running",
-    ) || !!task["omnigent.ai:workedBy"]?.some((span) => !span.to)
+  const hasUnknownOpenSpan = (task["omnigent.ai:workedBy"] ?? []).some(
+    (span) => !span.to && !(sessionsById && sessionsById.has(span.session)),
   );
+  const hasUnknownRunningSource = (task["omnigent.ai:sourceDisplay"]?.sessions ?? []).some(
+    (session) => session.status === "running" && !(sessionsById && sessionsById.has(session.id)),
+  );
+  return hasUnknownOpenSpan || hasUnknownRunningSource;
 };
 
 export function routeState(
@@ -129,7 +135,7 @@ export function routeState(
     if (anyMoving) return "running";
     if (anyStopped) return "stopped";
   }
-  if (routeLive(task)) return "running";
+  if (routeLive(task, sessionsById, now)) return "running";
   if (now !== undefined && isTaskScheduled(task, now)) return "scheduled";
   if (task["omnigent.ai:waiting"] && task["omnigent.ai:waiting"].on !== "user") return "blocked";
   const supplied = task["omnigent.ai:sourceDisplay"]?.state;
@@ -156,9 +162,13 @@ export function routeClosureMoment(task: BoardTask): number | undefined {
   const moment = Date.parse(timestamp ?? "");
   return Number.isFinite(moment) ? moment : undefined;
 }
-export function routeMoment(task: BoardTask, now: number): number | undefined {
+export function routeMoment(
+  task: BoardTask,
+  now: number,
+  sessionsById?: ReadonlyMap<string, BoardSession>,
+): number | undefined {
   if (!isOpenTask(task)) return routeClosureMoment(task);
-  if (["running", "user"].includes(routeState(task))) return now;
+  if (["running", "user"].includes(routeState(task, sessionsById, now))) return now;
   return routeActivityMoment(task);
 }
 

@@ -2268,12 +2268,13 @@ describe("agent suggestions", () => {
     const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input.toString();
       if (url.startsWith("/v1/me/schedule/reminders/receipt") && init?.method === "POST") {
+        const parsed = JSON.parse(String(init.body ?? "{}")) as { status?: string };
         return Response.json({
           receipt: {
             event_id: "ev-1",
             reminder_id: "rem-u1",
             delivery_id: "del-u1",
-            status: "seen",
+            status: parsed.status ?? "seen",
             time: 1700000100,
           },
         });
@@ -2293,6 +2294,26 @@ describe("agent suggestions", () => {
               target: "user",
               text: "Confirm deploy freeze window",
             },
+            {
+              event_id: "miss-2",
+              reminder_id: "rem-u2",
+              delivery_id: "del-u2",
+              ref: "native/task-rem-2",
+              status: "unconfirmed",
+              time: 1700000060,
+              target: "user",
+              text: "Rotate staging secrets",
+            },
+            {
+              event_id: "miss-3",
+              reminder_id: "rem-u3",
+              delivery_id: "del-u3",
+              ref: "native/task-rem-3",
+              status: "unconfirmed",
+              time: 1700000070,
+              target: "user",
+              text: "Close finished epic",
+            },
           ],
           excluded_sources: [],
           notes: "",
@@ -2307,11 +2328,30 @@ describe("agent suggestions", () => {
     vi.stubGlobal("fetch", mockFetch);
 
     try {
-      renderPage(undefined, false, true);
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      qc.setQueryData(
+        ["taskBoard", "schedule", "other-viewer@host", "user", "upcoming", "active-rem"],
+        {
+          unconfirmed_deliveries: [
+            {
+              event_id: "leak-1",
+              reminder_id: "rem-leak",
+              delivery_id: "del-leak",
+              ref: "native/leak",
+              status: "unconfirmed",
+              time: 1700000000,
+              target: "user",
+              text: "Leaked other viewer reminder",
+            },
+          ],
+        },
+      );
+      renderPage(qc, false, true);
       expect(await screen.findByText(/Confirm deploy freeze window/)).toBeInTheDocument();
-      expect(screen.getByText("Reminder confirmation")).toBeInTheDocument();
+      expect(screen.queryByText(/Leaked other viewer reminder/)).toBeNull();
+      expect(screen.getAllByText("Reminder confirmation")).toHaveLength(3);
 
-      fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+      fireEvent.click(screen.getAllByRole("button", { name: "Confirm" })[0]);
       await waitFor(() =>
         expect(mockFetch).toHaveBeenCalledWith(
           "/v1/me/schedule/reminders/receipt",
@@ -2326,6 +2366,39 @@ describe("agent suggestions", () => {
         ),
       );
       await waitFor(() => expect(screen.queryByText(/Confirm deploy freeze window/)).toBeNull());
+
+      fireEvent.click(screen.getAllByRole("button", { name: "Snooze" })[0]);
+      await waitFor(() =>
+        expect(mockFetch).toHaveBeenCalledWith(
+          "/v1/me/schedule/reminders/receipt",
+          expect.objectContaining({
+            method: "POST",
+            body: JSON.stringify({
+              delivery_id: "del-u2",
+              reminder_id: "rem-u2",
+              status: "snoozed",
+              snooze_minutes: 30,
+            }),
+          }),
+        ),
+      );
+      await waitFor(() => expect(screen.queryByText(/Rotate staging secrets/)).toBeNull());
+
+      fireEvent.click(screen.getAllByRole("button", { name: "Done" })[0]);
+      await waitFor(() =>
+        expect(mockFetch).toHaveBeenCalledWith(
+          "/v1/me/schedule/reminders/receipt",
+          expect.objectContaining({
+            method: "POST",
+            body: JSON.stringify({
+              delivery_id: "del-u3",
+              reminder_id: "rem-u3",
+              status: "done",
+            }),
+          }),
+        ),
+      );
+      await waitFor(() => expect(screen.queryByText(/Close finished epic/)).toBeNull());
     } finally {
       vi.unstubAllGlobals();
     }

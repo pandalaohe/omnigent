@@ -15,7 +15,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, TypeVar
 
-from sqlalchemy import and_, case, delete, func, or_, select, tuple_, union_all, update
+from sqlalchemy import and_, case, delete, func, not_, or_, select, tuple_, union_all, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -1677,19 +1677,20 @@ class TaskBoardStore:
             _apply_counter_deltas(session, owner, scope_deltas, hour_deltas, project_deltas)
             if file_items:
                 sync_item_files(session, owner, file_items.values())
-            if changed_reported_uids and source_id != NATIVE_SOURCE:
-                mark_refs = [f"{source_id}/{uid}" for uid in sorted(changed_reported_uids)]
-                for offset in range(0, len(mark_refs), 500):
-                    chunk = mark_refs[offset : offset + 500]
-                    session.execute(
-                        update(SqlTaskBoardAttention)
-                        .where(
-                            *self._scope(SqlTaskBoardAttention, owner),
-                            SqlTaskBoardAttention.ref.in_(chunk),
-                            SqlTaskBoardAttention.board_mark.is_not(None),
-                        )
-                        .values(board_mark=None, board_mark_source_updated=None)
+        if changed_reported_uids and source_id != NATIVE_SOURCE:
+            mark_refs = [f"{source_id}/{uid}" for uid in sorted(changed_reported_uids)]
+            for offset in range(0, len(mark_refs), 500):
+                chunk = mark_refs[offset : offset + 500]
+                session.execute(
+                    update(SqlTaskBoardAttention)
+                    .where(
+                        *self._scope(SqlTaskBoardAttention, owner),
+                        SqlTaskBoardAttention.ref.in_(chunk),
+                        SqlTaskBoardAttention.board_mark.is_not(None),
                     )
+                    .values(board_mark=None, board_mark_source_updated=None)
+                )
+        if visible:
             reconcile_follows_after_write(
                 session,
                 owner,
@@ -2353,6 +2354,15 @@ class TaskBoardStore:
         ):
             if alias in changes:
                 changes[key] = changes.pop(alias)
+        shelved_provided = "shelved" in changes
+        shelved_flag = changes.pop("shelved", None)
+        if shelved_provided:
+            if shelved_flag is not None and type(shelved_flag) is not bool:
+                raise ReportError("bad_type", "shelved", "Expected a boolean or null")
+            if "keywords" in changes:
+                raise ReportError(
+                    "bad_value", "shelved", "Specify either shelved or keywords, not both"
+                )
         if "\x00" in actor:
             raise ReportError("bad_value", "actor", "Session identifier cannot contain NUL bytes")
         if changes.keys() - _NATIVE_FIELDS:
@@ -2538,6 +2548,16 @@ class TaskBoardStore:
                     body.pop(key, None)
                 else:
                     body[key] = value
+            if shelved_provided:
+                keywords_map = dict(body.get("keywords") or {})
+                if shelved_flag:
+                    keywords_map["shelved"] = True
+                else:
+                    keywords_map.pop("shelved", None)
+                if keywords_map:
+                    body["keywords"] = keywords_map
+                else:
+                    body.pop("keywords", None)
             if not isinstance(body.get("title"), str) or not body["title"].strip():
                 raise ReportError("bad_value", "title", "Task title is required")
             close_checklist: list[dict[str, Any]] | None = None
@@ -2937,6 +2957,41 @@ class TaskBoardStore:
             if query.state != "all":
                 is_open = SqlTaskBoardItem.progress.in_(OPEN_PROGRESS)
                 statement = statement.where(is_open if query.state == "open" else ~is_open)
+            if query.order == "scope" and query.state == "open":
+                closed_marks = [
+                    (parsed.source_id, parsed.uid, source_updated)
+                    for ref, source_updated in session.execute(
+                        select(
+                            SqlTaskBoardAttention.ref,
+                            SqlTaskBoardAttention.board_mark_source_updated,
+                        ).where(
+                            *self._scope(SqlTaskBoardAttention, owner),
+                            SqlTaskBoardAttention.board_mark == "closed",
+                        )
+                    )
+                    if isinstance((parsed := parse_ref(str(ref))), ItemRef)
+                    and parsed.source_id != NATIVE_SOURCE
+                ]
+                for offset in range(0, len(closed_marks), 200):
+                    chunk = closed_marks[offset : offset + 200]
+                    statement = statement.where(
+                        not_(
+                            or_(
+                                *(
+                                    and_(
+                                        SqlTaskBoardItem.source_id == src_id,
+                                        SqlTaskBoardItem.uid == uid,
+                                        *(
+                                            (SqlTaskBoardItem.changed_at <= ts + 1e-6,)
+                                            if ts is not None
+                                            else ()
+                                        ),
+                                    )
+                                    for src_id, uid, ts in chunk
+                                )
+                            )
+                        )
+                    )
             if query.order == "closed":
                 statement = statement.where(
                     ~SqlTaskBoardItem.progress.in_(OPEN_PROGRESS),

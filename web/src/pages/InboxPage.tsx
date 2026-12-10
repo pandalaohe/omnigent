@@ -391,7 +391,7 @@ export function InboxPage() {
   const showSuggestions = filter !== "awaiting";
 
   const reminderItems = (
-    hubEnabled ? (scheduleQuery.data?.unconfirmed_deliveries ?? []) : []
+    hubEnabled && identityReady ? (scheduleQuery.data?.unconfirmed_deliveries ?? []) : []
   ).filter((entry) => {
     if (entry.target && entry.target !== "user") return false;
     const key = entry.delivery_id ?? entry.event_id;

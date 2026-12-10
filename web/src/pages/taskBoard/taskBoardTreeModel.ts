@@ -108,13 +108,29 @@ export function clipDisplayColumns(text: string, maxColumns = MAX_DISPLAY_COLUMN
   return clean ? clipDisplayWidth(clean, maxColumns) : "";
 }
 
+export type BoardAttentionMarkLookup = ReadonlyMap<
+  string,
+  { board_mark?: "shelved" | "closed" | null; board_mark_active?: boolean }
+>;
+
+export function activeTaskBoardMark(
+  task: Pick<BoardTask, "omnigent.ai:source" | "uid">,
+  attentionByRef?: BoardAttentionMarkLookup,
+): "shelved" | "closed" | null {
+  if (!attentionByRef) return null;
+  const row = attentionByRef.get(`${task["omnigent.ai:source"]}/${task.uid}`);
+  if (!row || !row.board_mark || row.board_mark_active === false) return null;
+  return row.board_mark;
+}
+
 export function treeRowClass(
   task: BoardTask,
   now: number,
   sessionsById?: ReadonlyMap<string, BoardSession>,
+  boardMark?: "shelved" | "closed" | null,
 ): TreeRowClass {
-  if (!isOpenTask(task)) return "done";
-  const state = boardRouteState(task, now, sessionsById);
+  if (!isOpenTask(task) || boardMark === "closed") return "done";
+  const state = boardRouteState(task, now, sessionsById, boardMark);
   if (state === "shelved") return "shelf";
   if (state === "stopped") return "stop";
   if (state === "running") return "run";
@@ -128,10 +144,17 @@ export function isTreeTaskNow(
   task: BoardTask,
   now: number,
   sessionsById?: ReadonlyMap<string, BoardSession>,
+  boardMark?: "shelved" | "closed" | null,
 ): boolean {
-  if (!isOpenTask(task) || task.keywords?.shelved) return false;
-  const state = routeState(task, sessionsById, now);
-  if (state === "running" || routeLive(task, sessionsById)) return true;
+  if (
+    !isOpenTask(task) ||
+    task.keywords?.shelved ||
+    boardMark === "shelved" ||
+    boardMark === "closed"
+  )
+    return false;
+  const state = routeState(task, sessionsById, now, boardMark);
+  if (state === "running" || routeLive(task, sessionsById, now)) return true;
   const planned = taskPlannedMoment(task, now);
   if (planned !== undefined && planned <= now + FUTURE_PLANNED_WINDOW_MS) return true;
   const updatedMs = task.updated ? Date.parse(task.updated) : NaN;
@@ -156,12 +179,15 @@ export function compareByAttention(
   b: BoardTask,
   now: number,
   sessionsById?: ReadonlyMap<string, BoardSession>,
+  attentionByRef?: BoardAttentionMarkLookup,
 ): number {
-  const aNow = isTreeTaskNow(a, now, sessionsById) ? 1 : 0;
-  const bNow = isTreeTaskNow(b, now, sessionsById) ? 1 : 0;
+  const aMark = activeTaskBoardMark(a, attentionByRef);
+  const bMark = activeTaskBoardMark(b, attentionByRef);
+  const aNow = isTreeTaskNow(a, now, sessionsById, aMark) ? 1 : 0;
+  const bNow = isTreeTaskNow(b, now, sessionsById, bMark) ? 1 : 0;
   if (bNow !== aNow) return bNow - aNow;
-  const aRank = CLS_RANK[treeRowClass(a, now, sessionsById)];
-  const bRank = CLS_RANK[treeRowClass(b, now, sessionsById)];
+  const aRank = CLS_RANK[treeRowClass(a, now, sessionsById, aMark)];
+  const bRank = CLS_RANK[treeRowClass(b, now, sessionsById, bMark)];
   if (aRank !== bRank) return aRank - bRank;
   const aAt = routeActivityMoment(a) ?? (a.updated ? Date.parse(a.updated) : 0);
   const bAt = routeActivityMoment(b) ?? (b.updated ? Date.parse(b.updated) : 0);
@@ -298,21 +324,32 @@ export function buildProjectRightPane(
   seriesNames: ReadonlyMap<string, string>,
   now: number,
   sessionsById?: ReadonlyMap<string, BoardSession>,
+  attentionByRef?: BoardAttentionMarkLookup,
 ): ProjectRightPaneModel {
-  const openTasks = tasks.filter((t) => isOpenTask(t));
+  const isShelvedTask = (t: BoardTask) =>
+    Boolean(t.keywords?.shelved) || activeTaskBoardMark(t, attentionByRef) === "shelved";
+  const openTasks = tasks.filter(
+    (t) => isOpenTask(t) && activeTaskBoardMark(t, attentionByRef) !== "closed",
+  );
   const shelved = openTasks
-    .filter((t) => Boolean(t.keywords?.shelved))
-    .sort((a, b) => compareByAttention(a, b, now, sessionsById));
+    .filter(isShelvedTask)
+    .sort((a, b) => compareByAttention(a, b, now, sessionsById, attentionByRef));
   const active = openTasks
-    .filter((t) => !t.keywords?.shelved)
-    .sort((a, b) => compareByAttention(a, b, now, sessionsById));
+    .filter((t) => !isShelvedTask(t))
+    .sort((a, b) => compareByAttention(a, b, now, sessionsById, attentionByRef));
 
-  const stopped = active.filter((t) => treeRowClass(t, now, sessionsById) === "stop");
-  const nonStopped = active.filter((t) => treeRowClass(t, now, sessionsById) !== "stop");
+  const stopped = active.filter(
+    (t) => treeRowClass(t, now, sessionsById, activeTaskBoardMark(t, attentionByRef)) === "stop",
+  );
+  const nonStopped = active.filter(
+    (t) => treeRowClass(t, now, sessionsById, activeTaskBoardMark(t, attentionByRef)) !== "stop",
+  );
 
   const doingCount = nonStopped.filter((t) => taskProgress(t) === "in-process").length;
   const futureCount = nonStopped.filter((t) => taskProgress(t) === "needs-action").length;
-  const nowCount = active.filter((t) => isTreeTaskNow(t, now, sessionsById)).length;
+  const nowCount = active.filter((t) =>
+    isTreeTaskNow(t, now, sessionsById, activeTaskBoardMark(t, attentionByRef)),
+  ).length;
   const restCount = active.length - nowCount;
 
   const grouped = new Map<string, BoardTask[]>();
@@ -330,12 +367,16 @@ export function buildProjectRightPane(
     const name = seriesNames.get(gid) || fallbackName || gid;
     const allDoing = groupTasks
       .filter((t) => taskProgress(t) === "in-process")
-      .sort((a, b) => compareByAttention(a, b, now, sessionsById));
+      .sort((a, b) => compareByAttention(a, b, now, sessionsById, attentionByRef));
     const allFuture = groupTasks
       .filter((t) => taskProgress(t) === "needs-action")
       .sort((a, b) => compareFuture(a, b, now, sessionsById));
-    const nowDoing = allDoing.filter((t) => isTreeTaskNow(t, now, sessionsById));
-    const nowFuture = allFuture.filter((t) => isTreeTaskNow(t, now, sessionsById));
+    const nowDoing = allDoing.filter((t) =>
+      isTreeTaskNow(t, now, sessionsById, activeTaskBoardMark(t, attentionByRef)),
+    );
+    const nowFuture = allFuture.filter((t) =>
+      isTreeTaskNow(t, now, sessionsById, activeTaskBoardMark(t, attentionByRef)),
+    );
     const restInSeries = groupTasks.length - nowDoing.length - nowFuture.length;
     blocks.push({
       id: gid,
@@ -381,30 +422,47 @@ export function buildSeriesRightPane(
   openTasks: BoardTask[],
   now: number,
   sessionsById?: ReadonlyMap<string, BoardSession>,
+  attentionByRef?: BoardAttentionMarkLookup,
 ): SeriesRightPaneModel {
-  const open = openTasks.filter((t) => isOpenTask(t));
+  const isShelvedTask = (t: BoardTask) =>
+    Boolean(t.keywords?.shelved) || activeTaskBoardMark(t, attentionByRef) === "shelved";
+  const open = openTasks.filter(
+    (t) => isOpenTask(t) && activeTaskBoardMark(t, attentionByRef) !== "closed",
+  );
   const shelved = open
-    .filter((t) => Boolean(t.keywords?.shelved))
-    .sort((a, b) => compareByAttention(a, b, now, sessionsById));
+    .filter(isShelvedTask)
+    .sort((a, b) => compareByAttention(a, b, now, sessionsById, attentionByRef));
   const active = open
-    .filter((t) => !t.keywords?.shelved)
-    .sort((a, b) => compareByAttention(a, b, now, sessionsById));
+    .filter((t) => !isShelvedTask(t))
+    .sort((a, b) => compareByAttention(a, b, now, sessionsById, attentionByRef));
 
-  const stopped = active.filter((t) => treeRowClass(t, now, sessionsById) === "stop");
+  const stopped = active.filter(
+    (t) => treeRowClass(t, now, sessionsById, activeTaskBoardMark(t, attentionByRef)) === "stop",
+  );
   const doing = active
     .filter(
-      (t) => taskProgress(t) === "in-process" && treeRowClass(t, now, sessionsById) !== "stop",
+      (t) =>
+        taskProgress(t) === "in-process" &&
+        treeRowClass(t, now, sessionsById, activeTaskBoardMark(t, attentionByRef)) !== "stop",
     )
-    .sort((a, b) => compareByAttention(a, b, now, sessionsById));
+    .sort((a, b) => compareByAttention(a, b, now, sessionsById, attentionByRef));
   const future = active
     .filter(
-      (t) => taskProgress(t) === "needs-action" && treeRowClass(t, now, sessionsById) !== "stop",
+      (t) =>
+        taskProgress(t) === "needs-action" &&
+        treeRowClass(t, now, sessionsById, activeTaskBoardMark(t, attentionByRef)) !== "stop",
     )
     .sort((a, b) => compareFuture(a, b, now, sessionsById));
 
-  const doingNow = doing.filter((t) => isTreeTaskNow(t, now, sessionsById));
-  const doingRest = doing.filter((t) => !isTreeTaskNow(t, now, sessionsById));
-  const nowCount = active.filter((t) => isTreeTaskNow(t, now, sessionsById)).length;
+  const doingNow = doing.filter((t) =>
+    isTreeTaskNow(t, now, sessionsById, activeTaskBoardMark(t, attentionByRef)),
+  );
+  const doingRest = doing.filter(
+    (t) => !isTreeTaskNow(t, now, sessionsById, activeTaskBoardMark(t, attentionByRef)),
+  );
+  const nowCount = active.filter((t) =>
+    isTreeTaskNow(t, now, sessionsById, activeTaskBoardMark(t, attentionByRef)),
+  ).length;
   const restCount = active.length - nowCount;
 
   return {

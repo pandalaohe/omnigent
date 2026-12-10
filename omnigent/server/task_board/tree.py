@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from omnigent.db.db_models import (
     SqlTaskBoardItem,
     SqlTaskBoardScopeCount,
+    SqlTaskBoardSessionTask,
     SqlTaskBoardSource,
 )
 from omnigent.server.task_board.models import NATIVE_SOURCE, OPEN_PROGRESS, utc_text
@@ -48,6 +49,8 @@ def _load_opened_project_rows(
     *,
     proj_open_total: int,
     as_of: float,
+    liveness_store: SessionLivenessStore | None = None,
+    online_hosts: Collection[str] = (),
 ) -> tuple[list[SqlTaskBoardItem], bool]:
     """Load open items for the single opened project via indexed queries.
 
@@ -106,6 +109,41 @@ def _load_opened_project_rows(
     for row in planned_rows:
         if row.progress in OPEN_PROGRESS:
             seen[(row.source_id, row.uid)] = row
+
+    if liveness_store is not None:
+        stopped_sids = [
+            sid for sid, _ in liveness_store.stopped_ids(owner, online_hosts, now=as_of, limit=500)
+        ]
+        if stopped_sids:
+            linked_pairs: list[tuple[str, str]] = []
+            for offset in range(0, len(stopped_sids), 200):
+                chunk = stopped_sids[offset : offset + 200]
+                linked_pairs.extend(
+                    (str(src_id), str(uid))
+                    for src_id, uid in session.execute(
+                        select(
+                            SqlTaskBoardSessionTask.source_id,
+                            SqlTaskBoardSessionTask.uid,
+                        ).where(
+                            *scope_fn(SqlTaskBoardSessionTask, owner),
+                            SqlTaskBoardSessionTask.session_id.in_(chunk),
+                        )
+                    )
+                )
+            for offset in range(0, len(linked_pairs), 200):
+                pair_chunk = linked_pairs[offset : offset + 200]
+                for row in session.scalars(
+                    select(SqlTaskBoardItem).where(
+                        *scope_fn(SqlTaskBoardItem, owner),
+                        tuple_(SqlTaskBoardItem.source_id, SqlTaskBoardItem.uid).in_(pair_chunk),
+                        SqlTaskBoardItem.project_key == project,
+                        SqlTaskBoardItem.closed_key.is_(None),
+                        SqlTaskBoardItem.gone_at.is_(None),
+                        SqlTaskBoardItem.source_id.in_(visible_ids),
+                    )
+                ):
+                    if row.progress in OPEN_PROGRESS:
+                        seen[(row.source_id, row.uid)] = row
 
     return list(seen.values()), False
 
@@ -236,6 +274,8 @@ def read_task_board_tree(
                 visible_ids,
                 proj_open_total=proj_open_total,
                 as_of=as_of,
+                liveness_store=liveness_store,
+                online_hosts=online_hosts,
             )
             summaries = []
             for row in opened_rows:

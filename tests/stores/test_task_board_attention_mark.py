@@ -295,3 +295,172 @@ def test_board_mark_overview_query_stays_indexed_at_2200_rows(db_uri: str) -> No
                 assert all(rows_read <= 20 for _, rows_read in work), work
     finally:
         event.remove(engine, "before_cursor_execute", _capture)
+
+
+@pytest.mark.asyncio
+async def test_native_shelved_patch_preserves_keywords_and_rejects_conflict(db_uri: str) -> None:
+    store = TaskBoardStore(db_uri)
+    auth = UnifiedAuthProvider(source="header", local_single_user=False)
+    app = FastAPI()
+    app.include_router(
+        create_task_board_router(store, auth_provider=auth, native_attention=True),
+        prefix="/v1",
+    )
+    created = store.native_create(
+        OWNER,
+        "user:me",
+        {"title": "Preserve keywords", "progress": "in-process", "keywords": {"custom": True}},
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        shelved = await client.patch(
+            f"/v1/me/tasks/native?uid={created['uid']}",
+            json={"shelved": True},
+            headers={"X-Forwarded-Email": OWNER},
+        )
+        assert shelved.status_code == 200, shelved.text
+        assert shelved.json()["keywords"] == {"custom": True, "shelved": True}
+
+        unshelved = await client.patch(
+            f"/v1/me/tasks/native?uid={created['uid']}",
+            json={"shelved": False},
+            headers={"X-Forwarded-Email": OWNER},
+        )
+        assert unshelved.status_code == 200, unshelved.text
+        assert unshelved.json()["keywords"] == {"custom": True}
+
+        conflict = await client.patch(
+            f"/v1/me/tasks/native?uid={created['uid']}",
+            json={"shelved": True, "keywords": {"other": True}},
+            headers={"X-Forwarded-Email": OWNER},
+        )
+        assert conflict.status_code == 422
+
+
+def test_staged_snapshot_resets_board_mark_and_scope_excludes_closed(db_uri: str) -> None:
+    from omnigent.server.task_board.models import ReportError
+    from omnigent.stores.task_board_snapshots import SnapshotOutcome, digest
+    from omnigent.stores.task_board_store import ItemQuery
+
+    now = datetime(2026, 12, 10, 12, 0, 0, tzinfo=UTC)
+    stale = now - timedelta(days=5)
+    store = TaskBoardStore(db_uri)
+    attention = AttentionStore(db_uri, board=store)
+
+    old_tasks = [
+        _task("s-1", updated=stale, title="Snap one"),
+        _task("s-2", updated=stale, title="Snap two"),
+        _task("s-3", updated=stale, title="Snap three"),
+    ]
+    _report(store, "snap-src", old_tasks, when=stale)
+    attention.set(OWNER, "user:me", "snap-src/s-1", board_mark="closed")
+    attention.set(OWNER, "user:me", "snap-src/s-2", board_mark="shelved")
+
+    # Scope open list excludes board_mark="closed" before applying limit so page stays full.
+    page, _ = store.list_items(
+        OWNER,
+        ItemQuery(
+            project="proj-alpha",
+            state="open",
+            order="scope",
+            limit=2,
+            read_at=now.timestamp(),
+        ),
+    )
+    assert [item["uid"] for item in page] == ["s-2", "s-3"]
+
+    # Staged snapshot begin -> append (changed updated on s-2) -> publish must reset s-2 mark.
+    updated_s2 = _task("s-2", updated=now - timedelta(hours=1), title="Snap two refreshed")
+    new_tasks = [old_tasks[0], updated_s2, old_tasks[2]]
+    snap_meta = {
+        "@type": "Group",
+        "uid": "feed-snap-src",
+        "updated": utc_text(now.timestamp()),
+        "omnigent.ai:sourceDisplay": {
+            "version": 1,
+            "asOf": utc_text(now.timestamp()),
+            "timeZone": "UTC",
+        },
+    }
+    snap_hdr = {
+        "id": "snap-mark-1",
+        "baseId": None,
+        "chunkCount": 1,
+        "expectedTaskCount": 3,
+        "contentHash": digest({"group": snap_meta, "tasks": new_tasks, "removedUids": []}),
+        "coverageFrom": "2026-12-01",
+        "coverageTo": "2026-12-10",
+    }
+    begin = store.write(
+        OWNER,
+        "snap-src",
+        parse_report(
+            json.dumps(
+                {
+                    **snap_meta,
+                    "entries": [],
+                    "omnigent.ai:sourceDisplay": {
+                        **snap_meta["omnigent.ai:sourceDisplay"],
+                        "snapshot": {**snap_hdr, "operation": "begin"},
+                    },
+                }
+            ).encode(),
+            "application/jscalendar+json",
+            TaskBoardLimits(),
+        ),
+        now,
+    )
+    assert isinstance(begin, SnapshotOutcome)
+    gen = begin.snapshot["sourceGeneration"]
+    store.write(
+        OWNER,
+        "snap-src",
+        parse_report(
+            json.dumps(
+                {
+                    **snap_meta,
+                    "entries": new_tasks,
+                    "omnigent.ai:sourceDisplay": {
+                        **snap_meta["omnigent.ai:sourceDisplay"],
+                        "snapshot": {
+                            **snap_hdr,
+                            "sourceGeneration": gen,
+                            "operation": "append",
+                            "chunkIndex": 0,
+                        },
+                    },
+                }
+            ).encode(),
+            "application/jscalendar+json",
+            TaskBoardLimits(),
+        ),
+        now,
+    )
+    store.write(
+        OWNER,
+        "snap-src",
+        parse_report(
+            json.dumps(
+                {
+                    **snap_meta,
+                    "entries": [],
+                    "omnigent.ai:sourceDisplay": {
+                        **snap_meta["omnigent.ai:sourceDisplay"],
+                        "snapshot": {**snap_hdr, "sourceGeneration": gen, "operation": "publish"},
+                    },
+                }
+            ).encode(),
+            "application/jscalendar+json",
+            TaskBoardLimits(),
+        ),
+        now,
+    )
+
+    assert attention.get(OWNER, "snap-src/s-2")["board_mark"] is None
+    assert attention.get(OWNER, "snap-src/s-1")["board_mark"] == "closed"
+    listed = {row["ref"]: row for row in attention.list(OWNER)["items"]}
+    assert "snap-src/s-2" not in listed or listed["snap-src/s-2"]["board_mark"] is None
+    assert listed["snap-src/s-1"]["board_mark"] == "closed"
+
+    with pytest.raises(ReportError):
+        store.native_patch(OWNER, "user:me", "missing", {"shelved": True, "keywords": {"a": True}})

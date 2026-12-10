@@ -908,6 +908,7 @@ it("renders recorded waiting note with age, 'Not counted' prompt + Clear note wh
   // Recorded pending note block + View stopped session opens overlay session card.
   expect(screen.getByText("Recorded pending note")).toBeTruthy();
   expect(screen.getByText("Check deploy config")).toBeTruthy();
+  expect(screen.getByText("Task has pending note")).toBeTruthy();
   expect(screen.queryByText(/Not counted in any board numbers/i)).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: /Open stopped session/i }));
   expect(onOpenSession).toHaveBeenCalledWith("session-stopped");
@@ -917,6 +918,47 @@ it("renders recorded waiting note with age, 'Not counted' prompt + Clear note wh
     "href",
     expect.stringContaining("session-arch"),
   );
+
+  // An unlisted older (>72h) archived 32-hex session resolved only via session detail still renders View transcript.
+  cleanup();
+  const oldHexId = "0123456789abcdef0123456789abcdef";
+  detailRows.rows = [
+    {
+      ...archivedSession,
+      id: oldHexId,
+      title: "Older archived detail",
+    },
+  ];
+  render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter>
+        <TaskBoardDetail
+          inSidePanel
+          task={{
+            ...stoppedTask,
+            "omnigent.ai:waiting": undefined,
+            "omnigent.ai:workedBy": [
+              {
+                session: oldHexId,
+                from: "2026-11-01T00:00:00Z",
+                to: "2026-11-01T02:00:00Z",
+              },
+            ],
+            "omnigent.ai:sourceDisplay": undefined,
+          }}
+          tasks={[stoppedTask]}
+          sessions={[]}
+          onSelect={() => {}}
+          onClose={() => {}}
+        />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  expect(screen.getByRole("link", { name: /View transcript/i })).toHaveAttribute(
+    "href",
+    expect.stringContaining(oldHexId),
+  );
+  detailRows.rows = [];
 
   // When a task has neither a live nor a stopped session, show Not counted notice + New session + Clear note.
   cleanup();

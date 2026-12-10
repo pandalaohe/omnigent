@@ -140,13 +140,22 @@ export function TaskStateBlock({
   task,
   live,
   now,
+  sessionsById,
+  boardMark,
 }: {
   task: BoardTask;
   live: number;
   now: number;
+  sessionsById?: ReadonlyMap<string, BoardSession>;
+  boardMark?: "shelved" | "closed" | null;
 }) {
-  const state = routeState(task);
-  const lifecycle = !isOpenTask(task) ? "done" : task.keywords?.shelved ? "shelved" : "open";
+  const state = routeState(task, sessionsById, now, boardMark);
+  const boardState = boardRouteState(task, now, sessionsById, boardMark);
+  const lifecycle = !isOpenTask(task)
+    ? "done"
+    : task.keywords?.shelved || boardMark === "shelved"
+      ? "shelved"
+      : "open";
   const spans = task["omnigent.ai:workedBy"]?.length ?? 0;
   const last = routeActivityMoment(task);
   const Icon = stateIcons[state];
@@ -174,7 +183,7 @@ export function TaskStateBlock({
             <Icon size={12} />
             {t(`detail.state.${state}`)}
           </span>{" "}
-          <small>{t(`card.rule.${boardRouteState(task)}`)}</small>
+          <small>{t(`card.rule.${boardState}`)}</small>
         </dd>
       </dl>
     </TaskCardBlock>

@@ -9,7 +9,7 @@ from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import (
@@ -133,7 +133,20 @@ class AttentionStore:
         def read(session: Session) -> dict[str, Any]:
             row = session.get(SqlTaskBoardAttention, (current_workspace_id(), owner, ref))
             data = _data(ref, row)
-            data["board_mark_active"] = _is_mark_active(data)
+            item_changed_at: float | None = None
+            if row is not None and row.board_mark in BOARD_MARK_VALUES:
+                parsed = parse_ref(ref)
+                if isinstance(parsed, ItemRef) and parsed.source_id != NATIVE_SOURCE:
+                    item_row = session.get(
+                        SqlTaskBoardItem,
+                        (current_workspace_id(), owner, parsed.source_id, parsed.uid),
+                    )
+                    item_changed_at = float(item_row.changed_at) if item_row is not None else None
+            mark_active = _is_mark_active(data, item_changed_at)
+            if not mark_active and data.get("board_mark") is not None:
+                data["board_mark"] = None
+                data["board_mark_source_updated"] = None
+            data["board_mark_active"] = mark_active
             return data
 
         return self.board._read("get_attention", read)
@@ -406,7 +419,7 @@ class AttentionStore:
         project_settings: Callable[[str | None], dict[str, Any]] | None = None,
         session_lookup: Callable[[str], Conversation | None] | None = None,
     ) -> dict[str, Any]:
-        def read(session: Session) -> dict[str, Any]:
+        def read(session: Session) -> tuple[dict[str, dict[str, Any]], dict[str, float]]:
             statement = select(SqlTaskBoardAttention).where(
                 *self.board._scope(SqlTaskBoardAttention, owner)
             )
@@ -418,9 +431,38 @@ class AttentionStore:
                 statement = statement.where(
                     SqlTaskBoardAttention.board_mark.in_(BOARD_MARK_VALUES)
                 )
-            return {row.ref: _data(row.ref, row) for row in session.scalars(statement)}
+            rows_map = {row.ref: _data(row.ref, row) for row in session.scalars(statement)}
+            mark_pairs: list[tuple[str, str]] = []
+            for row_ref, row_data in rows_map.items():
+                if row_data.get("board_mark") in BOARD_MARK_VALUES:
+                    parsed_ref = parse_ref(row_ref)
+                    if isinstance(parsed_ref, ItemRef) and parsed_ref.source_id != NATIVE_SOURCE:
+                        mark_pairs.append((parsed_ref.source_id, parsed_ref.uid))
+            mark_changed_at: dict[str, float] = {}
+            for offset in range(0, len(mark_pairs), 200):
+                chunk = mark_pairs[offset : offset + 200]
+                for item_src, item_uid, changed_at in session.execute(
+                    select(
+                        SqlTaskBoardItem.source_id,
+                        SqlTaskBoardItem.uid,
+                        SqlTaskBoardItem.changed_at,
+                    ).where(
+                        *self.board._scope(SqlTaskBoardItem, owner),
+                        or_(
+                            *(
+                                and_(
+                                    SqlTaskBoardItem.source_id == src_id,
+                                    SqlTaskBoardItem.uid == uid,
+                                )
+                                for src_id, uid in chunk
+                            )
+                        ),
+                    )
+                ):
+                    mark_changed_at[f"{item_src}/{item_uid}"] = float(changed_at)
+            return rows_map, mark_changed_at
 
-        annotations = self.board._read("list_attention", read)
+        annotations, mark_changed_at = self.board._read("list_attention", read)
         annotation_only = filter in {None, "starred", "watched", "closed_unticked", "marked"}
         references = set()
         if annotation_only:
@@ -471,7 +513,9 @@ class AttentionStore:
                 if isinstance(parsed, ItemRef)
                 else bool(session_lookup and conversation is None)
             ) or bool(item and item.get("omnigent.ai:gone"))
-            mark_active = _is_mark_active(data)
+            mark_active = _is_mark_active(data, mark_changed_at.get(ref))
+            if not mark_active and data.get("board_mark") is not None:
+                data = {**data, "board_mark": None, "board_mark_source_updated": None}
             opened = (
                 bool(item and item["progress"] in OPEN_PROGRESS and not gone)
                 or bool(conversation and not conversation.archived)
@@ -505,7 +549,7 @@ class AttentionStore:
             closed_unticked = bool(
                 item
                 and item["progress"] not in OPEN_PROGRESS
-                and any(not line["done"] for line in data["checklist"])
+                and any(not line["done"] for line in (data["checklist"] or ()))
             )
             flags = {
                 "starred": data["star"] != 0,
