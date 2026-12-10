@@ -410,7 +410,10 @@ async def test_absolute_reset_receipts_start_and_end_a_drain(
 
     await record(head_session, "head quota reported", "head-reset")
     state = runtime.state_for(env.app)
-    assert state.exhausted[(owner, "pool-0")] == now + 300
+    saved_head = runtime.choice_record(head_session)
+    assert saved_head is not None
+    head_hold = state.route_holds.get(owner, saved_head["poolRoute"])
+    assert head_hold is not None and head_hold.until == now + 300
     fallback = await create(env)
     assert fallback.status_code == 201, fallback.text
     assert fallback.json()["session_choice"]["pool"] == "pool-1"
@@ -420,7 +423,10 @@ async def test_absolute_reset_receipts_start_and_end_a_drain(
     fallback_session = env.store.get_conversation(fallback.json()["id"])
     monkeypatch.setattr(runtime.time, "time", lambda: now + 400)
     await record(fallback_session, "fallback quota reported", "fallback-reset")
-    assert state.exhausted[(owner, "pool-1")] == now + 900
+    saved_fallback = runtime.choice_record(fallback_session)
+    assert saved_fallback is not None
+    fallback_hold = state.route_holds.get(owner, saved_fallback["poolRoute"])
+    assert fallback_hold is not None and fallback_hold.until == now + 900
     assert (await choice_settings_client.get(CHOICE_URL)).json()["runtime"]["drainLocks"] == []
 
     monkeypatch.setattr(runtime.time, "time", lambda: now + 1000)

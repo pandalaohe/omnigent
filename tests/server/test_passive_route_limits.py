@@ -1,0 +1,186 @@
+"""Route hold behavior through the provider failure boundary."""
+
+import json
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+
+import pytest
+
+
+@pytest.mark.parametrize(
+    "wrapper", ["", "unexpected status 503 Service Unavailable: ", "API Error: 503 "]
+)
+def test_relay_reset_requires_an_anchored_marker(wrapper: str) -> None:
+    from omnigent.server.session_choice_external import relay_reset_at
+
+    observed = datetime(2026, 1, 1, tzinfo=UTC)
+    until = observed + timedelta(minutes=10)
+    marker = f"[x-refused:nothing_admits clears_at={until.isoformat()}]"
+    quoted = f"Quoted provider response: {marker}"
+    too_far = observed.replace(year=2028).isoformat()
+
+    def failure(message: str) -> str:
+        if not wrapper:
+            return message
+        return wrapper + json.dumps({"error": {"message": message}})
+
+    assert relay_reset_at(failure(marker), observed.timestamp()) == until.timestamp()
+    assert relay_reset_at(failure(quoted), observed.timestamp()) is None
+    for invalid in ("-", too_far):
+        invalid_marker = f"[x-refused:nothing_admits clears_at={invalid}]"
+        assert relay_reset_at(failure(invalid_marker), observed.timestamp()) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("generation", [None, 1])
+async def test_ordinary_session_failure_and_recovery_are_scoped_to_its_route(
+    db_uri, monkeypatch: pytest.MonkeyPatch, generation: int | None
+) -> None:
+    from omnigent.entities import Conversation
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.child_cap import ChildCapLocks
+    from omnigent.server.session_choice import RunningIdentity, provider_route
+    from omnigent.server.session_choice_runtime import (
+        record_provider_recovery,
+        record_quota_exhaustion,
+        state_for,
+    )
+    from omnigent.stores.usage_snapshot_store import UsageSnapshotStore
+
+    session = Conversation(
+        id="conv_example",
+        root_conversation_id="conv_example",
+        created_at=0,
+        updated_at=0,
+        agent_id="ag",
+    )
+    owner = RESERVED_USER_LOCAL
+    store = UsageSnapshotStore(db_uri)
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            agent_quota_service=SimpleNamespace(snapshot_store=store),
+            conversation_store=SimpleNamespace(),
+            child_cap_locks=ChildCapLocks(),
+        )
+    )
+    identity = RunningIdentity(session.id, "ag", "example-host", "gemini", product="antigravity")
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.session_identity",
+        lambda app, session: identity,
+    )
+    monkeypatch.setattr("omnigent.server.session_collab.collab_owner_for", lambda *args: owner)
+    route = provider_route("example-host", "ag", "gemini")
+    other = provider_route("other-host", "ag", "gemini")
+    first = {"from_runner": True, "response_id": "first", "input_generation": generation}
+    native = {"allow_unversioned": generation is None}
+    await record_provider_recovery(app, session, started=True, **first, **native)
+    await record_quota_exhaustion(
+        app, session, "Error: quota reached, resets in 2h", actor=None, **first
+    )
+    state = state_for(app)
+    hold = state.route_holds.get(owner, route)
+    assert hold is not None
+    assert hold.until == hold.observed_at + 7200
+
+    app.state.session_choice_states.clear()
+    restarted = state_for(app)
+    restarted.route_holds.hydrate(owner, store, hold.observed_at + 1)
+    assert restarted.route_holds.get(owner, route) == hold
+    readings = restarted.quota_readings(owner, {}, hold.observed_at + 1)
+    assert readings.for_routes((route,), "shared")["shared"].state == "stopped"
+    assert "shared" not in readings.for_routes((other,), "shared")
+
+    later = {
+        "from_runner": True,
+        "response_id": "later",
+        "input_generation": None if generation is None else generation + 1,
+    }
+    await record_provider_recovery(app, session, started=True, **later, **native)
+    await record_provider_recovery(app, session, **later, **native)
+    recovered = restarted.route_holds.get(owner, route)
+    assert recovered is not None and recovered.last_success_at is not None
+    assert recovered.status(recovered.last_success_at) == "usable"
+
+
+def test_route_hold_retention_and_owner_scope(db_uri) -> None:
+    from omnigent.stores.usage_snapshot_store import UsageSnapshotStore
+    from omnigent.usage.route_holds import RouteHold, RouteHolds
+
+    store = UsageSnapshotStore(db_uri)
+    now = datetime(2026, 1, 20, tzinfo=UTC).timestamp()
+    route = '["example-host","ag","launcher"]'
+    old_route = '["previous-host","ag","launcher"]'
+    recent = RouteHold(route=route, state="limited", until=now + 60, observed_at=now)
+    expired = RouteHold(
+        route=old_route, state="limited", until=now - 8 * 86400, observed_at=now - 9 * 86400
+    )
+    first = RouteHolds()
+    assert first.record("owner", recent, store)
+    assert first.record("owner", expired, store)
+
+    restarted = RouteHolds()
+    restarted.hydrate("other-owner", store, now)
+    assert restarted.get("other-owner", route) is None
+    restarted.hydrate("owner", store, now)
+    assert restarted.get("owner", route) == recent
+    assert restarted.get("owner", old_route) is None
+    assert expired.storage_key() not in store.read("owner")
+    assert recent.status(now + 61) == "unknown"
+    restarted.hydrate("owner", store, now + 8 * 86400)
+    assert restarted.get("owner", route) is None
+    assert recent.storage_key() not in store.read("owner")
+
+
+@pytest.mark.asyncio
+async def test_overlapping_success_keeps_late_older_failure_from_restoring_hold(
+    db_uri, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.entities import Conversation
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+    from omnigent.server.child_cap import ChildCapLocks
+    from omnigent.server.session_choice import RunningIdentity, provider_route, state_for
+    from omnigent.server.session_choice_runtime import (
+        record_provider_recovery,
+        record_quota_exhaustion,
+    )
+    from omnigent.stores.usage_snapshot_store import UsageSnapshotStore
+
+    now = [1_800_000_000.0]
+    owner = RESERVED_USER_LOCAL
+    host, agent = "example-host", "example-agent"
+    store = UsageSnapshotStore(db_uri)
+    app = SimpleNamespace(
+        state=SimpleNamespace(
+            agent_quota_service=SimpleNamespace(snapshot_store=store),
+            conversation_store=SimpleNamespace(),
+            child_cap_locks=ChildCapLocks(),
+        )
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.time", SimpleNamespace(time=lambda: now[0])
+    )
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.session_identity",
+        lambda app, session: RunningIdentity(session.id, agent, host, None),
+    )
+    monkeypatch.setattr("omnigent.server.session_collab.collab_owner_for", lambda *args: owner)
+    sessions = [
+        Conversation(id=sid, root_conversation_id=sid, created_at=0, updated_at=0, agent_id=agent)
+        for sid in ("conv_first", "conv_stale", "conv_latest")
+    ]
+    receipts = [
+        {"from_runner": True, "response_id": session.id, "input_generation": 1}
+        for session in sessions
+    ]
+    for session, receipt in zip(sessions, receipts, strict=True):
+        await record_provider_recovery(app, session, started=True, **receipt)
+        now[0] += 1
+    for index in (0, 2):
+        await record_provider_recovery(app, sessions[index], **receipts[index])
+        now[0] += 1
+    await record_quota_exhaustion(
+        app, sessions[1], "Individual quota reached. Resets in 2h", actor=None, **receipts[1]
+    )
+    healthy = state_for(app).route_holds.get(owner, provider_route(host, agent, None))
+    assert healthy is not None and healthy.status(now[0]) == "usable"
+    assert healthy.last_success_at == now[0] - 3
