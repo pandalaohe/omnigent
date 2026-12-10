@@ -93,12 +93,15 @@ from omnigent.host.frames import (
     HOST_CAPABILITIES,
     LAUNCH_HANDLER_FAILED_ERROR_CODE,
     RUNNER_LOG_TAIL_HEADING,
+    SERVER_CAP_ANTIGRAVITY_USAGE,
     SERVER_CAP_HARNESS_ADMISSION,
     SERVER_CAPABILITIES_HEADER,
     WORKSPACE_MISSING_ERROR_CODE,
+    AntigravityUsageBuckets,
     HarnessAdmission,
     HostAgentSettingsFrame,
     HostAgentSettingsResultFrame,
+    HostAntigravityUsageFrame,
     HostClaudeUsageFrame,
     HostCloneRepositoryFrame,
     HostCodexRateLimitsFrame,
@@ -245,7 +248,13 @@ from omnigent.host.presence import (
 from omnigent.host.resource_sampler import ResourceSampler
 from omnigent.host.runner_zygote import ZygoteManager, ZygoteRunnerProc, ZygoteUnavailable
 from omnigent.host.session_env import consume_session_env_handoff
-from omnigent.host.usage_limits import CACHE_SECONDS, read_usage_limits
+from omnigent.host.usage_limits import (
+    CACHE_SECONDS,
+    ProbeError,
+    antigravity_usage_command,
+    probe_antigravity,
+    read_usage_limits,
+)
 from omnigent.inner import _proc
 from omnigent.onboarding.harness_accounts import (
     HARNESS_ACCOUNT_KEYS,
@@ -7003,6 +7012,12 @@ class HostProcess:
             if claude_usage_enabled()
             else None
         )
+        antigravity_usage_task = (
+            asyncio.create_task(self._antigravity_usage_loop(ws), name="host-antigravity-usage")
+            if SERVER_CAP_ANTIGRAVITY_USAGE in self._server_capabilities
+            and os.environ.get("OMNIGENT_HOST_AG_USAGE") != "0"
+            else None
+        )
         runaway_task = asyncio.create_task(
             self._runner_log_runaway_loop(ws), name="host-runner-log-runaway"
         )
@@ -7063,6 +7078,10 @@ class HostProcess:
                 claude_usage_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await claude_usage_task
+            if antigravity_usage_task is not None:
+                antigravity_usage_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await antigravity_usage_task
             runaway_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await runaway_task
@@ -7226,6 +7245,35 @@ class HostProcess:
             except Exception:
                 # A failed read leaves the last report in place on the server.
                 _logger.debug("Claude usage read unavailable", exc_info=True)
+            await asyncio.sleep(CACHE_SECONDS)
+
+    async def _antigravity_usage_loop(
+        self, ws: websockets.asyncio.client.ClientConnection
+    ) -> None:
+        while True:
+            # The headless CLI can read quota even on hosts without a native terminal.
+            if command := antigravity_usage_command():
+                try:
+                    readings = await probe_antigravity(command)
+                    buckets = AntigravityUsageBuckets.model_validate(
+                        {
+                            reading.account: {
+                                window.label: {
+                                    "percent_used": window.percent_used,
+                                    "resets_at": window.resets_at.timestamp()
+                                    if window.resets_at
+                                    else None,
+                                }
+                                for window in reading.windows
+                            }
+                            for reading in readings
+                        }
+                    )
+                    await ws.send(encode_host_frame(HostAntigravityUsageFrame(buckets)))
+                except ProbeError as exc:
+                    _logger.debug("Antigravity usage unavailable: %s", exc)
+                except (ValueError, OSError, ConnectionClosed):
+                    _logger.debug("Antigravity usage could not be published")
             await asyncio.sleep(CACHE_SECONDS)
 
     def _codex_rate_limits_enabled(self) -> bool:

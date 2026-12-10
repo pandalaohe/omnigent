@@ -9,6 +9,7 @@ import sys
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import psutil
 import pytest
@@ -24,6 +25,220 @@ OBSERVED = datetime(2026, 11, 1, 12, tzinfo=UTC)
 
 def _windows(usage: AccountUsage) -> list[tuple[str, str, float, int | None]]:
     return [(w.kind, w.label, w.percent_used, w.window_minutes) for w in usage.windows]
+
+
+@pytest.fixture
+def antigravity_reply():
+    return {
+        "status": "SUCCESS",
+        "conversation_id": "",
+        "num_turns": 0,
+        "usage": dict.fromkeys(
+            (
+                "input_tokens",
+                "output_tokens",
+                "thinking_tokens",
+                "cache_read_tokens",
+                "total_tokens",
+            ),
+            0,
+        ),
+        "account": "private@example.invalid",
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [
+                    {
+                        "buckets": [
+                            {"id": "gemini-5h", "window": "5h", "remaining_fraction": 1},
+                            {
+                                "id": "gemini-weekly",
+                                "window": "weekly",
+                                "remaining_fraction": 1,
+                                "reset_time": "1970-01-01T00:00:00Z",
+                            },
+                            {"id": "3p-5h", "window": "5h", "disabled": True},
+                            {
+                                "id": "3p-weekly",
+                                "window": "weekly",
+                                "remaining_fraction": 0.725,
+                                "reset_time": "2026-11-05T09:00:00Z",
+                                "label": "private@example.invalid",
+                            },
+                        ]
+                    }
+                ],
+            },
+        },
+    }
+
+
+def test_antigravity_only_keeps_enabled_quota_windows(antigravity_reply):
+    gemini, claude_gpt = usage_limits.normalize_antigravity_usage(
+        json.dumps(antigravity_reply).encode(), OBSERVED
+    )
+    assert (gemini.account, claude_gpt.account) == ("gemini", "claude-gpt")
+    assert [(window.percent_used, window.resets_at) for window in gemini.windows] == [
+        (0.0, None),
+        (0.0, None),
+    ]
+    assert _windows(claude_gpt) == [("weekly", "7d", 27.5, 10080)]
+    assert claude_gpt.windows[0].resets_at == datetime(2026, 11, 5, 9, tzinfo=UTC)
+    assert "private@example.invalid" not in gemini.model_dump_json() + claude_gpt.model_dump_json()
+
+
+@pytest.mark.parametrize("counter", ["num_turns", "total_tokens", "cache_write_tokens"])
+def test_antigravity_rejects_nonzero_usage(antigravity_reply, counter):
+    receipt = antigravity_reply if counter == "num_turns" else antigravity_reply["usage"]
+    receipt[counter] = 1
+    with pytest.raises(usage_limits.ProbeError, match=r"^nonzero_tokens$"):
+        usage_limits.normalize_antigravity_usage(json.dumps(antigravity_reply).encode(), OBSERVED)
+
+
+@pytest.mark.parametrize("contained", [True, False])
+async def test_antigravity_starts_windows_cli_only_inside_a_hidden_job(
+    monkeypatch, antigravity_reply, contained
+):
+    from omnigent.inner import _proc
+
+    events = []
+    monkeypatch.setattr(usage_limits, "IS_WINDOWS", True)
+    monkeypatch.setattr(_proc, "IS_POSIX", False)
+    monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+
+    def contain(pid):
+        assert pid == 1234
+        events.append("job")
+        return SimpleNamespace(close=lambda: events.append("close job")) if contained else None
+
+    monkeypatch.setitem(
+        sys.modules,
+        "omnigent.inner.windows_jobobject_sandbox",
+        SimpleNamespace(
+            create_kill_on_close_job=contain,
+        ),
+    )
+
+    async def spawn(*args, **kwargs):
+        assert args[4] == "agy.exe"
+        assert "stdin=subprocess.DEVNULL" in args[3]
+        assert "CREATE_NO_WINDOW" in args[3]
+        assert kwargs["creationflags"] & 0x08000000
+        assert kwargs["stdin"] == asyncio.subprocess.PIPE
+        assert Path(kwargs["env"]["BROWSER"]).name == "rundll32.cmd"
+        stdout, stderr = asyncio.StreamReader(), asyncio.StreamReader()
+        stdout.feed_data(json.dumps(antigravity_reply).encode())
+        stdout.feed_eof()
+        stderr.feed_eof()
+
+        async def drain():
+            pass
+
+        async def wait():
+            process.returncode = 0
+            return 0
+
+        process = SimpleNamespace(
+            pid=1234,
+            stdout=stdout,
+            stderr=stderr,
+            wait=wait,
+            returncode=None,
+            stdin=SimpleNamespace(
+                write=lambda data: events.append(data), drain=drain, close=lambda: None
+            ),
+            kill=lambda: events.append("kill gate"),
+        )
+        return process
+
+    monkeypatch.setattr(usage_limits, "create_subprocess_exec", spawn)
+    if contained:
+        assert len(await usage_limits.probe_antigravity("agy.exe")) == 2
+        assert events == ["job", b"1", "close job"]
+    else:
+        with pytest.raises(usage_limits.ProbeError, match=r"^unsupported$"):
+            await usage_limits.probe_antigravity("agy.exe")
+        assert events == ["job", "kill gate"]
+
+
+def test_antigravity_resolves_the_vendor_install_with_no_path_fallback(monkeypatch, tmp_path):
+    router = tmp_path / "router"
+    router.mkdir()
+    (router / "agy").touch(mode=0o700)
+    monkeypatch.setenv("PATH", str(router))
+    monkeypatch.setattr(usage_limits, "IS_WINDOWS", False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    assert usage_limits.antigravity_usage_command() is None
+    vendor = tmp_path / ".local" / "bin" / "agy"
+    vendor.parent.mkdir(parents=True)
+    vendor.touch(mode=0o700)
+    assert usage_limits.antigravity_usage_command() == str(vendor)
+
+
+async def test_antigravity_host_publishes_with_native_terminal_unavailable(
+    monkeypatch, antigravity_reply
+):
+    from omnigent.host import connect
+    from omnigent.host.frames import HostAntigravityUsageFrame, decode_host_frame
+    from tests.host.test_connect import _cancel, _cleanup_host, _make_host_process, _RecordingWS
+
+    async def probe(command):
+        assert command == "agy.exe"
+        return usage_limits.normalize_antigravity_usage(
+            json.dumps(antigravity_reply).encode(), OBSERVED
+        )
+
+    monkeypatch.setattr(connect, "antigravity_usage_command", lambda: "agy.exe")
+    monkeypatch.setattr(connect, "probe_antigravity", probe)
+    host, ws = _make_host_process(), _RecordingWS()
+    host._configured_harnesses = {"antigravity-native": False}
+    task = asyncio.create_task(host._antigravity_usage_loop(ws))
+    try:
+        await asyncio.wait_for(ws.first_send.wait(), 10)
+    finally:
+        await _cancel(task)
+        _cleanup_host(host)
+    frame = decode_host_frame(ws.sent[0])
+    assert isinstance(frame, HostAntigravityUsageFrame)
+    assert frame.buckets.gemini["5h"].resets_at is None
+    assert frame.buckets.claude_gpt["7d"].percent_used == 27.5
+    assert "private@example.invalid" not in ws.sent[0]
+
+
+@pytest.mark.posix_only
+@pytest.mark.parametrize(
+    ("body", "error"),
+    [
+        ("echo 'Please sign in: private@example.invalid' >&2; sleep 60", "signed_out"),
+        ("printf '%0100d' 0", "parse_error"),
+        ("printf 'unstructured private output'", "parse_error"),
+    ],
+)
+async def test_antigravity_probe_reports_fixed_statuses(tmp_path, body, error):
+    cli = tmp_path / "agy"
+    cli.write_text(f"#!/bin/sh\n{body}\n")
+    cli.chmod(0o700)
+    with pytest.raises(usage_limits.ProbeError, match=f"^{error}$"):
+        await usage_limits.probe_antigravity(str(cli), timeout_s=2, max_output_bytes=64)
+
+
+@pytest.mark.posix_only
+@pytest.mark.parametrize("census_denied", [False, True])
+async def test_antigravity_timeout_stops_a_child_holding_stdout(
+    tmp_path, monkeypatch, census_denied
+):
+    def deny_census(_proc):
+        raise PermissionError
+
+    if census_denied:
+        monkeypatch.setattr(usage_limits, "kill_tree", deny_census)
+    pid_file = tmp_path / "child.pid"
+    cli = tmp_path / "agy"
+    cli.write_text(f'#!/bin/sh\nsleep 60 &\nprintf "%s" "$!" > "{pid_file}"\n')
+    cli.chmod(0o700)
+    with pytest.raises(usage_limits.ProbeError, match=r"^timeout$"):
+        await usage_limits.probe_antigravity(str(cli), timeout_s=1)
+    assert _process_stopped(int(pid_file.read_text()))
 
 
 def test_claude_usage_keeps_account_and_model_windows_only():
