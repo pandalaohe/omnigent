@@ -29,7 +29,7 @@ from omnigent.entities import Conversation
 from omnigent.quota_pace import (
     AgentQuota,
     QuotaTiers,
-    Window,
+    WindowPace,
     accept_snapshot,
     agent_quota,
     claude_windows,
@@ -60,6 +60,16 @@ from omnigent.stores.usage_pricing_store import UsagePricingStore
 from omnigent.stores.usage_quota_closings import UsageQuotaClosingStore
 from omnigent.stores.usage_requests_store import UsageRequestsStore
 from omnigent.stores.usage_snapshot_store import UsageSnapshotStore
+from omnigent.usage.account_groups import (
+    KIND_MINUTES as _KIND_MINUTES,
+)
+from omnigent.usage.account_groups import (
+    account_group_view,
+    build_window_views,
+)
+from omnigent.usage.account_groups import (
+    quota_window_inputs as _quota_window_inputs,
+)
 from omnigent.usage.activity import MarkSettings, attributed_rows
 from omnigent.usage.analysis import (
     MAX_ANALYSIS_ROWS,
@@ -77,6 +87,7 @@ from omnigent.usage.contract import (
     PoolTotalView,
     QuotaSourceRejection,
     RouteClaim,
+    RouteView,
     UsageAccountView,
     UsageAnalysisView,
     UsageHostView,
@@ -129,6 +140,138 @@ class UsageStorageUnavailableError(RuntimeError):
 
 class UsageAccountGroupError(ValueError):
     """An account group or route claim violates structural or uniqueness rules."""
+
+
+@dataclass(frozen=True)
+class _RouteTarget:
+    host_id: str | None = None
+    product: str | None = None
+    model: str | None = None
+    full_model: str | None = None
+    route_prefix: str | None = None
+    endpoint: str | None = None
+    is_launcher: bool | None = None
+
+
+def _account_sort_ts(record: dict[str, Any]) -> float:
+    group_obs = ((record.get("sections") or {}).get("account_group") or {}).get("observed_at")
+    return float(record.get("read_at") or record.get("last_attempt_at") or group_obs or 0)
+
+
+def _has_active_account_group(record: dict[str, Any]) -> AccountGroupSection | None:
+    raw = (record.get("report") or {}).get("account_group")
+    section = (record.get("sections") or {}).get("account_group") or {}
+    if not isinstance(raw, dict) or section.get("cleared"):
+        return None
+    try:
+        return AccountGroupSection.model_validate(raw)
+    except ValidationError:
+        return None
+
+
+def _parse_route_target(route: str) -> _RouteTarget:
+    raw = route.strip()
+    if not raw:
+        return _RouteTarget()
+    if raw.startswith("{"):
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            data = None
+        if isinstance(data, dict):
+            model = data.get("model") if isinstance(data.get("model"), str) else None
+            prefix, sep, mod_name = (model or "").partition("/")
+            return _RouteTarget(
+                host_id=data.get("host_id") if isinstance(data.get("host_id"), str) else None,
+                product=data.get("product") if isinstance(data.get("product"), str) else None,
+                model=mod_name if sep and mod_name else model,
+                full_model=model,
+                route_prefix=(
+                    data.get("route_prefix")
+                    if isinstance(data.get("route_prefix"), str)
+                    else (prefix if sep else None)
+                ),
+                endpoint=data.get("endpoint") if isinstance(data.get("endpoint"), str) else None,
+                is_launcher=(
+                    data.get("launcher") if isinstance(data.get("launcher"), bool) else None
+                ),
+            )
+    if raw.startswith("["):
+        try:
+            binding = json.loads(raw)
+        except ValueError:
+            binding = None
+        if isinstance(binding, list) and len(binding) >= 3:
+            host_id = binding[0] if isinstance(binding[0], str) else None
+            product = binding[1] if isinstance(binding[1], str) else None
+            provider_val = binding[2] if isinstance(binding[2], str) else None
+            if provider_val and "/" in provider_val:
+                prefix, _, mod_name = provider_val.partition("/")
+                return _RouteTarget(
+                    host_id=host_id,
+                    product=product,
+                    model=mod_name or provider_val,
+                    full_model=provider_val,
+                    route_prefix=prefix,
+                )
+            route_val = provider_val if provider_val and provider_val != "default" else None
+            return _RouteTarget(
+                host_id=host_id,
+                product=product,
+                model=route_val,
+                full_model=route_val,
+                route_prefix=route_val,
+            )
+    if ":" in raw:
+        prod, _, mod = raw.partition(":")
+        prefix, sep, mod_name = mod.partition("/")
+        return _RouteTarget(
+            product=prod or None,
+            model=mod_name if sep and mod_name else (mod or None),
+            full_model=mod or None,
+            route_prefix=prefix if sep else (mod or None),
+        )
+    if "/" in raw:
+        prefix, _, mod = raw.partition("/")
+        return _RouteTarget(
+            model=mod or raw,
+            full_model=raw,
+            route_prefix=prefix or None,
+        )
+    if raw in {"claude", "codex", "antigravity", "pi"}:
+        return _RouteTarget(product=raw)
+    return _RouteTarget(model=raw, full_model=raw, route_prefix=raw)
+
+
+def _route_state_for_view(
+    view: UsageAccountView,
+) -> Literal["usable", "limited", "stopped", "unknown"]:
+    if view.state in {"unknown", "disabled"}:
+        return "unknown"
+    if view.state == "exhausted":
+        return "limited"
+    if view.state == "stopped":
+        return "stopped"
+    return "usable"
+
+
+def _agent_quota_from_view(view: UsageAccountView) -> AgentQuota:
+    if view.state == "unknown":
+        return AgentQuota("unknown", None, None, (), reason=view.reason)
+    if view.state == "disabled":
+        return AgentQuota("unknown", None, None, (), reason="no_report")
+    paces = tuple(
+        WindowPace(
+            label=w.id,
+            remaining_pct=float(w.remaining_pct),
+            time_left_s=float(w.time_left_s),
+            pace_pct=float(w.pace_pct),
+            state=w.state,
+        )
+        for w in view.windows
+        if w.remaining_pct is not None and w.time_left_s is not None and w.pace_pct is not None
+    )
+    return AgentQuota(view.state, view.pace_pct, view.deciding_window, paces, reason=view.reason)
 
 
 def _fresh(snapshot: dict[str, Any], now: float) -> bool:
@@ -402,22 +545,7 @@ def _window_reading_fresh(reading: dict[str, Any], now: float) -> bool:
     return not reading.get("withdrawn") and _fresh(reading, now)
 
 
-# Nominal lengths for named periods a source reports without window_minutes.
-_KIND_MINUTES = {"daily": 1440, "weekly": 10080, "weekly_model": 10080, "monthly": 43200}
-
-
-def _quota_window_inputs(window: UsageWindow, now: float) -> tuple[float | None, float]:
-    """Used percent and length for pace, filled from amounts and the period kind."""
-    used = window.percent_used
-    if used is None and window.used_value is not None and window.limit_value:
-        used = max(0.0, min(100.0, window.used_value / window.limit_value * 100))
-    minutes = window.window_minutes or _KIND_MINUTES.get(window.kind)
-    if minutes:
-        return used, float(minutes) * 60
-    # An empty window is exhausted until its reset whatever its length.
-    if used is not None and used >= 100 and window.resets_at is not None:
-        return used, max(1.0, float(window.resets_at) - now)
-    return used, 0.0
+# Re-exported helper from omnigent.usage.account_groups keeps local signature stable.
 
 
 def _fresh_routing_snapshot(snapshot: dict[str, Any], now: float) -> dict[str, Any] | None:
@@ -2588,23 +2716,37 @@ class AgentQuotaService:
     ) -> tuple[AgentQuota, bool]:
         from omnigent.models.model_reference import canonical_pool
 
-        matching: list[tuple[int, float, dict[str, Any]]] = []
+        matching: list[tuple[int, float, str, dict[str, Any]]] = []
         for account_id, record in accounts:
             if canonical_pool(account_id, model_groups) == pool_id and not _silent_account(
                 record, now
             ):
                 rec_host = record.get("host_id")
                 host_rank = 1 if host_id is not None and rec_host == host_id else 0
-                ts = float(record.get("read_at") or record.get("last_attempt_at") or 0)
-                matching.append((host_rank, ts, record))
+                matching.append((host_rank, _account_sort_ts(record), account_id, record))
         if not matching:
             if allow_native_codex and raw_native_codex is not None:
                 return raw_native_codex, True
             return AgentQuota("unknown", None, None, (), reason="no_report"), False
-        _, _, record = max(matching, key=lambda item: (item[0], item[1]))
+        _, _, matched_id, record = max(matching, key=lambda item: (item[0], item[1]))
         rejection = record.get("quota_source_rejection")
         if isinstance(rejection, dict) and _fresh(rejection, now):
             return AgentQuota("unknown", None, None, (), reason="source_rejected"), True
+        if _has_active_account_group(record) is not None and context is not None:
+            group_view = self.resolve_quota_view(context.owner_id, matched_id, None, now)
+            if group_view is not None:
+                if (
+                    allow_native_codex
+                    and record.get("product") == "codex"
+                    and raw_native_codex is not None
+                    and raw_native_codex.reason != "no_report"
+                    and raw_native_codex_ts is not None
+                    and raw_native_codex_ts > float(group_view.read_at or 0)
+                ):
+                    return raw_native_codex, True
+                if group_view.state == "disabled":
+                    return AgentQuota("unknown", None, None, (), reason="no_report"), False
+                return _agent_quota_from_view(group_view), True
         if (
             allow_native_codex
             and record.get("product") == "codex"
@@ -2694,7 +2836,7 @@ class AgentQuotaService:
         return default_pool, catalog
 
     @staticmethod
-    def _provider_window_labels(window: UsageWindow) -> tuple[str, str]:
+    def _provider_window_labels(window: UsageWindow | UsageWindowView) -> tuple[str, str]:
         minutes = window.window_minutes
         wid = window.id.strip().lower()
         if window.kind != "weekly_model":
@@ -2717,6 +2859,83 @@ class AgentQuotaService:
         raw = (window.label or window.id).strip()
         return raw[:16], raw[:64]
 
+    def _provider_usage_limits_from_view(
+        self,
+        account_id: str,
+        pool_id: str,
+        view: UsageAccountView,
+        *,
+        now: float,
+    ) -> dict[str, Any] | None:
+        if view.freshness != "fresh" or view.state in {"unknown", "disabled"}:
+            return None
+        if view.read_at is None or view.read_at <= 0:
+            return None
+        windows: list[dict[str, Any]] = []
+        used_labels: set[str] = set()
+        included_reads: list[float] = []
+        for window in view.windows:
+            if len(windows) >= 8:
+                break
+            if window._is_fresh is False or window.past_reset:
+                continue
+            if window.resets_at is not None and float(window.resets_at) <= now:
+                continue
+            if window.percent_used is not None:
+                used_percent = float(window.percent_used)
+            elif window.remaining_pct is not None:
+                used_percent = min(100.0, max(0.0, 100.0 - float(window.remaining_pct)))
+            elif (
+                window.used_value is not None
+                and window.limit_value is not None
+                and window.limit_value > 0
+            ):
+                used_percent = min(
+                    100.0, max(0.0, float(window.used_value) / float(window.limit_value) * 100.0)
+                )
+            else:
+                continue
+            label, aria_label = self._provider_window_labels(window)
+            if label in used_labels:
+                fallback = window.id.strip()[:16]
+                if not fallback or fallback in used_labels:
+                    continue
+                label = fallback
+                aria_label = (window.label or window.id).strip()[:64] or label
+            if not label or not aria_label:
+                continue
+            used_labels.add(label)
+            entry: dict[str, Any] = {
+                "label": label,
+                "aria_label": aria_label,
+                "used_percent": used_percent,
+            }
+            if (
+                isinstance(window.window_minutes, int)
+                and not isinstance(window.window_minutes, bool)
+                and window.window_minutes > 0
+            ):
+                entry["duration_mins"] = window.window_minutes
+            if (
+                window.resets_at is not None
+                and isinstance(window.resets_at, (int, float))
+                and not isinstance(window.resets_at, bool)
+                and int(window.resets_at) > 0
+            ):
+                entry["resets_at"] = int(window.resets_at)
+            windows.append(entry)
+            included_reads.append(window._read_at if window._read_at is not None else view.read_at)
+        if not windows:
+            return None
+        scope = ((view.display_name or account_id).strip() or account_id)[:64]
+        return {
+            "provider": "Codex",
+            "scope": scope,
+            "pool": pool_id[:64],
+            "captured_at": int(max(included_reads)),
+            "windows": windows,
+        }
+
     def _provider_usage_limits_from_account(
         self,
         account_id: str,
@@ -2725,7 +2944,13 @@ class AgentQuotaService:
         *,
         accounts: Sequence[tuple[str, dict[str, Any]]],
         now: float,
+        owner_id: str | None = None,
     ) -> dict[str, Any] | None:
+        if owner_id is not None and _has_active_account_group(record) is not None:
+            group_view = self.resolve_quota_view(owner_id, account_id, None, now)
+            if group_view is None:
+                return None
+            return self._provider_usage_limits_from_view(account_id, pool_id, group_view, now=now)
         if self._freshness(record, now) != "fresh":
             return None
         read_at = record.get("read_at")
@@ -2880,8 +3105,7 @@ class AgentQuotaService:
             ):
                 rec_host = record.get("host_id")
                 host_rank = 1 if context.host_id is not None and rec_host == context.host_id else 0
-                ts = float(record.get("read_at") or record.get("last_attempt_at") or 0)
-                matching.append((host_rank, ts, account_id, record))
+                matching.append((host_rank, _account_sort_ts(record), account_id, record))
 
         reported_limits: dict[str, Any] | None = None
         reported_ts = 0.0
@@ -2895,9 +3119,13 @@ class AgentQuotaService:
                     "pool": active_pool,
                 }
             reported_limits = self._provider_usage_limits_from_account(
-                matched_id, active_pool, record, accounts=accounts, now=now
+                matched_id, active_pool, record, accounts=accounts, now=now, owner_id=owner_id
             )
-            reported_ts = float(record.get("read_at") or 0)
+            reported_ts = (
+                float(reported_limits["captured_at"])
+                if reported_limits is not None
+                else float(record.get("read_at") or 0)
+            )
 
         if allow_native_codex and fresh_native is not None:
             raw_native_ts = fresh_native.get("captured_at")
@@ -3172,6 +3400,337 @@ class AgentQuotaService:
             view = self.overview(owner, include_marks=False, record_evidence=False)
             yield {account.id for account in view.accounts}
 
+    def _resolve_owner_account_views(
+        self,
+        *,
+        account_records: list[tuple[str, dict[str, Any]]],
+        display_records: list[tuple[str | None, str, dict[str, Any]]],
+        tiers: QuotaTiers,
+        settings: Any,
+        model_groups: Any,
+        codex_native_pool: str,
+        now: float,
+    ) -> tuple[dict[str, UsageAccountView], dict[str, list[str]]]:
+        from omnigent.models.model_reference import canonical_pool, canonical_pool_values
+
+        by_id_record = dict(account_records)
+        group_decls: dict[str, AccountGroupSection] = {}
+        member_of_map: dict[str, list[str]] = defaultdict(list)
+        for account_id, record in sorted(account_records):
+            decl = _has_active_account_group(record)
+            if decl is None:
+                continue
+            group_decls[account_id] = decl
+            if not _silent_account(record, now):
+                for member in decl.members:
+                    if member.account_id is not None:
+                        member_of_map[member.account_id].append(account_id)
+
+        leaf_views: dict[str, UsageAccountView] = {}
+        rejection_views: dict[str, UsageAccountView] = {}
+        for account_id, record in sorted(account_records):
+            prod = record.get("product")
+            if prod == "codex":
+                allow_native = canonical_pool(account_id, model_groups) == codex_native_pool
+                native_for_account = (
+                    [item for item in display_records if item[1] == "codex"]
+                    if allow_native
+                    else []
+                )
+            else:
+                native_for_account = [item for item in display_records if item[1] == prod]
+            leaf = self._reported_account(
+                account_id,
+                record,
+                native_for_account,
+                tiers,
+                settings,
+                now,
+                account_records,
+            )
+            leaf_views[account_id] = leaf
+            raw_rej = record.get("quota_source_rejection")
+            if isinstance(raw_rej, dict) and _fresh(raw_rej, now):
+                rejection_views[account_id] = leaf.model_copy(
+                    update={"quota_source_rejection": QuotaSourceRejection.model_validate(raw_rej)}
+                )
+
+        limits_map = {
+            **settings.session_choice.limits,
+            **canonical_pool_values(settings.session_choice.limits, model_groups),
+        }
+        resolved: dict[str, UsageAccountView] = {}
+
+        def eval_view(aid: str, visiting: set[str]) -> UsageAccountView | None:
+            if aid in resolved:
+                return resolved[aid]
+            if aid not in group_decls:
+                return rejection_views.get(aid) or leaf_views.get(aid)
+            record = by_id_record[aid]
+            base_leaf = leaf_views[aid]
+            if _silent_account(record, now) or aid in visiting:
+                resolved[aid] = base_leaf
+                return base_leaf
+            decl = group_decls[aid]
+            next_visiting = visiting | {aid}
+            member_views: dict[str, UsageAccountView] = {}
+            for member in decl.members:
+                if member.account_id is not None:
+                    member_view = eval_view(member.account_id, next_visiting)
+                    if member_view is not None:
+                        member_views[member.account_id] = member_view
+            group_sec = (record.get("sections") or {}).get("account_group") or {}
+            sec_fresh_until = group_sec.get("fresh_until")
+            router_fresh = (
+                not group_sec.get("cleared")
+                and isinstance(sec_fresh_until, (int, float))
+                and not isinstance(sec_fresh_until, bool)
+                and now <= float(sec_fresh_until)
+            )
+            raw_report = record.get("report") or {}
+            group_read_at = group_sec.get("observed_at") or record.get("read_at")
+            combined = account_group_view(
+                aid,
+                decl,
+                member_views,
+                router_fresh=router_fresh,
+                member_limits=limits_map,
+                now=now,
+                tiers=tiers,
+                display_name=(raw_report.get("display_name") or aid),
+                product=record.get("product"),
+                read_at=group_read_at,
+                source=group_sec.get("source") or record.get("source"),
+                declared_by="router",
+            )
+            combined.plan = base_leaf.plan
+            combined.band = base_leaf.band
+            combined.details_url = base_leaf.details_url
+            combined.renews_at = base_leaf.renews_at
+            combined.balances = base_leaf.balances
+            combined.balance_read_at = base_leaf.balance_read_at
+            combined.balance_freshness = base_leaf.balance_freshness
+            combined.source_type = base_leaf.source_type
+            combined.source = base_leaf.source
+            combined.source_at = base_leaf.source_at
+            combined.hosts = base_leaf.hosts
+            combined.models = base_leaf.models
+            obs_list = [
+                item
+                for item in (
+                    base_leaf._pool_observations,
+                    *(
+                        mv._pool_observations or (mv.freshness == "fresh", mv.read_at)
+                        for mv in member_views.values()
+                    ),
+                )
+                if item is not None
+            ]
+            if combined.freshness == "fresh" or combined.read_at is not None:
+                obs_list.append((combined.freshness == "fresh", combined.read_at))
+            if obs_list:
+                combined._pool_observations = (
+                    any(flag for flag, _ in obs_list),
+                    max((ts for _, ts in obs_list if ts is not None), default=None),
+                )
+            resolved[aid] = combined
+            return combined
+
+        all_views: dict[str, UsageAccountView] = {}
+        for account_id, _ in sorted(account_records):
+            all_views[account_id] = eval_view(account_id, set()) or leaf_views[account_id]
+        sorted_members = {aid: sorted(groups) for aid, groups in member_of_map.items()}
+        return all_views, sorted_members
+
+    @staticmethod
+    def _matching_route_claim(
+        target: _RouteTarget,
+        account_records: list[tuple[str, dict[str, Any]]],
+        now: float,
+    ) -> str | None:
+        best: tuple[tuple[int, int, int, float, str], str] | None = None
+        for account_id, record in account_records:
+            if _silent_account(record, now):
+                continue
+            rejection = record.get("quota_source_rejection")
+            if isinstance(rejection, dict) and _fresh(rejection, now):
+                continue
+            raw_route = (record.get("report") or {}).get("route")
+            route_sec = (record.get("sections") or {}).get("route") or {}
+            if not isinstance(raw_route, dict) or route_sec.get("cleared"):
+                continue
+            fresh_until = route_sec.get("fresh_until")
+            if (
+                not isinstance(fresh_until, (int, float))
+                or isinstance(fresh_until, bool)
+                or now > float(fresh_until)
+            ):
+                continue
+            try:
+                claim = RouteClaim.model_validate(raw_route)
+            except ValidationError:
+                continue
+            if target.product is not None and claim.product != target.product:
+                continue
+            specificity = 0
+            if claim.host_id is not None:
+                if target.host_id != claim.host_id:
+                    continue
+                specificity += 1
+            if claim.endpoint is not None:
+                if target.endpoint != claim.endpoint:
+                    continue
+                specificity += 1
+            if claim.model_prefixes:
+                candidates = [
+                    c for c in (target.route_prefix, target.model, target.full_model) if c
+                ]
+                if not any(
+                    cand.startswith(pref) for cand in candidates for pref in claim.model_prefixes
+                ):
+                    continue
+                specificity += 1
+            if claim.launcher and target.is_launcher is False:
+                continue
+            if claim.models:
+                model_candidates = [
+                    c for c in (target.model, target.full_model, target.route_prefix) if c
+                ]
+                prefix_lens = [
+                    len(pref)
+                    for cand in model_candidates
+                    for pref in claim.models
+                    if cand.startswith(pref)
+                ]
+                if not prefix_lens:
+                    continue
+                bucket_flag = 1
+                bucket_len = max(prefix_lens)
+            else:
+                bucket_flag = 0
+                bucket_len = 0
+            obs = float(route_sec.get("observed_at") or 0)
+            score = (specificity, bucket_flag, bucket_len, obs, account_id)
+            if best is None or score > best[0]:
+                best = (score, account_id)
+        return best[1] if best is not None else None
+
+    def resolve_quota_view(
+        self,
+        owner: str,
+        pool: str,
+        route: str | None,
+        now: float,
+    ) -> UsageAccountView | None:
+        """Resolve one pool/route quota view via route claims then pool fallback."""
+        from omnigent.models.model_reference import canonical_pool
+        from omnigent.server.model_resolution import read_provider_groups
+
+        self._hydrate(owner)
+        settings = read_collab_settings(self.preferences, owner)
+        model_groups = read_provider_groups(self.preferences, owner)
+        tiers = QuotaTiers(
+            settings.quota_tight_below_pct,
+            settings.quota_low_below_pct,
+            settings.quota_floor_pct,
+        )
+        workspace = current_workspace_id()
+        with self._lock:
+            all_owner_records = [
+                (key[2], deepcopy(record))
+                for key, record in self._accounts.items()
+                if key[:2] == (workspace, owner)
+            ]
+            display_records = [
+                (key[2], key[3], deepcopy(record))
+                for key, record in self._display.items()
+                if key[:2] == (workspace, owner)
+            ]
+        _, codex_native_pool = self._codex_official_pool(
+            settings.session_choice, model_groups, all_owner_records
+        )
+        all_views, member_of_map = self._resolve_owner_account_views(
+            account_records=all_owner_records,
+            display_records=display_records,
+            tiers=tiers,
+            settings=settings,
+            model_groups=model_groups,
+            codex_native_pool=codex_native_pool,
+            now=now,
+        )
+        for aid, view in all_views.items():
+            view.member_of = list(member_of_map.get(aid, ()))
+
+        target = _parse_route_target(route) if route is not None else _RouteTarget()
+        if route is not None:
+            claimed_id = self._matching_route_claim(target, all_owner_records, now)
+            if claimed_id is not None and claimed_id in all_views:
+                claimed_view = all_views[claimed_id]
+                return claimed_view.model_copy(
+                    update={
+                        "route": RouteView(
+                            label=claimed_view.display_name,
+                            source="router",
+                            state=_route_state_for_view(claimed_view),
+                        )
+                    }
+                )
+
+        canon_pool = canonical_pool(pool, model_groups)
+        records_by_id = dict(all_owner_records)
+        candidates: list[tuple[tuple[int, int, int, float, str], UsageAccountView]] = []
+        for aid, view in all_views.items():
+            if aid != pool and canonical_pool(aid, model_groups) != canon_pool:
+                continue
+            rec = records_by_id[aid]
+            candidates.append(
+                (
+                    (
+                        0 if view.state == "disabled" else 1,
+                        1 if aid == pool else 0,
+                        1
+                        if target.host_id is not None and rec.get("host_id") == target.host_id
+                        else 0,
+                        _account_sort_ts(rec),
+                        aid,
+                    ),
+                    view,
+                )
+            )
+        if candidates:
+            _, chosen = max(candidates, key=lambda item: item[0])
+            if route is not None and chosen.route is None:
+                return chosen.model_copy(
+                    update={
+                        "route": RouteView(
+                            label=chosen.display_name,
+                            source="account",
+                            state=_route_state_for_view(chosen),
+                        )
+                    }
+                )
+            return chosen
+
+        native_product = (
+            "codex"
+            if pool == codex_native_pool
+            else pool
+            if pool in {"claude", "codex", *(p for _, p, _ in display_records)}
+            else None
+        )
+        if native_product is not None:
+            matching_native = [item for item in display_records if item[1] == native_product]
+            if matching_native:
+                native_id = (
+                    codex_native_pool
+                    if native_product == "codex" and codex_native_pool.startswith("native:")
+                    else None
+                )
+                return self._native_account(
+                    native_product, matching_native, tiers, settings, now, account_id=native_id
+                )
+        return None
+
     def overview(
         self,
         owner: str,
@@ -3186,24 +3745,26 @@ class AgentQuotaService:
         settings = read_collab_settings(self.preferences, owner)
         workspace = current_workspace_id()
         with self._lock:
-            account_records = [
+            all_owner_records = [
                 (key[2], deepcopy(record))
                 for key, record in self._accounts.items()
                 if key[:2] == (workspace, owner)
-                and (
-                    not record.get("quota_source_only")
-                    or _silent_account(record, now)
-                    or (
-                        display_source_rejections
-                        and _fresh(record.get("quota_source_rejection") or {}, now)
-                    )
-                )
             ]
             display_records = [
                 (key[2], key[3], deepcopy(record))
                 for key, record in self._display.items()
                 if key[:2] == (workspace, owner)
             ]
+        account_records = [
+            (aid, record)
+            for aid, record in all_owner_records
+            if not record.get("quota_source_only")
+            or _silent_account(record, now)
+            or (
+                display_source_rejections
+                and _fresh(record.get("quota_source_rejection") or {}, now)
+            )
+        ]
         from omnigent.models.model_reference import canonical_pool
         from omnigent.server.model_resolution import read_provider_groups
 
@@ -3233,28 +3794,19 @@ class AgentQuotaService:
             accounts.append(
                 self._native_account(product, records, tiers, settings, now, account_id=native_id)
             )
-        for account_id, record in sorted(account_records):
-            prod = record.get("product")
-            if prod == "codex":
-                allow_native = canonical_pool(account_id, model_groups) == codex_native_pool
-                native_for_account = (
-                    [item for item in display_records if item[1] == "codex"]
-                    if allow_native
-                    else []
-                )
-            else:
-                native_for_account = [item for item in display_records if item[1] == prod]
-            accounts.append(
-                self._reported_account(
-                    account_id,
-                    record,
-                    native_for_account,
-                    tiers,
-                    settings,
-                    now,
-                    account_records,
-                )
-            )
+        all_views_by_id, member_of_map = self._resolve_owner_account_views(
+            account_records=all_owner_records,
+            display_records=display_records,
+            tiers=tiers,
+            settings=settings,
+            model_groups=model_groups,
+            codex_native_pool=codex_native_pool,
+            now=now,
+        )
+        for account_id, _ in sorted(account_records):
+            accounts.append(all_views_by_id[account_id])
+        for account in accounts:
+            account.member_of = list(member_of_map.get(account.id, ()))
         from omnigent.harness_plugins import native_agents
 
         missing = AgentQuota("unknown", None, None, (), reason="no_report")
@@ -4600,84 +5152,23 @@ class AgentQuotaService:
         readings: dict[str, dict[str, Any]] | None = None,
     ) -> tuple[list[UsageWindowView], AgentQuota]:
         readings = readings or {}
-        fresh_windows = {
-            window.id
-            for window in windows
-            if fresh
-            and (window.id not in readings or _window_reading_fresh(readings[window.id], now))
+        timed_ids = set(readings)
+        fresh_ids = {
+            wid for wid, reading in readings.items() if _window_reading_fresh(reading, now)
         }
-        quota_windows = [
-            Window(
-                window.id,
-                *_quota_window_inputs(window, now),
-                window.resets_at,
-                readings.get(window.id, {}).get("captured_at") or now,
-            )
-            for window in windows
-            if window.id not in readings or window.id in fresh_windows
-        ]
-        quota = agent_quota(quota_windows, tiers, now, deciding_period=deciding)
-        by_id = {window.label: window for window in quota.windows}
-        views: list[UsageWindowView] = []
-        for window in windows:
-            reset = float(window.resets_at) if window.resets_at is not None else None
-            past_reset = reset is not None and reset <= now
-            window_fresh = window.id in fresh_windows
-            pace = by_id.get(window.id) if window_fresh and not past_reset else None
-            percent = None if past_reset else window.percent_used
-            remaining = 100 - percent if percent is not None else None
-            if (
-                not past_reset
-                and remaining is None
-                and window.used_value is not None
-                and window.limit_value is not None
-                and window.limit_value > 0
-            ):
-                remaining = 100 * (window.limit_value - window.used_value) / window.limit_value
-            time_left = max(0.0, reset - now) if reset is not None and not past_reset else None
-            elapsed = (
-                max(0.0, min(100.0, 100 - 100 * time_left / (window.window_minutes * 60)))
-                if window.window_minutes and time_left is not None
-                else None
-            )
-            ahead = None
-            if pace is not None and remaining is not None and window.window_minutes and time_left:
-                ahead = remaining - 100 * time_left / (window.window_minutes * 60)
-            state = (
-                "past_reset"
-                if past_reset
-                else pace.state
-                if pace
-                else "stale"
-                if not window_fresh
-                else "unknown"
-            )
-            views.append(
-                UsageWindowView(
-                    id=window.id,
-                    kind=window.kind,
-                    label=window.label,
-                    group=window.group,
-                    percent_used=percent,
-                    remaining_pct=remaining,
-                    window_minutes=window.window_minutes,
-                    resets_at=reset,
-                    time_left_s=time_left,
-                    elapsed_pct=elapsed,
-                    pace_pct=pace.pace_pct if pace else None,
-                    state=state,
-                    ahead_pts=ahead,
-                    used_value=None if past_reset else window.used_value,
-                    limit_value=None if past_reset else window.limit_value,
-                    unit=window.unit,
-                    note=window.note,
-                    past_reset=past_reset,
-                )
-            )
-            if window.id in readings:
-                views[-1]._read_at = readings[window.id]["captured_at"]
-                views[-1]._is_fresh = window_fresh
-        return views, quota
+        if fresh:
+            fresh_ids |= {window.id for window in windows if window.id not in timed_ids}
+        timestamps = {wid: float(reading["captured_at"]) for wid, reading in readings.items()}
+        return build_window_views(
+            windows,
+            fresh,
+            now,
+            tiers,
+            deciding,
+            fresh_window_ids=fresh_ids,
+            window_timestamps=timestamps,
+            timed_window_ids=timed_ids,
+        )
 
     def _host_name(self, host_id: str | None) -> str:
         if host_id is None:
