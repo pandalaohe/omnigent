@@ -252,6 +252,30 @@ export function TaskBoardDisplaySettings({
         </section>
         <section>
           <h2>{t("view.sessions")}</h2>
+          <Row label={t("display.askPrefixes")} hint={t("display.askPrefixesHint")}>
+            <Input
+              key={preferences.askPrefixes.join(", ")}
+              className="min-w-0"
+              aria-label={t("display.askPrefixes")}
+              defaultValue={preferences.askPrefixes.join(", ")}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") event.currentTarget.blur();
+              }}
+              onBlur={({ currentTarget }) => {
+                const askPrefixes = [
+                  ...new Set(
+                    currentTarget.value
+                      .split(",")
+                      .map((value) => value.trim().slice(0, 80))
+                      .filter(Boolean),
+                  ),
+                ].slice(0, 10);
+                currentTarget.value = askPrefixes.join(", ");
+                if (currentTarget.value !== preferences.askPrefixes.join(", "))
+                  update({ askPrefixes });
+              }}
+            />
+          </Row>
           <Row label={t("display.replyTier")} hint={t("display.replyTierHint")}>
             <Switch
               aria-label={t("display.replyTier")}

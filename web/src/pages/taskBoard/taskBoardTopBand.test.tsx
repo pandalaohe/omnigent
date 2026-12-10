@@ -23,7 +23,7 @@ import { readRouteView } from "./taskBoardRouteView";
 import { moveQuotaOrder, quotaAccounts } from "./TaskBoardQuota";
 import { TaskBoardHostRail } from "./TaskBoardHostRail";
 import type { UsageAccountView } from "@/pages/usageBoard/usageBoardData";
-import { hostReading, rankedHosts, TaskBoardHostsPanel } from "./TaskBoardHosts";
+import { hostReading, rankedHosts } from "./TaskBoardHosts";
 import { boardAttention } from "./boardAttentionData";
 import { usageBoardData } from "@/pages/usageBoard/usageBoardFixtures";
 import type { SystemStatusHost } from "@/hooks/useSystemStatus";
@@ -474,12 +474,22 @@ it("ranks host load against its own threshold and keeps all short names in the h
   }));
   expect(rankedHosts(hosts)[0].host_id).toBe("h8");
   expect(hostReading({ ...hosts[8], state: "offline" }).load).toBeNull();
-  render(<TaskBoardHostsPanel hosts={hosts} />);
-  const pane = screen.getByRole("region", { name: "Hosts" });
-  expect(within(pane).getAllByRole("article")).toHaveLength(10);
-  expect(within(pane).getByRole("heading", { name: "bench" }).title).toBe(
-    "workstation9.example.test",
+  render(
+    <TaskBoardHostRail
+      hosts={hosts}
+      accounts={[]}
+      preferences={{ ...boardDefaults, hostAliases: { h9: "bench" } }}
+      hostsLoading={false}
+      hostsFailed={false}
+      onRetryHosts={vi.fn()}
+      updatePreferences={vi.fn()}
+    />,
   );
+  const pane = screen.getByRole("region", { name: "Hosts" });
+  expect(within(pane).getAllByRole("article")).toHaveLength(2);
+  fireEvent.click(within(pane).getByRole("button", { name: /8 more hosts/i }));
+  expect(within(pane).getAllByRole("article")).toHaveLength(10);
+  expect(within(pane).getByText("bench", { exact: true }).title).toBe("workstation9.example.test");
   expect(screen.queryByRole("button", { name: "Next page" })).toBeNull();
 });
 it("ignores archived session questions and shows recent near-context facts", () => {
@@ -700,12 +710,12 @@ it("picks an online linked session over a later disconnected one for a waiting t
       {
         id: "live",
         status: "idle",
-        liveness: { hostId: undefined, runnerOnline: true, hostOnline: null },
+        hostObservation: { hostId: undefined, runnerOnline: true, hostOnline: null },
       },
       {
         id: "offline",
         status: "idle",
-        liveness: { hostId: undefined, runnerOnline: false, hostOnline: null },
+        hostObservation: { hostId: undefined, runnerOnline: false, hostOnline: null },
       },
     ],
     new Set(),
@@ -770,17 +780,25 @@ it("classifies Windows CPU-basis hosts without showing Unknown and renders verti
   expect(reading.basis).toBe("cpu");
   expect(reading.cpu).toBe(56);
   expect(reading.ratio).toBeCloseTo(56 / 85, 4);
-  render(<TaskBoardHostsPanel hosts={[posixHold, winHost]} />);
+  render(
+    <TaskBoardHostRail
+      hosts={[posixHold, winHost]}
+      accounts={[]}
+      preferences={boardDefaults}
+      hostsLoading={false}
+      hostsFailed={false}
+      onRetryHosts={vi.fn()}
+      updatePreferences={vi.fn()}
+    />,
+  );
   const pane = screen.getByRole("region", { name: "Hosts" });
-  expect(pane.querySelector(".tb-host-rail")).toBeTruthy();
-  const winCard = within(pane).getByRole("heading", { name: "win-work" }).closest("article")!;
+  const winCard = within(pane).getByText("win-work", { exact: true }).closest("article")!;
   expect(winCard.textContent).toContain("56%");
   expect(winCard.textContent).toContain("74%");
   expect(winCard.textContent).not.toContain("Unknown");
-  const macCard = within(pane).getByRole("heading", { name: "mac-work" }).closest("article")!;
+  const macCard = within(pane).getByText("mac-work", { exact: true }).closest("article")!;
   expect(macCard.textContent).toContain("6.9");
-  expect(macCard.textContent).toContain("New sessions paused");
-  expect(macCard.textContent).toContain("if workspace queuing is enabled");
+  expect(macCard.textContent).toContain("New-session hold");
   expect(macCard.textContent).not.toContain("queue automatically");
   expect(pane.textContent).not.toContain("Load per core is checked against");
 });
@@ -805,11 +823,21 @@ it("explains memory-triggered heavy_hold accurately without claiming automatic d
     mem_pct: 94,
     queued_children: 1,
   };
-  render(<TaskBoardHostsPanel hosts={[memHold]} />);
+  render(
+    <TaskBoardHostRail
+      hosts={[memHold]}
+      accounts={[]}
+      preferences={boardDefaults}
+      hostsLoading={false}
+      hostsFailed={false}
+      onRetryHosts={vi.fn()}
+      updatePreferences={vi.fn()}
+    />,
+  );
   const pane = screen.getByRole("region", { name: "Hosts" });
-  const card = within(pane).getByRole("heading", { name: "mem-work" }).closest("article")!;
+  const card = within(pane).getByText("mem-work", { exact: true }).closest("article")!;
   expect(card.textContent).toContain("Memory");
-  expect(card.textContent).toContain("agents are advised to defer new heavy runs");
+  expect(card.textContent).toContain("Heavy hold");
   expect(card.textContent).not.toContain("wait automatically");
   expect(card.textContent).not.toContain("Heavy work paused");
 });

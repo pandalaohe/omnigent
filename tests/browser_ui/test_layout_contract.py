@@ -325,6 +325,50 @@ def test_task_board_status_and_detail_layout(
         ],
     }
     task_api_paths: list[str] = []
+    stopped_session = {
+        "id": "stopped-review",
+        "title": "Stopped retry review",
+        "status": "idle",
+        "foreground_status": "idle",
+        "liveness": "stopped",
+        "state": "idle",
+        "idle_since": int(now_epoch) - 300,
+        "updated_at": int(now_epoch) - 300,
+        "project_id": "proj-alpha",
+        "host_id": "workstation-a",
+        "agent_id": "example-agent",
+        "last_message_preview": "Choose the maximum number of retry attempts.",
+        "linked_task": {"source": "example", "uid": "retry", "key": "ENG-1", "title": title},
+    }
+    overview_payload["sessions"] = {
+        "stopped": 1,
+        "failed": 0,
+        "moving": {"running": 0, "background": 0, "timer": 0, "stuck": 0},
+        "by_project": [{"project": "proj-alpha", "stopped": 1, "moving": 0}],
+    }
+    browser_contract.json("/v1/me/sessions", {"items": [stopped_session], "next_cursor": None})
+    browser_contract.json(
+        "/v1/sessions",
+        lambda request: {
+            "data": (
+                [
+                    {
+                        **stopped_session,
+                        "id": "archived-review",
+                        "title": "Archived retry review",
+                        "liveness": "archived",
+                        "archived": True,
+                        "archived_at": int(now_epoch),
+                    }
+                ]
+                if "archived_only=true" in request.url
+                else [stopped_session]
+            ),
+            "has_more": False,
+            "last_id": None,
+        },
+    )
+    browser_contract.json("/v1/sessions/stopped-review", stopped_session)
     page.on(
         "request",
         lambda req: task_api_paths.append(req.url) if "/v1/me/tasks" in req.url else None,
@@ -456,6 +500,7 @@ def test_task_board_status_and_detail_layout(
     page.goto(appearance_url + "/frame/task-board")
     overview_region = page.get_by_role("region", name="Overview", exact=True)
     expect(overview_region).to_be_visible()
+    expect(overview_region.get_by_role("button", name=title, exact=True)).to_be_visible()
     tabs = page.get_by_role("navigation", name="Board views")
     expect(tabs.get_by_role("radio")).to_have_count(6)
     assert tabs.evaluate("element => element.scrollWidth <= element.clientWidth + 1")
@@ -503,18 +548,28 @@ def test_task_board_status_and_detail_layout(
     page.go_back()
     expect(overview_region).to_be_visible()
 
-    waiting = page.get_by_role("button", name="1 Waiting on me", exact=True)
-    expect(waiting).to_have_css("cursor", "pointer")
-    waiting.click()
-    panel = page.locator("section.tb-ov-wait-panel")
+    stopped_tile = overview_region.get_by_role("button", name=re.compile(r"^Stopped 1"))
+    stopped_tile.click()
+    expect(overview_region.get_by_role("region", name="Stopped")).to_be_visible()
+    stopped_chip = page.get_by_role("button", name="Stopped 1", exact=True)
+    stopped_chip.click()
+    panel = page.get_by_role("complementary", name="Selected item details")
+    stopped_panel = panel.get_by_role("region", name="Stopped", exact=True)
+    expect(stopped_panel).to_be_visible()
+    stopped_panel.get_by_role("button", name="Continue", exact=True).click()
+    page.get_by_role("button", name="Undo", exact=True).click()
+    stopped_panel.get_by_role("button", name=title, exact=True).click()
+    expect(panel.get_by_text("What determines this status")).to_be_visible()
+    panel.get_by_role("button", name="Back in details", exact=True).click()
+    expect(stopped_panel).to_be_visible()
     expect(panel).to_be_visible()
-    trigger = panel.get_by_role("button", name=re.compile("Choose the maximum number"))
+    trigger = stopped_panel.get_by_role("button", name="ENG-1", exact=True)
     trigger.click()
     side = page.get_by_role("complementary", name="Selected item details")
     detail = side.get_by_role("region", name=f"Details: {title}")
     expect(detail.get_by_text("Choose the maximum number of retry attempts.")).to_be_visible()
     side.get_by_role("button", name="Back in details", exact=True).click()
-    expect(panel).to_be_visible()
+    expect(stopped_panel).to_be_visible()
     trigger.click()
     detail.get_by_text("More details", exact=True).click()
     expect(detail.get_by_text("File transfers")).to_be_visible()
@@ -527,7 +582,25 @@ def test_task_board_status_and_detail_layout(
     )
     close.click()
     expect(detail).to_have_count(0)
-    expect(waiting).to_be_focused()
+    expect(stopped_chip).to_be_focused()
+
+    overview_region.get_by_role("button", name=re.compile(r"^Moving 0")).click()
+    sessions_region = page.get_by_role("region", name="Sessions", exact=True)
+    scopes = sessions_region.get_by_role("group", name="Session scope")
+    expect(scopes.get_by_role("button", name=re.compile(r"^Moving"))).to_have_attribute(
+        "aria-pressed", "true"
+    )
+    scopes.get_by_role("button", name=re.compile(r"^Stopped")).click()
+    expect(
+        sessions_region.get_by_role("button", name="Session details: Stopped retry review")
+    ).to_be_visible()
+    assert_layout(sessions_region, f"task-board-stopped-sessions-{width}", Path(output_path))
+    page.screenshot(
+        path=str(Path(output_path) / f"task-board-stopped-sessions-{width}.png"), full_page=True
+    )
+    scopes.get_by_role("button", name="Archived", exact=True).click()
+    expect(sessions_region.get_by_text("Newest archive first")).to_be_visible()
+    expect(sessions_region.get_by_role("combobox", name="Sort sessions")).to_have_count(0)
 
     # Switch to Tasks (S7 project -> series tree) and check layout contract at both widths.
     page.get_by_role("navigation", name="Board views").get_by_role(

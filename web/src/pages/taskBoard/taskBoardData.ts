@@ -12,6 +12,7 @@ export interface BoardTask {
   progress?: TaskProgress;
   created?: string;
   updated?: string;
+  sequence?: number;
   progressUpdated?: string;
   start?: string;
   due?: string;

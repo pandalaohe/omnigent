@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from omnigent.db.db_models import SqlConversation, SqlConversationMetadata, SqlHost
 from omnigent.db.enum_codecs import encode_host_status
 from omnigent.db.utils import get_or_create_engine
+from omnigent.entities.conversation import MessageData, NewConversationItem
 from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.server import session_live_state
 from omnigent.server.task_board.models import utc_text
@@ -106,6 +107,22 @@ async def test_overview_stopped_count_matches_the_paginated_session_list(client,
                 )
             )
 
+    SqlAlchemyConversationStore(db_uri).append(
+        child,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="response-1",
+                data=MessageData(
+                    role="assistant",
+                    agent="example-agent",
+                    content=[
+                        {"type": "output_text", "text": "Work finished.\n\nKeep this paragraph."}
+                    ],
+                ),
+            )
+        ],
+    )
     updated = datetime.fromtimestamp(now, UTC)
     linked_task = _task(
         "task-with-two-sessions",
@@ -147,7 +164,23 @@ async def test_overview_stopped_count_matches_the_paginated_session_list(client,
     assert second.json()["next_cursor"] is None
     assert [row["id"] for row in second.json()["items"]] == [child]
     assert second.json()["items"][0]["liveness"] == "stopped"
+    assert (
+        second.json()["items"][0]["last_message_preview"]
+        == "Work finished.\n\nKeep this paragraph."
+    )
     assert second.json()["items"][0]["linked_task"]["waitingNote"] == "Recorded decision"
+
+    # Continue clicked from a stale page must not enter a running turn or its successor.
+    guarded = await client.post(
+        f"/v1/sessions/{parent}/events",
+        headers={"X-Omnigent-If-Stopped": "1", "X-Omnigent-Permission-Tiers": "1"},
+        json={
+            "type": "message",
+            "data": {"role": "user", "content": [{"type": "input_text", "text": "Continue"}]},
+        },
+    )
+    assert guarded.status_code == 409, guarded.text
+    assert not SqlAlchemyConversationStore(db_uri).list_items(parent).data
 
 
 async def test_pending_work_reports_validate_binding_and_order(client, db_uri):

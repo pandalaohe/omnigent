@@ -1,15 +1,10 @@
 import {
-  ActivityIcon,
-  CheckIcon,
   ClockIcon,
   ExternalLinkIcon,
   FolderTreeIcon,
-  HandIcon,
-  HourglassIcon,
-  MessageSquareIcon,
   PauseCircleIcon,
   PlayIcon,
-  ReplyIcon,
+  SquareIcon,
 } from "lucide-react";
 import type { SystemStatusHost } from "@/hooks/useSystemStatus";
 import type { UsageAccountView } from "@/pages/usageBoard/usageBoardData";
@@ -17,25 +12,123 @@ import type { BoardPreferenceChange, BoardPreferences } from "./taskBoardPrefere
 import type {
   MergedOverview,
   OverviewProjectStats,
-  OverviewWaitItem,
+  OverviewTaskItem,
   WaitKindId,
 } from "./taskBoardOverviewData";
 import { TaskBoardHostRail } from "./TaskBoardHostRail";
 import { TaskBoardTimeline, type TimelineTarget } from "./TaskBoardTimeline";
 import { formatNumber, t } from "./taskBoardText";
 import { useBoardTabState } from "./taskBoardTabState";
+import { useRef, useState } from "react";
+import { toast } from "sonner";
+import { useQueryClient } from "@tanstack/react-query";
+import { closeNativeTask, patchNativeTask, reopenNativeTask } from "./taskAttentionApi";
+import { readBoardJson } from "./taskBoardRead";
+import type { BoardTask } from "./taskBoardData";
+import { TaskBoardStoppedList, type StoppedListProps } from "./TaskBoardStopped";
 
-const WAIT_KIND_ICONS = {
-  card: MessageSquareIcon,
-  reply: ReplyIcon,
-  decide: HandIcon,
-  stall: PauseCircleIcon,
-} as const;
+export function unattendedTaskRevision(task: { updated?: string | null; sequence?: number }) {
+  return JSON.stringify([task.updated ? Date.parse(task.updated) : null, task.sequence ?? 0]);
+}
 
+export function TaskBoardUnattendedList({
+  tasks,
+  onSelectTask,
+  renderActions,
+}: {
+  tasks: OverviewTaskItem[];
+  onSelectTask: (target: TimelineTarget) => void;
+  renderActions?: (task: OverviewTaskItem) => React.ReactNode;
+}) {
+  return (
+    <section className="tb-ov-sect tb-stopped-list" aria-label={t("stopped.unattended")}>
+      <header className="tb-ov-sect-head">
+        <h2>{t("stopped.unattended")}</h2>
+      </header>
+      {tasks.length === 0 ? (
+        <p className="tb-ov-sect-body tb-ov-empty">{t("stopped.noUnattended")}</p>
+      ) : (
+        <ul className="tb-unattended-rows">
+          {tasks.map((task) => (
+            <li className="tb-stopped-row" key={JSON.stringify([task.source, task.uid])}>
+              <PauseCircleIcon className="tb-stopped-icon" size={14} aria-hidden />
+              <strong className="tb-stopped-target" title={task.title}>
+                {[task.key, task.title].filter(Boolean).join(" · ")}
+              </strong>
+              <div className="tb-stopped-actions">
+                <button className="tb-ov-btn" type="button" onClick={() => onSelectTask(task)}>
+                  {t("stopped.open")}
+                </button>
+                {task.source === "native" ? (
+                  <NativeUnattendedActions uid={task.uid} />
+                ) : (
+                  renderActions?.(task)
+                )}
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+    </section>
+  );
+}
+
+function NativeUnattendedActions({ uid }: { uid: string }) {
+  const client = useQueryClient();
+  const [busy, setBusy] = useState(false);
+  const refresh = () => client.invalidateQueries({ queryKey: ["taskBoard"] });
+
+  async function setShelved(value: boolean) {
+    const params = new URLSearchParams({ source: "native", uid });
+    const task = await readBoardJson<BoardTask & { sequence?: number }>(
+      `/v1/me/tasks/item?${params}`,
+    );
+    const keywords = { ...task.keywords };
+    if (value) keywords.shelved = true;
+    else delete keywords.shelved;
+    await patchNativeTask(uid, { keywords, expected_sequence: task.sequence });
+  }
+
+  async function apply(shelve: boolean) {
+    setBusy(true);
+    try {
+      if (shelve) await setShelved(true);
+      else await closeNativeTask(uid, "cancelled", t("stopped.unattended"));
+      toast.success(t(shelve ? "stopped.taskShelved" : "stopped.taskClosed"), {
+        action: {
+          label: t("stopped.undo"),
+          onClick: () => {
+            void (shelve ? setShelved(false) : reopenNativeTask(uid)).then(refresh, () =>
+              toast.error(t("stopped.taskActionFailed")),
+            );
+          },
+        },
+      });
+      await refresh();
+    } catch {
+      toast.error(t("stopped.taskActionFailed"));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <button className="tb-ov-btn" type="button" disabled={busy} onClick={() => void apply(true)}>
+        {t("stopped.shelveTask")}
+      </button>
+      <button className="tb-ov-btn" type="button" disabled={busy} onClick={() => void apply(false)}>
+        {t("stopped.closeTask")}
+      </button>
+    </>
+  );
+}
 function ProjectRow({
   project,
   onSelectProject,
+  activity,
 }: {
+  activity?: { stopped: number; moving: number };
   project: OverviewProjectStats;
   onSelectProject: (projectKey: string) => void;
 }) {
@@ -49,11 +142,15 @@ function ProjectRow({
         <div className="tb-ov-proj-top">
           <FolderTreeIcon className="size-3.5 shrink-0" aria-hidden="true" />
           <span className="tb-ov-proj-name">{label}</span>
-          {project.wait > 0 && (
-            <span className="tb-ov-pill tone-wait">{formatNumber(project.wait)}</span>
+          {activity && activity.stopped > 0 && (
+            <span className="tb-ov-pill tone-stop">
+              {t("stopped.count", { count: activity.stopped })}
+            </span>
           )}
-          {project.run > 0 && (
-            <span className="tb-ov-pill tone-run">{formatNumber(project.run)}</span>
+          {activity && activity.moving > 0 && (
+            <span className="tb-ov-pill tone-run">
+              {t("stopped.movingCount", { count: activity.moving })}
+            </span>
           )}
         </div>
         <div className="tb-ov-proj-bar" aria-hidden="true">
@@ -86,13 +183,14 @@ export function TaskBoardOverview({
   hostsLoading,
   hostsFailed,
   onRetryHosts,
-  onNavigateView,
-  onOpenWaitingPanel,
+  stopped,
+  onOpenMoving,
+  onOpenStalled,
+  hiddenUnattended = 0,
   updatePreferences,
   saveFailed,
   onExpandTimeline,
   onSelectTask,
-  onSelectSession,
   onSelectProject,
 }: {
   merged: MergedOverview;
@@ -102,85 +200,57 @@ export function TaskBoardOverview({
   hostsLoading: boolean;
   hostsFailed: boolean;
   onRetryHosts: () => void;
-  onNavigateView: (view: "sessions" | "routes" | "history") => void;
-  onOpenWaitingPanel: (kind: WaitKindId | "all") => void;
+  stopped: StoppedListProps;
+  onOpenMoving: () => void;
+  onOpenStalled: () => void;
+  hiddenUnattended?: number;
   updatePreferences: (change: BoardPreferenceChange) => boolean | void;
   saveFailed?: boolean;
   onExpandTimeline: () => void;
   onSelectTask: (target: TimelineTarget) => void;
-  onSelectSession: (sessionId: string) => void;
   onSelectProject: (projectKey: string) => void;
 }) {
   const [quietOpen, setQuietOpen] = useBoardTabState("overview.quietOpen", false);
-  const { overview, waitKinds, waitCount, stalledCount, activeProjects, quietProjects } = merged;
-  const tiles = overview.tiles;
-  const cardCount = waitKinds.find((k) => k.id === "card")?.items.length ?? 0;
-  const replyCount = waitKinds.find((k) => k.id === "reply")?.items.length ?? 0;
-  const decideCount = waitKinds.find((k) => k.id === "decide")?.items.length ?? 0;
-
-  const openWaitItem = (item: OverviewWaitItem) => {
-    if (item.task) onSelectTask({ source: item.task.source, uid: item.task.uid });
-    else if (item.session) onSelectSession(item.session.id);
+  const { overview, stalledCount, activeProjects, quietProjects } = merged;
+  const stoppedSection = useRef<HTMLDivElement>(null);
+  const counts = overview.sessions;
+  const moving = counts?.moving ?? {
+    running: merged.runningSessionCount,
+    background: 0,
+    timer: 0,
+    stuck: 0,
   };
-
+  const projects = new Map(counts?.by_project.map((item) => [item.project ?? "", item]));
   const kpis = [
     {
-      id: "active",
-      label: t("overview.kpi.active"),
-      value: formatNumber(merged.liveSessionCount),
-      sub: t("overview.kpi.activeSub", { running: formatNumber(merged.runningSessionCount) }),
+      id: "stopped",
+      label: t("stopped.title"),
+      value: stopped.count,
+      sub: t("stopped.tileSub", { count: counts?.failed ?? 0 }),
+      tone: "stop",
+      Icon: SquareIcon,
+      onClick: () => {
+        stoppedSection.current?.focus({ preventScroll: true });
+        stoppedSection.current?.scrollIntoView?.({ block: "start" });
+      },
+    },
+    {
+      id: "moving",
+      label: t("stopped.moving"),
+      value: moving.running + moving.background + moving.timer,
+      sub: t("stopped.movingSub", moving),
       tone: "run",
       Icon: PlayIcon,
-      onClick: () => onNavigateView("sessions"),
-    },
-    {
-      id: "waiting",
-      label: t("overview.kpi.waiting"),
-      value: formatNumber(waitCount),
-      sub: t("overview.kpi.waitingSub", {
-        cards: formatNumber(cardCount),
-        replies: formatNumber(replyCount),
-        decisions: formatNumber(decideCount),
-      }),
-      tone: "wait",
-      Icon: HandIcon,
-      onClick: () => onOpenWaitingPanel("all"),
-    },
-    {
-      id: "done24",
-      label: t("overview.kpi.done24"),
-      value: formatNumber(tiles.done24),
-      sub: t("overview.kpi.done24Sub", { count: tiles.done24Projects }),
-      tone: "done",
-      Icon: CheckIcon,
-      onClick: () => onNavigateView("history"),
-    },
-    {
-      id: "now",
-      label: t("overview.kpi.now"),
-      value: formatNumber(tiles.now),
-      sub: t("overview.kpi.nowSub"),
-      tone: "run",
-      Icon: ActivityIcon,
-      onClick: () => onNavigateView("routes"),
-    },
-    {
-      id: "other",
-      label: t("overview.kpi.otherOpen"),
-      value: formatNumber(tiles.otherOpen),
-      sub: t("overview.kpi.otherOpenSub", { shelved: formatNumber(tiles.shelved) }),
-      tone: "todo",
-      Icon: HourglassIcon,
-      onClick: () => onNavigateView("routes"),
+      onClick: onOpenMoving,
     },
     {
       id: "stalled",
-      label: t("overview.kpi.stalled"),
-      value: formatNumber(stalledCount),
-      sub: t("overview.kpi.stalledSub"),
+      label: t("stopped.unattended"),
+      value: Math.max(0, stalledCount - hiddenUnattended),
+      sub: t("stopped.unattendedSub"),
       tone: "stall",
       Icon: PauseCircleIcon,
-      onClick: () => onOpenWaitingPanel("stall"),
+      onClick: onOpenStalled,
     },
   ];
 
@@ -189,12 +259,18 @@ export function TaskBoardOverview({
       <div className="tb-ov-main">
         <div className="tb-ov-kpis" role="group" aria-label={t("band.status")}>
           {kpis.map(({ id, label, value, sub, tone, Icon, onClick }) => (
-            <button type="button" key={id} className={`tb-ov-kpi tone-${tone}`} onClick={onClick}>
+            <button
+              type="button"
+              key={id}
+              className={`tb-ov-kpi tone-${tone}`}
+              aria-label={`${label} ${formatNumber(value)}. ${sub}`}
+              onClick={onClick}
+            >
               <span className="tb-ov-kpi-k">
                 <Icon className="size-3.5 shrink-0" aria-hidden="true" />
                 {label}
               </span>
-              <strong className="tb-ov-kpi-v">{value}</strong>
+              <strong className="tb-ov-kpi-v">{formatNumber(value)}</strong>
               <small className="tb-ov-kpi-s" title={sub}>
                 {sub}
               </small>
@@ -202,75 +278,9 @@ export function TaskBoardOverview({
           ))}
         </div>
 
-        <section className="tb-ov-sect" aria-label={t("overview.waiting.title")}>
-          <header className="tb-ov-sect-head">
-            <h2>
-              <HandIcon className="size-4 shrink-0" aria-hidden="true" />
-              {t("overview.waiting.title")}
-            </h2>
-            <span className="tb-ov-muted tb-ov-hide-sm">{t("overview.waiting.subtitle")}</span>
-            <button
-              type="button"
-              className="tb-ov-link tb-ov-head-end"
-              onClick={() => onOpenWaitingPanel("all")}
-            >
-              {t("overview.waiting.openAll", { count: waitCount })}
-            </button>
-          </header>
-          <div className="tb-ov-sect-body">
-            <div className="tb-ov-kinds">
-              {waitKinds.map((group) => {
-                const Icon = WAIT_KIND_ICONS[group.id];
-                const staleCount =
-                  group.id === "decide" ? group.items.filter((i) => i.stale).length : 0;
-                const overflow = Math.max(0, group.items.length - 3);
-                return (
-                  <div
-                    key={group.id}
-                    className={`tb-ov-kind ${group.soft ? "tone-stall" : "tone-wait"}`}
-                  >
-                    <header>
-                      <Icon className="size-3.5 shrink-0" aria-hidden="true" />
-                      <b>{t(`overview.waiting.${group.id}.title`)}</b>
-                      <span className="tb-ov-kind-cnt">{formatNumber(group.items.length)}</span>
-                    </header>
-                    {group.items.length > 0 ? (
-                      <ul>
-                        {group.items.slice(0, 3).map((item) => (
-                          <li key={item.id}>
-                            <button type="button" onClick={() => openWaitItem(item)}>
-                              {item.task?.key && <span className="tb-ov-key">{item.task.key}</span>}
-                              <span className="tb-ov-kind-text">{item.text}</span>
-                            </button>
-                          </li>
-                        ))}
-                      </ul>
-                    ) : (
-                      <p className="tb-ov-empty">{t("overview.waiting.empty")}</p>
-                    )}
-                    <div className="tb-ov-kind-foot">
-                      <span className="tb-ov-muted">{t(`overview.waiting.${group.id}.sub`)}</span>
-                      {staleCount > 0 && (
-                        <span className="tb-ov-muted">
-                          {t("overview.waiting.staleHint", { count: staleCount })}
-                        </span>
-                      )}
-                      {overflow > 0 && (
-                        <button
-                          type="button"
-                          className="tb-ov-link"
-                          onClick={() => onOpenWaitingPanel(group.id)}
-                        >
-                          {t("overview.waiting.more", { count: overflow })}
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-        </section>
+        <div ref={stoppedSection} tabIndex={-1} className="tb-stopped-anchor">
+          <TaskBoardStoppedList {...stopped} />
+        </div>
 
         <section className="tb-ov-sect" aria-label={t("overview.timeline.title")}>
           <header className="tb-ov-sect-head">
@@ -307,6 +317,7 @@ export function TaskBoardOverview({
                 <ProjectRow
                   key={project.key || "__none"}
                   project={project}
+                  activity={projects.get(project.key)}
                   onSelectProject={onSelectProject}
                 />
               ))}
@@ -331,6 +342,7 @@ export function TaskBoardOverview({
                   <ProjectRow
                     key={project.key || "__none"}
                     project={project}
+                    activity={projects.get(project.key)}
                     onSelectProject={onSelectProject}
                   />
                 ))}

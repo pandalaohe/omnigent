@@ -25,6 +25,8 @@ export interface OverviewTaskItem {
   startedAt?: string;
   waitingNote?: string;
   at?: string;
+  updated?: string | null;
+  sequence?: number;
   stale?: boolean;
   laterKind?: "planned" | "recurring" | "deferred";
   recurText?: string;
@@ -93,6 +95,13 @@ export interface OverviewProjectStats {
   stalled: number;
 }
 
+export interface OverviewSessionCounts {
+  stopped: number;
+  failed: number;
+  moving: { running: number; background: number; timer: number; stuck: number };
+  by_project: { project: string | null; stopped: number; moving: number }[];
+}
+
 export interface OverviewResponse {
   asOf: string;
   project: string | null;
@@ -116,6 +125,7 @@ export interface OverviewResponse {
   };
   timeline: OverviewTimeline;
   projects: OverviewProjectStats[];
+  sessions?: OverviewSessionCounts;
 }
 
 export type WaitKindId = "card" | "reply" | "decide" | "stall";

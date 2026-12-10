@@ -10,6 +10,7 @@ import { nullsToUndefined, type SessionListWireItem } from "@/lib/sessionListCac
 import type { SystemStatusView } from "@/hooks/useSystemStatus";
 import type { UsageOverview } from "@/pages/usageBoard/usageBoardData";
 import { readBoardJson } from "./taskBoardData";
+import { useBoardReadScope } from "./taskBoardRead";
 
 export type ReplyState = "needs_reply" | "done_for_review" | "background_running" | "unknown";
 
@@ -20,10 +21,31 @@ interface SessionPlacement {
   parent_session_id?: string | null;
 }
 
-interface LivenessObservation {
+interface HostObservation {
   hostId: string | undefined;
   runnerOnline: boolean | null | undefined;
   hostOnline: boolean | null | undefined;
+}
+
+export type BoardLiveness =
+  | "archived"
+  | "inbox"
+  | "parent_wait"
+  | "running"
+  | "children"
+  | "failed"
+  | "background"
+  | "timer"
+  | "settling"
+  | "stopped"
+  | "offline";
+
+export interface StoppedSessionTask {
+  source: string;
+  uid: string;
+  key: string | null;
+  title: string;
+  waitingNote: string | null;
 }
 
 type SessionFrameState = { receivedAt: number } & (
@@ -61,13 +83,34 @@ export interface BoardSession extends SessionPlacement {
   need?: string;
   title?: string | null;
   status: string;
+  foreground_status?: string;
+  permission_level?: number | null;
+  owner?: string | null;
   statusFromFrame?: true;
   archived?: boolean;
   archived_at?: number | null;
   updated_at?: number;
   host_online?: boolean | null;
   runner_online?: boolean | null;
-  liveness?: LivenessObservation;
+  hostObservation?: HostObservation;
+  liveness?: BoardLiveness | null;
+  state?: string | null;
+  idle_since?: number | null;
+  next_wake_at?: number | null;
+  possibly_stuck?: boolean;
+  background?: {
+    shells: number;
+    async_calls: number;
+    sub_agents: number;
+    queued_inputs: number;
+    unknown: boolean;
+  };
+  child_session_ids?: string[];
+  linked_task?: StoppedSessionTask | null;
+  viewer_last_seen?: number | null;
+  viewer_unread?: boolean;
+  agent_name?: string | null;
+  created_at?: number;
   project_id?: string | null;
   reply_state?: ReplyState | null;
   workspace?: string | null;
@@ -110,7 +153,16 @@ function hasPromptDetails(session: BoardSession, snapshot: PromptSnapshot | unde
   return session.pending_approval_ids?.every((id) => visible.has(id));
 }
 
-const LIVENESS_WIRE_KEYS = new Set(["runner_online", "host_online", "liveness"]);
+const LIVENESS_WIRE_KEYS = new Set([
+  "runner_online",
+  "host_online",
+  "liveness",
+  "state",
+  "idle_since",
+  "next_wake_at",
+  "possibly_stuck",
+  "background",
+]);
 
 function valuesEqual(a: unknown, b: unknown): boolean {
   if (Object.is(a, b)) return true;
@@ -161,6 +213,8 @@ function mergeSessionFrameRows(
   rows: BoardSession[];
   changedIds: string[];
   detailChangedIds: string[];
+  activityChanged: boolean;
+  archiveChanged: boolean;
   patchedById: Map<string, { updatedAt?: number; patch: Partial<BoardSession> }>;
   unlistedItems: SessionListWireItem[];
 } {
@@ -178,6 +232,8 @@ function mergeSessionFrameRows(
       rows,
       changedIds: [],
       detailChangedIds: [],
+      activityChanged: false,
+      archiveChanged: false,
       patchedById: new Map(),
       unlistedItems,
     };
@@ -186,6 +242,8 @@ function mergeSessionFrameRows(
   const detailChangedIds: string[] = [];
   const patchedById = new Map<string, { updatedAt?: number; patch: Partial<BoardSession> }>();
   let nextRows: BoardSession[] | undefined;
+  let activityChanged = false;
+  let archiveChanged = false;
   for (let index = 0; index < rows.length; index++) {
     const existing = rows[index];
     const wire = byId.get(existing.id);
@@ -200,7 +258,14 @@ function mergeSessionFrameRows(
     const { changed, detailChanged } = sessionRowChanges(existing, normalized);
     if (!changed) continue;
     nextRows ??= [...rows];
-    nextRows[index] = { ...existing, ...normalized };
+    const next = { ...existing, ...normalized };
+    nextRows[index] = next;
+    archiveChanged ||= Boolean(existing.archived) !== Boolean(next.archived);
+    activityChanged ||=
+      existing.liveness !== next.liveness ||
+      existing.possibly_stuck !== next.possibly_stuck ||
+      existing.host_online !== next.host_online ||
+      existing.project_id !== next.project_id;
     changedIds.push(existing.id);
     if (detailChanged) detailChangedIds.push(existing.id);
     patchedById.set(existing.id, {
@@ -208,7 +273,15 @@ function mergeSessionFrameRows(
       patch: normalized,
     });
   }
-  return { rows: nextRows ?? rows, changedIds, detailChangedIds, patchedById, unlistedItems };
+  return {
+    rows: nextRows ?? rows,
+    changedIds,
+    detailChangedIds,
+    activityChanged,
+    archiveChanged,
+    patchedById,
+    unlistedItems,
+  };
 }
 
 interface FrameRowPatch {
@@ -263,25 +336,14 @@ function sessionDeltaWatermark(rows: BoardSession[] | undefined): number | undef
 }
 
 async function readSessions(
-  archived: boolean,
   publish?: (rows: BoardSession[]) => void,
   updatedAfter?: number,
   updatedBefore?: number,
 ): Promise<BoardSession[]> {
   const rows: BoardSession[] = [];
   const params = new URLSearchParams({ kind: "any", limit: "200" });
-  if (archived) {
-    const archiveFloor = Math.floor(Date.now() / 1000) - 72 * 3600;
-    params.set("archived_only", "true");
-    params.set(
-      "updated_after",
-      String(updatedAfter !== undefined ? Math.max(archiveFloor, updatedAfter) : archiveFloor),
-    );
-    if (updatedBefore !== undefined) params.set("updated_before", String(updatedBefore));
-  } else {
-    if (updatedAfter !== undefined) params.set("updated_after", String(updatedAfter));
-    if (updatedBefore !== undefined) params.set("updated_before", String(updatedBefore));
-  }
+  if (updatedAfter !== undefined) params.set("updated_after", String(updatedAfter));
+  if (updatedBefore !== undefined) params.set("updated_before", String(updatedBefore));
   const seen = new Set<string>();
   for (;;) {
     // eslint-disable-next-line no-await-in-loop
@@ -303,10 +365,19 @@ async function readSessions(
 export function useBoardSessions() {
   const cadence = useBoardCadence();
   const client = useQueryClient();
+  const readScope = useBoardReadScope();
+  const activityRefresh = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(
+    () => () => {
+      clearTimeout(activityRefresh.current);
+      activityRefresh.current = undefined;
+    },
+    [readScope],
+  );
   const framePatchesRef = useRef(new Map<string, FrameRowPatch>());
   const pendingRemovedRef = useRef(new Map<string, number>());
   const reconciledRemovalsRef = useRef(new Map<string, number>());
-  const pendingDiscoveryRef = useRef(new Map<string, { updatedAt?: number; archived: boolean }>());
+  const pendingDiscoveryRef = useRef(new Map<string, { updatedAt?: number }>());
   const activeReadStartsRef = useRef(new Set<number>());
   const query = useQuery({
     queryKey: ["taskBoard", "sessions"],
@@ -314,17 +385,12 @@ export function useBoardSessions() {
       const startedAt = performance.now();
       activeReadStartsRef.current.add(startedAt);
       try {
-        const [active, archived] = await Promise.all([
-          readSessions(false, (rows) => {
-            if (!client.getQueryData(["taskBoard", "sessions"]))
-              client.setQueryData(["taskBoard", "sessions"], { rows, startedAt });
-          }),
-          readSessions(true),
-        ]);
+        const active = await readSessions((rows) => {
+          if (!client.getQueryData(["taskBoard", "sessions"]))
+            client.setQueryData(["taskBoard", "sessions"], { rows, startedAt });
+        });
         const otherOldest = oldestOtherStart(activeReadStartsRef.current, startedAt);
-        const combined = [
-          ...new Map([...active, ...archived].map((row) => [row.id, row])).values(),
-        ].filter((row) => {
+        const combined = active.filter((row) => {
           const removedAt = Math.max(
             pendingRemovedRef.current.get(row.id) ?? -1,
             reconciledRemovalsRef.current.get(row.id) ?? -1,
@@ -363,7 +429,7 @@ export function useBoardSessions() {
       .map((row) => row.id)
       .sort(),
   );
-  const [observations, setObservations] = useState<ReadonlyMap<string, LivenessObservation>>(
+  const [observations, setObservations] = useState<ReadonlyMap<string, HostObservation>>(
     () => new Map(),
   );
   const [frameStates, setFrameStates] = useState<ReadonlyMap<string, SessionFrameState>>(
@@ -376,6 +442,13 @@ export function useBoardSessions() {
     let socket: WebSocket | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let stopped = false;
+    function refreshActivity() {
+      if (activityRefresh.current !== undefined) return;
+      activityRefresh.current = setTimeout(() => {
+        activityRefresh.current = undefined;
+        void client.invalidateQueries({ queryKey: ["taskBoard", "overview"] });
+      }, 250);
+    }
     const pendingRemoved = pendingRemovedRef.current;
     const pendingDiscovery = pendingDiscoveryRef.current;
     let deltaRunning = false;
@@ -419,25 +492,11 @@ export function useBoardSessions() {
             "sessions",
           ]);
           const since = sessionDeltaWatermark(cached?.rows);
-          const archiveFloor = Math.floor(Date.now() / 1000) - 72 * 3600;
           const discoveries = [...pendingDiscovery.entries()];
           const olderWindows: { id: string; after: number; before: number }[] = [];
-          const archivedWindows: { id: string; after?: number; before?: number }[] = [];
           let needsRecentDelta = pendingRemoved.size > 0 || discoveries.length === 0;
-          let needsRecentArchived = false;
           for (const [id, info] of discoveries) {
-            if (info.archived) {
-              if (info.updatedAt != null && info.updatedAt < archiveFloor) continue;
-              if (info.updatedAt != null) {
-                archivedWindows.push({
-                  id,
-                  after: Math.max(archiveFloor, Math.floor(info.updatedAt) - 1),
-                  before: Math.floor(info.updatedAt) + 2,
-                });
-              } else {
-                needsRecentArchived = true;
-              }
-            } else if (info.updatedAt != null && since != null && info.updatedAt < since) {
+            if (info.updatedAt != null && since != null && info.updatedAt < since) {
               const after = Math.max(0, Math.floor(info.updatedAt) - 1);
               olderWindows.push({ id, after, before: Math.floor(info.updatedAt) + 2 });
             } else {
@@ -450,7 +509,7 @@ export function useBoardSessions() {
           try {
             for (const target of olderWindows) {
               // eslint-disable-next-line no-await-in-loop
-              const windowRows = await readSessions(false, undefined, target.after, target.before);
+              const windowRows = await readSessions(undefined, target.after, target.before);
               let found = false;
               for (const row of windowRows) {
                 deltaById.set(row.id, row);
@@ -458,25 +517,10 @@ export function useBoardSessions() {
               }
               if (!found) needsRecentDelta = true;
             }
-            for (const target of archivedWindows) {
-              // eslint-disable-next-line no-await-in-loop
-              const windowRows = await readSessions(true, undefined, target.after, target.before);
-              let found = false;
-              for (const row of windowRows) {
-                deltaById.set(row.id, row);
-                if (row.id === target.id) found = true;
-              }
-              if (!found) needsRecentArchived = true;
-            }
             if (needsRecentDelta) {
               // eslint-disable-next-line no-await-in-loop
-              const recentRows = await readSessions(false, undefined, since);
+              const recentRows = await readSessions(undefined, since);
               for (const row of recentRows) deltaById.set(row.id, row);
-            }
-            if (needsRecentArchived) {
-              // eslint-disable-next-line no-await-in-loop
-              const archivedRows = await readSessions(true);
-              for (const row of archivedRows) deltaById.set(row.id, row);
             }
           } catch {
             activeReadStartsRef.current.delete(startedAt);
@@ -608,7 +652,7 @@ export function useBoardSessions() {
           });
           for (const id of removed) placements.delete(id);
           for (const item of items) placements.set(item.id, item);
-          const received = items.map((item): [string, LivenessObservation] => [
+          const received = items.map((item): [string, HostObservation] => [
             item.id,
             {
               hostId: sessionHostId(item, placements),
@@ -628,10 +672,13 @@ export function useBoardSessions() {
               pendingDiscovery.delete(id);
               framePatchesRef.current.delete(id);
             }
+            if (removed.length > 0) refreshActivity();
             void syncSessionDelta();
           } else if (Array.isArray(frame.items)) {
             let detailChangedIds: string[] = [];
             let unlistedItems: SessionListWireItem[] = [];
+            let activityChanged = false;
+            let archiveChanged = false;
             let patchedById = new Map<
               string,
               { updatedAt?: number; patch: Partial<BoardSession> }
@@ -644,6 +691,8 @@ export function useBoardSessions() {
                 detailChangedIds = merged.detailChangedIds;
                 unlistedItems = merged.unlistedItems;
                 patchedById = merged.patchedById;
+                activityChanged = merged.activityChanged;
+                archiveChanged = merged.archiveChanged;
                 return merged.rows === previous.rows
                   ? previous
                   : { ...previous, rows: merged.rows };
@@ -661,16 +710,27 @@ export function useBoardSessions() {
             for (const id of detailChangedIds) {
               void client.invalidateQueries({ queryKey: ["taskBoard", "session", id] });
             }
+            if (
+              frame.type === "changed" &&
+              (activityChanged || archiveChanged || unlistedItems.length > 0)
+            )
+              refreshActivity();
+            if (
+              frame.type === "changed" &&
+              (archiveChanged || unlistedItems.some((item) => item.archived))
+            ) {
+              void client.invalidateQueries({ queryKey: ["taskBoard", "archivedSessions"] });
+            }
             void refetchMissingPrompts();
             if (unlistedItems.length > 0 && frame.type === "changed") {
               for (const item of unlistedItems) {
+                if (item.archived) continue;
                 pendingRemoved.delete(item.id);
                 pendingDiscovery.set(item.id, {
                   updatedAt: item.updated_at,
-                  archived: Boolean(item.archived),
                 });
               }
-              void syncSessionDelta();
+              if (pendingDiscovery.size > 0) void syncSessionDelta();
             }
           } else {
             // Signal-only frame without items: fall back to list invalidation.
@@ -753,7 +813,7 @@ export function useBoardSessions() {
               reply_state: frame.replyState,
             };
       return observation && observation.hostId === currentHosts.get(session.id)
-        ? { ...current, liveness: observation }
+        ? { ...current, hostObservation: observation }
         : current;
     });
   }, [currentHosts, frameStates, observations, query.data]);

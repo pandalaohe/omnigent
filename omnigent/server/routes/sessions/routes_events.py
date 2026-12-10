@@ -127,7 +127,7 @@ from omnigent.sdk_peer_delivery import (
     sdk_attempt,
     sdk_attempt_reason,
 )
-from omnigent.server import presence
+from omnigent.server import presence, session_live_state
 from omnigent.server import session_pull_requests as server_prs
 from omnigent.server._elicitation_registry import (
     _harness_elicitation_owners,
@@ -365,6 +365,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _resolve_elicitation,
     _runner_live_on_another_replica_from_conversations,
     _session_is_moving,
+    _session_is_starting,
     _side_chat_source_id,
     _stop_host_runner_intentionally,
     _wait_for_host_bound_runner_client,
@@ -425,6 +426,7 @@ from omnigent.session_event_batch import (
     MAX_SESSION_EVENT_BATCH_EVENTS,
     MAX_SESSION_EVENT_REQUEST_BYTES,
 )
+from omnigent.session_liveness import derive_liveness
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
@@ -2446,6 +2448,23 @@ def register_events_routes(
                 _EXTERNAL_ASSISTANT_MESSAGE_TYPE,
             ),
         )
+        stopped_only = (
+            body.type == "message" and request.headers.get("X-Omnigent-If-Stopped") == "1"
+        )
+        if stopped_only:
+            online = conv.host_id is None or conv.host_id in await asyncio.to_thread(
+                session_live_state.online_liveness_hosts,
+                getattr(request.app.state, "host_store", None),
+            )
+            activity = conv.task_board_liveness
+            if (
+                conv.archived
+                or conv.labels.get(SUCCEEDED_BY_LABEL_KEY)
+                or activity is None
+                or derive_liveness(activity, now=time.time(), online=online)
+                not in ("stopped", "failed")
+            ):
+                raise OmnigentError("The session is no longer stopped.", code=ErrorCode.CONFLICT)
         from omnigent.server.session_journal import require_current_workflow_run
 
         await require_current_workflow_run(conversation_store, session_id, body.workflow_run_id)
@@ -2973,6 +2992,12 @@ def register_events_routes(
                 code=ErrorCode.CONFLICT,
             )
         if in_flight is not None and starts_turn:
+            if stopped_only and (
+                _session_is_starting(session_id)
+                or _session_status_from_cache(session_id, conv.live_status)
+                not in ("idle", "failed")
+            ):
+                raise OmnigentError("The session is no longer stopped.", code=ErrorCode.CONFLICT)
             # Marked only after authorization, so an unauthorized caller
             # cannot flip a session to "running" even transiently.
             in_flight.enter_context(_mark_dispatch_in_flight(session_id))

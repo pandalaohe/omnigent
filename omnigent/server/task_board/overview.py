@@ -183,6 +183,7 @@ class _OpenItemSummary:
     last_activity_ts: float | None
     started_ts: float | None
     updated_ts: float | None
+    sequence: int
     changed_at: float
     start_ts: float | None
     due_ts: float | None
@@ -282,6 +283,7 @@ def _summarize_open_row(row: SqlTaskBoardItem) -> _OpenItemSummary:
         last_activity_ts=last_activity_ts,
         started_ts=started_ts,
         updated_ts=updated_ts,
+        sequence=row.sequence,
         changed_at=float(row.changed_at),
         start_ts=start_ts,
         due_ts=due_ts,
@@ -1319,7 +1321,14 @@ def _build_overview_with_state(
                     state=state,
                     live_sessions=live_ids,
                     now=as_of,
-                    extra={"at": utc_text(act_at), "inNow": was_in_now},
+                    extra={
+                        "at": utc_text(act_at),
+                        "inNow": was_in_now,
+                        "updated": utc_text(item.updated_ts)
+                        if item.updated_ts is not None
+                        else None,
+                        "sequence": item.sequence,
+                    },
                 )
                 for act_at, item, state, live_ids, was_in_now in waiting_stalled[
                     :_WAITING_ITEM_CAP

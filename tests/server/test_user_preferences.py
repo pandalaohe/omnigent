@@ -2215,7 +2215,9 @@ async def test_preferences_api_validates_and_merges_the_task_board_namespace(
         assert ordered.status_code == 200, ordered.text
         doc_filter = {"id": "design", "name": "Designs", "suffix": "_design.md html"}
         saved = await client.patch(
-            patch_url, headers=headers, json={"value": {"docFilters": [doc_filter]}}
+            patch_url,
+            headers=headers,
+            json={"value": {"docFilters": [doc_filter], "askPrefixes": ["Need input:"]}},
         )
         assert saved.status_code == 200, saved.text
         # Unknown fields and nested keys are rejected, including on partial PATCH.
@@ -2239,6 +2241,8 @@ async def test_preferences_api_validates_and_merges_the_task_board_namespace(
             {"routeScope": 123},
             {"pins": {"other": ["task-1"]}},
             {"quotaOrder": [1]},
+            {"askPrefixes": [""]},
+            {"askPrefixes": ["x" * 81]},
             {"quotaOrder": [f"account-{index}" for index in range(65)]},
             {"docFilters": [{"id": "d", "name": "D", "kind": "video"}]},
             {"docFilters": [{"id": "d", "name": "D", "extra": True}]},
@@ -2254,6 +2258,7 @@ async def test_preferences_api_validates_and_merges_the_task_board_namespace(
             "quotaOrder": ["account-2", "account-1"],
             "pinnedQuota": [],
             "docFilters": [doc_filter],
+            "askPrefixes": ["Need input:"],
         }
         other = await client.get("/v1/me", headers={"x-test-user": "other@example.test"})
         assert other.json()["preferences"] is None

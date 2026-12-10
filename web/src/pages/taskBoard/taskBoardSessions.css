@@ -940,3 +940,42 @@
     display: none;
   }
 }
+.tb-s2-context {
+  opacity: 0.65;
+}
+
+.tb-s2-icon[data-state="children"],
+.tb-s2-icon[data-state="settling"],
+.tb-s2-icon[data-state="background"] {
+  color: var(--tb-line-0, #2563eb);
+}
+
+.tb-s2-icon[data-state="timer"] {
+  color: var(--tb-line-4, #7c3aed);
+}
+
+.tb-s2-icon[data-state="parent_wait"],
+.tb-s2-icon[data-state="stopped"] {
+  color: var(--muted-foreground);
+}
+
+.tb-sd-signals > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 8px;
+  padding-block: 3px;
+}
+
+.tb-sd-signals > div[data-active="true"] {
+  font-weight: 600;
+  color: var(--tb-line-0, #2563eb);
+}
+
+.tb-sd-signals dd {
+  margin: 0;
+}
+
+.tb-sd-archived {
+  background: var(--secondary);
+  border-radius: 6px;
+}

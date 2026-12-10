@@ -576,6 +576,7 @@ function SeriesDonePager({
 }
 
 export interface TaskBoardRoutesProps {
+  taskHiddenByMark?: (task: BoardTask) => boolean;
   boardControls?: BoardViewControls;
   sessions?: BoardSession[];
   sources?: TaskSource[];
@@ -591,6 +592,7 @@ export interface TaskBoardRoutesProps {
 
 export function TaskBoardRoutes({
   boardControls,
+  taskHiddenByMark,
   sessions = EMPTY_SESSIONS,
   hiddenSources = EMPTY_HIDDEN,
   scheduled = EMPTY_SCHEDULES,
@@ -764,9 +766,9 @@ export function TaskBoardRoutes({
   const rawScopeOpenTasks = useMemo(
     () =>
       (scopeOpenQuery.data?.tasks ?? EMPTY_TASKS).filter(
-        (task) => !hiddenSet.has(task["omnigent.ai:source"]),
+        (task) => !hiddenSet.has(task["omnigent.ai:source"]) && !taskHiddenByMark?.(task),
       ),
-    [scopeOpenQuery.data?.tasks, hiddenSet],
+    [scopeOpenQuery.data?.tasks, hiddenSet, taskHiddenByMark],
   );
   const rawSeriesDoneInitial = useMemo(
     () =>
@@ -1278,6 +1280,7 @@ export function TaskBoardRoutes({
     const allFamilyTasks = [...(fam?.parent ? [fam.parent] : []), ...(fam?.children ?? [])].filter(
       (task) =>
         !hiddenSet.has(task["omnigent.ai:source"]) &&
+        !taskHiddenByMark?.(task) &&
         matchesTreeFilters(
           task,
           { query: searchText, host: filters.host, agent: filters.agent },

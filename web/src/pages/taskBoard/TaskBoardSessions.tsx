@@ -1,7 +1,10 @@
-import { useMemo, type CSSProperties } from "react";
-import { useInfiniteQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArchiveIcon,
+  ClockIcon,
+  SettingsIcon,
+  SquareIcon,
   ArrowUpRightIcon,
   GitBranchIcon,
   HandIcon,
@@ -17,7 +20,25 @@ import {
   XIcon,
 } from "lucide-react";
 import { boardExitProps } from "@/lib/boardFrame";
-import { Link } from "@/lib/routing";
+import { Link, useNavigate } from "@/lib/routing";
+import { toast } from "sonner";
+import { continueArchivedSession } from "@/lib/sessionsApi";
+import { isEditorLevel, isOwnerLevel } from "@/lib/permissionsApi";
+import { getCurrentUserId } from "@/lib/identity";
+import { downloadSessionFile } from "@/lib/filesApi";
+import { triggerBrowserDownload } from "@/hooks/useFileContent";
+import { readBoardJson, useBoardReadScope } from "./taskBoardRead";
+import {
+  isMovingState,
+  isStoppedState,
+  sessionActivityState,
+  useArchivedBoardSessions,
+} from "./taskBoardLiveness";
+import {
+  StoppedSessionActions,
+  StoppedSessionTags,
+  type useBoardSessionActions,
+} from "./TaskBoardStopped";
 import { useProjects } from "@/hooks/useConversations";
 import type { SystemStatusHost, SystemStatusView } from "@/hooks/useSystemStatus";
 import { BoardIdentityMark, boardIdentityColor } from "./BoardIdentityMark";
@@ -58,9 +79,28 @@ const FAMILIES_PER_PAGE = 20;
 const CHILDREN_PER_PAGE = 8;
 const MAX_HYDRATED_ROWS = 24;
 const EMPTY_HOSTS: SystemStatusHost[] = [];
+const EMPTY_SESSIONS: BoardSession[] = [];
+
+function childActivityCount(rows: BoardSession[], id: string, now: number) {
+  return rows.filter(
+    (row) => row.parent_session_id === id && isMovingState(sessionActivityState(row, now)),
+  ).length;
+}
 
 type VisualSessionState =
-  "waiting" | "running" | "idle" | "archived" | "disconnected" | "stale" | "failed";
+  | "waiting"
+  | "running"
+  | "idle"
+  | "archived"
+  | "disconnected"
+  | "stale"
+  | "failed"
+  | "stopped"
+  | "settling"
+  | "timer"
+  | "background"
+  | "children"
+  | "parent_wait";
 
 const clock = (value: string) =>
   formatDate(Date.parse(value), { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
@@ -78,6 +118,10 @@ function visualSessionState(
 ): VisualSessionState {
   const { session, native } = row;
   if (session.status === "archived" || native?.archived) return "archived";
+  const activity = sessionActivityState(native, Date.parse(asOf));
+  if (activity === "offline") return "disconnected";
+  if (activity === "inbox") return "waiting";
+  if (activity) return activity;
   if (offline) return "disconnected";
   if (needsMe) return "waiting";
   const obs = sessionObservation(session, asOf);
@@ -87,40 +131,44 @@ function visualSessionState(
   return "idle";
 }
 
+const sessionIcons = {
+  waiting: MessageSquareIcon,
+  running: PlayIcon,
+  settling: PlayIcon,
+  children: PlayIcon,
+  background: SettingsIcon,
+  timer: ClockIcon,
+  parent_wait: MessageSquareIcon,
+  stopped: SquareIcon,
+  failed: SquareIcon,
+  archived: ArchiveIcon,
+  disconnected: WifiOffIcon,
+  stale: PauseIcon,
+  idle: PauseIcon,
+} satisfies Record<VisualSessionState, typeof PlayIcon>;
+
 function SessionStatusIcon({ state }: { state: VisualSessionState }) {
-  const titleKey =
-    state === "waiting"
-      ? "sessions.state.waiting"
-      : state === "running"
-        ? "sessions.state.running"
-        : state === "archived"
-          ? "sessions.state.archived"
-          : state === "disconnected"
-            ? "legend.session.disconnected"
-            : state === "stale"
-              ? "sessions.state.stale"
-              : state === "failed"
-                ? "sessions.state.failed"
-                : "sessions.state.idle";
-  const Icon =
-    state === "waiting"
-      ? HandIcon
-      : state === "running"
-        ? PlayIcon
-        : state === "disconnected"
-          ? WifiOffIcon
-          : state === "archived"
-            ? ArchiveIcon
-            : PauseIcon;
+  const Icon = sessionIcons[state];
+  const fill = ["running", "settling", "stopped", "failed"].includes(state);
   return (
-    <span className="tb-s2-icon" data-state={state} title={t(titleKey)} aria-hidden="true">
-      <Icon size={14} />
+    <span
+      className="tb-s2-icon"
+      data-state={state}
+      title={t(`sessions.state.${state}`)}
+      aria-hidden="true"
+    >
+      <Icon size={14} fill={fill ? "currentColor" : "none"} />
     </span>
   );
 }
 
+function backgroundCount(row?: BoardSession) {
+  const work = row?.background;
+  return work ? work.shells + work.async_calls + work.sub_agents + work.queued_inputs : 0;
+}
+
 function activityText(row: SessionRow, state: VisualSessionState, asOf: string): string {
-  const { session } = row;
+  const { session, native } = row;
   const obs = sessionObservation(session, asOf);
   if (state === "archived") {
     return session.archivedAt
@@ -129,6 +177,25 @@ function activityText(row: SessionRow, state: VisualSessionState, asOf: string):
   }
   if (state === "disconnected") return t("sessions.activity.disconnected");
   if (state === "running") return t("sessions.activity.running");
+  if (state === "settling" || state === "waiting" || state === "parent_wait")
+    return t(`sessions.state.${state}`);
+  if (state === "children") return t("sessions.state.children");
+  if (state === "background")
+    return t("sessions.activity.background", { count: backgroundCount(native) });
+  if (state === "timer")
+    return native?.next_wake_at == null
+      ? t("sessions.state.timer")
+      : t("sessions.activity.wake", {
+          time: clock(new Date(native.next_wake_at * 1000).toISOString()),
+        });
+  if (state === "stopped" || state === "failed") {
+    const stoppedAt = native?.idle_since ?? native?.ended_at ?? native?.updated_at;
+    return stoppedAt == null
+      ? t(`sessions.state.${state}`)
+      : t(state === "failed" ? "stopped.failedFor" : "stopped.stoppedFor", {
+          duration: durationText(Math.max(0, Date.parse(asOf) / 1000 - stoppedAt)),
+        });
+  }
   if (state === "stale") return t("sessions.staleFor", { duration: durationText(obs.idleSeconds) });
   if (obs.idleSeconds != null && obs.idleSeconds < 60) return t("sessions.activity.idleJustNow");
   if (obs.idleSeconds != null) {
@@ -143,6 +210,55 @@ function taskStateGlyph(task: BoardTask): BoardTaskState {
   if (task.keywords?.shelved) return "shelved";
   if (task.progress === "in-process") return "running";
   return "queued";
+}
+
+function ArchivedSessionDocuments({ sessionId }: { sessionId: string }) {
+  const scope = useBoardReadScope();
+  const files = useQuery({
+    queryKey: ["taskBoard", "sessionDocuments", scope, sessionId],
+    retry: false,
+    queryFn: ({ signal }) =>
+      readBoardJson<{ data: { id: string; name: string }[] }>(
+        `/v1/sessions/${encodeURIComponent(sessionId)}/resources/files?limit=20`,
+        signal,
+      ),
+  });
+  return (
+    <div className="tb-sd-block">
+      <header>{t("view.documents")}</header>
+      <div className="tb-sd-block-body">
+        {files.isPending ? (
+          <p>{t("board.loading")}</p>
+        ) : files.isError ? (
+          <button className="tb-ov-btn" type="button" onClick={() => void files.refetch()}>
+            {t("board.retry")}
+          </button>
+        ) : !files.data.data?.length ? (
+          <p>{t("sessions.noDocuments")}</p>
+        ) : (
+          <ul className="tb-sd-task-list">
+            {files.data.data.map(({ id, name }) => (
+              <li key={id}>
+                <button
+                  type="button"
+                  className="tb-sd-task-row"
+                  onClick={async () => {
+                    try {
+                      triggerBrowserDownload(await downloadSessionFile(sessionId, id, name), name);
+                    } catch {
+                      toast.error(t("sessions.documentFailed"));
+                    }
+                  }}
+                >
+                  {name}
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </div>
+  );
 }
 
 function formatWorkRange(work?: { firstAt?: string; lastAt?: string }): string {
@@ -188,6 +304,7 @@ function SessionRowView({
   replyTier,
   replyTierEnabled = true,
   offline = false,
+  contextOnly = false,
 }: {
   row: SessionRow;
   kind: "root" | "child";
@@ -203,15 +320,16 @@ function SessionRowView({
   replyTier?: ReturnType<typeof sessionReplyTier>;
   replyTierEnabled?: boolean;
   offline?: boolean;
+  contextOnly?: boolean;
 }) {
   const { session, task } = row;
   const waiting = sessionWaitingState(row, replyTier, offline, replyTierEnabled);
   const state = visualSessionState(row, asOf, waiting.needsMe, offline);
   const plan = sessionPlanSummary(session);
   const preview = sessionPreviewText(row);
-  const rawKey = task ? activityTaskKey(task) : undefined;
+  const rawKey = row.native?.linked_task?.key ?? (task ? activityTaskKey(task) : undefined);
   const clippedKey = rawKey ? clipDisplayColumns(rawKey, 20) : undefined;
-  const displayTitle = task ? taskTitle(task) : session.label;
+  const displayTitle = row.native?.linked_task?.title ?? (task ? taskTitle(task) : session.label);
   const actLabel = activityText(row, state, asOf);
   const tierLabel = replyTier ? t(`legend.task.${replyTier}`) : undefined;
   const mobileMeta = [agentLabel, host, projectName].filter(Boolean).join(" · ");
@@ -220,7 +338,7 @@ function SessionRowView({
 
   return (
     <div
-      className={`tb-session-line tb-s2-row ${kind} state-${state} ${open ? "is-open" : ""}`}
+      className={`tb-session-line tb-s2-row ${kind} state-${state} ${open ? "is-open" : ""} ${contextOnly ? "tb-s2-context" : ""}`}
       style={{ "--tb-session-depth": depth } as CSSProperties}
       role="button"
       tabIndex={0}
@@ -256,19 +374,20 @@ function SessionRowView({
           <span className="tb-s2-title" title={displayTitle}>
             {displayTitle}
           </span>
-          {waiting.needsMe && (
+          {state === "waiting" && waiting.needsMe && (
             <span className="tb-s2-flag is-wait">
               <HandIcon size={12} aria-hidden="true" />
               {t(waiting.kind === "reply" ? "sessions.badge.reply" : "sessions.badge.card")}
             </span>
           )}
-          {!waiting.needsMe && waiting.offeredToParent && (
+          {!row.native?.liveness && !waiting.needsMe && waiting.offeredToParent && (
             <span className="tb-s2-flag is-mother" title={t("sessions.badge.offeredHint")}>
               <MessageSquareIcon size={12} aria-hidden="true" />
               {t("sessions.badge.offeredToParent")}
             </span>
           )}
         </div>
+        {row.native?.liveness && <StoppedSessionTags row={row.native} />}
         {preview && (
           <div className="tb-s2-l2" title={preview}>
             {preview}
@@ -330,33 +449,40 @@ export const sessionIdForPanel = (item: string | null) =>
 
 export function TaskBoardSessionDetail({
   sessionId,
+  seed,
   sessions,
   tasks,
+  activityNow = Date.now(),
+  sessionActions,
   sourceCaches,
   sidePanel,
 }: {
   sessionId: string;
+  seed?: BoardSession;
+  activityNow?: number;
+  sessionActions?: ReturnType<typeof useBoardSessionActions>;
   sessions: BoardSession[];
   tasks: BoardTask[];
   sourceCaches?: Record<string, SourceCache>;
   sidePanel: ReturnType<typeof useBoardSidePanel>;
 }) {
   const client = useQueryClient();
+  const navigate = useNavigate();
+  const [continuing, setContinuing] = useState(false);
   const hosts = client.getQueryData<SystemStatusView>(["taskBoard", "system"])?.hosts ?? [];
   const [{ hostAliases, replyTier: replyTierEnabled }] = useBoardPreferences();
-  const details = useBoardSessionDetails(
-    sessions.some((session) => session.id === sessionId) ? [sessionId] : [],
-  );
-  const live = details[0]?.data;
-  const hydrated = useMemo(
-    () =>
-      live
-        ? sessions.map((session) =>
-            session.id === live.id ? mergeBoardSessionDetail(session, live) : session,
-          )
-        : sessions,
-    [live, sessions],
-  );
+  const details = useBoardSessionDetails([sessionId]);
+  const live = details[0]?.data?.id === sessionId ? details[0].data : undefined;
+  const hydrated = useMemo(() => {
+    const list = sessions.find((session) => session.id === sessionId);
+    if (list && !live) return sessions;
+    if (list)
+      return sessions.map((session) =>
+        session.id === sessionId ? mergeBoardSessionDetail(session, live) : session,
+      );
+    if (seed) return [...sessions, mergeBoardSessionDetail(seed, live)];
+    return live ? [...sessions, live] : sessions;
+  }, [live, seed, sessionId, sessions]);
   const allRows = useMemo(
     () => boardSessionRows(tasks, hydrated, sourceCaches),
     [hydrated, sourceCaches, tasks],
@@ -378,9 +504,9 @@ export function TaskBoardSessionDetail({
     staleTime: 30_000,
   });
 
-  if (!row) return <p>{t("sidePanel.missing")}</p>;
+  if (!row) return <p>{t(details[0]?.isPending ? "board.loading" : "sidePanel.missing")}</p>;
 
-  const asOf = row.asOf ?? new Date().toISOString();
+  const asOf = row.asOf ?? new Date(activityNow).toISOString();
   const nativeById = new Map(hydrated.map((session) => [session.id, session]));
   const offline = isSessionOffline(row.native, nativeById);
   const waiting = sessionWaitingState(
@@ -390,6 +516,9 @@ export function TaskBoardSessionDetail({
     replyTierEnabled,
   );
   const state = visualSessionState(row, asOf, waiting.needsMe, offline);
+  const archived = state === "archived";
+  const native = row.native;
+  const movingChildren = childActivityCount(hydrated, sessionId, activityNow);
   const hostId = row.native ? sessionHostId(row.native, nativeById) : undefined;
   const fullHost =
     hosts.find((host) => host.host_id === hostId)?.name ?? row.session.host ?? hostId;
@@ -474,18 +603,65 @@ export function TaskBoardSessionDetail({
         )}
       </div>
 
+      {archived && (
+        <p className="tb-sd-block-body tb-sd-archived">{t("sessions.archivedBanner")}</p>
+      )}
       <div className="tb-sd-actions">
         {row.native && (
           <Link
             {...boardExitProps()}
-            to={boardSessionLink(sessionId)}
+            to={
+              archived && sessionActions
+                ? `/archive/${encodeURIComponent(sessionId)}`
+                : boardSessionLink(sessionId)
+            }
             className="tb-sd-btn-primary"
           >
             <ArrowUpRightIcon size={14} aria-hidden="true" />
-            {t("sessions.detail.openSession")}
+            {t(archived && sessionActions ? "sessions.openRecord" : "sessions.detail.openSession")}
           </Link>
         )}
-        {explicitTask && (
+        {archived && native && sessionActions && (
+          <>
+            {isOwnerLevel(native.permission_level ?? null) && (
+              <button
+                type="button"
+                className="tb-ov-btn"
+                disabled={sessionActions.archivePendingId === sessionId}
+                onClick={() => void sessionActions.setArchived(sessionId, false)}
+              >
+                {t("sessions.restore")}
+              </button>
+            )}
+            {isEditorLevel(native.permission_level ?? null) && (
+              <button
+                type="button"
+                className="tb-ov-btn"
+                disabled={continuing}
+                onClick={async () => {
+                  setContinuing(true);
+                  try {
+                    const next = await continueArchivedSession(sessionId);
+                    navigate(boardSessionLink(next.id));
+                  } catch {
+                    toast.error(t("sessions.continueArchivedFailed"));
+                  } finally {
+                    setContinuing(false);
+                  }
+                }}
+              >
+                {t("actions.continueNew")}
+              </button>
+            )}
+          </>
+        )}
+        {!archived &&
+          native &&
+          sessionActions &&
+          isStoppedState(sessionActivityState(native, activityNow)) && (
+            <StoppedSessionActions row={native} actions={sessionActions} />
+          )}
+        {!archived && explicitTask && (
           <TaskBoardActions
             actions={taskActions(explicitTask["omnigent.ai:actions"]).slice(0, 1)}
             fallbackPrompt={taskTitle(explicitTask)}
@@ -494,7 +670,98 @@ export function TaskBoardSessionDetail({
         )}
       </div>
 
-      {waiting.needsMe && (
+      {archived && native && (
+        <div className="tb-sd-block">
+          <header>{t("sessions.activityDates")}</header>
+          <dl className="tb-sd-block-body tb-sd-signals">
+            {(
+              [
+                ["created", native.created_at],
+                ["updated", native.updated_at],
+                ["archived", native.archived_at],
+              ] as const
+            ).map(([label, value]) =>
+              value == null ? null : (
+                <div key={label}>
+                  <dt>{t(`sessions.date.${label}`)}</dt>
+                  <dd>{formatDate(value * 1000, { dateStyle: "medium", timeStyle: "short" })}</dd>
+                </div>
+              ),
+            )}
+          </dl>
+        </div>
+      )}
+      {!archived && native?.liveness && (
+        <div className="tb-sd-block">
+          <header>{t("sessions.signals.title")}</header>
+          <dl className="tb-sd-block-body tb-sd-signals">
+            {(
+              [
+                [
+                  "turn",
+                  state === "running",
+                  t(
+                    `sessions.state.${native.foreground_status === "running" ? "running" : native.foreground_status === "failed" ? "failed" : "idle"}`,
+                  ),
+                ],
+                [
+                  "question",
+                  state === "waiting" || state === "parent_wait",
+                  state === "waiting" || state === "parent_wait"
+                    ? t(`sessions.state.${state}`)
+                    : null,
+                ],
+                [
+                  "children",
+                  state === "children",
+                  movingChildren > 0
+                    ? t("sessions.signals.childCount", { count: movingChildren })
+                    : null,
+                ],
+                [
+                  "background",
+                  state === "background",
+                  backgroundCount(native) > 0
+                    ? t("sessions.activity.background", { count: backgroundCount(native) })
+                    : native.background?.unknown
+                      ? t("sessions.signals.backgroundUnknown")
+                      : null,
+                ],
+                [
+                  "wake",
+                  state === "timer",
+                  native.next_wake_at != null
+                    ? formatDate(native.next_wake_at * 1000, {
+                        dateStyle: "short",
+                        timeStyle: "short",
+                      })
+                    : null,
+                ],
+                [
+                  "host",
+                  state !== "disconnected",
+                  t(
+                    state === "disconnected"
+                      ? "sessions.signals.offline"
+                      : "sessions.signals.online",
+                  ),
+                ],
+              ] as const
+            ).map(([label, active, value]) => (
+              <div key={label} data-active={active}>
+                <dt>{t(`sessions.signals.${label}`)}</dt>
+                <dd>{value ?? t("sessions.noValue")}</dd>
+              </div>
+            ))}
+            <div>
+              <dt>{t("sessions.signals.verdict")}</dt>
+              <dd>{t(`sessions.state.${state}`)}</dd>
+            </div>
+          </dl>
+        </div>
+      )}
+
+      {!archived && waiting.needsMe && (
         <div className="tb-sd-block is-wait">
           <header>
             <HandIcon size={14} aria-hidden="true" />
@@ -733,7 +1000,11 @@ export function TaskBoardSessionDetail({
         </div>
       )}
 
-      <TaskScheduleList sessionId={sessionId} />
+      {archived && sessionActions ? (
+        <ArchivedSessionDocuments sessionId={sessionId} />
+      ) : (
+        !archived && <TaskScheduleList sessionId={sessionId} />
+      )}
     </section>
   );
 }
@@ -741,18 +1012,35 @@ export function TaskBoardSessionDetail({
 export function TaskBoardSessions({
   sessions,
   tasks,
+  modern = false,
+  selectedScope,
+  onSelectScope,
+  activityNow = Date.now(),
+  stoppedRows = EMPTY_SESSIONS,
   replyTier = false,
   sourceCaches,
   sidePanel,
 }: {
   sessions: BoardSession[];
   tasks: BoardTask[];
+  modern?: boolean;
+  selectedScope?: SessionScope;
+  onSelectScope?: (scope: SessionScope) => void;
+  activityNow?: number;
+  stoppedRows?: BoardSession[];
   replyTier?: boolean;
   sourceCaches?: Record<string, SourceCache>;
   sidePanel: ReturnType<typeof useBoardSidePanel>;
   onView?: (view: "history" | "today") => void;
 }) {
-  const [scope, setScope] = useBoardTabState<SessionScope>("sessions.scope", "run");
+  const [legacyScope, setLegacyScope] = useBoardTabState<"run" | "alive" | "me" | "all">(
+    "sessions.legacyScope",
+    "run",
+  );
+  const scope = modern ? (selectedScope ?? "move") : legacyScope;
+  const scopes: readonly (SessionScope | "run" | "alive" | "me")[] = modern
+    ? ["move", "stop", "all", "archived"]
+    : ["run", "alive", "me", "all"];
   const [query, setQuery] = useBoardTabState("sessions.query", "");
   const [hostFilter, setHostFilter] = useBoardTabState("sessions.host", "");
   const [sort, setSort] = useBoardTabState<SessionSort>("sessions.sort", "recent");
@@ -762,6 +1050,18 @@ export function TaskBoardSessions({
     {},
   );
 
+  const lastScope = useRef(scope);
+  useEffect(() => {
+    if (lastScope.current === scope) return;
+    lastScope.current = scope;
+    setPage(0);
+  }, [scope, setPage]);
+  const archive = useArchivedBoardSessions(
+    scope === "archived" || (!modern && scope === "all"),
+    query,
+    hostFilter,
+  );
+  const archivedRows = archive.data?.pages.flatMap((entry) => entry.data) ?? EMPTY_SESSIONS;
   const client = useQueryClient();
   const hosts =
     client.getQueryData<SystemStatusView>(["taskBoard", "system"])?.hosts ?? EMPTY_HOSTS;
@@ -769,8 +1069,7 @@ export function TaskBoardSessions({
     enabled: sessions.some((session) => !!session.project_id),
   });
   const [{ hostAliases }] = useBoardPreferences();
-  const now = Date.now(),
-    asOf = new Date(now).toISOString();
+  const asOf = new Date(activityNow).toISOString();
 
   const replyTiers = useMemo(
     () =>
@@ -785,7 +1084,25 @@ export function TaskBoardSessions({
     return mergeBoardSessionDetail(session, detail);
   });
 
-  const rows = boardSessionRows(tasks, hydrated, sourceCaches);
+  const stoppedById = new Map(stoppedRows.map((row) => [row.id, row]));
+  const activeIds = new Set(hydrated.map(({ id }) => id));
+  const live: BoardSession[] = hydrated.map((row) => ({
+    ...stoppedById.get(row.id),
+    ...row,
+    linked_task: stoppedById.get(row.id)?.linked_task,
+  }));
+  for (const row of stoppedRows) {
+    if (!activeIds.has(row.id)) live.push(row);
+  }
+  const rows = boardSessionRows(
+    scope === "archived" ? [] : tasks,
+    scope === "archived"
+      ? archivedRows
+      : !modern && scope === "all"
+        ? [...live, ...archivedRows]
+        : live,
+    sourceCaches,
+  );
 
   const projectNames = useMemo(
     () =>
@@ -820,7 +1137,10 @@ export function TaskBoardSessions({
     scope,
     query,
     hostFilter,
-    sort,
+    sort: sort === "longest" && scope !== "stop" ? "recent" : sort,
+    now: activityNow,
+    viewer: getCurrentUserId(),
+    legacy: !modern,
     projectNames,
     hostLabels,
     hostIds,
@@ -865,7 +1185,7 @@ export function TaskBoardSessions({
 
   const activeHostLabel = distinctHosts.find(([id]) => id === hostFilter)?.[1] ?? hostFilter;
 
-  const renderRow = (row: SessionRow, kind: "root" | "child", depth = 0) => {
+  const renderRow = (row: SessionRow, kind: "root" | "child", depth = 0, contextOnly = false) => {
     const id = row.session.id;
     const item = sessionPanelId(id);
     const open = sidePanel.item === item;
@@ -877,6 +1197,7 @@ export function TaskBoardSessions({
         kind={kind}
         depth={depth}
         open={open}
+        contextOnly={contextOnly}
         onOpen={(element) => {
           if (open) sidePanel.close();
           else sidePanel.open(item, element);
@@ -898,18 +1219,21 @@ export function TaskBoardSessions({
     <section className="tb-sessions" aria-label={t("view.sessions")}>
       <div className="tb-s2-toolbar">
         <div className="tb-s2-scopes" role="group" aria-label={t("sessions.scopeLabel")}>
-          {(["run", "alive", "me", "all"] as const).map((key) => (
+          {scopes.map((key) => (
             <button
               key={key}
               type="button"
               aria-pressed={scope === key}
               onClick={() => {
-                setScope(key);
-                setPage(0);
+                if (key === "run" || key === "alive" || key === "me" || (!modern && key === "all"))
+                  setLegacyScope(key);
+                else onSelectScope?.(key);
               }}
             >
               <span>{t(`sessions.scope.${key}`)}</span>
-              <span className="tb-s2-cnt">{formatNumber(counts[key])}</span>
+              {key !== "archived" && scope !== "archived" && (
+                <span className="tb-s2-cnt">{formatNumber(counts[key])}</span>
+              )}
             </button>
           ))}
         </div>
@@ -965,23 +1289,32 @@ export function TaskBoardSessions({
           </label>
         )}
 
-        <label className="tb-s2-select-wrap">
-          <SortDescIcon size={14} aria-hidden="true" />
-          <select
-            aria-label={t("sessions.sortLabel")}
-            value={sort}
-            onChange={(event) => {
-              setSort(event.currentTarget.value as SessionSort);
-              setPage(0);
-            }}
-          >
-            {(["recent", "me", "proj"] as const).map((key) => (
-              <option key={key} value={key}>
-                {t(`sessions.sort.${key}`)}
-              </option>
-            ))}
-          </select>
-        </label>
+        {scope === "archived" ? (
+          <span className="tb-s2-muted">{t("sessions.archivedSort")}</span>
+        ) : (
+          <label className="tb-s2-select-wrap">
+            <SortDescIcon size={14} aria-hidden="true" />
+            <select
+              aria-label={t("sessions.sortLabel")}
+              value={sort === "longest" && scope !== "stop" ? "recent" : sort}
+              onChange={(event) => {
+                setSort(event.currentTarget.value as SessionSort);
+                setPage(0);
+              }}
+            >
+              {(modern
+                ? scope === "stop"
+                  ? ["recent", "proj", "longest"]
+                  : ["recent", "proj"]
+                : ["recent", "me", "proj"]
+              ).map((key) => (
+                <option key={key} value={key}>
+                  {t(`sessions.sort.${key}`)}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
       </div>
 
       <div className="tb-s2-list">
@@ -996,7 +1329,13 @@ export function TaskBoardSessions({
 
         {familiesOnPage.length === 0 ? (
           <div className="tb-s2-empty">
-            {rows.length === 0 ? (
+            {scope === "archived" && archive.isPending ? (
+              t("board.loading")
+            ) : scope === "archived" && archive.isError ? (
+              <button type="button" onClick={() => void archive.refetch()}>
+                {t("board.retry")}
+              </button>
+            ) : rows.length === 0 ? (
               t("sessions.empty")
             ) : scope === "run" && counts.alive > 0 && !query && !hostFilter ? (
               <>
@@ -1004,7 +1343,7 @@ export function TaskBoardSessions({
                 <button
                   type="button"
                   onClick={() => {
-                    setScope("alive");
+                    setLegacyScope("alive");
                     setPage(0);
                   }}
                 >
@@ -1025,7 +1364,7 @@ export function TaskBoardSessions({
                 key={family.root.session.id}
                 data-session-group={family.root.session.id}
               >
-                {renderRow(family.root, "root", 0)}
+                {renderRow(family.root, "root", 0, family.contextOnly)}
                 {family.children.length > 0 && (
                   <div className="tb-s2-kids tb-session-children">
                     {family.children
@@ -1055,10 +1394,27 @@ export function TaskBoardSessions({
         />
       </div>
 
+      {scope === "archived" && archive.hasNextPage && (
+        <button
+          type="button"
+          className="tb-ov-btn"
+          disabled={archive.isFetchingNextPage}
+          onClick={() => {
+            void archive.fetchNextPage().then((result) => {
+              if (!result.isFetchNextPageError && result.data)
+                setPage(result.data.pages.length - 1);
+            });
+          }}
+        >
+          {t(archive.isFetchNextPageError ? "board.retry" : "sessions.loadArchived")}
+        </button>
+      )}
       {details.some((detail) => detail.isError) && (
         <p role="status">{t("sessions.detailsFailed")}</p>
       )}
-      <p className="tb-s2-foot-hint">{t("sessions.scopeHint")}</p>
+      <p className="tb-s2-foot-hint">
+        {t(modern ? "sessions.livenessScopeHint" : "sessions.scopeHint")}
+      </p>
     </section>
   );
 }

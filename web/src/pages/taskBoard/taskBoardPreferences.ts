@@ -69,6 +69,7 @@ export interface BoardPreferences {
   hiddenSources: string[];
   /** Usage account ids in the user's order; unplaced accounts follow by highest use. */
   quotaOrder: string[];
+  askPrefixes: string[];
   hostAliases: Record<string, string>;
   pins: RoutePins;
   laneOrder: string[];
@@ -100,6 +101,7 @@ export const boardDefaults: BoardPreferences = {
   lodPhase: 14,
   boardHours: 24,
   watch: 80,
+  askPrefixes: [],
   hostAliases: {},
   pins: { groups: [], tasks: [] },
   laneOrder: [],
@@ -222,6 +224,7 @@ function readPreferences(): { preferences: BoardPreferences; storage: StorageSta
         watch: choice(value.watch, [60, 70, 75, 80, 85, 90], 80),
         focus: strings(value.focus),
         hiddenSources: strings(value.hiddenSources),
+        askPrefixes: strings(value.askPrefixes).slice(0, 10),
         // Accounts pinned by earlier versions lead the order until the next order save clears them.
         quotaOrder: [
           ...new Set([...strings(value.pinnedQuota), ...strings(value.quotaOrder)]),

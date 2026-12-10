@@ -5,9 +5,11 @@ import { sessionHostId, sessionTree, type BoardSession } from "./taskBoardNative
 import type { SourceCache } from "./taskBoardSnapshotData";
 import { boardColors } from "./taskBoardVisual";
 import { MAX_DISPLAY_COLUMNS, clipDisplayWidth } from "./taskBoardWidth";
+import { isMovingState, isStoppedState, sessionActivityState } from "./taskBoardLiveness";
 
-export type SessionScope = "run" | "alive" | "me" | "all";
-export type SessionSort = "recent" | "me" | "proj";
+export type SessionScope = "move" | "stop" | "all" | "archived";
+type LegacySessionScope = "run" | "alive" | "me";
+export type SessionSort = "recent" | "me" | "proj" | "longest";
 
 export interface SessionWaitingState {
   needsMe: boolean;
@@ -26,6 +28,7 @@ export interface SessionPlanSummary {
 
 export interface SessionFamily {
   root: SessionRow;
+  contextOnly?: boolean;
   children: { row: SessionRow; depth: number }[];
 }
 
@@ -86,7 +89,13 @@ export function mergeBoardSessionDetail(list: BoardSession, detail?: BoardSessio
     parent_session_id: list.parent_session_id,
     runner_online: list.runner_online,
     host_online: list.host_online,
+    hostObservation: list.hostObservation,
     liveness: list.liveness,
+    state: list.state,
+    idle_since: list.idle_since,
+    next_wake_at: list.next_wake_at,
+    background: list.background,
+    possibly_stuck: list.possibly_stuck,
     pending_approval_ids: list.pending_approval_ids,
     pending_elicitation_key: list.pending_elicitation_key,
     pending_elicitations: pendingElicitations,
@@ -99,7 +108,7 @@ export function boardSessionLiveness(
   rows: ReadonlyMap<string, BoardSession>,
 ) {
   const host = sessionHostId(session, rows);
-  const observation = session.liveness;
+  const observation = session.hostObservation;
   if (!observation || observation.hostId !== host) return "unknown";
   if (observation.runnerOnline === false || observation.hostOnline === false) return "offline";
   return observation.runnerOnline === true && (observation.hostOnline === true || !host)
@@ -376,7 +385,7 @@ export function sessionActivityTimestamp(row: SessionRow): number {
 }
 
 export interface SessionFilterOptions {
-  scope: SessionScope;
+  scope: SessionScope | LegacySessionScope;
   query: string;
   hostFilter: string;
   sort: SessionSort;
@@ -385,13 +394,16 @@ export interface SessionFilterOptions {
   hostIds?: ReadonlyMap<string, string | undefined>;
   replyTiers?: ReadonlyMap<string, string | undefined>;
   replyTierEnabled?: boolean;
+  now?: number;
+  viewer?: string | null;
+  legacy?: boolean;
 }
 
 export function sessionFamilyView(
   rows: SessionRow[],
   asOf: string,
   options: SessionFilterOptions,
-): { families: SessionFamily[]; counts: Record<SessionScope, number> } {
+): { families: SessionFamily[]; counts: Record<SessionScope | LegacySessionScope, number> } {
   const byId = new Map(rows.map((row) => [row.session.id, row]));
   const nativeById = new Map(
     rows.flatMap((row) => (row.native ? ([[row.native.id, row.native]] as const) : [])),
@@ -407,6 +419,21 @@ export function sessionFamilyView(
       .filter((row) => row.session.status !== "archived" && !offlineIds.has(row.session.id))
       .map((row) => row.session.id),
   );
+  const activity = new Map(
+    rows.map((row) => [row.session.id, sessionActivityState(row.native, options.now)]),
+  );
+  const belongsToViewer = (row: SessionRow) =>
+    row.native?.owner == null || row.native.owner === options.viewer;
+  const moving = (row: SessionRow) => {
+    if (!belongsToViewer(row)) return false;
+    const state = activity.get(row.session.id);
+    return state
+      ? isMovingState(state)
+      : onlineIds.has(row.session.id) && row.session.status === "running";
+  };
+  const stopped = (row: SessionRow) =>
+    belongsToViewer(row) && isStoppedState(activity.get(row.session.id));
+  const archived = (row: SessionRow) => !unarchivedIds.has(row.session.id);
   const replyTierEnabled = options.replyTierEnabled ?? true;
   const waitingById = new Map(
     rows.map((row) => [
@@ -463,13 +490,16 @@ export function sessionFamilyView(
 
   for (const row of rows) isRunningSession(row.session.id);
 
-  const counts: Record<SessionScope, number> = {
+  const counts: Record<SessionScope | LegacySessionScope, number> = {
+    move: rows.filter(moving).length,
+    stop: rows.filter(stopped).length,
+    archived: rows.filter(archived).length,
     run: rows.filter((row) => isRunningSession(row.session.id)).length,
     alive: onlineIds.size,
     me: rows.filter(
       (row) => onlineIds.has(row.session.id) && Boolean(waitingById.get(row.session.id)?.needsMe),
     ).length,
-    all: rows.length,
+    all: options.legacy ? rows.length : unarchivedIds.size,
   };
 
   const queryText = options.query.trim().toLowerCase();
@@ -480,9 +510,15 @@ export function sessionFamilyView(
       : "";
     const hostText = options.hostLabels.get(row.session.id) ?? row.session.host ?? "";
     const key =
-      row.task?.["omnigent.ai:sourceDisplay"]?.identity?.key ?? row.task?.["omnigent.ai:key"] ?? "";
+      row.native?.linked_task?.key ??
+      row.task?.["omnigent.ai:sourceDisplay"]?.identity?.key ??
+      row.task?.["omnigent.ai:key"] ??
+      "";
     const taskTitle =
-      row.task?.["omnigent.ai:sourceDisplay"]?.identity?.label ?? row.task?.title ?? "";
+      row.native?.linked_task?.title ??
+      row.task?.["omnigent.ai:sourceDisplay"]?.identity?.label ??
+      row.task?.title ??
+      "";
     const haystack = [
       row.session.title,
       row.session.label,
@@ -509,7 +545,10 @@ export function sessionFamilyView(
   };
 
   const matchesScope = (row: SessionRow) => {
-    if (options.scope === "all") return true;
+    if (options.scope === "move") return moving(row);
+    if (options.scope === "stop") return stopped(row);
+    if (options.scope === "archived") return archived(row);
+    if (options.scope === "all") return options.legacy || !archived(row);
     if (options.scope === "run") return isRunningSession(row.session.id);
     if (options.scope === "alive") return onlineIds.has(row.session.id);
     return onlineIds.has(row.session.id) && Boolean(waitingById.get(row.session.id)?.needsMe);
@@ -519,8 +558,11 @@ export function sessionFamilyView(
     matchesScope(row) && matchesQuery(row) && matchesHost(row);
 
   // Build cycle-safe tree over unarchived rows (or all in "all") so offline parents remain family context for live children.
+  if (options.scope === "archived") {
+    return { counts, families: rows.filter(archived).map((root) => ({ root, children: [] })) };
+  }
   const treeInput = rows.filter(
-    (row) => options.scope === "all" || unarchivedIds.has(row.session.id),
+    (row) => (options.legacy && options.scope === "all") || !archived(row),
   );
   const rank = (row: SessionRow) => {
     const waiting = waitingById.get(row.session.id);
@@ -562,7 +604,11 @@ export function sessionFamilyView(
   for (const family of rawFamilies) {
     const visibleChildren = family.children.filter((child) => visibleRow(child.row));
     if (!visibleRow(family.root) && visibleChildren.length === 0) continue;
-    families.push({ root: family.root, children: visibleChildren });
+    families.push({
+      root: family.root,
+      children: visibleChildren,
+      ...(options.scope === "stop" && !stopped(family.root) ? { contextOnly: true } : {}),
+    });
   }
 
   const familyTimestamp = (family: SessionFamily) =>
@@ -579,8 +625,15 @@ export function sessionFamilyView(
       : "";
 
   const originalIndex = new Map(rows.map((row, index) => [row.session.id, index]));
+  const stoppedAt = (row: SessionRow) =>
+    stopped(row) ? (row.native?.idle_since ?? row.native?.updated_at ?? Infinity) : Infinity;
+  const firstStop = (family: SessionFamily) =>
+    Math.min(stoppedAt(family.root), ...family.children.map(({ row }) => stoppedAt(row)));
   families.sort((a, b) => {
-    if (options.sort === "me") {
+    if (options.sort === "longest" && options.scope === "stop") {
+      const diff = firstStop(a) - firstStop(b);
+      if (diff) return diff;
+    } else if (options.sort === "me") {
       const diff = Number(familyNeedsMe(b)) - Number(familyNeedsMe(a));
       if (diff !== 0) return diff;
     } else if (options.sort === "proj") {

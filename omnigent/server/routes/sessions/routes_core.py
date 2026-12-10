@@ -260,6 +260,7 @@ from omnigent.server.routes._sessions.helpers import (
     _get_runner_client,
     _grant_default_public,
     _is_codex_native_subagent,
+    _last_task_error_from_labels,
     _latest_assistant_tail,
     _latest_message_preview,
     _live_settings_change,
@@ -6311,8 +6312,21 @@ def register_core_routes(
             if board_store is not None
             else {}
         )
+        messages = await _latest_message_items_for([item["id"] for item in page["data"]])
         for item in page["data"]:
             item["linked_task"] = task_notes.get(item["id"])
+            error = (
+                _last_task_error_from_labels(item.get("labels", {}))
+                if item.get("liveness") == "failed"
+                else None
+            )
+            preview = (
+                error["message"]
+                if error is not None
+                else _latest_assistant_tail(messages.get(item["id"], []))
+            )
+            if preview:
+                item["last_message_preview"] = preview
         next_cursor = None
         if len(rows) > limit:
             last_id, last_stamp = rows[limit - 1]

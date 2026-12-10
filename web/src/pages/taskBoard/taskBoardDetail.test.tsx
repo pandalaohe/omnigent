@@ -640,7 +640,7 @@ it("keeps the indexed mirrored request after loading detail and rejects file lin
       id: "session-0",
       status: "running",
       host_id: "station",
-      liveness: { hostId: "station", runnerOnline: true, hostOnline: true },
+      hostObservation: { hostId: "station", runnerOnline: true, hostOnline: true },
       pending_approval_ids: ["question"],
       pending_elicitations: [
         {
@@ -708,7 +708,7 @@ it("does not open files via an explicitly disconnected session after fetching de
         id: "session-0",
         status: "running",
         host_id: "station",
-        liveness: { hostId: "station", runnerOnline: false, hostOnline: false },
+        hostObservation: { hostId: "station", runnerOnline: false, hostOnline: false },
       },
     ],
     [current],

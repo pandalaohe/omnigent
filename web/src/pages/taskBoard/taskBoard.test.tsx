@@ -661,14 +661,14 @@ it("defaults to native parent/child sessions and watches without device activity
   );
   fireEvent.click(within(side).getByRole("button", { name: "Close details panel" }));
   fireEvent.click(within(region).getByRole("button", { name: /All/ }));
-  const archivedRow = within(region).getByRole("button", {
+  const archivedRow = await within(region).findByRole("button", {
     name: "Session details: Document the recovery path",
   });
   fireEvent.click(archivedRow);
   const reopened = screen.getByRole("complementary", { name: "Selected item details" });
-  expect(within(reopened).getByRole("link", { name: "Open session" }).getAttribute("href")).toBe(
-    "/c/archived",
-  );
+  expect(
+    (await within(reopened).findByRole("link", { name: "Open session" })).getAttribute("href"),
+  ).toBe("/c/archived");
   await waitFor(() => expect(sockets[0]?.send).toHaveBeenCalled());
   expect(
     sockets.flatMap((socket) => socket.send.mock.calls.map(([body]) => JSON.parse(body))),
@@ -681,10 +681,17 @@ it("defaults to native parent/child sessions and watches without device activity
   ).toBe(true);
   expect(
     reads.some(
-      (url) => url.searchParams.has("archived_only") && url.searchParams.has("updated_after"),
+      (url) => url.searchParams.has("archived_only") && url.searchParams.get("limit") === "20",
     ),
   ).toBe(true);
-  expect(mocks.fetch.mock.calls.every((call) => call.length === 1)).toBe(true);
+  expect(
+    mocks.fetch.mock.calls.every(
+      ([path, options]) =>
+        !options ||
+        ((String(path).includes("/overview") || String(path).includes("archived_only=true")) &&
+          options.signal instanceof AbortSignal),
+    ),
+  ).toBe(true);
 });
 it("checks a quiet running session before reporting an exception and exempts a live tool", async () => {
   enableBoard();
@@ -808,7 +815,7 @@ it("maps source tasks to routes and keeps unsafe source URLs as text", async () 
   expect(document.querySelector('a[href^="javascript:"]')).toBeNull();
   for (const [path, options] of mocks.fetch.mock.calls) {
     expect(options).toEqual(
-      String(path).startsWith("/v1/me/tasks/tree")
+      /^\/v1\/me\/tasks\/(tree|overview)/.test(String(path))
         ? { signal: expect.any(AbortSignal) }
         : undefined,
     );
@@ -1638,6 +1645,115 @@ it("defaults to Overview with one task request and opens Timeline as a board tab
   expect(await screen.findByRole("region", { name: "Overview" })).toBeVisible();
 });
 
+it("opens the same stopped list from the Overview and the header on another tab", async () => {
+  enableBoard("overview");
+  const stopped: BoardSession = {
+    id: "stopped-child",
+    title: "Stopped child",
+    status: "idle",
+    liveness: "stopped",
+  };
+  mocks.sessions = [stopped];
+  mocks.tasks.mockImplementation(async () =>
+    Response.json({
+      ...emptyOverviewPayload(),
+      sessions: {
+        stopped: 1,
+        failed: 0,
+        moving: { running: 0, background: 0, timer: 0, stuck: 0 },
+        by_project: [],
+      },
+    }),
+  );
+  const original = mocks.fetch.getMockImplementation()!;
+  mocks.fetch.mockImplementation((path: string, ...args: unknown[]) =>
+    path.startsWith("/v1/me/sessions?liveness=stopped")
+      ? Promise.resolve(Response.json({ items: [stopped], next_cursor: null }))
+      : original(path, ...args),
+  );
+  const scroll = vi.fn();
+  const originalScroll = Element.prototype.scrollIntoView;
+  Element.prototype.scrollIntoView = scroll;
+  renderBoard();
+  const overview = await screen.findByRole("region", { name: "Overview" });
+  const status = within(overview).getByRole("group", { name: "Status" });
+  expect(within(status).getAllByRole("button")).toHaveLength(3);
+  fireEvent.click(within(status).getByRole("button", { name: /^Stopped 1/ }));
+  expect(scroll).toHaveBeenCalled();
+  Element.prototype.scrollIntoView = originalScroll;
+  expect(await within(overview).findByRole("button", { name: /^Stopped child/ })).toBeVisible();
+
+  fireEvent.click(screen.getByRole("radio", { name: "History" }));
+  fireEvent.click(screen.getByRole("button", { name: "Stopped 1" }));
+  const panel = screen.getByRole("complementary", { name: "Selected item details" });
+  expect(await within(panel).findByRole("button", { name: /^Stopped child/ })).toBeVisible();
+  fireEvent.click(within(panel).getByRole("button", { name: /^Stopped child/ }));
+  expect(await within(panel).findByText("What determines this status")).toBeVisible();
+  fireEvent.click(within(panel).getByRole("button", { name: "Back in details" }));
+  expect(await within(panel).findByRole("button", { name: /^Stopped child/ })).toBeVisible();
+});
+
+it("opens only the archived keyset on demand and shows its read-only card", async () => {
+  enableBoard("sessions");
+  const moving: BoardSession = {
+    id: "moving",
+    title: "Moving turn",
+    status: "running",
+    liveness: "running",
+  };
+  const archived: BoardSession = {
+    id: "archived",
+    title: "Archived record",
+    archived: true,
+    status: "idle",
+    archived_at: Math.floor(Date.now() / 1000),
+    liveness: "archived",
+  };
+  mocks.sessions = [moving, archived];
+  mocks.tasks.mockImplementation(async () =>
+    Response.json({
+      ...emptyOverviewPayload(),
+      sessions: {
+        stopped: 0,
+        failed: 0,
+        moving: { running: 1, background: 0, timer: 0, stuck: 0 },
+        by_project: [],
+      },
+    }),
+  );
+  renderBoard();
+  const scope = await screen.findByRole("group", { name: "Session scope" });
+  expect(await within(scope).findByRole("button", { name: /^Moving/ })).toHaveAttribute(
+    "aria-pressed",
+    "true",
+  );
+  expect(mocks.fetch.mock.calls.some(([path]) => String(path).includes("archived_only"))).toBe(
+    false,
+  );
+  fireEvent.click(within(scope).getByRole("button", { name: /^All/ }));
+  expect(screen.queryByRole("button", { name: "Session details: Archived record" })).toBeNull();
+  fireEvent.click(within(scope).getByRole("button", { name: "Archived" }));
+  expect(screen.queryByRole("combobox", { name: "Sort sessions" })).toBeNull();
+  fireEvent.click(await screen.findByRole("button", { name: "Session details: Archived record" }));
+  const panel = screen.getByRole("complementary", { name: "Selected item details" });
+  expect(await within(panel).findByText("Archived session · read-only history")).toBeVisible();
+  expect(within(panel).getByRole("link", { name: "Open record" })).toHaveAttribute(
+    "href",
+    "/archive/archived",
+  );
+  expect(
+    mocks.fetch.mock.calls.some(([path]) => {
+      const params = new URL(String(path), "https://example.test").searchParams;
+      return (
+        params.get("archived_only") === "true" &&
+        params.get("visibility") === "archived" &&
+        params.get("limit") === "20" &&
+        params.get("sort_by") === "archived_at"
+      );
+    }),
+  ).toBe(true);
+});
+
 it("restores the Sessions filter after another tab is opened", async () => {
   enableBoard("sessions");
   mocks.sessions = [{ id: "first", title: "First runner", status: "running" }];
@@ -2444,7 +2560,7 @@ it("does not overwrite a same-second WS patch or restore a removed session when 
   expect(row?.pending_elicitation_key).toBe("elicit-9");
 });
 
-it("retains an in-flight discovery across a watch-set restart and discovers recently archived shared sessions", async () => {
+it("retains in-flight active discovery across a watch-set restart and leaves archive discovery to its scope", async () => {
   localStorage.setItem(SESSION_NAVIGATION_STORAGE_KEY, JSON.stringify({ showTaskBoard: true }));
   localStorage.setItem(
     BOARD_PREFERENCES_KEY,
@@ -2531,7 +2647,7 @@ it("retains an in-flight discovery across a watch-set restart and discovers rece
     await screen.findByRole("button", { name: "Session details: Shared active" }),
   ).toBeTruthy();
 
-  // Announcing a recently archived shared session must fetch archived_only and cache it.
+  // Archive discovery must not start an archive list read on an active scope.
   mocks.sessions = [first, sharedActive, sharedArchived];
   act(() =>
     sockets.at(-1)?.onmessage?.({
@@ -2540,7 +2656,10 @@ it("retains an in-flight discovery across a watch-set restart and discovers rece
   );
   await waitFor(() => {
     const cached = clients[0].getQueryData<{ rows: BoardSession[] }>(["taskBoard", "sessions"]);
-    expect(cached?.rows.some((session) => session.id === "shared-archived")).toBe(true);
+    expect(cached?.rows.some((session) => session.id === "shared-archived")).toBe(false);
+    expect(mocks.fetch.mock.calls.some(([path]) => String(path).includes("archived_only"))).toBe(
+      false,
+    );
   });
 });
 

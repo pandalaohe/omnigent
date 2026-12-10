@@ -2,6 +2,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
+import type * as IdentityModule from "@/lib/identity";
 import { sessionIdForPanel, TaskBoardSessionDetail, TaskBoardSessions } from "./TaskBoardSessions";
 import { SidePanel, useBoardSidePanel } from "./SidePanel";
 import { TaskBoardDetail } from "./TaskBoardDetail";
@@ -22,7 +23,10 @@ import type { SourceCache } from "./taskBoardSnapshotData";
 const now = Date.parse("2026-11-12T04:00:00Z"),
   asOf = new Date(now).toISOString();
 const fetcher = vi.hoisted(() => vi.fn());
-vi.mock("@/lib/identity", () => ({ authenticatedFetch: fetcher }));
+vi.mock("@/lib/identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof IdentityModule>()),
+  authenticatedFetch: fetcher,
+}));
 const clients: QueryClient[] = [];
 afterEach(() => {
   cleanup();
@@ -695,7 +699,7 @@ it("excludes disconnected sessions from Running and Waiting on me while keeping 
       status: "idle",
       reply_state: "needs_reply",
       host_id: "h-mac",
-      liveness: { hostId: "h-mac", runnerOnline: false, hostOnline: true },
+      hostObservation: { hostId: "h-mac", runnerOnline: false, hostOnline: true },
       updated_at: now / 1000 - 20,
     },
     {
@@ -712,7 +716,7 @@ it("excludes disconnected sessions from Running and Waiting on me while keeping 
       status: "running",
       parent_session_id: "offline-parent",
       host_id: "h-mac",
-      liveness: { hostId: "h-mac", runnerOnline: true, hostOnline: true },
+      hostObservation: { hostId: "h-mac", runnerOnline: true, hostOnline: true },
       runner_online: false,
       updated_at: now / 1000 - 5,
     },
@@ -879,7 +883,7 @@ it("excludes known-offline sessions from Online count and direct matches while k
       status: "idle",
       parent_session_id: "offline-parent",
       host_id: "h-mac",
-      liveness: { hostId: "h-mac", runnerOnline: true, hostOnline: true },
+      hostObservation: { hostId: "h-mac", runnerOnline: true, hostOnline: true },
       updated_at: now / 1000 - 5,
     },
   ];
