@@ -783,12 +783,15 @@ async def test_isolated_shell_forwards_validated_limits_to_its_owned_worker(
     expected = {"stdout": "result", "exit_code": 0}
     run = MagicMock(return_value=expected)
     monkeypatch.setattr(caller_environment._helper, "shell_request", run)
+    overrides = {"PI_SESSION_ID": "conv_pi"}
     result = await caller_environment.isolated_shell(
-        "example-command", timeout, max_output, launcher="/selected/bwrap"
+        "example-command", timeout, max_output, launcher="/selected/bwrap", env_overrides=overrides
     )
     assert result == expected
     constructor.assert_called_once_with(launcher="/selected/bwrap")
-    run.assert_called_once_with("example-command", expected_timeout, expected_limit, request)
+    run.assert_called_once_with(
+        "example-command", expected_timeout, expected_limit, request, overrides
+    )
 
 
 @pytest.mark.asyncio
