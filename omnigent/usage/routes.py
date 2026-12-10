@@ -18,6 +18,7 @@ from pydantic import StrictBool, StringConstraints, TypeAdapter, ValidationError
 EndpointId = Annotated[str, StringConstraints(pattern=r"^ep-[0-9a-f]{12}$")]
 LAUNCHED_ENDPOINT_LABEL = "omnigent.launched_endpoint"
 ProviderName = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9_.-]{1,128}$")]
+LoopbackHint = Annotated[str, StringConstraints(pattern=r"^本机:[0-9]{1,5}$")]
 _PROVIDER_NAME = re.compile(r"[a-zA-Z0-9_.-]{1,128}")
 _LOOPBACK = frozenset({"localhost", "127.0.0.1", "0.0.0.0", "::1", "::"})
 
@@ -28,6 +29,7 @@ class HarnessRoutes:
     providers: dict[ProviderName, EndpointId] = field(default_factory=dict)
     launcher: StrictBool = False
     official: StrictBool = False
+    hints: dict[EndpointId, LoopbackHint] = field(default_factory=dict)
 
 
 _ROUTES_ADAPTER = TypeAdapter(dict[str, HarnessRoutes])
@@ -99,16 +101,32 @@ def _endpoints(urls: Mapping[str, object]) -> dict[str, str]:
     }
 
 
+def _with_endpoints(
+    urls: Mapping[str, object], default: str = "default", *, official: bool = False
+) -> HarnessRoutes:
+    providers = _endpoints(urls)
+    hints = {}
+    for name, endpoint in providers.items():
+        url = urls[name]
+        if isinstance(url, str) and (
+            (parts := _endpoint_parts(url)) is not None and parts[1] == "localhost"
+        ):
+            hints[endpoint] = endpoint_hint(url)
+    return HarnessRoutes(default, providers, official=official, hints=hints)
+
+
 def read_harness_routes(product: str, config_home: Path) -> HarnessRoutes:
     """Read only routing values from the named harness's config directory."""
     if product == "codex":
+        from omnigent.onboarding.codex_auth_readiness import effective_codex_model_provider
+
         try:
             config = tomllib.loads((config_home / "config.toml").read_text(encoding="utf-8"))
         except FileNotFoundError:
             config = {}
         except (OSError, ValueError):
             return HarnessRoutes()
-        default = config.get("model_provider", "openai")
+        default = effective_codex_model_provider(config) or "openai"
         if not isinstance(default, str) or not _PROVIDER_NAME.fullmatch(default):
             return HarnessRoutes()
         urls = {
@@ -116,22 +134,20 @@ def read_harness_routes(product: str, config_home: Path) -> HarnessRoutes:
             for name, value in _table(config.get("model_providers")).items()
         }
         urls["openai"] = config.get("openai_base_url")
-        return HarnessRoutes(
-            default, _endpoints(urls), official=default == "openai" and not urls["openai"]
+        return _with_endpoints(
+            urls, default, official=default == "openai" and urls["openai"] is None
         )
     if product == "claude":
         ambient = os.environ.get("ANTHROPIC_BASE_URL")
         settings = _json_config(config_home / "settings.json")
         url = ambient or _table(settings.get("env")).get("ANTHROPIC_BASE_URL")
-        return HarnessRoutes(providers=_endpoints({"default": url}), official=not url)
+        return _with_endpoints({"default": url}, official=not url)
     if product == "antigravity":
         return HarnessRoutes(launcher=True)
     if product == "pi":
         providers = _table(_json_config(config_home / "models.json").get("providers"))
-        return HarnessRoutes(
-            providers=_endpoints(
-                {name: _table(value).get("baseUrl") for name, value in providers.items()}
-            )
+        return _with_endpoints(
+            {name: _table(value).get("baseUrl") for name, value in providers.items()}
         )
     if product == "opencode":
         from omnigent.harnesses.opencode_native.provider import (
@@ -156,7 +172,7 @@ def read_harness_routes(product: str, config_home: Path) -> HarnessRoutes:
                 options = _table(_table(value).get("options"))
                 if "baseURL" in options:
                     urls[name] = options["baseURL"]
-        return HarnessRoutes(default, _endpoints(urls))
+        return _with_endpoints(urls, default)
     return HarnessRoutes()
 
 

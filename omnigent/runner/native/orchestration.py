@@ -7685,11 +7685,14 @@ async def _auto_create_codex_terminal(
                 read_harness_routes,
             )
 
-            url = native_codex_launch_base_url(_codex_launch)
-            endpoint = endpoint_id(url) if url is not None else None
-            if url is None and codex_session_meta_model_provider(_codex_launch) == "openai":
-                routes = read_harness_routes("codex", codex_home)
-                endpoint = routes.providers.get("openai", "default")
+            provider = codex_session_meta_model_provider(_codex_launch, codex_home=codex_home)
+            routes = read_harness_routes("codex", codex_home)
+            endpoint = routes.providers.get(provider)
+            if native_codex_launch_pins_model_provider(_codex_launch):
+                url = native_codex_launch_base_url(_codex_launch)
+                endpoint = (endpoint_id(url) if url is not None else None) or endpoint
+            if endpoint is None and provider == "openai" and routes.official:
+                endpoint = "default"
             try:
                 response = await server_client.patch(
                     f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",

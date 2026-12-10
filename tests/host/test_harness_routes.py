@@ -42,6 +42,8 @@ def test_route_discovery_keeps_no_credential_bearing_values(
     assert claude.providers == {
         "default": "ep-" + hashlib.sha256(b"http://localhost:8080/v1").hexdigest()[:12],
     }
+    assert claude.hints == {claude.providers["default"]: "本机:8080"}
+    assert codex.hints == {}
     assert "sentinel" not in repr((codex, claude))
 
 

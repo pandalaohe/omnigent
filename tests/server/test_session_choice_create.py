@@ -3321,7 +3321,8 @@ async def test_codex_success_keeps_route_healthy_after_delayed_old_failure(
     env.client.headers[RUNNER_TUNNEL_TOKEN_HEADER] = binding
     recorded = await env.client.patch(f"/v1/sessions/{sid}", json=labels)
     assert recorded.status_code == 200, recorded.text
-    assert env.store.get_conversation(sid).labels[LAUNCHED_ENDPOINT_LABEL] == endpoint
+    saved = env.store.get_conversation(sid)
+    assert json.loads(saved.labels[LAUNCHED_ENDPOINT_LABEL]) == [saved.runner_id, endpoint]
     state = state_for(env.app)
 
     async def start(turn, generation):

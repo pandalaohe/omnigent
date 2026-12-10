@@ -7553,7 +7553,8 @@ def register_core_routes(
                 value not in {"", "default"} and re.fullmatch(r"ep-[0-9a-f]{12}", value) is None
             ):
                 raise OmnigentError("Invalid launched endpoint", code=ErrorCode.INVALID_INPUT)
-            labels_to_set[LAUNCHED_ENDPOINT_LABEL] = labels_to_set.pop(endpoint_keys[0])
+            labels_to_set.pop(endpoint_keys[0])
+            labels_to_set[LAUNCHED_ENDPOINT_LABEL] = json.dumps([bound, value]) if value else ""
         from omnigent.server.session_collab import (
             AGENT_SESSION_HEADER,
             require_session_action_allowed,
