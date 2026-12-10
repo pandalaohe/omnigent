@@ -197,6 +197,44 @@ def test_shell_impl_environment_overrides_are_per_command(tmp_path: Path, monkey
     assert os.environ["PI_SESSION_ID"] == "unrelated"
 
 
+def test_isolated_shell_request_applies_environment_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.inner._bounded_output import CapturedOutput
+    from omnigent.inner._bwrap_request_control import BwrapRequestResult
+    from omnigent.inner._bwrap_shell_request import BwrapShellRequest
+    from omnigent.inner.os_env import _PreparedHelper
+
+    policy = SandboxPolicy(
+        backend_type="linux_bwrap",
+        active=True,
+        read_roots=None,
+        write_roots=[tmp_path],
+        write_files=[],
+        allow_network=False,
+    )
+    helper = _HelperProcessClient(cwd=tmp_path, shell_path="/bin/sh", sandbox=policy)
+    prepared = _PreparedHelper(policy, tmp_path, {"PATH": os.defpath})
+    helper._prepared = prepared
+    helper._shell_metadata = ("utf-8", {})
+    monkeypatch.setattr(helper, "_ensure_started_locked", lambda: None)
+    command_envs: list[dict[str, str]] = []
+
+    def run(*, command_env: dict[str, str], **_options: object) -> BwrapRequestResult:
+        command_envs.append(dict(command_env))
+        return BwrapRequestResult(CapturedOutput(""), CapturedOutput(""), 0, False, "utf-8")
+
+    try:
+        for overrides in ({"PI_SESSION_ID": "conv_pi"}, None):
+            request = BwrapShellRequest()
+            monkeypatch.setattr(request, "run", run)
+            assert helper.shell_request("example", 7, 100, request, overrides)["exit_code"] == 0
+    finally:
+        helper.close()
+    assert [env.get("PI_SESSION_ID") for env in command_envs] == ["conv_pi", None]
+    assert "PI_SESSION_ID" not in prepared.env
+
+
 @pytest.mark.parametrize("exit_code", [0, 7])
 def test_shell_impl_refuses_undecodable_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exit_code: int

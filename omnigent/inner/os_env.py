@@ -408,9 +408,10 @@ class OSEnvironment(ABC):
         max_output: int | None = None,
         *,
         launcher: str | None = None,
+        env_overrides: Mapping[str, str | None] | None = None,
     ) -> OpResult:
         """Retire a shell's complete lifetime before its environment can be reused."""
-        del command, timeout, max_output, launcher
+        del command, timeout, max_output, launcher, env_overrides
         return {"error": "This environment does not support reusable shell requests"}
 
     def run_git(
@@ -614,6 +615,7 @@ class _HelperProcessClient:
         timeout: int,
         max_output: int,
         request: BwrapShellRequest,
+        env_overrides: Mapping[str, str | None] | None = None,
     ) -> OpResult:
         # The helper lock retains its brokers and credential policy until retirement.
         with self._lock:
@@ -622,13 +624,20 @@ class _HelperProcessClient:
                     return {"error": "OS environment helper is closed"}
                 self._active_shell_request = request
             try:
-                return self._shell_request_locked(command, timeout, max_output, request)
+                return self._shell_request_locked(
+                    command, timeout, max_output, request, env_overrides
+                )
             finally:
                 with self._shell_request_lock:
                     self._active_shell_request = None
 
     def _shell_request_locked(
-        self, command: str, timeout: int, max_output: int, request: BwrapShellRequest
+        self,
+        command: str,
+        timeout: int,
+        max_output: int,
+        request: BwrapShellRequest,
+        env_overrides: Mapping[str, str | None] | None = None,
     ) -> OpResult:
         if request.cancelled.is_set():
             from ._bwrap_request_control import RequestCancelled
@@ -663,6 +672,7 @@ class _HelperProcessClient:
         for name in _shell_locale_env(env):
             env.pop(name)
         env.update(locale_env)
+        _apply_env_overrides(env, env_overrides)
         _authorize_proxy_env(env, self._egress_auth_token)
         try:
             completed = request.run(
@@ -1554,6 +1564,7 @@ class CallerProcessOSEnvironment(OSEnvironment):
         max_output: int | None = None,
         *,
         launcher: str | None = None,
+        env_overrides: Mapping[str, str | None] | None = None,
     ) -> OpResult:
         from ._bwrap_shell_request import BwrapShellRequest
 
@@ -1579,6 +1590,7 @@ class CallerProcessOSEnvironment(OSEnvironment):
                 resolved_timeout if isinstance(resolved_timeout, int) else 120,
                 min(max_output if max_output is not None else _MAX_TOOL_OUTPUT_CHARS, 5_000_000),
                 request,
+                env_overrides,
             ),
         )
 
@@ -2571,6 +2583,17 @@ def _truncate_output(
     )
 
 
+def _apply_env_overrides(
+    env: dict[str, str], env_overrides: Mapping[str, str | None] | None
+) -> None:
+    """Set each override in *env*; a ``None`` value removes the inherited name."""
+    for name, value in (env_overrides or {}).items():
+        if value is None:
+            env.pop(name, None)
+        else:
+            env[name] = value
+
+
 def _shell_impl(
     *,
     command: str,
@@ -2597,12 +2620,7 @@ def _shell_impl(
     """
     argv = _shell_argv(shell_path, command)
     env = _child_shell_env()
-    if env_overrides:
-        for key, value in env_overrides.items():
-            if value is None:
-                env.pop(key, None)
-            else:
-                env[key] = value
+    _apply_env_overrides(env, env_overrides)
     try:
         completed = _proc.run_isolated(
             argv,
