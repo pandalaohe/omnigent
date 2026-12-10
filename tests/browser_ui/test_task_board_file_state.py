@@ -140,6 +140,41 @@ def test_task_file_checked_on_click_shows_removed_file_git_version(
         },
     }
     browser_contract.json("/v1/me/tasks", {"entries": [task], "updated": now.isoformat()})
+    browser_contract.json("/v1/me/tasks/follows", {"follows": [], "notices": []})
+    browser_contract.json(
+        "/v1/me/tasks/tree",
+        {
+            "asOf": now.isoformat(),
+            "openProject": "src:tracker",
+            "openGroup": None,
+            "projects": [
+                {
+                    "key": "src:tracker",
+                    "name": "Tracker",
+                    "open": 1,
+                    "activeOpen": 1,
+                    "shelved": 0,
+                    "now": 1,
+                    "wait": 0,
+                    "run": 0,
+                    "nowComputed": True,
+                    "series": [
+                        {
+                            "id": "",
+                            "name": None,
+                            "open": 1,
+                            "activeOpen": 1,
+                            "shelved": 0,
+                            "now": 1,
+                            "wait": 0,
+                            "run": 0,
+                        }
+                    ],
+                }
+            ],
+            "seriesDone": None,
+        },
+    )
     browser_contract.json("/v1/me/tasks/item", task)
     browser_contract.json("/v1/me/tasks/history", {"entries": []})
     browser_contract.json("/v1/me/tasks/closed-counts", {"days": []})

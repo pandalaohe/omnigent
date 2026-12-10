@@ -870,9 +870,13 @@ def test_overview_archived_native_span_and_changed_at_now(store: TaskBoardStore)
 
 @pytest.mark.asyncio
 async def test_overview_http_auth_owner_workspace_and_project_cost(
-    db_uri: str, store: TaskBoardStore, project_store: SqlAlchemyProjectStore
+    db_uri: str,
+    store: TaskBoardStore,
+    project_store: SqlAlchemyProjectStore,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Enforce auth, owner/workspace isolation, and HTTP project-scoped cost."""
+    monkeypatch.setattr(task_board_routes, "time", SimpleNamespace(time=lambda: NOW.timestamp()))
     owner_a = "alice@example.test"
     owner_b = "bob@example.test"
     proj_a = project_store.create(
