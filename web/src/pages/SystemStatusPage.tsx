@@ -137,17 +137,19 @@ function Metric({
   value,
   detail,
   alert,
+  valueClassName,
 }: {
   label: string;
   value: string;
   detail?: string;
   /** The alert line that governs this metric, when it has one. */
   alert?: ReactNode;
+  valueClassName?: string;
 }) {
   return (
     <div className="min-w-0">
       <dt className="text-xs text-muted-foreground">{label}</dt>
-      <dd className="text-ui font-semibold tabular-nums">{value}</dd>
+      <dd className={cn("text-ui font-semibold tabular-nums", valueClassName)}>{value}</dd>
       {detail !== undefined && (
         <dd className="text-xs break-words text-muted-foreground">{detail}</dd>
       )}
@@ -521,6 +523,30 @@ function HealthCheckNoticeBox({ notice }: { notice: HealthCheckNotice }) {
   );
 }
 
+const PRESSURE_LABELS: Record<"none" | "warn" | "critical" | "unknown", string> = {
+  none: "None",
+  warn: "Warn",
+  critical: "Critical",
+  unknown: "Unknown",
+};
+
+const PRESSURE_CLASSES: Record<"none" | "warn" | "critical" | "unknown", string> = {
+  none: "text-foreground",
+  warn: "text-amber-700 dark:text-amber-400",
+  critical: "text-red-700 dark:text-red-400",
+  unknown: "text-muted-foreground",
+};
+
+function filterActiveStatusEntries(
+  entries: SystemHostStatusEntry[] | undefined,
+  nowMs: number,
+): SystemHostStatusEntry[] {
+  return (entries ?? []).filter((entry) => {
+    const expiresMs = Date.parse(entry.expires_at);
+    return Number.isFinite(expiresMs) && expiresMs > nowMs;
+  });
+}
+
 function ServerCard({
   server,
   threshold,
@@ -535,16 +561,58 @@ function ServerCard({
 }) {
   const history = useSystemHistory("server");
   const point = server.last_point;
+  const machine = server.machine ?? null;
   const entries = history.data ?? [];
   const cpuCount = server.cpu_count && server.cpu_count > 0 ? server.cpu_count : null;
   const coreLabel =
     cpuCount === null ? undefined : `${cpuCount} ${cpuCount === 1 ? "core" : "cores"}`;
   const chartThreshold = cpuCount === null ? null : threshold;
   const cpuScale = cpuCount ?? 1;
-  const points = entries.map((entry) => ("cpu" in entry ? entry.cpu / cpuScale : entry.cpu_avg));
+  const points = entries.map((entry) => {
+    if ("machine_cpu_pct" in entry && typeof entry.machine_cpu_pct === "number") {
+      return entry.machine_cpu_pct;
+    }
+    return "cpu" in entry ? entry.cpu / cpuScale : entry.cpu_avg;
+  });
   const firstEntry = entries[0];
   const failureRate = point !== null && point.req > 0 ? (point.err / point.req) * 100 : null;
-  const stale = point !== null && isStale(point.t * 1000, SERVER_STALE_AFTER_S, nowMs);
+  const machineSampledAtMs =
+    machine?.sampled_at !== null && machine?.sampled_at !== undefined
+      ? Date.parse(machine.sampled_at)
+      : Number.NaN;
+  const sampledAtMs = Number.isFinite(machineSampledAtMs)
+    ? machineSampledAtMs
+    : point !== null
+      ? point.t * 1000
+      : Number.NaN;
+  const stale = Number.isFinite(sampledAtMs) && isStale(sampledAtMs, SERVER_STALE_AFTER_S, nowMs);
+  const activeStatusEntries = filterActiveStatusEntries(server.status_entries, nowMs);
+  const machineCpuPct = machine?.cpu_pct ?? null;
+  const memAvail = machine?.mem_available ?? null;
+  const memTotal = machine?.mem_total ?? null;
+  const swapUsed = machine?.swap_used ?? null;
+  const swapTotal = machine?.swap_total ?? null;
+  const swapoutPerS = machine?.swapout_per_s ?? null;
+  const pressure = machine?.memory_pressure ?? null;
+  const load1 = machine?.load1 ?? point?.load1 ?? null;
+  const loadPerCore =
+    machine?.load_per_core ?? (load1 !== null && cpuCount !== null ? load1 / cpuCount : null);
+  const processCpuDetail =
+    point === null
+      ? undefined
+      : machineCpuPct !== null
+        ? `Process ${(point.cpu / 100).toFixed(1)} of ${coreLabel ?? "one core"}` +
+          (cpuCount !== null && point.cpu >= ONE_CORE_LIMIT_PCT ? " · one core's limit" : "")
+        : (coreLabel === undefined
+            ? "of one core"
+            : `${(point.cpu / 100).toFixed(1)} of ${coreLabel}`) +
+          (cpuCount !== null && point.cpu >= ONE_CORE_LIMIT_PCT ? " · one core's limit" : "");
+  const pressureDetail =
+    pressure !== null &&
+    typeof pressure.psi_some_avg60 === "number" &&
+    typeof pressure.psi_full_avg60 === "number"
+      ? `PSI 60s some ${pressure.psi_some_avg60.toFixed(1)}% · full ${pressure.psi_full_avg60.toFixed(1)}%`
+      : undefined;
   return (
     <section className="rounded-lg border bg-card p-4" data-testid="system-status-server-card">
       <div className="mb-3 flex items-center gap-2">
@@ -552,73 +620,125 @@ function ServerCard({
         <span className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-xs font-medium text-emerald-700 dark:text-emerald-400">
           Online
         </span>
-        {point !== null && (
-          <Freshness
-            sampledAtMs={point.t * 1000}
-            staleAfterS={SERVER_STALE_AFTER_S}
-            nowMs={nowMs}
-          />
+        {Number.isFinite(sampledAtMs) && (
+          <Freshness sampledAtMs={sampledAtMs} staleAfterS={SERVER_STALE_AFTER_S} nowMs={nowMs} />
         )}
       </div>
-      {point === null ? (
+      {point === null && machine === null ? (
         <p className="text-sm text-muted-foreground">Waiting for the first metrics tick.</p>
       ) : (
         <>
           <dl className="grid grid-cols-2 gap-x-3 gap-y-4 sm:grid-cols-3 lg:grid-cols-4">
-            <Metric
-              label="CPU"
-              value={formatPct(point.cpu / cpuScale)}
-              detail={
-                (coreLabel === undefined
-                  ? "of one core"
-                  : `${(point.cpu / 100).toFixed(1)} of ${coreLabel}`) +
-                (cpuCount !== null && point.cpu >= ONE_CORE_LIMIT_PCT ? " · one core's limit" : "")
-              }
-              alert={
-                settings !== null ? (
-                  <MetricAlert
-                    field="cpu_pct"
-                    threshold={settings.cpu_pct}
-                    sustainMinutes={settings.cpu_sustain_min}
-                  />
-                ) : undefined
-              }
-            />
-            <Metric
-              label="Memory"
-              value={formatBytes(point.rss)}
-              alert={
-                settings !== null ? (
-                  <MetricAlert field="mem_pct" threshold={settings.mem_pct} />
-                ) : undefined
-              }
-            />
-            <Metric
-              label="Disk"
-              value={formatPct(point.disk_pct)}
-              alert={
-                settings !== null ? (
-                  <MetricAlert field="disk_pct" threshold={settings.disk_pct} />
-                ) : undefined
-              }
-            />
-            <Metric
-              label="5xx failure rate"
-              value={failureRate === null ? "No requests" : formatPct(failureRate)}
-              alert={
-                settings !== null ? (
-                  <MetricAlert field="server_5xx_pct" threshold={settings.server_5xx_pct} />
-                ) : undefined
-              }
-            />
+            {(machineCpuPct !== null || point !== null) && (
+              <Metric
+                label="CPU"
+                value={
+                  machineCpuPct !== null
+                    ? formatPct(machineCpuPct)
+                    : formatPct((point?.cpu ?? 0) / cpuScale)
+                }
+                detail={processCpuDetail}
+                alert={
+                  settings !== null ? (
+                    <MetricAlert
+                      field="cpu_pct"
+                      threshold={settings.cpu_pct}
+                      sustainMinutes={settings.cpu_sustain_min}
+                    />
+                  ) : undefined
+                }
+              />
+            )}
+            {(memAvail !== null && memTotal !== null && memTotal > 0) || point !== null ? (
+              <Metric
+                label="Memory"
+                value={
+                  memAvail !== null && memTotal !== null && memTotal > 0
+                    ? `${formatBytes(memAvail)} free`
+                    : formatBytes(point?.rss ?? 0)
+                }
+                detail={
+                  memAvail !== null && memTotal !== null && memTotal > 0
+                    ? `of ${formatBytes(memTotal)}${point !== null ? ` · process RSS ${formatBytes(point.rss)}` : ""}`
+                    : undefined
+                }
+                alert={
+                  settings !== null ? (
+                    <MetricAlert field="mem_pct" threshold={settings.mem_pct} />
+                  ) : undefined
+                }
+              />
+            ) : null}
+            {machine !== null && (swapTotal !== null || swapUsed !== null) && (
+              <Metric
+                label="Swap"
+                value={
+                  swapTotal !== null && swapTotal > 0 && swapUsed !== null
+                    ? `${formatBytes(swapUsed)} / ${formatBytes(swapTotal)}`
+                    : "None"
+                }
+                detail={
+                  swapoutPerS !== null ? `${formatBytes(Math.round(swapoutPerS))}/s out` : undefined
+                }
+              />
+            )}
+            {pressure !== null && (
+              <Metric
+                label="Memory pressure"
+                value={PRESSURE_LABELS[pressure.grade]}
+                valueClassName={PRESSURE_CLASSES[pressure.grade]}
+                detail={pressureDetail}
+              />
+            )}
+            {point !== null && (
+              <Metric
+                label="Disk"
+                value={formatPct(point.disk_pct)}
+                alert={
+                  settings !== null ? (
+                    <MetricAlert field="disk_pct" threshold={settings.disk_pct} />
+                  ) : undefined
+                }
+              />
+            )}
+            {point !== null && (
+              <Metric
+                label="5xx failure rate"
+                value={failureRate === null ? "No requests" : formatPct(failureRate)}
+                alert={
+                  settings !== null ? (
+                    <MetricAlert field="server_5xx_pct" threshold={settings.server_5xx_pct} />
+                  ) : undefined
+                }
+              />
+            )}
             <Metric
               label="Load"
-              value={formatLoad(point.load1)}
-              detail={point.load1 !== null ? coreLabel : undefined}
+              value={
+                machine !== null && loadPerCore !== null && load1 !== null
+                  ? `${loadPerCore.toFixed(2)} / core`
+                  : formatLoad(load1)
+              }
+              detail={
+                machine !== null && loadPerCore !== null && load1 !== null
+                  ? `${load1.toFixed(1)} across ${coreLabel ?? "cores"}`
+                  : load1 !== null
+                    ? coreLabel
+                    : undefined
+              }
             />
-            <Metric label="In-flight requests" value={String(point.in_flight)} />
-            <Metric label="Open connections" value={String(point.websockets)} />
+            {point !== null && (
+              <Metric label="In-flight requests" value={String(point.in_flight)} />
+            )}
+            {point !== null && <Metric label="Open connections" value={String(point.websockets)} />}
           </dl>
+          {activeStatusEntries.length > 0 && (
+            <HostStatusEntries
+              entries={activeStatusEntries}
+              nowMs={nowMs}
+              testIdPrefix="server-status"
+            />
+          )}
           {points.length > 0 && firstEntry !== undefined && (
             <>
               <Sparkline
@@ -1386,23 +1506,28 @@ function HostLoad({
   );
 }
 
-/** Generic host-status hook rows relayed verbatim as plain text. */
+/** Generic status-hook rows relayed verbatim as plain text. */
 function HostStatusEntries({
   entries,
   nowMs,
+  testIdPrefix = "host-status",
 }: {
   entries: SystemHostStatusEntry[];
   nowMs: number;
+  testIdPrefix?: "host-status" | "server-status";
 }) {
   return (
-    <div className="mt-3 flex flex-col gap-1.5 border-t pt-2" data-testid="host-status-entries">
+    <div
+      className="mt-3 flex flex-col gap-1.5 border-t pt-2"
+      data-testid={`${testIdPrefix}-entries`}
+    >
       {entries.map((entry) => {
         const sinceMs = entry.since !== null ? Date.parse(entry.since) : Number.NaN;
         const showSince = Number.isFinite(sinceMs);
         return (
           <div
             key={entry.writer}
-            data-testid={`host-status-entry-${entry.writer}`}
+            data-testid={`${testIdPrefix}-entry-${entry.writer}`}
             className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs"
           >
             <span className="min-w-0 max-w-full font-medium break-words text-muted-foreground">
@@ -1496,10 +1621,7 @@ export function HostCard({
   const userIdleS =
     host.user_idle_s !== undefined ? host.user_idle_s : (machine?.user_idle_s ?? null);
   // Drop hook entries as soon as the 1 s clock passes expires_at, even between polls.
-  const activeStatusEntries = (host.status_entries ?? []).filter((entry) => {
-    const expiresMs = Date.parse(entry.expires_at);
-    return Number.isFinite(expiresMs) && expiresMs > nowMs;
-  });
+  const activeStatusEntries = filterActiveStatusEntries(host.status_entries, nowMs);
   const loadFresh = host.state === "online" && !stale;
   return (
     <section className="rounded-lg border bg-card p-4" data-testid={`host-card-${host.host_id}`}>

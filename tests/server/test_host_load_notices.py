@@ -1,6 +1,7 @@
 """Host-load notices use inherited placement, a fake clock and real stores/hub."""
 
 import asyncio
+import json
 import time
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -775,3 +776,64 @@ async def test_memory_pressure_hold_names_the_grade(enabled_notices):
     await _tick(h)
     assert len(h.posts) == 1
     assert "is on new-session hold (memory pressure critical)" in h.posts[0][1]
+
+
+def _write_server_status(
+    h, writer: str, label: str, value: str, *, reason: str | None = None
+) -> None:
+    status_dir = h.hub._data_dir / "run" / "server-status.d"
+    status_dir.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "label": label,
+        "value": value,
+        "expires_at": datetime.fromtimestamp(h.clock.now + 90, UTC).isoformat(),
+    }
+    if reason is not None:
+        payload["reason"] = reason
+    (status_dir / f"{writer}.json").write_text(json.dumps(payload), encoding="utf-8")
+
+
+async def test_server_status_d_notices_coalesce_and_skip_refreshes(enabled_notices):
+    from omnigent.server.host_load_notices import hosts_line
+
+    h = enabled_notices
+    parent = _parent(h)
+    await _status_tick(h)  # empty server-status.d baseline
+    assert h.posts == []
+
+    h.clock.now += 60
+    _write_server_status(h, "door", "queue", "2/4 run", reason="admission")
+    await _status_tick(h)
+    assert len(h.posts) == 1
+    assert h.posts[0][0] == parent.id
+    assert "Server status:" in h.posts[0][1]
+    assert "queue=2/4 run (door; admission)" in h.posts[0][1]
+
+    # Refresh-only rewrite: unchanged value sends no notice.
+    h.clock.now += 60
+    _write_server_status(h, "door", "queue", "2/4 run", reason="refreshed")
+    await _status_tick(h)
+    assert len(h.posts) == 1
+
+    # Second change within 60 s coalesces; delivers once window elapses with latest value.
+    h.clock.now += 15
+    _write_server_status(h, "door", "queue", "4/4 run")
+    await _status_tick(h)
+    h.clock.now += 15
+    _write_server_status(h, "door", "queue", "1/4 run")
+    await _status_tick(h)
+    assert len(h.posts) == 1
+
+    h.clock.now += 40
+    _write_server_status(h, "door", "queue", "1/4 run")
+    await _status_tick(h)
+    assert len(h.posts) == 2
+    assert "queue=1/4 run (door) (was 2/4 run)" in h.posts[1][1]
+
+    assert hosts_line(h.hub, 0, set(), h.clock.now) == "Hosts: server [queue=1/4 run]"
+
+    # Expiry triggers removal notice once expired.
+    h.clock.now += 100
+    await _status_tick(h)
+    assert len(h.posts) == 3
+    assert "No longer reported: queue." in h.posts[2][1]

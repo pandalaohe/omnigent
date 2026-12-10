@@ -955,7 +955,7 @@ class ChildIdleSweeper:
             if hub is not None:
                 try:
                     hosts = await asyncio.to_thread(child_host_ids, self._store, children)
-                    if hosts:
+                    if hosts or hub.server_status_entries(now=now):
                         host_summary.append(hosts_line(hub, current_workspace_id(), hosts, now))
                 except Exception:
                     _logger.warning("Child check-in host summary unavailable", exc_info=True)

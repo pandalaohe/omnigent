@@ -57,6 +57,7 @@ _GPU_QUERY_ARGS = (
 )
 
 STATUS_HOOK_DIR_NAME = "host-status.d"
+SERVER_STATUS_HOOK_DIR_NAME = "server-status.d"
 STATUS_HOOK_MAX_FILES = 16
 STATUS_HOOK_MAX_BYTES = 4096
 STATUS_HOOK_MAX_LABEL_LEN = 64
@@ -824,13 +825,15 @@ def _read_bounded_regular_file(path: Path, *, max_bytes: int) -> bytes | None:
         os.close(fd)
 
 
-def _list_status_hook_candidates(data_dir: Path) -> list[Path] | None:
+def _list_status_hook_candidates(
+    data_dir: Path, *, dir_name: str = STATUS_HOOK_DIR_NAME
+) -> list[Path] | None:
     """List up to ``STATUS_HOOK_MAX_FILES`` sorted ``.json`` candidates without following symlinks.
 
     Returns ``[]`` for a missing, symlinked, reparse-point, or non-directory hook
     path; returns ``None`` on a transient directory read failure.
     """
-    hook_dir = data_dir / "run" / STATUS_HOOK_DIR_NAME
+    hook_dir = data_dir / "run" / dir_name
     try:
         dir_st = os.lstat(hook_dir)
     except FileNotFoundError:
@@ -881,16 +884,18 @@ def _read_status_hook_candidates(
     return entries, had_io_error
 
 
-def read_status_hooks(data_dir: Path, *, now: float) -> list[StatusHookEntry]:
-    """Read validated, unexpired entries from ``<data dir>/run/host-status.d/``.
+def read_status_hooks(
+    data_dir: Path, *, now: float, dir_name: str = STATUS_HOOK_DIR_NAME
+) -> list[StatusHookEntry]:
+    """Read validated, unexpired entries from ``<data dir>/run/<dir_name>/``.
 
-    The host never creates or cleans ``host-status.d/``; missing, symlinked, or
-    reparse-point directories yield ``[]``. At most :data:`STATUS_HOOK_MAX_FILES`
+    The caller never creates or cleans the hook directory; missing, symlinked,
+    or reparse-point directories yield ``[]``. At most :data:`STATUS_HOOK_MAX_FILES`
     candidate ``.json`` files are examined (capped before parsing); each file is
     verified via ``lstat`` and opened-handle ``fstat`` to be a regular file
     within :data:`STATUS_HOOK_MAX_BYTES`.
     """
-    candidates = _list_status_hook_candidates(data_dir)
+    candidates = _list_status_hook_candidates(data_dir, dir_name=dir_name)
     if not candidates:
         return []
     entries, _ = _read_status_hook_candidates(candidates, now=now)
@@ -898,7 +903,7 @@ def read_status_hooks(data_dir: Path, *, now: float) -> list[StatusHookEntry]:
 
 
 class StatusHookSetCache:
-    """Detects value changes across ``host-status.d`` entries between periodic checks.
+    """Detects value changes across status-hook entries between periodic checks.
 
     Only the ``(writer, label, value)`` set counts: a refresh that moves
     ``expires_at``, ``since`` or ``reason`` is not a change; a new, removed or
@@ -908,27 +913,41 @@ class StatusHookSetCache:
     errors stay uncached so recovery is noticed on the next check.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, dir_name: str = STATUS_HOOK_DIR_NAME) -> None:
+        self._dir_name = dir_name
         self._values: frozenset[tuple[str, str, str]] | None = None
+        self._entries: list[StatusHookEntry] = []
         self._stat_key: tuple[tuple[str, int, int, int, int], ...] | None = None
         self._next_expiry: float | None = None
 
-    def changed(self, data_dir: Path, *, now: float) -> bool:
-        candidates = _list_status_hook_candidates(data_dir)
+    def _refresh(self, data_dir: Path, *, now: float) -> tuple[list[StatusHookEntry], bool]:
+        candidates = _list_status_hook_candidates(data_dir, dir_name=self._dir_name)
         if candidates is None:
-            return False
+            return list(self._entries), False
         key = _candidates_stat_key(candidates)
         if (
             key is not None
             and key == self._stat_key
             and (self._next_expiry is None or now < self._next_expiry)
         ):
-            return False
+            return list(self._entries), True
         entries, had_io_error = _read_status_hook_candidates(candidates, now=now)
-        values = frozenset((entry.writer, entry.label, entry.value) for entry in entries)
         expiries = [_parse_aware_iso(entry.expires_at)[1] for entry in entries]
+        self._entries = entries
         self._next_expiry = min((at for at in expiries if at is not None), default=None)
         self._stat_key = None if had_io_error else key
+        return list(entries), True
+
+    def entries(self, data_dir: Path, *, now: float) -> list[StatusHookEntry]:
+        """Return validated, unexpired status entries, reusing cached reads while unchanged."""
+        entries, _ = self._refresh(data_dir, now=now)
+        return entries
+
+    def changed(self, data_dir: Path, *, now: float) -> bool:
+        entries, ok = self._refresh(data_dir, now=now)
+        if not ok:
+            return False
+        values = frozenset((entry.writer, entry.label, entry.value) for entry in entries)
         previous, self._values = self._values, values
         return previous is not None and previous != values
 

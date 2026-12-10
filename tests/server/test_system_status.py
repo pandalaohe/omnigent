@@ -2107,3 +2107,170 @@ def test_server_view_reports_loop_delay_and_one_core_cpu(tmp_path: Path) -> None
         assert server["loop_delay_max_ms"] == pytest.approx(3.0)
     finally:
         hub.close()
+
+
+def test_server_view_points_and_brief_carry_machine_metrics_and_server_status_entries(
+    tmp_path: Path,
+) -> None:
+    """Server row and minute points carry machine metrics and valid run/server-status.d entries."""
+    from omnigent.server.performance_metrics import (
+        ServerMachineSnapshot,
+        ServerPerformanceMetrics,
+        SystemLoadAverage,
+    )
+
+    now = 1_796_210_000.0
+    machine = ServerMachineSnapshot(
+        cpu_pct=62.5,
+        mem_available=10 * _GIB,
+        mem_total=32 * _GIB,
+        swap_used=3 * _GIB,
+        swap_total=4 * _GIB,
+        swapout_per_s=2048.0,
+        memory_pressure={
+            "grade": "warn",
+            "source": "linux_psi",
+            "reading_at": datetime.fromtimestamp(now, UTC).isoformat(),
+            "macos_level": None,
+            "psi_some_avg60": 14.2,
+            "psi_full_avg60": 1.5,
+            "commit_pct": None,
+            "swapout_per_s": 2048.0,
+            "swap_used_pct": 75.0,
+        },
+        sampled_at=datetime.fromtimestamp(now, UTC).isoformat(),
+    )
+    metrics = ServerPerformanceMetrics(
+        clock=lambda: now,
+        process_time_fn=lambda: 0.0,
+        rss_bytes_fn=lambda: 512 * 1024 * 1024,
+        load_avg_fn=lambda: SystemLoadAverage(16.0, 12.0, 8.0),
+        machine_sampler=lambda _mono: machine,
+    )
+    metrics.last_snapshot = metrics.snapshot()
+
+    status_dir = tmp_path / "run" / "server-status.d"
+    status_dir.mkdir(parents=True)
+    (status_dir / "door.json").write_text(
+        json.dumps(
+            {
+                "label": "queue",
+                "value": "3/4 run",
+                "reason": "memory headroom",
+                "since": datetime.fromtimestamp(now - 60, UTC).isoformat(),
+                "expires_at": datetime.fromtimestamp(now + 90, UTC).isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    (status_dir / "stale.json").write_text(
+        json.dumps(
+            {
+                "label": "old",
+                "value": "gone",
+                "expires_at": datetime.fromtimestamp(now - 5, UTC).isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    hub = SystemStatusHub(tmp_path, metrics)
+    hub._server_cpu_count = 32
+    try:
+        assert _tick(hub, now) is False
+        view = hub.view(
+            user_id="alice",
+            is_admin=True,
+            own_host_ids=set(),
+            own_offline_hosts=[],
+            workspace_id=0,
+            summary=False,
+        )
+        server = view["server"]
+        assert server["machine"]["cpu_pct"] == 62.5
+        assert server["machine"]["mem_available"] == 10 * _GIB
+        assert server["machine"]["mem_total"] == 32 * _GIB
+        assert server["machine"]["swap_used"] == 3 * _GIB
+        assert server["machine"]["swap_total"] == 4 * _GIB
+        assert server["machine"]["swapout_per_s"] == 2048.0
+        assert server["machine"]["memory_pressure"]["grade"] == "warn"
+        assert server["machine"]["load_per_core"] == pytest.approx(0.5)
+        assert [item["writer"] for item in server["status_entries"]] == ["door"]
+        assert server["status_entries"][0]["value"] == "3/4 run"
+
+        history = hub.history(
+            "server", user_id="alice", is_admin=True, own_host_ids=set(), workspace_id=0
+        )
+        assert history is not None and len(history) == 1
+        assert history[0]["machine_cpu_pct"] == 62.5
+        assert history[0]["memory_pressure"] == "warn"
+        assert history[0]["load_per_core"] == pytest.approx(0.5)
+
+        brief = hub.brief(
+            now=now,
+            workspace_id=0,
+            own_offline_hosts=[],
+            host_versions={},
+            server_version="1.0.0",
+        )
+        assert "machine cpu 62.5%" in brief
+        assert "pressure warn" in brief
+    finally:
+        hub.close()
+
+
+def test_server_status_d_detects_value_changes_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """run/server-status.d changes queue StatusChange(is_server=True), refreshes stay quiet."""
+    now = [1_796_210_000.0]
+    monkeypatch.setattr(system_status.time, "time", lambda: now[0])
+    hub = SystemStatusHub(tmp_path, None)
+    hub.put_settings({"load_lines": {"notices_enabled": True}}, workspace_id=0)
+    try:
+        # Missing directory: baseline empty, no change queued.
+        assert hub.server_status_entries(now=now[0]) == []
+        _tick(hub, now[0])
+        assert hub.drain_status_changes() == []
+
+        status_dir = tmp_path / "run" / "server-status.d"
+        status_dir.mkdir(parents=True)
+        hook_file = status_dir / "door.json"
+        hook_file.write_text(
+            json.dumps(
+                {
+                    "label": "queue",
+                    "value": "2/4 run",
+                    "expires_at": datetime.fromtimestamp(now[0] + 90, UTC).isoformat(),
+                }
+            ),
+            encoding="utf-8",
+        )
+        now[0] += 60.0
+        _tick(hub, now[0])
+        changes = hub.drain_status_changes()
+        assert [(c.workspace_id, c.is_server) for c in changes] == [(0, True)]
+
+        # Refresh-only rewrite (expires_at + reason change, value unchanged): no notice.
+        hook_file.write_text(
+            json.dumps(
+                {
+                    "label": "queue",
+                    "value": "2/4 run",
+                    "reason": "still busy",
+                    "expires_at": datetime.fromtimestamp(now[0] + 90, UTC).isoformat(),
+                }
+            ),
+            encoding="utf-8",
+        )
+        now[0] += 60.0
+        _tick(hub, now[0])
+        assert hub.drain_status_changes() == []
+
+        # Expiry without rewrite -> value set shrinks -> change queued.
+        now[0] += 100.0
+        _tick(hub, now[0])
+        changes = hub.drain_status_changes()
+        assert [(c.workspace_id, c.is_server) for c in changes] == [(0, True)]
+    finally:
+        hub.close()

@@ -1652,3 +1652,100 @@ describe("SystemStatusPage measured CPU, GPU, idle, and status hooks", () => {
     expect(badge).not.toHaveTextContent("Above heavy-work line");
   });
 });
+
+describe("SystemStatusPage server machine view and status entries", () => {
+  it("renders machine CPU, available memory, swap, memory pressure, load per core, secondary process detail, and machine CPU sparkline", () => {
+    vi.useFakeTimers({ now: new Date("2026-12-11T00:05:00Z") });
+    const nowMs = Date.now();
+    const GB = 1024 * MB;
+    const view = makeView({ server: true, cpuCount: 32 });
+    if (view.server === null) throw new Error("the server card is expected");
+    view.server.last_point = {
+      t: nowMs / 1000 - 30,
+      cpu: 120,
+      rss: 410 * MB,
+      in_flight: 3,
+      websockets: 14,
+      req: 1000,
+      err: 1,
+      load1: 16.0,
+      disk_pct: 40,
+    };
+    Object.assign(view.server, {
+      machine: {
+        cpu_pct: 64.2,
+        mem_available: 10 * GB,
+        mem_total: 32 * GB,
+        mem_pct: 68.75,
+        swap_used: 3 * GB,
+        swap_total: 4 * GB,
+        swap_used_pct: 75,
+        swapout_per_s: 2048,
+        memory_pressure: {
+          grade: "warn",
+          source: "linux_psi",
+          psi_some_avg60: 14.5,
+          psi_full_avg60: 1.2,
+        },
+        load1: 16.0,
+        load_per_core: 0.5,
+        sampled_at: new Date(nowMs - 4_000).toISOString(),
+      },
+    });
+    mocks.settings.current = { data: { cpu_pct: 85 } };
+    mocks.status.current = { data: view, isLoading: false, isError: false, error: null };
+    mocks.history.set("server", [{ t: nowMs / 1000 - 120, cpu: 120, machine_cpu_pct: 42.5 }]);
+    renderPage();
+
+    const card = within(screen.getByTestId("system-status-server-card"));
+    expect(card.getByTestId("freshness")).toHaveTextContent("Updated 4 s ago");
+    expect(card.getByText("64.2%")).toBeInTheDocument();
+    expect(card.getByText("Process 1.2 of 32 cores · one core's limit")).toBeInTheDocument();
+    expect(card.getByText("10 GB free")).toBeInTheDocument();
+    expect(card.getByText("of 32 GB · process RSS 410 MB")).toBeInTheDocument();
+    expect(card.getByText("3.0 GB / 4.0 GB")).toBeInTheDocument();
+    expect(card.getByText("2.0 KB/s out")).toBeInTheDocument();
+    expect(card.getByText("Warn")).toBeInTheDocument();
+    expect(card.getByText("PSI 60s some 14.5% · full 1.2%")).toBeInTheDocument();
+    expect(card.getByText("0.50 / core")).toBeInTheDocument();
+    expect(card.getByText("16.0 across 32 cores")).toBeInTheDocument();
+
+    const chart = card.getByRole("img", { name: /Server CPU.*Alert line 85%/ });
+    expect(chart.querySelector("polyline")).toHaveAttribute("points", "50.00,50.00");
+  });
+
+  it("renders server-status.d entries literally and expires them on the 1 s clock", () => {
+    vi.useFakeTimers({ now: new Date("2026-12-11T00:05:00Z") });
+    const view = makeView({ server: true, cpuCount: 32 });
+    if (view.server === null) throw new Error("the server card is expected");
+    Object.assign(view.server, {
+      status_entries: [
+        {
+          writer: "door",
+          label: "fn_slots",
+          value: "3/4 run",
+          reason: "<b>headroom</b>",
+          since: "2026-12-11T00:02:00+00:00",
+          expires_at: "2026-12-11T00:05:05+00:00",
+        },
+      ],
+    });
+    mocks.status.current = { data: view, isLoading: false, isError: false, error: null };
+    renderPage();
+
+    const section = within(screen.getByTestId("system-status-server-card")).getByTestId(
+      "server-status-entries",
+    );
+    const entry = within(section).getByTestId("server-status-entry-door");
+    expect(entry).toHaveTextContent("fn_slots");
+    expect(entry).toHaveTextContent("3/4 run");
+    expect(entry).toHaveTextContent("<b>headroom</b>");
+    expect(entry).toHaveTextContent("for 3 min");
+    expect(entry.querySelector("b")).toBeNull();
+
+    act(() => {
+      vi.advanceTimersByTime(6_000);
+    });
+    expect(screen.queryByTestId("server-status-entries")).toBeNull();
+  });
+});
