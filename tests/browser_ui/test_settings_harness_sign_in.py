@@ -54,6 +54,12 @@ def test_expired_codex_account_recovers_on_selected_machine(
         contract.json(prefix + "/harnesses/codex-native/model-options", {"models": []})
         contract.json(prefix + "/mcp-servers", {"mcp_servers": []})
         contract.json(prefix + "/plugins", {"plugins": []})
+        contract.json("/v1/agents/with-sessions", {"agent_ids": [], "template_by_agent_id": {}})
+        contract.json(
+            "/v1/me/preferences/keep_warm/convert",
+            {"layers": {}, "already": True},
+            method="POST",
+        )
         contract.json(re.compile(r"/v1/skills(?:\?.*)?$"), {"skills": []})
         contract.json(prefix + "/credentials/detected", {"credentials": []})
         contract.json(
@@ -125,7 +131,7 @@ def test_expired_codex_account_recovers_on_selected_machine(
         contract.json(
             re.compile(re.escape(login_path) + r"/attempt-\d+$"), cancel, method="DELETE"
         )
-        page.goto(f"{contract.base_url}/settings/harnesses/codex-native?host={host_id}")
+        page.goto(f"{contract.base_url}/settings/harnesses/codex-native?host={host_id}&tab=setup")
         expect(page.get_by_text("Sign-in expired", exact=True)).to_be_visible()
         page.get_by_role("button", name="Sign in again", exact=True).click()
         dialog = page.get_by_role("dialog")

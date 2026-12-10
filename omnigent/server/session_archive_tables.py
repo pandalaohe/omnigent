@@ -228,6 +228,23 @@ SESSION_TABLES: dict[str, TableRule] = {
         disposition="reference",
         base="omnigent",
     ),
+    # Ticket-board and role rows belong to their project: the ticket store drops them
+    # with the ticket, and a session id on them is a record of who acted, not ownership.
+    "project_ticket_events": TableRule(
+        selectors=("session_id",),
+        disposition="reference",
+        base="omnigent",
+    ),
+    "project_ticket_sessions": TableRule(
+        selectors=("session_id",),
+        disposition="reference",
+        base="omnigent",
+    ),
+    "project_identities": TableRule(
+        selectors=("active_session_id", "created_by_session_id"),
+        disposition="reference",
+        base="omnigent",
+    ),
     # ── OmnigentBase (stays — aggregates, task board, memories) ───────────
     "memories": TableRule(selectors=(), disposition="stays", base="omnigent"),
     "task_board_sources": TableRule(selectors=(), disposition="stays", base="omnigent"),
@@ -281,6 +298,13 @@ NOT_SESSION_SCOPED: frozenset[str] = frozenset(
         "project_repositories",
         "project_host_bindings",
         "project_host_entries",
+        "project_tickets",
+        "project_shares",
+        # Beta Factory documents, event streams and worker leases are project-scoped and
+        # carry session ids only inside their payloads; their own purge jobs drop them.
+        "beta_factory_docs",
+        "beta_factory_events",
+        "beta_factory_queue",
         "workflow_shares",
         "scheduled_task_shares",
         "annotation_grant_owners",

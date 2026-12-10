@@ -10,11 +10,13 @@ import pytest
 import sqlalchemy as sa
 from alembic import command, op
 from alembic.runtime.migration import HeadMaintainer
+from alembic.script import ScriptDirectory
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import DBAPIError, OperationalError
 
 from omnigent.db.beta_factory_models import SqlBetaFactoryEvent
 from omnigent.db.utils import (
+    _build_alembic_config,
     _get_current_db_revision,
     get_or_create_engine,
 )
@@ -46,9 +48,42 @@ def _migrate(db_uri: str, engine: Engine, step: Step, target: str) -> None:
 def _upstream_revision(engine: Engine) -> str | tuple[str, ...] | None:
     revision = _get_current_db_revision(engine)
     if isinstance(revision, tuple):
-        remaining = tuple(head for head in revision if head != "a81c20261204")
+        remaining = tuple(head for head in revision if head not in _CUSTOM_LINEAGE_STAMPS)
         return remaining[0] if len(remaining) == 1 else remaining
     return revision
+
+
+def _custom_lineage_stamps() -> frozenset[str]:
+    """Custom-line revisions alembic leaves stamped when it rewinds upstream.
+
+    The custom lineage joins upstream in merge revisions. Downgrading past a join
+    drops the merge and stamps its custom-side parent, which no upstream revision
+    reaches, so that revision stays behind in ``alembic_version``.
+    """
+    script = ScriptDirectory.from_config(_build_alembic_config("sqlite://"))
+    dropped_revisions = list(
+        script.iterate_revisions(script.get_current_head(), _PREVIOUS, select_for_downgrade=True)
+    )
+    dropped = {revision.revision for revision in dropped_revisions}
+    stamps: set[str] = set()
+    for revision in dropped_revisions:
+        parents = (
+            revision.down_revision
+            if isinstance(revision.down_revision, tuple)
+            else (revision.down_revision,)
+        )
+        stamps.update(parent for parent in parents if parent and parent not in dropped)
+    stamps.discard(_PREVIOUS)
+    return frozenset(stamps)
+
+
+_CUSTOM_LINEAGE_STAMPS = _custom_lineage_stamps()
+
+
+def _custom_lineage_stamp() -> str:
+    """The single custom-line revision a downgrade leaves stamped."""
+    (stamp,) = _CUSTOM_LINEAGE_STAMPS
+    return stamp
 
 
 def _hide_old_index(engine: Engine) -> None:

@@ -515,6 +515,7 @@ _PAGE_SCROLL_CALLERS = [
     ("/system", "System status", "SystemStatusPage.tsx"),
     ("/settings/general", "General", "SettingsPage.tsx"),
     ("/settings/admin", "Admin settings", "AdminGeneralPage.tsx"),
+    ("/settings/cold-archive", "Cold archive", "ColdArchivePage.tsx"),
     ("/settings/system-status", "System status", "SettingsPage.tsx"),
     ("/settings/instructions", "Startup prompts", "InstructionsPage.tsx"),
     ("/settings/policies", "Global Policies", "PoliciesPage.tsx"),
@@ -569,6 +570,39 @@ def test_page_clearance_uses_shared_threshold(
         browser_contract.json(
             "/v1/info",
             {"accounts_enabled": False, "single_user": False, "features": {}},
+        )
+    elif route == "/settings/cold-archive":
+        browser_contract.json(
+            "/v1/info",
+            {
+                "accounts_enabled": False,
+                "single_user": True,
+                "features": {},
+                "session_archive_available": True,
+            },
+        )
+        browser_contract.json(
+            "/v1/session-archive",
+            {
+                "object": "session_archive",
+                "archive_dir": None,
+                "retention_months": 6,
+                "retention_months_config_default": 6,
+                "retention_months_override": None,
+                "retention_months_max": 24,
+                "dry_run": False,
+                "state": "off",
+                "folder_ready": False,
+                "blocked_reason": None,
+                "blocked_detail": None,
+                "archive_id": None,
+                "free_bytes": None,
+                "can_initialize": False,
+                "cutoff": None,
+                "cutoff_iso": None,
+                "last_run": None,
+                "months": [],
+            },
         )
         browser_contract.json("/auth/users", {"users": []})
     elif route == "/tasks/layout-example":

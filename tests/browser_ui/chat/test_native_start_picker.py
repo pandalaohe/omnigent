@@ -160,10 +160,8 @@ def test_permission_menu_offers_full_and_restricted_tiers(
     expect(picker).to_be_enabled()
     picker.click()
     for value, label in (
-        ("ask", "Ask every time"),
         ("plan", "Plan"),
-        ("accept-edits", "Accept edits"),
-        ("auto", "Omni auto"),
+        ("auto", "Auto"),
         ("full", "Full access"),
     ):
         option = page.get_by_test_id(f"composer-permission-option-{value}")
@@ -171,7 +169,7 @@ def test_permission_menu_offers_full_and_restricted_tiers(
         expect(option).to_have_text(label)
     page.screenshot(path=tmp_path / f"{harness}-{tier}-permissions.png")
 
-    target = "ask" if tier == "full" else "full"
+    target = "auto" if tier == "full" else "full"
     patches: list[dict[str, Any]] = []
 
     def patch(request: Request) -> dict[str, Any]:
@@ -182,6 +180,6 @@ def test_permission_menu_offers_full_and_restricted_tiers(
     chat.contract.json(f"/v1/sessions/{chat.session_id}", patch, method="PATCH")
     page.get_by_test_id(f"composer-permission-option-{target}").click()
     expect(picker).to_have_attribute(
-        "aria-label", f"Permission mode: {'Ask every time' if target == 'ask' else 'Full access'}"
+        "aria-label", f"Permission mode: {'Auto' if target == 'auto' else 'Full access'}"
     )
     assert patches == [{"permission_mode": target, "expected_permission_tier_revision": 3}]

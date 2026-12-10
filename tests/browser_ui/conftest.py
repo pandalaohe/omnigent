@@ -304,6 +304,10 @@ def browser_contract(
             {"connections": [], "can_manage": False},
         ),
         (
+            re.compile(rf"^{re.escape(browser_base_url)}/v1/calling-defaults/catalogs(?:\?.*)?$"),
+            {"rows": []},
+        ),
+        (
             "/v1/me/permission-reviewer",
             {
                 "enabled": False,

@@ -131,26 +131,41 @@ def test_attention_hub_upgrade_repairs_missing_inbox_system_owners(db_uri: str) 
     from tests.db.test_migration_usage_hours import _alembic_command
 
     engine = get_or_create_engine(db_uri)
-    migration_engine = (
-        engine.execution_options(isolation_level="SERIALIZABLE")
-        if engine.dialect.name == "cockroachdb"
-        else engine
-    )
-    # Simulate a database stamped at a82c20261206 before inbox_system_owners was added there.
-    _alembic_command(db_uri, migration_engine, "downgrade", _PREVIOUS)
-    with migration_engine.begin() as conn:
-        if sa.inspect(conn).has_table("inbox_system_owners"):
-            conn.execute(sa.text("DROP TABLE inbox_system_owners"))
-    assert not sa.inspect(engine).has_table("inbox_system_owners")
+    migration_engine = _migration_engine(engine)
+    try:
+        # Simulate a database stamped at a82c20261206 before inbox_system_owners was added there.
+        _alembic_command(db_uri, migration_engine, "downgrade", _PREVIOUS)
+        with migration_engine.begin() as conn:
+            if sa.inspect(conn).has_table("inbox_system_owners"):
+                conn.execute(sa.text("DROP TABLE inbox_system_owners"))
+        assert not sa.inspect(engine).has_table("inbox_system_owners")
 
-    _alembic_command(db_uri, migration_engine, "upgrade", _REVISION)
-    assert sa.inspect(engine).has_table("inbox_system_owners")
+        _alembic_command(db_uri, migration_engine, "upgrade", _REVISION)
+        assert sa.inspect(engine).has_table("inbox_system_owners")
 
-    store = SqlAlchemyInboxItemStore(db_uri)
-    notice = store.create_system(
-        "alice",
-        title="Repaired owner lock",
-        body_md="System notice after a83 repair",
-        dedupe_key="repair-check",
-    )
-    assert notice.origin == "system"
+        store = SqlAlchemyInboxItemStore(db_uri)
+        notice = store.create_system(
+            "alice",
+            title="Repaired owner lock",
+            body_md="System notice after a83 repair",
+            dedupe_key="repair-check",
+        )
+        assert notice.origin == "system"
+    finally:
+        # Leave the shared worker database at head, without the notice this test created.
+        _alembic_command(db_uri, migration_engine, "upgrade", "head")
+        with migration_engine.begin() as conn:
+            if sa.inspect(conn).has_table("inbox_items"):
+                conn.execute(
+                    sa.text(
+                        "DELETE FROM inbox_items WHERE workspace_id = 0 "
+                        "AND user_id = 'alice' AND dedupe_key = 'repair-check'"
+                    )
+                )
+            if sa.inspect(conn).has_table("inbox_system_owners"):
+                conn.execute(
+                    sa.text(
+                        "DELETE FROM inbox_system_owners "
+                        "WHERE workspace_id = 0 AND user_id = 'alice'"
+                    )
+                )
