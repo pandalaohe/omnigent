@@ -524,6 +524,45 @@ def ask_on_standing_pass_grant(event: PolicyEvent) -> PolicyResponse:
 
 def ask_on_project_settings_update(event: PolicyEvent) -> PolicyResponse:
     """Ask before an agent changes project defaults for future sessions."""
+    if event.get("type") == "tool_call" and event.get("target") == "sys_model_overrides_clear":
+        from pydantic import ValidationError
+
+        from omnigent.server.routes.model_overrides import ModelOverrideClear
+
+        data = event.get("data")
+        args = data.get("arguments") if isinstance(data, dict) else None
+        try:
+            patch = ModelOverrideClear.model_validate(args)
+        except ValidationError:
+            return {"result": "DENY", "reason": "Invalid project model override selection"}
+        projects = sorted({target.project_id for target in patch.targets})
+        return {
+            "result": "ASK",
+            "reason": (
+                f"Clear {len(patch.targets)} model overrides in {len(projects)} projects "
+                "using the reviewed inherited models. Approve?\n"
+                + "\n".join(patch.confirmation.values())
+            ),
+        }
+    if event.get("type") == "tool_call" and event.get("target") == "sys_calling_defaults_update":
+        from pydantic import ValidationError
+
+        from omnigent.server.routes.account_calling_defaults import AccountDefaultsPatch
+
+        data = event.get("data")
+        args = data.get("arguments") if isinstance(data, dict) else None
+        try:
+            patch = AccountDefaultsPatch.model_validate(args)
+        except ValidationError:
+            return {"result": "DENY", "reason": "Invalid account calling defaults update"}
+        return {
+            "result": "ASK",
+            "reason": (
+                f"Change account calling defaults on host {patch.host_id!r}, "
+                f"harness {patch.harness!r}: "
+                f"{patch.fields.model_dump(exclude_unset=True)}. Approve?"
+            ),
+        }
     if event.get("type") != "tool_call" or event.get("target") != "sys_project_settings_update":
         return _ALLOW
     data = event.get("data")
@@ -1391,7 +1430,8 @@ POLICY_REGISTRY: list[dict[str, object]] = [
         "handler": "omnigent.policies.builtins.safety.ask_on_project_settings_update",
         "kind": "callable",
         "name": "Project Settings Update Approval",
-        "description": "Asks before changing future project session defaults. Enabled by default. "
+        "description": "Asks before changing future project or account session defaults. "
+        "Enabled by default. "
         "A deployment admin can disable it in default policy settings.",
         "params_schema": None,
     },

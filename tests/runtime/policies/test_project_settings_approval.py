@@ -38,7 +38,30 @@ async def test_project_update_approval_default_can_be_changed_only_by_admin_poli
         conversation_store=conversation_store,
         policy_store=policies,
     )
-    for name in ("sys_project_settings_read", "sys_project_settings_update"):
+    for name in (
+        "sys_project_settings_read",
+        "sys_project_settings_update",
+        "sys_calling_defaults_read",
+        "sys_calling_defaults_update",
+        "sys_model_overrides_read",
+        "sys_model_overrides_clear",
+    ):
+        mutates = name.endswith(("update", "clear"))
+        args = {
+            "sys_calling_defaults_update": {
+                "host_id": "*",
+                "harness": "codex",
+                "expected_revision": "rev-0",
+                "fields": {"model": None},
+            },
+            "sys_model_overrides_clear": {
+                "targets": [{"project_id": "project-a"}],
+                "expected_revisions": {"project-a": "rev-0"},
+                "confirmation": {
+                    "project-a": "project-a / All hosts / legacy model: before → inherited"
+                },
+            },
+        }.get(name, {"project_id": "project-a", "expected_revision": "rev-0"})
         assert any_policies_apply(
             spec=spec,
             conversation_id=conversation.id,
@@ -46,22 +69,22 @@ async def test_project_update_approval_default_can_be_changed_only_by_admin_poli
             policy_store=policies,
             phase=Phase.TOOL_CALL,
             tool_name=name,
-        ) == (name.endswith("update") or (configured and enabled))
+        ) == (mutates or (configured and enabled))
         result = await engine.evaluate(
             EvaluationContext(
                 phase=Phase.TOOL_CALL,
                 tool_name=name,
                 content={
                     "name": name,
-                    "arguments": {"project_id": "project-a", "expected_revision": "rev-0"},
+                    "arguments": args,
                 },
             )
         )
         assert result.action == (
-            PolicyAction.ASK
-            if name.endswith("update") and (not configured or enabled)
-            else PolicyAction.ALLOW
+            PolicyAction.ASK if mutates and (not configured or enabled) else PolicyAction.ALLOW
         )
+        if name == "sys_model_overrides_clear" and result.action == PolicyAction.ASK:
+            assert args["confirmation"]["project-a"] in result.reason
 
 
 @pytest.mark.asyncio

@@ -20,7 +20,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Awaitable
+import os
+from collections.abc import Awaitable, Mapping
 from typing import Any, Literal
 
 from cachetools import TTLCache
@@ -33,7 +34,12 @@ from omnigent.calling_defaults import (
     model_option_harnesses,
     resolve_calling,
 )
-from omnigent.db.db_models import InvalidUuidError, current_workspace_id, uuid_to_bytes
+from omnigent.db.db_models import (
+    InvalidUuidError,
+    current_workspace_id,
+    uuid_to_bytes,
+    workspace_scope,
+)
 from omnigent.db.utils import now_epoch
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import canonicalize_harness
@@ -42,7 +48,7 @@ from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._host_model_options import record_host_model_options
-from omnigent.server.routes.hosts import _proxy_model_options
+from omnigent.server.routes.hosts import _proxy_model_options, _require_harness_setup_support
 from omnigent.server.schemas import (
     CallingDefaultsCatalogRow,
     CallingDefaultsCatalogsResponse,
@@ -65,6 +71,14 @@ _AGY_FILTERED_READ_WAIT_S = 20
 _logger = logging.getLogger(__name__)
 
 
+def catalog_refresh_interval(setting: str | None) -> int:
+    """Return the scheduled refresh interval, in seconds."""
+    try:
+        return max(900, int(setting)) if setting is not None else 3600
+    except ValueError:
+        return 3600
+
+
 def _owner(user_id: str | None) -> str:
     """The host / preferences owner; single-user mode owns the reserved local user."""
     return user_id if user_id is not None else RESERVED_USER_LOCAL
@@ -84,6 +98,15 @@ def _harness_configured(host: Host, harness: str) -> bool:
     return value is None or value is True
 
 
+def _catalog_harnesses(readiness: Mapping[str, bool | str] | None) -> set[str]:
+    """Include every configured harness, including host-configured namespaces."""
+    return set(model_option_harnesses()) | {
+        harness if harness.startswith("acp:") else canonicalize_harness(harness) or harness
+        for harness, ready in (readiness or {}).items()
+        if ready is True
+    }
+
+
 async def _sync_pair(
     *,
     host_registry: HostRegistry,
@@ -95,7 +118,39 @@ async def _sync_pair(
     refresh: str | None = None,
 ) -> None:
     """Refresh one ``(host, harness)`` catalog, recording failures as errors."""
+    pending = host_conn.model_catalog_refreshes
+    task = pending.get(harness)
+    if task is None:
+        task = asyncio.create_task(
+            _probe_pair(
+                host_registry, host_conn, catalog_store, semaphore, host_id, harness, refresh
+            ),
+            name=f"host-model-catalog:{harness}",
+        )
+        pending[harness] = task
+        task.add_done_callback(lambda _: pending.pop(harness, None))
+    try:
+        await asyncio.shield(task)
+    except asyncio.CancelledError:
+        # The tunnel can retire its probe while a manual request is still waiting.
+        # A caller cancellation must still propagate, including on tunnel shutdown.
+        waiter = asyncio.current_task()
+        if waiter is None or waiter.cancelling() or not task.cancelled():
+            raise
+
+
+async def _probe_pair(
+    host_registry: HostRegistry,
+    host_conn: HostConnection,
+    catalog_store: HostModelCatalogCacheStore,
+    semaphore: asyncio.Semaphore,
+    host_id: str,
+    harness: str,
+    refresh: str | None,
+) -> None:
     async with semaphore:
+        if host_registry.get(host_id) is not host_conn:
+            return
         try:
             result = await _proxy_model_options(
                 host_registry=host_registry,
@@ -105,14 +160,64 @@ async def _sync_pair(
             )
         except HTTPException as exc:
             detail = str(exc.detail) if exc.detail else str(exc)
-            await asyncio.to_thread(catalog_store.mark_error, host_id, harness, detail)
-            return
-        except Exception as exc:  # noqa: BLE001 — one pair never fails the sync
-            await asyncio.to_thread(catalog_store.mark_error, host_id, harness, str(exc))
+            result = {"status": "failed", "error": detail}
+        except Exception:  # noqa: BLE001 — do not log provider exception details
+            _logger.warning("Host model catalog probe failed for %s", harness)
+            result = {"status": "failed", "error": "host model-options lookup failed"}
+        if host_registry.get(host_id) is not host_conn:
             return
         await record_host_model_options(
             catalog_store, host_id, harness, result, fetched_at=now_epoch()
         )
+
+
+async def run_host_catalog_refresh(
+    connection: HostConnection,
+    host_registry: HostRegistry,
+    catalog_store: HostModelCatalogCacheStore,
+    semaphore: asyncio.Semaphore,
+) -> None:
+    """Populate and refresh the shared catalog while its owning host is connected."""
+    try:
+        _require_harness_setup_support(connection, "pre-launch model listing")
+    except HTTPException:
+        return
+    interval = catalog_refresh_interval(os.environ.get("OMNIGENT_MODEL_CATALOG_REFRESH_SECONDS"))
+    host_id = connection.host_id
+    attempts: dict[str, int] = {}
+    with workspace_scope(connection.workspace_id):
+        while host_registry.get(host_id) is connection:
+            delay = interval
+            try:
+                readiness = connection.hello.configured_harnesses or {}
+                harnesses = _catalog_harnesses(readiness)
+                records = await asyncio.to_thread(catalog_store.list, [host_id])
+                fetched_at = {row["harness"]: row["fetched_at"] for row in records}
+                now = now_epoch()
+                due = []
+                for harness in sorted(harnesses):
+                    if readiness.get(harness, True) is not True:
+                        continue
+                    age = now - max(fetched_at.get(harness) or 0, attempts.get(harness, 0))
+                    if age >= interval:
+                        attempts[harness] = now
+                        due.append(
+                            _sync_pair(
+                                host_registry=host_registry,
+                                host_conn=connection,
+                                catalog_store=catalog_store,
+                                semaphore=semaphore,
+                                host_id=host_id,
+                                harness=harness,
+                                refresh="force",
+                            )
+                        )
+                    else:
+                        delay = min(delay, max(1, interval - age))
+                await asyncio.gather(*due)
+            except Exception:
+                _logger.exception("Could not refresh model catalogs for host %s", host_id)
+            await asyncio.sleep(delay)
 
 
 def _agy_catalog_expired(record: dict[str, Any] | None) -> bool:
@@ -123,6 +228,8 @@ def _agy_catalog_expired(record: dict[str, Any] | None) -> bool:
 def _catalog_row(
     record: dict[str, Any],
     host_registry: HostRegistry,
+    *,
+    legacy_agy_expiry: bool = True,
 ) -> CallingDefaultsCatalogRow:
     """Expose offline, probe-failure and age-based staleness."""
     offline = host_registry.get(record["host_id"]) is None
@@ -135,7 +242,11 @@ def _catalog_row(
         fetched_at=record["fetched_at"],
         stale=bool(record["error"])
         or offline
-        or (record["harness"] == _AGY_HARNESS and _agy_catalog_expired(record)),
+        or (
+            legacy_agy_expiry
+            and record["harness"] == _AGY_HARNESS
+            and _agy_catalog_expired(record)
+        ),
         error=record["error"],
     )
 
@@ -167,6 +278,28 @@ def create_calling_defaults_router(
     :returns: A configured :class:`APIRouter`.
     """
     router = APIRouter()
+    from omnigent.server.routes.account_calling_defaults import (
+        create_account_calling_defaults_router,
+    )
+    from omnigent.server.routes.model_overrides import create_model_overrides_router
+
+    router.include_router(
+        create_account_calling_defaults_router(
+            user_preferences_store, host_store, catalog_store, auth_provider
+        )
+    )
+    router.include_router(
+        create_model_overrides_router(
+            project_store,
+            host_store,
+            catalog_store,
+            user_preferences_store,
+            agent_store,
+            agent_cache,
+            auth_provider,
+            catalog_refresh_interval(os.environ.get("OMNIGENT_MODEL_CATALOG_REFRESH_SECONDS")),
+        )
+    )
     agy_refreshes: dict[tuple[int, str], asyncio.Task[None]] = {}
     agy_attempts: TTLCache[tuple[int, str], int] = TTLCache(
         maxsize=4096, ttl=_AGY_REFRESH_BACKOFF_S
@@ -244,16 +377,10 @@ def create_calling_defaults_router(
             conn = host_registry.get(host.host_id)
             if conn is None:
                 continue
-            acp_harnesses = [
-                key for key in (host.configured_harnesses or {}) if key.startswith("acp:")
-            ]
-            if (
-                harness_filter
-                and harness_filter.startswith("acp:")
-                and harness_filter not in acp_harnesses
-            ):
-                acp_harnesses.append(harness_filter)
-            for harness in (*model_option_harnesses(), *acp_harnesses):
+            harnesses = _catalog_harnesses(host.configured_harnesses)
+            if harness_filter and harness_filter.startswith("acp:"):
+                harnesses.add(harness_filter)
+            for harness in sorted(harnesses):
                 if harness_filter is not None and harness != harness_filter:
                     continue
                 if not _harness_configured(host, harness):
@@ -272,6 +399,7 @@ def create_calling_defaults_router(
                         semaphore=semaphore,
                         host_id=host.host_id,
                         harness=harness,
+                        refresh="force",
                     )
                 )
         if syncs:
@@ -287,6 +415,7 @@ def create_calling_defaults_router(
         request: Request,
         host_id: str | None = Query(default=None),
         harness: str | None = Query(default=None),
+        cached_only: bool = Query(default=False),
     ) -> CallingDefaultsCatalogsResponse:
         """Return the caller's own cached catalogs, stale rows included.
 
@@ -297,6 +426,7 @@ def create_calling_defaults_router(
         :param request: The incoming request, used to identify the caller.
         :param host_id: Optional filter narrowing the rows to one owned host.
         :param harness: Optional filter narrowing the rows to one harness.
+        :param cached_only: Read the shared store without starting any host probes.
         :returns: ``{"rows": [...]}`` for the caller's hosts.
         :raises OmnigentError: 401 unauthenticated, 404 for an unowned
             ``host_id`` filter.
@@ -317,6 +447,14 @@ def create_calling_defaults_router(
         )
         host_ids = [host.host_id for host in hosts]
         records = await asyncio.to_thread(catalog_store.list, host_ids)
+        if cached_only:
+            return CallingDefaultsCatalogsResponse(
+                rows=[
+                    _catalog_row(record, host_registry, legacy_agy_expiry=False)
+                    for record in records
+                    if wanted is None or record["harness"] == wanted
+                ],
+            )
         if wanted is None or wanted == _AGY_HARNESS:
             agy_records = {
                 row["host_id"]: row for row in records if row["harness"] == _AGY_HARNESS

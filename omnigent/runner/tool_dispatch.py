@@ -692,7 +692,16 @@ _POLICY_TOOLS = frozenset({"sys_add_policy", "sys_policy_registry"})
 _INSTRUCTION_LAYER_TOOLS = frozenset(
     {"sys_instruction_layers_read", "sys_instruction_layer_update"}
 )
-_PROJECT_SETTINGS_TOOLS = frozenset({"sys_project_settings_read", "sys_project_settings_update"})
+_PROJECT_SETTINGS_TOOLS = frozenset(
+    {
+        "sys_project_settings_read",
+        "sys_project_settings_update",
+        "sys_calling_defaults_read",
+        "sys_calling_defaults_update",
+        "sys_model_overrides_read",
+        "sys_model_overrides_clear",
+    }
+)
 _SESSION_CHOICE_TOOLS = frozenset(
     {"sys_session_choice_read", "sys_session_choice_update", "sys_quota_floor"}
 )
@@ -9531,6 +9540,44 @@ async def _execute_project_settings_tool(
         args = json.loads(arguments)
         if not isinstance(args, dict):
             raise ValueError("arguments must be an object")
+        if tool_name in {"sys_model_overrides_read", "sys_model_overrides_clear"}:
+            from omnigent.server.routes.model_overrides import (
+                ModelOverrideClear,
+                ModelOverrideSelection,
+            )
+
+            url = "/v1/calling-defaults/model-overrides"
+            if tool_name.endswith("clear"):
+                ModelOverrideClear.model_validate(args)
+                response = await server_client.post(f"{url}/clear", json=args, timeout=60.0)
+            elif "targets" in args:
+                ModelOverrideSelection.model_validate(args)
+                response = await server_client.post(f"{url}/preview", json=args, timeout=60.0)
+            else:
+                if args.keys() - {"after"}:
+                    raise ValueError("Unexpected model override read arguments")
+                response = await server_client.get(url, params=args, timeout=30.0)
+            if response.status_code != 200:
+                return json.dumps(
+                    {"error": f"server returned {response.status_code}", "details": response.text}
+                )
+            return json.dumps(response.json())
+        if tool_name in {"sys_calling_defaults_read", "sys_calling_defaults_update"}:
+            url = "/v1/me/calling-defaults"
+            if tool_name == "sys_calling_defaults_read":
+                if args:
+                    raise ValueError("sys_calling_defaults_read takes no arguments")
+                response = await server_client.get(url, timeout=30.0)
+            else:
+                from omnigent.server.routes.account_calling_defaults import AccountDefaultsPatch
+
+                AccountDefaultsPatch.model_validate(args)
+                response = await server_client.patch(url, json=args, timeout=30.0)
+            if response.status_code != 200:
+                return json.dumps(
+                    {"error": f"server returned {response.status_code}", "details": response.text}
+                )
+            return json.dumps(response.json())
         required = {"project_id"}
         fields = (
             {"project_id", "expected_revision", "project", "host", "orchestration"}

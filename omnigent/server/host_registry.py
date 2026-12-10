@@ -584,6 +584,7 @@ class HostConnection:
     # default-public policy so only genuine sandboxes count as managed.
     registered_with_managed_token: bool = False
     recovery_task: asyncio.Task[None] | None = None
+    model_catalog_refreshes: dict[str, asyncio.Task[None]] = field(default_factory=dict)
     pending_launches: dict[str, asyncio.Future[HostLaunchResult]] = field(
         default_factory=dict,
     )

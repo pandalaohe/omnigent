@@ -150,7 +150,10 @@ from omnigent.server.routes._host_launch import routed_slice_key
 from omnigent.server.routes.agent_controls import create_agent_controls_router
 from omnigent.server.routes.artifacts import set_local_artifact_browser_cookie
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
-from omnigent.server.routes.calling_defaults import create_calling_defaults_router
+from omnigent.server.routes.calling_defaults import (
+    create_calling_defaults_router,
+    run_host_catalog_refresh,
+)
 from omnigent.server.routes.comments import create_comments_router
 from omnigent.server.routes.custom_agents import create_custom_agents_router
 from omnigent.server.routes.default_policies import create_default_policies_router
@@ -2577,7 +2580,7 @@ def create_app(
     from omnigent.runner.routing import RunnerRouter
     from omnigent.runner.transports.ws_tunnel.frames import RUNNER_IDLE_SHUTDOWN_CLOSE_REASON
     from omnigent.runner.transports.ws_tunnel.registry import RunnerSession, TunnelRegistry
-    from omnigent.server.host_registry import HostRegistry, RunnerExitReports
+    from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
     from omnigent.server.routes._host_launch import configure_host_sharding
 
     configure_host_sharding(host_sharded)
@@ -5725,7 +5728,9 @@ def create_app(
         dependencies=[Depends(require_json_content_type)],
         responses={
             **_preferences_error_responses,
-            409: {"description": "The usage pool groups changed before the edit was saved"},
+            409: {
+                "description": "Preference revision changed or a revisioned endpoint is required"
+            },
         },
         openapi_extra={
             "requestBody": {
@@ -5741,6 +5746,11 @@ def create_app(
         """Atomically merge or remove one namespace for the current user."""
         store = _preferences_store()
         owner, create_if_missing = _preferences_owner(request)
+        if namespace == "calling_defaults":
+            raise StarletteHTTPException(
+                status_code=409,
+                detail="Calling defaults require revisioned updates. Reload the settings page.",
+            )
         _check_preference_write_rate(owner)
         # Older servers use the default detail when they reject the new patch format.
         body = await _read_preferences_body(
@@ -7845,6 +7855,14 @@ def create_app(
             if connection is not None and host_session_recoverer is not None:
                 host_session_recoverer.schedule_retirement(connection)
 
+        model_refresh_limit = asyncio.Semaphore(4)
+
+        async def _refresh_model_catalog(connection: HostConnection) -> None:
+            if host_model_catalog_cache_store is not None:
+                await run_host_catalog_refresh(
+                    connection, host_registry, host_model_catalog_cache_store, model_refresh_limit
+                )
+
         app.include_router(
             create_host_tunnel_router(
                 host_registry,
@@ -7863,6 +7881,7 @@ def create_app(
                     host_session_recoverer.recover if host_session_recoverer is not None else None
                 ),
                 on_host_connect=_on_host_connected,
+                on_model_catalog_refresh=_refresh_model_catalog,
                 on_host_disconnect=_on_hosts_changed,
                 on_host_update=_on_hosts_changed,
                 conversation_store=conversation_store,

@@ -1,6 +1,143 @@
 {
   "components": {
     "schemas": {
+      "AccountDefaultsBatchPatch": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "title": "Expected Revision",
+            "type": "string"
+          },
+          "patches": {
+            "items": {
+              "$ref": "#/components/schemas/AccountDefaultsRowPatch"
+            },
+            "maxItems": 200,
+            "minItems": 1,
+            "title": "Patches",
+            "type": "array"
+          }
+        },
+        "required": [
+          "expected_revision",
+          "patches"
+        ],
+        "title": "AccountDefaultsBatchPatch",
+        "type": "object"
+      },
+      "AccountDefaultsFields": {
+        "additionalProperties": false,
+        "properties": {
+          "effort": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Effort"
+          },
+          "host_wins": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host Wins"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "permission": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Permission"
+          },
+          "speed": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Speed"
+          }
+        },
+        "title": "AccountDefaultsFields",
+        "type": "object"
+      },
+      "AccountDefaultsPatch": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "title": "Expected Revision",
+            "type": "string"
+          },
+          "fields": {
+            "$ref": "#/components/schemas/AccountDefaultsFields"
+          },
+          "harness": {
+            "title": "Harness",
+            "type": "string"
+          },
+          "host_id": {
+            "title": "Host Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "host_id",
+          "harness",
+          "fields",
+          "expected_revision"
+        ],
+        "title": "AccountDefaultsPatch",
+        "type": "object"
+      },
+      "AccountDefaultsRowPatch": {
+        "additionalProperties": false,
+        "properties": {
+          "fields": {
+            "$ref": "#/components/schemas/AccountDefaultsFields"
+          },
+          "harness": {
+            "title": "Harness",
+            "type": "string"
+          },
+          "host_id": {
+            "title": "Host Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "host_id",
+          "harness",
+          "fields"
+        ],
+        "title": "AccountDefaultsRowPatch",
+        "type": "object"
+      },
       "AccountPriceOverride": {
         "additionalProperties": false,
         "properties": {
@@ -9275,6 +9412,121 @@
           "content"
         ],
         "title": "MessageData",
+        "type": "object"
+      },
+      "ModelOverrideClear": {
+        "additionalProperties": false,
+        "properties": {
+          "confirmation": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "maxProperties": 200,
+            "title": "Confirmation",
+            "type": "object"
+          },
+          "expected_revisions": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "maxProperties": 200,
+            "title": "Expected Revisions",
+            "type": "object"
+          },
+          "targets": {
+            "items": {
+              "$ref": "#/components/schemas/ModelOverrideTarget"
+            },
+            "maxItems": 200,
+            "minItems": 1,
+            "title": "Targets",
+            "type": "array"
+          }
+        },
+        "required": [
+          "targets",
+          "expected_revisions",
+          "confirmation"
+        ],
+        "title": "ModelOverrideClear",
+        "type": "object"
+      },
+      "ModelOverrideReplace": {
+        "additionalProperties": false,
+        "properties": {
+          "expected_revision": {
+            "title": "Expected Revision",
+            "type": "string"
+          },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
+          "target": {
+            "$ref": "#/components/schemas/ModelOverrideTarget"
+          }
+        },
+        "required": [
+          "target",
+          "expected_revision",
+          "model"
+        ],
+        "title": "ModelOverrideReplace",
+        "type": "object"
+      },
+      "ModelOverrideSelection": {
+        "additionalProperties": false,
+        "properties": {
+          "targets": {
+            "items": {
+              "$ref": "#/components/schemas/ModelOverrideTarget"
+            },
+            "maxItems": 200,
+            "minItems": 1,
+            "title": "Targets",
+            "type": "array"
+          }
+        },
+        "required": [
+          "targets"
+        ],
+        "title": "ModelOverrideSelection",
+        "type": "object"
+      },
+      "ModelOverrideTarget": {
+        "additionalProperties": false,
+        "properties": {
+          "harness": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Harness"
+          },
+          "host_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host Id"
+          },
+          "project_id": {
+            "title": "Project Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "project_id"
+        ],
+        "title": "ModelOverrideTarget",
         "type": "object"
       },
       "ModelUsage": {
@@ -23691,6 +23943,18 @@
             "description": "New config object to replace the stored one. `None` leaves it unchanged; an empty object `{}` clears the stored defaults.",
             "title": "Config"
           },
+          "expected_config": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Expected Config"
+          },
           "name": {
             "anyOf": [
               {
@@ -29354,6 +29618,17 @@
               ],
               "title": "Harness"
             }
+          },
+          {
+            "description": "Read the shared store without starting any host probes.",
+            "in": "query",
+            "name": "cached_only",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Cached Only",
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -29379,6 +29654,182 @@
           }
         },
         "summary": "List Calling Default Catalogs",
+        "tags": [
+          "calling_defaults"
+        ]
+      }
+    },
+    "/v1/calling-defaults/model-overrides": {
+      "get": {
+        "operationId": "read_v1_calling_defaults_model_overrides_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "After"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Read",
+        "tags": [
+          "calling_defaults"
+        ]
+      }
+    },
+    "/v1/calling-defaults/model-overrides/clear": {
+      "post": {
+        "operationId": "clear_v1_calling_defaults_model_overrides_clear_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ModelOverrideClear"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Clear",
+        "tags": [
+          "calling_defaults"
+        ]
+      }
+    },
+    "/v1/calling-defaults/model-overrides/preview": {
+      "post": {
+        "operationId": "preview_v1_calling_defaults_model_overrides_preview_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ModelOverrideSelection"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Preview",
+        "tags": [
+          "calling_defaults"
+        ]
+      }
+    },
+    "/v1/calling-defaults/model-overrides/replace": {
+      "post": {
+        "operationId": "replace_v1_calling_defaults_model_overrides_replace_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ModelOverrideReplace"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Replace",
         "tags": [
           "calling_defaults"
         ]
@@ -33395,6 +33846,113 @@
         "summary": "Get Settings"
       }
     },
+    "/v1/me/calling-defaults": {
+      "get": {
+        "operationId": "read_v1_me_calling_defaults_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Read V1 Me Calling Defaults Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Read",
+        "tags": [
+          "calling_defaults"
+        ]
+      },
+      "patch": {
+        "operationId": "update_v1_me_calling_defaults_patch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AccountDefaultsPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Update V1 Me Calling Defaults Patch",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update",
+        "tags": [
+          "calling_defaults"
+        ]
+      }
+    },
+    "/v1/me/calling-defaults/batch": {
+      "patch": {
+        "operationId": "update_batch_v1_me_calling_defaults_batch_patch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AccountDefaultsBatchPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Update Batch V1 Me Calling Defaults Batch Patch",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Batch",
+        "tags": [
+          "calling_defaults"
+        ]
+      }
+    },
     "/v1/me/digests/preview": {
       "post": {
         "operationId": "preview_digest_v1_me_digests_preview_post",
@@ -33915,7 +34473,7 @@
             "description": "Authentication required or account deleted"
           },
           "409": {
-            "description": "The usage pool groups changed before the edit was saved"
+            "description": "Preference revision changed or a revisioned endpoint is required"
           },
           "413": {
             "description": "Request body exceeds the preferences limit"
