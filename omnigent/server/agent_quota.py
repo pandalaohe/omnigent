@@ -142,6 +142,9 @@ class UsageAccountGroupError(ValueError):
     """An account group or route claim violates structural or uniqueness rules."""
 
 
+_ENDPOINT_ID_RE = re.compile(r"^ep-[0-9a-f]{12}$")
+
+
 @dataclass(frozen=True)
 class _RouteTarget:
     host_id: str | None = None
@@ -210,15 +213,18 @@ def _parse_route_target(route: str) -> _RouteTarget:
                 return _RouteTarget(
                     host_id=host_id,
                     product=product,
-                    model=mod_name or provider_val,
+                    model=mod_name or None,
                     full_model=provider_val,
-                    route_prefix=prefix,
+                    route_prefix=prefix or None,
+                    endpoint=prefix if _ENDPOINT_ID_RE.fullmatch(prefix) else None,
                 )
+            if provider_val and _ENDPOINT_ID_RE.fullmatch(provider_val):
+                return _RouteTarget(host_id=host_id, product=product, endpoint=provider_val)
             route_val = provider_val if provider_val and provider_val != "default" else None
             return _RouteTarget(
                 host_id=host_id,
                 product=product,
-                model=route_val,
+                model=None,
                 full_model=route_val,
                 route_prefix=route_val,
             )
@@ -2505,6 +2511,8 @@ class AgentQuotaService:
                     )
                     result["codex"] = pool_quota
             else:
+                from omnigent.models.model_reference import canonical_pool
+
                 default_pool, native_codex_pool = self._codex_official_pool(
                     choice, model_groups, accounts
                 )
@@ -2523,7 +2531,15 @@ class AgentQuotaService:
                 )
                 if active_pool is None:
                     result["codex"] = AgentQuota("unknown", None, None, (), reason="no_report")
-                elif has_explicit_pool or active_pool != default_pool:
+                elif (
+                    has_explicit_pool
+                    or active_pool != default_pool
+                    or any(
+                        canonical_pool(aid, model_groups) == active_pool
+                        and _has_active_account_group(rec) is not None
+                        for aid, rec in accounts
+                    )
+                ):
                     pool_quota, _ = self._pool_agent_quota(
                         context.host_id,
                         active_pool,
@@ -2718,8 +2734,8 @@ class AgentQuotaService:
 
         matching: list[tuple[int, float, str, dict[str, Any]]] = []
         for account_id, record in accounts:
-            if canonical_pool(account_id, model_groups) == pool_id and not _silent_account(
-                record, now
+            if canonical_pool(account_id, model_groups) == pool_id and (
+                not _silent_account(record, now) or _has_active_account_group(record) is not None
             ):
                 rec_host = record.get("host_id")
                 host_rank = 1 if host_id is not None and rec_host == host_id else 0
@@ -2735,13 +2751,18 @@ class AgentQuotaService:
         if _has_active_account_group(record) is not None and context is not None:
             group_view = self.resolve_quota_view(context.owner_id, matched_id, None, now)
             if group_view is not None:
+                source_ts = float(
+                    group_view.read_at
+                    if group_view.read_at is not None
+                    else _account_sort_ts(record)
+                )
                 if (
                     allow_native_codex
                     and record.get("product") == "codex"
                     and raw_native_codex is not None
                     and raw_native_codex.reason != "no_report"
                     and raw_native_codex_ts is not None
-                    and raw_native_codex_ts > float(group_view.read_at or 0)
+                    and raw_native_codex_ts > source_ts
                 ):
                     return raw_native_codex, True
                 if group_view.state == "disabled":
@@ -3100,8 +3121,8 @@ class AgentQuotaService:
 
         matching: list[tuple[int, float, str, dict[str, Any]]] = []
         for account_id, record in accounts:
-            if canonical_pool(account_id, model_groups) == active_pool and not _silent_account(
-                record, now
+            if canonical_pool(account_id, model_groups) == active_pool and (
+                not _silent_account(record, now) or _has_active_account_group(record) is not None
             ):
                 rec_host = record.get("host_id")
                 host_rank = 1 if context.host_id is not None and rec_host == context.host_id else 0
@@ -3109,6 +3130,7 @@ class AgentQuotaService:
 
         reported_limits: dict[str, Any] | None = None
         reported_ts = 0.0
+        has_group_source = False
         if matching:
             _, _, matched_id, record = max(matching, key=lambda item: (item[0], item[1]))
             rejection = record.get("quota_source_rejection")
@@ -3118,14 +3140,28 @@ class AgentQuotaService:
                     "provider_usage_limits": None,
                     "pool": active_pool,
                 }
-            reported_limits = self._provider_usage_limits_from_account(
-                matched_id, active_pool, record, accounts=accounts, now=now, owner_id=owner_id
-            )
-            reported_ts = (
-                float(reported_limits["captured_at"])
-                if reported_limits is not None
-                else float(record.get("read_at") or 0)
-            )
+            if _has_active_account_group(record) is not None:
+                has_group_source = True
+                group_view = self.resolve_quota_view(owner_id, matched_id, None, now)
+                if group_view is not None:
+                    reported_limits = self._provider_usage_limits_from_view(
+                        matched_id, active_pool, group_view, now=now
+                    )
+                    reported_ts = float(
+                        group_view.read_at
+                        if group_view.read_at is not None
+                        else _account_sort_ts(record)
+                    )
+            else:
+                reported_limits = self._provider_usage_limits_from_account(
+                    matched_id,
+                    active_pool,
+                    record,
+                    accounts=accounts,
+                    now=now,
+                    owner_id=owner_id,
+                )
+                reported_ts = float(record.get("read_at") or 0)
 
         if allow_native_codex and fresh_native is not None:
             raw_native_ts = fresh_native.get("captured_at")
@@ -3134,7 +3170,7 @@ class AgentQuotaService:
                 if isinstance(raw_native_ts, (int, float)) and not isinstance(raw_native_ts, bool)
                 else 0.0
             )
-            if reported_limits is not None and reported_ts > native_ts:
+            if (reported_limits is not None or has_group_source) and reported_ts > native_ts:
                 return {
                     "rate_limits": None,
                     "provider_usage_limits": reported_limits,
@@ -3421,13 +3457,12 @@ class AgentQuotaService:
             if decl is None:
                 continue
             group_decls[account_id] = decl
-            if not _silent_account(record, now):
-                for member in decl.members:
-                    if member.account_id is not None:
-                        member_of_map[member.account_id].append(account_id)
+            for member in decl.members:
+                if member.account_id is not None:
+                    member_of_map[member.account_id].append(account_id)
 
         leaf_views: dict[str, UsageAccountView] = {}
-        rejection_views: dict[str, UsageAccountView] = {}
+        raw_rejections: dict[str, QuotaSourceRejection] = {}
         for account_id, record in sorted(account_records):
             prod = record.get("product")
             if prod == "codex":
@@ -3439,7 +3474,7 @@ class AgentQuotaService:
                 )
             else:
                 native_for_account = [item for item in display_records if item[1] == prod]
-            leaf = self._reported_account(
+            leaf_views[account_id] = self._reported_account(
                 account_id,
                 record,
                 native_for_account,
@@ -3448,41 +3483,50 @@ class AgentQuotaService:
                 now,
                 account_records,
             )
-            leaf_views[account_id] = leaf
             raw_rej = record.get("quota_source_rejection")
             if isinstance(raw_rej, dict) and _fresh(raw_rej, now):
-                rejection_views[account_id] = leaf.model_copy(
-                    update={"quota_source_rejection": QuotaSourceRejection.model_validate(raw_rej)}
-                )
+                raw_rejections[account_id] = QuotaSourceRejection.model_validate(raw_rej)
 
         limits_map = {
             **settings.session_choice.limits,
             **canonical_pool_values(settings.session_choice.limits, model_groups),
         }
-        resolved: dict[str, UsageAccountView] = {}
+        top_resolved: dict[str, UsageAccountView] = {}
+        member_resolved: dict[str, UsageAccountView] = {}
 
-        def eval_view(aid: str, visiting: set[str]) -> UsageAccountView | None:
-            if aid in resolved:
-                return resolved[aid]
+        def _decorate_rejected(aid: str, view: UsageAccountView) -> UsageAccountView:
+            rejection = raw_rejections.get(aid)
+            if rejection is not None and view.quota_source_rejection is None:
+                return view.model_copy(update={"quota_source_rejection": rejection})
+            return view
+
+        def eval_view(
+            aid: str, visiting: set[str], *, for_member: bool
+        ) -> UsageAccountView | None:
+            if aid in top_resolved:
+                return member_resolved[aid] if for_member else top_resolved[aid]
             if aid not in group_decls:
-                return rejection_views.get(aid) or leaf_views.get(aid)
+                leaf = leaf_views.get(aid)
+                if leaf is None:
+                    return None
+                return _decorate_rejected(aid, leaf) if for_member else leaf
             record = by_id_record[aid]
             base_leaf = leaf_views[aid]
-            if _silent_account(record, now) or aid in visiting:
-                resolved[aid] = base_leaf
-                return base_leaf
+            if aid in visiting:
+                return _decorate_rejected(aid, base_leaf) if for_member else base_leaf
             decl = group_decls[aid]
             next_visiting = visiting | {aid}
             member_views: dict[str, UsageAccountView] = {}
             for member in decl.members:
                 if member.account_id is not None:
-                    member_view = eval_view(member.account_id, next_visiting)
+                    member_view = eval_view(member.account_id, next_visiting, for_member=True)
                     if member_view is not None:
                         member_views[member.account_id] = member_view
             group_sec = (record.get("sections") or {}).get("account_group") or {}
             sec_fresh_until = group_sec.get("fresh_until")
             router_fresh = (
                 not group_sec.get("cleared")
+                and not _silent_account(record, now)
                 and isinstance(sec_fresh_until, (int, float))
                 and not isinstance(sec_fresh_until, bool)
                 and now <= float(sec_fresh_until)
@@ -3515,32 +3559,61 @@ class AgentQuotaService:
             combined.source_at = base_leaf.source_at
             combined.hosts = base_leaf.hosts
             combined.models = base_leaf.models
-            obs_list = [
-                item
-                for item in (
-                    base_leaf._pool_observations,
-                    *(
-                        mv._pool_observations or (mv.freshness == "fresh", mv.read_at)
-                        for mv in member_views.values()
-                    ),
-                )
-                if item is not None
-            ]
-            if combined.freshness == "fresh" or combined.read_at is not None:
-                obs_list.append((combined.freshness == "fresh", combined.read_at))
+            obs_list: list[tuple[bool, float | None]] = []
+            if base_leaf._pool_observations is not None:
+                obs_list.append(base_leaf._pool_observations)
+            for mv in member_views.values():
+                if mv.state == "disabled" or mv.quota_source_rejection is not None:
+                    continue
+                if mv._pool_observations is not None:
+                    obs_list.append(mv._pool_observations)
+                elif mv.windows or mv.balances:
+                    obs_list.append((mv.freshness == "fresh", mv.read_at))
             if obs_list:
                 combined._pool_observations = (
                     any(flag for flag, _ in obs_list),
                     max((ts for _, ts in obs_list if ts is not None), default=None),
                 )
-            resolved[aid] = combined
-            return combined
+            top_resolved[aid] = combined
+            member_resolved[aid] = _decorate_rejected(aid, combined)
+            return member_resolved[aid] if for_member else combined
 
         all_views: dict[str, UsageAccountView] = {}
         for account_id, _ in sorted(account_records):
-            all_views[account_id] = eval_view(account_id, set()) or leaf_views[account_id]
+            all_views[account_id] = (
+                eval_view(account_id, set(), for_member=False) or leaf_views[account_id]
+            )
         sorted_members = {aid: sorted(groups) for aid, groups in member_of_map.items()}
         return all_views, sorted_members
+
+    def _normalize_route_target(self, owner: str, route: str) -> _RouteTarget:
+        target = _parse_route_target(route)
+        if target.product is None:
+            return target
+        known_products = {"claude", "codex", "antigravity", "pi"}
+        if target.product in known_products:
+            return target
+        from omnigent.runtime.instruction_layers import quota_product_for_harness
+        from omnigent.server.routes._sessions.helpers import _resolve_harness_impl
+
+        host_caps = self._host_capabilities(owner, target.host_id)
+        probe = Conversation(
+            id="",
+            created_at=0,
+            updated_at=0,
+            root_conversation_id="",
+            agent_id=target.product,
+        )
+        normalized = quota_product_for_harness(
+            _resolve_harness_impl(
+                probe,
+                agent_store=self.agent_store,
+                agent_cache=self.agent_cache,
+                preserve_acp_namespace=True,
+            ),
+            host_capabilities=host_caps,
+        )
+        return replace(target, product=normalized)
 
     @staticmethod
     def _matching_route_claim(
@@ -3550,7 +3623,7 @@ class AgentQuotaService:
     ) -> str | None:
         best: tuple[tuple[int, int, int, float, str], str] | None = None
         for account_id, record in account_records:
-            if _silent_account(record, now):
+            if _silent_account(record, now) and _has_active_account_group(record) is None:
                 continue
             rejection = record.get("quota_source_rejection")
             if isinstance(rejection, dict) and _fresh(rejection, now):
@@ -3570,7 +3643,7 @@ class AgentQuotaService:
                 claim = RouteClaim.model_validate(raw_route)
             except ValidationError:
                 continue
-            if target.product is not None and claim.product != target.product:
+            if not target.product or claim.product != target.product:
                 continue
             specificity = 0
             if claim.host_id is not None:
@@ -3593,15 +3666,9 @@ class AgentQuotaService:
             if claim.launcher and target.is_launcher is False:
                 continue
             if claim.models:
-                model_candidates = [
-                    c for c in (target.model, target.full_model, target.route_prefix) if c
-                ]
-                prefix_lens = [
-                    len(pref)
-                    for cand in model_candidates
-                    for pref in claim.models
-                    if cand.startswith(pref)
-                ]
+                if not target.model:
+                    continue
+                prefix_lens = [len(pref) for pref in claim.models if target.model.startswith(pref)]
                 if not prefix_lens:
                     continue
                 bucket_flag = 1
@@ -3661,7 +3728,9 @@ class AgentQuotaService:
         for aid, view in all_views.items():
             view.member_of = list(member_of_map.get(aid, ()))
 
-        target = _parse_route_target(route) if route is not None else _RouteTarget()
+        target = (
+            self._normalize_route_target(owner, route) if route is not None else _RouteTarget()
+        )
         if route is not None:
             claimed_id = self._matching_route_claim(target, all_owner_records, now)
             if claimed_id is not None and claimed_id in all_views:
@@ -3719,16 +3788,32 @@ class AgentQuotaService:
             else None
         )
         if native_product is not None:
-            matching_native = [item for item in display_records if item[1] == native_product]
+            matching_native = [
+                item
+                for item in display_records
+                if item[1] == native_product
+                and (target.host_id is None or item[0] in {None, target.host_id})
+            ]
             if matching_native:
                 native_id = (
                     codex_native_pool
                     if native_product == "codex" and codex_native_pool.startswith("native:")
                     else None
                 )
-                return self._native_account(
+                native_view = self._native_account(
                     native_product, matching_native, tiers, settings, now, account_id=native_id
                 )
+                if route is not None and native_view.route is None:
+                    return native_view.model_copy(
+                        update={
+                            "route": RouteView(
+                                label=native_view.display_name,
+                                source="account",
+                                state=_route_state_for_view(native_view),
+                            )
+                        }
+                    )
+                return native_view
         return None
 
     def overview(
@@ -4771,7 +4856,7 @@ class AgentQuotaService:
         ):
             available = cards
         if available:
-            selected = min(available, key=lambda card: (card[0], card[1]))[4]
+            selected = min(available, key=lambda card: (card[0], card[2] / card[3], card[1]))[4]
             projected.append(
                 selected.model_copy(
                     update={

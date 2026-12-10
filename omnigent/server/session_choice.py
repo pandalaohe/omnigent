@@ -1225,7 +1225,24 @@ def tile_line(
         and w.remaining_pct is not None
         and w.remaining_pct <= 0
     ]
-    if not live_balance and (full or not reading.windows):
+    if reading.group is not None:
+        if reading.state == "unknown":
+            return replace(result, reason=reading.reason)
+        if reading.state == "exhausted" and not live_balance:
+            base = effective_line if usable and effective_line is not None else result
+            return replace(
+                base,
+                state="exhausted",
+                clears_at=(
+                    reading.group.next_available_at
+                    if reading.group.next_available_at is not None
+                    else max((w.resets_at for w in full if w.resets_at is not None), default=None)
+                ),
+                read_at=max(
+                    (w._read_at for w in full if w._read_at is not None), default=base.read_at
+                ),
+            )
+    elif not live_balance and (full or not reading.windows):
         base = effective_line if usable and effective_line is not None else result
         return replace(
             base,
