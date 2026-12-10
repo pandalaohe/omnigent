@@ -85,7 +85,7 @@ class SessionLivenessStore:
         """Refresh the changed session and the affected ancestry in one transaction.
 
         *known* carries the changed session's own conversation fields when the caller
-        just wrote them (a create), so the refresh does not read that row back.
+        just wrote them (a create), so the first refresh does not read that row back.
 
         Lock each metadata row before reading its children. Concurrent changes
         serialize at the first common ancestor, with locks always leaf to root.
@@ -108,11 +108,14 @@ class SessionLivenessStore:
                     return runner_edge is None
                 if seed and current == session_id and row.liveness_seeded:
                     return True
+                # A caller's snapshot is trusted only for the row's first refresh; any
+                # edge that already ran saw a newer row (an archive or reparent).
+                use_known = known is not None and current == session_id and not row.liveness_seeded
                 row.liveness_seeded = True
                 with self._conversation_rows(session) as ap_session:
                     own = (
                         known
-                        if known is not None and current == session_id
+                        if use_known
                         else ap_session.execute(
                             select(
                                 conv.archived,

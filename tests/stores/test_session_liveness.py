@@ -16,7 +16,7 @@ from omnigent.server import session_live_state
 from omnigent.server.attention.reminders import ReminderStore
 from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
 from omnigent.server.scheduled.schedule import timer_rule
-from omnigent.session_liveness import RunnerLivenessEdge
+from omnigent.session_liveness import LivenessInputs, RunnerLivenessEdge
 from omnigent.stores.conversation_store import RUNNER_LIVENESS_TTL_S
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -408,3 +408,25 @@ def test_mysql_parent_refresh_observes_the_other_child_commit(db_uri):
     finally:
         event.remove(engine, "after_cursor_execute", pause_after_read)
     assert store.get_many(RESERVED_USER_LOCAL, {parent}, (), now=NOW + 120) == {parent: "children"}
+
+
+def test_known_create_fields_never_overwrite_a_newer_projection(db_uri):
+    conversations = SqlAlchemyConversationStore(db_uri)
+    store = SessionLivenessStore(conversations)
+    sid = _seed(db_uri)
+    created = LivenessInputs(
+        archived=False,
+        root_conversation_id=sid,
+        parent_conversation_id=None,
+        updated_at=int(NOW) - 500,
+        agent_id=uuid4().hex,
+    )
+    with Session(get_or_create_engine(db_uri)) as db, db.begin():
+        db.execute(update(SqlConversation).where(SqlConversation.id == sid).values(archived=True))
+    # The archive's edge refreshes first; the create's edge arrives later with its snapshot.
+    store.refresh(sid, now=NOW)
+    store.refresh(sid, now=NOW, known=created)
+    with Session(get_or_create_engine(db_uri)) as db:
+        row = db.get(SqlConversationMetadata, (0, sid))
+        assert row is not None
+        assert row.liveness_state == "archived"
