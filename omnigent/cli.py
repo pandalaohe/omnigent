@@ -12784,6 +12784,24 @@ def _silence_broken_stdout() -> None:
     sys.stdout = io.StringIO()
 
 
+@host.command("id")
+@click.option("--json", "json_output", is_flag=True, help="Emit the host identity as JSON.")
+def host_id(json_output: bool) -> None:
+    """Print the effective identity of the local host."""
+    from omnigent.host.identity import load_host_identity_if_present
+
+    try:
+        identity = load_host_identity_if_present()
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        identity = None
+    if identity is None:
+        raise click.ClickException("No local host identity is configured.")
+    if json_output:
+        click.echo(json.dumps({"host_id": identity.host_id, "name": identity.name}))
+    else:
+        click.echo(f"{identity.host_id}  {identity.name}")
+
+
 @host.command("load")
 @click.option("--json", "json_output", is_flag=True, help="Emit the local load contract as JSON.")
 def host_load(json_output: bool) -> None:

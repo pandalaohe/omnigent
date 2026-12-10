@@ -1,0 +1,71 @@
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+
+
+def test_route_discovery_keeps_no_credential_bearing_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.usage.routes import read_harness_routes
+
+    (tmp_path / "config.toml").write_text(
+        'model_provider = "relay"\n'
+        'openai_base_url = "https://test-login@private-sentinel.example.test/a"\n'
+        "[model_providers.relay]\n"
+        'base_url = "https://relay.example.test/path-sentinel/v1?key=query-sentinel"\n'
+        'experimental_bearer_token = "bearer-sentinel"\n'
+    )
+    (tmp_path / "settings.json").write_text(
+        json.dumps(
+            {
+                "env": {
+                    "ANTHROPIC_BASE_URL": "http://user-sentinel@localhost:8080/v1",
+                    "ANTHROPIC_AUTH_TOKEN": "env-sentinel",
+                },
+            }
+        )
+    )
+    monkeypatch.delenv("ANTHROPIC_BASE_URL", raising=False)
+
+    codex = read_harness_routes("codex", tmp_path)
+    claude = read_harness_routes("claude", tmp_path)
+    assert codex.default_provider == "relay"
+    assert not codex.official
+    assert codex.providers == {
+        "relay": "ep-"
+        + hashlib.sha256(b"https://relay.example.test/path-sentinel/v1").hexdigest()[:12],
+        "openai": "ep-"
+        + hashlib.sha256(b"https://private-sentinel.example.test/a").hexdigest()[:12],
+    }
+    assert claude.providers == {
+        "default": "ep-" + hashlib.sha256(b"http://localhost:8080/v1").hexdigest()[:12],
+    }
+    assert "sentinel" not in repr((codex, claude))
+
+
+@pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "0.0.0.0", "[::1]", "[::]"])
+def test_loopback_and_bind_addresses_share_the_route(host: str) -> None:
+    from omnigent.usage.routes import endpoint_hint, endpoint_id
+
+    url = f"http://{host}:8080/v1/"
+    assert endpoint_id(url) == "ep-" + hashlib.sha256(b"http://localhost:8080/v1").hexdigest()[:12]
+    assert endpoint_hint(url) == "本机:8080"
+
+
+def test_provider_route_resolves_model_prefix_and_config_default() -> None:
+    from omnigent.server.session_choice import provider_route
+    from omnigent.usage.routes import HarnessRoutes
+
+    routes = {
+        "codex": HarnessRoutes(default_provider="relay", providers={"relay": "ep-0123456789ab"})
+    }
+    for model in ("relay/gpt-5", "gpt-5", None):
+        assert json.loads(
+            provider_route("host", "agent", model, product="codex", host_routes=routes)
+        ) == [
+            "host",
+            "agent",
+            "ep-0123456789ab",
+        ]
