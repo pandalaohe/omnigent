@@ -26,6 +26,7 @@ from omnigent.llms.errors import (
     detect_request_size_overflow,
     is_request_size_rejection,
 )
+from omnigent.usage.limit_errors import provider_limit_error as provider_limit_error
 
 __all__ = [
     "TERMINAL_CLOSED_OUTSIDE_OMNIGENT",
