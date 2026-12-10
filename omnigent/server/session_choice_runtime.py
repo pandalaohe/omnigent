@@ -8,7 +8,7 @@ import json
 import logging
 import time
 from collections.abc import AsyncIterator, Mapping
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC
 from typing import Any, Literal
@@ -670,6 +670,13 @@ def choice_record(session: Conversation) -> dict[str, Any] | None:
     return record if isinstance(record, dict) else None
 
 
+class ProviderRouteLimited(HTTPException):
+    def __init__(self) -> None:
+        super().__init__(
+            409, {"code": "provider_route_limited", "message": "Provider route is limited"}
+        )
+
+
 def _route_snapshot_store(app):
     return getattr(getattr(app.state, "agent_quota_service", None), "snapshot_store", None)
 
@@ -701,6 +708,45 @@ def _hydrate_route_holds(
         prune=prune,
         visible=lambda route: _reported_route(app, owner, route),
     )
+
+
+async def admit_ordinary_route(app: Any, session: Conversation, host: str) -> None:
+    """Apply route limits at the host admission seam for a session without a choice receipt."""
+    if choice_record(session) is not None:
+        return
+    from omnigent.server.session_collab import collab_owner_for
+
+    owner = await asyncio.to_thread(
+        collab_owner_for, session, app.state.conversation_store, app.state.permission_store
+    )
+    async with app.state.child_cap_locks.hold(f"owner:{owner}"):
+        now = time.time()
+        store = _route_snapshot_store(app)
+        state = state_for(app)
+        await asyncio.to_thread(_hydrate_route_holds, app, state, owner, now)
+        if not state.route_holds.has_routes(owner):
+            return
+        identity = await asyncio.to_thread(session_identity, app, session)
+        identity = replace(identity, host=host)
+        settings = SessionChoice()
+        groups = {}
+        if identity.product == "codex" and "/" in (identity.model or ""):
+            with suppress(HTTPException):
+                settings = await asyncio.to_thread(choice_settings, app, owner)
+            groups = await asyncio.to_thread(
+                read_provider_groups, getattr(app.state, "user_preferences_store", None), owner
+            )
+        route = _session_provider_route(
+            app,
+            session,
+            identity,
+            identity.model,
+            settings.codex_route_pools,
+            groups,
+            use_launched=False,
+        )
+        if not await asyncio.to_thread(state.route_holds.claim_probe, owner, route, store, now):
+            raise ProviderRouteLimited()
 
 
 async def record_quota_exhaustion(

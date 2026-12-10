@@ -3210,6 +3210,7 @@ def register_core_routes(
             resolve_launch_timeout_s,
         )
         from omnigent.server.routes._sessions.helpers import retained_runner_ids
+        from omnigent.server.session_choice_runtime import ProviderRouteLimited
 
         with creation_stage("create_acl_ms"):
             target = await asyncio.to_thread(
@@ -3228,7 +3229,11 @@ def register_core_routes(
         retained = await asyncio.to_thread(
             retained_runner_ids, conversation_store, host_id, session_id
         )
-        await host_registry.admit_launch(conn, session_id)
+        try:
+            await host_registry.admit_launch(conn, session_id)
+        except ProviderRouteLimited:
+            # Create already committed the session and its initial input.
+            return None
         binding_token = secrets.token_urlsafe(32)
         runner_id = token_bound_runner_id(binding_token)
         # Atomic bind (WHERE runner_id IS NULL) closes the TOCTOU.
@@ -7536,6 +7541,7 @@ def register_core_routes(
             for key in labels_to_set
             if _may_collate_to(key, LAUNCHED_ENDPOINT_LABEL, prefix=False)
         ]
+        endpoint_update: tuple[str, str] | None = None
         if endpoint_keys:
             from omnigent.runner.identity import token_bound_runner_id
 
@@ -7554,7 +7560,7 @@ def register_core_routes(
             ):
                 raise OmnigentError("Invalid launched endpoint", code=ErrorCode.INVALID_INPUT)
             labels_to_set.pop(endpoint_keys[0])
-            labels_to_set[LAUNCHED_ENDPOINT_LABEL] = json.dumps([bound, value]) if value else ""
+            endpoint_update = (bound, value)
         from omnigent.server.session_collab import (
             AGENT_SESSION_HEADER,
             require_session_action_allowed,
@@ -9630,7 +9636,6 @@ def register_core_routes(
             pinned_label_key(user_id),
             muted_label_key(user_id),
             LAUNCHED_MODEL_LABEL,
-            LAUNCHED_ENDPOINT_LABEL,
         ):
             if labels_to_set.get(_clear_key) == "":
                 labels_to_set = {k: v for k, v in labels_to_set.items() if k != _clear_key}
@@ -9639,6 +9644,31 @@ def register_core_routes(
             await asyncio.to_thread(conversation_store.delete_label, session_id, _clear_key)
         if labels_to_set:
             await asyncio.to_thread(conversation_store.set_labels, session_id, labels_to_set)
+        if endpoint_update is not None:
+            endpoint_runner, endpoint = endpoint_update
+            encoded = json.dumps([endpoint_runner, endpoint])
+            for _ in range(2):
+                current = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+                if current is None or current.runner_id != endpoint_runner:
+                    break
+                expected = current.labels.get(LAUNCHED_ENDPOINT_LABEL)
+                if expected is None:
+                    saved = await asyncio.to_thread(
+                        conversation_store.insert_label_if_absent,
+                        session_id,
+                        LAUNCHED_ENDPOINT_LABEL,
+                        encoded,
+                    )
+                    if saved == encoded:
+                        break
+                elif await asyncio.to_thread(
+                    conversation_store.compare_and_set_label,
+                    session_id,
+                    LAUNCHED_ENDPOINT_LABEL,
+                    expected,
+                    encoded,
+                ):
+                    break
         if runtime_runner_deferred:
             # Only seed a cold runner after validating and saving the selections.
             if effort is not None or clear_effort:

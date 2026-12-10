@@ -25,7 +25,7 @@ import secrets
 import threading
 import time
 from _thread import LockType
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -749,6 +749,7 @@ class HostRegistry:
         self.launch_authorizer: (
             Callable[[str, str, str | None, str | None, bool, str | None], None] | None
         ) = None
+        self.route_launch_authorizer: Callable[[str, str], Awaitable[None]] | None = None
         self.connection_observer: Callable[[HostConnection, bool], None] | None = None
 
     def _note_connection(self, conn: HostConnection, connected: bool) -> None:
@@ -1167,6 +1168,7 @@ class HostRegistry:
         *,
         allow_unbound: bool = False,
         transfer_from_host_id: str | None = None,
+        retry_same_launch: bool = False,
     ) -> None:
         """Reauthorize immediately before a new runner binding is created."""
         if self.launch_authorizer is not None:
@@ -1179,6 +1181,8 @@ class HostRegistry:
                 allow_unbound,
                 transfer_from_host_id,
             )
+        if self.route_launch_authorizer is not None and not retry_same_launch:
+            await self.route_launch_authorizer(conn.host_id, session_id)
 
     def send_text(self, conn: HostConnection, data: str) -> None:
         """Enqueue a text frame for sending to the host.

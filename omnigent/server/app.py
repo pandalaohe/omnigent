@@ -3762,6 +3762,15 @@ def create_app(
                 )
 
     host_registry.launch_authorizer = _admit_host_launch
+
+    async def _admit_ordinary_route(host_id: str, session_id: str) -> None:
+        from omnigent.server.session_choice_runtime import admit_ordinary_route
+
+        session = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+        if session is not None:
+            await admit_ordinary_route(app, session, host_id)
+
+    host_registry.route_launch_authorizer = _admit_ordinary_route
     app.state.agent_store = agent_store
     app.state.artifact_store = artifact_store
     app.state.conversation_store = conversation_store

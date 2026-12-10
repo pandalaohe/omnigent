@@ -9052,7 +9052,7 @@ async def _launch_runner_on_host_locked(
                     and replacement is not host_conn
                 ):
                     # send_text rejected before enqueue; reuse this binding and frame once.
-                    await host_registry.admit_launch(replacement, conv.id)
+                    await host_registry.admit_launch(replacement, conv.id, retry_same_launch=True)
                     host_conn = replacement
                     continue
                 _logger.warning(
