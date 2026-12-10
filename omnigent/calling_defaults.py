@@ -284,16 +284,23 @@ def resolve_calling(
         )
         native = sdk_native_parent(target)
         for candidate_harness, suffix in ((target, ""), (native, "_native")):
+            canonical = _canonical_harness(candidate_harness)
+            entry = _project_harness_entry(
+                project_config, host_id, candidate_harness
+            ) or _project_harness_entry(project_config, host_id, canonical)
             if (
                 not suffix
-                and agent_id is not None
-                and agent_id == default_agent_id
-                and default_harness is not None
-                and _canonical_harness(candidate_harness) == default_harness
+                and entry
+                and (
+                    field in (entry.get("harness_wide") or ())
+                    or (
+                        agent_id is not None
+                        and agent_id == default_agent_id
+                        and default_harness is not None
+                        and canonical == default_harness
+                    )
+                )
             ):
-                entry = _project_harness_entry(
-                    project_config, host_id, candidate_harness
-                ) or _project_harness_entry(project_config, host_id, default_harness)
                 value = normalize(_setting(entry.get(field)) if entry else None)
                 if value is not None:
                     return value, "project_host"
@@ -302,6 +309,10 @@ def resolve_calling(
                 and not suffix
                 and agent_id is not None
                 and agent_id == _project_legacy(project_config, "agent_id")
+                and (
+                    target is None
+                    or _canonical_harness(target) == _canonical_harness(agent_harness(agent_id))
+                )
             ):
                 value = _project_legacy(project_config, "model")
                 if value is not None:
@@ -821,7 +832,7 @@ def validate_project_calling_defaults(value: object) -> dict:
                 base = f"calling_defaults[{host_id!r}].harnesses[{harness!r}]"
                 if not isinstance(entry, dict):
                     raise _invalid(f"{base} must be an object")
-                unknown = set(entry) - {"model", "effort", "speed", "permission"}
+                unknown = set(entry) - {"model", "effort", "speed", "permission", "harness_wide"}
                 if unknown:
                     raise _invalid(f"{base} has unknown key {next(iter(unknown))!r}")
                 clean_entry: dict = {}
@@ -853,6 +864,14 @@ def validate_project_calling_defaults(value: object) -> dict:
                     if not isinstance(permission, str) or permission not in values:
                         raise _invalid(f"{base}.permission must be one of {sorted(values)}")
                     clean_entry["permission"] = permission
+                if "harness_wide" in entry:
+                    scoped = entry["harness_wide"]
+                    if not isinstance(scoped, list) or any(
+                        not isinstance(field, str) or field not in clean_entry for field in scoped
+                    ):
+                        raise _invalid(f"{base}.harness_wide must name stored fields")
+                    if scoped:
+                        clean_entry["harness_wide"] = list(dict.fromkeys(scoped))
                 clean_harnesses[harness] = clean_entry
             clean["harnesses"] = clean_harnesses
         validated[host_id] = clean

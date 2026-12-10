@@ -283,6 +283,31 @@ def test_project_native_entry_does_not_apply_to_sdk_agent_under_d6() -> None:
     assert result.sources["model"] == "master_native"
 
 
+def test_new_project_harness_fields_apply_independently_of_default_agent():
+    project = {
+        "calling_defaults": {
+            "workstation": {
+                "agent_id": "legacy-agent",
+                "harnesses": {
+                    "codex": {
+                        "model": "project-model",
+                        "effort": "high",
+                        "harness_wide": ["model"],
+                    }
+                },
+            }
+        }
+    }
+    result = _resolve(
+        explicit={"agent_id": "codex-sdk"},
+        explicit_fields={"agent_id"},
+        project_config=project,
+        master={"workstation": {"codex": {"model": "inherited-model", "effort": "low"}}},
+    )
+    assert (result.model, result.effort) == ("project-model", "low")
+    assert result.sources["model"] == "project_host"
+
+
 def test_no_defaults_anywhere() -> None:
     """Scenario 7: with no entries the explicit agent survives and fields stay unset."""
     result = _resolve(
