@@ -8,6 +8,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
+from omnigent.server.agent_quota import QuotaContext
 from omnigent.server.auth import RESERVED_USER_LOCAL, UnifiedAuthProvider
 from omnigent.server.routes.agent_quota import create_agent_quota_router
 from omnigent.stores.host_store import HostStore
@@ -208,7 +209,43 @@ async def test_s3_validation_errors_and_host_ownership(db_uri):
                 "/v1/me/usage/accounts/unlabelled-2", json=unlabelled, headers=_headers(OWNER)
             )
         ).status_code == 422
-        # Expired catch-all claim (observed + 600 < now) does not block reassignment.
+        # Differing only in `launcher` for the same catch-all selectors also collides (422).
+        assert (
+            await client.put(
+                "/v1/me/usage/accounts/unlabelled-2",
+                json={
+                    **unlabelled,
+                    "route": {**unlabelled["route"], "launcher": True},
+                },
+                headers=_headers(OWNER),
+            )
+        ).status_code == 422
+        # A windows-only push changing source does not alter the stored route claim's publisher.
+        assert (
+            await client.put(
+                "/v1/me/usage/accounts/unlabelled-1",
+                json={
+                    "schema_version": 2,
+                    "observed_at": now + 1,
+                    "source": "later-src",
+                    "windows": [],
+                },
+                headers=_headers(OWNER),
+            )
+        ).status_code == 200
+        assert (
+            await client.put(
+                "/v1/me/usage/accounts/unlabelled-2", json=unlabelled, headers=_headers(OWNER)
+            )
+        ).status_code == 422
+        assert (
+            await client.put(
+                "/v1/me/usage/accounts/unlabelled-3",
+                json=unlabelled | {"source": "later-src"},
+                headers=_headers(OWNER),
+            )
+        ).status_code == 200
+        # Expired catch-all claim (observed + 600 < now) allows reassignment in either order.
         stale_claim = {
             "schema_version": 2,
             "observed_at": now - 601,
@@ -224,6 +261,13 @@ async def test_s3_validation_errors_and_host_ownership(db_uri):
             await client.put(
                 "/v1/me/usage/accounts/exp-2",
                 json=stale_claim | {"observed_at": now},
+                headers=_headers(OWNER),
+            )
+        ).status_code == 200
+        assert (
+            await client.put(
+                "/v1/me/usage/accounts/exp-3",
+                json=stale_claim | {"account_group": {"members": [{"account_id": "m-exp"}]}},
                 headers=_headers(OWNER),
             )
         ).status_code == 200
@@ -290,14 +334,24 @@ async def test_s3_per_section_ordering_null_clear_and_multi_host(db_uri):
         assert stored["report"]["route"]["host_id"] == HOST
         assert stored["host_id"] == HOST
 
-        # Delayed windows from host-b updates sections["windows"]["host_id"] without re-homing.
+        # Delayed windows from host-b updates sections["windows"]["host_id"] without re-homing,
+        # and projects quotas to host-b rather than host-a.
         resp_old_win = await client.put(
             "/v1/me/usage/accounts/pool-1",
             json={
                 "schema_version": 2,
                 "observed_at": now + 150,
                 "host_id": "b" * 32,
-                "windows": [{"id": "weekly", "kind": "weekly", "percent_used": 50.0}],
+                "product": "claude",
+                "windows": [
+                    {
+                        "id": "weekly",
+                        "kind": "weekly",
+                        "percent_used": 100.0,
+                        "window_minutes": 10080,
+                        "resets_at": now + 3600,
+                    }
+                ],
             },
         )
         assert resp_old_win.status_code == 200
@@ -305,6 +359,15 @@ async def test_s3_per_section_ordering_null_clear_and_multi_host(db_uri):
         stored = service.snapshot_store.read(RESERVED_USER_LOCAL)["usage.account.pool-1"]
         assert stored["host_id"] == HOST
         assert stored["sections"]["windows"]["host_id"] == "b" * 32
+        _, host_a_quotas = service.quotas(
+            QuotaContext(RESERVED_USER_LOCAL, HOST, product="claude"), now=now + 200
+        )
+        _, host_b_quotas = service.quotas(
+            QuotaContext(RESERVED_USER_LOCAL, "b" * 32, product="claude"), now=now + 200
+        )
+        assert "claude" not in host_a_quotas
+        assert host_b_quotas["claude"].state == "exhausted"
+        assert host_b_quotas["claude"].windows[0].remaining_pct == 0.0
 
         # Null dissolves both sections, and older or equal-timestamp report cannot resurrect them.
         resp_clear = await client.put(

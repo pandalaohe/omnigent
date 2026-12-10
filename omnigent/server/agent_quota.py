@@ -478,6 +478,13 @@ def _account_routing_snapshot(
     }
 
 
+def _windows_host_id(record: dict[str, Any]) -> str | None:
+    windows_section = (record.get("sections") or {}).get("windows")
+    if isinstance(windows_section, dict) and windows_section.get("host_id") is not None:
+        return windows_section.get("host_id")
+    return record.get("host_id")
+
+
 def _is_weekly_window(window: UsageWindow) -> bool:
     if window.kind == "weekly_model":
         return False
@@ -1113,15 +1120,16 @@ class AgentQuotaService:
                     self._accounts[key] = record
                     self._dirty[(key[0], owner, self._account_key(account_id))] = record
                     if snapshot is not None:
+                        windows_host = _windows_host_id(record)
                         self._reselect_account_projection(
-                            (key[0], owner, record.get("host_id"), record["product"]),
+                            (key[0], owner, windows_host, record["product"]),
                             previous.get("routing_snapshot"),
                             snapshot,
                         )
                 if snapshot is not None:
                     self._store_snapshot(
                         owner,
-                        record.get("host_id"),
+                        _windows_host_id(record),
                         record["product"],
                         snapshot,
                         now=time.time() if now is None else now,
@@ -1242,7 +1250,6 @@ class AgentQuotaService:
             claim.host_id,
             claim.endpoint,
             tuple(sorted(set(claim.model_prefixes))),
-            bool(claim.launcher),
         )
         with self._lock:
             for key, rec in self._accounts.items():
@@ -1260,7 +1267,9 @@ class AgentQuotaService:
                     or now > float(other_fresh_until)
                 ):
                     continue
-                other_source = other_section.get("source") or rec.get("source")
+                other_source = (
+                    other_section["source"] if "source" in other_section else rec.get("source")
+                )
                 if other_source != publisher or other_route.get("models"):
                     continue
                 other_sig = (
@@ -1268,7 +1277,6 @@ class AgentQuotaService:
                     other_route.get("host_id"),
                     other_route.get("endpoint"),
                     tuple(sorted(set(other_route.get("model_prefixes") or ()))),
-                    bool(other_route.get("launcher")),
                 )
                 if other_sig == target_sig:
                     raise UsageAccountGroupError(
@@ -1590,27 +1598,37 @@ class AgentQuotaService:
                     "cleared": True,
                 }
                 continue
-            if name == "account_group":
-                assert isinstance(value, AccountGroupSection)
-                self._check_account_group_hierarchy(key[:2], account_id, value)
-                publisher = None
-            else:
-                assert isinstance(value, RouteClaim)
-                publisher = str(incoming_source)[:64] if incoming_source is not None else source
-                self._check_route_claim_uniqueness(key[:2], account_id, value, publisher, now)
-            stored[name] = value.model_dump(mode="json", exclude_none=True)
             section_fresh_until = (
                 min(float(report.fresh_until), observed + 600.0)
                 if report.fresh_until is not None
                 else observed + 600.0
             )
-            sections[name] = {
-                "observed_at": observed,
-                "last_attempt_at": observed,
-                "fresh_until": section_fresh_until,
-                "host_id": report.host_id or previous_host,
-                **({"source": publisher} if publisher is not None else {}),
-            }
+            if name == "account_group":
+                assert isinstance(value, AccountGroupSection)
+                self._check_account_group_hierarchy(key[:2], account_id, value)
+                sections[name] = {
+                    "observed_at": observed,
+                    "last_attempt_at": observed,
+                    "fresh_until": section_fresh_until,
+                    "host_id": report.host_id or previous_host,
+                }
+            else:
+                assert isinstance(value, RouteClaim)
+                publisher = (
+                    str(incoming_source)[:64]
+                    if incoming_source is not None
+                    else section.get("source", source)
+                )
+                if now <= section_fresh_until:
+                    self._check_route_claim_uniqueness(key[:2], account_id, value, publisher, now)
+                sections[name] = {
+                    "observed_at": observed,
+                    "last_attempt_at": observed,
+                    "fresh_until": section_fresh_until,
+                    "host_id": report.host_id or previous_host,
+                    "source": publisher,
+                }
+            stored[name] = value.model_dump(mode="json", exclude_none=True)
         record["sections"] = sections
         previous_rejection = record.get("quota_source_rejection") or {}
         rejection = report.quota_source_rejection
@@ -1908,13 +1926,16 @@ class AgentQuotaService:
                 record["sections"] = {
                     **preserved_sections,
                     "windows": {
-                        name: record.get(name)
-                        for name in (
-                            "read_at",
-                            "fresh_until",
-                            "last_attempt_at",
-                            "last_attempt_status",
-                        )
+                        "host_id": host_id,
+                        **{
+                            name: record.get(name)
+                            for name in (
+                                "read_at",
+                                "fresh_until",
+                                "last_attempt_at",
+                                "last_attempt_status",
+                            )
+                        },
                     },
                 }
             self._accounts[key] = record
@@ -1933,11 +1954,14 @@ class AgentQuotaService:
                     windows,
                 )
                 record["routing_snapshot"] = deepcopy(snapshot)
+                windows_host = _windows_host_id(record)
                 self._reselect_account_projection(
-                    (key[0], owner, host_id, product), previous.get("routing_snapshot"), snapshot
+                    (key[0], owner, windows_host, product),
+                    previous.get("routing_snapshot"),
+                    snapshot,
                 )
         if product is not None and snapshot is not None:
-            self._store_snapshot(owner, host_id, product, snapshot, now=now)
+            self._store_snapshot(owner, _windows_host_id(record), product, snapshot, now=now)
         return windows_written
 
     def _append_log(
@@ -2044,7 +2068,7 @@ class AgentQuotaService:
             self._dirty[(key[0], owner, self._account_key(account_id))] = _DELETE
             product = record.get("product")
             if isinstance(product, str):
-                self._rebuild_projection(key[0], owner, record.get("host_id"), product)
+                self._rebuild_projection(key[0], owner, _windows_host_id(record), product)
             return True
 
     def _rebuild_projection(
@@ -2055,7 +2079,7 @@ class AgentQuotaService:
             if (
                 key[:2] == (workspace, owner)
                 and record.get("product") == product
-                and record.get("host_id") == host_id
+                and _windows_host_id(record) == host_id
                 and isinstance(record.get("routing_snapshot"), dict)
             ):
                 candidates.append(record["routing_snapshot"])
@@ -4782,7 +4806,7 @@ class AgentQuotaService:
                 if key[:2] == scope and isinstance(record.get("routing_snapshot"), dict)
             }
             slots.update(
-                (record.get("host_id"), record["product"])
+                (_windows_host_id(record), record["product"])
                 for key, record in self._accounts.items()
                 if key[:2] == scope and isinstance(record.get("product"), str)
             )
