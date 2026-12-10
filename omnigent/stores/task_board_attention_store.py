@@ -9,7 +9,7 @@ from datetime import datetime
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import (
@@ -419,7 +419,7 @@ class AttentionStore:
         project_settings: Callable[[str | None], dict[str, Any]] | None = None,
         session_lookup: Callable[[str], Conversation | None] | None = None,
     ) -> dict[str, Any]:
-        def read(session: Session) -> tuple[dict[str, dict[str, Any]], dict[str, float]]:
+        def read(session: Session) -> dict[str, dict[str, Any]]:
             statement = select(SqlTaskBoardAttention).where(
                 *self.board._scope(SqlTaskBoardAttention, owner)
             )
@@ -431,38 +431,12 @@ class AttentionStore:
                 statement = statement.where(
                     SqlTaskBoardAttention.board_mark.in_(BOARD_MARK_VALUES)
                 )
-            rows_map = {row.ref: _data(row.ref, row) for row in session.scalars(statement)}
-            mark_pairs: list[tuple[str, str]] = []
-            for row_ref, row_data in rows_map.items():
-                if row_data.get("board_mark") in BOARD_MARK_VALUES:
-                    parsed_ref = parse_ref(row_ref)
-                    if isinstance(parsed_ref, ItemRef) and parsed_ref.source_id != NATIVE_SOURCE:
-                        mark_pairs.append((parsed_ref.source_id, parsed_ref.uid))
-            mark_changed_at: dict[str, float] = {}
-            for offset in range(0, len(mark_pairs), 200):
-                chunk = mark_pairs[offset : offset + 200]
-                for item_src, item_uid, changed_at in session.execute(
-                    select(
-                        SqlTaskBoardItem.source_id,
-                        SqlTaskBoardItem.uid,
-                        SqlTaskBoardItem.changed_at,
-                    ).where(
-                        *self.board._scope(SqlTaskBoardItem, owner),
-                        or_(
-                            *(
-                                and_(
-                                    SqlTaskBoardItem.source_id == src_id,
-                                    SqlTaskBoardItem.uid == uid,
-                                )
-                                for src_id, uid in chunk
-                            )
-                        ),
-                    )
-                ):
-                    mark_changed_at[f"{item_src}/{item_uid}"] = float(changed_at)
-            return rows_map, mark_changed_at
+            if cursor and filter in {"starred", "watched", "marked"}:
+                statement = statement.where(SqlTaskBoardAttention.ref > cursor)
+            statement = statement.order_by(SqlTaskBoardAttention.ref)
+            return {row.ref: _data(row.ref, row) for row in session.scalars(statement)}
 
-        annotations, mark_changed_at = self.board._read("list_attention", read)
+        annotations = self.board._read("list_attention", read)
         annotation_only = filter in {None, "starred", "watched", "closed_unticked", "marked"}
         references = set()
         if annotation_only:
@@ -470,10 +444,12 @@ class AttentionStore:
                 parsed = parse_ref(ref)
                 if isinstance(parsed, ItemRef):
                     references.add((parsed.source_id, parsed.uid))
+        mark_changed_at: dict[str, float] = {}
         items, partial = self.board.read_committed(
             owner,
             refs=references if annotation_only else None,
             progress=set(OPEN_PROGRESS) if not annotation_only else None,
+            _changed_at=mark_changed_at,
         )
         by_ref = {f"{item['omnigent.ai:source']}/{item['uid']}": item for item in items}
         now = time.time()

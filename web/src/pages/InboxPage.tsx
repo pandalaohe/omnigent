@@ -46,6 +46,7 @@ import type { AutomationFailure } from "@/lib/scheduledTasksApi";
 import { describeRunFailure } from "@/lib/scheduleText";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { attentionHubAvailable, isFeatureEnabled } from "@/lib/capabilities";
+import { useViewerId } from "@/hooks/useViewerId";
 import {
   recordReminderReceipt,
   useUnifiedSchedule,
@@ -275,7 +276,9 @@ export function InboxPage() {
   const serverInfo = useServerInfo();
   const taskDetailsEnabled = isFeatureEnabled(serverInfo, "automations_v2");
   const hubEnabled = attentionHubAvailable(serverInfo);
-  const scheduleQuery = useUnifiedSchedule("user", hubEnabled && identityReady);
+  const viewerId = useViewerId();
+  const remindersAllowed = hubEnabled && identityReady && viewerId !== null;
+  const scheduleQuery = useUnifiedSchedule("user", remindersAllowed);
   const [resolvedReminderKeys, setResolvedReminderKeys] = useState<Record<string, boolean>>({});
   const [busyReminderKey, setBusyReminderKey] = useState<string | null>(null);
   const [storedFilter, setFilter] = useState<InboxFilter>(readInboxFilter);
@@ -391,7 +394,7 @@ export function InboxPage() {
   const showSuggestions = filter !== "awaiting";
 
   const reminderItems = (
-    hubEnabled && identityReady ? (scheduleQuery.data?.unconfirmed_deliveries ?? []) : []
+    remindersAllowed ? (scheduleQuery.data?.unconfirmed_deliveries ?? []) : []
   ).filter((entry) => {
     if (entry.target && entry.target !== "user") return false;
     const key = entry.delivery_id ?? entry.event_id;

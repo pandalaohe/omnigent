@@ -25,7 +25,8 @@ import { useTaskLookup } from "./TaskBoardCardBlocks";
 const detailRows = vi.hoisted(() => ({ rows: [] as BoardSession[] }));
 vi.mock("./taskBoardNative", async (importOriginal) => ({
   ...(await importOriginal<typeof TaskBoardNative>()),
-  useBoardSessionDetails: () => detailRows.rows.map((data) => ({ data })),
+  useBoardSessionDetails: (ids: string[]) =>
+    detailRows.rows.filter((data) => ids.includes(data.id)).map((data) => ({ data })),
 }));
 afterEach(() => {
   cleanup();
@@ -919,14 +920,23 @@ it("renders recorded waiting note with age, 'Not counted' prompt + Clear note wh
     expect.stringContaining("session-arch"),
   );
 
-  // An unlisted older (>72h) archived 32-hex session resolved only via session detail still renders View transcript.
+  // An unlisted older (>72h) archived session (32-hex, dashed UUID, and legacy conv_ prefix)
+  // requests its canonical 32-hex ID via useBoardSessionDetails and renders View transcript.
   cleanup();
   const oldHexId = "0123456789abcdef0123456789abcdef";
+  const dashedId = "01234567-89ab-cdef-0123-456789abcdef";
+  const prefixedHex = "fedcba9876543210fedcba9876543210";
+  const prefixedId = `conv_${prefixedHex}`;
   detailRows.rows = [
     {
       ...archivedSession,
       id: oldHexId,
       title: "Older archived detail",
+    },
+    {
+      ...archivedSession,
+      id: prefixedHex,
+      title: "Legacy prefixed archived detail",
     },
   ];
   render(
@@ -939,9 +949,14 @@ it("renders recorded waiting note with age, 'Not counted' prompt + Clear note wh
             "omnigent.ai:waiting": undefined,
             "omnigent.ai:workedBy": [
               {
-                session: oldHexId,
+                session: dashedId,
                 from: "2026-11-01T00:00:00Z",
                 to: "2026-11-01T02:00:00Z",
+              },
+              {
+                session: prefixedId,
+                from: "2026-11-01T03:00:00Z",
+                to: "2026-11-01T04:00:00Z",
               },
             ],
             "omnigent.ai:sourceDisplay": undefined,
@@ -954,11 +969,49 @@ it("renders recorded waiting note with age, 'Not counted' prompt + Clear note wh
       </MemoryRouter>
     </QueryClientProvider>,
   );
-  expect(screen.getByRole("link", { name: /View transcript/i })).toHaveAttribute(
-    "href",
-    expect.stringContaining(oldHexId),
-  );
+  const transcriptLinks = screen.getAllByRole("link", { name: /View transcript/i });
+  expect(transcriptLinks.some((el) => el.getAttribute("href")?.includes(oldHexId))).toBe(true);
+  expect(transcriptLinks.some((el) => el.getAttribute("href")?.includes(prefixedHex))).toBe(true);
   detailRows.rows = [];
+
+  // boardMark="closed" or "shelved" aligns header state, lifecycle, and state block.
+  cleanup();
+  const { container: closedContainer } = render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter>
+        <TaskBoardDetail
+          inSidePanel
+          task={stoppedTask}
+          tasks={[stoppedTask]}
+          sessions={[]}
+          boardMark="closed"
+          onSelect={() => {}}
+          onClose={() => {}}
+        />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  expect(closedContainer.querySelector(".tb-dc-state")?.textContent).toContain("Completed");
+  expect(closedContainer.querySelector(".tb-card-state")?.textContent).toContain("Closed");
+
+  cleanup();
+  const { container: shelvedContainer } = render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter>
+        <TaskBoardDetail
+          inSidePanel
+          task={stoppedTask}
+          tasks={[stoppedTask]}
+          sessions={[]}
+          boardMark="shelved"
+          onSelect={() => {}}
+          onClose={() => {}}
+        />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  expect(shelvedContainer.querySelector(".tb-dc-state")?.textContent).toContain("Shelved");
+  expect(shelvedContainer.querySelector(".tb-card-state")?.textContent).toContain("Shelved");
 
   // When a task has neither a live nor a stopped session, show Not counted notice + New session + Clear note.
   cleanup();

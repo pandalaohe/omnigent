@@ -921,4 +921,116 @@ def test_tree_large_project_counts_older_stopped_session(db_uri: str) -> None:
     assert proj["nowComputed"] is True
     assert proj["open"] == 506
     assert proj["stopped"] == 1
+    assert "stoppedPartial" not in proj
     assert engine is not None
+
+
+def test_tree_large_project_stopped_scan_not_starved_by_other_projects(db_uri: str) -> None:
+    """Stopped sessions in other projects must not starve opened-project stopped counts."""
+    from omnigent.db.db_models import SqlConversation, SqlConversationMetadata
+    from omnigent.server.task_board import tree as tree_mod
+    from omnigent.stores.session_liveness_store import SessionLivenessStore
+
+    now_dt = NOW
+    now_ts = now_dt.timestamp()
+    stale_dt = now_dt - timedelta(days=5)
+    earlier_dt = now_dt - timedelta(days=10)
+    store = TaskBoardStore(db_uri)
+    convs = SqlAlchemyConversationStore(db_uri)
+    liveness = SessionLivenessStore(convs)
+    perm_store = SqlAlchemyPermissionStore(db_uri)
+    host_uuid = "cccc" * 8
+
+    other_sids = [f"{idx + 10:032x}" for idx in range(505)]
+    target_sid = "dddd" * 8
+    with store._writes("test_seed_starve_stopped") as db:
+        if db.get(SqlUser, (0, OWNER)) is None:
+            db.add(SqlUser(id=OWNER, is_admin=False))
+        for sid, dt in [
+            *((s, earlier_dt) for s in other_sids),
+            (target_sid, stale_dt),
+        ]:
+            db.add(
+                SqlConversation(
+                    id=sid,
+                    root_conversation_id=sid,
+                    agent_id="aaaa" * 8,
+                    title="Stopped",
+                    created_at=int(dt.timestamp()),
+                    updated_at=int(dt.timestamp()),
+                )
+            )
+            db.add(
+                SqlConversationMetadata(
+                    id=sid,
+                    host_id=host_uuid,
+                    workspace="/tmp/w",
+                )
+            )
+    for sid in other_sids:
+        perm_store.grant(OWNER, sid, LEVEL_OWNER)
+        liveness.refresh(sid, now=earlier_dt.timestamp())
+    perm_store.grant(OWNER, target_sid, LEVEL_OWNER)
+    liveness.refresh(target_sid, now=stale_dt.timestamp())
+
+    other_entries = [
+        _task(
+            f"other-stop-{idx:03d}",
+            updated=earlier_dt,
+            progress="in-process",
+            **{
+                "omnigent.ai:workedBy": [
+                    {"session": sid, "from": utc_text(earlier_dt.timestamp())}
+                ]
+            },
+        )
+        for idx, sid in enumerate(other_sids)
+    ]
+    store.write(
+        OWNER,
+        "other-stopped-src",
+        parse_report(
+            json.dumps(_group(*other_entries, title="Other Stopped")).encode(),
+            "application/jscalendar+json",
+            TaskBoardLimits(),
+        ),
+        earlier_dt,
+    )
+
+    target_entries = [
+        _task(f"idle-{i:03d}", updated=stale_dt, progress="in-process") for i in range(505)
+    ]
+    target_entries.append(
+        _task(
+            "target-stopped-1",
+            updated=stale_dt,
+            progress="in-process",
+            **{
+                "omnigent.ai:workedBy": [
+                    {"session": target_sid, "from": utc_text(stale_dt.timestamp())}
+                ]
+            },
+        )
+    )
+    store.write(
+        OWNER,
+        "target-stopped-src",
+        parse_report(
+            json.dumps(_group(*target_entries, title="Target Stopped")).encode(),
+            "application/jscalendar+json",
+            TaskBoardLimits(),
+        ),
+        stale_dt,
+    )
+
+    result = tree_mod.read_task_board_tree(
+        store,
+        OWNER,
+        project="src:target-stopped-src",
+        now=now_ts,
+        liveness_store=liveness,
+        online_hosts={host_uuid},
+    )
+    proj = next(p for p in result["projects"] if p["key"] == "src:target-stopped-src")
+    assert proj["stopped"] == 1
+    assert "stoppedPartial" not in proj

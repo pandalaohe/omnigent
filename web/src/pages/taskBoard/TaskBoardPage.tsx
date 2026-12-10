@@ -355,13 +355,23 @@ function TaskBoardContent({
     undefined,
     nativeAttentionOn && (!isOverviewSurface || panel !== null),
   );
+  const markedAttentionList = useAttentionList(
+    "marked",
+    undefined,
+    nativeAttentionOn && (!isOverviewSurface || panel !== null),
+  );
   const attentionItems = nativeAttentionOn
     ? (attentionList.data?.items ?? EMPTY_ATTENTION_ITEMS)
     : EMPTY_ATTENTION_ITEMS;
-  const attentionByRef = useMemo(
-    () => new Map<string, AttentionRowRecord>(attentionItems.map((row) => [row.ref, row])),
-    [attentionItems],
-  );
+  const attentionByRef = useMemo(() => {
+    const map = new Map<string, AttentionRowRecord>(attentionItems.map((row) => [row.ref, row]));
+    if (nativeAttentionOn) {
+      for (const row of markedAttentionList.data?.items ?? EMPTY_ATTENTION_ITEMS) {
+        map.set(row.ref, row);
+      }
+    }
+    return map;
+  }, [attentionItems, markedAttentionList.data?.items, nativeAttentionOn]);
 
   const mergedOverview = useMemo(() => {
     const raw = overviewQuery.data;
@@ -791,7 +801,6 @@ function TaskBoardContent({
             <TaskBoardOverviewWaitDrawer
               merged={mergedOverview}
               filterKind={overviewWaitKind}
-              tasks={tasks}
               nativeAttentionOn={nativeAttentionOn}
               onClose={sidePanel.close}
               onSelectTask={({ source, uid }) =>

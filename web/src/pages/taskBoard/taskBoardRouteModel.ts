@@ -116,7 +116,7 @@ export function routeState(
   boardMark?: "shelved" | "closed" | null,
 ): RouteState {
   const progress = taskProgress(task);
-  if (progress === "completed" || progress === "cancelled") return "done";
+  if (progress === "completed" || progress === "cancelled" || boardMark === "closed") return "done";
   if (progress === "failed") return "failed";
   if (task.keywords?.shelved || boardMark === "shelved") return "shelved";
   if (sessionsById) {

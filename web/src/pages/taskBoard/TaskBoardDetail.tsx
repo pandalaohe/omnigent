@@ -75,6 +75,38 @@ import { cardRelations, isLookupSummary } from "./taskBoardCardData";
 import "./taskBoardDetail.css";
 
 export const taskTitle = (task: BoardTask) => activityTaskName(task);
+
+const LEGACY_SESSION_ID_PREFIXES = new Set([
+  "ag",
+  "conv",
+  "host",
+  "pol",
+  "file",
+  "cmt",
+  "msg",
+  "fc",
+  "fco",
+  "err",
+  "rs",
+  "cmp",
+  "nt",
+  "rse",
+  "sc",
+  "tc",
+  "rd",
+  "agy_conv",
+]);
+
+function normalizeOmnigentSessionId(raw: string): string | null {
+  const compact = raw.trim().replace(/-/g, "").toLowerCase();
+  if (/^[0-9a-f]{32}$/.test(compact)) return compact;
+  const sep = compact.lastIndexOf("_");
+  if (sep > 0 && /^[0-9a-f]{32}$/.test(compact.slice(sep + 1))) {
+    const prefix = compact.slice(0, sep);
+    if (LEGACY_SESSION_ID_PREFIXES.has(prefix)) return compact.slice(sep + 1);
+  }
+  return null;
+}
 export function BoardDate({
   value,
   observed,
@@ -240,39 +272,72 @@ export function TaskBoardDetail({
     ]),
   ];
   const legacyIds = new Set(current["omnigent.ai:workedBy"]?.map((span) => span.session) ?? []);
-  const details = useBoardSessionDetails(
-    ids.filter(
-      (id) =>
-        sessions.some((s) => s.id === id) ||
-        current["omnigent.ai:source"] === "native" ||
-        /^[0-9a-f]{32}$/.test(id),
-    ),
-  );
+  const legacyNorms = new Set([...legacyIds].map((id) => normalizeOmnigentSessionId(id) ?? id));
+  const linkedNorms = new Set(ids.map((id) => normalizeOmnigentSessionId(id) ?? id));
   const baseById = useMemo(() => new Map(sessions.map((s) => [s.id, s])), [sessions]);
+  const baseByNorm = useMemo(() => {
+    const map = new Map<string, BoardSession>();
+    for (const s of sessions) {
+      const norm = normalizeOmnigentSessionId(s.id);
+      if (norm) map.set(norm, s);
+    }
+    return map;
+  }, [sessions]);
+  const detailQueryIds = [
+    ...new Set(
+      ids.flatMap((id) => {
+        const direct = baseById.get(id);
+        if (direct) return [direct.id];
+        const norm = normalizeOmnigentSessionId(id);
+        if (norm) return [baseByNorm.get(norm)?.id ?? norm];
+        return current["omnigent.ai:source"] === "native" ? [id] : [];
+      }),
+    ),
+  ];
+  const details = useBoardSessionDetails(detailQueryIds);
   const byId = new Map(baseById);
   details.forEach((detail) => {
     if (detail.data) {
-      const list = byId.get(detail.data.id);
-      byId.set(detail.data.id, list ? mergeBoardSessionDetail(list, detail.data) : detail.data);
+      const dNorm = normalizeOmnigentSessionId(detail.data.id);
+      const list = byId.get(detail.data.id) ?? (dNorm ? baseByNorm.get(dNorm) : undefined);
+      const key = list?.id ?? detail.data.id;
+      byId.set(key, list ? mergeBoardSessionDetail(list, detail.data) : detail.data);
     }
   });
   const groupColor = boardGroupColors(tasks).get(taskIdentity(current));
-  const rows = boardSessionRows([current], [...byId.values()]).filter(
-    (row) =>
-      ids.includes(row.session.id) &&
-      (row.task ? taskIdentity(row.task) === taskIdentity(current) : legacyIds.has(row.session.id)),
-  );
-  const linked = rows.map((row) => ({
-    ...row.session,
-    createdAt:
-      row.session.createdAt ||
-      current["omnigent.ai:workedBy"]?.find((span) => span.session === row.session.id)?.from ||
-      "",
-  }));
+  const rows = boardSessionRows([current], [...byId.values()]).filter((row) => {
+    const rowNorm = normalizeOmnigentSessionId(row.session.id) ?? row.session.id;
+    return (
+      (ids.includes(row.session.id) || linkedNorms.has(rowNorm)) &&
+      (row.task
+        ? taskIdentity(row.task) === taskIdentity(current)
+        : legacyIds.has(row.session.id) || legacyNorms.has(rowNorm))
+    );
+  });
+  const linked = rows.map((row) => {
+    const rowNorm = normalizeOmnigentSessionId(row.session.id) ?? row.session.id;
+    return {
+      ...row.session,
+      createdAt:
+        row.session.createdAt ||
+        current["omnigent.ai:workedBy"]?.find(
+          (span) =>
+            span.session === row.session.id ||
+            (normalizeOmnigentSessionId(span.session) ?? span.session) === rowNorm,
+        )?.from ||
+        "",
+    };
+  });
   const selected = linked.find((s) => s.id === selectedSessionId);
   const live = selected ?? linked.find((s) => s.status !== "archived");
   const asOf = resolvedSourceDisplay?.asOf ?? new Date(Date.now()).toISOString();
-  const state = routeState(current, byId);
+  const parsedAsOf = Date.parse(asOf);
+  const state = routeState(
+    current,
+    byId,
+    Number.isFinite(parsedAsOf) ? parsedAsOf : undefined,
+    boardMark,
+  );
   const StateIcon = detailStateIcons[state];
   const stamp = (value: string) =>
     formatDate(Date.parse(value), {

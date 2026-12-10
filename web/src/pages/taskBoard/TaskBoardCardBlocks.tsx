@@ -151,11 +151,12 @@ export function TaskStateBlock({
 }) {
   const state = routeState(task, sessionsById, now, boardMark);
   const boardState = boardRouteState(task, now, sessionsById, boardMark);
-  const lifecycle = !isOpenTask(task)
-    ? "done"
-    : task.keywords?.shelved || boardMark === "shelved"
-      ? "shelved"
-      : "open";
+  const lifecycle =
+    !isOpenTask(task) || boardMark === "closed"
+      ? "done"
+      : task.keywords?.shelved || boardMark === "shelved"
+        ? "shelved"
+        : "open";
   const spans = task["omnigent.ai:workedBy"]?.length ?? 0;
   const last = routeActivityMoment(task);
   const Icon = stateIcons[state];

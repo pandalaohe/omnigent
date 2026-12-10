@@ -21,6 +21,7 @@ import { InboxPage } from "./InboxPage";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import type * as approvalCard from "@/components/blocks/ApprovalCard";
+import type * as IdentityModule from "@/lib/identity";
 import type { ComponentProps } from "react";
 import type { Conversation } from "@/hooks/useConversations";
 import * as conversationsHook from "@/hooks/useConversations";
@@ -141,6 +142,29 @@ vi.mock("@/hooks/useProactiveAgentSettings", () => ({
   }),
 }));
 vi.mock("@/hooks/useCommentInbox", () => ({ useCommentInbox: vi.fn() }));
+vi.mock("@/lib/identity", async (importActual) => {
+  const actual = await importActual<typeof IdentityModule>();
+  return {
+    ...actual,
+    getCurrentUserId: () => viewerState.id,
+    resolveIdentity: async () => viewerState.id,
+    subscribeIdentity: (listener: () => void) => {
+      viewerState.listeners.add(listener);
+      return () => viewerState.listeners.delete(listener);
+    },
+  };
+});
+
+const viewerState = vi.hoisted(() => ({
+  id: "local" as string | null,
+  listeners: new Set<() => void>(),
+}));
+
+function setInboxTestViewer(next: string | null) {
+  viewerState.id = next;
+  for (const listener of viewerState.listeners) listener();
+}
+
 // Real exports (ApiError, codes) so failure handling sees genuine error types.
 vi.mock("@/lib/sessionsApi", async (importActual) => ({
   ...(await importActual<typeof sessionsApi>()),
@@ -274,6 +298,8 @@ function proactiveInboxStub(overrides: Record<string, unknown> = {}) {
 }
 
 beforeEach(() => {
+  viewerState.id = "local";
+  viewerState.listeners.clear();
   advisor.available = true;
   advisor.settings = { enabled: true, agent_id: "agent_advisor" };
   advisor.failed = false;
@@ -2280,41 +2306,56 @@ describe("agent suggestions", () => {
         });
       }
       if (url.startsWith("/v1/me/schedule")) {
+        const activeViewer = viewerState.id;
         return Response.json({
           deliveries: [],
           items: [],
-          unconfirmed_deliveries: [
-            {
-              event_id: "miss-1",
-              reminder_id: "rem-u1",
-              delivery_id: "del-u1",
-              ref: "native/task-rem-1",
-              status: "unconfirmed",
-              time: 1700000050,
-              target: "user",
-              text: "Confirm deploy freeze window",
-            },
-            {
-              event_id: "miss-2",
-              reminder_id: "rem-u2",
-              delivery_id: "del-u2",
-              ref: "native/task-rem-2",
-              status: "unconfirmed",
-              time: 1700000060,
-              target: "user",
-              text: "Rotate staging secrets",
-            },
-            {
-              event_id: "miss-3",
-              reminder_id: "rem-u3",
-              delivery_id: "del-u3",
-              ref: "native/task-rem-3",
-              status: "unconfirmed",
-              time: 1700000070,
-              target: "user",
-              text: "Close finished epic",
-            },
-          ],
+          unconfirmed_deliveries:
+            activeViewer === "bob@example.test"
+              ? [
+                  {
+                    event_id: "miss-bob",
+                    reminder_id: "rem-bob",
+                    delivery_id: "del-bob",
+                    ref: "native/task-bob",
+                    status: "unconfirmed",
+                    time: 1700000090,
+                    target: "user",
+                    text: "Bob isolated reminder",
+                  },
+                ]
+              : [
+                  {
+                    event_id: "miss-1",
+                    reminder_id: "rem-u1",
+                    delivery_id: "del-u1",
+                    ref: "native/task-rem-1",
+                    status: "unconfirmed",
+                    time: 1700000050,
+                    target: "user",
+                    text: "Confirm deploy freeze window",
+                  },
+                  {
+                    event_id: "miss-2",
+                    reminder_id: "rem-u2",
+                    delivery_id: "del-u2",
+                    ref: "native/task-rem-2",
+                    status: "unconfirmed",
+                    time: 1700000060,
+                    target: "user",
+                    text: "Rotate staging secrets",
+                  },
+                  {
+                    event_id: "miss-3",
+                    reminder_id: "rem-u3",
+                    delivery_id: "del-u3",
+                    ref: "native/task-rem-3",
+                    status: "unconfirmed",
+                    time: 1700000070,
+                    target: "user",
+                    text: "Close finished epic",
+                  },
+                ],
           excluded_sources: [],
           notes: "",
           window_minutes: 30,
@@ -2329,26 +2370,43 @@ describe("agent suggestions", () => {
 
     try {
       const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      // Failed / pending identity probe (viewer=null even with identityReady=true) must neither
+      // read /v1/me/schedule nor render any cached null-viewer schedule payload.
+      setInboxTestViewer(null);
       qc.setQueryData(
-        ["taskBoard", "schedule", "other-viewer@host", "user", "upcoming", "active-rem"],
+        [
+          "taskBoard",
+          "schedule",
+          JSON.stringify(["mount:0", "/", null]),
+          "user",
+          "upcoming",
+          "active-rem",
+        ],
         {
           unconfirmed_deliveries: [
             {
-              event_id: "leak-1",
-              reminder_id: "rem-leak",
-              delivery_id: "del-leak",
-              ref: "native/leak",
+              event_id: "leak-null",
+              reminder_id: "rem-null",
+              delivery_id: "del-null",
+              ref: "native/leak-null",
               status: "unconfirmed",
               time: 1700000000,
               target: "user",
-              text: "Leaked other viewer reminder",
+              text: "Null viewer cached leak",
             },
           ],
         },
       );
       renderPage(qc, false, true);
+      expect(screen.queryByText(/Null viewer cached leak/)).toBeNull();
+      expect(mockFetch.mock.calls.some(([req]) => String(req).startsWith("/v1/me/schedule"))).toBe(
+        false,
+      );
+
+      // Resolving viewer to Alice fetches and renders only Alice's reminders.
+      act(() => setInboxTestViewer("alice@example.test"));
       expect(await screen.findByText(/Confirm deploy freeze window/)).toBeInTheDocument();
-      expect(screen.queryByText(/Leaked other viewer reminder/)).toBeNull();
+      expect(screen.queryByText(/Null viewer cached leak/)).toBeNull();
       expect(screen.getAllByText("Reminder confirmation")).toHaveLength(3);
 
       fireEvent.click(screen.getAllByRole("button", { name: "Confirm" })[0]);
@@ -2399,6 +2457,11 @@ describe("agent suggestions", () => {
         ),
       );
       await waitFor(() => expect(screen.queryByText(/Close finished epic/)).toBeNull());
+
+      // Switching viewer to Bob on the same QueryClient isolates cache and renders Bob's reminders.
+      act(() => setInboxTestViewer("bob@example.test"));
+      expect(await screen.findByText(/Bob isolated reminder/)).toBeInTheDocument();
+      expect(screen.queryByText(/Confirm deploy freeze window/)).toBeNull();
     } finally {
       vi.unstubAllGlobals();
     }

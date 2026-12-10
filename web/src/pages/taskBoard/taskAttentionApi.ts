@@ -10,7 +10,14 @@ import { useBoardReadScope } from "./taskBoardRead";
 import { t } from "./taskBoardText";
 
 export type AttentionFilter =
-  "starred" | "watched" | "stalled" | "overdue" | "waiting_on_me" | "closed_unticked" | "stuck";
+  | "starred"
+  | "watched"
+  | "stalled"
+  | "overdue"
+  | "waiting_on_me"
+  | "closed_unticked"
+  | "stuck"
+  | "marked";
 
 export type CloseGateMode = "off" | "remind" | "block";
 export type DigestReason =
@@ -447,9 +454,10 @@ export function useAttentionList(
 ) {
   const info = useServerInfo();
   const cadence = useBoardCadence();
+  const viewerScope = useBoardReadScope();
   const enabled = enabledOverride ?? taskBoardNativeAttentionAvailable(info);
   const query = useInfiniteQuery({
-    queryKey: ["taskBoard", "attention", filter ?? "all", project ?? ""],
+    queryKey: ["taskBoard", "attention", viewerScope, filter ?? "all", project ?? ""],
     initialPageParam: undefined as string | undefined,
     queryFn: async ({ pageParam }) => {
       const params = new URLSearchParams();
@@ -489,9 +497,10 @@ export function useAttentionList(
 export function useAttentionItem(ref: string | null, enabledOverride?: boolean) {
   const info = useServerInfo();
   const cadence = useBoardCadence();
+  const viewerScope = useBoardReadScope();
   const enabled = Boolean(ref) && (enabledOverride ?? taskBoardNativeAttentionAvailable(info));
   return useQuery({
-    queryKey: ["taskBoard", "attentionItem", ref],
+    queryKey: ["taskBoard", "attentionItem", viewerScope, ref],
     queryFn: () =>
       attentionRequest<AttentionItemDetail>(
         `/v1/me/tasks/attention/item?${new URLSearchParams({ ref: ref! })}`,
@@ -505,9 +514,10 @@ export function useAttentionItem(ref: string | null, enabledOverride?: boolean) 
 
 export function useAttentionSettings(projectId?: string, enabledOverride?: boolean) {
   const info = useServerInfo();
+  const viewerScope = useBoardReadScope();
   const enabled = enabledOverride ?? taskBoardNativeAttentionAvailable(info);
   return useQuery({
-    queryKey: ["taskBoard", "attentionSettings", projectId ?? ""],
+    queryKey: ["taskBoard", "attentionSettings", viewerScope, projectId ?? ""],
     queryFn: () => {
       const params = new URLSearchParams();
       if (projectId) params.set("project", projectId);

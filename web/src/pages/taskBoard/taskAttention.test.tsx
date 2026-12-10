@@ -2300,18 +2300,6 @@ describe("D4 reminders: who/what/when/how and receipts", () => {
       });
       return Response.json({});
     });
-    const nativeTask: BoardTask = {
-      uid: "nat-1",
-      title: "Native stalled work",
-      progress: "in-process",
-      "omnigent.ai:source": "native",
-    };
-    const reportedTask: BoardTask = {
-      uid: "rep-1",
-      title: "Reported stalled work",
-      progress: "in-process",
-      "omnigent.ai:source": "tracker-a",
-    };
     const merged = {
       waitKinds: [
         {
@@ -2372,7 +2360,6 @@ describe("D4 reminders: who/what/when/how and receipts", () => {
         <TaskBoardOverviewWaitDrawer
           merged={merged}
           filterKind="stall"
-          tasks={[nativeTask, reportedTask]}
           onClose={vi.fn()}
           onSelectTask={onSelectTask}
           onSelectSession={vi.fn()}
@@ -2426,7 +2413,6 @@ describe("D4 reminders: who/what/when/how and receipts", () => {
         <TaskBoardOverviewWaitDrawer
           merged={merged}
           filterKind="stall"
-          tasks={[nativeTask, reportedTask]}
           nativeAttentionOn={false}
           onClose={vi.fn()}
           onSelectTask={onSelectTask}

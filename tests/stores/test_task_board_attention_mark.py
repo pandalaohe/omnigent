@@ -464,3 +464,67 @@ def test_staged_snapshot_resets_board_mark_and_scope_excludes_closed(db_uri: str
 
     with pytest.raises(ReportError):
         store.native_patch(OWNER, "user:me", "missing", {"shelved": True, "keywords": {"a": True}})
+
+
+def test_scope_open_excludes_thousands_of_closed_marks_without_bind_overflow(db_uri: str) -> None:
+    """NOT EXISTS scope filter handles 1,500 closed marks without bind overflow."""
+    from omnigent.db.db_models import SqlTaskBoardAttention
+    from omnigent.stores.task_board_store import ItemQuery
+
+    engine = get_or_create_engine(db_uri)
+    store = TaskBoardStore(db_uri)
+    attention = AttentionStore(db_uri, board=store)
+    now = time.time()
+    stale = datetime.fromtimestamp(now - 5 * 86400, tz=UTC)
+
+    _report(
+        store,
+        "bind-src",
+        [_task("closed-1", updated=stale), _task("open-1", updated=stale)],
+        when=stale,
+    )
+    attention.set(OWNER, "user:me", "bind-src/closed-1", board_mark="closed")
+
+    # Seed 1,500 closed marks across unrelated noise refs (>999 SQLite variable limit).
+    with sa.orm.Session(engine) as session:
+        session.execute(
+            sa.insert(SqlTaskBoardAttention),
+            [
+                {
+                    "workspace_id": 0,
+                    "owner_id": OWNER,
+                    "ref": f"noise-closed/{i:04d}",
+                    "star": 0,
+                    "watch": False,
+                    "snooze_on_activity": False,
+                    "checklist": [],
+                    "updated_at": now,
+                    "board_mark": "closed",
+                    "board_mark_source_updated": now,
+                }
+                for i in range(1500)
+            ],
+        )
+        session.commit()
+
+    page, _ = store.list_items(
+        OWNER,
+        ItemQuery(project="proj-alpha", state="open", order="scope", limit=10, read_at=now),
+    )
+    assert [item["uid"] for item in page] == ["open-1"]
+
+    attn_stmts: list[str] = []
+
+    def _capture_attn(_c: Any, _cur: Any, stmt: str, _p: Any, _ctx: Any, _many: bool) -> None:
+        if stmt.lstrip().upper().startswith("SELECT") and "task_board_items" in stmt:
+            attn_stmts.append(stmt)
+
+    event.listen(engine, "before_cursor_execute", _capture_attn)
+    try:
+        listed = attention.list(OWNER, filter="marked", cursor="noise-closed/1499", limit=5)
+    finally:
+        event.remove(engine, "before_cursor_execute", _capture_attn)
+    assert [row["ref"] for row in listed["items"]] == []
+    assert len(attn_stmts) == 0, (
+        f"Cursor-skipped marked page ran unexpected item SQL: {attn_stmts}"
+    )

@@ -72,7 +72,7 @@ export function TaskBoardSeriesRename({
       if (reqSeq.current === submitted.reqId) close();
       invalidateAttention();
       void client.invalidateQueries({ queryKey: ["taskBoard", "tree"] });
-      void client.invalidateQueries({ queryKey: ["taskBoard", "scopeOpen"] });
+      void client.invalidateQueries({ queryKey: ["taskBoard", "tasks", "scopeOpen"] });
     } catch (err) {
       setRenaming((curr) =>
         same(curr) ? { ...curr!, busy: false, error: formatAttentionError(err) } : curr,

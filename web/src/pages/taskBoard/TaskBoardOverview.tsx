@@ -15,7 +15,6 @@ import { useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { showToast } from "@/components/ui/toast";
 import type { SystemStatusHost } from "@/hooks/useSystemStatus";
-import type { BoardTask } from "./taskBoardData";
 import {
   closeNativeTask,
   patchAttentionItem,
@@ -383,12 +382,9 @@ export function TaskBoardOverview({
   );
 }
 
-const EMPTY_TASKS: BoardTask[] = [];
-
 export function TaskBoardOverviewWaitDrawer({
   merged,
   filterKind,
-  tasks: _tasks = EMPTY_TASKS,
   nativeAttentionOn = true,
   onClose,
   onSelectTask,
@@ -396,7 +392,6 @@ export function TaskBoardOverviewWaitDrawer({
 }: {
   merged: MergedOverview;
   filterKind: WaitKindId | "all";
-  tasks?: BoardTask[];
   nativeAttentionOn?: boolean;
   onClose: () => void;
   onSelectTask: (target: TimelineTarget) => void;

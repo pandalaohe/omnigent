@@ -10,6 +10,7 @@ import { nullsToUndefined, type SessionListWireItem } from "@/lib/sessionListCac
 import type { SystemStatusView } from "@/hooks/useSystemStatus";
 import type { UsageOverview } from "@/pages/usageBoard/usageBoardData";
 import { readBoardJson } from "./taskBoardData";
+import { useBoardReadScope } from "./taskBoardRead";
 
 export type ReplyState = "needs_reply" | "done_for_review" | "background_running" | "unknown";
 
@@ -871,10 +872,11 @@ export function useBoardPromptSessions(sessions: BoardSession[]) {
 
 export function useBoardSessionDetails(ids: string[], visibleIds = ids) {
   const cadence = useBoardCadence();
+  const viewerScope = useBoardReadScope();
   const visible = new Set(visibleIds);
   return useQueries({
     queries: [...new Set(ids)].map((id) => ({
-      queryKey: ["taskBoard", "session", id],
+      queryKey: ["taskBoard", "session", viewerScope, id],
       enabled: visible.has(id),
       notifyOnChangeProps: ["data", "error", "status"],
       queryFn: () =>

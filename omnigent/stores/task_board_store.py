@@ -15,7 +15,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, TypeVar
 
-from sqlalchemy import and_, case, delete, func, not_, or_, select, tuple_, union_all, update
+from sqlalchemy import and_, case, delete, func, or_, select, tuple_, union_all, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -1790,6 +1790,7 @@ class TaskBoardStore:
         progress: set[str] | None = None,
         closed_after: float | None = None,
         changed_after: float | None = None,
+        _changed_at: dict[str, float] | None = None,
     ) -> tuple[list[dict[str, Any]], list[str]]:
         """Read the available published sources in one consistent transaction."""
 
@@ -1844,6 +1845,9 @@ class TaskBoardStore:
                             )
                         )
                     )
+            if _changed_at is not None:
+                for row in rows:
+                    _changed_at[f"{row.source_id}/{row.uid}"] = float(row.changed_at)
             return self._entries(session, owner, rows, history=False), sorted(partial)
 
         return self._read("read_committed_tasks", read)
@@ -2958,40 +2962,24 @@ class TaskBoardStore:
                 is_open = SqlTaskBoardItem.progress.in_(OPEN_PROGRESS)
                 statement = statement.where(is_open if query.state == "open" else ~is_open)
             if query.order == "scope" and query.state == "open":
-                closed_marks = [
-                    (parsed.source_id, parsed.uid, source_updated)
-                    for ref, source_updated in session.execute(
-                        select(
-                            SqlTaskBoardAttention.ref,
-                            SqlTaskBoardAttention.board_mark_source_updated,
-                        ).where(
-                            *self._scope(SqlTaskBoardAttention, owner),
-                            SqlTaskBoardAttention.board_mark == "closed",
-                        )
+                closed_mark = aliased(SqlTaskBoardAttention)
+                # SqlTaskBoardAttention stores item refs as "<source_id>/<uid>" (never native).
+                statement = statement.where(
+                    ~select(closed_mark.ref)
+                    .where(
+                        *self._scope(closed_mark, owner),
+                        closed_mark.board_mark == "closed",
+                        SqlTaskBoardItem.source_id != NATIVE_SOURCE,
+                        closed_mark.ref
+                        == SqlTaskBoardItem.source_id.concat("/").concat(SqlTaskBoardItem.uid),
+                        or_(
+                            closed_mark.board_mark_source_updated.is_(None),
+                            SqlTaskBoardItem.changed_at
+                            <= closed_mark.board_mark_source_updated + 1e-6,
+                        ),
                     )
-                    if isinstance((parsed := parse_ref(str(ref))), ItemRef)
-                    and parsed.source_id != NATIVE_SOURCE
-                ]
-                for offset in range(0, len(closed_marks), 200):
-                    chunk = closed_marks[offset : offset + 200]
-                    statement = statement.where(
-                        not_(
-                            or_(
-                                *(
-                                    and_(
-                                        SqlTaskBoardItem.source_id == src_id,
-                                        SqlTaskBoardItem.uid == uid,
-                                        *(
-                                            (SqlTaskBoardItem.changed_at <= ts + 1e-6,)
-                                            if ts is not None
-                                            else ()
-                                        ),
-                                    )
-                                    for src_id, uid, ts in chunk
-                                )
-                            )
-                        )
-                    )
+                    .exists()
+                )
             if query.order == "closed":
                 statement = statement.where(
                     ~SqlTaskBoardItem.progress.in_(OPEN_PROGRESS),
