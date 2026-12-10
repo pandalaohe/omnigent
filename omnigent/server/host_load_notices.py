@@ -241,6 +241,24 @@ class HostLoadNotices:
                 return recipients
             after = page.last_id
 
+    def _parent_still_on_host(self, parent: Conversation, host: str) -> bool:
+        """Whether *parent* still has an unarchived child tied to *host*."""
+        after = None
+        while True:
+            page = self._store.list_conversations(
+                kind="sub_agent",
+                parent_conversation_id=parent.id,
+                include_archived=False,
+                limit=200,
+                after=after,
+            )
+            for child in page.data:
+                if host in child_host_ids(self._store, [child, parent]):
+                    return True
+            if not page.has_more or page.last_id is None:
+                return False
+            after = page.last_id
+
     async def tick(self, hub: SystemStatusHub, app: Any) -> None:
         for change in hub.drain_level_changes():
             # Spare/normal changes alone are visible in queries and check-ins.
@@ -275,7 +293,7 @@ class HostLoadNotices:
             if not hub.notices_enabled(workspace):
                 self._status_changed.pop(workspace, None)
                 continue
-            changed = self._status_changed.get(workspace, set())
+            changed = set(self._status_changed.get(workspace, set()))
             hosts = changed | with_status.get(workspace, set())
             # A tick with changes scans once; otherwise a rate-limited pass finds new parents.
             last_scan = self._status_scanned_at.get(workspace)
@@ -285,6 +303,13 @@ class HostLoadNotices:
                 and self._clock() - last_scan < STATUS_RESCAN_INTERVAL_S
             ):
                 continue
+            scan_start = self._clock()
+            pre_baseline: dict[str, dict[tuple[str, str], str]] = {}
+            for host in hosts:
+                if (workspace, host) not in self._status_baselined and host not in changed:
+                    entries = hub.current_status_entries(workspace, host, now=scan_start)
+                    if entries is not None:
+                        pre_baseline[host] = _values(entries)
             try:
                 with workspace_scope(workspace):
                     recipient_map = await asyncio.to_thread(self._recipient_map, hosts)
@@ -293,10 +318,12 @@ class HostLoadNotices:
                 continue
             now = self._clock()
             self._status_scanned_at[workspace] = now
-            self._status_changed.pop(workspace, None)
+            queued = self._status_changed.get(workspace)
+            if queued is not None:
+                queued.difference_update(changed)
+                if not queued:
+                    self._status_changed.pop(workspace, None)
             for host in hosts:
-                # Only a host's first unchanged sighting after start is silent context.
-                baseline = (workspace, host) not in self._status_baselined and host not in changed
                 self._status_baselined.add((workspace, host))
                 current = hub.current_status_entries(workspace, host, now=now)
                 parents = recipient_map.get(host, set())
@@ -309,19 +336,29 @@ class HostLoadNotices:
                     delivery = self._status_deliveries.get(key)
                     if delivery is None:
                         delivery = self._status_deliveries[key] = _StatusDelivery()
-                        if baseline and current is not None:
-                            # Context from before this server started already holds these.
-                            delivery.values = _values(current)
+                        if host in pre_baseline:
+                            # Context from before this server started already holds pre_baseline;
+                            # a change or expiry during the scan still notifies.
+                            pre = pre_baseline[host]
+                            delivery.values = pre
+                            if current is None or _values(current) != pre:
+                                delivery.pending = True
                             continue
                         # A stale host stays pending; delivery compares once it reports.
                         delivery.pending = current is None or bool(current)
                     elif host in changed:
                         delivery.pending = True
+        now = self._clock()
         for key, delivery in list(self._status_deliveries.items()):
-            if not hub.notices_enabled(key[0]):
+            workspace, _parent, host = key
+            if not hub.notices_enabled(workspace):
                 self._status_deliveries.pop(key)
                 continue
             if not delivery.pending or key in self._status_tasks:
+                continue
+            if host in self._status_changed.get(workspace, ()):
+                continue
+            if hub.current_status_entries(workspace, host, now=now) is None:
                 continue
             self._status_tasks[key] = asyncio.create_task(
                 self._run_status_delivery(hub, app, key, delivery), name="host-status-notice"
@@ -450,14 +487,23 @@ class HostLoadNotices:
         workspace, parent_id, host = key
         if not hub.notices_enabled(workspace) or self._status_deliveries.get(key) is not delivery:
             return
+        if host in self._status_changed.get(workspace, ()):
+            return
         if delivery.at is not None and self._clock() - delivery.at < STATUS_NOTICE_INTERVAL_S:
+            return
+        if hub.current_status_entries(workspace, host, now=self._clock()) is None:
             return
         ready = await self._ready_parent(
             hub, workspace, parent_id, lambda: self._status_deliveries.pop(key, None)
         )
         if ready is None or self._status_deliveries.get(key) is not delivery:
             return
-        _parent, owner = ready
+        parent, owner = ready
+        if host in self._status_changed.get(workspace, ()):
+            return
+        if not await asyncio.to_thread(self._parent_still_on_host, parent, host):
+            self._status_deliveries.pop(key, None)
+            return
         now = self._clock()
         current = hub.current_status_entries(workspace, host, now=now)
         if current is None:

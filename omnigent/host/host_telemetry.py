@@ -824,6 +824,63 @@ def _read_bounded_regular_file(path: Path, *, max_bytes: int) -> bytes | None:
         os.close(fd)
 
 
+def _list_status_hook_candidates(data_dir: Path) -> list[Path] | None:
+    """List up to ``STATUS_HOOK_MAX_FILES`` sorted ``.json`` candidates without following symlinks.
+
+    Returns ``[]`` for a missing, symlinked, reparse-point, or non-directory hook
+    path; returns ``None`` on a transient directory read failure.
+    """
+    hook_dir = data_dir / "run" / STATUS_HOOK_DIR_NAME
+    try:
+        dir_st = os.lstat(hook_dir)
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return None
+    if _is_symlink_or_reparse(dir_st) or not stat.S_ISDIR(dir_st.st_mode):
+        return []
+    try:
+        return sorted(
+            (
+                entry
+                for entry in hook_dir.iterdir()
+                if entry.name.endswith(".json") and _WRITER_RE.fullmatch(entry.stem) is not None
+            ),
+            key=lambda p: p.name,
+        )[:STATUS_HOOK_MAX_FILES]
+    except OSError:
+        return None
+
+
+def _read_status_hook_candidates(
+    candidates: list[Path], *, now: float
+) -> tuple[list[StatusHookEntry], bool]:
+    """Read and validate *candidates*, also reporting whether any candidate failed I/O."""
+    entries: list[StatusHookEntry] = []
+    had_io_error = False
+    for path in candidates:
+        try:
+            raw_bytes = _read_bounded_regular_file(path, max_bytes=STATUS_HOOK_MAX_BYTES)
+        except OSError:
+            _logger.debug("ignoring unreadable host-status hook %s", path.name, exc_info=True)
+            had_io_error = True
+            continue
+        except Exception:
+            _logger.debug("ignoring unreadable host-status hook %s", path.name, exc_info=True)
+            continue
+        if raw_bytes is None:
+            continue
+        try:
+            payload = json.loads(raw_bytes.decode("utf-8"))
+            validated = validate_status_hook_dict(path.stem, payload, now=now)
+        except Exception:
+            _logger.debug("ignoring malformed host-status hook %s", path.name, exc_info=True)
+            continue
+        if validated is not None:
+            entries.append(validated)
+    return entries, had_io_error
+
+
 def read_status_hooks(data_dir: Path, *, now: float) -> list[StatusHookEntry]:
     """Read validated, unexpired entries from ``<data dir>/run/host-status.d/``.
 
@@ -833,35 +890,10 @@ def read_status_hooks(data_dir: Path, *, now: float) -> list[StatusHookEntry]:
     verified via ``lstat`` and opened-handle ``fstat`` to be a regular file
     within :data:`STATUS_HOOK_MAX_BYTES`.
     """
-    hook_dir = data_dir / "run" / STATUS_HOOK_DIR_NAME
-    try:
-        dir_st = os.lstat(hook_dir)
-        if _is_symlink_or_reparse(dir_st) or not stat.S_ISDIR(dir_st.st_mode):
-            return []
-        candidates = sorted(
-            (
-                entry
-                for entry in hook_dir.iterdir()
-                if entry.name.endswith(".json") and _WRITER_RE.fullmatch(entry.stem) is not None
-            ),
-            key=lambda p: p.name,
-        )[:STATUS_HOOK_MAX_FILES]
-    except OSError:
+    candidates = _list_status_hook_candidates(data_dir)
+    if not candidates:
         return []
-
-    entries: list[StatusHookEntry] = []
-    for path in candidates:
-        try:
-            raw_bytes = _read_bounded_regular_file(path, max_bytes=STATUS_HOOK_MAX_BYTES)
-            if raw_bytes is None:
-                continue
-            payload = json.loads(raw_bytes.decode("utf-8"))
-            validated = validate_status_hook_dict(path.stem, payload, now=now)
-        except Exception:
-            _logger.debug("ignoring unreadable host-status hook %s", path.name, exc_info=True)
-            continue
-        if validated is not None:
-            entries.append(validated)
+    entries, _ = _read_status_hook_candidates(candidates, now=now)
     return entries
 
 
@@ -871,45 +903,48 @@ class StatusHookSetCache:
     Only the ``(writer, label, value)`` set counts: a refresh that moves
     ``expires_at``, ``since`` or ``reason`` is not a change; a new, removed or
     expired entry is. The first check records a baseline and reports no change.
-    Files are parsed again only when their stat key changes or an entry expires.
+    Shares the hardened no-follow candidate list and skips re-parsing while the
+    candidates' stat keys are unchanged and no entry has expired; transient I/O
+    errors stay uncached so recovery is noticed on the next check.
     """
 
     def __init__(self) -> None:
         self._values: frozenset[tuple[str, str, str]] | None = None
-        self._stat_key: frozenset[tuple[str, int, int, int]] | None = None
+        self._stat_key: tuple[tuple[str, int, int, int, int], ...] | None = None
         self._next_expiry: float | None = None
 
     def changed(self, data_dir: Path, *, now: float) -> bool:
-        key = _status_hook_stat_key(data_dir)
+        candidates = _list_status_hook_candidates(data_dir)
+        if candidates is None:
+            return False
+        key = _candidates_stat_key(candidates)
         if (
             key is not None
             and key == self._stat_key
             and (self._next_expiry is None or now < self._next_expiry)
         ):
             return False
-        entries = read_status_hooks(data_dir, now=now)
+        entries, had_io_error = _read_status_hook_candidates(candidates, now=now)
         values = frozenset((entry.writer, entry.label, entry.value) for entry in entries)
         expiries = [_parse_aware_iso(entry.expires_at)[1] for entry in entries]
         self._next_expiry = min((at for at in expiries if at is not None), default=None)
-        self._stat_key = key
+        self._stat_key = None if had_io_error else key
         previous, self._values = self._values, values
         return previous is not None and previous != values
 
 
-def _status_hook_stat_key(data_dir: Path) -> frozenset[tuple[str, int, int, int]] | None:
-    """``(name, mtime_ns, size, inode)`` per candidate hook file; ``None`` when unreadable."""
-    hook_dir = data_dir / "run" / STATUS_HOOK_DIR_NAME
-    try:
-        if not hook_dir.is_dir():
-            return frozenset()
-        stats = []
-        for entry in os.scandir(hook_dir):
-            if entry.name.endswith(".json") and _WRITER_RE.fullmatch(entry.name[:-5]):
-                st = entry.stat(follow_symlinks=False)
-                stats.append((entry.name, st.st_mtime_ns, st.st_size, st.st_ino))
-    except OSError:
-        return None
-    return frozenset(stats)
+def _candidates_stat_key(
+    candidates: list[Path],
+) -> tuple[tuple[str, int, int, int, int], ...] | None:
+    """No-follow stat tuple per capped candidate; ``None`` if any ``lstat`` fails."""
+    items: list[tuple[str, int, int, int, int]] = []
+    for path in candidates:
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return None
+        items.append((path.name, st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino))
+    return tuple(items)
 
 
 _LIVE_PLAY_HOOK_FILE = "live-play.json"

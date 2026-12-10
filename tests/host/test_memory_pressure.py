@@ -64,13 +64,40 @@ def test_swap_used_alone_never_grades_pressure(monkeypatch: pytest.MonkeyPatch) 
 
 
 def test_windows_grades_the_unrounded_commit_ratio(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise K32GetPerformanceInfo end to end: unrounded threshold grading and failure."""
+    import ctypes
+    from types import SimpleNamespace
+
     monkeypatch.setattr(pressure_mod.sys, "platform", "win32")
-    monkeypatch.setattr(pressure_mod, "_read_windows_commit_pct", lambda: 96.9991)
+    state = {"total": 0, "limit": 0, "ok": 1}
+
+    def fake_get_perf(info_ptr: object, cb: int) -> int:
+        if not state["ok"]:
+            return 0
+        info = ctypes.cast(info_ptr, ctypes.POINTER(pressure_mod._PerformanceInformation)).contents
+        assert cb == ctypes.sizeof(pressure_mod._PerformanceInformation)
+        assert info.cb == cb
+        info.CommitTotal = state["total"]
+        info.CommitLimit = state["limit"]
+        return 1
+
+    fake_windll = SimpleNamespace(kernel32=SimpleNamespace(K32GetPerformanceInfo=fake_get_perf))
+    monkeypatch.setattr(pressure_mod.ctypes, "windll", fake_windll, raising=False)
+
+    # 969991 / 1000000 = 96.9991 %: rounds to 97.00 for display, must still grade warn.
+    state.update(total=969_991, limit=1_000_000, ok=1)
     reading = read_memory_pressure("warn")
     assert (reading.grade, reading.commit_pct) == ("warn", 97.0)
-    monkeypatch.setattr(pressure_mod, "_read_windows_commit_pct", lambda: 87.9991)
-    assert read_memory_pressure("warn").grade == "none"
-    monkeypatch.setattr(pressure_mod, "_read_windows_commit_pct", lambda: None)
+
+    # 879991 / 1000000 = 87.9991 %: below 88 % clear line despite rounding to 88.00.
+    state.update(total=879_991, limit=1_000_000, ok=1)
+    cleared = read_memory_pressure("warn")
+    assert (cleared.grade, cleared.commit_pct) == ("none", 88.0)
+
+    # Zero limit or API failure returns unknown without raising.
+    state.update(total=100, limit=0, ok=1)
+    assert read_memory_pressure("warn").grade == "unknown"
+    state.update(total=100, limit=100, ok=0)
     assert read_memory_pressure("warn").grade == "unknown"
 
 

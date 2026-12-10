@@ -744,17 +744,22 @@ def test_tick_records_live_pressure_and_snapshot_drops_it_when_stale(
     assert previous == [None, "warn", "warn", "warn"]
 
 
-def test_status_hook_set_cache_reports_value_changes_not_refreshes(tmp_path: Path) -> None:
-    """Only (writer, label, value) changes count; refresh-only rewrites push nothing."""
-    from omnigent.host.host_telemetry import StatusHookSetCache
+def test_status_hook_set_cache_reports_value_changes_not_refreshes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only (writer, label, value) changes count; unchanged keys skip file reads."""
+    import os
+
+    from omnigent.host.host_telemetry import STATUS_HOOK_MAX_FILES, StatusHookSetCache
 
     now = 1_800_000_000.0
     hook_dir = tmp_path / "run" / "host-status.d"
     hook_dir.mkdir(parents=True)
     hook = hook_dir / "slots-writer.json"
 
-    def write(value: str, expires_in: float, reason: str = "two free") -> None:
-        hook.write_text(
+    def write(target: Path, value: str, expires_in: float, reason: str = "two free") -> None:
+        tmp = target.with_suffix(".tmp")
+        tmp.write_text(
             json.dumps(
                 {
                     "label": "slots",
@@ -765,14 +770,64 @@ def test_status_hook_set_cache_reports_value_changes_not_refreshes(tmp_path: Pat
             ),
             encoding="utf-8",
         )
+        os.replace(tmp, target)
+
+    real_read = telemetry_mod._read_bounded_regular_file
+    read_calls = 0
+    fail_reads = False
+
+    def counting_read(path: Path, *, max_bytes: int) -> bytes | None:
+        nonlocal read_calls
+        read_calls += 1
+        if fail_reads:
+            raise OSError("transient read failure")
+        return real_read(path, max_bytes=max_bytes)
+
+    monkeypatch.setattr(telemetry_mod, "_read_bounded_regular_file", counting_read)
 
     cache = StatusHookSetCache()
-    write("2", 90)
+    write(hook, "2", 90)
     assert cache.changed(tmp_path, now=now) is False  # baseline
-    write("2", 120, reason="refreshed")
+    assert read_calls == 1
+    # Unchanged metadata before expiry does not reopen or parse files.
+    assert cache.changed(tmp_path, now=now + 10) is False
+    assert read_calls == 1
+    write(hook, "2", 120, reason="refreshed")
     assert cache.changed(tmp_path, now=now + 30) is False
-    write("1", 150)
+    assert read_calls == 2
+    write(hook, "1", 150)
     assert cache.changed(tmp_path, now=now + 40) is True
     assert cache.changed(tmp_path, now=now + 50) is False
-    # The writer stops refreshing: expiry is a change.
+    assert read_calls == 3
+    # The writer stops refreshing: expiry triggers a re-read and reports a change.
     assert cache.changed(tmp_path, now=now + 151) is True
+    assert read_calls == 4
+
+    # A transient I/O error leaves the key uncached so recovery notifies without a metadata change.
+    write(hook, "3", 300)
+    fail_reads = True
+    assert cache.changed(tmp_path, now=now + 160) is False
+    fail_reads = False
+    assert cache.changed(tmp_path, now=now + 170) is True
+
+    # Files past STATUS_HOOK_MAX_FILES are ignored and do not force reparsing.
+    cap_root = tmp_path / "capped"
+    cap_dir = cap_root / "run" / "host-status.d"
+    cap_dir.mkdir(parents=True)
+    for idx in range(STATUS_HOOK_MAX_FILES + 2):
+        write(cap_dir / f"w{idx:02d}.json", "ok", 300)
+    cap_cache = StatusHookSetCache()
+    read_calls = 0
+    assert cap_cache.changed(cap_root, now=now) is False
+    assert read_calls == STATUS_HOOK_MAX_FILES
+    write(cap_dir / f"w{STATUS_HOOK_MAX_FILES + 1:02d}.json", "changed", 300)
+    assert cap_cache.changed(cap_root, now=now + 5) is False
+    assert read_calls == STATUS_HOOK_MAX_FILES
+
+    # A symlinked hook directory is never followed.
+    sym_root = tmp_path / "sym"
+    (sym_root / "run").mkdir(parents=True)
+    (sym_root / "run" / "host-status.d").symlink_to(hook_dir)
+    read_calls = 0
+    assert StatusHookSetCache().changed(sym_root, now=now) is False
+    assert read_calls == 0
