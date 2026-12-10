@@ -1664,6 +1664,14 @@ def launch_args_skip_approval(launch_args: Sequence[str]) -> bool:
     )
 
 
+def _asks_for_approval(task: ScheduledTask) -> bool:
+    """Whether *task* selects a permission mode that keeps approval."""
+    return (
+        task.permission_mode is not None
+        and task.permission_mode not in APPROVAL_SKIPPING_PERMISSION_MODES
+    )
+
+
 def session_approval_skipping_mode(conv: Conversation) -> str | None:
     """The approval-skipping permission mode *conv* is running in, or ``None``.
 
@@ -1741,6 +1749,15 @@ async def continued_session_problem(
     live_mode = conv.labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY)
     if not unattended_permission_mode_allowed(live_mode):
         return f"Unsupported permission_mode: {live_mode!r}", UNATTENDED_PERMISSION_ERROR_CODE
+    # A task without a mode wakes the session in whatever mode it is in.
+    session_mode = session_approval_skipping_mode(conv)
+    if session_mode is not None and _asks_for_approval(task):
+        return (
+            f"the session is in permission mode {session_mode!r}, which skips approval, but the "
+            f"automation selects {task.permission_mode!r}, which asks for it; switch the session "
+            "to a mode that asks for approval, or clear the automation's mode",
+            UNATTENDED_PERMISSION_ERROR_CODE,
+        )
     # A pin the task changed since would otherwise be ignored silently: the
     # session keeps running where it was created.
     from omnigent.server.routes._host_worktree import (

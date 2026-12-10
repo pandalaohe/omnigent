@@ -2609,7 +2609,6 @@ def _shell_impl(
             cwd=str(cwd),
             env=env,
             text=True,
-            errors="replace",
             capture_output=True,
             timeout=timeout,
         )

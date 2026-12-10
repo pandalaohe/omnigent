@@ -198,35 +198,28 @@ def test_shell_impl_environment_overrides_are_per_command(tmp_path: Path, monkey
 
 
 @pytest.mark.parametrize("exit_code", [0, 7])
-def test_shell_impl_replaces_undecodable_output(
+def test_shell_impl_refuses_undecodable_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exit_code: int
 ) -> None:
+    """Undecodable output fails the call, as upstream's request paths report it."""
     popen = subprocess.Popen
 
     def ascii_popen(*args, **kwargs):
         return popen(*args, encoding="ascii", **kwargs)
 
     monkeypatch.setattr(subprocess, "Popen", ascii_popen)
-    result = _shell_impl(
-        command=(
-            "import sys; "
-            "sys.stdout.buffer.write(b'out\\xff'); "
-            "sys.stderr.buffer.write(b'err\\xff'); "
-            f"sys.exit({exit_code})"
-        ),
-        timeout=10,
-        shell_path=sys.executable,
-        cwd=tmp_path,
-    )
-
-    assert result["stdout"] == "out\ufffd"
-    assert result["stderr"] == "err\ufffd"
-    assert result["exit_code"] == exit_code
-    assert result["timed_out"] is False
-    if exit_code:
-        assert result["error"] == "Command exited with status 7: err\ufffd"
-    else:
-        assert "error" not in result
+    with pytest.raises(UnicodeDecodeError):
+        _shell_impl(
+            command=(
+                "import sys; "
+                "sys.stdout.buffer.write(b'out\\xff'); "
+                "sys.stderr.buffer.write(b'err\\xff'); "
+                f"sys.exit({exit_code})"
+            ),
+            timeout=10,
+            shell_path=sys.executable,
+            cwd=tmp_path,
+        )
 
 
 @pytest.mark.parametrize("missing_stream", ["stdout", "stderr", "both"])
