@@ -517,7 +517,8 @@ class SessionLivenessStore:
                 )
                 .scalar_subquery()
             )
-        stuck = func.sum(
+        # MySQL and CockroachDB sum integers as DECIMAL; a conditional COUNT stays an int.
+        stuck = func.count(
             case(
                 (
                     and_(
@@ -526,7 +527,6 @@ class SessionLivenessStore:
                     ),
                     1,
                 ),
-                else_=0,
             )
         )
         with self._conversations._session("count_session_liveness") as session:
