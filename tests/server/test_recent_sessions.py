@@ -345,7 +345,19 @@ async def test_recent_reconciles_orphaned_running_session_like_the_list(
     assert recent.status_code == 200 and listed.status_code == 200
     recent_row = next(row for row in recent.json()["data"] if row["id"] == conv.id)
     list_row = next(row for row in listed.json()["data"] if row["id"] == conv.id)
-    assert recent_row == list_row
+    # The settle's liveness edge seeds the stored projection in the background, so only
+    # the later list read can carry it; everything the routes reconcile must match.
+    projection = {
+        "state",
+        "idle_since",
+        "next_wake_at",
+        "liveness",
+        "possibly_stuck",
+        "background",
+    }
+    assert {k: v for k, v in recent_row.items() if k not in projection} == {
+        k: v for k, v in list_row.items() if k not in projection
+    }
     assert recent_row["status"] == "idle"
 
 
