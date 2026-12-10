@@ -13750,7 +13750,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                         SqlConversation.id == conversation_id,
                     )
                 )
-                if expected_ids and liveness_enabled()
+                # Retention deletes a packed archived tree bottom-up: the parent is the next
+                # member, and seeding its projection would change its packed owned row.
+                if expected_ids and liveness_enabled() and retention_guard is None
                 else None
             )
         if not expected_ids:
