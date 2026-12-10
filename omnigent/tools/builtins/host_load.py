@@ -19,7 +19,8 @@ class SysHostLoadTool(Tool):
         return (
             "Read current load and scheduling advice for every host visible to you. "
             "Returns host identity, connection state, cores, measured whole-machine CPU % "
-            "(10 s and 60 s rolling means), memory %, load per core (POSIX), load level with "
+            "(10 s and 60 s rolling means), memory %, live memory-pressure grade "
+            "(none/warn/critical/unknown), load per core (POSIX), load level with "
             "basis, reason and since-time, effective heavy-work and new-session lines, optional "
             "GPU utilization/VRAM, user idle seconds, host user-presence state "
             "(active/away/live_play/unknown with signals), configured active_cpu_share ceiling, "

@@ -1525,8 +1525,8 @@ def test_brief_coverage_counts_distinct_minutes(tmp_path: Path) -> None:
     assert "coverage 300/1440 min" in text
 
 
-def test_cpu_load_lines_persist_rollback_safe_and_hooks_expire_on_read(tmp_path: Path) -> None:
-    """cpu_load_lines stay top-level (rollback-safe) and status_entries expire at read time."""
+def test_cpu_load_lines_persist_rollback_safe_and_hooks_expire_by_sample(tmp_path: Path) -> None:
+    """cpu_load_lines stay top-level (rollback-safe); status_entries expire by sample time."""
     from omnigent.host.frames import HostStatusEntry, ResourceGpu
 
     hub = SystemStatusHub(tmp_path, None)
@@ -1564,6 +1564,7 @@ def test_cpu_load_lines_persist_rollback_safe_and_hooks_expire_on_read(tmp_path:
                 cpu_count=24,
                 gpu=ResourceGpu(util_pct=44.0, vram_used_mb=5000.0, vram_total_mb=24564.0),
                 user_idle_s=12.0,
+                memory_pressure="warn",
             ),
             load_level=LoadLevelReport(
                 level="heavy_hold",
@@ -1577,6 +1578,7 @@ def test_cpu_load_lines_persist_rollback_safe_and_hooks_expire_on_read(tmp_path:
                 cpu_new_session=92.0,
                 decision_cpu_pct=90.0,
                 decision_mem_pct=25.0,
+                decision_memory_pressure="warn",
             ),
             status_entries=[
                 HostStatusEntry(
@@ -1598,12 +1600,24 @@ def test_cpu_load_lines_persist_rollback_safe_and_hooks_expire_on_read(tmp_path:
         assert live["gpu"]["util_pct"] == 44.0
         assert live["user_idle_s"] == 12.0
         assert live["decision_cpu_pct"] == 90.0
+        assert live["memory_pressure"] == "warn"
+        assert live["decision_memory_pressure"] == "warn"
         assert len(live["status_entries"]) == 1
         assert live["status_entries"][0]["writer"] == "queue"
 
-        # Past expires_at (now + 25), status_entries must filter out even before next snapshot.
+        # Between snapshots an entry stays as sampled: the host pushes when values change,
+        # so a refresh-only writer does not flicker on the server's clock.
         later = hub.host_load(1, "host_win", now=now + 25)
-        assert later["status_entries"] == []
+        assert len(later["status_entries"]) == 1
+        # A snapshot sampled after expires_at drops it; the value change is queued once.
+        assert hub.drain_status_changes() == []
+        resampled = replace(frame, sampled_at=datetime.fromtimestamp(now + 25, UTC).isoformat())
+        hub.ingest(host_id="host_win", workspace_id=1, frame=resampled, now=now + 25)
+        assert hub.host_load(1, "host_win", now=now + 26)["status_entries"] == []
+        changes = hub.drain_status_changes()
+        assert [(change.workspace_id, change.host_id) for change in changes] == [(1, "host_win")]
+        hub.ingest(host_id="host_win", workspace_id=1, frame=resampled, now=now + 30)
+        assert hub.drain_status_changes() == []
 
         with pytest.raises(ValueError):
             hub.put_settings(

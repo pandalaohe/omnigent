@@ -693,3 +693,79 @@ def test_status_hook_truncates_overlong_fields_with_ellipsis_and_keeps_entry(
     )
     entries_after = read_status_hooks(tmp_path, now=now)
     assert "oversized" not in {entry.writer for entry in entries_after}
+
+
+def test_tick_records_live_pressure_and_snapshot_drops_it_when_stale(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The 1 Hz tick carries the live pressure grade; a stale reading is not reused."""
+    from omnigent.host.host_telemetry import fresh_memory_pressure
+    from omnigent.host.memory_pressure import MemoryPressureReading
+
+    monkeypatch.setattr(telemetry_mod.sys, "platform", "linux")
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "cpu_times",
+        lambda: _PosixCpuTimes(user=1.0, nice=0.0, system=0.0, idle=9.0),
+    )
+    monkeypatch.setattr(
+        telemetry_mod.psutil, "virtual_memory", lambda: SimpleNamespace(total=1000, available=600)
+    )
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "swap_memory",
+        lambda: SimpleNamespace(sout=4096, percent=83.0),
+    )
+    previous: list[str | None] = []
+
+    def fake_read(previous_grade: str | None = None) -> MemoryPressureReading:
+        previous.append(previous_grade)
+        return MemoryPressureReading(
+            grade="warn", source="linux_psi", psi_some_avg60=12.0, psi_full_avg60=1.0
+        )
+
+    monkeypatch.setattr(telemetry_mod, "read_memory_pressure", fake_read)
+    sampler = HostTelemetrySampler()
+    sampler.tick_1hz(now_mono=10.0, now_wall=1_800_000_000.0)
+    sampler.tick_1hz(now_mono=11.0, now_wall=1_800_000_001.0)
+    snap = sampler.snapshot(11.0)
+
+    assert previous == [None, "warn"]
+    assert snap.memory_pressure is not None and snap.memory_pressure.grade == "warn"
+    assert snap.swap_used_pct == 83.0
+    assert fresh_memory_pressure(snap, 1_800_000_002.0) == snap.memory_pressure
+    assert fresh_memory_pressure(snap, 1_800_000_001.0 + 181.0) is None
+
+
+def test_status_hook_set_cache_reports_value_changes_not_refreshes(tmp_path: Path) -> None:
+    """Only (writer, label, value) changes count; refresh-only rewrites push nothing."""
+    from omnigent.host.host_telemetry import StatusHookSetCache
+
+    now = 1_800_000_000.0
+    hook_dir = tmp_path / "run" / "host-status.d"
+    hook_dir.mkdir(parents=True)
+    hook = hook_dir / "slots-writer.json"
+
+    def write(value: str, expires_in: float, reason: str = "two free") -> None:
+        hook.write_text(
+            json.dumps(
+                {
+                    "label": "slots",
+                    "value": value,
+                    "reason": reason,
+                    "expires_at": _utc_iso(now + expires_in),
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    cache = StatusHookSetCache()
+    write("2", 90)
+    assert cache.changed(tmp_path, now=now) is False  # baseline
+    write("2", 120, reason="refreshed")
+    assert cache.changed(tmp_path, now=now + 30) is False
+    write("1", 150)
+    assert cache.changed(tmp_path, now=now + 40) is True
+    assert cache.changed(tmp_path, now=now + 50) is False
+    # The writer stops refreshing: expiry is a change.
+    assert cache.changed(tmp_path, now=now + 151) is True

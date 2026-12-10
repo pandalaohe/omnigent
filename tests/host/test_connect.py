@@ -15739,6 +15739,73 @@ async def test_snapshot_emits_unknown_when_published_report_reading_expired(
         _cleanup_host(host)
 
 
+async def test_memory_pressure_raises_published_level_and_status_change_is_detected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A live pressure grade holds a lightly loaded host; status value changes are noticed."""
+    from collections import namedtuple
+
+    from omnigent.host import connect as connect_mod
+    from omnigent.host import host_telemetry as telemetry_mod
+    from omnigent.host.memory_pressure import MemoryPressureReading
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(connect_mod, "IS_POSIX", True)
+    host = _make_host_process()
+    host._resource_sampler = _FakeResourceSampler()
+
+    now_wall = 1_796_210_000.0
+    monkeypatch.setattr(connect_mod.time, "time", lambda: now_wall)
+    monkeypatch.setattr(connect_mod.os, "getloadavg", lambda: (5.0, 5.0, 5.0), raising=False)
+    monkeypatch.setattr(connect_mod.psutil, "cpu_count", lambda logical=True: 10)
+    times_type = namedtuple("scputimes", "user system idle")
+    monkeypatch.setattr(telemetry_mod.psutil, "cpu_times", lambda: times_type(10.0, 0.0, 90.0))
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=1000, available=400),
+    )
+    monkeypatch.setattr(telemetry_mod, "read_user_idle_seconds", lambda: None)
+    monkeypatch.setattr(
+        telemetry_mod,
+        "read_memory_pressure",
+        lambda previous_grade=None: MemoryPressureReading(
+            grade="warn", source="macos_kernel", macos_level=2
+        ),
+    )
+
+    try:
+        for minute in range(4):
+            now_wall = 1_796_210_000.0 + minute * 60.0
+            host._telemetry.tick_1hz(1000.0 + minute * 60.0, now_wall)
+            host._publish_local_load()
+        payload = json.loads((tmp_path / "run" / "host-load.json").read_text())
+        assert payload["schema_version"] == 2
+        assert payload["load_per_core"] == pytest.approx(0.5)
+        assert payload["mem_pct"] == pytest.approx(60.0)
+        assert (payload["level"], payload["reason"], payload["level_basis"]) == (
+            "heavy_hold",
+            "memory",
+            "load",
+        )
+        assert payload["memory_pressure"]["grade"] == "warn"
+        assert payload["memory_pressure"]["source"] == "macos_kernel"
+        assert payload["memory_pressure"]["macos_level"] == 2
+        assert host._load_report is not None
+        assert host._load_report.decision_memory_pressure == "warn"
+
+        hook_dir = tmp_path / "run" / "host-status.d"
+        hook_dir.mkdir(parents=True)
+        hook = hook_dir / "slots-writer.json"
+        expires = datetime.fromtimestamp(now_wall + 90, UTC).isoformat()
+        hook.write_text(json.dumps({"label": "slots", "value": "2", "expires_at": expires}))
+        assert host._status_hooks_changed() is False
+        hook.write_text(json.dumps({"label": "slots", "value": "1", "expires_at": expires}))
+        assert host._status_hooks_changed() is True
+    finally:
+        _cleanup_host(host)
+
+
 async def test_presence_escalation_publishes_within_2s_reloads_share_and_expires_on_reuse(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
