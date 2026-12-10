@@ -6941,7 +6941,9 @@ class HostProcess:
                 return matched
 
             agy_acp_harnesses.update(await asyncio.to_thread(_builtin_agy_acp_harnesses))
-        routes = await asyncio.to_thread(read_host_routes, configured_map)
+        agy_acp_ready = bool(agy_acp_harnesses)
+        route_configured = configured_map | ({"ag-acp": True} if agy_acp_ready else {})
+        routes = await asyncio.to_thread(read_host_routes, route_configured)
         hello = HostHelloFrame(
             version=VERSION,
             frame_protocol_version=1,
@@ -6992,7 +6994,9 @@ class HostProcess:
         # the server is offline. Successful or in-flight work is retained.
         self._ensure_model_options_prewarm()
         self._ws = ws
-        readiness_task = asyncio.create_task(self._harness_readiness_loop(ws, routes))
+        readiness_task = asyncio.create_task(
+            self._harness_readiness_loop(ws, routes, agy_acp_ready=agy_acp_ready)
+        )
         rate_limits_task = asyncio.create_task(
             self._codex_rate_limits_loop(ws), name="host-codex-rate-limits"
         )
@@ -7106,6 +7110,8 @@ class HostProcess:
         self,
         ws: websockets.asyncio.client.ClientConnection,
         published_routes: dict[str, HarnessRoutes] | None = None,
+        *,
+        agy_acp_ready: bool = False,
     ) -> None:
         """Refresh advisory capabilities without endangering the tunnel."""
         published_configured = self._configured_harnesses
@@ -7147,7 +7153,8 @@ class HostProcess:
             configured = self._configured_harnesses
             gateway = self._gateway_inference
             if refresh_full:
-                routes = await asyncio.to_thread(read_host_routes, configured or {})
+                route_configured = (configured or {}) | ({"ag-acp": True} if agy_acp_ready else {})
+                routes = await asyncio.to_thread(read_host_routes, route_configured)
             if configured is not None and (
                 configured != published_configured
                 or gateway != published_gateway
