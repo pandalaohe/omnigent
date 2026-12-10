@@ -47,6 +47,32 @@ def test_route_discovery_keeps_no_credential_bearing_values(
     assert "sentinel" not in repr((codex, claude))
 
 
+def test_codex_host_route_uses_configured_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.usage.routes import endpoint_id, read_host_routes
+
+    configured_home = tmp_path / "configured"
+    configured_home.mkdir()
+    (configured_home / "config.toml").write_text(
+        'model_provider = "relay"\n'
+        "[model_providers.relay]\n"
+        'base_url = "https://configured.example.test/v1"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "ambient"))
+    monkeypatch.setattr(
+        "omnigent.host.agent_settings.resolved_root",
+        lambda family: str(configured_home) if family == "codex" else None,
+    )
+
+    routes = read_host_routes({"codex": True})
+
+    assert routes["codex"].providers == {
+        "relay": endpoint_id("https://configured.example.test/v1")
+    }
+
+
 @pytest.mark.parametrize("host", ["localhost", "127.0.0.1", "0.0.0.0", "[::1]", "[::]"])
 def test_loopback_and_bind_addresses_share_the_route(host: str) -> None:
     from omnigent.usage.routes import endpoint_hint, endpoint_id

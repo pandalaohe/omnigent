@@ -420,6 +420,7 @@ def test_launch_base_url_extracts_generated_databricks_override() -> None:
     launch = NativeCodexLaunch(config_overrides=overrides, model=None, profile=None)
 
     assert native_codex_launch_base_url(launch) == _GATEWAY_CODEX_URL
+    assert native_codex_launch_base_url(launch, resolve_shared_config=False) == _GATEWAY_CODEX_URL
 
 
 def test_launch_base_url_follows_ucode_state_for_a_profile_launch(
@@ -456,6 +457,25 @@ def test_launch_base_url_none_for_cli_config_provider_name_only(
     )
 
     assert native_codex_launch_base_url(launch) is None
+
+
+def test_launch_base_url_can_defer_named_provider_to_private_config(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Any,
+) -> None:
+    monkeypatch.setattr(
+        "omnigent.host.agent_settings.resolved_root", lambda _family: str(tmp_path)
+    )
+    _write_codex_config(
+        tmp_path,
+        '[model_providers.relay]\nbase_url = "https://shared.example.test/v1"\n',
+    )
+    launch = NativeCodexLaunch(
+        config_overrides=['model_provider="relay"'], model=None, profile=None
+    )
+
+    assert native_codex_launch_base_url(launch) == "https://shared.example.test/v1"
+    assert native_codex_launch_base_url(launch, resolve_shared_config=False) is None
 
 
 def test_codex_not_gateway_backed_for_non_codex_gateway_path(

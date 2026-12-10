@@ -179,7 +179,6 @@ def read_host_routes(configured: Mapping[str, object]) -> dict[str, HarnessRoute
 
     home = Path.home()
     directories = {
-        "codex": os.environ.get("CODEX_HOME") or home / ".codex",
         "claude": os.environ.get("CLAUDE_CONFIG_DIR") or home / ".claude",
         "antigravity": home,
         "pi": os.environ.get("PI_CODING_AGENT_DIR") or home / ".pi" / "agent",
@@ -190,6 +189,10 @@ def read_host_routes(configured: Mapping[str, object]) -> dict[str, HarnessRoute
         for harness, availability in configured.items()
         if availability is True or isinstance(availability, str)
     }
+    if "codex" in products:
+        from omnigent.inner.codex_executor import _codex_home_config_source_from_env
+
+        directories["codex"] = _codex_home_config_source_from_env()
     return {
         product: read_harness_routes(product, Path(directory))
         for product, directory in directories.items()

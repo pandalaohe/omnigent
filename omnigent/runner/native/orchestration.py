@@ -7689,7 +7689,7 @@ async def _auto_create_codex_terminal(
             routes = read_harness_routes("codex", codex_home)
             endpoint = routes.providers.get(provider)
             if native_codex_launch_pins_model_provider(_codex_launch):
-                url = native_codex_launch_base_url(_codex_launch)
+                url = native_codex_launch_base_url(_codex_launch, resolve_shared_config=False)
                 endpoint = (endpoint_id(url) if url is not None else None) or endpoint
             if endpoint is None and provider == "openai" and routes.official:
                 endpoint = "default"

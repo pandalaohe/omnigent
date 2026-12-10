@@ -5696,7 +5696,9 @@ async def codex_rollout_model_provider(
         return pinned if pinned is not None else "openai"
 
 
-def native_codex_launch_base_url(launch: NativeCodexLaunch) -> str | None:
+def native_codex_launch_base_url(
+    launch: NativeCodexLaunch, *, resolve_shared_config: bool = True
+) -> str | None:
     """Inference base URL a resolved launch pins, or None when it defers to Codex's own login.
 
     Mirrors how the launch is actually applied: the Databricks-profile branch of
@@ -5707,6 +5709,8 @@ def native_codex_launch_base_url(launch: NativeCodexLaunch) -> str | None:
 
     :param launch: Resolved native-Codex launch, e.g. one returned by
         :func:`resolve_native_codex_launch`.
+    :param resolve_shared_config: Fall back to the user's source configuration when
+        the launch only pins a provider name. Disable after materializing a profile.
     :returns: The base URL the launch routes through, or ``None`` when the
         launch pins none.
     """
@@ -5732,6 +5736,8 @@ def native_codex_launch_base_url(launch: NativeCodexLaunch) -> str | None:
             continue
         if isinstance(base_url, str):
             return base_url
+    if not resolve_shared_config:
+        return None
     # A cli-config entry pins only a provider *name*; its table (with the
     # base_url) lives in the user's shared ~/.codex/config.toml. Read that
     # file to resolve the base URL a cli-config launch actually routes through.
