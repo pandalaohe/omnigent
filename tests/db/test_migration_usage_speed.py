@@ -152,6 +152,10 @@ def test_speed_migration_roundtrip(db_uri):
                 sa.event.remove(engine, "before_cursor_execute", capture_ddl)
             assert ddl == []
             with engine.connect() as connection:
-                assert connection.scalar(sa.select(version.c.version_num)) == heads[0]
+                # The refusal carries no DDL. MySQL commits the join's own
+                # un-stamping, so the removed merges leave exactly the head's parents.
+                stamps = set(connection.execute(sa.select(version)).scalars())
+                parents = set(head_down) if isinstance(head_down, tuple) else {head_down}
+                assert stamps == parents
     finally:
         _alembic_command(db_uri, migration_engine, "upgrade", "head")
