@@ -18,17 +18,20 @@ from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import (
     SqlProject,
+    SqlTaskBoardAttention,
     SqlTaskBoardItem,
     SqlTaskBoardScopeCount,
     SqlTaskBoardSource,
     current_workspace_id,
 )
 from omnigent.server.task_board.models import (
+    BOARD_MARK_VALUES,
     NATIVE_SOURCE,
     OPEN_PROGRESS,
     utc_text,
     utc_timestamp,
 )
+from omnigent.server.task_board.references import ItemRef, parse_ref
 from omnigent.session_liveness import MOVING_LIVENESS, SessionLiveness
 from omnigent.stores.task_board_snapshots import is_counter_visible, is_shadow, source_pin
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
@@ -42,6 +45,31 @@ DAY_SECONDS = 24.0 * HOUR_SECONDS
 FUTURE_WINDOW_SECONDS = 12.0 * HOUR_SECONDS
 STALLED_THRESHOLD_SECONDS = 72.0 * HOUR_SECONDS
 STALE_WAITING_SECONDS = 24.0 * HOUR_SECONDS
+
+
+def active_board_marks(
+    session: Session, scope_fn: Any, owner: str
+) -> dict[tuple[str, str], tuple[str, float | None]]:
+    """Return active reported-task board marks keyed by ``(source_id, uid)`` via mark index."""
+    marks: dict[tuple[str, str], tuple[str, float | None]] = {}
+    stmt = select(
+        SqlTaskBoardAttention.ref,
+        SqlTaskBoardAttention.board_mark,
+        SqlTaskBoardAttention.board_mark_source_updated,
+    ).where(
+        *scope_fn(SqlTaskBoardAttention, owner),
+        SqlTaskBoardAttention.board_mark.in_(BOARD_MARK_VALUES),
+    )
+    for ref, mark, source_updated in session.execute(stmt):
+        parsed = parse_ref(str(ref))
+        if (
+            isinstance(parsed, ItemRef)
+            and parsed.source_id != NATIVE_SOURCE
+            and mark in BOARD_MARK_VALUES
+        ):
+            marks[(parsed.source_id, parsed.uid)] = (str(mark), source_updated)
+    return marks
+
 
 _INDEX_OVERLAP_SECONDS = 60.0
 _INDEX_REBUILD_SECONDS = 3600.0
@@ -940,6 +968,15 @@ def _build_overview_with_state(
         if native_session_ids:
             archived_sessions = session_lookup(session, owner, native_session_ids)
 
+    active_marks = (
+        active_board_marks(session, scope_fn, owner)
+        if (
+            any(item.source_id != NATIVE_SOURCE for item in open_items)
+            or any(item.source_id != NATIVE_SOURCE for item in planned_window_items.values())
+        )
+        else {}
+    )
+
     # Read past-24h closed detail items via ix_task_board_items_closed_key / project_closed.
     closed_items: list[tuple[SqlTaskBoardItem, float]] = []
     closed_scopes: dict[tuple[str, str], str | None] = {}
@@ -1076,18 +1113,30 @@ def _build_overview_with_state(
     state_rank = {"waiting": 0, "running": 1, "doing": 2, "todo": 3, "stalled": 4}
 
     for item in open_items:
+        mark = (
+            active_marks.get((item.source_id, item.uid))
+            if item.source_id != NATIVE_SOURCE
+            else None
+        )
+        mark_active = mark is not None and (mark[1] is None or item.changed_at <= mark[1] + 1e-6)
+        if mark_active and mark is not None and mark[0] == "closed":
+            continue
         if item.source_id != NATIVE_SOURCE:
             sources_with_open.add(item.source_id)
             if item.has_any_planned():
                 sources_with_planned.add(item.source_id)
 
         has_live, live_ids, activity_ts = _resolve_live_activity(item, archived_sessions)
-        state = _classify(
-            item,
-            has_live_span=has_live,
-            activity_ts=activity_ts,
-            now=as_of,
-            linked_liveness=linked_liveness,
+        state = (
+            "shelved"
+            if mark_active and mark is not None and mark[0] == "shelved"
+            else _classify(
+                item,
+                has_live_span=has_live,
+                activity_ts=activity_ts,
+                now=as_of,
+                linked_liveness=linked_liveness,
+            )
         )
         proj_bucket = _proj(item.project_key)
 
@@ -1165,6 +1214,9 @@ def _build_overview_with_state(
     # Merge indexed planned_key window rows (deduplicated; guarantees index-backed future nodes).
     for item_key, item in planned_window_items.items():
         if item_key in future_12h_map:
+            continue
+        mark = active_marks.get(item_key) if item.source_id != NATIVE_SOURCE else None
+        if mark is not None and (mark[1] is None or item.changed_at <= mark[1] + 1e-6):
             continue
         has_live, live_ids, activity_ts = _resolve_live_activity(item, archived_sessions)
         state = _classify(

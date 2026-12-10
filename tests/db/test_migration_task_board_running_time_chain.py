@@ -11,7 +11,13 @@ from alembic.script import ScriptDirectory
 from omnigent.db.utils import _build_alembic_config, get_or_create_engine
 from tests.db.test_migration_task_board_follows import _alembic_command
 
-_CHAIN = ("a91f20261209", "a92s20261209", "a93c20261209", "a94d20261209")
+_CHAIN = (
+    "a91f20261209",
+    "a92s20261209",
+    "a93c20261209",
+    "a94d20261209",
+    "a95m20261209",
+)
 _OWNER = "running-time-chain-owner"
 
 
@@ -55,8 +61,8 @@ def test_downgrade_walk_refuses_before_any_schema_change(db_uri: str) -> None:
                 {"owner": _OWNER},
             )
         # Each start of the walk refuses before its own or a later revision's DDL runs.
-        for start in (_CHAIN[3], _CHAIN[2], _CHAIN[1]):
-            if start != _CHAIN[3]:
+        for start in reversed(_CHAIN[1:]):
+            if start != _CHAIN[-1]:
                 _alembic_command(db_uri, engine, "downgrade", start)
             before = _state(engine)
             assert before[0] == start

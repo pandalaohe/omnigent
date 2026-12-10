@@ -13,6 +13,27 @@ import { readBoardJson } from "./taskBoardData";
 
 export type ReplyState = "needs_reply" | "done_for_review" | "background_running" | "unknown";
 
+export type SessionLivenessState =
+  | "archived"
+  | "inbox"
+  | "parent_wait"
+  | "running"
+  | "children"
+  | "failed"
+  | "background"
+  | "timer"
+  | "settling"
+  | "stopped"
+  | "offline";
+
+export interface SessionLivenessBackground {
+  processes?: number;
+  shells?: number;
+  agents?: number;
+  unknown?: boolean;
+  details_unavailable?: boolean;
+}
+
 interface SessionPlacement {
   id: string;
   host_id?: string | null;
@@ -67,7 +88,13 @@ export interface BoardSession extends SessionPlacement {
   updated_at?: number;
   host_online?: boolean | null;
   runner_online?: boolean | null;
-  liveness?: LivenessObservation;
+  state?: string | null;
+  idle_since?: number | null;
+  next_wake_at?: number | null;
+  liveness?: LivenessObservation | SessionLivenessState;
+  livenessState?: SessionLivenessState | null;
+  possibly_stuck?: boolean | null;
+  background?: SessionLivenessBackground | null;
   project_id?: string | null;
   reply_state?: ReplyState | null;
   workspace?: string | null;
@@ -753,7 +780,12 @@ export function useBoardSessions() {
               reply_state: frame.replyState,
             };
       return observation && observation.hostId === currentHosts.get(session.id)
-        ? { ...current, liveness: observation }
+        ? {
+            ...current,
+            livenessState:
+              typeof current.liveness === "string" ? current.liveness : current.livenessState,
+            liveness: observation,
+          }
         : current;
     });
   }, [currentHosts, frameStates, observations, query.data]);

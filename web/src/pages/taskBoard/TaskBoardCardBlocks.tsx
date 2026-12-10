@@ -4,6 +4,7 @@ import {
   ActivityIcon,
   ArchiveIcon,
   BanIcon,
+  CalendarClockIcon,
   CircleCheckIcon,
   CircleDashedIcon,
   CircleDotIcon,
@@ -11,6 +12,7 @@ import {
   ClockIcon,
   HandIcon,
   PackageCheckIcon,
+  PauseCircleIcon,
 } from "lucide-react";
 import { authenticatedFetch } from "@/lib/identity";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -18,6 +20,7 @@ import { useBoardModal } from "./taskBoardLayers";
 import { Link } from "@/lib/routing";
 import { boardExitProps } from "@/lib/boardFrame";
 import { isOpenTask, taskIdentity, type BoardTask } from "./taskBoardData";
+import type { BoardSession } from "./taskBoardNative";
 import {
   boardRouteState,
   routeActivityMoment,
@@ -52,6 +55,8 @@ const stateIcons: Record<RouteState, typeof ActivityIcon> = {
   ready: PackageCheckIcon,
   running: ActivityIcon,
   user: HandIcon,
+  stopped: PauseCircleIcon,
+  scheduled: CalendarClockIcon,
   failed: CircleXIcon,
   blocked: BanIcon,
   queued: ClockIcon,
@@ -180,6 +185,9 @@ export interface CardSession {
   id: string;
   title: string;
   live: boolean;
+  stopped?: boolean;
+  archived?: boolean;
+  waitingTag?: string;
   from?: string;
   to?: string;
   agent?: string;
@@ -195,19 +203,41 @@ export interface CardSession {
 function SessionLine({
   session,
   onSelect,
+  onOpenSession,
 }: {
   session: CardSession;
   onSelect: (task: BoardTask) => void;
+  onOpenSession?: (sessionId: string) => void;
 }) {
   return (
     <li className={session.live ? "live" : ""}>
       <span className="tb-card-session-title">
         {session.link ? (
-          <Link {...boardExitProps()} to={boardSessionLink(session.id)}>
-            {session.title}
-          </Link>
+          onOpenSession && !session.archived ? (
+            <button type="button" onClick={() => onOpenSession(session.id)}>
+              {session.title}
+            </button>
+          ) : (
+            <Link {...boardExitProps()} to={boardSessionLink(session.id)}>
+              {session.title}
+            </Link>
+          )
         ) : (
           session.title
+        )}
+        {session.waitingTag && (
+          <span className="tb-tag" data-kind="kind" title={session.waitingTag}>
+            {t("card.stoppedWaitingTag")}
+          </span>
+        )}
+        {session.archived && session.link && (
+          <Link
+            {...boardExitProps()}
+            to={boardSessionLink(session.id)}
+            className="ml-2 text-xs underline"
+          >
+            {t("card.viewTranscript")}
+          </Link>
         )}
       </span>
       <small>
@@ -251,10 +281,12 @@ export function TaskSessionsBlock({
   taskId,
   sessions,
   onSelect,
+  onOpenSession,
 }: {
   taskId: string;
   sessions: CardSession[];
   onSelect: (task: BoardTask) => void;
+  onOpenSession?: (sessionId: string) => void;
 }) {
   const groups = cardSessionGroups(sessions);
   return (
@@ -274,7 +306,12 @@ export function TaskSessionsBlock({
           {groups.current.length > 0 && (
             <ul>
               {groups.current.map((session) => (
-                <SessionLine key={session.id} session={session} onSelect={onSelect} />
+                <SessionLine
+                  key={session.id}
+                  session={session}
+                  onSelect={onSelect}
+                  onOpenSession={onOpenSession}
+                />
               ))}
             </ul>
           )}
@@ -285,7 +322,12 @@ export function TaskSessionsBlock({
               </h6>
               <ul>
                 {groups.past.map((session) => (
-                  <SessionLine key={session.id} session={session} onSelect={onSelect} />
+                  <SessionLine
+                    key={session.id}
+                    session={session}
+                    onSelect={onSelect}
+                    onOpenSession={onOpenSession}
+                  />
                 ))}
               </ul>
             </>
@@ -297,7 +339,12 @@ export function TaskSessionsBlock({
             >
               <ul>
                 {groups.earlier.map((session) => (
-                  <SessionLine key={session.id} session={session} onSelect={onSelect} />
+                  <SessionLine
+                    key={session.id}
+                    session={session}
+                    onSelect={onSelect}
+                    onOpenSession={onOpenSession}
+                  />
                 ))}
               </ul>
             </TaskBoardFold>
@@ -456,6 +503,7 @@ export function TaskRelationsBlock({
   board,
   base,
   ready,
+  sessionsById,
   onSelect,
 }: {
   task: BoardTask;
@@ -464,6 +512,7 @@ export function TaskRelationsBlock({
   base: ReturnType<typeof cardRelations>;
   /** The item read has settled, so the shown relations will not change under the lookup. */
   ready: boolean;
+  sessionsById?: ReadonlyMap<string, BoardSession>;
   onSelect: (task: BoardTask) => void;
 }) {
   const [overlay, setOverlay] = useState<"up" | "down" | null>(null);
@@ -475,8 +524,8 @@ export function TaskRelationsBlock({
   const refs = relationLookupRefs([...base.up.shown, ...base.down.shown]);
   const lookup = useTaskLookup(refs, ready);
   const sides = useMemo(
-    () => (lookup.data?.length ? cardRelations(task, board, lookup.data) : base),
-    [base, board, lookup.data, task],
+    () => (lookup.data?.length ? cardRelations(task, board, lookup.data, sessionsById) : base),
+    [base, board, lookup.data, sessionsById, task],
   );
   const id = taskIdentity(task);
   const select = (target: BoardTask) => {

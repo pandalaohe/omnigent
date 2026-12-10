@@ -822,3 +822,131 @@ it("renders close-time checklist snapshot on closed native cards and percent fal
     ),
   ).toBeTruthy();
 });
+
+it("renders recorded waiting note with age, 'Not counted' prompt + Clear note when no live/stopped session, overlay session opens, and View transcript on archived sessions", () => {
+  const stoppedTask: BoardTask = {
+    uid: "t-wait-stopped",
+    title: "Stopped with note",
+    progress: "in-process",
+    "omnigent.ai:source": "native",
+    "omnigent.ai:waiting": {
+      on: "user",
+      note: "Check deploy config",
+      since: "2026-11-12T01:00:00Z",
+    },
+    "omnigent.ai:workedBy": [{ session: "session-stopped", from: "2026-11-12T00:00:00Z" }],
+  };
+  const stoppedSession: BoardSession = {
+    id: "session-stopped",
+    title: "Stopped worker",
+    status: "idle",
+    liveness: "stopped",
+    idle_since: Date.parse("2026-11-12T03:00:00Z") / 1000,
+    updated_at: Date.parse("2026-11-12T03:00:00Z") / 1000,
+    host_online: true,
+    runner_online: true,
+  } as BoardSession;
+  const archivedSession: BoardSession = {
+    id: "session-arch",
+    title: "Archived worker",
+    status: "archived",
+    archived: true,
+    archived_at: Date.parse("2026-11-11T04:00:00Z") / 1000,
+    updated_at: Date.parse("2026-11-11T04:00:00Z") / 1000,
+  } as BoardSession;
+  const stoppedDisplay: DisplaySession = {
+    id: "session-stopped",
+    task: { source: "native", uid: "t-wait-stopped" },
+    role: "root",
+    agentId: "codex",
+    label: "Codex",
+    title: "Stopped worker",
+    status: "idle",
+    createdAt: "2026-11-12T00:00:00Z",
+    lastActivityAt: "2026-11-12T03:00:00Z",
+  };
+  const archivedDisplay: DisplaySession = {
+    id: "session-arch",
+    task: { source: "native", uid: "t-wait-stopped" },
+    role: "root",
+    agentId: "codex",
+    label: "Codex",
+    title: "Archived worker",
+    status: "archived",
+    createdAt: "2026-11-11T00:00:00Z",
+    lastActivityAt: "2026-11-11T04:00:00Z",
+    archivedAt: "2026-11-11T04:00:00Z",
+  };
+  const onOpenSession = vi.fn();
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter>
+        <TaskBoardDetail
+          inSidePanel
+          task={{
+            ...stoppedTask,
+            "omnigent.ai:workedBy": [
+              { session: "session-stopped", from: "2026-11-12T00:00:00Z" },
+              { session: "session-arch", from: "2026-11-11T00:00:00Z", to: "2026-11-11T04:00:00Z" },
+            ],
+            "omnigent.ai:sourceDisplay": {
+              version: 1,
+              sessions: [stoppedDisplay, archivedDisplay],
+            },
+          }}
+          tasks={[stoppedTask]}
+          sessions={[stoppedSession, archivedSession]}
+          onSelect={() => {}}
+          onClose={() => {}}
+          onOpenSession={onOpenSession}
+        />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+
+  // Recorded pending note block + View stopped session opens overlay session card.
+  expect(screen.getByText("Recorded pending note")).toBeTruthy();
+  expect(screen.getByText("Check deploy config")).toBeTruthy();
+  expect(screen.queryByText(/Not counted in any board numbers/i)).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: /Open stopped session/i }));
+  expect(onOpenSession).toHaveBeenCalledWith("session-stopped");
+
+  // Linked archived session offers View transcript link.
+  expect(screen.getByRole("link", { name: /View transcript/i })).toHaveAttribute(
+    "href",
+    expect.stringContaining("session-arch"),
+  );
+
+  // When a task has neither a live nor a stopped session, show Not counted notice + New session + Clear note.
+  cleanup();
+  const loneWaiting: BoardTask = {
+    uid: "t-lone-wait",
+    title: "Unbacked note",
+    progress: "in-process",
+    "omnigent.ai:source": "native",
+    "omnigent.ai:waiting": {
+      on: "user",
+      note: "Decide alone",
+      since: "2026-11-10T01:00:00Z",
+    },
+  };
+  render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter>
+        <TaskBoardDetail
+          inSidePanel
+          task={loneWaiting}
+          tasks={[loneWaiting]}
+          sessions={[]}
+          onSelect={() => {}}
+          onClose={() => {}}
+        />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  expect(screen.getByText("Recorded pending note")).toBeTruthy();
+  expect(screen.getByText(/Not counted in any board numbers/i)).toBeTruthy();
+  expect(screen.getByRole("button", { name: /Handle in new session/i })).toBeTruthy();
+  expect(screen.getByRole("button", { name: /Clear note/i })).toBeTruthy();
+});

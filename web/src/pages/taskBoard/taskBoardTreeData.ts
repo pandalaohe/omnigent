@@ -14,6 +14,7 @@ export interface TreeSeriesNode {
   now: number | null;
   wait: number | null;
   run: number | null;
+  stopped?: number | null;
 }
 
 export interface TreeProjectNode {
@@ -25,6 +26,7 @@ export interface TreeProjectNode {
   now: number | null;
   wait: number | null;
   run: number | null;
+  stopped?: number | null;
   nowComputed: boolean;
   series: TreeSeriesNode[];
 }

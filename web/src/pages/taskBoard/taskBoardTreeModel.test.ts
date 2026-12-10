@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { BoardSession } from "./taskBoardNative";
 import type { BoardTask } from "./taskBoardData";
 import { DAY, HOUR } from "./taskBoardRouteData";
 import {
@@ -42,7 +43,7 @@ describe("clipDisplayColumns", () => {
 });
 
 describe("isTreeTaskNow", () => {
-  it("matches live, waiting, 12h planned, and 24h active rules and excludes shelved", () => {
+  it("matches live, 12h planned, and 24h active rules and excludes waiting-note-only and shelved", () => {
     const liveOld = makeTask("live", {
       updated: new Date(NOW - 5 * DAY).toISOString(),
       "omnigent.ai:workedBy": [{ session: "s1", from: new Date(NOW - 5 * DAY).toISOString() }],
@@ -66,7 +67,7 @@ describe("isTreeTaskNow", () => {
     const shelved = makeTask("shelved", { keywords: { shelved: true } });
 
     expect(isTreeTaskNow(liveOld, NOW)).toBe(true);
-    expect(isTreeTaskNow(waitOld, NOW)).toBe(true);
+    expect(isTreeTaskNow(waitOld, NOW)).toBe(false);
     expect(isTreeTaskNow(plannedSoon, NOW)).toBe(true);
     expect(isTreeTaskNow(plannedFar, NOW)).toBe(false);
     expect(isTreeTaskNow(recent, NOW)).toBe(true);
@@ -76,10 +77,24 @@ describe("isTreeTaskNow", () => {
 });
 
 describe("buildProjectRightPane", () => {
-  it("caps doing at 4 and future at 3, counts rest, and separates quiet series and shelved", () => {
+  it("groups stopped-session tasks separately, caps doing at 4 and future at 3, and separates quiet series and shelved", () => {
+    const sessionsById = new Map<string, BoardSession>([
+      [
+        "s-stopped",
+        {
+          id: "s-stopped",
+          status: "idle",
+          liveness: "stopped",
+          host_online: true,
+          runner_online: true,
+        } as BoardSession,
+      ],
+    ]);
     const tasks: BoardTask[] = [
-      makeTask("w1", {
-        "omnigent.ai:waiting": { on: "user", note: "Need approval" },
+      makeTask("stop1", {
+        "omnigent.ai:workedBy": [
+          { session: "s-stopped", from: new Date(NOW - HOUR).toISOString() },
+        ],
         "omnigent.ai:group": { id: "A", name: "Alpha" },
       }),
       ...Array.from({ length: 6 }, (_, i) =>
@@ -112,8 +127,8 @@ describe("buildProjectRightPane", () => {
       }),
     ];
 
-    const pane = buildProjectRightPane(tasks, new Map(), NOW);
-    expect(pane.waiting.map((t) => t.uid)).toEqual(["w1"]);
+    const pane = buildProjectRightPane(tasks, new Map(), NOW, sessionsById);
+    expect(pane.stopped.map((t) => t.uid)).toEqual(["stop1"]);
     expect(pane.activeSeries).toHaveLength(1);
     const alpha = pane.activeSeries[0];
     expect(alpha.id).toBe("A");

@@ -45,6 +45,9 @@ export interface AttentionRowData {
   pinned_note: string | null;
   pinned_actor: string | null;
   checklist: ChecklistLine[];
+  board_mark?: "shelved" | "closed" | null;
+  board_mark_source_updated?: number | null;
+  board_mark_active?: boolean;
   updated_at: number | null;
 }
 
@@ -289,6 +292,7 @@ export interface NativeTaskCreateInput {
   series?: string | null;
   group?: { id: string; name?: string } | null;
   owner?: string;
+  waiting?: { on: string; note?: string; since?: string } | null;
 }
 
 export interface NativeSeriesRenameResult {
@@ -655,6 +659,7 @@ export async function patchAttentionItem(
     snooze_until: number | null;
     snooze_on_activity: boolean;
     pinned_note: string | null;
+    board_mark: "shelved" | "closed" | null;
   }>,
 ): Promise<AttentionRowData> {
   return attentionRequest<AttentionRowData>(

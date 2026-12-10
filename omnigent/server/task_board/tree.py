@@ -6,7 +6,7 @@ import time
 from collections.abc import Collection
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, select, tuple_
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import (
@@ -14,7 +14,7 @@ from omnigent.db.db_models import (
     SqlTaskBoardScopeCount,
     SqlTaskBoardSource,
 )
-from omnigent.server.task_board.models import OPEN_PROGRESS, utc_text
+from omnigent.server.task_board.models import NATIVE_SOURCE, OPEN_PROGRESS, utc_text
 from omnigent.server.task_board.overview import (
     DAY_SECONDS,
     FUTURE_WINDOW_SECONDS,
@@ -26,6 +26,7 @@ from omnigent.server.task_board.overview import (
     _resolve_live_activity,
     _resolve_project_names,
     _summarize_open_row,
+    active_board_marks,
 )
 from omnigent.stores.task_board_snapshots import is_counter_visible, is_shadow
 
@@ -157,6 +158,35 @@ def read_task_board_tree(
         }
         visible_ids = sorted(visible_sources)
         source_names = {src_id: src.name for src_id, src in visible_sources.items() if src.name}
+        active_marks = active_board_marks(session, store._scope, owner)
+        if active_marks and visible_ids:
+            mark_pairs = sorted(active_marks)
+            for offset in range(0, len(mark_pairs), 200):
+                chunk = mark_pairs[offset : offset + 200]
+                for row in session.scalars(
+                    select(SqlTaskBoardItem).where(
+                        *store._scope(SqlTaskBoardItem, owner),
+                        tuple_(SqlTaskBoardItem.source_id, SqlTaskBoardItem.uid).in_(chunk),
+                        SqlTaskBoardItem.closed_key.is_(None),
+                        SqlTaskBoardItem.gone_at.is_(None),
+                        SqlTaskBoardItem.source_id.in_(visible_ids),
+                    )
+                ):
+                    if row.progress not in OPEN_PROGRESS:
+                        continue
+                    mark = active_marks.get((row.source_id, row.uid))
+                    if mark is None or (mark[1] is not None and row.changed_at > mark[1] + 1e-6):
+                        continue
+                    if mark[0] == "closed":
+                        pk_counts = proj_groups.get(row.project_key or "")
+                        gid = row.group_id or ""
+                        if pk_counts and gid in pk_counts:
+                            if pk_counts[gid] <= 1:
+                                del pk_counts[gid]
+                            else:
+                                pk_counts[gid] -= 1
+                            if not pk_counts:
+                                del proj_groups[row.project_key or ""]
 
         # 3. Resolve UUID project names only for projects present in the tree.
         project_keys = list(proj_groups.keys())
@@ -231,17 +261,31 @@ def read_task_board_tree(
                 liveness_store, owner, summaries, online_hosts, as_of
             )
             for item in summaries:
+                mark = (
+                    active_marks.get((item.source_id, item.uid))
+                    if item.source_id != NATIVE_SOURCE
+                    else None
+                )
+                mark_active = mark is not None and (
+                    mark[1] is None or item.changed_at <= mark[1] + 1e-6
+                )
+                if mark_active and mark is not None and mark[0] == "closed":
+                    continue
                 bucket = opened_series_stats.setdefault(
                     item.group_id,
                     {"activeOpen": 0, "shelved": 0, "now": 0, "wait": 0, "run": 0, "stopped": 0},
                 )
                 has_live, _live_ids, activity_ts = _resolve_live_activity(item, archived_sessions)
-                state = _classify(
-                    item,
-                    has_live_span=has_live,
-                    activity_ts=activity_ts,
-                    now=as_of,
-                    linked_liveness=linked_liveness,
+                state = (
+                    "shelved"
+                    if mark_active and mark is not None and mark[0] == "shelved"
+                    else _classify(
+                        item,
+                        has_live_span=has_live,
+                        activity_ts=activity_ts,
+                        now=as_of,
+                        linked_liveness=linked_liveness,
+                    )
                 )
                 if state == "shelved":
                     bucket["shelved"] += 1
@@ -361,7 +405,7 @@ def read_task_board_tree(
             if is_opened:
                 series_out.sort(
                     key=lambda s: (
-                        -((s["wait"] or 0) * 100 + (s["now"] or 0)),
+                        -(((s.get("stopped") or 0) or (s["wait"] or 0)) * 100 + (s["now"] or 0)),
                         -(s["activeOpen"] or 0),
                         (s["name"] or s["id"]).lower(),
                         s["id"],

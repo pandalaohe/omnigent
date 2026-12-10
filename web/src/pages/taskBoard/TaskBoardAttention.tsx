@@ -125,7 +125,7 @@ export function TaskBoardAttention({
                       )}
                       {row.watchedKind && (
                         <span
-                          className={`tb-tier-badge ${row.watchedKind === "overdue" || row.watchedKind === "unconfirmedReminder" ? "overdue" : "stall"}`}
+                          className={`tb-tier-badge ${row.watchedKind === "overdue" ? "overdue" : "stall"}`}
                         >
                           {t(`attn.tier.${row.watchedKind}`)}
                         </span>

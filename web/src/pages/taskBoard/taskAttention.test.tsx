@@ -24,6 +24,8 @@ import {
   TaskRowAttentionMarks,
 } from "./TaskAttentionGlyphs";
 import { TaskAttentionBlocks } from "./TaskAttentionBlocks";
+import { TaskBoardOverviewWaitDrawer } from "./TaskBoardOverview";
+import type { MergedOverview } from "./taskBoardOverviewData";
 import { TaskNativeCreate } from "./TaskNativeCreate";
 import { TaskBoardSeriesRename } from "./TaskBoardSeriesRename";
 import { TaskScheduleList } from "./TaskScheduleList";
@@ -1401,7 +1403,7 @@ describe("TaskBoardNavBadge, route star ordering, and real project-lane create",
       boardAttention([task, waitingTask], [waitingSession], new Set(), now, false, [watchedRecord])
         .waiting,
     );
-    expect(expectedCount).toBe(2);
+    expect(expectedCount).toBe(1);
 
     mocks.fetch.mockImplementation(async (url: string) => {
       if (url.startsWith("/v1/me/tasks/attention")) {
@@ -1474,7 +1476,9 @@ describe("TaskBoardNavBadge, route star ordering, and real project-lane create",
       updated: "2026-12-07T01:00:00Z",
       "omnigent.ai:source": "native",
       "omnigent.ai:group": { id: "proj-1", name: "Omnigent Core" },
-      "omnigent.ai:workedBy": [{ session: "s-other-proj", from: "2026-12-07T00:00:00Z" }],
+      "omnigent.ai:workedBy": [
+        { session: "s-other-proj", from: "2026-12-07T00:00:00Z", to: "2026-12-07T00:30:00Z" },
+      ],
     };
     const tNorm: BoardTask = {
       uid: "norm",
@@ -1486,12 +1490,12 @@ describe("TaskBoardNavBadge, route star ordering, and real project-lane create",
     };
     const otherProjTask: BoardTask = {
       uid: "p2-wait",
-      title: "Other project waiting",
+      title: "Other project running",
       progress: "in-process",
       updated: "2026-12-07T08:00:00Z",
       "omnigent.ai:source": "native",
       "omnigent.ai:group": { id: "proj-2", name: "Other" },
-      "omnigent.ai:waiting": { on: "user", note: "Waiting on user" },
+      "omnigent.ai:workedBy": [{ session: "s-wait", from: "2026-12-07T08:00:00Z" }],
     };
     const sessionsById = new Map<string, BoardSession>([
       [
@@ -1502,10 +1506,10 @@ describe("TaskBoardNavBadge, route star ordering, and real project-lane create",
         "s-wait",
         {
           id: "s-wait",
-          title: "Waiting worker",
-          status: "idle",
+          title: "Running worker",
+          status: "running",
+          liveness: "running",
           project_id: "proj-2",
-          pending_approval_ids: ["a-1"],
         },
       ],
     ]);
@@ -2182,31 +2186,8 @@ describe("D4 reminders: who/what/when/how and receipts", () => {
       updated: "2026-12-08T08:00:00Z",
       "omnigent.ai:source": "native",
     };
-    const attn = boardAttention(
-      [task],
-      [],
-      new Set(),
-      Date.now(),
-      false,
-      [],
-      [
-        {
-          event_id: "rcpt-miss-1",
-          reminder_id: "rem-s1",
-          delivery_id: "del-s1",
-          ref: "native/n-1",
-          status: "unconfirmed",
-          time: Math.floor(Date.now() / 1000) - 300,
-          target: "user",
-          text: "Unconfirmed reminder after 120m",
-        },
-      ],
-    );
-    expect(
-      attn.waiting.some(
-        (row) => row.watchedKind === "unconfirmedReminder" && row.task?.uid === "n-1",
-      ),
-    ).toBe(true);
+    const attn = boardAttention([task], [], new Set(), Date.now(), false, []);
+    expect(attn.waiting).toEqual([]);
   });
 
   it("hides reminder receipt actions when only pending deliveries exist", async () => {
@@ -2307,5 +2288,115 @@ describe("D4 reminders: who/what/when/how and receipts", () => {
     expect(screen.queryByRole("button", { name: "Mark reminder seen" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Mark reminder done" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Snooze reminder 1 hour" })).toBeNull();
+  });
+
+  it("provides Resume, Shelve, and Close actions with Undo for native and reported stalled tasks", async () => {
+    const calls: { url: string; method: string; body?: unknown }[] = [];
+    mocks.fetch.mockImplementation(async (url: string, init?: RequestInit) => {
+      calls.push({
+        url,
+        method: init?.method ?? "GET",
+        body: init?.body ? JSON.parse(String(init.body)) : undefined,
+      });
+      return Response.json({});
+    });
+    const nativeTask: BoardTask = {
+      uid: "nat-1",
+      title: "Native stalled work",
+      progress: "in-process",
+      "omnigent.ai:source": "native",
+    };
+    const reportedTask: BoardTask = {
+      uid: "rep-1",
+      title: "Reported stalled work",
+      progress: "in-process",
+      "omnigent.ai:source": "tracker-a",
+    };
+    const merged = {
+      waitKinds: [
+        {
+          id: "stall",
+          soft: true,
+          items: [
+            {
+              id: "stall:native:nat-1",
+              kind: "stall",
+              text: "Native stalled work",
+              task: {
+                source: "native",
+                uid: "nat-1",
+                key: "N-1",
+                title: "Native stalled work",
+                projectKey: "",
+                groupId: "",
+                progress: "in-process",
+                state: "stalled",
+                scheduled: false,
+                plannedAt: null,
+                liveSessions: [],
+                workedSessions: [],
+              },
+            },
+            {
+              id: "stall:tracker-a:rep-1",
+              kind: "stall",
+              text: "Reported stalled work",
+              task: {
+                source: "tracker-a",
+                uid: "rep-1",
+                key: "R-1",
+                title: "Reported stalled work",
+                projectKey: "",
+                groupId: "",
+                progress: "in-process",
+                state: "stalled",
+                scheduled: false,
+                plannedAt: null,
+                liveSessions: [],
+                workedSessions: [],
+              },
+            },
+          ],
+        },
+      ],
+    } as unknown as MergedOverview;
+
+    const onSelectTask = vi.fn();
+    renderWithQuery(
+      <TaskBoardOverviewWaitDrawer
+        merged={merged}
+        filterKind="stall"
+        tasks={[nativeTask, reportedTask]}
+        onClose={vi.fn()}
+        onSelectTask={onSelectTask}
+        onSelectSession={vi.fn()}
+      />,
+    );
+
+    const resumeButtons = screen.getAllByRole("button", { name: "Resume" });
+    fireEvent.click(resumeButtons[0]);
+    expect(onSelectTask).toHaveBeenCalledWith({ source: "native", uid: "nat-1" });
+
+    // Native task -> Shelve writes keywords.shelved=true.
+    const shelveButtons = screen.getAllByRole("button", { name: "Shelve" });
+    fireEvent.click(shelveButtons[0]);
+    await waitFor(() =>
+      expect(calls).toContainEqual({
+        url: "/v1/me/tasks/native?uid=nat-1",
+        method: "PATCH",
+        body: { keywords: { shelved: true } },
+      }),
+    );
+
+    // Reported task -> Close sets board_mark="closed" via attention endpoint (shelve removed nat-1, so rep-1 Close is index 1).
+    const closeButtons = screen.getAllByRole("button", { name: "Close" });
+    fireEvent.click(closeButtons[1]);
+    await waitFor(() =>
+      expect(calls).toContainEqual({
+        url: "/v1/me/tasks/attention/item?ref=tracker-a%2Frep-1",
+        method: "PATCH",
+        body: { board_mark: "closed" },
+      }),
+    );
   });
 });

@@ -611,7 +611,7 @@ it("counts only open tasks waiting on the user or reporting a recent exception",
     new Set(),
     now,
   );
-  expect(result.waiting.map((row) => row.task?.uid)).toEqual(["open-fresh", "open-stale"]);
+  expect(result.waiting).toEqual([]);
   expect(result.anomalies.map((row) => row.task?.uid)).toEqual(["open-fresh"]);
 });
 
@@ -683,12 +683,11 @@ it("uses a failure transition timestamp across later session and task edits", ()
   expect(result.anomalies.map((row) => row.id)).toEqual(["recent:failed"]);
 });
 
-it("picks an online linked session over a later disconnected one for a waiting task", () => {
+it("picks an online linked session over a later disconnected one for an active prompt", () => {
   const task: BoardTask = {
     uid: "task",
     title: "Waiting work",
     "omnigent.ai:source": "example",
-    "omnigent.ai:waiting": { on: "user" },
     "omnigent.ai:workedBy": [
       { session: "live", from: "" },
       { session: "offline", from: "" },
@@ -700,6 +699,8 @@ it("picks an online linked session over a later disconnected one for a waiting t
       {
         id: "live",
         status: "idle",
+        pending_approval_ids: ["req-1"],
+        pending_elicitations: [{ elicitation_id: "req-1", params: { message: "Approve?" } }],
         liveness: { hostId: undefined, runnerOnline: true, hostOnline: null },
       },
       {

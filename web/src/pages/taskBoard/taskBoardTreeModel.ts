@@ -45,7 +45,7 @@ export function taskScopeGroupId(task: BoardTask): string {
   return gid;
 }
 
-export type TreeRowClass = "wait" | "run" | "doing" | "stall" | "todo" | "shelf" | "done";
+export type TreeRowClass = "stop" | "run" | "doing" | "stall" | "todo" | "shelf" | "done";
 
 export interface TreeTaskFilters {
   query?: string;
@@ -72,7 +72,7 @@ export interface ProjectSeriesBlock {
 }
 
 export interface ProjectRightPaneModel {
-  waiting: BoardTask[];
+  stopped: BoardTask[];
   activeSeries: ProjectSeriesBlock[];
   quietSeries: ProjectSeriesBlock[];
   shelved: BoardTask[];
@@ -83,7 +83,7 @@ export interface ProjectRightPaneModel {
 }
 
 export interface SeriesRightPaneModel {
-  waiting: BoardTask[];
+  stopped: BoardTask[];
   doingNow: BoardTask[];
   doingRest: BoardTask[];
   future: BoardTask[];
@@ -108,22 +108,30 @@ export function clipDisplayColumns(text: string, maxColumns = MAX_DISPLAY_COLUMN
   return clean ? clipDisplayWidth(clean, maxColumns) : "";
 }
 
-export function treeRowClass(task: BoardTask, now: number): TreeRowClass {
+export function treeRowClass(
+  task: BoardTask,
+  now: number,
+  sessionsById?: ReadonlyMap<string, BoardSession>,
+): TreeRowClass {
   if (!isOpenTask(task)) return "done";
-  const state = boardRouteState(task, now);
+  const state = boardRouteState(task, now, sessionsById);
   if (state === "shelved") return "shelf";
-  if (state === "waiting") return "wait";
+  if (state === "stopped") return "stop";
   if (state === "running") return "run";
   if (state === "stalled") return "stall";
   if (state === "idle" || state === "ready" || state === "failed") return "doing";
   return "todo";
 }
 
-/** Match the board's shared "now" rule: live, waiting, planned <= 12h, or active <= 24h; never shelved/done. */
-export function isTreeTaskNow(task: BoardTask, now: number): boolean {
+/** Match the board's shared "now" rule: live, planned <= 12h, or active <= 24h; never shelved/done or waiting-note alone. */
+export function isTreeTaskNow(
+  task: BoardTask,
+  now: number,
+  sessionsById?: ReadonlyMap<string, BoardSession>,
+): boolean {
   if (!isOpenTask(task) || task.keywords?.shelved) return false;
-  const state = routeState(task);
-  if (state === "user" || state === "running" || routeLive(task)) return true;
+  const state = routeState(task, sessionsById, now);
+  if (state === "running" || routeLive(task, sessionsById)) return true;
   const planned = taskPlannedMoment(task, now);
   if (planned !== undefined && planned <= now + FUTURE_PLANNED_WINDOW_MS) return true;
   const updatedMs = task.updated ? Date.parse(task.updated) : NaN;
@@ -134,7 +142,7 @@ export function isTreeTaskNow(task: BoardTask, now: number): boolean {
 }
 
 const CLS_RANK: Record<TreeRowClass, number> = {
-  wait: 0,
+  stop: 0,
   run: 1,
   doing: 2,
   stall: 3,
@@ -143,12 +151,17 @@ const CLS_RANK: Record<TreeRowClass, number> = {
   done: 6,
 };
 
-export function compareByAttention(a: BoardTask, b: BoardTask, now: number): number {
-  const aNow = isTreeTaskNow(a, now) ? 1 : 0;
-  const bNow = isTreeTaskNow(b, now) ? 1 : 0;
+export function compareByAttention(
+  a: BoardTask,
+  b: BoardTask,
+  now: number,
+  sessionsById?: ReadonlyMap<string, BoardSession>,
+): number {
+  const aNow = isTreeTaskNow(a, now, sessionsById) ? 1 : 0;
+  const bNow = isTreeTaskNow(b, now, sessionsById) ? 1 : 0;
   if (bNow !== aNow) return bNow - aNow;
-  const aRank = CLS_RANK[treeRowClass(a, now)];
-  const bRank = CLS_RANK[treeRowClass(b, now)];
+  const aRank = CLS_RANK[treeRowClass(a, now, sessionsById)];
+  const bRank = CLS_RANK[treeRowClass(b, now, sessionsById)];
   if (aRank !== bRank) return aRank - bRank;
   const aAt = routeActivityMoment(a) ?? (a.updated ? Date.parse(a.updated) : 0);
   const bAt = routeActivityMoment(b) ?? (b.updated ? Date.parse(b.updated) : 0);
@@ -156,13 +169,18 @@ export function compareByAttention(a: BoardTask, b: BoardTask, now: number): num
   return taskIdentity(a).localeCompare(taskIdentity(b));
 }
 
-function compareFuture(a: BoardTask, b: BoardTask, now: number): number {
+function compareFuture(
+  a: BoardTask,
+  b: BoardTask,
+  now: number,
+  sessionsById?: ReadonlyMap<string, BoardSession>,
+): number {
   const aPlan = taskPlannedMoment(a, now);
   const bPlan = taskPlannedMoment(b, now);
   if (aPlan !== undefined && bPlan !== undefined && aPlan !== bPlan) return aPlan - bPlan;
   if (aPlan !== undefined && bPlan === undefined) return -1;
   if (aPlan === undefined && bPlan !== undefined) return 1;
-  return compareByAttention(a, b, now);
+  return compareByAttention(a, b, now, sessionsById);
 }
 
 /** Extract host and agent metadata from a task's live sessions, work spans, or linked sessions. */
@@ -279,25 +297,26 @@ export function buildProjectRightPane(
   tasks: BoardTask[],
   seriesNames: ReadonlyMap<string, string>,
   now: number,
+  sessionsById?: ReadonlyMap<string, BoardSession>,
 ): ProjectRightPaneModel {
   const openTasks = tasks.filter((t) => isOpenTask(t));
   const shelved = openTasks
     .filter((t) => Boolean(t.keywords?.shelved))
-    .sort((a, b) => compareByAttention(a, b, now));
+    .sort((a, b) => compareByAttention(a, b, now, sessionsById));
   const active = openTasks
     .filter((t) => !t.keywords?.shelved)
-    .sort((a, b) => compareByAttention(a, b, now));
+    .sort((a, b) => compareByAttention(a, b, now, sessionsById));
 
-  const waiting = active.filter((t) => treeRowClass(t, now) === "wait");
-  const nonWaiting = active.filter((t) => treeRowClass(t, now) !== "wait");
+  const stopped = active.filter((t) => treeRowClass(t, now, sessionsById) === "stop");
+  const nonStopped = active.filter((t) => treeRowClass(t, now, sessionsById) !== "stop");
 
-  const doingCount = nonWaiting.filter((t) => taskProgress(t) === "in-process").length;
-  const futureCount = nonWaiting.filter((t) => taskProgress(t) === "needs-action").length;
-  const nowCount = active.filter((t) => isTreeTaskNow(t, now)).length;
+  const doingCount = nonStopped.filter((t) => taskProgress(t) === "in-process").length;
+  const futureCount = nonStopped.filter((t) => taskProgress(t) === "needs-action").length;
+  const nowCount = active.filter((t) => isTreeTaskNow(t, now, sessionsById)).length;
   const restCount = active.length - nowCount;
 
   const grouped = new Map<string, BoardTask[]>();
-  for (const task of nonWaiting) {
+  for (const task of nonStopped) {
     const gid = task["omnigent.ai:group"]?.id ?? "";
     const list = grouped.get(gid) ?? [];
     list.push(task);
@@ -311,12 +330,12 @@ export function buildProjectRightPane(
     const name = seriesNames.get(gid) || fallbackName || gid;
     const allDoing = groupTasks
       .filter((t) => taskProgress(t) === "in-process")
-      .sort((a, b) => compareByAttention(a, b, now));
+      .sort((a, b) => compareByAttention(a, b, now, sessionsById));
     const allFuture = groupTasks
       .filter((t) => taskProgress(t) === "needs-action")
-      .sort((a, b) => compareFuture(a, b, now));
-    const nowDoing = allDoing.filter((t) => isTreeTaskNow(t, now));
-    const nowFuture = allFuture.filter((t) => isTreeTaskNow(t, now));
+      .sort((a, b) => compareFuture(a, b, now, sessionsById));
+    const nowDoing = allDoing.filter((t) => isTreeTaskNow(t, now, sessionsById));
+    const nowFuture = allFuture.filter((t) => isTreeTaskNow(t, now, sessionsById));
     const restInSeries = groupTasks.length - nowDoing.length - nowFuture.length;
     blocks.push({
       id: gid,
@@ -347,7 +366,7 @@ export function buildProjectRightPane(
     .sort((a, b) => b.totalOpen - a.totalOpen || a.name.localeCompare(b.name));
 
   return {
-    waiting,
+    stopped,
     activeSeries,
     quietSeries,
     shelved,
@@ -358,30 +377,38 @@ export function buildProjectRightPane(
   };
 }
 
-export function buildSeriesRightPane(openTasks: BoardTask[], now: number): SeriesRightPaneModel {
+export function buildSeriesRightPane(
+  openTasks: BoardTask[],
+  now: number,
+  sessionsById?: ReadonlyMap<string, BoardSession>,
+): SeriesRightPaneModel {
   const open = openTasks.filter((t) => isOpenTask(t));
   const shelved = open
     .filter((t) => Boolean(t.keywords?.shelved))
-    .sort((a, b) => compareByAttention(a, b, now));
+    .sort((a, b) => compareByAttention(a, b, now, sessionsById));
   const active = open
     .filter((t) => !t.keywords?.shelved)
-    .sort((a, b) => compareByAttention(a, b, now));
+    .sort((a, b) => compareByAttention(a, b, now, sessionsById));
 
-  const waiting = active.filter((t) => treeRowClass(t, now) === "wait");
+  const stopped = active.filter((t) => treeRowClass(t, now, sessionsById) === "stop");
   const doing = active
-    .filter((t) => taskProgress(t) === "in-process" && treeRowClass(t, now) !== "wait")
-    .sort((a, b) => compareByAttention(a, b, now));
+    .filter(
+      (t) => taskProgress(t) === "in-process" && treeRowClass(t, now, sessionsById) !== "stop",
+    )
+    .sort((a, b) => compareByAttention(a, b, now, sessionsById));
   const future = active
-    .filter((t) => taskProgress(t) === "needs-action" && treeRowClass(t, now) !== "wait")
-    .sort((a, b) => compareFuture(a, b, now));
+    .filter(
+      (t) => taskProgress(t) === "needs-action" && treeRowClass(t, now, sessionsById) !== "stop",
+    )
+    .sort((a, b) => compareFuture(a, b, now, sessionsById));
 
-  const doingNow = doing.filter((t) => isTreeTaskNow(t, now));
-  const doingRest = doing.filter((t) => !isTreeTaskNow(t, now));
-  const nowCount = active.filter((t) => isTreeTaskNow(t, now)).length;
+  const doingNow = doing.filter((t) => isTreeTaskNow(t, now, sessionsById));
+  const doingRest = doing.filter((t) => !isTreeTaskNow(t, now, sessionsById));
+  const nowCount = active.filter((t) => isTreeTaskNow(t, now, sessionsById)).length;
   const restCount = active.length - nowCount;
 
   return {
-    waiting,
+    stopped,
     doingNow,
     doingRest,
     future,
@@ -440,7 +467,7 @@ export function partitionTreeSeries(
     const shelved = item.shelved ?? 0;
     if (activeOpen <= 0 && shelved > 0) {
       shelvedOnly.push(item);
-    } else if ((item.now ?? 0) > 0 || (item.wait ?? 0) > 0) {
+    } else if ((item.now ?? 0) > 0 || (item.stopped ?? item.wait ?? 0) > 0) {
       active.push(item);
     } else if (activeOpen > 0) {
       rest.push(item);

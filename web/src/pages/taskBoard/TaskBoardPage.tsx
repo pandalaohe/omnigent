@@ -17,7 +17,7 @@ import {
   RouteIcon,
   SettingsIcon,
 } from "lucide-react";
-import { attentionHubAvailable, taskBoardNativeAttentionAvailable } from "@/lib/capabilities";
+import { taskBoardNativeAttentionAvailable } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { Button } from "@/components/ui/button";
 import { showToast } from "@/components/ui/toast";
@@ -70,12 +70,7 @@ import {
 import { SidePanel, useBoardSidePanel } from "./SidePanel";
 import { isLookupSummary } from "./taskBoardCardData";
 import { BoardLegend } from "./boardTags";
-import {
-  useAttentionList,
-  useUnifiedSchedule,
-  type AttentionRowRecord,
-  type ReminderReceiptRecord,
-} from "./taskAttentionApi";
+import { useAttentionList, type AttentionRowRecord } from "./taskAttentionApi";
 import {
   formatTimelineHash,
   mergeOverviewWithSessions,
@@ -101,7 +96,6 @@ const EMPTY_SESSIONS: BoardSession[] = [];
 const EMPTY_TASKS: BoardTask[] = [];
 const EMPTY_SOURCES: TaskSource[] = [];
 const EMPTY_SCHEDULES: BoardSchedule[] = [];
-const EMPTY_REMINDERS: ReminderReceiptRecord[] = [];
 
 const BOARD_VIEW_ICONS: Record<BoardView, typeof LayoutDashboardIcon> = {
   overview: LayoutDashboardIcon,
@@ -364,14 +358,6 @@ function TaskBoardContent({
   const attentionItems = nativeAttentionOn
     ? (attentionList.data?.items ?? EMPTY_ATTENTION_ITEMS)
     : EMPTY_ATTENTION_ITEMS;
-  const hubEnabled = attentionHubAvailable(info);
-  const hubSchedule = useUnifiedSchedule(
-    undefined,
-    hubEnabled && (!isOverviewSurface || panel !== null),
-  );
-  const unconfirmedReminders = hubEnabled
-    ? (hubSchedule.data?.unconfirmed_deliveries ?? EMPTY_REMINDERS)
-    : EMPTY_REMINDERS;
   const attentionByRef = useMemo(
     () => new Map<string, AttentionRowRecord>(attentionItems.map((row) => [row.ref, row])),
     [attentionItems],
@@ -395,7 +381,6 @@ function TaskBoardContent({
         now,
         preferences.replyTier,
         attentionItems,
-        unconfirmedReminders,
       ),
       nextAttentionDeadline: nextAttentionDeadlineMs(
         activeBoardTasks,
@@ -410,7 +395,6 @@ function TaskBoardContent({
     silentIds,
     preferences.replyTier,
     attentionItems,
-    unconfirmedReminders,
     attentionClockTick,
   ]);
   useEffect(() => {
@@ -807,6 +791,7 @@ function TaskBoardContent({
             <TaskBoardOverviewWaitDrawer
               merged={mergedOverview}
               filterKind={overviewWaitKind}
+              tasks={tasks}
               onClose={sidePanel.close}
               onSelectTask={({ source, uid }) =>
                 sidePanel.openNested(JSON.stringify([source, uid]))
@@ -847,6 +832,7 @@ function TaskBoardContent({
               tasks={sidePanelTasks.length ? sidePanelTasks : [linkedTask]}
               sessions={prompts.sessions}
               followSeries={cardFollowAction}
+              onOpenSession={(sessionId) => sidePanel.openNested(sessionPanelId(sessionId))}
               onSelect={(task) => {
                 // A related task the board has not loaded joins the panel's context to open.
                 if (isLookupSummary(task))

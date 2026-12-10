@@ -933,7 +933,7 @@ async def test_overview_http_auth_owner_workspace_and_project_cost(
                 headers={"X-Forwarded-Email": owner_a},
             )
             assert resp_a.status_code == 200
-            assert len(http_sql) <= 6, f"HTTP project overview ran {len(http_sql)} SELECTs"
+            assert len(http_sql) <= 7, f"HTTP project overview ran {len(http_sql)} SELECTs"
         finally:
             event.remove(engine, "before_cursor_execute", _rec_http)
         body_a = resp_a.json()

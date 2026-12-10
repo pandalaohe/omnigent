@@ -14,6 +14,7 @@ import {
   FolderTreeIcon,
   HandIcon,
   PackageCheckIcon,
+  PauseCircleIcon,
   SearchIcon,
   StarIcon,
   XIcon,
@@ -104,6 +105,8 @@ const stateIcons: Record<RouteState, typeof ActivityIcon> = {
   ready: PackageCheckIcon,
   running: ActivityIcon,
   user: HandIcon,
+  stopped: PauseCircleIcon,
+  scheduled: CalendarClockIcon,
   failed: CircleXIcon,
   blocked: BanIcon,
   queued: ClockIcon,
@@ -233,8 +236,8 @@ function TaskTreeRow({
     return set;
   }, [ancestors, id]);
   const isExpanded = expandedIds.has(id);
-  const state = routeState(task);
-  const cls = treeRowClass(task, now);
+  const state = routeState(task, sessionsById, now);
+  const cls = treeRowClass(task, now, sessionsById);
   const Icon = stateIcons[state];
   const rawKey = task["omnigent.ai:key"]?.trim() || "";
   const clippedKey = rawKey ? clipDisplayColumns(rawKey, 20) : "";
@@ -882,13 +885,16 @@ export function TaskBoardRoutes({
 
   const projectPane = useMemo(
     () =>
-      activeGroup === null ? buildProjectRightPane(filteredOpenTasks, seriesNamesMap, now) : null,
-    [activeGroup, filteredOpenTasks, seriesNamesMap, now],
+      activeGroup === null
+        ? buildProjectRightPane(filteredOpenTasks, seriesNamesMap, now, sessionsById)
+        : null,
+    [activeGroup, filteredOpenTasks, seriesNamesMap, now, sessionsById],
   );
 
   const seriesPane = useMemo(
-    () => (activeGroup !== null ? buildSeriesRightPane(filteredOpenTasks, now) : null),
-    [activeGroup, filteredOpenTasks, now],
+    () =>
+      activeGroup !== null ? buildSeriesRightPane(filteredOpenTasks, now, sessionsById) : null,
+    [activeGroup, filteredOpenTasks, now, sessionsById],
   );
 
   const seriesDoneSplit = useMemo(() => {
@@ -1162,10 +1168,10 @@ export function TaskBoardRoutes({
         >
           <span className="tb-tree-node-name">{label}</span>
           <span className="tb-tree-node-counts">
-            {(ser.wait ?? 0) > 0 && (
-              <span className="tb-tree-cnt tone-wait">
-                <HandIcon className="size-3" aria-hidden="true" />
-                {formatNumber(ser.wait!)}
+            {(ser.stopped ?? 0) > 0 && (
+              <span className="tb-tree-cnt tone-stall" title={t("tree.stoppedTitle")}>
+                <PauseCircleIcon className="size-3" aria-hidden="true" />
+                {formatNumber(ser.stopped!)}
               </span>
             )}
             {(ser.run ?? 0) > 0 && (
@@ -1704,10 +1710,10 @@ export function TaskBoardRoutes({
                           {name}
                         </span>
                         <span className="tb-tree-node-counts">
-                          {(proj.wait ?? 0) > 0 && (
-                            <span className="tb-tree-cnt tone-wait">
-                              <HandIcon className="size-3" aria-hidden="true" />
-                              {formatNumber(proj.wait!)}
+                          {(proj.stopped ?? 0) > 0 && (
+                            <span className="tb-tree-cnt tone-stall" title={t("tree.stoppedTitle")}>
+                              <PauseCircleIcon className="size-3" aria-hidden="true" />
+                              {formatNumber(proj.stopped!)}
                             </span>
                           )}
                           {(proj.run ?? 0) > 0 && (
@@ -1821,10 +1827,10 @@ export function TaskBoardRoutes({
                   )}
                 </div>
                 <div className="tb-tree-pane-counts">
-                  {(projectPane?.waiting.length ?? seriesPane?.waiting.length ?? 0) > 0 && (
-                    <span className="tb-ov-pill tone-wait">
-                      {t("tree.headerWait", {
-                        count: projectPane?.waiting.length ?? seriesPane?.waiting.length ?? 0,
+                  {(projectPane?.stopped.length ?? seriesPane?.stopped.length ?? 0) > 0 && (
+                    <span className="tb-ov-pill tone-stall">
+                      {t("tree.headerStopped", {
+                        count: projectPane?.stopped.length ?? seriesPane?.stopped.length ?? 0,
                       })}
                     </span>
                   )}
@@ -1882,17 +1888,17 @@ export function TaskBoardRoutes({
                   <Spinner aria-label={t("board.loading")} className="mx-auto my-8 size-5" />
                 ) : activeGroup === null && projectPane ? (
                   <>
-                    {projectPane.waiting.length > 0 && (
+                    {projectPane.stopped.length > 0 && (
                       <div className="tb-tree-block tb-tree-block-wait">
                         <div className="tb-tree-block-head">
-                          <HandIcon className="size-4 tone-wait" aria-hidden="true" />
-                          <h3>{t("tree.waitingTitle")}</h3>
+                          <PauseCircleIcon className="size-4 tone-stall" aria-hidden="true" />
+                          <h3>{t("tree.stoppedTitle")}</h3>
                           <span className="tb-tree-cnt-muted">
-                            {formatNumber(projectPane.waiting.length)}
+                            {formatNumber(projectPane.stopped.length)}
                           </span>
                         </div>
                         <TaskRowList
-                          tasks={projectPane.waiting}
+                          tasks={projectPane.stopped}
                           now={now}
                           selectedId={selectedPanelId}
                           expandedIds={expandedIds}
@@ -1942,7 +1948,7 @@ export function TaskBoardRoutes({
                       </TaskBoardFold>
                     )}
 
-                    {projectPane.waiting.length === 0 &&
+                    {projectPane.stopped.length === 0 &&
                       projectPane.activeSeries.length === 0 &&
                       projectPane.quietSeries.length === 0 &&
                       projectPane.shelved.length === 0 && (
@@ -1951,17 +1957,17 @@ export function TaskBoardRoutes({
                   </>
                 ) : activeGroup !== null && seriesPane ? (
                   <>
-                    {seriesPane.waiting.length > 0 && (
+                    {seriesPane.stopped.length > 0 && (
                       <div className="tb-tree-block tb-tree-block-wait">
                         <div className="tb-tree-block-head">
-                          <HandIcon className="size-4 tone-wait" aria-hidden="true" />
-                          <h3>{t("tree.waitingTitle")}</h3>
+                          <PauseCircleIcon className="size-4 tone-stall" aria-hidden="true" />
+                          <h3>{t("tree.stoppedTitle")}</h3>
                           <span className="tb-tree-cnt-muted">
-                            {formatNumber(seriesPane.waiting.length)}
+                            {formatNumber(seriesPane.stopped.length)}
                           </span>
                         </div>
                         <TaskRowList
-                          tasks={seriesPane.waiting}
+                          tasks={seriesPane.stopped}
                           now={now}
                           selectedId={selectedPanelId}
                           expandedIds={expandedIds}

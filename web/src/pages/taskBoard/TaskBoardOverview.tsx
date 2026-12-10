@@ -11,7 +11,18 @@ import {
   PlayIcon,
   ReplyIcon,
 } from "lucide-react";
+import { useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { showToast } from "@/components/ui/toast";
 import type { SystemStatusHost } from "@/hooks/useSystemStatus";
+import type { BoardTask } from "./taskBoardData";
+import {
+  closeNativeTask,
+  patchAttentionItem,
+  patchNativeTask,
+  reopenNativeTask,
+  taskRef,
+} from "./taskAttentionApi";
 import type { UsageAccountView } from "@/pages/usageBoard/usageBoardData";
 import type { BoardPreferenceChange, BoardPreferences } from "./taskBoardPreferences";
 import type {
@@ -372,19 +383,26 @@ export function TaskBoardOverview({
   );
 }
 
+const EMPTY_TASKS: BoardTask[] = [];
+
 export function TaskBoardOverviewWaitDrawer({
   merged,
   filterKind,
+  tasks = EMPTY_TASKS,
   onClose,
   onSelectTask,
   onSelectSession,
 }: {
   merged: MergedOverview;
   filterKind: WaitKindId | "all";
+  tasks?: BoardTask[];
   onClose: () => void;
   onSelectTask: (target: TimelineTarget) => void;
   onSelectSession: (sessionId: string) => void;
 }) {
+  const client = useQueryClient();
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [hiddenStalledKeys, setHiddenStalledKeys] = useState<Set<string>>(() => new Set());
   const groups =
     filterKind === "all"
       ? merged.waitKinds.filter((g) => !g.soft)
@@ -393,6 +411,88 @@ export function TaskBoardOverviewWaitDrawer({
     filterKind === "stall"
       ? t("overview.waiting.drawerStalledTitle")
       : t("overview.waiting.drawerTitle");
+  const tasksByKey = new Map(
+    tasks.map((task) => [`${task["omnigent.ai:source"]}:${task.uid}`, task]),
+  );
+
+  const invalidateBoard = async () => {
+    await Promise.all([
+      client.invalidateQueries({ queryKey: ["taskBoard", "overview"] }),
+      client.invalidateQueries({ queryKey: ["taskBoard", "tasks"] }),
+      client.invalidateQueries({ queryKey: ["taskBoard", "tree"] }),
+      client.invalidateQueries({ queryKey: ["taskBoard", "attention"] }),
+    ]);
+  };
+
+  const handleStalledAction = async (
+    task: NonNullable<OverviewWaitItem["task"]>,
+    action: "shelve" | "close",
+  ) => {
+    const key = `${task.source}:${task.uid}`;
+    if (busyKey === key) return;
+    setBusyKey(key);
+    const fullTask = tasksByKey.get(key);
+    const ref = taskRef({ "omnigent.ai:source": task.source, uid: task.uid });
+    const prevKeywords = { ...(fullTask?.keywords ?? {}) };
+    try {
+      if (task.source === "native") {
+        if (action === "shelve") {
+          await patchNativeTask(task.uid, { keywords: { ...prevKeywords, shelved: true } });
+        } else {
+          await closeNativeTask(task.uid, "cancelled");
+        }
+      } else {
+        await patchAttentionItem(ref, {
+          board_mark: action === "shelve" ? "shelved" : "closed",
+        });
+      }
+      setHiddenStalledKeys((prev) => new Set(prev).add(key));
+      await invalidateBoard();
+      showToast(
+        <span className="flex items-center gap-2">
+          <span>
+            {t(
+              action === "shelve"
+                ? "overview.waiting.stalledActions.shelvedToast"
+                : "overview.waiting.stalledActions.closedToast",
+            )}
+          </span>
+          <button
+            type="button"
+            className="underline"
+            onClick={() => {
+              void (async () => {
+                if (task.source === "native") {
+                  if (action === "shelve") {
+                    await patchNativeTask(task.uid, {
+                      keywords: { ...prevKeywords, shelved: false },
+                    });
+                  } else {
+                    await reopenNativeTask(task.uid);
+                  }
+                } else {
+                  await patchAttentionItem(ref, { board_mark: null });
+                }
+                setHiddenStalledKeys((prev) => {
+                  const next = new Set(prev);
+                  next.delete(key);
+                  return next;
+                });
+                await invalidateBoard();
+              })();
+            }}
+          >
+            {t("overview.waiting.stalledActions.undo")}
+          </button>
+        </span>,
+      );
+    } catch {
+      showToast(t("overview.waiting.stalledActions.actionFailed"));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
   return (
     <section className="tb-attention tb-ov-wait-panel" aria-label={title}>
       <header>
@@ -402,40 +502,83 @@ export function TaskBoardOverviewWaitDrawer({
         </button>
       </header>
       <div className="tb-ov-wait-groups">
-        {groups.map((group) => (
-          <div key={group.id} className="tb-ov-wait-group">
-            <h3>
-              <span>{t(`overview.waiting.${group.id}.title`)}</span>
-              <span className="tb-ov-muted">{formatNumber(group.items.length)}</span>
-            </h3>
-            {group.items.length > 0 ? (
-              <ul>
-                {group.items.map((item) => (
-                  <li key={item.id}>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (item.task)
-                          onSelectTask({ source: item.task.source, uid: item.task.uid });
-                        else if (item.session) onSelectSession(item.session.id);
-                      }}
-                    >
-                      {item.task?.key && <span className="tb-ov-key">{item.task.key}</span>}
-                      <span className="tb-ov-wait-text">{item.text}</span>
-                      {item.stale && (
-                        <span className="tb-ov-pill tone-idle">
-                          {t("overview.waiting.staleBadge")}
-                        </span>
-                      )}
-                    </button>
-                  </li>
-                ))}
-              </ul>
-            ) : (
-              <p className="tb-ov-empty">{t("overview.waiting.empty")}</p>
-            )}
-          </div>
-        ))}
+        {groups.map((group) => {
+          const visibleItems =
+            group.id === "stall"
+              ? group.items.filter(
+                  (item) =>
+                    !item.task || !hiddenStalledKeys.has(`${item.task.source}:${item.task.uid}`),
+                )
+              : group.items;
+          return (
+            <div key={group.id} className="tb-ov-wait-group">
+              <h3>
+                <span>{t(`overview.waiting.${group.id}.title`)}</span>
+                <span className="tb-ov-muted">{formatNumber(visibleItems.length)}</span>
+              </h3>
+              {visibleItems.length > 0 ? (
+                <ul>
+                  {visibleItems.map((item) => {
+                    const taskKey = item.task ? `${item.task.source}:${item.task.uid}` : "";
+                    const busy = Boolean(taskKey && busyKey === taskKey);
+                    return (
+                      <li key={item.id}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (item.task)
+                              onSelectTask({ source: item.task.source, uid: item.task.uid });
+                            else if (item.session) onSelectSession(item.session.id);
+                          }}
+                        >
+                          {item.task?.key && <span className="tb-ov-key">{item.task.key}</span>}
+                          <span className="tb-ov-wait-text">{item.text}</span>
+                          {item.stale && (
+                            <span className="tb-ov-pill tone-idle">
+                              {t("overview.waiting.staleBadge")}
+                            </span>
+                          )}
+                        </button>
+                        {group.id === "stall" && item.task && (
+                          <div className="mt-1 flex flex-wrap gap-1.5 pl-1 text-xs">
+                            <button
+                              type="button"
+                              className="tb-ov-btn"
+                              disabled={busy}
+                              onClick={() =>
+                                onSelectTask({ source: item.task!.source, uid: item.task!.uid })
+                              }
+                            >
+                              {t("overview.waiting.stalledActions.resume")}
+                            </button>
+                            <button
+                              type="button"
+                              className="tb-ov-btn"
+                              disabled={busy}
+                              onClick={() => void handleStalledAction(item.task!, "shelve")}
+                            >
+                              {t("overview.waiting.stalledActions.shelve")}
+                            </button>
+                            <button
+                              type="button"
+                              className="tb-ov-btn"
+                              disabled={busy}
+                              onClick={() => void handleStalledAction(item.task!, "close")}
+                            >
+                              {t("overview.waiting.stalledActions.close")}
+                            </button>
+                          </div>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              ) : (
+                <p className="tb-ov-empty">{t("overview.waiting.empty")}</p>
+              )}
+            </div>
+          );
+        })}
         {filterKind === "all" && (
           <p className="tb-ov-muted tb-ov-wait-note">{t("overview.waiting.drawerStallNote")}</p>
         )}

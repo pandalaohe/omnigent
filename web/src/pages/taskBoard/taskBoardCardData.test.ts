@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { BoardTask } from "./taskBoardData";
+import type { BoardSession } from "./taskBoardNative";
 import {
   CARD_RELATIONS_PER_SIDE,
   cardBadge,
@@ -101,19 +102,33 @@ describe("card relations: at most ten per side, grouped by kind, open first", ()
     const item = task("p", {
       relatedTo: { q: rel("child"), w: rel("child"), r: rel("child") },
     });
+    const sessionsById = new Map<string, BoardSession>([
+      [
+        "s-stop",
+        {
+          id: "s-stop",
+          status: "idle",
+          state: "idle",
+          liveness: "stopped",
+        } as BoardSession,
+      ],
+    ]);
     const loaded = [
       task("q"),
-      task("w", { "omnigent.ai:waiting": { on: "user" } }),
+      task("w", {
+        progress: "in-process",
+        "omnigent.ai:workedBy": [
+          { session: "s-stop", from: "2026-12-08T00:00:00Z", to: "2026-12-08T01:00:00Z" },
+        ],
+      }),
       task("r", {
         progress: "in-process",
         "omnigent.ai:workedBy": [{ session: "s1", from: "2026-12-08T00:00:00Z" }],
       }),
     ];
-    expect(cardRelations(item, loaded).down.shown.map((entry) => entry.key)).toEqual([
-      "w",
-      "r",
-      "q",
-    ]);
+    expect(
+      cardRelations(item, loaded, [], sessionsById).down.shown.map((entry) => entry.key),
+    ).toEqual(["w", "r", "q"]);
   });
 
   it("puts a parent up, successors down, and reads reverse edges from loaded tasks", () => {

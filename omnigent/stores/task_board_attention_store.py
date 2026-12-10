@@ -15,11 +15,18 @@ from sqlalchemy.orm import Session
 from omnigent.db.db_models import (
     SqlTaskBoardAttention,
     SqlTaskBoardAttentionEvent,
+    SqlTaskBoardItem,
     current_workspace_id,
 )
 from omnigent.db.utils import run_write_transaction
 from omnigent.entities import Conversation
-from omnigent.server.task_board.models import OPEN_PROGRESS, ReportError, utc_timestamp
+from omnigent.server.task_board.models import (
+    BOARD_MARK_VALUES,
+    NATIVE_SOURCE,
+    OPEN_PROGRESS,
+    ReportError,
+    utc_timestamp,
+)
 from omnigent.server.task_board.references import ItemRef, SessionRef, parse_ref
 from omnigent.stores.task_board_store import TaskBoardStore
 
@@ -35,8 +42,20 @@ _FIELDS = (
     "pinned_note",
     "pinned_actor",
     "checklist",
+    "board_mark",
+    "board_mark_source_updated",
     "updated_at",
 )
+
+
+def _is_mark_active(data: dict[str, Any], item_changed_at: float | None = None) -> bool:
+    mark = data.get("board_mark")
+    if mark not in BOARD_MARK_VALUES:
+        return False
+    source_updated = data.get("board_mark_source_updated")
+    if item_changed_at is None or source_updated is None:
+        return True
+    return item_changed_at <= source_updated + 1e-6
 
 
 def _data(ref: str, row: SqlTaskBoardAttention | None = None) -> dict[str, Any]:
@@ -113,7 +132,9 @@ class AttentionStore:
 
         def read(session: Session) -> dict[str, Any]:
             row = session.get(SqlTaskBoardAttention, (current_workspace_id(), owner, ref))
-            return _data(ref, row)
+            data = _data(ref, row)
+            data["board_mark_active"] = _is_mark_active(data)
+            return data
 
         return self.board._read("get_attention", read)
 
@@ -151,6 +172,22 @@ class AttentionStore:
         ref: str,
         change: Callable[[SqlTaskBoardAttention, float], list[tuple[str, dict[str, Any]]]],
     ) -> dict[str, Any]:
+        return self._write_with_session(
+            owner,
+            actor,
+            ref,
+            lambda row, now, _session: change(row, now),
+        )
+
+    def _write_with_session(
+        self,
+        owner: str,
+        actor: str,
+        ref: str,
+        change: Callable[
+            [SqlTaskBoardAttention, float, Session], list[tuple[str, dict[str, Any]]]
+        ],
+    ) -> dict[str, Any]:
         ref = self.resolve_ref(owner, ref)
 
         def write(session: Session) -> dict[str, Any]:
@@ -168,7 +205,7 @@ class AttentionStore:
                     updated_at=now,
                 )
                 session.add(row)
-            changes = change(row, now)
+            changes = change(row, now, session)
             for kind, payload in changes:
                 session.add(
                     SqlTaskBoardAttentionEvent(
@@ -183,7 +220,9 @@ class AttentionStore:
                 )
             if changes:
                 row.updated_at = now
-            return _data(ref, row)
+            data = _data(ref, row)
+            data["board_mark_active"] = _is_mark_active(data)
+            return data
 
         return run_write_transaction(self.board._writes, "write_attention", write)
 
@@ -197,9 +236,12 @@ class AttentionStore:
             "snooze_until",
             "snooze_on_activity",
             "pinned_note",
+            "board_mark",
         }
         if fields.keys() - allowed:
             raise _invalid("fields", "Unknown attention field")
+        if "board_mark" in fields and fields["board_mark"] not in {None, *BOARD_MARK_VALUES}:
+            raise _invalid("board_mark", "Expected 'shelved', 'closed', or null")
         if "star" in fields and (
             type(fields["star"]) is not int or fields["star"] not in {-1, 0, 1}
         ):
@@ -230,7 +272,9 @@ class AttentionStore:
         ):
             raise _invalid("watch_reason", "Invalid watch reason")
 
-        def change(row: SqlTaskBoardAttention, now: float) -> list[tuple[str, dict[str, Any]]]:
+        def change(
+            row: SqlTaskBoardAttention, now: float, session: Session
+        ) -> list[tuple[str, dict[str, Any]]]:
             events = []
             if "star" in fields and row.star != fields["star"]:
                 row.star, row.star_actor, row.star_at = fields["star"], actor, now
@@ -256,9 +300,40 @@ class AttentionStore:
             if "pinned_note" in fields and row.pinned_note != fields["pinned_note"]:
                 row.pinned_note, row.pinned_actor = fields["pinned_note"], actor
                 events.append(("pin", {"pinned_note": row.pinned_note}))
+            if "board_mark" in fields:
+                mark = fields["board_mark"]
+                if mark is None:
+                    if row.board_mark is not None or row.board_mark_source_updated is not None:
+                        row.board_mark = None
+                        row.board_mark_source_updated = None
+                        events.append(("board_mark", {"board_mark": None}))
+                else:
+                    parsed_ref = parse_ref(row.ref)
+                    if (
+                        not isinstance(parsed_ref, ItemRef)
+                        or parsed_ref.source_id == NATIVE_SOURCE
+                    ):
+                        raise _invalid("board_mark", "Board marks apply to reported tasks only")
+                    item_row = session.get(
+                        SqlTaskBoardItem,
+                        (current_workspace_id(), owner, parsed_ref.source_id, parsed_ref.uid),
+                    )
+                    source_updated = float(item_row.changed_at) if item_row is not None else None
+                    if row.board_mark != mark or row.board_mark_source_updated != source_updated:
+                        row.board_mark = mark
+                        row.board_mark_source_updated = source_updated
+                        events.append(
+                            (
+                                "board_mark",
+                                {
+                                    "board_mark": row.board_mark,
+                                    "board_mark_source_updated": row.board_mark_source_updated,
+                                },
+                            )
+                        )
             return events
 
-        return self._write(owner, actor, ref, change)
+        return self._write_with_session(owner, actor, ref, change)
 
     def checklist_add(
         self, owner: str, actor: str, ref: str, text: str, *, done: bool = False
@@ -339,10 +414,14 @@ class AttentionStore:
                 statement = statement.where(SqlTaskBoardAttention.star != 0)
             if filter == "watched":
                 statement = statement.where(SqlTaskBoardAttention.watch.is_(True))
+            if filter == "marked":
+                statement = statement.where(
+                    SqlTaskBoardAttention.board_mark.in_(BOARD_MARK_VALUES)
+                )
             return {row.ref: _data(row.ref, row) for row in session.scalars(statement)}
 
         annotations = self.board._read("list_attention", read)
-        annotation_only = filter in {None, "starred", "watched", "closed_unticked"}
+        annotation_only = filter in {None, "starred", "watched", "closed_unticked", "marked"}
         references = set()
         if annotation_only:
             for ref in annotations:
@@ -392,9 +471,11 @@ class AttentionStore:
                 if isinstance(parsed, ItemRef)
                 else bool(session_lookup and conversation is None)
             ) or bool(item and item.get("omnigent.ai:gone"))
-            opened = bool(item and item["progress"] in OPEN_PROGRESS and not gone) or bool(
-                conversation and not conversation.archived
-            )
+            mark_active = _is_mark_active(data)
+            opened = (
+                bool(item and item["progress"] in OPEN_PROGRESS and not gone)
+                or bool(conversation and not conversation.archived)
+            ) and not mark_active
             overdue = opened and expected is not None and expected < now
             waiting = bool(
                 item and item.get("omnigent.ai:waiting", {}).get("on") == "user" and opened
@@ -434,6 +515,7 @@ class AttentionStore:
                 "stalled": stalled,
                 "stuck": stalled and elapsed >= interval * max(1, settings.get("max_nudges", 2)),
                 "closed_unticked": closed_unticked,
+                "marked": mark_active,
             }
             if filter and not flags.get(filter):
                 continue
@@ -442,6 +524,7 @@ class AttentionStore:
             result.append(
                 {
                     **data,
+                    "board_mark_active": mark_active,
                     "item": item,
                     "session": {
                         "id": conversation.id,

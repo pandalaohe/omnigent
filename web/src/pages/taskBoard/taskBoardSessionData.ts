@@ -1,5 +1,6 @@
 import { parseEvent } from "@/lib/sse";
-import { readBoardJson, taskIdentity, type BoardTask } from "./taskBoardData";
+import { isOpenTask, readBoardJson, taskIdentity, type BoardTask } from "./taskBoardData";
+import { t } from "./taskBoardText";
 import { mergeDisplaySession, sessionObservation, type DisplaySession } from "./taskBoardDisplay";
 import { sessionHostId, sessionTree, type BoardSession } from "./taskBoardNative";
 import type { SourceCache } from "./taskBoardSnapshotData";
@@ -100,7 +101,8 @@ export function boardSessionLiveness(
 ) {
   const host = sessionHostId(session, rows);
   const observation = session.liveness;
-  if (!observation || observation.hostId !== host) return "unknown";
+  if (!observation || typeof observation !== "object" || observation.hostId !== host)
+    return "unknown";
   if (observation.runnerOnline === false || observation.hostOnline === false) return "offline";
   return observation.runnerOnline === true && (observation.hostOnline === true || !host)
     ? "live"
@@ -620,6 +622,29 @@ export function paginateSessionFamilies(
   }
   if (page.length > 0) pages.push(page);
   return pages;
+}
+
+/** Shared S16c stopped-row tag: returns a task's recorded waiting note when linked session is stopped/failed. */
+export function stoppedSessionWaitingNote(
+  task: BoardTask | undefined,
+  session: BoardSession | undefined,
+  nowMs = Date.now(),
+): string | undefined {
+  if (!task || !isOpenTask(task)) return undefined;
+  const waiting = task["omnigent.ai:waiting"];
+  if (!waiting || waiting.on !== "user") return undefined;
+  if (!session) return undefined;
+  const live =
+    session.livenessState ?? (typeof session.liveness === "string" ? session.liveness : undefined);
+  const stopped =
+    live === "stopped" ||
+    live === "failed" ||
+    session.status === "failed" ||
+    (session.state === "idle" &&
+      (session.next_wake_at == null || session.next_wake_at * 1000 > nowMs + 86_400_000) &&
+      (session.idle_since == null || session.idle_since * 1000 <= nowMs - 120_000));
+  if (!stopped) return undefined;
+  return waiting.note || t("card.waitingNoteDefault");
 }
 
 /** S9 reverse-index read: fetched on demand only when a session detail is opened. */

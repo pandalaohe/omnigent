@@ -7,12 +7,7 @@ import { DAY, HOUR } from "./taskBoardRouteData";
 import { boardSessionLiveness } from "./taskBoardSessionData";
 import { t } from "./taskBoardText";
 import type { BoardTaskState } from "./boardTags";
-import {
-  isWatchedAttentionEligible,
-  taskRef,
-  type AttentionRowRecord,
-  type ReminderReceiptRecord,
-} from "./taskAttentionApi";
+import { isWatchedAttentionEligible, taskRef, type AttentionRowRecord } from "./taskAttentionApi";
 
 export function countWaitingRows(waiting: AttentionRow[]): number {
   return waiting.filter((row) => !row.placeholder && row.state !== "forReview").length;
@@ -50,7 +45,7 @@ export interface AttentionRow {
   from?: string;
   at?: number;
   state?: BoardTaskState;
-  watchedKind?: "stalled" | "overdue" | "unconfirmedReminder";
+  watchedKind?: "stalled" | "overdue";
   effectiveExpectedBy?: number | null;
 }
 /** Source identity is explicit; native observations replace the runtime tuple as a unit. */
@@ -151,7 +146,6 @@ export function boardAttention(
   now = Date.now(),
   replyTier = false,
   watchedAttention: AttentionRowRecord[] = [],
-  unconfirmedReminders: ReminderReceiptRecord[] = [],
 ) {
   const nativeById = new Map(native.map((session) => [session.id, session]));
   const supplied = new Map<string, DisplaySession>();
@@ -276,21 +270,6 @@ export function boardAttention(
     if (!isOpenTask(task)) continue;
     const display = task["omnigent.ai:sourceDisplay"];
     const caption = display?.identity?.label || task.title || task.uid;
-    if (
-      task["omnigent.ai:waiting"]?.on === "user" &&
-      !waiting.some(
-        (row) =>
-          !row.placeholder &&
-          row.session?.task.source === task["omnigent.ai:source"] &&
-          row.session?.task.uid === task.uid,
-      )
-    )
-      waiting.push({
-        id: `${taskIdentity(task)}:wait`,
-        text: task["omnigent.ai:waiting"]?.note || display?.need || caption,
-        caption,
-        task,
-      });
     const failureTime = Math.max(
       Date.parse(task.progressUpdated ?? "") || 0,
       ...(display?.events ?? [])
@@ -356,32 +335,6 @@ export function boardAttention(
       );
     }
   }
-  const unconfirmedRows: AttentionRow[] = [];
-  if (unconfirmedReminders.length > 0) {
-    const taskByRef = new Map(tasks.map((task) => [taskRef(task), task]));
-    for (const entry of unconfirmedReminders) {
-      const linkedTask = entry.ref ? taskByRef.get(entry.ref) : undefined;
-      const targetSid = entry.target?.startsWith("session:")
-        ? entry.target.slice("session:".length)
-        : undefined;
-      const linkedSession = targetSid ? supplied.get(targetSid) : undefined;
-      unconfirmedRows.push(
-        describe(
-          {
-            id: `unconfirmed-reminder:${entry.delivery_id ?? entry.event_id}`,
-            text:
-              entry.text || linkedTask?.title || entry.ref || t("attn.tier.unconfirmedReminder"),
-            caption: t("attn.tier.unconfirmedReminder"),
-            task: linkedTask,
-            session: linkedSession,
-            watchedKind: "unconfirmedReminder",
-            at: Math.round(entry.time * 1000),
-          },
-          "waiting",
-        ),
-      );
-    }
-  }
   const clearedSinceYesterday = tasks.filter((task) => {
     if (isOpenTask(task)) return false;
     const closedAt = Date.parse(
@@ -392,7 +345,6 @@ export function boardAttention(
   return {
     waiting: [
       ...waiting.map((row) => describe(row, "waiting")),
-      ...unconfirmedRows,
       ...tiers.filter((row) => row.state === "needsReply"),
       ...watchedTiers,
       ...tiers.filter((row) => row.state === "forReview"),

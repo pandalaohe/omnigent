@@ -208,13 +208,18 @@ function commentInboxStub(overrides: Partial<CommentInbox> = {}): CommentInbox {
 function renderPage(
   queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
   taskDetailsEnabled = false,
+  attentionHubEnabled = false,
 ) {
   // Fresh client per render so cached queries never leak between tests. A
   // fresh element per render too: React skips an identical element object.
   const tree = () => (
     <QueryClientProvider client={queryClient}>
       <CapabilitiesProvider
-        info={{ ...FALLBACK_SERVER_INFO, features: { automations_v2: taskDetailsEnabled } }}
+        info={{
+          ...FALLBACK_SERVER_INFO,
+          attention_hub_enabled: attentionHubEnabled,
+          features: { automations_v2: taskDetailsEnabled },
+        }}
       >
         <SidebarDataProvider>
           <MemoryRouter>
@@ -2256,5 +2261,73 @@ describe("agent suggestions", () => {
 
     selectTab("Awaiting response");
     expect(screen.queryByTestId("inbox-suggestion")).toBeNull();
+  });
+
+  it("renders unconfirmed user reminders as 'Reminder confirmation' with Confirm, Snooze, and Done receipts", async () => {
+    window.localStorage.setItem("omnigent:inbox-filter", "all");
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.startsWith("/v1/me/schedule/reminders/receipt") && init?.method === "POST") {
+        return Response.json({
+          receipt: {
+            event_id: "ev-1",
+            reminder_id: "rem-u1",
+            delivery_id: "del-u1",
+            status: "seen",
+            time: 1700000100,
+          },
+        });
+      }
+      if (url.startsWith("/v1/me/schedule")) {
+        return Response.json({
+          deliveries: [],
+          items: [],
+          unconfirmed_deliveries: [
+            {
+              event_id: "miss-1",
+              reminder_id: "rem-u1",
+              delivery_id: "del-u1",
+              ref: "native/task-rem-1",
+              status: "unconfirmed",
+              time: 1700000050,
+              target: "user",
+              text: "Confirm deploy freeze window",
+            },
+          ],
+          excluded_sources: [],
+          notes: "",
+          window_minutes: 30,
+        });
+      }
+      if (url.startsWith("/v1/server/info")) {
+        return Response.json({ features: { attention_hub: true } });
+      }
+      return Response.json({});
+    });
+    vi.stubGlobal("fetch", mockFetch);
+
+    try {
+      renderPage(undefined, false, true);
+      expect(await screen.findByText(/Confirm deploy freeze window/)).toBeInTheDocument();
+      expect(screen.getByText("Reminder confirmation")).toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole("button", { name: "Confirm" }));
+      await waitFor(() =>
+        expect(mockFetch).toHaveBeenCalledWith(
+          "/v1/me/schedule/reminders/receipt",
+          expect.objectContaining({
+            method: "POST",
+            body: JSON.stringify({
+              delivery_id: "del-u1",
+              reminder_id: "rem-u1",
+              status: "seen",
+            }),
+          }),
+        ),
+      );
+      await waitFor(() => expect(screen.queryByText(/Confirm deploy freeze window/)).toBeNull());
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

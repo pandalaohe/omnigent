@@ -15,7 +15,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, TypeVar
 
-from sqlalchemy import and_, case, delete, func, or_, select, tuple_, union_all
+from sqlalchemy import and_, case, delete, func, or_, select, tuple_, union_all, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -383,6 +383,7 @@ _NATIVE_FIELDS = {
     "omnigent.ai:key",
     "omnigent.ai:group",
     "omnigent.ai:owner",
+    "omnigent.ai:waiting",
 }
 
 
@@ -1503,6 +1504,7 @@ class TaskBoardStore:
         work_labels: set[tuple[str, str]] = set()
         item_label_updates: dict[str, tuple[set[tuple[str, str]], bool]] = {}
         file_items: dict[str, SqlTaskBoardItem] = {}
+        changed_reported_uids: set[str] = set()
         outcome = WriteOutcome()
         for task in report.tasks:
             uid = task["uid"]
@@ -1561,6 +1563,7 @@ class TaskBoardStore:
                 )
                 outcome.applied += 1
                 file_items[uid] = item
+                changed_reported_uids.add(uid)
             elif incoming_version == stored_version and body == item.body:
                 outcome.unchanged += 1
             else:
@@ -1569,6 +1572,7 @@ class TaskBoardStore:
                 item.gone_at, item.changed_at = None, timestamp
                 outcome.returned += 1
                 file_items[uid] = item
+                changed_reported_uids.add(uid)
             item.planned_key = (
                 planned_timestamp(item.body)
                 if (item.progress in OPEN_PROGRESS and item.gone_at is None)
@@ -1612,6 +1616,7 @@ class TaskBoardStore:
                 history_ids.add(identity)
                 outcome.history_added += 1
                 item.changed_at = timestamp
+                changed_reported_uids.add(uid)
         if session_updates:
             self._sync_report_session_tasks(
                 session, owner, source_id, session_updates, preexisting_uids
@@ -1672,6 +1677,19 @@ class TaskBoardStore:
             _apply_counter_deltas(session, owner, scope_deltas, hour_deltas, project_deltas)
             if file_items:
                 sync_item_files(session, owner, file_items.values())
+            if changed_reported_uids and source_id != NATIVE_SOURCE:
+                mark_refs = [f"{source_id}/{uid}" for uid in sorted(changed_reported_uids)]
+                for offset in range(0, len(mark_refs), 500):
+                    chunk = mark_refs[offset : offset + 500]
+                    session.execute(
+                        update(SqlTaskBoardAttention)
+                        .where(
+                            *self._scope(SqlTaskBoardAttention, owner),
+                            SqlTaskBoardAttention.ref.in_(chunk),
+                            SqlTaskBoardAttention.board_mark.is_not(None),
+                        )
+                        .values(board_mark=None, board_mark_source_updated=None)
+                    )
             reconcile_follows_after_write(
                 session,
                 owner,
@@ -2331,6 +2349,7 @@ class TaskBoardStore:
             ("owner", "omnigent.ai:owner"),
             ("project", "omnigent.ai:project"),
             ("key", "omnigent.ai:key"),
+            ("waiting", "omnigent.ai:waiting"),
         ):
             if alias in changes:
                 changes[key] = changes.pop(alias)

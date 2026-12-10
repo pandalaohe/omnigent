@@ -52,6 +52,7 @@ class NativeFields(_Body):
     series: str | None = Field(default=None, max_length=64)
     group: dict[str, Any] | None = None
     owner: str | None = None
+    waiting: dict[str, Any] | None = None
 
 
 class NativePatch(NativeFields):
@@ -82,6 +83,7 @@ class AttentionPatch(_Body):
     snooze_until: float | None = None
     snooze_on_activity: bool | None = None
     pinned_note: str | None = Field(default=None, max_length=2000)
+    board_mark: Literal["shelved", "closed"] | None = None
 
 
 class ChecklistAdd(_Body):
@@ -495,7 +497,14 @@ def add_task_attention_routes(
     async def list_attention(
         request: Request,
         filter: Literal[
-            "starred", "watched", "stalled", "overdue", "waiting_on_me", "closed_unticked", "stuck"
+            "starred",
+            "watched",
+            "stalled",
+            "overdue",
+            "waiting_on_me",
+            "closed_unticked",
+            "stuck",
+            "marked",
         ]
         | None = None,
         project: str | None = None,
