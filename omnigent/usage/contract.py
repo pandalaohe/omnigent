@@ -500,6 +500,43 @@ class UsagePeriodView(BaseModel):
     moved_from: float | None = None
 
 
+class GroupMemberView(BaseModel):
+    id: str
+    kind: Literal["account", "inline"]
+    label: str
+    status: Literal["available", "exhausted", "held", "unread", "disabled"]
+    is_pick: bool = False
+    pick_disagrees: bool = False
+    available_at: float | None = None
+    state: str | None = None
+    pace_pct: float | None = None
+    deciding_window: str | None = None
+    resets_at: float | None = None
+    remaining_pct: float | None = None
+    advisory: str | None = None
+    windows: list[UsageWindowView] = Field(default_factory=list)
+
+
+class GroupView(BaseModel):
+    bucket: str | None = None
+    total: int
+    usable: int
+    pick: str | None = None
+    pick_source: Literal["router", "soonest_reset"] | None = None
+    pick_disagrees: bool = False
+    next_available_at: float | None = None
+    declared_by: Literal["router", "user", "import"] = "router"
+    source: str | None = None
+    members: list[GroupMemberView] = Field(default_factory=list)
+
+
+class RouteView(BaseModel):
+    label: str | None = None
+    source: Literal["router", "account", "passive", "none"] = "none"
+    state: Literal["usable", "limited", "stopped", "unknown"] = "unknown"
+    until: float | None = None
+
+
 class UsageAccountView(BaseModel):
     id: str
     kind: Literal["native", "account"]
@@ -528,6 +565,9 @@ class UsageAccountView(BaseModel):
     source_type: str | None = None
     source: str | None = None
     source_at: float | None = None
+    group: GroupView | None = None
+    member_of: list[str] = Field(default_factory=list)
+    route: RouteView | None = None
     _retained_windows: dict[str, tuple[UsageWindowView, float]] = PrivateAttr(default_factory=dict)
     _pool_observations: tuple[bool, float | None] | None = PrivateAttr(default=None)
 

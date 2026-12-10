@@ -7192,6 +7192,245 @@
         "title": "GrantPermissionRequest",
         "type": "object"
       },
+      "GroupMemberView": {
+        "properties": {
+          "advisory": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Advisory"
+          },
+          "available_at": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Available At"
+          },
+          "deciding_window": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Deciding Window"
+          },
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "is_pick": {
+            "default": false,
+            "title": "Is Pick",
+            "type": "boolean"
+          },
+          "kind": {
+            "enum": [
+              "account",
+              "inline"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "pace_pct": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pace Pct"
+          },
+          "pick_disagrees": {
+            "default": false,
+            "title": "Pick Disagrees",
+            "type": "boolean"
+          },
+          "remaining_pct": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Remaining Pct"
+          },
+          "resets_at": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Resets At"
+          },
+          "state": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "State"
+          },
+          "status": {
+            "enum": [
+              "available",
+              "exhausted",
+              "held",
+              "unread",
+              "disabled"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "windows": {
+            "items": {
+              "$ref": "#/components/schemas/UsageWindowView"
+            },
+            "title": "Windows",
+            "type": "array"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "label",
+          "status"
+        ],
+        "title": "GroupMemberView",
+        "type": "object"
+      },
+      "GroupView": {
+        "properties": {
+          "bucket": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Bucket"
+          },
+          "declared_by": {
+            "default": "router",
+            "enum": [
+              "router",
+              "user",
+              "import"
+            ],
+            "title": "Declared By",
+            "type": "string"
+          },
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/GroupMemberView"
+            },
+            "title": "Members",
+            "type": "array"
+          },
+          "next_available_at": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Available At"
+          },
+          "pick": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pick"
+          },
+          "pick_disagrees": {
+            "default": false,
+            "title": "Pick Disagrees",
+            "type": "boolean"
+          },
+          "pick_source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "router",
+                  "soonest_reset"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Pick Source"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source"
+          },
+          "total": {
+            "format": "int64",
+            "title": "Total",
+            "type": "integer"
+          },
+          "usable": {
+            "format": "int64",
+            "title": "Usable",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total",
+          "usable"
+        ],
+        "title": "GroupView",
+        "type": "object"
+      },
       "HTTPValidationError": {
         "properties": {
           "detail": {
@@ -13626,6 +13865,57 @@
           "status_label"
         ],
         "title": "ReviewerTestResponse",
+        "type": "object"
+      },
+      "RouteView": {
+        "properties": {
+          "label": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Label"
+          },
+          "source": {
+            "default": "none",
+            "enum": [
+              "router",
+              "account",
+              "passive",
+              "none"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "state": {
+            "default": "unknown",
+            "enum": [
+              "usable",
+              "limited",
+              "stopped",
+              "unknown"
+            ],
+            "title": "State",
+            "type": "string"
+          },
+          "until": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Until"
+          }
+        },
+        "title": "RouteView",
         "type": "object"
       },
       "RoutingDecisionData": {
@@ -24699,6 +24989,16 @@
             "title": "Freshness",
             "type": "string"
           },
+          "group": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GroupView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "hosts": {
             "items": {
               "$ref": "#/components/schemas/UsageHostView"
@@ -24729,6 +25029,13 @@
               }
             ],
             "title": "Mark"
+          },
+          "member_of": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Member Of",
+            "type": "array"
           },
           "models": {
             "items": {
@@ -24825,6 +25132,16 @@
               }
             ],
             "title": "Renews At"
+          },
+          "route": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RouteView"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "source": {
             "anyOf": [
