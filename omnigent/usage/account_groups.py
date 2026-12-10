@@ -124,6 +124,9 @@ def build_window_views(
                 past_reset=past_reset,
             )
         )
+        if window.id in timed_ids:
+            views[-1]._read_at = timestamps.get(window.id)
+            views[-1]._is_fresh = window_fresh
     return views, quota
 
 
@@ -188,6 +191,15 @@ def _reserve_held_until(
     )
     if window is None or window.remaining_pct is None:
         return False, None
+    if window.resets_at is not None and window.resets_at <= now:
+        return False, None
+    effective_minutes = (
+        window.window_minutes
+        if window.window_minutes is not None
+        else KIND_MINUTES.get(window.kind, 0)
+    )
+    if reserve.mode != "total" and (window.resets_at is None or effective_minutes < 1440):
+        return False, None
     floor_pct = reserve.stop_pct if reserve.pct is None else reserve.pct
     if floor_pct is None:
         return False, None
@@ -232,6 +244,7 @@ def _evaluate_member(
     member_limits: Mapping[str, Any],
     tiers: QuotaTiers,
     now: float,
+    declaration_read_at: float | None = None,
 ) -> _EvaluatedMember:
     member_id = member.member_id
     is_inline = member.inline_id is not None
@@ -250,11 +263,23 @@ def _evaluate_member(
     if is_inline:
         label = member.label or member_id
         if member.windows:
-            windows, quota = build_window_views(member.windows, router_fresh, now, tiers, None)
+            window_timestamps = (
+                {w.id: declaration_read_at for w in member.windows}
+                if declaration_read_at is not None
+                else None
+            )
+            windows, quota = build_window_views(
+                member.windows,
+                router_fresh,
+                now,
+                tiers,
+                None,
+                window_timestamps=window_timestamps,
+            )
             member_state = quota.state if router_fresh else "unknown"
             deciding_id = quota.deciding_window if router_fresh else None
             pace_pct = quota.pace_pct if router_fresh else None
-            read_at = now if router_fresh else None
+            read_at = declaration_read_at
             readable = router_fresh and member_state != "unknown"
         else:
             member_state = "unknown"
@@ -313,26 +338,34 @@ def _evaluate_member(
         and (deciding_ref.resets_at is not None or deciding_ref.remaining_pct == 0)
     )
 
+    reserve_held, reserve_until = (
+        _reserve_held_until(windows, member_limits.get(member_id), now)
+        if readable
+        else (False, None)
+    )
+    blocker_times: list[float | None] = []
+    if router_held:
+        blocker_times.append(member.available_at)
+    if readable and member_state == "exhausted":
+        blocker_times.append(resets_at)
+    if reserve_held:
+        blocker_times.append(reserve_until)
+
     available_at: float | None = None
     if not readable:
         status: MemberStatus = "held" if router_held else "unread"
         if router_held:
             available_at = member.available_at
-    elif router_held:
+    elif router_held or reserve_held:
         status = "held"
-        available_at = member.available_at if member.available_at is not None else resets_at
+        known_times = [ts for ts in blocker_times if ts is not None]
+        if len(known_times) == len(blocker_times) and known_times:
+            available_at = max(known_times)
+    elif member_state == "exhausted":
+        status = "exhausted"
+        available_at = resets_at
     else:
-        reserve_held, reserve_until = _reserve_held_until(
-            windows, member_limits.get(member_id), now
-        )
-        if reserve_held:
-            status = "held"
-            available_at = reserve_until
-        elif member_state == "exhausted":
-            status = "exhausted"
-            available_at = resets_at
-        else:
-            status = "available"
+        status = "available"
 
     entry = GroupMemberView(
         id=member_id,
@@ -389,6 +422,7 @@ def account_group_view(
             member_limits=resolved_limits,
             tiers=resolved_tiers,
             now=now,
+            declaration_read_at=read_at,
         )
         for member in declaration.members
     ]
@@ -526,13 +560,13 @@ def account_group_view(
                     remaining_pct=0.0,
                     resets_at=reset,
                     time_left_s=max(0.0, reset - now) if reset is not None else None,
-                    pace_pct=0.0,
+                    pace_pct=None,
                     state="exhausted",
                 )
             ]
             deciding_name = "group"
-            pace = 0.0
-            eff_read_at = read_at if read_at is not None else (now if router_fresh else None)
+            pace = None
+            eff_read_at = read_at
             period = None
         return UsageAccountView(
             id=group_id,

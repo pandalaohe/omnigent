@@ -5,11 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from omnigent.quota_pace import QuotaTiers
-from omnigent.usage.account_groups import account_group_view
+from omnigent.usage.account_groups import account_group_view, build_window_views
 from omnigent.usage.contract import (
     AccountGroupSection,
     QuotaSourceRejection,
     UsageAccountView,
+    UsageWindow,
     UsageWindowView,
 )
 
@@ -276,10 +277,12 @@ def test_scenario_6_router_holds_all_creates_group_window():
         now=NOW,
     )
     assert view.state == "exhausted"
+    assert view.pace_pct is None
     assert view.deciding_window == "group"
     assert len(view.windows) == 1
     assert view.windows[0].id == "group"
     assert view.windows[0].remaining_pct == 0.0
+    assert view.windows[0].pace_pct is None
     assert view.windows[0].resets_at == a1
     assert view.group is not None
     assert view.group.next_available_at == a1
@@ -469,7 +472,7 @@ def test_scenario_34_inline_names_only_and_inline_windows_and_rejections():
     assert view_unread_pick.group.pick == "i-un"
     assert view_unread_pick.group.pick_source == "router"
 
-    # Without pick, inline member with windows becomes deciding member.
+    # Inline member with read_at=None leaves age_s absent; explicit read_at computes age_s.
     view_inline_usable = account_group_view(
         "magpie",
         AccountGroupSection.model_validate({"members": [decl_inline_windows.members[0]]}),
@@ -480,8 +483,23 @@ def test_scenario_34_inline_names_only_and_inline_windows_and_rejections():
         declared_by="import",
     )
     assert view_inline_usable.state == "ok"
+    assert view_inline_usable.read_at is None
+    assert view_inline_usable.age_s is None
     assert view_inline_usable.windows[0].remaining_pct == 75.0
     assert view_inline_usable.windows[0].window_minutes == 10080
+
+    view_inline_timed = account_group_view(
+        "magpie",
+        AccountGroupSection.model_validate({"members": [decl_inline_windows.members[0]]}),
+        {},
+        router_fresh=True,
+        member_limits={},
+        now=NOW,
+        read_at=NOW - 120,
+        declared_by="import",
+    )
+    assert view_inline_timed.read_at == NOW - 120
+    assert view_inline_timed.age_s == 120.0
 
     # Source-rejected account member classifies unread.
     rejected_view = account_group_view(
@@ -499,3 +517,91 @@ def test_scenario_34_inline_names_only_and_inline_windows_and_rejections():
     )
     assert rejected_view.state == "unknown"
     assert rejected_view.reason == "no_member_reading"
+
+
+def test_s4_combined_blockers_short_window_daily_reserve_and_timed_windows():
+    t1, t2, t3 = NOW + 600, NOW + 2 * DAY, NOW + 3 * DAY
+    decl = AccountGroupSection.model_validate(
+        {
+            "members": [
+                {"account_id": "m_unknown", "available": False},
+                {"account_id": "m_both", "available": False, "available_at": t1},
+                {"account_id": "m_early"},
+            ]
+        }
+    )
+    view = account_group_view(
+        "grp",
+        decl,
+        {
+            "m_unknown": _member_view("m_unknown", state="ok", remaining_pct=80.0, resets_at=t3),
+            "m_both": _member_view(
+                "m_both", state="exhausted", remaining_pct=0.0, pace_pct=0.0, resets_at=t3
+            ),
+            "m_early": _member_view(
+                "m_early", state="exhausted", remaining_pct=0.0, pace_pct=0.0, resets_at=t2
+            ),
+        },
+        router_fresh=True,
+        member_limits={},
+        now=NOW,
+    )
+    by_id = {m.id: m for m in view.group.members}  # type: ignore[union-attr]
+    assert by_id["m_unknown"].status == "held"
+    assert by_id["m_unknown"].available_at is None
+    assert by_id["m_both"].available_at == t3
+    assert view.group is not None
+    assert view.group.next_available_at == t2
+    assert view.windows[0].resets_at == t2
+
+    # Short 5h window (< 24h) is ignored by daily reserves.
+    short_decl = AccountGroupSection.model_validate({"members": [{"account_id": "short"}]})
+    short_member = {
+        "short": _member_view(
+            "short",
+            state="ok",
+            remaining_pct=3.0,
+            resets_at=NOW + 1800,
+            window_id="5h",
+            kind="session",
+            window_minutes=300,
+        )
+    }
+    short_daily = account_group_view(
+        "grp-short",
+        short_decl,
+        short_member,
+        router_fresh=True,
+        member_limits={
+            "short": _LimitSpec(reserve=_ReserveSpec(mode="daily", window="5h", pct=4.0))
+        },
+        now=NOW,
+    )
+    assert short_daily.group is not None
+    assert short_daily.group.usable == 1
+    short_total = account_group_view(
+        "grp-short",
+        short_decl,
+        short_member,
+        router_fresh=True,
+        member_limits={
+            "short": _LimitSpec(reserve=_ReserveSpec(mode="total", window="5h", pct=4.0))
+        },
+        now=NOW,
+    )
+    assert short_total.group is not None
+    assert short_total.group.usable == 0
+
+    # build_window_views sets _read_at and _is_fresh for timed windows.
+    views, _ = build_window_views(
+        [UsageWindow(id="5h", kind="session", percent_used=100.0, resets_at=NOW + 300)],
+        True,
+        NOW,
+        QuotaTiers(),
+        None,
+        fresh_window_ids=set(),
+        window_timestamps={"5h": NOW - 1000},
+        timed_window_ids={"5h"},
+    )
+    assert views[0]._read_at == NOW - 1000
+    assert views[0]._is_fresh is False
