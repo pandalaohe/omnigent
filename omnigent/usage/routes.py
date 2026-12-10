@@ -70,14 +70,14 @@ def endpoint_id(url: str) -> str | None:
 
 
 def endpoint_hint(url: str) -> str:
-    """Derive a local display hint. Raw hostname labels don't go in reports."""
+    """Derive a loopback port hint suitable for a route report."""
     parts = _endpoint_parts(url)
     if parts is None:
         return ""
     scheme, host, port, _ = parts
-    if host == "localhost":
-        return f"本机:{port if port is not None else (443 if scheme == 'https' else 80)}"
-    return ".".join(host.split(".")[-2:])
+    if host != "localhost":
+        return ""
+    return f"本机:{port if port is not None else (443 if scheme == 'https' else 80)}"
 
 
 def _table(value: object) -> dict[str, Any]:
@@ -108,10 +108,8 @@ def _with_endpoints(
     hints = {}
     for name, endpoint in providers.items():
         url = urls[name]
-        if isinstance(url, str) and (
-            (parts := _endpoint_parts(url)) is not None and parts[1] == "localhost"
-        ):
-            hints[endpoint] = endpoint_hint(url)
+        if isinstance(url, str) and (hint := endpoint_hint(url)):
+            hints[endpoint] = hint
     return HarnessRoutes(default, providers, official=official, hints=hints)
 
 
