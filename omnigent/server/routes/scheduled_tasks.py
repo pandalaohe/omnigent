@@ -38,6 +38,7 @@ from omnigent.entities import Agent, Conversation, ScheduledTask, ScheduledTaskR
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
+from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runtime import pending_elicitations
 from omnigent.server.auth import (
@@ -69,6 +70,7 @@ from omnigent.server.routes._auth_helpers import (
 )
 from omnigent.server.routes._host_launch import resolve_host_owner
 from omnigent.server.routes._session_create_validation import (
+    resolve_create_calling,
     validate_existing_host_workspace,
     validate_session_agent,
     validate_session_model_metadata,
@@ -95,6 +97,7 @@ from omnigent.server.routes.scheduled_task_permissions import (
 )
 from omnigent.server.scheduled.harness_settings import (
     scheduled_agent_harness,
+    scheduled_calling_inputs,
     validate_scheduled_permission_harness_support,
     validate_scheduled_permission_mode,
     validate_scheduled_permission_support,
@@ -155,6 +158,7 @@ from omnigent.util.session_lifecycle import is_session_closed
 from omnigent.util.uuid import normalize_uuid
 
 _logger = logging.getLogger(__name__)
+_RUN_MODEL_PREVIEW_TIMEOUT_S = 2.0
 
 # Execution targets a task may run on. ``connected_host`` pins/resolves the
 # owner's own machine; ``managed_sandbox`` provisions a FRESH server-managed
@@ -1587,6 +1591,64 @@ def create_scheduled_tasks_router(
         """Create a scheduled task and arm it on the live scheduler."""
         return await _create_task(request, body)
 
+    async def _model_for_run(request: Request, task: ScheduledTask) -> dict[str, Any]:
+        """Describe the model decision using current settings and catalog evidence."""
+        host_id = task.host_id
+        try:
+            # The task is already saved. Bound the read so a slow store never withholds
+            # the successful mutation receipt and prompts the caller to create it again.
+            async with asyncio.timeout(_RUN_MODEL_PREVIEW_TIMEOUT_S):
+                if task.continues_session:
+                    session = await _require_continuable(request, task)
+                    model = (
+                        concrete_reported_model(session.reported_model) or session.model_override
+                    )
+                    return {
+                        "model": model,
+                        "host_id": session.host_id,
+                        "source": "continued_session",
+                    }
+                if task.execution_target == "managed_sandbox" or host_id is None:
+                    return {"model": None, "host_id": None, "source": "resolved_at_run_time"}
+                if is_library_agent_id(task.agent_id):
+                    return {"model": None, "host_id": host_id, "source": "resolved_at_run_time"}
+                owner = task.user_id or RESERVED_USER_LOCAL
+                project = (
+                    await asyncio.to_thread(
+                        project_store.get, task.project_id, user_id=_project_owner(owner)
+                    )
+                    if project_store is not None and task.project_id is not None
+                    else None
+                )
+                explicit, explicit_fields = scheduled_calling_inputs(task)
+                resolution = await resolve_create_calling(
+                    request=request,
+                    user_id=task.user_id,
+                    project=project,
+                    host_id=host_id,
+                    explicit=explicit,
+                    explicit_fields=explicit_fields,
+                    path_label="scheduled tasks",
+                )
+        except OmnigentError as exc:
+            if exc.code == ErrorCode.INVALID_INPUT:
+                return {
+                    "model": None,
+                    "host_id": host_id,
+                    "source": "blocked",
+                    "problem": exc.message,
+                }
+            return {"model": None, "host_id": host_id, "source": "unknown"}
+        except TimeoutError:
+            return {"model": None, "host_id": host_id, "source": "unknown"}
+        except Exception:
+            _logger.warning("scheduled task %s model preview failed", task.id, exc_info=True)
+            return {"model": None, "host_id": host_id, "source": "unknown"}
+        evidence = resolution.model_resolution
+        model = resolution.model or (evidence.model if evidence else None)
+        source = resolution.sources["model"] if model is not None else "host_default"
+        return {"model": model or resolution.catalog_default, "host_id": host_id, "source": source}
+
     @router.post("/scheduled-tasks/{scheduled_task_id}/clone")
     async def clone_scheduled_task(
         request: Request,
@@ -1900,7 +1962,7 @@ def create_scheduled_tasks_router(
             shareable=scheduled_task_shareable(permission_store, task.id),
             hide_trigger_rrule=_hides_trigger_rrule(request),
             next_run_at=_next_run_at(task, request),
-        )
+        ) | {"model_for_run": await _model_for_run(request, task)}
 
     @router.put("/scheduled-tasks/default-timezone")
     async def set_default_timezone(
@@ -2733,7 +2795,7 @@ def create_scheduled_tasks_router(
             hide_trigger_rrule=_hides_trigger_rrule(request),
             last_run_status=latest_status.get(updated.id),
             next_run_at=_next_run_at(updated, request),
-        )
+        ) | {"model_for_run": await _model_for_run(request, updated)}
 
     @router.delete("/scheduled-tasks/{scheduled_task_id}")
     async def delete_scheduled_task(

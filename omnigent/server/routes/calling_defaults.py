@@ -28,6 +28,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 
 from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES, is_acp_harness
 from omnigent.calling_defaults import (
+    catalog_age_expired,
     check_calling_defaults,
     load_master,
     model_option_harnesses,
@@ -42,6 +43,7 @@ from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._host_model_options import record_host_model_options
+from omnigent.server.routes._session_create_validation import can_read_agent_defaults
 from omnigent.server.routes.hosts import _proxy_model_options
 from omnigent.server.schemas import (
     CallingDefaultsCatalogRow,
@@ -52,13 +54,12 @@ from omnigent.server.schemas import (
 from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
 from omnigent.stores import AgentStore
 from omnigent.stores.host_model_catalog_cache_store import HostModelCatalogCacheStore
-from omnigent.stores.host_store import Host, HostStore
+from omnigent.stores.host_store import Host, HostStore, host_is_live
 from omnigent.stores.project_store import ProjectStore
 
 #: Per-sync limit on concurrent host round-trips.
 _SYNC_CONCURRENCY = 4
 _AGY_HARNESS = "antigravity-native"
-_AGY_CATALOG_TTL_S = 300
 _AGY_REFRESH_BACKOFF_S = 60
 # Leave time for cache reads and HTTP overhead within sys_list_models' 30s GET.
 _AGY_FILTERED_READ_WAIT_S = 20
@@ -116,8 +117,7 @@ async def _sync_pair(
 
 
 def _agy_catalog_expired(record: dict[str, Any] | None) -> bool:
-    fetched_at = record["fetched_at"] if record is not None else None
-    return fetched_at is None or now_epoch() - fetched_at >= _AGY_CATALOG_TTL_S
+    return record is None or catalog_age_expired(record, now=now_epoch())
 
 
 def _catalog_row(
@@ -133,9 +133,7 @@ def _catalog_row(
         permission_options=record.get("permission_options", []),
         injects_prompt=record.get("injects_prompt"),
         fetched_at=record["fetched_at"],
-        stale=bool(record["error"])
-        or offline
-        or (record["harness"] == _AGY_HARNESS and _agy_catalog_expired(record)),
+        stale=bool(record["error"]) or offline or catalog_age_expired(record, now=now_epoch()),
         error=record["error"],
     )
 
@@ -453,11 +451,13 @@ def create_calling_defaults_router(
             )
             controls_doc = None if controls_unreadable else raw_controls_doc
         resolved_host_id = host.host_id if host is not None else None
-        records = (
+        records: list[dict[str, Any]] = (
             await asyncio.to_thread(catalog_store.list, [resolved_host_id])
             if resolved_host_id
             else []
         )
+        if host is not None and not host_is_live(host):
+            records = [{**row, "stale": True} for row in records]
         from omnigent.server.model_resolution import ResolutionContext, read_provider_groups
 
         model_context = ResolutionContext(
@@ -490,11 +490,7 @@ def create_calling_defaults_router(
         if resolved_host_id is not None and resolution.harness is not None:
             record = next((row for row in records if row["harness"] == resolution.harness), None)
             if record is not None:
-                catalog = {
-                    "models": record["models"],
-                    "error": record["error"],
-                    "fetched_at": record["fetched_at"],
-                }
+                catalog = record
 
         agent_name: str | None = None
         effective_default_model: str | None = None
@@ -504,8 +500,12 @@ def create_calling_defaults_router(
         if resolution.agent_id is not None:
             agent = await asyncio.to_thread(agent_row, resolution.agent_id)
             agent_name = getattr(agent, "name", None)
-            if agent is not None:
-                from omnigent.agent_controls import effective_controls
+            if agent is not None and await can_read_agent_defaults(
+                agent,
+                user_id,
+                getattr(request.app.state, "permission_store", None),
+                getattr(request.app.state, "conversation_store", None),
+            ):
                 from omnigent.entities import Conversation
                 from omnigent.server.model_resolution import (
                     resolve_catalog_model,
@@ -534,26 +534,12 @@ def create_calling_defaults_router(
                     include_executor=True,
                 )
                 if resolution.model is None and executor_default_model:
-                    is_mapped_executor = (
-                        llm_default_model is None
-                        and effective_controls(
-                            resolution.harness or "",
-                            controls_doc,
-                            provider_groups=model_context.groups,
-                        ).map_model(executor_default_model)
-                        != executor_default_model
-                    )
-                    if llm_default_model is not None or is_mapped_executor:
-                        resolution = model_context.apply_default(
-                            resolution, executor_default_model
-                        )
-                        if (
-                            resolution.sources.get("model") == "agent_default"
-                            and resolution.model_resolution is not None
-                            and resolution.model_resolution.outcome
-                            not in {"missing", "unverified"}
-                        ):
-                            effective_default_model = resolution.model
+                    resolution = model_context.apply_default(resolution, executor_default_model)
+                    if (
+                        resolution.model_resolution is not None
+                        and resolution.model_resolution.outcome not in {"missing", "unverified"}
+                    ):
+                        effective_default_model = resolution.model
                 elif executor_default_model:
                     default_ev = resolve_catalog_model(
                         executor_default_model,
@@ -636,7 +622,8 @@ def create_calling_defaults_router(
             # launches a saved joint agent through its own library flow.
             path_label="server-side creates",
         )
-        warnings.extend(model_context.warnings())
+        if not any(problem["field"] == "model" for problem in problems):
+            warnings.extend(model_context.warnings())
         return CallingDefaultsResolveResponse(
             agent_id=resolution.agent_id,
             harness=resolution.harness,
@@ -659,12 +646,7 @@ def create_calling_defaults_router(
     acp_sync_limit = asyncio.Semaphore(_SYNC_CONCURRENCY)
 
     def acp_catalog_expired(record: dict[str, Any]) -> bool:
-        if canonicalize_harness(record["harness"]) != "acp" and not is_acp_harness(
-            record["harness"]
-        ):
-            return False
-        fetched_at = record["fetched_at"]
-        return fetched_at is None or now_epoch() - fetched_at >= 300
+        return record["harness"] != _AGY_HARNESS and catalog_age_expired(record, now=now_epoch())
 
     def start_acp_catalog_refresh(
         host_id: str, conn: HostConnection, harness: str, *, manual: bool = False
@@ -697,7 +679,6 @@ def create_calling_defaults_router(
     def read_catalog_row(record: dict[str, Any]) -> CallingDefaultsCatalogRow:
         row = _catalog_row(record, host_registry)
         if acp_catalog_expired(record):
-            row.stale = True
             conn = host_registry.get(row.host_id)
             if conn is not None:
                 readiness = conn.hello.configured_harnesses

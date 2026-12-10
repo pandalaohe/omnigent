@@ -82,7 +82,9 @@ class SysScheduledTaskCreateTool(Tool):
             "host then, else the run is recorded as failed). The task is filed "
             "in the calling session's project by default, so that project's "
             "model / effort defaults apply on every fire. The task fires "
-            "automatically on its schedule until deleted."
+            "automatically on its schedule until deleted. The result's model_for_run reports "
+            "the model under current settings, a blocking problem, or that the model is "
+            "resolved at run time."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -128,7 +130,9 @@ class SysScheduledTaskCreateTool(Tool):
                         "model_override": {
                             "type": "string",
                             "description": (
-                                "Optional per-run model override. Omit for the agent default."
+                                "Optional per-run model override. Omit to inherit project, "
+                                "account, and agent defaults. Use sys_list_models with host "
+                                "and agent_id to see the target host's available model IDs."
                             ),
                         },
                         "reasoning_effort": {
@@ -317,7 +321,8 @@ class SysScheduledTaskUpdateTool(Tool):
             "Pass agent_id to switch which agent/harness "
             "it runs. Pass state='paused' to stop it firing without deleting it, "
             "or state='active' to resume. A 'completed' task has no remaining "
-            "occurrences; change its rrule to schedule it again."
+            "occurrences; change its rrule to schedule it again. The result's model_for_run "
+            "reports the model under current settings or why there is no fixed model."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -355,7 +360,13 @@ class SysScheduledTaskUpdateTool(Tool):
                             ),
                         },
                         "timezone": {"type": "string", "description": "New IANA timezone."},
-                        "model_override": {"type": "string", "description": "New model override."},
+                        "model_override": {
+                            "type": "string",
+                            "description": (
+                                "New model override. Use sys_list_models with host and agent_id "
+                                "to see the target host's available model IDs."
+                            ),
+                        },
                         "reasoning_effort": {
                             "type": "string",
                             "description": "New reasoning-effort hint.",

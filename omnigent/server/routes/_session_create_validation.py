@@ -14,10 +14,12 @@ from collections.abc import Collection
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any
 
+from fastapi import HTTPException
 from pydantic import ValidationError
 
 from omnigent.calling_defaults import (
     CallingResolution,
+    catalog_default_model,
     check_calling_defaults,
     load_master,
     resolve_calling,
@@ -200,6 +202,20 @@ class ProjectCreateResolution:
     worktree_checkout: str | None = None
 
 
+def agent_default_model(
+    agent_id: str, *, agent_store: AgentStore | None, agent_cache: AgentCache | None
+) -> str | None:
+    """Read the configured model a launch would inherit from its agent."""
+    from omnigent.server.routes._sessions.helpers import _resolve_llm_model
+
+    probe = Conversation(
+        id="", created_at=0, updated_at=0, root_conversation_id="", agent_id=agent_id
+    )
+    return _resolve_llm_model(
+        probe, agent_store=agent_store, agent_cache=agent_cache, include_executor=True
+    )
+
+
 async def resolve_create_calling(
     *,
     request: Request | None,
@@ -212,6 +228,7 @@ async def resolve_create_calling(
     parent_session_id: str | None = None,
     warnings: list[str] | None = None,
     apply_model_map: bool = True,
+    routing_requested: bool = False,
 ) -> CallingResolution:
     """Resolve one create's agent / model / effort from a request's stores.
 
@@ -249,8 +266,11 @@ async def resolve_create_calling(
         agent_cache=getattr(state, "agent_cache", None),
         preferences_store=getattr(state, "user_preferences_store", None),
         catalog_store=getattr(state, "host_model_catalog_cache_store", None),
+        permission_store=getattr(state, "permission_store", None),
+        conversation_store=getattr(state, "conversation_store", None),
         warnings=warnings,
         apply_model_map=apply_model_map,
+        routing_requested=routing_requested,
     )
 
 
@@ -268,8 +288,11 @@ async def resolve_create_calling_stores(
     agent_cache: AgentCache | None = None,
     preferences_store: Any | None = None,
     catalog_store: HostModelCatalogCacheStore | None = None,
+    permission_store: PermissionStore | None = None,
+    conversation_store: ConversationStore | None = None,
     warnings: list[str] | None = None,
     apply_model_map: bool = True,
+    routing_requested: bool = False,
 ) -> CallingResolution:
     """Resolve one create's agent / model / effort through the shared chain.
 
@@ -302,11 +325,18 @@ async def resolve_create_calling_stores(
     :raises OmnigentError: ``INVALID_INPUT`` for any refused default.
     """
     from omnigent.server.library_agent_launch import is_library_agent_id
+    from omnigent.server.routes._host_launch import resolve_host_owner
     from omnigent.server.routes._sessions.orchestration import _create_resolved_harness
 
     host = None
     if host_id is not None and host_store is not None:
-        host = await asyncio.to_thread(host_store.get_host, host_id)
+        try:
+            host = await asyncio.to_thread(
+                resolve_host_owner, user_id=user_id, host_id=host_id, host_store=host_store
+            )
+        except HTTPException as exc:
+            if exc.status_code != 404:
+                raise
 
     def get_agent(agent_id: str) -> Any | None:
         # Agent lookups only enrich the resolution (harness, display name);
@@ -338,17 +368,26 @@ async def resolve_create_calling_stores(
         )
         controls_doc = None if controls_unreadable else raw_controls_doc
     records = (
-        await asyncio.to_thread(catalog_store.list, [host_id]) if host_id and catalog_store else []
+        await asyncio.to_thread(catalog_store.list, [host_id])
+        if host_id and catalog_store and (host is not None or host_store is None)
+        else []
     )
+    offline = host is not None and not host_is_live(host)
+    records_by_harness = {
+        row["harness"]: ({**row, "stale": True} if offline else row) for row in records
+    }
     from omnigent.server.model_resolution import ResolutionContext, read_provider_groups
 
     model_context = ResolutionContext(
         host_id or "",
-        {row["harness"]: row for row in records},
+        records_by_harness,
         await asyncio.to_thread(
             read_provider_groups, preferences_store, user_id or RESERVED_USER_LOCAL
         ),
         controls=controls_doc if apply_model_map else None,
+    )
+    pinned_model = (
+        explicit.get("model_override") is not None and explicit.get("harness_override") != "auto"
     )
     resolution = await asyncio.to_thread(
         resolve_calling,
@@ -358,7 +397,7 @@ async def resolve_create_calling_stores(
         master=master,
         host_id=host_id,
         agent_harness=agent_harness,
-        model_resolver=model_context.resolve,
+        model_resolver=model_context.resolve if not routing_requested or pinned_model else None,
         agent_controls=controls_doc,
         permission_options=lambda host_id, harness: next(
             (
@@ -390,73 +429,41 @@ async def resolve_create_calling_stores(
     if resolution.agent_id is not None and not is_library_agent_id(resolution.agent_id):
         agent = await asyncio.to_thread(get_agent, resolution.agent_id)
     if (
-        resolution.model is None
+        not routing_requested
+        and resolution.model is None
         and resolution.agent_id is not None
         and agent is not None
         and agent_cache is not None
+        and await can_read_agent_defaults(agent, user_id, permission_store, conversation_store)
     ):
-        from omnigent.server.routes._sessions.helpers import _resolve_llm_model
-
-        probe = Conversation(
-            id="",
-            created_at=0,
-            updated_at=0,
-            root_conversation_id="",
-            agent_id=resolution.agent_id,
-        )
-        llm_default = await asyncio.to_thread(
-            _resolve_llm_model, probe, agent_store=agent_store, agent_cache=agent_cache
-        )
-        executor_default = llm_default or await asyncio.to_thread(
-            _resolve_llm_model,
-            probe,
+        agent_default = await asyncio.to_thread(
+            agent_default_model,
+            resolution.agent_id,
             agent_store=agent_store,
             agent_cache=agent_cache,
-            include_executor=True,
         )
-        if executor_default:
-            if llm_default is not None:
-                resolution = model_context.apply_default(resolution, llm_default)
-            elif model_context.controls is not None:
-                from omnigent.agent_controls import effective_controls
-
-                if (
-                    effective_controls(
-                        resolution.harness or "",
-                        model_context.controls,
-                        provider_groups=model_context.groups,
-                    ).map_model(executor_default)
-                    != executor_default
-                ):
-                    resolution = model_context.apply_default(resolution, executor_default)
+        if agent_default:
+            resolution = model_context.apply_default(resolution, agent_default)
     if model_context.notes:
         resolution = replace(
             resolution, notes=tuple(note.payload() for note in model_context.notes)
         )
     if warnings is not None:
         warnings.extend(model_context.warnings())
-    catalog: dict[str, Any] | None = None
-    if host_id is not None and resolution.harness is not None and catalog_store is not None:
-        record = next((row for row in records if row["harness"] == resolution.harness), None)
-        if record is not None:
-            catalog = {
-                "models": record["models"],
-                "error": record["error"],
-                "fetched_at": record["fetched_at"],
-            }
+    catalog = records_by_harness.get(resolution.harness or "")
     problems = check_calling_defaults(
         resolution=resolution,
         host_id=host_id or "",
         host_name=host.name if host is not None and host.name else None,
         configured_harnesses=host.configured_harnesses if host is not None else None,
-        catalog=catalog,
+        catalog=None if routing_requested else catalog,
         agent_name=getattr(agent, "name", None),
         project_name=project.name if project is not None else None,
         path_label=path_label,
     )
     if problems:
         raise OmnigentError(problems[0]["message"], code=ErrorCode.INVALID_INPUT)
-    return resolution
+    return replace(resolution, catalog_default=catalog_default_model(catalog))
 
 
 def server_sandbox_providers(request: Any) -> tuple[str, ...]:
@@ -623,6 +630,11 @@ async def resolve_project_session_create(
         if isinstance(labels, dict) and SPEED_TIER_LABEL_KEY in labels:
             explicit["speed"] = labels[SPEED_TIER_LABEL_KEY]
             explicit_fields.add("speed")
+        # The router owns the model and effort when it is explicitly enabled.
+        routing_requested = (
+            getattr(body, "cost_control_mode_override", None) == "on"
+            or getattr(body, "harness_override", None) == "auto"
+        )
         resolution = await resolve_create_calling(
             request=request,
             user_id=user_id,
@@ -634,16 +646,10 @@ async def resolve_project_session_create(
             parent_session_id=getattr(body, "parent_session_id", None),
             warnings=warnings,
             apply_model_map=apply_model_map,
+            routing_requested=routing_requested,
         )
         if "agent_id" not in fields_set and resolution.agent_id is not None:
             updates["agent_id"] = resolution.agent_id
-        # Routing-on creates own model and effort per turn: a pinned default
-        # would silently disable the router for the whole session (a pinned
-        # model wins over the router). The agent fill above is unaffected.
-        routing_requested = (
-            getattr(body, "cost_control_mode_override", None) == "on"
-            or getattr(body, "harness_override", None) == "auto"
-        )
         if not routing_requested:
             speed, permission = resolution.speed, resolution.permission
             if resolution.model is not None:
@@ -928,6 +934,32 @@ async def validate_session_agent(
             f"Agent not found: {agent_id!r}",
             code=ErrorCode.NOT_FOUND,
         )
+    await _require_agent_launch_access(agent, user_id, permission_store, conversation_store)
+    return agent
+
+
+async def can_read_agent_defaults(
+    agent: Any,
+    user_id: str | None,
+    permission_store: PermissionStore | None,
+    conversation_store: ConversationStore | None,
+) -> bool:
+    """Preview a bundle's model only when the caller may launch that agent."""
+    try:
+        await _require_agent_launch_access(agent, user_id, permission_store, conversation_store)
+    except OmnigentError as exc:
+        if exc.code in {ErrorCode.NOT_FOUND, ErrorCode.FORBIDDEN, ErrorCode.UNAUTHORIZED}:
+            return False
+        raise
+    return True
+
+
+async def _require_agent_launch_access(
+    agent: Any,
+    user_id: str | None,
+    permission_store: PermissionStore | None,
+    conversation_store: ConversationStore | None,
+) -> None:
     require_user_agent_visible(agent, user_id)
 
     # Binding a session-scoped agent into a new session shares its mutable agent
@@ -944,7 +976,9 @@ async def validate_session_agent(
         if access_user is None and local_single_user_enabled():
             access_user = RESERVED_USER_LOCAL
         if agent.created_by is not None and agent.created_by == access_user:
-            return agent  # Its owner can always use it.
+            return  # Its owner can always use it.
+        if conversation_store is None:
+            raise OmnigentError("Agent not found", code=ErrorCode.NOT_FOUND)
         try:
             await require_access(
                 access_user,
@@ -962,7 +996,6 @@ async def validate_session_agent(
                 agent, access_user, permission_store, conversation_store
             ):
                 raise
-    return agent
 
 
 # ponytail: checks the first 50 roots using the agent; a caller who can edit only a

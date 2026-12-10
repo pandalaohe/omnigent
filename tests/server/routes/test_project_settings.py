@@ -90,11 +90,61 @@ async def test_project_preview_exposes_unavailable_defaults(settings_app, monkey
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["master", "project_host", "agent_default"])
+async def test_project_settings_names_unavailable_inherited_model(
+    settings_app: FastAPI, tmp_path: Path, source: str
+) -> None:
+    LocalArtifactStore(str(tmp_path / "artifacts")).put(
+        "agent/bundle",
+        _bundle("codex", model="older-model" if source == "agent_default" else None),
+    )
+    settings_app.state.agent_store.create(AGENT_ID, "Default Agent", "agent/bundle")
+    settings_app.state.host_store.upsert_on_connect(_HOST_A, "Neutral host", "local")
+    settings_app.state.host_model_catalog_cache_store.upsert(
+        _HOST_A,
+        "codex",
+        [
+            {"id": "provider-a/older-model"},
+            {"id": "provider-b/older-model"},
+            {"id": "provider-a/current-model", "isDefault": True},
+        ],
+        100,
+    )
+    config: dict[str, Any] = {"host_id": _HOST_A, "agent_id": AGENT_ID}
+    defaults = {"codex": {"model": "older-model"}}
+    if source == "master":
+        settings_app.state.user_preferences_store.patch_namespace(
+            "local", "calling_defaults", {_HOST_A: defaults}
+        )
+    elif source == "project_host":
+        config["calling_defaults"] = {_HOST_A: {"harnesses": defaults}}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=settings_app), base_url="http://test"
+    ) as client:
+        project_id = await _make_project(client)
+        patched = await client.patch(f"/v1/projects/{project_id}", json={"config": config})
+        assert patched.status_code == 200, patched.text
+        response = await client.get(
+            f"/v1/projects/{project_id}/settings",
+            params={"host_id": _HOST_A, "harness": "codex"},
+        )
+    assert response.status_code == 200, response.text
+    row = response.json()["rows"][0]
+    assert row["effective"]["model"] == "older-model"
+    assert row["sources"]["model"] == source
+    [problem] = [problem for problem in row["problems"] if problem["field"] == "model"]
+    assert problem["setting"] == source
+    assert "'older-model'" in problem["message"]
+    assert "provider-a/current-model" in problem["message"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("source", ["project", "host"])
 async def test_project_settings_resolve_owner_aliases_and_validate_catalog_row(
     shared_settings_app, tmp_path, source
 ):
     app = shared_settings_app
+    app.state.host_store.upsert_on_connect(_HOST_A, "Owner host", ALICE)
     LocalArtifactStore(str(tmp_path / "artifacts")).put("agent/bundle", _bundle("codex-native"))
     app.state.agent_store.create(AGENT_ID, "Default Agent", "agent/bundle")
     app.state.user_preferences_store.patch_namespace(
