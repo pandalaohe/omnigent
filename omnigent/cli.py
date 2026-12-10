@@ -5318,7 +5318,7 @@ def server(
 
     from omnigent.server.mcp_registry import build_mcp_registry_from_env
 
-    mcp_registry = build_mcp_registry_from_env(db_uri)
+    mcp_registry = build_mcp_registry_from_env(db_uri, always_enable=True)
 
     # Accounts mode ergonomics: when accounts mode is selected
     # (OMNIGENT_AUTH_ENABLED=1 without OIDC config, or an explicit

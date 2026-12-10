@@ -39,7 +39,7 @@ _SETTINGS = {
     "import": ("Import sessions", "Import from a machine"),
     "instructions": ("Startup prompts", "Route total"),
     "integrations": ("Sandbox Integrations", "Connect GitHub"),
-    "mcp": ("MCP", "No managed services are available for your account."),
+    "mcp": ("MCP", "No MCP services configured yet. Click Add service to add one."),
     "members": ("Members", "No members yet."),
     "model-providers": (
         "Model providers",
@@ -488,6 +488,19 @@ def test_settings_layout(
     browser_contract.json("/v1/model-connections", {"connections": [], "can_manage": True})
     browser_contract.json("/v1/connections/github/status", {"enabled": True, "connected": False})
     browser_contract.json("/v1/mcp-registry/services", {"data": [], "next_cursor": None})
+    browser_contract.json(
+        "/v1/mcp-registry/admin/services",
+        {
+            "services": [],
+            "capabilities": {
+                "cipher_configured": True,
+                "cipher_backend": "local",
+                "oauth_state_secret_configured": True,
+                "public_url_configured": True,
+                "max_services": 40,
+            },
+        },
+    )
     browser_contract.json("/v1/policies", list_payload([]))
     browser_contract.json("/v1/policy-registry", list_payload([]))
     browser_contract.json(

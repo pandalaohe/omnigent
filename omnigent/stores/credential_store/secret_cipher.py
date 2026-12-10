@@ -35,7 +35,7 @@ SecretContext = Mapping[str, str]
 CREDENTIAL_KMS_KEY_ENV_VAR = "OMNIGENT_CREDENTIAL_KMS_KEY_ID"
 
 #: Optional explicit backend selector for the credential store's cipher
-#: (``kms`` | ``vault``). Set it to pick a backend per server; its key env var is
+#: (``kms`` | ``local`` | ``vault``). Set it to pick a backend per server; its key env var is
 #: then required. Unset ⇒ the single configured backend is auto-detected, and
 #: configuring more than one without this selector is an error.
 CREDENTIAL_CIPHER_ENV_VAR = "OMNIGENT_CREDENTIAL_CIPHER"
@@ -100,10 +100,12 @@ def build_secret_cipher() -> SecretCipher | None:
     """
     # hvac / boto3 stay optional: each builder only reads env and constructs, so
     # importing and calling them here pulls no SDK and makes no network call.
+    from omnigent.stores.credential_store.local_cipher import build_local_secret_cipher
     from omnigent.stores.credential_store.vault_cipher import build_vault_secret_cipher
 
     builders: dict[str, Callable[[], SecretCipher | None]] = {
         "kms": build_kms_secret_cipher,
+        "local": build_local_secret_cipher,
         "vault": build_vault_secret_cipher,
     }
 

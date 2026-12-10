@@ -749,9 +749,22 @@ def register_agent_routes(
                     return _mcp_error_response(
                         rpc_id, -32601, "Spaces are disabled on this server"
                     )
-
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
             actor = mcp_policy_actor(request, conv, user_id) if conv else _build_actor(user_id)
+            if isinstance(tool_name, str) and tool_name.startswith("sys_mcp_service_"):
+                from omnigent.server.auth import local_single_user_enabled
+
+                if auth_provider is not None and not local_single_user_enabled():
+                    actor_user_id = (actor or {}).get("user_id")
+                    if (
+                        not isinstance(actor_user_id, str)
+                        or not actor_user_id
+                        or permission_store is None
+                        or not await asyncio.to_thread(permission_store.is_admin, actor_user_id)
+                    ):
+                        return _mcp_error_response(
+                            rpc_id, -32600, "Admin privileges required to manage MCP services"
+                        )
             return await _handle_mcp_tools_call(
                 rpc_id,
                 session_id,

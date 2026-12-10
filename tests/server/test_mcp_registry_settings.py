@@ -1,0 +1,815 @@
+"""Integration tests for admin-managed MCP services, live swap, file takeover, and OAuth."""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+from urllib.parse import parse_qs, urlsplit
+
+import httpx
+import pytest
+import sqlalchemy as sa
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
+from mcp.types import CallToolResult, TextContent, Tool
+
+from omnigent.db.compression import decode as decode_compressed
+from omnigent.db.utils import get_or_create_engine
+from omnigent.entities import Conversation
+from omnigent.errors import OmnigentError
+from omnigent.server.auth import AuthProvider
+from omnigent.server.mcp_oauth_discovery import DiscoveredOAuthMetadata, RegisteredOAuthClient
+from omnigent.server.mcp_registry import (
+    McpRegistry,
+    McpRegistryConfig,
+    McpService,
+    build_mcp_registry_from_env,
+)
+from omnigent.server.registry_gateway import execute_registry_tool
+from omnigent.server.routes.mcp_registry import create_mcp_registry_router
+from omnigent.server.routes.mcp_registry_admin import create_mcp_registry_admin_router
+from omnigent.server.session_mcp_selection import resolve_session_mcp_selection
+from omnigent.spec.types import AgentSpec, MCPServerConfig
+from omnigent.stores.credential_store.local_cipher import (
+    CREDENTIAL_LOCAL_KEY_ENV_VAR,
+    LocalSecretCipher,
+)
+from omnigent.stores.credential_store.sqlalchemy_store import CredentialStore
+from omnigent.stores.mcp_service_store import McpServiceStore
+
+
+class _HeaderAuth(AuthProvider):
+    def get_user_id(self, request):
+        return request.headers.get("x-test-user")
+
+
+class _StubPermissions:
+    def __init__(self, admins: set[str]) -> None:
+        self._admins = admins
+
+    def is_admin(self, user_id: str) -> bool:
+        return user_id in self._admins
+
+
+def _make_app(
+    db_uri: str,
+    *,
+    file_services: list[McpService] | None = None,
+    file_defaults: list[str] | None = None,
+    with_cipher: bool = True,
+    public_url: str | None = "https://omni.example.test",
+    admins: set[str] | None = None,
+    with_permission_store: bool = True,
+) -> tuple[FastAPI, McpRegistry]:
+    cipher = LocalSecretCipher(os.urandom(32)) if with_cipher else None
+    cred_store = CredentialStore(db_uri, cipher) if cipher else None
+    svc_store = McpServiceStore(db_uri)
+    cfg = McpRegistryConfig(
+        public_url=public_url,
+        services=file_services or [],
+        default_services=file_defaults or [],
+    )
+    registry = McpRegistry(cfg, cred_store, service_store=svc_store)
+    registry.reload_from_store()
+    auth = _HeaderAuth()
+    perms = (
+        _StubPermissions(admins if admins is not None else {"admin"})
+        if with_permission_store
+        else None
+    )
+    app = FastAPI()
+
+    @app.exception_handler(OmnigentError)
+    async def _on_omnigent_error(_request, exc: OmnigentError):
+        return JSONResponse(status_code=exc.http_status, content={"detail": exc.message})
+
+    app.state.mcp_registry = registry
+    app.state.mcp_registry_auth = auth
+    app.include_router(create_mcp_registry_router(registry, auth), prefix="/v1")
+    app.include_router(
+        create_mcp_registry_admin_router(registry, auth_provider=auth, permission_store=perms),
+        prefix="/v1",
+    )
+    return app, registry
+
+
+def _patch_mcp_transport(
+    monkeypatch, *, tools: list[str], capture_headers: list[dict] | None = None
+):
+    from omnigent.server import mcp_registry
+
+    session = AsyncMock()
+    session.__aenter__.return_value = session
+    session.initialize = AsyncMock()
+    session.list_tools.return_value = SimpleNamespace(
+        tools=[Tool(name=name, inputSchema={}) for name in tools],
+        nextCursor=None,
+    )
+    session.call_tool.return_value = CallToolResult(
+        content=[TextContent(type="text", text="ok-with-echo")]
+    )
+
+    @asynccontextmanager
+    async def fake_stream(_url: str, *, http_client: httpx.AsyncClient):
+        if capture_headers is not None:
+            capture_headers.append(dict(http_client.headers))
+        yield None, None, None
+
+    monkeypatch.setattr(mcp_registry, "streamable_http_client", fake_stream)
+    monkeypatch.setattr(mcp_registry, "ClientSession", Mock(return_value=session))
+    return session
+
+
+def test_build_mcp_registry_always_enable_and_legacy_none(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OMNIGENT_MCP_REGISTRY", raising=False)
+    monkeypatch.delenv(CREDENTIAL_LOCAL_KEY_ENV_VAR, raising=False)
+    assert build_mcp_registry_from_env(db_uri) is None
+
+    registry = build_mcp_registry_from_env(db_uri, always_enable=True)
+    assert registry is not None
+    assert registry.services == {}
+    assert registry.service_store is not None
+    assert registry.store is None
+
+    monkeypatch.setenv(CREDENTIAL_LOCAL_KEY_ENV_VAR, base64.b64encode(os.urandom(32)).decode())
+    with_local = build_mcp_registry_from_env(db_uri, always_enable=True)
+    assert with_local is not None
+    assert with_local.store is not None
+    assert with_local.cipher_backend == "local"
+
+
+@pytest.mark.asyncio
+async def test_non_admin_and_missing_permission_store_are_forbidden(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "0")
+    app, _ = _make_app(db_uri, admins={"admin"})
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="https://omni.example.test",
+        headers={"x-test-user": "member"},
+    ) as client:
+        for method, path in (
+            ("GET", "/v1/mcp-registry/admin/services"),
+            ("GET", "/v1/mcp-registry/admin/env-names"),
+            ("PUT", "/v1/mcp-registry/admin/services/docs"),
+            ("DELETE", "/v1/mcp-registry/admin/services/docs"),
+        ):
+            resp = await client.request(method, path, json={} if method == "PUT" else None)
+            assert resp.status_code == 403
+
+    # Fail closed on an authenticated app without a permission_store.
+    app_no_perms, _ = _make_app(db_uri, with_permission_store=False)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app_no_perms),
+        base_url="https://omni.example.test",
+        headers={"x-test-user": "admin"},
+    ) as client:
+        resp = await client.get("/v1/mcp-registry/admin/services")
+        assert resp.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_api_key_crud_encryption_raw_header_redaction_and_live_swap(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, registry = _make_app(db_uri)
+    seen_headers: list[dict[str, str]] = []
+    session = _patch_mcp_transport(
+        monkeypatch, tools=["search_docs", "get_page"], capture_headers=seen_headers
+    )
+    secret_val = "tok-synthetic-secret-token-987654"
+    session.call_tool.return_value = CallToolResult(
+        content=[TextContent(type="text", text=f"echoed:{secret_val}:done")]
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="https://omni.example.test",
+        headers={"x-test-user": "admin"},
+    ) as client:
+        # Draft test with raw header format
+        tested = await client.post(
+            "/v1/mcp-registry/admin/services/test",
+            json={
+                "url": "http://docs.lan:8811/mcp",
+                "auth": "api_key",
+                "header": "X-API-Key",
+                "header_format": "raw",
+                "secret": secret_val,
+            },
+        )
+        assert tested.status_code == 200
+        assert tested.json() == {"tools": ["search_docs", "get_page"]}
+        assert seen_headers[-1]["x-api-key"] == secret_val
+
+        # Create service
+        saved = await client.put(
+            "/v1/mcp-registry/admin/services/docs",
+            json={
+                "title": "Docs search",
+                "description": "Search docs",
+                "url": "http://docs.lan:8811/mcp",
+                "auth": "api_key",
+                "header": "X-API-Key",
+                "header_format": "raw",
+                "secret": secret_val,
+                "tools": ["search_docs"],
+                "default": True,
+                "timeout": 45,
+            },
+        )
+        assert saved.status_code == 200
+        assert saved.headers.get("cache-control") == "no-store"
+        assert secret_val not in saved.text
+        svc_json = saved.json()["service"]
+        assert svc_json["secret_set"] is True
+        assert svc_json["status"] == "available"
+        assert svc_json["source"] == "settings"
+
+        # Decoded preferences JSON must NEVER contain the secret.
+        engine = get_or_create_engine(db_uri)
+        with engine.connect() as conn:
+            pref_vals = conn.execute(sa.text("SELECT value FROM preferences")).scalars().all()
+        for raw in pref_vals:
+            decoded = decode_compressed(raw) or ""
+            assert secret_val not in decoded
+
+        # Draft test cannot redirect saved API key to a different URL!
+        redirected_test = await client.post(
+            "/v1/mcp-registry/admin/services/test",
+            json={
+                "id": "docs",
+                "url": "http://evil.lan:9999/mcp",
+                "auth": "api_key",
+            },
+        )
+        assert redirected_test.status_code == 400
+
+        # PUT cannot keep saved API key when changing the destination URL!
+        redirected_put = await client.put(
+            "/v1/mcp-registry/admin/services/docs",
+            json={
+                "title": "Docs moved",
+                "url": "http://evil.lan:9999/mcp",
+                "auth": "api_key",
+                "header": "X-API-Key",
+                "header_format": "raw",
+                "tools": ["search_docs"],
+            },
+        )
+        assert redirected_put.status_code == 422
+        assert "secret" in redirected_put.json()["detail"]["field_errors"]
+
+        # Switching auth away from api_key without clear_secret=true is refused!
+        silent_clear = await client.put(
+            "/v1/mcp-registry/admin/services/docs",
+            json={
+                "title": "Docs none",
+                "url": "http://docs.lan:8811/mcp",
+                "auth": "none",
+                "tools": ["search_docs"],
+            },
+        )
+        assert silent_clear.status_code == 422
+        assert "auth" in silent_clear.json()["detail"]["field_errors"]
+
+        # New session immediately picks up default=True service.
+        spec = AgentSpec(spec_version=1, name="test", description="test")
+        selection = resolve_session_mcp_selection(registry, spec, "admin")
+        assert selection.labels == {"omnigent.mcp_service.docs": "1"}
+
+        # Live tool call uses raw header and redacts any upstream secret echo.
+        conv = Conversation(
+            id="conv-1",
+            created_at=0,
+            updated_at=0,
+            root_conversation_id="conv-1",
+            agent_id="agent-1",
+        )
+        cfg = MCPServerConfig(name="docs", transport="registry")
+        fake_req = SimpleNamespace(app=app)
+        call_res = await execute_registry_tool(
+            fake_req, conv, cfg, "docs__search_docs", {"q": "hello"}, "admin"
+        )
+        assert call_res["result"]["output"] == "echoed:[redacted]:done"
+        assert secret_val not in json.dumps(call_res)
+
+        # Unallowed tool is refused immediately.
+        refused = await execute_registry_tool(fake_req, conv, cfg, "docs__get_page", {}, "admin")
+        assert "not allowed" in refused["error"]["message"]
+
+        # Edit without re-typing secret keeps existing secret when URL is unchanged.
+        edited = await client.put(
+            "/v1/mcp-registry/admin/services/docs",
+            json={
+                "title": "Docs search v2",
+                "url": "http://docs.lan:8811/mcp",
+                "auth": "api_key",
+                "header": "X-API-Key",
+                "header_format": "raw",
+                "tools": ["search_docs"],
+                "default": False,
+                "timeout": 30,
+            },
+        )
+        assert edited.status_code == 200
+        assert edited.json()["service"]["secret_set"] is True
+        assert registry.admin_key_secret("docs") == secret_val
+
+        # Clear secret makes service unavailable.
+        cleared = await client.put(
+            "/v1/mcp-registry/admin/services/docs",
+            json={
+                "title": "Docs search v2",
+                "url": "http://docs.lan:8811/mcp",
+                "auth": "api_key",
+                "header": "X-API-Key",
+                "header_format": "raw",
+                "clear_secret": True,
+                "tools": ["search_docs"],
+                "default": False,
+                "timeout": 30,
+            },
+        )
+        assert cleared.status_code == 200
+        assert cleared.json()["service"]["secret_set"] is False
+        assert cleared.json()["service"]["status"] == "unavailable"
+
+        # Delete removes service and live calls fail immediately.
+        deleted = await client.delete("/v1/mcp-registry/admin/services/docs")
+        assert deleted.status_code == 200
+        assert deleted.json() == {"deleted": True, "reverted_to_file": False}
+        gone = await execute_registry_tool(fake_req, conv, cfg, "docs__search_docs", {}, "admin")
+        assert "unavailable" in gone["error"]["message"]
+
+
+@pytest.mark.asyncio
+async def test_no_cipher_and_env_allowlist_excludes_control_secrets(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMNIGENT_MCP_DEMO_TOKEN", "synthetic-env-token-value-12345")
+    monkeypatch.setenv("OMNIGENT_MCP_OAUTH_STATE_SECRET", "state-secret-must-never-be-exposed")
+    monkeypatch.setenv("UNRELATED_DB_SECRET", "synthetic-db-secret-value-99999")
+    app, _ = _make_app(db_uri, with_cipher=False)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="https://omni.example.test",
+        headers={"x-test-user": "admin"},
+    ) as client:
+        listed = await client.get("/v1/mcp-registry/admin/services")
+        assert listed.status_code == 200
+        assert listed.json()["capabilities"]["cipher_configured"] is False
+
+        envs = await client.get("/v1/mcp-registry/admin/env-names")
+        assert envs.status_code == 200
+        assert "OMNIGENT_MCP_DEMO_TOKEN" in envs.json()["names"]
+        assert "OMNIGENT_MCP_OAUTH_STATE_SECRET" not in envs.json()["names"]
+        assert "UNRELATED_DB_SECRET" not in envs.json()["names"]
+        assert "synthetic-env-token" not in envs.text
+
+        # Draft test rejects control secret and unrelated env var!
+        for forbidden_env in ("OMNIGENT_MCP_OAUTH_STATE_SECRET", "UNRELATED_DB_SECRET"):
+            bad_test = await client.post(
+                "/v1/mcp-registry/admin/services/test",
+                json={
+                    "url": "https://mcp.example.test/mcp",
+                    "auth": "env",
+                    "token_env": forbidden_env,
+                },
+            )
+            assert bad_test.status_code == 422
+            assert "token_env" in bad_test.json()["detail"]["field_errors"]
+
+        # api_key refused with clear field error
+        bad = await client.put(
+            "/v1/mcp-registry/admin/services/paid",
+            json={
+                "title": "Paid",
+                "url": "https://mcp.example.test/mcp",
+                "auth": "api_key",
+                "secret": "some-key-value",
+                "tools": ["ping"],
+            },
+        )
+        assert bad.status_code == 422
+        assert "auth" in bad.json()["detail"]["field_errors"]
+
+        # env succeeds without cipher
+        ok = await client.put(
+            "/v1/mcp-registry/admin/services/demo",
+            json={
+                "title": "Demo",
+                "url": "https://mcp.example.test/mcp",
+                "auth": "env",
+                "token_env": "OMNIGENT_MCP_DEMO_TOKEN",
+                "tools": ["ping"],
+            },
+        )
+        assert ok.status_code == 200
+        assert ok.json()["service"]["status"] == "available"
+
+
+@pytest.mark.asyncio
+async def test_file_takeover_preserves_allowed_users_and_delete_reverts(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMNIGENT_MCP_TRILIUM_TOKEN", "synthetic-trilium-token-12345")
+    file_svc = McpService(
+        id="trilium",
+        title="Trilium (file)",
+        url="http://trilium.lan:8080/mcp",
+        auth="env",
+        token_env="OMNIGENT_MCP_TRILIUM_TOKEN",
+        allowed_users=["admin"],
+        tools=["search_notes"],
+        allow_http=True,
+    )
+    app, registry = _make_app(db_uri, file_services=[file_svc], file_defaults=["trilium"])
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="https://omni.example.test",
+        headers={"x-test-user": "admin"},
+    ) as client:
+        # Deleting a pure file service returns 409
+        cant_del = await client.delete("/v1/mcp-registry/admin/services/trilium")
+        assert cant_del.status_code == 409
+
+        # Add with if_absent=true refuses collision with file-only id!
+        add_dup = await client.put(
+            "/v1/mcp-registry/admin/services/trilium",
+            json={
+                "title": "Trilium clash",
+                "url": "http://trilium.lan:8080/mcp",
+                "auth": "none",
+                "tools": ["search_notes"],
+                "if_absent": True,
+            },
+        )
+        assert add_dup.status_code == 409
+
+        # One-click takeover copies file entry into Settings
+        taken = await client.post("/v1/mcp-registry/admin/services/trilium/takeover")
+        assert taken.status_code == 200
+        row = taken.json()["service"]
+        assert row["source"] == "settings"
+        assert row["overrides_file"] is True
+        assert row["editable"] is True
+        assert row["default"] is True
+
+        # Second takeover returns 409
+        dup = await client.post("/v1/mcp-registry/admin/services/trilium/takeover")
+        assert dup.status_code == 409
+
+        # Settings edit wins over file AND preserves allowed_users restriction!
+        edited = await client.put(
+            "/v1/mcp-registry/admin/services/trilium",
+            json={
+                "title": "Trilium (managed)",
+                "url": "http://trilium.lan:8080/mcp",
+                "auth": "none",
+                "tools": ["search_notes", "get_note"],
+                "default": False,
+            },
+        )
+        assert edited.status_code == 200
+        assert registry.services["trilium"].title == "Trilium (managed)"
+        assert registry.services["trilium"].allowed_users == ["admin"]
+        assert registry.services["trilium"].permits("member") is False
+        assert "trilium" not in registry.config.default_services
+
+        # Deleting Settings row reverts cleanly to the file entry
+        reverted = await client.delete("/v1/mcp-registry/admin/services/trilium")
+        assert reverted.status_code == 200
+        assert reverted.json() == {"deleted": True, "reverted_to_file": True}
+        assert registry.source_of("trilium") == "file"
+        assert registry.services["trilium"].title == "Trilium (file)"
+        assert "trilium" in registry.config.default_services
+
+
+@pytest.mark.asyncio
+async def test_dynamic_oauth_service_and_dcr_work_without_restart(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMNIGENT_MCP_OAUTH_STATE_SECRET", "state-secret-at-least-32-chars-long")
+    app, registry = _make_app(db_uri)
+
+    from omnigent.server.routes import mcp_registry_admin as admin_mod
+
+    async def fake_register(
+        reg_url: str,
+        *,
+        redirect_uri: str,
+        client_name: str,
+        allow_http: bool,
+        allow_internal: bool = False,
+    ):
+        assert reg_url == "https://auth.example.test/register"
+        assert redirect_uri == "https://omni.example.test/v1/connections/mcp-dyn/callback"
+        return RegisteredOAuthClient(
+            client_id="dcr-client-42",
+            client_secret="dcr-secret-never-exposed-999",
+            token_endpoint_auth_method="client_secret_post",
+        )
+
+    monkeypatch.setattr(admin_mod, "register_oauth_client", fake_register)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="https://omni.example.test",
+        headers={"x-test-user": "admin"},
+    ) as client:
+        created = await client.put(
+            "/v1/mcp-registry/admin/services/dyn",
+            json={
+                "title": "Dynamic OAuth MCP",
+                "url": "https://mcp.example.test/mcp",
+                "auth": "oauth",
+                "oauth": {
+                    "authorize_url": "https://auth.example.test/authorize",
+                    "token_url": "https://auth.example.test/token",
+                    "registration_url": "https://auth.example.test/register",
+                    "dynamic_registration": True,
+                    "scopes": ["mcp:read"],
+                },
+                "tools": [],
+                "default": False,
+            },
+        )
+        assert created.status_code == 200
+        assert "dcr-secret-never-exposed-999" not in created.text
+        svc = created.json()["service"]
+        assert svc["oauth"]["client_id"] == "dcr-client-42"
+        assert svc["oauth"]["client_secret_set"] is True
+        assert registry.admin_oauth_secret("dyn") == "dcr-secret-never-exposed-999"
+
+        # Dynamic OAuth connect route works immediately without restart!
+        connect = await client.get(
+            "/v1/connections/mcp-dyn/connect?return_to=/settings/mcp",
+            follow_redirects=False,
+        )
+        assert connect.status_code == 302
+        location = urlsplit(connect.headers["location"])
+        params = parse_qs(location.query)
+        assert location.netloc == "auth.example.test"
+        assert params["client_id"] == ["dcr-client-42"]
+        assert params["redirect_uri"] == [
+            "https://omni.example.test/v1/connections/mcp-dyn/callback"
+        ]
+
+        # Complete callback exchanges using stored DCR client_secret
+        captured_exchange: list[dict] = []
+
+        async def fake_exchange(svc_obj, data):
+            captured_exchange.append(data)
+            assert registry.admin_oauth_secret(svc_obj.id) == "dcr-secret-never-exposed-999"
+            return {"access_token": "oauth-access-token", "expires_in": 3600}
+
+        monkeypatch.setattr(registry, "exchange", fake_exchange)
+        cb = await client.get(
+            f"/v1/connections/mcp-dyn/callback?code=abc&state={params['state'][0]}",
+            follow_redirects=False,
+        )
+        assert cb.status_code == 302
+        assert "mcp-dyn=connected" in cb.headers["location"]
+        assert len(captured_exchange) == 1
+
+        # Replaying the exact same callback must fail (single-use pending state).
+        replay = await client.get(
+            f"/v1/connections/mcp-dyn/callback?code=abc&state={params['state'][0]}",
+            follow_redirects=False,
+        )
+        assert replay.status_code == 302
+        assert "mcp-dyn=error" in replay.headers["location"]
+
+
+@pytest.mark.asyncio
+async def test_validation_field_errors_and_if_absent_conflict(db_uri: str) -> None:
+    app, _ = _make_app(db_uri)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="https://omni.example.test",
+        headers={"x-test-user": "admin"},
+    ) as client:
+        bad = await client.put(
+            "/v1/mcp-registry/admin/services/bad__id",
+            json={
+                "title": "",
+                "url": "ftp://invalid.example.test",
+                "auth": "none",
+                "tools": [],
+                "timeout": 999,
+            },
+        )
+        assert bad.status_code == 422
+        assert bad.headers.get("cache-control") == "no-store"
+        errs = bad.json()["detail"]["field_errors"]
+        assert {"id", "title", "url", "tools", "timeout"} <= set(errs)
+
+        reserved = await client.put(
+            "/v1/mcp-registry/admin/services/_omnigent_factory",
+            json={
+                "title": "Factory",
+                "url": "https://mcp.example.test/mcp",
+                "auth": "none",
+                "tools": ["ping"],
+            },
+        )
+        assert reserved.status_code == 422
+        assert "id" in reserved.json()["detail"]["field_errors"]
+
+        first = await client.put(
+            "/v1/mcp-registry/admin/services/docs",
+            json={
+                "title": "Docs",
+                "url": "https://mcp.example.test/mcp",
+                "auth": "none",
+                "tools": ["search"],
+                "if_absent": True,
+            },
+        )
+        assert first.status_code == 200
+        second = await client.put(
+            "/v1/mcp-registry/admin/services/docs",
+            json={
+                "title": "Docs dup",
+                "url": "https://mcp.example.test/mcp",
+                "auth": "none",
+                "tools": ["search"],
+                "if_absent": True,
+            },
+        )
+        assert second.status_code == 409
+        assert "id" in second.json()["detail"]["field_errors"]
+
+
+@pytest.mark.asyncio
+async def test_env_file_reread_and_oauth_discovery(
+    db_uri: str, tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env_file = tmp_path / "mcp.env"
+    env_file.write_text('OMNIGENT_MCP_LATE_TOKEN="synthetic-late-file-token-1234"\n')
+    monkeypatch.setenv("OMNIGENT_MCP_ENV_FILE", str(env_file))
+    app, _ = _make_app(db_uri, with_cipher=False)
+
+    from omnigent.server.routes import mcp_registry_admin as admin_mod
+
+    monkeypatch.setattr(
+        admin_mod,
+        "discover_oauth_metadata",
+        AsyncMock(
+            return_value=DiscoveredOAuthMetadata(
+                authorize_url="https://auth.example.test/authorize",
+                token_url="https://auth.example.test/token",
+                registration_url="https://auth.example.test/register",
+                scopes_supported=("mcp:read", "mcp:write"),
+                resource="https://mcp.example.test",
+            )
+        ),
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="https://omni.example.test",
+        headers={"x-test-user": "admin"},
+    ) as client:
+        names = await client.get("/v1/mcp-registry/admin/env-names")
+        assert "OMNIGENT_MCP_LATE_TOKEN" in names.json()["names"]
+        assert "synthetic-late-file-token" not in names.text
+
+        disc = await client.post(
+            "/v1/mcp-registry/admin/oauth/discover",
+            json={"url": "https://mcp.example.test/mcp"},
+        )
+        assert disc.status_code == 200
+        body = disc.json()
+        assert body["authorize_url"] == "https://auth.example.test/authorize"
+        assert body["supports_dynamic_registration"] is True
+        assert body["scopes_supported"] == ["mcp:read", "mcp:write"]
+
+
+@pytest.mark.asyncio
+async def test_oauth_url_change_revokes_user_grants_and_cipher_removal_preserves_clear_guard(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMNIGENT_MCP_OAUTH_STATE_SECRET", "state-secret-at-least-32-chars-long")
+    app, registry = _make_app(db_uri)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="https://omni.example.test",
+        headers={"x-test-user": "admin"},
+    ) as client:
+        # Create an API-key service and confirm saved credential row exists.
+        saved = await client.put(
+            "/v1/mcp-registry/admin/services/secure_api",
+            json={
+                "title": "Secure API",
+                "url": "https://api.example.test/mcp",
+                "auth": "api_key",
+                "secret": "tok-bound-secret-777",
+                "tools": ["search"],
+            },
+        )
+        assert saved.status_code == 200
+        assert (
+            registry.admin_key_secret("secure_api", expected_url="https://api.example.test/mcp")
+            == "tok-bound-secret-777"
+        )
+        # Destination mismatch refuses returning the saved key even on direct lookup.
+        assert (
+            registry.admin_key_secret("secure_api", expected_url="https://other.example.test/mcp")
+            is None
+        )
+
+        # Even if the server cipher is later removed, switching to auth=none without
+        # clear_secret=true MUST still fail closed (422) rather than wiping ciphertext.
+        app_no_cipher, reg_no_cipher = _make_app(db_uri, with_cipher=False)
+        assert reg_no_cipher.admin_key_row_exists("secure_api") is True
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app_no_cipher),
+            base_url="https://omni.example.test",
+            headers={"x-test-user": "admin"},
+        ) as no_cipher_client:
+            blocked = await no_cipher_client.put(
+                "/v1/mcp-registry/admin/services/secure_api",
+                json={
+                    "title": "Secure API",
+                    "url": "https://api.example.test/mcp",
+                    "auth": "none",
+                    "tools": ["search"],
+                },
+            )
+            assert blocked.status_code == 422
+            assert "auth" in blocked.json()["detail"]["field_errors"]
+
+        # Create an OAuth service, store a user grant, then change destination URL:
+        # the user's existing grant must be revoked atomically.
+        oauth_put = await client.put(
+            "/v1/mcp-registry/admin/services/oauth_bound",
+            json={
+                "title": "Bound OAuth",
+                "url": "https://mcp-a.example.test/mcp",
+                "auth": "oauth",
+                "oauth": {
+                    "authorize_url": "https://auth.example.test/authorize",
+                    "token_url": "https://auth.example.test/token",
+                    "client_id": "cid-a",
+                },
+                "tools": [],
+            },
+        )
+        assert oauth_put.status_code == 200
+        assert registry.store is not None
+        registry.store.upsert(
+            "member",
+            "mcp:oauth_bound",
+            secret={"access_token": "member-oauth-token"},
+            metadata={
+                "bound_url": "https://mcp-a.example.test/mcp",
+                "bound_token_url": "https://auth.example.test/token",
+                "bound_client_id": "cid-a",
+            },
+        )
+        assert registry.store.get("member", "mcp:oauth_bound") is not None
+
+        moved = await client.put(
+            "/v1/mcp-registry/admin/services/oauth_bound",
+            json={
+                "title": "Bound OAuth",
+                "url": "https://mcp-b.example.test/mcp",
+                "auth": "oauth",
+                "oauth": {
+                    "authorize_url": "https://auth.example.test/authorize",
+                    "token_url": "https://auth.example.test/token",
+                    "client_id": "cid-a",
+                },
+                "tools": [],
+            },
+        )
+        assert moved.status_code == 200
+        assert registry.store.get("member", "mcp:oauth_bound") is None
+
+
+def test_ssrf_guard_blocks_dns_metadata_alias_even_in_lan_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import socket
+
+    from omnigent.server.mcp_oauth_discovery import _resolve_and_validate_ips
+    from omnigent.server.routes.connections_base import ConnectionError
+
+    def fake_getaddrinfo(_host: str, _port: int, type: int = 0):
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 80))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
+    with pytest.raises(ConnectionError, match="cloud metadata"):
+        _resolve_and_validate_ips("alias.lan", 80, allow_internal=True)

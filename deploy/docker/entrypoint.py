@@ -489,7 +489,7 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
 
     from omnigent.server.mcp_registry import build_mcp_registry_from_env
 
-    mcp_registry = build_mcp_registry_from_env(database_url)
+    mcp_registry = build_mcp_registry_from_env(database_url, always_enable=True)
 
     app = create_app(
         host_session_recovery=True,

@@ -707,6 +707,15 @@ _SESSION_CHOICE_TOOLS = frozenset(
     {"sys_session_choice_read", "sys_session_choice_update", "sys_quota_floor"}
 )
 _KEEP_WARM_TOOLS = frozenset({"sys_keep_warm_read", "sys_keep_warm_update"})
+_MCP_SERVICE_TOOLS = frozenset(
+    {
+        "sys_mcp_service_list",
+        "sys_mcp_service_get",
+        "sys_mcp_service_test",
+        "sys_mcp_service_upsert",
+        "sys_mcp_service_delete",
+    }
+)
 _STANDING_APPROVAL_TOOLS = frozenset(
     {"sys_standing_approval", "sys_standing_pass", "sys_standing_approval_read"}
 )
@@ -827,6 +836,7 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
     | _PROJECT_SETTINGS_TOOLS
     | _SESSION_CHOICE_TOOLS
     | _KEEP_WARM_TOOLS
+    | _MCP_SERVICE_TOOLS
     | _STANDING_APPROVAL_TOOLS
     | _APPROVAL_ANSWER_TOOLS
     | _SCHEDULED_TASK_TOOLS
@@ -1474,6 +1484,7 @@ _ALL_LOCAL_TOOLS = (
     | _PROJECT_SETTINGS_TOOLS
     | _SESSION_CHOICE_TOOLS
     | _KEEP_WARM_TOOLS
+    | _MCP_SERVICE_TOOLS
     | _STANDING_APPROVAL_TOOLS
     | _APPROVAL_ANSWER_TOOLS
     | _SCHEDULED_TASK_TOOLS
@@ -9427,6 +9438,203 @@ async def _uncertain_control_write(
     return json.dumps(result)
 
 
+_SAFE_MCP_ADMIN_FIELDS = frozenset(
+    {
+        "id",
+        "title",
+        "description",
+        "url",
+        "auth",
+        "header",
+        "header_format",
+        "secret",
+        "clear_secret",
+        "token_env",
+        "oauth",
+        "oauth.authorize_url",
+        "oauth.token_url",
+        "oauth.client_id",
+        "oauth.client_secret",
+        "oauth.clear_client_secret",
+        "oauth.client_secret_env",
+        "oauth.registration_url",
+        "oauth.dynamic_registration",
+        "oauth.scopes",
+        "oauth.resource",
+        "tools",
+        "default",
+        "timeout",
+        "allow_http",
+    }
+)
+_MCP_ADMIN_STATUS_CODES: dict[int, str] = {
+    400: "invalid_request",
+    403: "forbidden",
+    404: "not_found",
+    409: "conflict",
+    422: "validation_failed",
+    502: "upstream_failed",
+    503: "storage_unavailable",
+}
+
+
+def _sanitized_mcp_admin_error(resp: httpx.Response) -> str:
+    """Return a credential-safe error payload for failed MCP admin REST calls.
+
+    Never forwards arbitrary server message strings, raw response text, or
+    rejected input values back into agent tool output.
+    """
+    code = _MCP_ADMIN_STATUS_CODES.get(resp.status_code, "request_failed")
+    payload: dict[str, object] = {"error": code, "status": resp.status_code}
+    try:
+        body = resp.json()
+    except ValueError:
+        return json.dumps(payload)
+    if isinstance(body, dict):
+        detail = body.get("detail")
+        invalid_fields: list[str] = []
+        if isinstance(detail, dict) and isinstance(detail.get("field_errors"), dict):
+            for key in detail["field_errors"]:
+                if isinstance(key, str) and key in _SAFE_MCP_ADMIN_FIELDS:
+                    invalid_fields.append(key)
+        elif isinstance(detail, list):
+            for item in detail:
+                if not isinstance(item, dict):
+                    continue
+                loc = item.get("loc")
+                if not isinstance(loc, list):
+                    continue
+                parts = [str(p) for p in loc if isinstance(p, str) and p != "body"]
+                joined = ".".join(parts)
+                if joined in _SAFE_MCP_ADMIN_FIELDS and joined not in invalid_fields:
+                    invalid_fields.append(joined)
+        if invalid_fields:
+            payload["invalid_fields"] = sorted(dict.fromkeys(invalid_fields))
+    return json.dumps(payload)
+
+
+async def _execute_mcp_service_tool(
+    tool_name: str,
+    arguments: str,
+    *,
+    server_client: httpx.AsyncClient | None,
+    conversation_id: str | None = None,
+) -> str:
+    """Proxy admin MCP service REST endpoints without exposing secret values."""
+    if server_client is None:
+        return json.dumps({"error": f"{tool_name} requires server access"})
+    req_headers = {"X-Omnigent-Conversation-Id": conversation_id} if conversation_id else {}
+    try:
+        args = json.loads(arguments) if arguments.strip() else {}
+        if not isinstance(args, dict):
+            raise ValueError("arguments must be an object")
+        from urllib.parse import quote
+
+        if tool_name == "sys_mcp_service_list":
+            if args.keys() - {"include_env_names"}:
+                raise ValueError("unexpected arguments for sys_mcp_service_list")
+            resp = await server_client.get(
+                "/v1/mcp-registry/admin/services", headers=req_headers, timeout=60.0
+            )
+            if resp.status_code != 200:
+                return _sanitized_mcp_admin_error(resp)
+            payload = resp.json()
+            if args.get("include_env_names"):
+                env_resp = await server_client.get(
+                    "/v1/mcp-registry/admin/env-names", headers=req_headers, timeout=60.0
+                )
+                if env_resp.status_code == 200:
+                    payload["env_names"] = env_resp.json().get("names", [])
+            return json.dumps(payload)
+
+        if tool_name == "sys_mcp_service_get":
+            if args.keys() != {"service_id"}:
+                raise ValueError("sys_mcp_service_get requires 'service_id'")
+            service_id = args["service_id"]
+            if not isinstance(service_id, str) or not service_id.strip():
+                raise ValueError("service_id must be a non-empty string")
+            resp = await server_client.get(
+                f"/v1/mcp-registry/admin/services/{quote(service_id.strip(), safe='')}",
+                headers=req_headers,
+                timeout=60.0,
+            )
+            if resp.status_code != 200:
+                return _sanitized_mcp_admin_error(resp)
+            return json.dumps(resp.json())
+
+        if tool_name == "sys_mcp_service_test":
+            allowed_test = {
+                "service_id",
+                "url",
+                "auth",
+                "header",
+                "header_format",
+                "secret",
+                "token_env",
+                "timeout",
+                "allow_http",
+            }
+            if args.keys() - allowed_test:
+                raise ValueError("unexpected arguments for sys_mcp_service_test")
+            body = dict(args)
+            if "service_id" in body:
+                body["id"] = body.pop("service_id")
+            resp = await server_client.post(
+                "/v1/mcp-registry/admin/services/test",
+                json=body,
+                headers=req_headers,
+                timeout=310.0,
+            )
+            if resp.status_code != 200:
+                return _sanitized_mcp_admin_error(resp)
+            return json.dumps(resp.json())
+
+        if tool_name == "sys_mcp_service_upsert":
+            service_id = args.get("service_id")
+            if not isinstance(service_id, str) or not service_id.strip():
+                raise ValueError("sys_mcp_service_upsert requires 'service_id'")
+            sid = service_id.strip()
+            if args.get("takeover_file") is True:
+                if args.keys() - {"service_id", "takeover_file"}:
+                    raise ValueError("takeover_file cannot be combined with other service fields")
+                resp = await server_client.post(
+                    f"/v1/mcp-registry/admin/services/{quote(sid, safe='')}/takeover",
+                    headers=req_headers,
+                    timeout=60.0,
+                )
+            else:
+                body = {k: v for k, v in args.items() if k not in {"service_id", "takeover_file"}}
+                resp = await server_client.put(
+                    f"/v1/mcp-registry/admin/services/{quote(sid, safe='')}",
+                    json=body,
+                    headers=req_headers,
+                    timeout=60.0,
+                )
+            if resp.status_code != 200:
+                return _sanitized_mcp_admin_error(resp)
+            return json.dumps(resp.json())
+
+        if tool_name == "sys_mcp_service_delete":
+            if args.keys() != {"service_id"}:
+                raise ValueError("sys_mcp_service_delete requires 'service_id'")
+            service_id = args["service_id"]
+            if not isinstance(service_id, str) or not service_id.strip():
+                raise ValueError("service_id must be a non-empty string")
+            resp = await server_client.delete(
+                f"/v1/mcp-registry/admin/services/{quote(service_id.strip(), safe='')}",
+                headers=req_headers,
+                timeout=60.0,
+            )
+            if resp.status_code != 200:
+                return _sanitized_mcp_admin_error(resp)
+            return json.dumps(resp.json())
+
+        raise ValueError(f"unsupported MCP service tool {tool_name!r}")
+    except (ValueError, httpx.HTTPError) as exc:
+        # Never echo raw arguments (may contain secrets) in error strings.
+        return json.dumps({"error": f"{tool_name}: {type(exc).__name__}"})
+
+
 async def _execute_instruction_layer_tool(
     tool_name: str,
     arguments: str,
@@ -14550,6 +14758,13 @@ async def execute_tool(
         elif tool_name in _KEEP_WARM_TOOLS:
             output = await _execute_keep_warm_tool(
                 tool_name, arguments, server_client=server_client
+            )
+        elif tool_name in _MCP_SERVICE_TOOLS:
+            output = await _execute_mcp_service_tool(
+                tool_name,
+                arguments,
+                server_client=server_client,
+                conversation_id=conversation_id,
             )
         elif tool_name in _PROJECT_SETTINGS_TOOLS:
             output = await _execute_project_settings_tool(

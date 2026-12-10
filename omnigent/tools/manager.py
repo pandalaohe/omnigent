@@ -315,6 +315,22 @@ class ToolManager:
         from omnigent.tools.builtins.host_restart import SysHostRestartTool
 
         self._tools[SysHostRestartTool.name()] = SysHostRestartTool()
+        from omnigent.tools.builtins.mcp_services import (
+            SysMcpServiceDeleteTool,
+            SysMcpServiceGetTool,
+            SysMcpServiceListTool,
+            SysMcpServiceTestTool,
+            SysMcpServiceUpsertTool,
+        )
+
+        for tool in (
+            SysMcpServiceListTool(),
+            SysMcpServiceGetTool(),
+            SysMcpServiceTestTool(),
+            SysMcpServiceUpsertTool(),
+            SysMcpServiceDeleteTool(),
+        ):
+            self._tools[tool.name()] = tool
 
     def _register_scheduled_task_tools(self) -> None:
         """
