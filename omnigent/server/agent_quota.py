@@ -154,6 +154,7 @@ class _RouteTarget:
     route_prefix: str | None = None
     endpoint: str | None = None
     is_launcher: bool | None = None
+    from_array: bool = False
 
 
 def _account_sort_ts(record: dict[str, Any]) -> float:
@@ -170,6 +171,30 @@ def _has_active_account_group(record: dict[str, Any]) -> AccountGroupSection | N
         return AccountGroupSection.model_validate(raw)
     except ValidationError:
         return None
+
+
+def _record_is_active(
+    records_by_id: dict[str, dict[str, Any]],
+    account_id: str,
+    now: float,
+    visiting: set[str] | None = None,
+) -> bool:
+    record = records_by_id.get(account_id)
+    if record is None:
+        return False
+    decl = _has_active_account_group(record)
+    if decl is None:
+        return not _silent_account(record, now)
+    seen = visiting or set()
+    if account_id in seen:
+        return not _silent_account(record, now)
+    next_seen = seen | {account_id}
+    if any(
+        m.account_id is not None and _record_is_active(records_by_id, m.account_id, now, next_seen)
+        for m in decl.members
+    ):
+        return True
+    return not _silent_account(record, now)
 
 
 def _parse_route_target(route: str) -> _RouteTarget:
@@ -217,9 +242,12 @@ def _parse_route_target(route: str) -> _RouteTarget:
                     full_model=provider_val,
                     route_prefix=prefix or None,
                     endpoint=prefix if _ENDPOINT_ID_RE.fullmatch(prefix) else None,
+                    from_array=True,
                 )
             if provider_val and _ENDPOINT_ID_RE.fullmatch(provider_val):
-                return _RouteTarget(host_id=host_id, product=product, endpoint=provider_val)
+                return _RouteTarget(
+                    host_id=host_id, product=product, endpoint=provider_val, from_array=True
+                )
             route_val = provider_val if provider_val and provider_val != "default" else None
             return _RouteTarget(
                 host_id=host_id,
@@ -227,6 +255,7 @@ def _parse_route_target(route: str) -> _RouteTarget:
                 model=None,
                 full_model=route_val,
                 route_prefix=route_val,
+                from_array=True,
             )
     if ":" in raw:
         prod, _, mod = raw.partition(":")
@@ -1317,10 +1346,10 @@ class AgentQuotaService:
     def _check_new_account_limit(self, scope: tuple[int, str], now: float) -> None:
         # Call with the account write lock and snapshot lock held. Existing accounts
         # always get to refresh, even if other accounts have filled the active slots.
-        active = sum(
-            key[:2] == scope and not _silent_account(record, now)
-            for key, record in self._accounts.items()
-        )
+        scope_records = {
+            key[2]: record for key, record in self._accounts.items() if key[:2] == scope
+        }
+        active = sum(_record_is_active(scope_records, aid, now) for aid in scope_records)
         if active >= 32:
             raise UsageAccountLimitError("at most 32 active usage accounts per owner")
 
@@ -3170,7 +3199,9 @@ class AgentQuotaService:
                 if isinstance(raw_native_ts, (int, float)) and not isinstance(raw_native_ts, bool)
                 else 0.0
             )
-            if (reported_limits is not None or has_group_source) and reported_ts > native_ts:
+            if (reported_limits is not None and reported_ts > native_ts) or (
+                has_group_source and reported_ts >= native_ts
+            ):
                 return {
                     "rate_limits": None,
                     "provider_usage_limits": reported_limits,
@@ -3560,12 +3591,20 @@ class AgentQuotaService:
             combined.hosts = base_leaf.hosts
             combined.models = base_leaf.models
             obs_list: list[tuple[bool, float | None]] = []
-            if base_leaf._pool_observations is not None:
+            if base_leaf._pool_observations is not None and (
+                base_leaf.windows or base_leaf.balances
+            ):
                 obs_list.append(base_leaf._pool_observations)
+            if any(m.inline_id is not None and m.windows for m in decl.members):
+                inline_fresh = router_fresh and any(
+                    not w.past_reset and w.remaining_pct is not None and w._is_fresh is not False
+                    for w in combined.windows
+                )
+                obs_list.append((inline_fresh, group_sec.get("observed_at")))
             for mv in member_views.values():
                 if mv.state == "disabled" or mv.quota_source_rejection is not None:
                     continue
-                if mv._pool_observations is not None:
+                if mv._pool_observations is not None and (mv.windows or mv.balances):
                     obs_list.append(mv._pool_observations)
                 elif mv.windows or mv.balances:
                     obs_list.append((mv.freshness == "fresh", mv.read_at))
@@ -3587,11 +3626,13 @@ class AgentQuotaService:
         return all_views, sorted_members
 
     def _normalize_route_target(self, owner: str, route: str) -> _RouteTarget:
+        from omnigent.harness_plugins import native_agents
+
         target = _parse_route_target(route)
         if target.product is None:
             return target
-        known_products = {"claude", "codex", "antigravity", "pi"}
-        if target.product in known_products:
+        known_products = {"antigravity", *(agent.key for agent in native_agents())}
+        if target.product in known_products or not target.from_array:
             return target
         from omnigent.runtime.instruction_layers import quota_product_for_harness
         from omnigent.server.routes._sessions.helpers import _resolve_harness_impl
@@ -3716,9 +3757,21 @@ class AgentQuotaService:
         _, codex_native_pool = self._codex_official_pool(
             settings.session_choice, model_groups, all_owner_records
         )
+        target = (
+            self._normalize_route_target(owner, route) if route is not None else _RouteTarget()
+        )
+        scoped_display = (
+            [
+                item
+                for item in display_records
+                if target.host_id is None or item[0] in {None, target.host_id}
+            ]
+            if route is not None
+            else display_records
+        )
         all_views, member_of_map = self._resolve_owner_account_views(
             account_records=all_owner_records,
-            display_records=display_records,
+            display_records=scoped_display,
             tiers=tiers,
             settings=settings,
             model_groups=model_groups,
@@ -3727,10 +3780,6 @@ class AgentQuotaService:
         )
         for aid, view in all_views.items():
             view.member_of = list(member_of_map.get(aid, ()))
-
-        target = (
-            self._normalize_route_target(owner, route) if route is not None else _RouteTarget()
-        )
         if route is not None:
             claimed_id = self._matching_route_claim(target, all_owner_records, now)
             if claimed_id is not None and claimed_id in all_views:
@@ -4847,7 +4896,8 @@ class AgentQuotaService:
                 cards.append((card.resets_at, account_id, card.used_value, card.limit_value, card))
 
         available = [card for card in cards if card[2] < card[3]]
-        if not available and (
+        has_usable = bool(available)
+        if not has_usable and (
             cards
             and aggregate.used_value is not None
             and aggregate.limit_value is not None
@@ -4856,7 +4906,12 @@ class AgentQuotaService:
         ):
             available = cards
         if available:
-            selected = min(available, key=lambda card: (card[0], card[2] / card[3], card[1]))[4]
+            selected = min(
+                available,
+                key=lambda card: (
+                    (card[0], card[2] / card[3], card[1]) if has_usable else (card[0], card[1])
+                ),
+            )[4]
             projected.append(
                 selected.model_copy(
                     update={

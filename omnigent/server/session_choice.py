@@ -1099,7 +1099,10 @@ def tile_line(
         return replace(
             result, released=floor_off is not None and floor_off_active(floor_off, None, now)
         )
-    if reserve is not None and _pool_readings_expired(reading, now):
+    reserve_expired = reserve is not None and _pool_readings_expired(reading, now)
+    if reserve_expired and (
+        reading.group is None or reading.state not in {"exhausted", "unknown"}
+    ):
         return replace(
             result,
             reason=_STALE_RESERVE_EXPIRED,
@@ -1207,7 +1210,7 @@ def tile_line(
             stale_reason=reading.reason or "stale_report",
         )
 
-    if is_stale:
+    if is_stale and (reading.group is None or reading.state not in {"exhausted", "unknown"}):
         return effective_line if effective_line is not None else result
 
     if effective_line is not None and effective_line.state == "stop":
@@ -1242,6 +1245,8 @@ def tile_line(
                     (w._read_at for w in full if w._read_at is not None), default=base.read_at
                 ),
             )
+        if is_stale:
+            return effective_line if effective_line is not None else result
     elif not live_balance and (full or not reading.windows):
         base = effective_line if usable and effective_line is not None else result
         return replace(
