@@ -35,7 +35,9 @@ from omnigent.models.model_reference import (
     canonical_pool_values,
 )
 from omnigent.quota_pace import AgentQuota, QuotaTiers, Window, agent_quota
+from omnigent.runtime.instruction_layers import quota_product_for_harness
 from omnigent.server.session_choice_external import ExternalAdmission, ExternalAdmissionState
+from omnigent.usage.route_holds import RouteHolds
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
@@ -1292,6 +1294,7 @@ class ChoiceRequest:
         default_factory=dict
     )
     host_routes: Mapping[str, HarnessRoutes] = field(default_factory=dict)
+    host_capabilities: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1398,6 +1401,7 @@ def candidate_lines(settings, link, request, readings, floor_off, now):
     """Legacy pool constraints remain independent of resolved rule overrides."""
     link = _candidate_link(settings, link, request)
     product = request.products.get(link.agent_id, link.agent_id)
+    pool = pool_of(settings, link, product, request.provider_groups)
     if isinstance(readings, EffectiveQuotaReadings):
         routes = link._bound_routes or (
             provider_route(
@@ -1408,10 +1412,11 @@ def candidate_lines(settings, link, request, readings, floor_off, now):
                 product=product,
                 groups=request.provider_groups,
                 host_routes=request.host_routes,
+                harness=request.harnesses.get(link.agent_id),
+                host_capabilities=request.host_capabilities,
             ),
         )
-        readings = readings.for_routes(routes)
-    pool = pool_of(settings, link, product, request.provider_groups)
+        readings = readings.for_routes(routes, pool)
     limits = [pool_limits(settings, link, product, request.provider_groups)]
     if settings.schema_version == 2:
         limits.append(
@@ -2523,6 +2528,8 @@ def plan_choice(
                     product=request.products.get(link.agent_id, link.agent_id),
                     groups=request.provider_groups,
                     host_routes=request.host_routes,
+                    harness=request.harnesses.get(link.agent_id),
+                    host_capabilities=request.host_capabilities,
                 ),
             )
             new_lock = revalidate_drain_locks(settings, (proposed,), settings_revision).get(key)
@@ -2677,20 +2684,27 @@ def provider_route(
     product: str | None = None,
     groups: ProviderGroups | None = None,
     host_routes: Mapping[str, HarnessRoutes] | None = None,
+    harness: str | None = None,
+    host_capabilities: Sequence[str] | None = None,
 ) -> str:
     """Use the host's provider binding, shared by models on that provider."""
     prefix, separator, name = (model or "").partition("/")
     pool = route_pools.get(prefix) if route_pools and product == "codex" and name else None
     provider = canonical_pool(pool, groups or {}) if pool else (prefix if separator else "default")
-    discovered = host_routes.get(product or "") if host_routes else None
+    route_product = (
+        quota_product_for_harness(harness, host_capabilities=host_capabilities) or product
+    )
+    discovered = host_routes.get(route_product or "") if host_routes else None
     if discovered is not None:
         endpoint = discovered.providers.get(prefix if separator else discovered.default_provider)
-        if endpoint is None and product == "claude":
+        if endpoint is None and route_product == "claude":
             endpoint = discovered.providers.get(discovered.default_provider)
         if endpoint is not None:
             provider = endpoint
         elif discovered.launcher:
             provider = "launcher"
+        elif route_product == "codex" and discovered.official and prefix in {"", "openai"}:
+            provider = "default"
     return json.dumps([host, agent, provider])
 
 
@@ -2715,10 +2729,41 @@ class EffectiveQuotaReadings(dict):
         self.now = now
         self.groups = groups
 
-    def for_routes(self, routes: tuple[str, ...]) -> dict:
-        return self.state.quota_readings(
+    def for_routes(self, routes: tuple[str, ...], pool: str) -> dict:
+        from omnigent.usage.contract import UsageAccountView
+
+        result = self.state.quota_readings(
             self.owner, self.raw, self.now, self.groups, routes=routes
         )
+        hold = max(
+            (
+                saved
+                for route in routes
+                if (saved := self.state.route_holds.get(self.owner, route)) is not None
+                and saved.blocks(self.now)
+            ),
+            key=lambda item: (item.state == "stopped", item.observed_at),
+            default=None,
+        )
+        if hold is None:
+            return result
+        base = result.get(pool) or UsageAccountView(
+            id=pool, kind="account", display_name=pool, state="unknown", freshness="none"
+        )
+        result[pool] = base.model_copy(
+            update={
+                "state": "stopped",
+                "reason": hold.code,
+                "mark": {
+                    **(base.mark or {}),
+                    "provider_refusal": {
+                        "observed_at": hold.observed_at,
+                        "resets_at": hold.until or hold.probe_after,
+                    },
+                },
+            }
+        )
+        return result
 
 
 class ChoiceState:
@@ -2734,6 +2779,7 @@ class ChoiceState:
         ] = {}
         self.refusals: dict[tuple[str, str, str], ProviderRefusal] = {}
         self.provider_attempts: dict[tuple[str, str], ProviderAttempt] = {}
+        self.route_holds = RouteHolds()
         self.provider_recoveries: dict[tuple[str, str, str], float] = {}
         self.tiers: dict[tuple[str, str, str, int], tuple[Row, ...]] = {}
         self.external_admission = ExternalAdmissionState()
