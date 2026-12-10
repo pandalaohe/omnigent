@@ -35,6 +35,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from omnigent.db.account_authority import account_generation, current_account_user
 from omnigent.entities import Agent, Conversation, ScheduledTask, ScheduledTaskRun
+from omnigent.entities.scheduled_task import run_placement_ineligible_field
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
@@ -240,6 +241,8 @@ class CreateScheduledTaskRequest(BaseModel):
     # given, else the session the first run creates. A prompt that runs a saved
     # workflow needs "new" (see ``workflow_session_reuse_error``).
     session_mode: Literal["new", "continue"] = "new"
+    # Whether each run opens as its own session or under the project's lead session.
+    run_placement: Literal["separate", "under_lead"] = "separate"
     session_id: str | None = Field(default=None, min_length=1)
     # Unpinned connected-host tasks resolve an online host and its home at fire time.
     # Omission or null selects the default; empty strings are invalid.
@@ -320,6 +323,7 @@ class UpdateScheduledTaskRequest(BaseModel):
     mcp_services: list[str] | None = Field(default=None, max_length=MAX_SESSION_MCP_SERVICES)
     max_cost_usd: float | None = Field(default=None, gt=0)  # null clears the cap
     session_mode: Literal["new", "continue"] | None = None
+    run_placement: Literal["separate", "under_lead"] | None = None
     # Null makes a continue-mode task's next run start a new session.
     session_id: str | None = Field(default=None, min_length=1)
     workspace: str | None = Field(default=None, min_length=1)
@@ -438,6 +442,7 @@ def _to_response(
         "mcp_services": list(task.mcp_services),
         "max_cost_usd": task.max_cost_usd,
         "session_mode": task.session_mode,
+        "run_placement": task.run_placement,
         "session_id": task.session_id,
         "source_session_id": task.source_session_id,
         "workflow_id": workflow_id,
@@ -695,6 +700,20 @@ def _clone_request(task: ScheduledTask) -> CreateScheduledTaskRequest:
             "mcp_services": list(task.mcp_services),
             "max_cost_usd": task.max_cost_usd,
             "session_mode": "continue" if task.session_mode == "continue" else "new",
+            "run_placement": (
+                task.run_placement
+                if task.run_placement == "under_lead"
+                and run_placement_ineligible_field(
+                    project_id=task.project_id,
+                    session_mode=task.session_mode,
+                    execution_target=task.execution_target,
+                    kind=task.kind,
+                    source_session_id=task.source_session_id,
+                    agent_id=task.agent_id,
+                )
+                is None
+                else "separate"
+            ),
             "workspace": task.workspace,
             "base_branch": task.base_branch,
             "host_id": task.host_id,
@@ -1626,7 +1645,7 @@ def create_scheduled_tasks_router(
             is None
         ):
             # A run files nothing into a deleted project, so the copy starts unfiled.
-            create = create.model_copy(update={"project_id": None})
+            create = create.model_copy(update={"project_id": None, "run_placement": "separate"})
         return await _create_task(request, create, cloned_from=task)
 
     async def _create_task(
@@ -1645,6 +1664,11 @@ def create_scheduled_tasks_router(
             conversation_store=conversation_store,
             permission_store=permission_store,
         )
+        if cloned_from is None and body.run_placement == "under_lead":
+            raise OmnigentError(
+                "run_placement 'under_lead' is not supported",
+                code=ErrorCode.INVALID_INPUT,
+            )
         # Older runners used source_session_id only as a project prefill hint.
         # Normalize their authenticated caller stamp before validating history-copy semantics.
         if (
@@ -1832,6 +1856,7 @@ def create_scheduled_tasks_router(
                     mcp_services=mcp_services,
                     max_cost_usd=body.max_cost_usd,
                     session_mode=body.session_mode,
+                    run_placement=body.run_placement,
                     session_id=body.session_id,
                     source_session_id=source_copy.id if source_copy is not None else None,
                     workflow_id=workflow_id,
@@ -2419,6 +2444,11 @@ def create_scheduled_tasks_router(
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         stored = _require_owned(scheduled_task_id, owner_id)
         _refuse_timer(stored)
+        if body.run_placement == "under_lead":
+            raise OmnigentError(
+                "run_placement 'under_lead' is not supported",
+                code=ErrorCode.INVALID_INPUT,
+            )
         _reject_proactive_agent(body.agent_id)
         existing = without_legacy_sandbox_workspace(stored)
         legacy_workspace = existing.workspace != stored.workspace
@@ -2446,6 +2476,8 @@ def create_scheduled_tasks_router(
         fields["explicit_null_fields"] = sorted(explicit_nulls) or None
         if fields.get("session_mode") is None:
             fields.pop("session_mode", None)
+        if fields.get("run_placement") is None:
+            fields.pop("run_placement", None)
         if fields.get("mcp_services") is None:
             fields.pop("mcp_services", None)
         derives_workflow_prompt = await _apply_workflow_update(request, existing, fields, owner)

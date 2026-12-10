@@ -63,6 +63,8 @@ _TIMER_KIND_REVISION = "bf30d7cbda61"
 _TIMER_KIND_MIGRATION = "omnigent.db.migrations.versions.bf30d7cbda61_allow_scheduled_task_timers"
 _WORKFLOW_ID_REVISION = "47d3e8fc3e25"
 _FORK_SCHEDULED_JOIN = "a78c20261127"
+_RUN_PLACEMENT_PREVIOUS = "a86c20261208"
+_RUN_PLACEMENT_REVISION = "a87c20261210"
 _SCHEMA_PATHS = [
     "migration",
     "metadata",
@@ -175,6 +177,7 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
     assert columns["mcp_services"]["nullable"] is True
     assert columns["kind"]["nullable"] is False
     assert columns["smart_routing"]["nullable"] is True
+    assert columns["run_placement"]["nullable"] is True
     cols = set(columns)
     assert cols == {
         "workspace_id",
@@ -215,6 +218,7 @@ def test_scheduled_tasks_columns(db_engine: Engine) -> None:
         "workflow_id",
         "kind",
         "smart_routing",
+        "run_placement",
     }
 
 
@@ -1786,3 +1790,107 @@ def test_timer_kind_downgrade_finds_timers_through_the_kind_index(
             ).all()
         )
     assert "ix_scheduled_tasks_kind_scope" in plan and "SEARCH" in plan, plan
+
+
+@pytest.mark.parametrize("db_engine", _SCHEMA_PATHS, indirect=True)
+def test_run_placement_check_rejects_bad_code(db_engine: Engine) -> None:
+    """Migrated and model-built ``run_placement`` CHECKs both reject codes outside 1-2."""
+    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=db_engine)
+    # MySQL reports CHECK violations as OperationalError (3819).
+    with (
+        pytest.raises(
+            (IntegrityError, sa.exc.OperationalError),
+            match=r"ck_scheduled_tasks_run_placement|CHECK constraint",
+        ),
+        db_engine.begin() as conn,
+    ):
+        conn.execute(
+            tasks.insert().values(
+                id=b"p" * 16,
+                name="bad run placement",
+                prompt=b"p",
+                rrule="FREQ=DAILY;BYHOUR=9",
+                agent_id=b"g" * 16,
+                timezone="UTC",
+                run_placement=3,
+                created_at=1,
+            )
+        )
+
+
+@pytest.mark.parametrize("dispatch_migration_engine", [_RUN_PLACEMENT_PREVIOUS], indirect=True)
+def test_run_placement_migration_leaves_existing_tasks_unset_and_round_trips(
+    dispatch_migration_engine: Engine,
+) -> None:
+    engine = dispatch_migration_engine
+    values = {
+        "name": "nightly",
+        "prompt": b"p",
+        "rrule": "FREQ=DAILY;BYHOUR=9",
+        "agent_id": b"g" * 16,
+        "timezone": "UTC",
+        "created_at": 1,
+    }
+    before = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    with engine.begin() as conn:
+        conn.execute(before.insert().values(id=b"a" * 16, **values))
+    _migrate_on_one_connection(engine, _RUN_PLACEMENT_REVISION)
+    tasks = sa.Table("scheduled_tasks", sa.MetaData(), autoload_with=engine)
+    with engine.begin() as conn:
+        assert conn.execute(sa.select(tasks.c.run_placement)).scalar_one() is None
+        conn.execute(tasks.insert().values(id=b"b" * 16, run_placement=1, **values))
+        conn.execute(tasks.insert().values(id=b"c" * 16, run_placement=2, **values))
+        placements = dict(
+            conn.execute(sa.select(tasks.c.id, tasks.c.run_placement)).tuples().all()
+        )
+    assert placements == {b"a" * 16: None, b"b" * 16: 1, b"c" * 16: 2}
+    _migrate_on_one_connection(engine, _RUN_PLACEMENT_PREVIOUS, downgrade=True)
+    columns = {c["name"] for c in sa.inspect(engine).get_columns("scheduled_tasks")}
+    assert "run_placement" not in columns
+    with engine.begin() as conn:
+        assert conn.execute(sa.select(sa.func.count()).select_from(before)).scalar_one() == 3
+    _migrate_on_one_connection(engine, _RUN_PLACEMENT_REVISION)
+    with engine.begin() as conn:
+        assert conn.execute(sa.select(tasks.c.run_placement)).scalars().all() == [None] * 3
+
+
+def test_run_placement_migration_resumes_after_sqlite_interruption_and_partial_ddl(
+    tmp_path: Path,
+) -> None:
+    """SQLite DDL savepoint leaves no temp table on failure, and partial DDL resumes."""
+    uri = f"sqlite:///{tmp_path / 'resume.db'}"
+    engine = sa.create_engine(uri)
+    try:
+        _migrate_on_one_connection(engine, _RUN_PLACEMENT_PREVIOUS)
+
+        def fail_on_rename(_conn, _cursor, statement, _params, _ctx, _many) -> None:
+            if "RENAME TO scheduled_tasks" in statement:
+                raise RuntimeError("boom at rename")
+
+        sa.event.listen(engine, "before_cursor_execute", fail_on_rename)
+        try:
+            with pytest.raises(RuntimeError, match="boom at rename"):
+                _migrate_on_one_connection(engine, _RUN_PLACEMENT_REVISION)
+        finally:
+            sa.event.remove(engine, "before_cursor_execute", fail_on_rename)
+        assert "_alembic_tmp_scheduled_tasks" not in sa.inspect(engine).get_table_names()
+
+        _migrate_on_one_connection(engine, _RUN_PLACEMENT_REVISION)
+        assert "run_placement" in {
+            c["name"] for c in sa.inspect(engine).get_columns("scheduled_tasks")
+        }
+        # Partial state: column already added without constraint -> upgrade is resumable.
+        config = _build_alembic_config(uri)
+        with engine.begin() as conn:
+            config.attributes["connection"] = conn
+            command.downgrade(config, _RUN_PLACEMENT_PREVIOUS)
+            conn.exec_driver_sql("ALTER TABLE scheduled_tasks ADD COLUMN run_placement SMALLINT")
+        _migrate_on_one_connection(engine, _RUN_PLACEMENT_REVISION)
+        checks = {
+            c["name"]
+            for c in sa.inspect(engine).get_check_constraints("scheduled_tasks")
+            if c.get("name")
+        }
+        assert "ck_scheduled_tasks_run_placement" in checks
+    finally:
+        engine.dispose()

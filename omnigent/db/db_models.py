@@ -2429,6 +2429,8 @@ class SqlScheduledTask(OmnigentBase):
         own schedule arithmetic and delivery.
     :param smart_routing: Whether the task's runs use Smart Routing instead of
         a fixed model: on (1) or off (2). ``None`` until the owner chooses.
+    :param run_placement: Where each new run starts — ``separate`` (1) or
+        ``under_lead`` (2). ``None`` reads as ``separate``.
     :param created_at: Unix epoch seconds at row creation.
     :param updated_at: Unix epoch seconds of the last write, or ``None`` if the
         row has never been updated.
@@ -2528,6 +2530,10 @@ class SqlScheduledTask(OmnigentBase):
     kind: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="1")
     # Stable int code: on=1, off=2. NULL keeps "never chosen" apart from off.
     smart_routing: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
+    # Stable int code (see omnigent.db.enum_codecs SCHEDULED_TASK_RUN_PLACEMENT:
+    # separate=1, under_lead=2). NULL reads as separate so existing rows need
+    # no backfill.
+    run_placement: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
     created_at: Mapped[int] = mapped_column(BigInteger)
     updated_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
@@ -2543,6 +2549,7 @@ class SqlScheduledTask(OmnigentBase):
         CheckConstraint("session_mode IN (1, 2)", name="ck_scheduled_tasks_session_mode"),
         CheckConstraint("kind IN (1, 2, 3)", name="ck_scheduled_tasks_task_kind"),
         CheckConstraint("smart_routing IN (1, 2)", name="ck_scheduled_tasks_smart_routing"),
+        CheckConstraint("run_placement IN (1, 2)", name="ck_scheduled_tasks_run_placement"),
         Index("ix_scheduled_tasks_due", "state", "next_run_at", "workspace_id", "id"),
         # Covers a user's task listing ordered by creation time.
         Index(

@@ -8803,3 +8803,186 @@ async def test_the_automations_gate_does_not_hide_timers(
             f"/v1/sessions/{session_id}/timers/{created.json()['timer_id']}", headers=_headers()
         )
         assert cancelled.status_code == 200, cancelled.text
+
+
+async def test_run_placement_surfaces_separate_and_rejects_under_lead_in_s1(
+    auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    _make_user(db_uri)
+    project_id = await _make_project(auth_client, "alpha")
+
+    created = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json=_create_body(project_id=project_id),
+        headers=_headers(),
+    )
+    assert created.status_code == 200, created.text
+    assert created.json()["run_placement"] == "separate"
+    task_id = created.json()["id"]
+
+    explicit_sep = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json=_create_body(project_id=project_id, run_placement="separate"),
+        headers=_headers(),
+    )
+    assert explicit_sep.status_code == 200, explicit_sep.text
+    assert explicit_sep.json()["run_placement"] == "separate"
+
+    got = await auth_client.get(f"/v1/scheduled-tasks/{task_id}", headers=_headers())
+    assert got.status_code == 200 and got.json()["run_placement"] == "separate"
+    listed = await auth_client.get("/v1/scheduled-tasks", headers=_headers())
+    assert listed.status_code == 200
+    assert all(item["run_placement"] == "separate" for item in listed.json()["scheduled_tasks"])
+
+    rejected_create = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json=_create_body(project_id=uuid.uuid4().hex, run_placement="under_lead"),
+        headers=_headers(),
+    )
+    assert rejected_create.status_code == 400, rejected_create.text
+    assert "not supported" in rejected_create.text.lower()
+
+    rejected_patch = await auth_client.patch(
+        f"/v1/scheduled-tasks/{task_id}",
+        json={"project_id": uuid.uuid4().hex, "run_placement": "under_lead"},
+        headers=_headers(),
+    )
+    assert rejected_patch.status_code == 400, rejected_patch.text
+    assert "not supported" in rejected_patch.text.lower()
+
+    ok_patch = await auth_client.patch(
+        f"/v1/scheduled-tasks/{task_id}",
+        json={"run_placement": "separate"},
+        headers=_headers(),
+    )
+    assert ok_patch.status_code == 200 and ok_patch.json()["run_placement"] == "separate"
+
+    null_patch = await auth_client.patch(
+        f"/v1/scheduled-tasks/{task_id}",
+        json={"run_placement": None},
+        headers=_headers(),
+    )
+    assert null_patch.status_code == 200 and null_patch.json()["run_placement"] == "separate"
+
+    # A null-only PATCH on a stored under_lead task whose project was cleared is a no-op.
+    cleared_id = uuid.uuid4().hex
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    store.create(
+        scheduled_task_id=cleared_id,
+        name="cleared-proj-task",
+        prompt="triage",
+        rrule=_VALID_RRULE,
+        user_id="alice@example.com",
+        agent_id=builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME),
+        timezone="UTC",
+        project_id=project_id,
+        workspace="/repo",
+        host_id="4b653f6031f35d168cc0b37caa1306d1",
+        run_placement="under_lead",
+    )
+    assert store.clear_project_id(cleared_id, project_id) is True
+    noop_null = await auth_client.patch(
+        f"/v1/scheduled-tasks/{cleared_id}",
+        json={"run_placement": None},
+        headers=_headers(),
+    )
+    assert noop_null.status_code == 200 and noop_null.json()["run_placement"] == "under_lead"
+    edited = await auth_client.patch(
+        f"/v1/scheduled-tasks/{cleared_id}",
+        json={"name": "renamed"},
+        headers=_headers(),
+    )
+    assert edited.status_code == 200 and edited.json()["run_placement"] == "separate"
+
+
+async def test_null_run_placement_row_reads_as_separate(
+    auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    import sqlalchemy as sa
+
+    from omnigent.db.db_models import uuid_to_bytes
+    from omnigent.db.utils import get_or_create_engine
+
+    _make_user(db_uri)
+    created = await auth_client.post(
+        "/v1/scheduled-tasks", json=_create_body(), headers=_headers()
+    )
+    assert created.status_code == 200, created.text
+    task_id = created.json()["id"]
+    engine = get_or_create_engine(db_uri)
+    with engine.begin() as conn:
+        conn.execute(
+            sa.text("UPDATE scheduled_tasks SET run_placement = NULL WHERE id = :id"),
+            {"id": uuid_to_bytes(task_id)},
+        )
+    got = await auth_client.get(f"/v1/scheduled-tasks/{task_id}", headers=_headers())
+    assert got.status_code == 200 and got.json()["run_placement"] == "separate"
+
+
+async def test_patch_to_continue_resets_stored_under_lead(
+    auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    _make_user(db_uri)
+    project_id = await _make_project(auth_client, "beta")
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    task_id = uuid.uuid4().hex
+    store.create(
+        scheduled_task_id=task_id,
+        name="stored-under-lead",
+        prompt="triage",
+        rrule=_VALID_RRULE,
+        user_id="alice@example.com",
+        agent_id=builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME),
+        timezone="UTC",
+        project_id=project_id,
+        workspace="/repo",
+        host_id="4b653f6031f35d168cc0b37caa1306d1",
+        run_placement="under_lead",
+    )
+    patched = await auth_client.patch(
+        f"/v1/scheduled-tasks/{task_id}",
+        json={"session_mode": "continue"},
+        headers=_headers(),
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["run_placement"] == "separate"
+    reloaded = store.get(task_id)
+    assert reloaded is not None and reloaded.run_placement == "separate"
+
+
+@_ON_DATABASE_SCHEDULER
+async def test_clone_preserves_eligible_under_lead_and_resets_when_project_deleted(
+    auth_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    _make_user(db_uri)
+    project_id = await _make_project(auth_client, "live-proj")
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    eligible_id = uuid.uuid4().hex
+    deleted_proj_id = uuid.uuid4().hex
+    for tid, pid in ((eligible_id, project_id), (deleted_proj_id, uuid.uuid4().hex)):
+        store.create(
+            scheduled_task_id=tid,
+            name=f"task-{tid[:6]}",
+            prompt="triage",
+            rrule=_VALID_RRULE,
+            user_id="alice@example.com",
+            agent_id=builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME),
+            timezone="UTC",
+            project_id=pid,
+            workspace="/repo",
+            host_id="4b653f6031f35d168cc0b37caa1306d1",
+            run_placement="under_lead",
+        )
+    preserved = await auth_client.post(
+        f"/v1/scheduled-tasks/{eligible_id}/clone", headers=_headers()
+    )
+    assert preserved.status_code == 200, preserved.text
+    assert preserved.json()["project_id"] == project_id
+    assert preserved.json()["run_placement"] == "under_lead"
+
+    reset = await auth_client.post(
+        f"/v1/scheduled-tasks/{deleted_proj_id}/clone", headers=_headers()
+    )
+    assert reset.status_code == 200, reset.text
+    assert reset.json()["project_id"] is None
+    assert reset.json()["run_placement"] == "separate"

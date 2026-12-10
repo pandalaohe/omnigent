@@ -173,6 +173,7 @@ class ScheduledTaskStore(ABC):
         delegation_ref: str | None = None,
         first_run_at: int | None = None,
         kind: str = "automation",
+        run_placement: str = "separate",
         schedule_anchor: int | None = None,
     ) -> ScheduledTask:
         """
@@ -226,6 +227,7 @@ class ScheduledTaskStore(ABC):
             (``COUNT=1``) task that continues ``session_id``, or ``"timer"`` for a
             ``sys_timer_set`` wake into ``session_id`` (see
             :func:`omnigent.server.scheduled.schedule.timer_rule`).
+        :param run_placement: ``"separate"`` (default) or ``"under_lead"``.
         :param schedule_anchor: Epoch seconds recorded as the task's creation
             timestamp, which anchors its interval phase and ``COUNT``; ``None`` uses
             now. A copy passes its original's so it runs on the same occurrences.
@@ -427,6 +429,7 @@ class ScheduledTaskStore(ABC):
         host_id: str | None = _UNSET,
         execution_target: str | None = None,
         state: str | None = None,
+        run_placement: str | None = None,
         last_run_at: int | None = None,
         last_run_conversation_id: str | None = _UNSET,
         expected_schedule: ScheduledTask | None = None,

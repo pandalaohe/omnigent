@@ -5432,6 +5432,15 @@
             "title": "Rrule",
             "type": "string"
           },
+          "run_placement": {
+            "default": "separate",
+            "enum": [
+              "separate",
+              "under_lead"
+            ],
+            "title": "Run Placement",
+            "type": "string"
+          },
           "session_id": {
             "anyOf": [
               {
@@ -23864,6 +23873,21 @@
               }
             ],
             "title": "Rrule"
+          },
+          "run_placement": {
+            "anyOf": [
+              {
+                "enum": [
+                  "separate",
+                  "under_lead"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Run Placement"
           },
           "session_id": {
             "anyOf": [

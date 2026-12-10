@@ -114,6 +114,9 @@ class ScheduledTask:
         agent set for its own session, or ``"timer"`` for a wake an agent set with
         ``sys_timer_set``. Clients list both apart from automations, and only a
         timer is scheduled and fired differently.
+    :param run_placement: ``"separate"`` (default) opens each run as its own
+        session; ``"under_lead"`` opens each run under the project's lead
+        session when eligible.
     """
 
     id: str
@@ -135,6 +138,7 @@ class ScheduledTask:
     max_cost_usd: float | None = None
     session_mode: str = "new"
     kind: str = "automation"
+    run_placement: str = "separate"
     session_id: str | None = None
     source_session_id: str | None = None
     workflow_id: str | None = None
@@ -155,6 +159,31 @@ class ScheduledTask:
     def continues_session(self) -> bool:
         """Whether the next firing sends its prompt into an existing session."""
         return self.session_mode == "continue" and self.session_id is not None
+
+
+def run_placement_ineligible_field(
+    *,
+    project_id: str | None,
+    session_mode: str,
+    execution_target: str,
+    kind: str,
+    source_session_id: str | None,
+    agent_id: str,
+) -> str | None:
+    """Return the first field blocking ``run_placement='under_lead'``, or ``None``."""
+    if project_id is None:
+        return "project_id"
+    if session_mode != "new":
+        return "session_mode"
+    if execution_target != "connected_host":
+        return "execution_target"
+    if kind != "automation":
+        return "kind"
+    if source_session_id is not None:
+        return "source_session_id"
+    if agent_id.startswith("ca_"):
+        return "agent_id"
+    return None
 
 
 @dataclass
