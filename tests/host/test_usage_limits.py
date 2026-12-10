@@ -234,10 +234,25 @@ async def test_antigravity_timeout_stops_a_child_holding_stdout(
         monkeypatch.setattr(usage_limits, "kill_tree", deny_census)
     pid_file = tmp_path / "child.pid"
     cli = tmp_path / "agy"
-    cli.write_text(f'#!/bin/sh\nsleep 60 &\nprintf "%s" "$!" > "{pid_file}"\n')
+    cli.write_text(
+        f'#!/bin/sh\nsleep 60 &\nprintf "%s" "$!" > "{pid_file}.tmp"\n'
+        f'mv "{pid_file}.tmp" "{pid_file}"\n'
+    )
     cli.chmod(0o700)
-    with pytest.raises(usage_limits.ProbeError, match=r"^timeout$"):
-        await usage_limits.probe_antigravity(str(cli), timeout_s=1)
+    # Trigger the real asyncio timeout after the process is observable.
+    deadline = asyncio.timeout(20)
+    monkeypatch.setattr(usage_limits, "timeout", lambda _seconds: deadline)
+    probe = asyncio.create_task(usage_limits.probe_antigravity(str(cli)))
+    try:
+        while not (pid_file.is_file() or probe.done()):
+            await asyncio.sleep(0.05)
+        assert pid_file.is_file(), "fixture CLI did not start before the backstop"
+        deadline.reschedule(asyncio.get_running_loop().time())
+        with pytest.raises(usage_limits.ProbeError, match=r"^timeout$"):
+            await probe
+    finally:
+        probe.cancel()
+        await asyncio.gather(probe, return_exceptions=True)
     assert _process_stopped(int(pid_file.read_text()))
 
 

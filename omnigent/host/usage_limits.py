@@ -18,7 +18,7 @@ import signal
 import sys
 import tempfile
 import time
-from asyncio import create_subprocess_exec
+from asyncio import create_subprocess_exec, timeout
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -612,7 +612,7 @@ async def probe_antigravity(
     try:
         with tempfile.TemporaryDirectory(prefix="omnigent-ag-usage-") as cwd:
             scratch = Path(cwd)
-            async with asyncio.timeout(timeout_s):
+            async with timeout(timeout_s):
                 proc = await create_subprocess_exec(
                     sys.executable,
                     "-I",
