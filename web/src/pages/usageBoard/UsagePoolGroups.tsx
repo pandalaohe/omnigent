@@ -140,12 +140,14 @@ export function UsagePoolGroups({
   onOpen: (account: string, group?: string) => void;
 }) {
   const [arranging, setArranging] = useState(false);
+  const [disabledOpen, setDisabledOpen] = useState(false);
   const [creating, setCreating] = useState(false);
   const [renaming, setRenaming] = useState<string | null>(null);
   const [saveError, setSaveError] = useState(false);
   const [movement, setMovement] = useState<{ id: string; direction: -1 | 1; message: string }>();
   const boardContainer = useRef<HTMLDivElement>(null);
-  const bands = boardBands(board, accounts);
+  const bands = boardBands(board, accounts, disabledOpen);
+  const editableCount = bands.filter((band) => !band.automatic).length;
   const sensor = useSensor(PointerSensor, { activationConstraint: { distance: 5 } });
 
   useLayoutEffect(() => {
@@ -245,7 +247,7 @@ export function UsagePoolGroups({
           >
             {t(arranging ? "poolArrangeDone" : "poolArrange")}
           </Button>
-          {arranging && !creating && bands.length < 24 ? (
+          {arranging && !creating && editableCount < 24 ? (
             <Button type="button" size="sm" variant="ghost" onClick={() => setCreating(true)}>
               {t("poolGroupAdd")}
             </Button>
@@ -269,11 +271,15 @@ export function UsagePoolGroups({
         </div>
         {bands.map((band, index) => (
           <section key={band.id} className="usage-band">
-            {arranging || board.bands.length > 0 ? (
+            {band.automatic || arranging || board.bands.length > 0 ? (
               <GroupHeader
                 band={band}
-                arranging={arranging}
+                arranging={arranging && !band.automatic}
                 onToggle={() => {
+                  if (band.automatic) {
+                    setDisabledOpen((value) => !value);
+                    return;
+                  }
                   update((stored) =>
                     stored.map((item) =>
                       item.id === band.id ? { ...item, open: !item.open } : item,
@@ -308,7 +314,7 @@ export function UsagePoolGroups({
                       type="button"
                       size="icon"
                       variant="ghost"
-                      disabled={index === bands.length - 1}
+                      disabled={index === editableCount - 1}
                       aria-label={t("tileMoveForward", { name: band.name })}
                       onClick={() => moveGroup(band.id, 1)}
                     >
@@ -336,7 +342,7 @@ export function UsagePoolGroups({
                 )}
               </GroupHeader>
             ) : null}
-            {arranging || band.open ? (
+            {(arranging && !band.automatic) || band.open ? (
               <div className="usage-tiles">
                 {band.accounts.map((account, position) => (
                   <UsageTile
@@ -351,12 +357,12 @@ export function UsagePoolGroups({
                     onOpen={() => onOpen(account.id)}
                     onOpenGroup={(group) => onOpen(account.id, group)}
                     arrangement={
-                      arranging
+                      arranging && !band.automatic
                         ? {
                             bandId: band.id,
                             back: index > 0 || position > 0,
                             forward:
-                              index < bands.length - 1 || position < band.accounts.length - 1,
+                              index < editableCount - 1 || position < band.accounts.length - 1,
                           }
                         : undefined
                     }

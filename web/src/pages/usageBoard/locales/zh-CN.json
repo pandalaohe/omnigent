@@ -551,6 +551,7 @@
   "poolArrangeDone": "完成整理",
   "poolDrag": "拖动 {{name}}",
   "poolDefaultGroup": "账号",
+  "poolDisabledGroup": "已停用",
   "poolGroupAdd": "添加分组",
   "poolGroupName": "分组名称",
   "poolGroupSave": "保存分组",

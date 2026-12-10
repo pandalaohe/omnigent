@@ -1073,6 +1073,8 @@ def tile_line(
     now: float,
 ) -> TileLine:
     """Evaluate the base quota lines unless the entire pool's evidence has aged out."""
+    if reading is not None and reading.state == "disabled":
+        return TileLine("unknown", reason="silent_account")
     reserve = limits.reserve
     health = (reading.mark or {}).get("provider_refusal") if reading is not None else None
     if reading is not None and reading.state == "stopped" and isinstance(health, dict):
@@ -1773,6 +1775,8 @@ def _quota_failure(
     user_named: bool = False,
 ) -> Skipped | None:
     lines = candidate_lines(settings, link, request, readings, floor_off, now)
+    if any(line.reason == "silent_account" for _, line in lines):
+        return Skipped(link, "paused")
     states = (("stop", "stop"), ("exhausted", "exhausted"), ("warn", "reserve"))
     for state, reason in states[:1] if user_named else states:
         for limits, line in lines:
@@ -2746,7 +2750,9 @@ class ChoiceState:
         for (user, pool), until in exhausted.items():
             if user == owner and until > now:
                 reported = readings.get(pool)
-                if reported is not None and reported.quota_source_rejection is not None:
+                if reported is not None and (
+                    reported.state == "disabled" or reported.quota_source_rejection is not None
+                ):
                     continue
                 result[pool] = UsageAccountView(
                     id=pool,
@@ -2773,6 +2779,8 @@ class ChoiceState:
             if user != owner or (refusal.resets_at is not None and refusal.resets_at <= now):
                 continue
             previous = result.get(pool)
+            if previous is not None and previous.state == "disabled":
+                continue
             previous_health = (previous.mark or {}).get("provider_refusal") if previous else None
             if (
                 isinstance(previous_health, dict)
