@@ -104,6 +104,29 @@ def test_pool_readings_use_tile_not_latest_product_projection(db_uri, usage_enab
     assert service.pool_readings(QuotaContext(OWNER, HOST), now=NOW + 3601)["a"].freshness == "old"
 
 
+def test_pool_readings_skip_the_board_activity_scan(service, db_uri, monkeypatch):
+    from omnigent.stores.usage_hours_store import UsageHoursStore
+
+    service.usage_enabled = True
+    service.hours_store = UsageHoursStore(db_uri)
+    service.report(OWNER, HOST, "claude", snapshot(), now=NOW)
+    history_reads = []
+    read_chunks = service.hours_store.read_chunks
+
+    def track_history_read(owner, start, until, **options):
+        history_reads.append((start, until))
+        return read_chunks(owner, start, until, **options)
+
+    monkeypatch.setattr(service.hours_store, "read_chunks", track_history_read)
+    reading = service.pool_readings(QuotaContext(OWNER, HOST), now=NOW)["claude"]
+    assert reading.windows[0].remaining_pct == 15
+    assert reading.windows[0].resets_at == NOW + 10800
+    assert history_reads == []
+
+    service.overview(OWNER, now=NOW)
+    assert history_reads
+
+
 @pytest.mark.parametrize("report_host", [None, HOST])
 @pytest.mark.parametrize("read_host", [None, HOST])
 def test_pool_readings_with_board_disabled_use_reported_products(service, report_host, read_host):

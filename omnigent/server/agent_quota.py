@@ -3776,7 +3776,7 @@ class AgentQuotaService:
         now: float | None = None,
         record_evidence: bool = True,
     ) -> dict[str, UsageAccountView]:
-        """Read the same tiles as the board, including reset data for selection."""
+        """Read quota windows and reset data for selection."""
         from omnigent.models.model_reference import canonical_pool
         from omnigent.server.model_resolution import read_provider_groups
 
@@ -3786,6 +3786,7 @@ class AgentQuotaService:
         for tile in self.overview(
             context.owner_id,
             now=now,
+            include_marks=False,
             display_source_rejections=False,
             record_evidence=record_evidence,
         ).accounts:
