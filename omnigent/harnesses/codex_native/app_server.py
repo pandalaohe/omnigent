@@ -5749,6 +5749,20 @@ def native_codex_launch_base_url(
     return _config_default_provider_base_url()
 
 
+def native_codex_launched_endpoint(launch: NativeCodexLaunch, codex_home: Path) -> str | None:
+    """Identify the endpoint from the already materialized launch configuration."""
+    from omnigent.usage.routes import endpoint_id, read_harness_routes
+
+    routes = read_harness_routes("codex", codex_home)
+    pinned = native_codex_launch_pins_model_provider(launch)
+    provider = _codex_session_meta_pinned_provider(launch) if pinned else routes.default_provider
+    if pinned and (url := native_codex_launch_base_url(launch, resolve_shared_config=False)):
+        return endpoint_id(url)
+    if provider is not None and (endpoint := routes.providers.get(provider)):
+        return endpoint
+    return "default" if provider == "openai" and (pinned or routes.official) else None
+
+
 def _config_default_provider_base_url() -> str | None:
     """Base URL Codex's config.toml top-level ``model_provider`` default routes to.
 

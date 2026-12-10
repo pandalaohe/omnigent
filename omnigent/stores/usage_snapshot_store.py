@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from typing import Any
 
 from sqlalchemy import LargeBinary, delete, select, type_coerce
@@ -76,6 +77,35 @@ class UsageSnapshotStore:
             self.write_in_session(session, owner, key, record)
 
         run_write_transaction(self._write_session(), "write_usage_snapshot", write)
+
+    def update_existing(
+        self,
+        owner: str,
+        key: str,
+        update: Callable[[dict[str, Any]], dict[str, Any] | None],
+    ) -> tuple[dict[str, Any] | None, bool]:
+        """Lock one existing snapshot and apply a pure conditional update."""
+
+        def mutate(session: Session) -> tuple[dict[str, Any] | None, bool]:
+            value = session.scalar(
+                select(SqlPreference.value)
+                .where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.user_id == owner,
+                    SqlPreference.key == key,
+                )
+                .with_for_update()
+            )
+            if value is None:
+                return None, False
+            current = json.loads(value)
+            updated = update(current)
+            if updated is None:
+                return current, False
+            self.write_in_session(session, owner, key, updated)
+            return updated, True
+
+        return run_write_transaction(self._write_session(), "update_usage_snapshot", mutate)
 
     @staticmethod
     def write_in_session(session: Session, owner: str, key: str, record: dict[str, Any]) -> None:

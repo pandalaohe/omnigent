@@ -33,8 +33,9 @@ def test_relay_reset_requires_an_anchored_marker(wrapper: str) -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("generation", [None, 1])
+@pytest.mark.parametrize("reports_routes", [False, True])
 async def test_ordinary_session_failure_and_recovery_are_scoped_to_its_route(
-    db_uri, monkeypatch: pytest.MonkeyPatch, generation: int | None
+    db_uri, monkeypatch: pytest.MonkeyPatch, generation: int | None, reports_routes: bool
 ) -> None:
     from omnigent.entities import Conversation
     from omnigent.server.auth import RESERVED_USER_LOCAL
@@ -46,13 +47,19 @@ async def test_ordinary_session_failure_and_recovery_are_scoped_to_its_route(
         state_for,
     )
     from omnigent.stores.usage_snapshot_store import UsageSnapshotStore
+    from omnigent.usage.routes import LAUNCHED_ENDPOINT_LABEL, HarnessRoutes
 
+    runner_id = "example-runner"
+    endpoint = "ep-0123456789ab"
+    reports = {"codex": HarnessRoutes(providers={"default": endpoint})} if reports_routes else {}
     session = Conversation(
         id="conv_example",
         root_conversation_id="conv_example",
         created_at=0,
         updated_at=0,
-        agent_id="ag",
+        agent_id="codex",
+        runner_id=runner_id,
+        labels={LAUNCHED_ENDPOINT_LABEL: json.dumps([runner_id, endpoint])},
     )
     owner = RESERVED_USER_LOCAL
     store = UsageSnapshotStore(db_uri)
@@ -61,16 +68,21 @@ async def test_ordinary_session_failure_and_recovery_are_scoped_to_its_route(
             agent_quota_service=SimpleNamespace(snapshot_store=store),
             conversation_store=SimpleNamespace(),
             child_cap_locks=ChildCapLocks(),
+            host_registry=SimpleNamespace(
+                get=lambda host: SimpleNamespace(
+                    owner=owner, hello=SimpleNamespace(routes=reports)
+                )
+            ),
         )
     )
-    identity = RunningIdentity(session.id, "ag", "example-host", "gemini", product="antigravity")
+    identity = RunningIdentity(session.id, "codex", "example-host", None, product="codex")
     monkeypatch.setattr(
         "omnigent.server.session_choice_runtime.session_identity",
         lambda app, session: identity,
     )
     monkeypatch.setattr("omnigent.server.session_collab.collab_owner_for", lambda *args: owner)
-    route = provider_route("example-host", "ag", "gemini")
-    other = provider_route("other-host", "ag", "gemini")
+    route = provider_route("example-host", "codex", None, product="codex", host_routes=reports)
+    other = provider_route("other-host", "codex", None)
     first = {"from_runner": True, "response_id": "first", "input_generation": generation}
     native = {"allow_unversioned": generation is None}
     await record_provider_recovery(app, session, started=True, **first, **native)

@@ -51,7 +51,11 @@ class RouteHold(BaseModel):
         return self.active(now) and (self.probe_after is None or self.probe_after > now)
 
     def storage_key(self) -> str:
-        return _PREFIX + hashlib.sha256(self.route.encode()).hexdigest()
+        return _route_storage_key(self.route)
+
+
+def _route_storage_key(route: str) -> str:
+    return _PREFIX + hashlib.sha256(route.encode()).hexdigest()
 
 
 class RouteHolds:
@@ -155,12 +159,35 @@ class RouteHolds:
     def claim_probe(
         self, owner: str, route: str, store: UsageSnapshotStore | None, now: float
     ) -> bool:
-        """Called under the owner admission lock, only for the selected launch."""
-        hold = self.get(owner, route)
-        if hold is None or not hold.active(now):
-            return True
-        if hold.blocks(now):
-            return False
-        return self.record(
-            owner, hold.model_copy(update={"probe_after": now + ROUTE_PROBE_INTERVAL}), store
-        )
+        """Reserve a due probe against the current durable row across server replicas."""
+
+        def extend(payload: dict) -> dict | None:
+            hold = RouteHold.model_validate(payload)
+            if hold.active(now) and not hold.blocks(now):
+                return hold.model_copy(
+                    update={"probe_after": now + ROUTE_PROBE_INTERVAL}
+                ).model_dump()
+            return None
+
+        with self._lock:
+            owner_holds = self._holds.setdefault(owner, {})
+            try:
+                if store is not None:
+                    payload, claimed = store.update_existing(
+                        owner, _route_storage_key(route), extend
+                    )
+                    hold = RouteHold.model_validate(payload) if payload is not None else None
+                else:
+                    hold = owner_holds.get(route)
+                    payload = extend(hold.model_dump()) if hold is not None else None
+                    claimed = payload is not None
+                    if payload is not None:
+                        hold = RouteHold.model_validate(payload)
+            except Exception:
+                _logger.warning("Could not reserve a usage route probe", exc_info=True)
+                return False
+            if hold is None:
+                owner_holds.pop(route, None)
+            else:
+                owner_holds[route] = hold
+            return claimed or hold is None or not hold.active(now)

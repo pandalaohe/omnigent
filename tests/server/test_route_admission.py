@@ -19,21 +19,13 @@ from omnigent.usage.route_holds import RouteHold
 
 
 @pytest.mark.asyncio
-async def test_ordinary_host_launch_reserves_only_one_probe(db_uri, monkeypatch) -> None:
+@pytest.mark.parametrize("replicas", [1, 2])
+async def test_ordinary_host_launch_reserves_only_one_probe(db_uri, monkeypatch, replicas) -> None:
     now = [1_800_000_000.0]
     owner = RESERVED_USER_LOCAL
     host = "example-host"
     agent = "example-agent"
-    registry = HostRegistry()
     store = UsageSnapshotStore(db_uri)
-    app = SimpleNamespace(
-        state=SimpleNamespace(
-            agent_quota_service=SimpleNamespace(snapshot_store=store),
-            conversation_store=SimpleNamespace(),
-            permission_store=None,
-            child_cap_locks=ChildCapLocks(),
-        )
-    )
     sessions = {
         sid: Conversation(
             id=sid, root_conversation_id=sid, created_at=0, updated_at=0, agent_id=agent
@@ -49,10 +41,29 @@ async def test_ordinary_host_launch_reserves_only_one_probe(db_uri, monkeypatch)
     )
     monkeypatch.setattr("omnigent.server.session_collab.collab_owner_for", lambda *args: owner)
 
-    async def authorize(target_host: str, session_id: str) -> None:
-        await admit_ordinary_route(app, sessions[session_id], target_host)
+    def replica():
+        app = SimpleNamespace(
+            state=SimpleNamespace(
+                agent_quota_service=SimpleNamespace(snapshot_store=UsageSnapshotStore(db_uri)),
+                conversation_store=SimpleNamespace(),
+                permission_store=None,
+                child_cap_locks=ChildCapLocks(),
+            )
+        )
+        registry = HostRegistry()
 
-    registry.route_launch_authorizer = authorize
+        async def authorize(target_host: str, session_id: str) -> None:
+            await admit_ordinary_route(app, sessions[session_id], target_host)
+
+        registry.route_launch_authorizer = authorize
+        return app, registry
+
+    app, first = replica()
+    other_app, second = replica() if replicas == 2 else (app, first)
+    if replicas == 2:
+        # The second replica has already hydrated this owner before the new failure.
+        state_for(other_app).route_holds.hydrate(owner, store, now[0])
+
     connection = SimpleNamespace(host_id=host)
     hold = RouteHold(
         route=provider_route(host, agent, None),
@@ -62,17 +73,20 @@ async def test_ordinary_host_launch_reserves_only_one_probe(db_uri, monkeypatch)
     )
     assert state_for(app).route_holds.record(owner, hold, store)
     with pytest.raises(HTTPException) as early:
-        await registry.admit_launch(connection, "conv_a")
+        await first.admit_launch(connection, "conv_a")
     assert early.value.status_code == 409
 
     now[0] += 600
     outcomes = await asyncio.gather(
-        *(registry.admit_launch(connection, sid) for sid in sessions), return_exceptions=True
+        first.admit_launch(connection, "conv_a"),
+        second.admit_launch(connection, "conv_b"),
+        return_exceptions=True,
     )
     assert outcomes.count(None) == 1
     [denied] = [outcome for outcome in outcomes if isinstance(outcome, HTTPException)]
     assert denied.status_code == 409
     winner = next(sid for sid, result in zip(sessions, outcomes, strict=True) if result is None)
+    registry = first if winner == "conv_a" else second
     await registry.admit_launch(connection, winner, retry_same_launch=True)
     with pytest.raises(HTTPException):
         await registry.admit_launch(connection, winner)

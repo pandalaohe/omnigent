@@ -6829,8 +6829,8 @@ async def _auto_create_codex_terminal(
         fresh_codex_launch_catalog,
         is_missing_rollout_error,
         is_unreadable_thread_error,
-        native_codex_launch_base_url,
         native_codex_launch_pins_model_provider,
+        native_codex_launched_endpoint,
         preload_codex_thread_for_resume,
         resolve_native_codex_launch,
     )
@@ -7679,20 +7679,9 @@ async def _auto_create_codex_terminal(
                 ),
             )
         if server_client is not None and callable(getattr(server_client, "patch", None)):
-            from omnigent.usage.routes import (
-                LAUNCHED_ENDPOINT_LABEL,
-                endpoint_id,
-                read_harness_routes,
-            )
+            from omnigent.usage.routes import LAUNCHED_ENDPOINT_LABEL
 
-            provider = codex_session_meta_model_provider(_codex_launch, codex_home=codex_home)
-            routes = read_harness_routes("codex", codex_home)
-            endpoint = routes.providers.get(provider)
-            if native_codex_launch_pins_model_provider(_codex_launch):
-                url = native_codex_launch_base_url(_codex_launch, resolve_shared_config=False)
-                endpoint = (endpoint_id(url) if url is not None else None) or endpoint
-            if endpoint is None and provider == "openai" and routes.official:
-                endpoint = "default"
+            endpoint = native_codex_launched_endpoint(_codex_launch, codex_home)
             try:
                 response = await server_client.patch(
                     f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}",

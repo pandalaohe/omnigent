@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -461,8 +462,10 @@ def test_launch_base_url_none_for_cli_config_provider_name_only(
 
 def test_launch_base_url_can_defer_named_provider_to_private_config(
     monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Any,
+    tmp_path: Path,
 ) -> None:
+    from omnigent.usage.routes import endpoint_id
+
     monkeypatch.setattr(
         "omnigent.host.agent_settings.resolved_root", lambda _family: str(tmp_path)
     )
@@ -475,7 +478,19 @@ def test_launch_base_url_can_defer_named_provider_to_private_config(
     )
 
     assert native_codex_launch_base_url(launch) == "https://shared.example.test/v1"
-    assert native_codex_launch_base_url(launch, resolve_shared_config=False) is None
+    private_home = tmp_path / "private"
+    private_home.mkdir()
+    _write_codex_config(
+        private_home,
+        'model_provider = "relay"\n'
+        '[model_providers.relay]\nbase_url = "https://private.example.test/v1"\n',
+    )
+    expected = endpoint_id("https://private.example.test/v1")
+    assert codex_native_app_server.native_codex_launched_endpoint(launch, private_home) == expected
+    inherited = NativeCodexLaunch(config_overrides=[], model=None, profile=None)
+    assert (
+        codex_native_app_server.native_codex_launched_endpoint(inherited, private_home) == expected
+    )
 
 
 def test_codex_not_gateway_backed_for_non_codex_gateway_path(

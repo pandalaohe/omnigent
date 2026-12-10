@@ -227,11 +227,13 @@ def _session_provider_route(
 ) -> str:
     from omnigent.server.routes._sessions.helpers import _resolve_harness_impl
 
-    endpoint = _launched_endpoint(session) if use_launched else None
-    if endpoint:
-        return json.dumps([identity.host, identity.agent, endpoint])
     registry = getattr(app.state, "host_registry", None)
     connection = registry.get(identity.host) if registry is not None and identity.host else None
+    reports = getattr(connection.hello, "routes", {}) if connection is not None else None
+    endpoint = _launched_endpoint(session) if use_launched else None
+    # A connected older host can only match the legacy key before admission.
+    if endpoint and (connection is None or reports):
+        return json.dumps([identity.host, identity.agent, endpoint])
     return provider_route(
         identity.host,
         identity.agent,
@@ -239,7 +241,7 @@ def _session_provider_route(
         route_pools=route_pools,
         product=identity.product,
         groups=groups,
-        host_routes=getattr(connection.hello, "routes", {}) if connection is not None else None,
+        host_routes=reports,
         harness=_resolve_harness_impl(
             session,
             agent_store=getattr(app.state, "agent_store", None),
@@ -724,7 +726,7 @@ async def admit_ordinary_route(app: Any, session: Conversation, host: str) -> No
         store = _route_snapshot_store(app)
         state = state_for(app)
         await asyncio.to_thread(_hydrate_route_holds, app, state, owner, now)
-        if not state.route_holds.has_routes(owner):
+        if store is None and not state.route_holds.has_routes(owner):
             return
         identity = await asyncio.to_thread(session_identity, app, session)
         identity = replace(identity, host=host)
