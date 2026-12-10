@@ -11,7 +11,7 @@ from fastapi import FastAPI
 from omnigent.server.auth import RESERVED_USER_LOCAL, UnifiedAuthProvider
 from omnigent.server.routes.agent_quota import create_agent_quota_router
 from omnigent.stores.host_store import HostStore
-from omnigent.usage.contract import UsageReportV2
+from omnigent.usage.contract import UsageReport, UsageReportV2
 from tests.server.test_agent_quota import HOST, OWNER, _headers, _make_user, service_with_store
 
 
@@ -63,6 +63,16 @@ async def test_s3_validation_errors_and_host_ownership(db_uri):
                 "schema_version": 2,
                 "observed_at": now,
                 "route": {"product": "codex", "endpoint": "http://127.0.0.1:8080"},
+            },
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "route": {"product": "unknown-tool"},
+            },
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "account_group": {"members": [{"inline_id": "g1", "label": "self"}]},
             },
         ):
             resp = await client.put(
@@ -146,12 +156,18 @@ async def test_s3_validation_errors_and_host_ownership(db_uri):
             )
         ).status_code == 422
 
-        # Second catch-all bucket for same route from one publisher -> 422.
+        # Second catch-all bucket from one publisher -> 422 (incl. repeated prefixes).
         claim_body = {
             "schema_version": 2,
             "observed_at": now,
             "source": "ag-router",
-            "route": {"product": "antigravity", "launcher": True, "host_id": HOST, "models": []},
+            "route": {
+                "product": "antigravity",
+                "launcher": True,
+                "host_id": HOST,
+                "model_prefixes": ["gemini"],
+                "models": [],
+            },
         }
         assert (
             await client.put(
@@ -160,7 +176,12 @@ async def test_s3_validation_errors_and_host_ownership(db_uri):
         ).status_code == 200
         assert (
             await client.put(
-                "/v1/me/usage/accounts/ag-2", json=claim_body, headers=_headers(OWNER)
+                "/v1/me/usage/accounts/ag-2",
+                json={
+                    **claim_body,
+                    "route": {**claim_body["route"], "model_prefixes": ["gemini", "gemini"]},
+                },
+                headers=_headers(OWNER),
             )
         ).status_code == 422
         # Distinct publisher or non-empty model bucket succeeds.
@@ -168,6 +189,41 @@ async def test_s3_validation_errors_and_host_ownership(db_uri):
             await client.put(
                 "/v1/me/usage/accounts/ag-2",
                 json=claim_body | {"source": "other-router"},
+                headers=_headers(OWNER),
+            )
+        ).status_code == 200
+        # Two catch-all buckets on same route with omitted source also collide (422).
+        unlabelled = {
+            "schema_version": 2,
+            "observed_at": now,
+            "route": {"product": "codex", "host_id": HOST, "models": []},
+        }
+        assert (
+            await client.put(
+                "/v1/me/usage/accounts/unlabelled-1", json=unlabelled, headers=_headers(OWNER)
+            )
+        ).status_code == 200
+        assert (
+            await client.put(
+                "/v1/me/usage/accounts/unlabelled-2", json=unlabelled, headers=_headers(OWNER)
+            )
+        ).status_code == 422
+        # Expired catch-all claim (observed + 600 < now) does not block reassignment.
+        stale_claim = {
+            "schema_version": 2,
+            "observed_at": now - 601,
+            "source": "exp-router",
+            "route": {"product": "claude", "launcher": True, "host_id": HOST, "models": []},
+        }
+        assert (
+            await client.put(
+                "/v1/me/usage/accounts/exp-1", json=stale_claim, headers=_headers(OWNER)
+            )
+        ).status_code == 200
+        assert (
+            await client.put(
+                "/v1/me/usage/accounts/exp-2",
+                json=stale_claim | {"observed_at": now},
                 headers=_headers(OWNER),
             )
         ).status_code == 200
@@ -232,8 +288,25 @@ async def test_s3_per_section_ordering_null_clear_and_multi_host(db_uri):
         stored = service.snapshot_store.read(RESERVED_USER_LOCAL)["usage.account.pool-1"]
         assert stored["report"]["account_group"]["pick"] == "stable-id-b"
         assert stored["report"]["route"]["host_id"] == HOST
+        assert stored["host_id"] == HOST
 
-        # Null dissolves both sections, and older report cannot resurrect them.
+        # Delayed windows from host-b updates sections["windows"]["host_id"] without re-homing.
+        resp_old_win = await client.put(
+            "/v1/me/usage/accounts/pool-1",
+            json={
+                "schema_version": 2,
+                "observed_at": now + 150,
+                "host_id": "b" * 32,
+                "windows": [{"id": "weekly", "kind": "weekly", "percent_used": 50.0}],
+            },
+        )
+        assert resp_old_win.status_code == 200
+        service.flush(force=True)
+        stored = service.snapshot_store.read(RESERVED_USER_LOCAL)["usage.account.pool-1"]
+        assert stored["host_id"] == HOST
+        assert stored["sections"]["windows"]["host_id"] == "b" * 32
+
+        # Null dissolves both sections, and older or equal-timestamp report cannot resurrect them.
         resp_clear = await client.put(
             "/v1/me/usage/accounts/pool-1",
             json={
@@ -244,16 +317,17 @@ async def test_s3_per_section_ordering_null_clear_and_multi_host(db_uri):
             },
         )
         assert resp_clear.status_code == 200
-        resp_resurrect = await client.put(
-            "/v1/me/usage/accounts/pool-1",
-            json={
-                "schema_version": 2,
-                "observed_at": now + 220,
-                "account_group": {"members": [{"account_id": "stable-id-a"}]},
-            },
-        )
-        assert resp_resurrect.status_code == 200
-        assert resp_resurrect.json()["older_sections"] == ["account_group"]
+        for replay_ts in (now + 220, now + 250):
+            resp_resurrect = await client.put(
+                "/v1/me/usage/accounts/pool-1",
+                json={
+                    "schema_version": 2,
+                    "observed_at": replay_ts,
+                    "account_group": {"members": [{"account_id": "stable-id-a"}]},
+                },
+            )
+            assert resp_resurrect.status_code == 200
+            assert resp_resurrect.json()["older_sections"] == ["account_group"]
         service.flush(force=True)
         stored = service.snapshot_store.read(RESERVED_USER_LOCAL)["usage.account.pool-1"]
         assert "account_group" not in stored["report"]
@@ -340,3 +414,85 @@ async def test_s3_cap_refusal_keeps_member_absent_and_group_counts(db_uri):
         }
         assert "grp-32" in accounts
         assert "over-cap" not in accounts
+        # A 33rd push that is itself a new group id is also refused at the cap.
+        grp_over = await client.put(
+            "/v1/me/usage/accounts/grp-33",
+            json={
+                "schema_version": 2,
+                "observed_at": now,
+                "account_group": {"members": [{"account_id": "acct-0"}]},
+            },
+            headers=_headers(OWNER),
+        )
+        assert grp_over.status_code == 409
+
+
+def test_s3_v1_write_preserves_v2_sections_and_clear_fences(db_uri):
+    now = 2_000_000.0
+    service = service_with_store(db_uri)
+    service.report_account(
+        OWNER,
+        "mixed-1",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now,
+                "source": "ag-router",
+                "account_group": {"members": [{"account_id": "m-1"}]},
+                "route": {"product": "antigravity", "models": ["gemini-"]},
+            }
+        ),
+        now=now,
+    )
+    # A newer schema-v1 report keeps both stored v2 sections intact.
+    service.report_account(
+        OWNER,
+        "mixed-1",
+        UsageReport.model_validate(
+            {
+                "schema_version": 1,
+                "observed_at": now + 10,
+                "windows": [{"id": "weekly", "kind": "weekly", "percent_used": 20.0}],
+            }
+        ),
+        now=now + 10,
+    )
+    service.flush(force=True)
+    stored = service.snapshot_store.read(OWNER)["usage.account.mixed-1"]
+    assert "account_group" in stored["report"]
+    assert "route" in stored["report"]
+
+    # Clearing with v2, followed by v1 windows refreshes, must still block stale v2 resurrection.
+    service.report_account(
+        OWNER,
+        "mixed-1",
+        UsageReportV2.model_validate(
+            {"schema_version": 2, "observed_at": now + 20, "account_group": None, "route": None}
+        ),
+        now=now + 20,
+    )
+    service.report_account(
+        OWNER,
+        "mixed-1",
+        UsageReport.model_validate({"schema_version": 1, "observed_at": now + 30, "windows": []}),
+        now=now + 30,
+    )
+    outcome = service.report_account(
+        OWNER,
+        "mixed-1",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": now + 15,
+                "source": "ag-router",
+                "account_group": {"members": [{"account_id": "m-1"}]},
+                "route": {"product": "antigravity", "models": ["gemini-"]},
+            }
+        ),
+        now=now + 35,
+    )
+    assert set(outcome.older_sections) == {"account_group", "route"}
+    service.flush(force=True)
+    after = service.snapshot_store.read(OWNER)["usage.account.mixed-1"]
+    assert "account_group" not in after["report"]
+    assert "route" not in after["report"]

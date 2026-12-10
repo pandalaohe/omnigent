@@ -397,6 +397,8 @@ class RouteClaim(BaseModel):
     def validate_claim(self) -> RouteClaim:
         if self.launcher and self.host_id is None:
             raise ValueError("launcher route claim requires host_id")
+        if len(set(self.model_prefixes)) != len(self.model_prefixes):
+            self.model_prefixes = list(dict.fromkeys(self.model_prefixes))
         return self
 
 

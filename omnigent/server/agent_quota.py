@@ -1185,7 +1185,10 @@ class AgentQuotaService:
     def _check_account_group_hierarchy(
         self, scope: tuple[int, str], group_id: str, group: AccountGroupSection
     ) -> None:
-        if any(member.account_id == group_id for member in group.members):
+        if any(
+            member.account_id == group_id or member.inline_id == group_id
+            for member in group.members
+        ):
             raise UsageAccountGroupError("account_group cannot include itself")
         with self._lock:
             children_of: dict[str, list[str]] = {}
@@ -1232,13 +1235,13 @@ class AgentQuotaService:
         publisher: str | None,
         now: float,
     ) -> None:
-        if claim.models or publisher is None:
+        if claim.models:
             return
         target_sig = (
             claim.product,
             claim.host_id,
             claim.endpoint,
-            tuple(sorted(claim.model_prefixes)),
+            tuple(sorted(set(claim.model_prefixes))),
             bool(claim.launcher),
         )
         with self._lock:
@@ -1249,7 +1252,13 @@ class AgentQuotaService:
                 if not isinstance(other_route, dict):
                     continue
                 other_section = (rec.get("sections") or {}).get("route") or {}
-                if other_section.get("cleared"):
+                other_fresh_until = other_section.get("fresh_until")
+                if (
+                    other_section.get("cleared")
+                    or not isinstance(other_fresh_until, (int, float))
+                    or isinstance(other_fresh_until, bool)
+                    or now > float(other_fresh_until)
+                ):
                     continue
                 other_source = other_section.get("source") or rec.get("source")
                 if other_source != publisher or other_route.get("models"):
@@ -1258,7 +1267,7 @@ class AgentQuotaService:
                     other_route.get("product"),
                     other_route.get("host_id"),
                     other_route.get("endpoint"),
-                    tuple(sorted(other_route.get("model_prefixes") or ())),
+                    tuple(sorted(set(other_route.get("model_prefixes") or ()))),
                     bool(other_route.get("launcher")),
                 )
                 if other_sig == target_sig:
@@ -1552,13 +1561,24 @@ class AgentQuotaService:
             sections[name] = section
             if name == "windows":
                 windows_changed = True
-                record.update(section)
+                for field_name in (
+                    "read_at",
+                    "fresh_until",
+                    "last_attempt_at",
+                    "last_attempt_status",
+                    "reserve_read_at",
+                ):
+                    if field_name in section:
+                        record[field_name] = section[field_name]
         for name in ("account_group", "route"):
             if name not in fields:
                 continue
             section = dict(sections.get(name) or {})
             last_attempt = float(section.get("last_attempt_at") or section.get("observed_at") or 0)
-            if observed < last_attempt:
+            is_older = (
+                observed <= last_attempt if section.get("cleared") else observed < last_attempt
+            )
+            if is_older:
                 outcome.older_sections.append(name)
                 continue
             value = getattr(report, name)
@@ -1817,10 +1837,18 @@ class AgentQuotaService:
                     # still applying incoming report metadata (e.g. display_name).
                     updated_report = report.stored()
                     updated_report["windows"] = deepcopy(previous_windows)
+                    for section_name in ("account_group", "route"):
+                        if section_name in previous_report:
+                            updated_report[section_name] = deepcopy(previous_report[section_name])
                     record["report"] = updated_report
                     windows_retracted = True
                 elif not windows_held:
                     updated_report = dict(previous_report) if older else report.stored()
+                    for section_name in ("account_group", "route"):
+                        if section_name in previous_report:
+                            updated_report.setdefault(
+                                section_name, deepcopy(previous_report[section_name])
+                            )
                     if older or held:
                         effective_windows = _merge_window_readings(
                             record,
@@ -1872,8 +1900,13 @@ class AgentQuotaService:
                 record["last_attempt_status"] = (
                     "unavailable" if windows_retracted else report.status
                 )
+                preserved_sections = {
+                    section_name: deepcopy(section_meta)
+                    for section_name, section_meta in (previous.get("sections") or {}).items()
+                    if older or section_name in ("account_group", "route")
+                }
                 record["sections"] = {
-                    **(previous.get("sections") or {} if older else {}),
+                    **preserved_sections,
                     "windows": {
                         name: record.get(name)
                         for name in (
