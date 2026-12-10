@@ -1693,6 +1693,8 @@ async def test_r1_f7_open_choice_source_reflects_effective_admission_not_ignored
     env["app"].state.child_cap_locks = ChildCapLocks()
     host_row = env["host_store"].get_host(HOST_ID)
     assert host_row is not None
+    monkeypatch.setattr(host_row, "status", "online", raising=False)
+    monkeypatch.setattr(host_row, "updated_at", int(time.time()), raising=False)
     monkeypatch.setattr(host_row, "configured_harnesses", None, raising=False)
     monkeypatch.setattr(
         env["host_registry"],
