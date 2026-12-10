@@ -1412,9 +1412,15 @@ class SystemStatusHub:
             and 0 <= now - entry.last_sampled_at <= MAX_READING_AGE_S
         )
 
-    def hosts_with_status(self) -> set[tuple[int, str]]:
-        """Hosts whose last fresh snapshot carried at least one status entry."""
-        return {key for key, values in self._status_values.items() if values}
+    def hosts_with_status(self, *, now: float) -> set[tuple[int, str]]:
+        """Fresh hosts whose last snapshot carried at least one status entry."""
+        return {
+            key
+            for key, values in self._status_values.items()
+            if values
+            and (entry := self._entries.get(key)) is not None
+            and self._snapshot_fresh(entry, now)
+        }
 
     def drain_level_changes(self) -> list[LevelChange]:
         """Transfer pending transitions to the notifier once per tick."""

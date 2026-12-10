@@ -63,6 +63,17 @@ def test_swap_used_alone_never_grades_pressure(monkeypatch: pytest.MonkeyPatch) 
     assert valid_memory_pressure_dict(payload)
 
 
+def test_windows_grades_the_unrounded_commit_ratio(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pressure_mod.sys, "platform", "win32")
+    monkeypatch.setattr(pressure_mod, "_read_windows_commit_pct", lambda: 96.9991)
+    reading = read_memory_pressure("warn")
+    assert (reading.grade, reading.commit_pct) == ("warn", 97.0)
+    monkeypatch.setattr(pressure_mod, "_read_windows_commit_pct", lambda: 87.9991)
+    assert read_memory_pressure("warn").grade == "none"
+    monkeypatch.setattr(pressure_mod, "_read_windows_commit_pct", lambda: None)
+    assert read_memory_pressure("warn").grade == "unknown"
+
+
 def test_linux_without_psi_is_unknown(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
     monkeypatch.setattr(pressure_mod.sys, "platform", "linux")
     monkeypatch.setattr(pressure_mod, "PSI_MEMORY_PATH", tmp_path / "absent")

@@ -717,11 +717,12 @@ def test_tick_records_live_pressure_and_snapshot_drops_it_when_stale(
         lambda: SimpleNamespace(sout=4096, percent=83.0),
     )
     previous: list[str | None] = []
+    grades = iter(["warn", "warn", "unknown", "none"])
 
     def fake_read(previous_grade: str | None = None) -> MemoryPressureReading:
         previous.append(previous_grade)
         return MemoryPressureReading(
-            grade="warn", source="linux_psi", psi_some_avg60=12.0, psi_full_avg60=1.0
+            grade=next(grades), source="linux_psi", psi_some_avg60=12.0, psi_full_avg60=1.0
         )
 
     monkeypatch.setattr(telemetry_mod, "read_memory_pressure", fake_read)
@@ -735,6 +736,12 @@ def test_tick_records_live_pressure_and_snapshot_drops_it_when_stale(
     assert snap.swap_used_pct == 83.0
     assert fresh_memory_pressure(snap, 1_800_000_002.0) == snap.memory_pressure
     assert fresh_memory_pressure(snap, 1_800_000_001.0 + 181.0) is None
+
+    # A failed probe reads unknown but keeps the last known grade for hysteresis.
+    sampler.tick_1hz(now_mono=12.0, now_wall=1_800_000_002.0)
+    assert sampler.snapshot(12.0).memory_pressure.grade == "unknown"
+    sampler.tick_1hz(now_mono=13.0, now_wall=1_800_000_003.0)
+    assert previous == [None, "warn", "warn", "warn"]
 
 
 def test_status_hook_set_cache_reports_value_changes_not_refreshes(tmp_path: Path) -> None:

@@ -15800,7 +15800,9 @@ async def test_memory_pressure_raises_published_level_and_status_change_is_detec
         expires = datetime.fromtimestamp(now_wall + 90, UTC).isoformat()
         hook.write_text(json.dumps({"label": "slots", "value": "2", "expires_at": expires}))
         assert host._status_hooks_changed() is False
-        hook.write_text(json.dumps({"label": "slots", "value": "1", "expires_at": expires}))
+        replacement = hook_dir / "slots-writer.tmp"
+        replacement.write_text(json.dumps({"label": "slots", "value": "1", "expires_at": expires}))
+        os.replace(replacement, hook)  # writers replace their file atomically
         assert host._status_hooks_changed() is True
     finally:
         _cleanup_host(host)

@@ -176,11 +176,14 @@ def _read_windows_commit_pct() -> float | None:
         return None
     if info.CommitLimit <= 0:
         return None
-    return round(info.CommitTotal / info.CommitLimit * 100.0, 2)
+    return info.CommitTotal / info.CommitLimit * 100.0
 
 
 def read_memory_pressure(previous_grade: str | None = None) -> MemoryPressureReading:
-    """Read this machine's live pressure signal; failures and other OSes are ``unknown``."""
+    """Read this machine's live pressure signal; failures and other OSes are ``unknown``.
+
+    :param previous_grade: Last known (not ``unknown``) grade, for Windows hysteresis.
+    """
     if sys.platform == "darwin":
         level = _read_macos_pressure_level()
         return MemoryPressureReading(
@@ -202,7 +205,7 @@ def read_memory_pressure(previous_grade: str | None = None) -> MemoryPressureRea
         return MemoryPressureReading(
             grade=grade_commit(commit, previous_grade),
             source="windows_commit",
-            commit_pct=commit,
+            commit_pct=round(commit, 2) if commit is not None else None,
         )
     return UNKNOWN_READING
 

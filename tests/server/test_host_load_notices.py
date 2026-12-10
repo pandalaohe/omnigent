@@ -587,6 +587,49 @@ async def test_status_notice_reaches_a_new_parent_and_reports_removed_entries(en
     assert "No longer reported: door." in h.posts[1][1]
 
 
+async def test_first_entry_after_an_empty_start_reaches_existing_parents(enabled_notices):
+    h = enabled_notices
+    parent = _parent(h)
+    _status(h, {})
+    await _status_tick(h)
+    h.clock.now += 60
+    _status(h, {"slots": "2"})
+    await _status_tick(h)
+    assert [post[0] for post in h.posts] == [parent.id]
+    assert "slots=2 (slots-writer; from the writer)" in h.posts[0][1]
+
+
+async def test_failed_scan_keeps_the_change_and_a_parent_without_children_gets_none(
+    enabled_notices,
+):
+    h = enabled_notices
+    parent = _parent(h)
+    leaving = _parent(h)
+    _status(h, {"slots": "2"})
+    await _status_tick(h)
+
+    real_map = h.notifier._recipient_map
+
+    def broken(hosts):
+        raise RuntimeError("store unavailable")
+
+    h.notifier._recipient_map = broken
+    h.clock.now += 60
+    _status(h, {"slots": "1"})
+    await _status_tick(h)
+    assert h.posts == []
+
+    h.notifier._recipient_map = real_map
+    for child in h.store.list_conversations(kind="sub_agent", include_archived=False).data:
+        if child.parent_conversation_id == leaving.id:
+            h.store.update_conversation(child.id, archived=True)
+    h.clock.now += 60
+    _status(h, {"slots": "1"})
+    await _status_tick(h)
+    assert [post[0] for post in h.posts] == [parent.id]
+    assert not any(key[1] == leaving.id for key in h.notifier._status_deliveries)
+
+
 async def test_status_notice_respects_the_notices_setting(notices):
     h = notices
     _parent(h)

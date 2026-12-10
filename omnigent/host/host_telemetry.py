@@ -158,6 +158,7 @@ class HostTelemetrySampler:
         self._gpu_samples: deque[tuple[float, GpuSnapshot]] = deque(maxlen=4)
         self._user_idle_s: float | None = None
         self._pressure: MemoryPressureReading | None = None
+        self._known_grade: str | None = None
         self._pressure_at: float | None = None
         self._swap_rate = SwapRate()
 
@@ -196,7 +197,7 @@ class HostTelemetrySampler:
             mem_used = 0
             mem_total = 0
             mem_pct = None
-        previous_grade = self._pressure.grade if self._pressure is not None else None
+        previous_grade = self._known_grade
         pressure = read_memory_pressure(previous_grade)
         swap_due = sys.platform != "win32" and self._swap_rate.due(now_mono)
         swapped_out: int | None = None
@@ -214,6 +215,9 @@ class HostTelemetrySampler:
                 return
             self._pressure = pressure
             self._pressure_at = now_wall
+            if pressure.grade != "unknown":
+                # A failed probe must not reset hysteresis to a clear grade.
+                self._known_grade = pressure.grade
             if swap_due:
                 self._swap_rate.record(now_mono, swapped_out, swap_pct)
             if cpu_reading is not None:
@@ -867,18 +871,45 @@ class StatusHookSetCache:
     Only the ``(writer, label, value)`` set counts: a refresh that moves
     ``expires_at``, ``since`` or ``reason`` is not a change; a new, removed or
     expired entry is. The first check records a baseline and reports no change.
+    Files are parsed again only when their stat key changes or an entry expires.
     """
 
     def __init__(self) -> None:
         self._values: frozenset[tuple[str, str, str]] | None = None
+        self._stat_key: frozenset[tuple[str, int, int, int]] | None = None
+        self._next_expiry: float | None = None
 
     def changed(self, data_dir: Path, *, now: float) -> bool:
-        values = frozenset(
-            (entry.writer, entry.label, entry.value)
-            for entry in read_status_hooks(data_dir, now=now)
-        )
+        key = _status_hook_stat_key(data_dir)
+        if (
+            key is not None
+            and key == self._stat_key
+            and (self._next_expiry is None or now < self._next_expiry)
+        ):
+            return False
+        entries = read_status_hooks(data_dir, now=now)
+        values = frozenset((entry.writer, entry.label, entry.value) for entry in entries)
+        expiries = [_parse_aware_iso(entry.expires_at)[1] for entry in entries]
+        self._next_expiry = min((at for at in expiries if at is not None), default=None)
+        self._stat_key = key
         previous, self._values = self._values, values
         return previous is not None and previous != values
+
+
+def _status_hook_stat_key(data_dir: Path) -> frozenset[tuple[str, int, int, int]] | None:
+    """``(name, mtime_ns, size, inode)`` per candidate hook file; ``None`` when unreadable."""
+    hook_dir = data_dir / "run" / STATUS_HOOK_DIR_NAME
+    try:
+        if not hook_dir.is_dir():
+            return frozenset()
+        stats = []
+        for entry in os.scandir(hook_dir):
+            if entry.name.endswith(".json") and _WRITER_RE.fullmatch(entry.name[:-5]):
+                st = entry.stat(follow_symlinks=False)
+                stats.append((entry.name, st.st_mtime_ns, st.st_size, st.st_ino))
+    except OSError:
+        return None
+    return frozenset(stats)
 
 
 _LIVE_PLAY_HOOK_FILE = "live-play.json"
