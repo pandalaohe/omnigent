@@ -1,7 +1,7 @@
 """Provider-neutral usage limits read by asking each CLI for its own usage.
 
-Claude answers the ``get_usage`` control request and Codex answers
-``account/rateLimits/read``. Each CLI uses its own login, so Omnigent never
+Claude answers ``get_usage``, Codex answers ``account/rateLimits/read``, and
+Antigravity reports ``/usage``. Each CLI uses its own login, so Omnigent never
 reads a token or the Keychain. Readings are reduced to an allowlist of
 windows before they leave this module.
 """
@@ -15,14 +15,20 @@ import math
 import os
 import shutil
 import signal
+import sys
 import tempfile
 import time
+from asyncio import create_subprocess_exec
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from omnigent._platform import IS_WINDOWS
+from omnigent.inner._proc import kill_tree, remember_process_group, spawn_kwargs
 
 CLAUDE_PROBE_SECONDS = 30.0
 CODEX_PROBE_SECONDS = 15.0
@@ -62,6 +68,47 @@ CODEX_PROBE_ARGS = ("-s", "read-only", "-a", "never", "app-server")
 
 Provider = Literal["claude", "codex"]
 WindowKind = Literal["session", "weekly", "weekly_model", "monthly"]
+_AG_BUCKETS = {"gemini": "gemini", "3p": "claude-gpt"}
+_AG_WINDOWS: dict[str, tuple[WindowKind, str, int]] = {
+    "5h": ("session", "5h", _SESSION_MINUTES),
+    "weekly": ("weekly", "7d", _WEEK_MINUTES),
+}
+_AG_COUNTERS = (
+    "input_tokens",
+    "output_tokens",
+    "thinking_tokens",
+    "cache_read_tokens",
+    "total_tokens",
+)
+_AG_SIGN_IN = (
+    b"please sign in",
+    b"authentication required",
+    b"not authenticated",
+    b"sign in to view",
+)
+# The supervisor inherits the captured pipes. Its control pipe keeps the process
+# group rooted while a descendant holds either output pipe open.
+_AG_SUPERVISOR = """
+import os, subprocess, sys
+if sys.stdin.buffer.read(1) != b'1':
+    sys.exit(1)
+try:
+    code = subprocess.call(sys.argv[1:], stdin=subprocess.DEVNULL,
+                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+except OSError:
+    code = 127
+os.close(1)
+os.close(2)
+sys.stdin.buffer.read()
+sys.exit(code)
+"""
+
+
+def _unique_ag_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ProbeError("parse_error")
+    return fields
 
 
 class UsageWindow(BaseModel):
@@ -83,7 +130,7 @@ class AccountUsage(BaseModel):
 
     model_config = ConfigDict(strict=True, extra="forbid")
 
-    provider: Provider
+    provider: Provider | Literal["antigravity"]
     account: str
     status: Literal["available", "stale", "unavailable"] = "unavailable"
     windows: list[UsageWindow] = Field(default_factory=list)
@@ -410,6 +457,250 @@ async def probe_codex(account: str, codex_home: str | None, command: str | None)
         finally:
             await _stop(proc, graceful=answered, deadline=deadline)
     return normalize_codex_rate_limits(account, result, observed_at)
+
+
+def normalize_antigravity_usage(raw: bytes, observed_at: datetime) -> list[AccountUsage]:
+    """Allow only the four official windows from a successful zero-token quota command."""
+    try:
+        response = json.loads(raw, object_pairs_hook=_unique_ag_fields)
+    except (ValueError, RecursionError):
+        raise ProbeError("parse_error") from None
+    if not isinstance(response, dict) or response.get("status") != "SUCCESS":
+        raise ProbeError("parse_error")
+    meter = response.get("usage")
+    turns = response.get("num_turns")
+    if (
+        type(turns) is not int
+        or not isinstance(meter, dict)
+        or not all(k in meter for k in _AG_COUNTERS)
+    ):
+        raise ProbeError("parse_error")
+    if turns != 0 or any(
+        type(value) is not int or value != 0
+        for name, value in meter.items()
+        if name.endswith("_tokens")
+    ):
+        raise ProbeError("nonzero_tokens")
+    command = response.get("command")
+    if (
+        response.get("conversation_id") != ""
+        or not isinstance(command, dict)
+        or command.get("name") != "usage"
+    ):
+        raise ProbeError("parse_error")
+    data = command.get("data")
+    groups = data.get("groups") if isinstance(data, dict) else None
+    if not isinstance(groups, list):
+        raise ProbeError("parse_error")
+    windows: dict[str, list[UsageWindow]] = {account: [] for account in _AG_BUCKETS.values()}
+    seen: set[str] = set()
+    for group in groups:
+        if not isinstance(group, dict) or not isinstance(group.get("buckets"), list):
+            raise ProbeError("parse_error")
+        for bucket in group["buckets"]:
+            window_id = bucket.get("id") if isinstance(bucket, dict) else None
+            if not isinstance(window_id, str):
+                raise ProbeError("parse_error")
+            prefix, _, raw_window = window_id.partition("-")
+            if prefix not in _AG_BUCKETS or raw_window not in _AG_WINDOWS:
+                continue
+            kind, label, minutes = _AG_WINDOWS[raw_window]
+            if window_id in seen or bucket.get("window") != raw_window:
+                raise ProbeError("parse_error")
+            seen.add(window_id)
+            if bucket.get("disabled") is True:
+                continue
+            fraction = bucket.get("remaining_fraction")
+            if type(fraction) not in (int, float) or not 0 <= fraction <= 1:
+                raise ProbeError("parse_error")
+            raw_reset = bucket.get("reset_time")
+            reset = _iso_time(raw_reset)
+            if reset is None and (raw_reset is not None or fraction != 1):
+                raise ProbeError("parse_error")
+            if reset is not None and reset.year < 2000:
+                if fraction != 1:
+                    continue
+                reset = None
+            windows[_AG_BUCKETS[prefix]].append(
+                UsageWindow(
+                    kind=kind,
+                    label=label,
+                    percent_used=round((1.0 - fraction) * 100, 4),
+                    resets_at=reset,
+                    window_minutes=minutes,
+                )
+            )
+    return [
+        AccountUsage(
+            provider="antigravity",
+            account=account,
+            status="available",
+            windows=reading,
+            observed_at=observed_at,
+        )
+        for account, reading in windows.items()
+    ]
+
+
+def antigravity_usage_command() -> str | None:
+    """Use the vendor install location, independent of session routing on PATH."""
+    if IS_WINDOWS:
+        local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+        binary = local / "agy" / "bin" / "agy.exe"
+    else:
+        binary = Path.home() / ".local" / "bin" / "agy"
+    return str(binary) if binary.is_file() else None
+
+
+def _antigravity_usage_environment(scratch: Path) -> dict[str, str]:
+    env = os.environ.copy()
+    for name in (
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "GOOGLE_GEMINI_BASE_URL",
+        "AGY_LLM_GATEWAY_URL",
+    ):
+        env.pop(name, None)
+    if IS_WINDOWS:
+        opener_names = ("rundll32.cmd", "explorer.cmd")
+        script = "@exit /b 1\n"
+    else:
+        opener_names = (
+            "open",
+            "xdg-open",
+            "x-www-browser",
+            "www-browser",
+            "sensible-browser",
+            "gnome-open",
+            "kde-open",
+            "wslview",
+        )
+        script = "#!/bin/sh\nexit 1\n"
+    for name in opener_names:
+        shim = scratch / name
+        shim.write_text(script, encoding="ascii")
+        shim.chmod(0o700)
+    path_key = (
+        next((key for key in env if key.upper() == "PATH"), "PATH") if IS_WINDOWS else "PATH"
+    )
+    env[path_key] = os.pathsep.join((str(scratch), env.get(path_key, os.defpath)))
+    env.update(
+        NO_BROWSER="1", BROWSER=str(scratch / opener_names[0]), AGY_CLI_DISABLE_AUTO_UPDATE="true"
+    )
+    return env
+
+
+async def probe_antigravity(
+    command: str | None, *, timeout_s: float = 20.0, max_output_bytes: int = 262_144
+) -> list[AccountUsage]:
+    """Use the local login and keep the CLI output and private log inside this probe."""
+    if command is None:
+        raise ProbeError("unsupported")
+
+    stdout, stderr = bytearray(), bytearray()
+
+    async def read_capped(stream: asyncio.StreamReader, destination: bytearray) -> None:
+        while chunk := await stream.read(min(max_output_bytes + 1, 65536)):
+            if len(stdout) + len(stderr) + len(chunk) > max_output_bytes:
+                raise ProbeError("parse_error")
+            destination.extend(chunk)
+
+    def signed_out() -> bool:
+        output = (stdout + stderr).lower()
+        return any(marker in output for marker in _AG_SIGN_IN)
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="omnigent-ag-usage-") as cwd:
+            scratch = Path(cwd)
+            async with asyncio.timeout(timeout_s):
+                proc = await create_subprocess_exec(
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    _AG_SUPERVISOR,
+                    command,
+                    "--log-file",
+                    str(scratch / "usage.log"),
+                    "--print",
+                    "/usage",
+                    "--output-format",
+                    "json",
+                    cwd=cwd,
+                    env=_antigravity_usage_environment(scratch),
+                    stdin=asyncio.subprocess.PIPE,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    **spawn_kwargs(),
+                )
+                assert (
+                    proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+                )
+                job = None
+                readers = (
+                    asyncio.create_task(read_capped(proc.stdout, stdout)),
+                    asyncio.create_task(read_capped(proc.stderr, stderr)),
+                )
+                try:
+                    if IS_WINDOWS:
+                        from omnigent.inner.windows_jobobject_sandbox import (
+                            create_kill_on_close_job,
+                        )
+
+                        job = create_kill_on_close_job(proc.pid)
+                        if job is None:
+                            raise ProbeError("unsupported")
+                    else:
+                        remember_process_group(proc)
+                    proc.stdin.write(b"1")
+                    await proc.stdin.drain()
+                    await asyncio.gather(*readers)
+                    proc.stdin.close()
+                    await proc.wait()
+                finally:
+                    for reader in readers:
+                        reader.cancel()
+                    await asyncio.gather(*readers, return_exceptions=True)
+                    if job is not None:
+                        job.close()
+                    elif proc.returncode is None:
+                        if IS_WINDOWS:
+                            # Without a job, the supervisor never received its launch byte.
+                            with contextlib.suppress(ProcessLookupError):
+                                proc.kill()
+                        else:
+                            try:
+                                await asyncio.to_thread(kill_tree, proc)
+                            except PermissionError:
+                                # Sandboxed hosts can still signal the supervisor's own group
+                                # when the system-wide process census is unavailable.
+                                with contextlib.suppress(ProcessLookupError):
+                                    if (
+                                        proc.returncode is None
+                                        and os.getpgid(proc.pid) == proc.pid
+                                    ):
+                                        os.killpg(proc.pid, signal.SIGKILL)
+                    proc.stdin.close()
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(proc.wait(), timeout=_REAP_SECONDS)
+    except TimeoutError:
+        # Some CLI versions print the sign-in prompt and wait despite closed stdin.
+        raise ProbeError("signed_out" if signed_out() else "timeout") from None
+    except (OSError, NotImplementedError):
+        raise ProbeError("unsupported") from None
+    if proc.returncode == 0:
+        try:
+            return normalize_antigravity_usage(bytes(stdout), datetime.now(UTC))
+        except ProbeError as exc:
+            if str(exc) == "nonzero_tokens":
+                raise
+    failure = (stdout + stderr).lower()
+    if signed_out():
+        raise ProbeError("signed_out")
+    if proc.returncode == 127 or any(
+        marker in failure for marker in (b"unknown flag", b"unknown option", b"unknown command")
+    ):
+        raise ProbeError("unsupported")
+    raise ProbeError("parse_error")
 
 
 @dataclass
