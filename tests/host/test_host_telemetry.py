@@ -831,3 +831,43 @@ def test_status_hook_set_cache_reports_value_changes_not_refreshes(
     read_calls = 0
     assert StatusHookSetCache().changed(sym_root, now=now) is False
     assert read_calls == 0
+
+
+def test_server_status_hooks_reject_symlinked_run_dir_and_expire_on_io_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Symlinked run/ dirs are rejected and cached entries expire even during dir I/O errors."""
+    from omnigent.host.host_telemetry import (
+        SERVER_STATUS_HOOK_DIR_NAME,
+        StatusHookSetCache,
+        read_status_hooks,
+    )
+
+    now = 1_800_000_000.0
+    real_run = tmp_path / "real_run"
+    (real_run / SERVER_STATUS_HOOK_DIR_NAME).mkdir(parents=True)
+    (real_run / SERVER_STATUS_HOOK_DIR_NAME / "door.json").write_text(
+        json.dumps({"label": "queue", "value": "1", "expires_at": _utc_iso(now + 60)}),
+        encoding="utf-8",
+    )
+    sym_root = tmp_path / "sym_run"
+    sym_root.mkdir()
+    (sym_root / "run").symlink_to(real_run)
+    assert read_status_hooks(sym_root, now=now, dir_name=SERVER_STATUS_HOOK_DIR_NAME) == []
+
+    # Cached server-status.d entry must drop once expired even if directory read fails.
+    cache_root = tmp_path / "cache_root"
+    hook_dir = cache_root / "run" / SERVER_STATUS_HOOK_DIR_NAME
+    hook_dir.mkdir(parents=True)
+    (hook_dir / "door.json").write_text(
+        json.dumps({"label": "queue", "value": "2", "expires_at": _utc_iso(now + 30)}),
+        encoding="utf-8",
+    )
+    cache = StatusHookSetCache(dir_name=SERVER_STATUS_HOOK_DIR_NAME)
+    assert len(cache.entries(cache_root, now=now)) == 1
+
+    monkeypatch.setattr(
+        telemetry_mod, "_list_status_hook_candidates_fd", lambda *_a, **_kw: (None, None)
+    )
+    assert len(cache.entries(cache_root, now=now + 10)) == 1
+    assert cache.entries(cache_root, now=now + 31) == []

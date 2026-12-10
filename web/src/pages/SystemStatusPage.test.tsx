@@ -1714,15 +1714,16 @@ describe("SystemStatusPage server machine view and status entries", () => {
     expect(chart.querySelector("polyline")).toHaveAttribute("points", "50.00,50.00");
   });
 
-  it("renders server-status.d entries literally and expires them on the 1 s clock", () => {
+  it("renders server-status.d entries literally, shows them before first metrics tick, and expires them on the 1 s clock", () => {
     vi.useFakeTimers({ now: new Date("2026-12-11T00:05:00Z") });
     const view = makeView({ server: true, cpuCount: 32 });
     if (view.server === null) throw new Error("the server card is expected");
+    view.server.last_point = null as unknown as NonNullable<typeof view.server.last_point>;
     Object.assign(view.server, {
       status_entries: [
         {
           writer: "door",
-          label: "fn_slots",
+          label: "queue",
           value: "3/4 run",
           reason: "<b>headroom</b>",
           since: "2026-12-11T00:02:00+00:00",
@@ -1733,11 +1734,11 @@ describe("SystemStatusPage server machine view and status entries", () => {
     mocks.status.current = { data: view, isLoading: false, isError: false, error: null };
     renderPage();
 
-    const section = within(screen.getByTestId("system-status-server-card")).getByTestId(
-      "server-status-entries",
-    );
+    const card = within(screen.getByTestId("system-status-server-card"));
+    expect(card.getByText("Waiting for the first metrics tick.")).toBeInTheDocument();
+    const section = card.getByTestId("server-status-entries");
     const entry = within(section).getByTestId("server-status-entry-door");
-    expect(entry).toHaveTextContent("fn_slots");
+    expect(entry).toHaveTextContent("queue");
     expect(entry).toHaveTextContent("3/4 run");
     expect(entry).toHaveTextContent("<b>headroom</b>");
     expect(entry).toHaveTextContent("for 3 min");

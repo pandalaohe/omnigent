@@ -732,13 +732,6 @@ function ServerCard({
             )}
             {point !== null && <Metric label="Open connections" value={String(point.websockets)} />}
           </dl>
-          {activeStatusEntries.length > 0 && (
-            <HostStatusEntries
-              entries={activeStatusEntries}
-              nowMs={nowMs}
-              testIdPrefix="server-status"
-            />
-          )}
           {points.length > 0 && firstEntry !== undefined && (
             <>
               <Sparkline
@@ -755,6 +748,13 @@ function ServerCard({
             </>
           )}
         </>
+      )}
+      {activeStatusEntries.length > 0 && (
+        <HostStatusEntries
+          entries={activeStatusEntries}
+          nowMs={nowMs}
+          testIdPrefix="server-status"
+        />
       )}
     </section>
   );

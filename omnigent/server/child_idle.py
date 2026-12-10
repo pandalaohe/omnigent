@@ -948,15 +948,36 @@ class ChildIdleSweeper:
             return
         try:
             from omnigent.db.db_models import current_workspace_id
+            from omnigent.server.auth import effective_admin
             from omnigent.server.host_load_notices import child_host_ids, hosts_line
 
             host_summary: list[str] = []
             hub = getattr(self._app.state, "system_status", None)
             if hub is not None:
                 try:
+
+                    def _server_entries_for_parent() -> list[Any]:
+                        if self._permissions is not None:
+                            owner = collab_owner_for(parent, self._store, self._permissions)
+                            if owner is None or not effective_admin(
+                                self._permissions.is_admin(owner)
+                            ):
+                                return []
+                        return hub.server_status_entries(now=now)
+
                     hosts = await asyncio.to_thread(child_host_ids, self._store, children)
-                    if hosts or hub.server_status_entries(now=now):
-                        host_summary.append(hosts_line(hub, current_workspace_id(), hosts, now))
+                    server_entries = await asyncio.to_thread(_server_entries_for_parent)
+                    if hosts or server_entries:
+                        host_summary.append(
+                            hosts_line(
+                                hub,
+                                current_workspace_id(),
+                                hosts,
+                                now,
+                                include_server=bool(server_entries),
+                                server_entries=server_entries,
+                            )
+                        )
                 except Exception:
                     _logger.warning("Child check-in host summary unavailable", exc_info=True)
             delivered_ids = {sid for sid, _, _ in previous}

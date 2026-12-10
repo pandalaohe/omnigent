@@ -2615,6 +2615,7 @@ def register_peer_routes(
         resume_child=_resume_frozen_child,
     )
     if app_state is not None:
+        from omnigent.server.auth import effective_admin
         from omnigent.server.auto_rotation_notices import AutoRotationNotices
         from omnigent.server.host_load_notices import HostLoadNotices
 
@@ -2634,6 +2635,13 @@ def register_peer_routes(
             owns_parent=_owns_idle_parent,
             true_state=_true_state,
             post_event=post_event_impl,
+            is_admin_owner=(
+                None
+                if permission_store is None
+                else lambda owner: (
+                    owner is not None and effective_admin(permission_store.is_admin(owner))
+                )
+            ),
         )
         app_state.peer_sweeper = sweeper
         app_state.child_keep_warm = child_keep_warm

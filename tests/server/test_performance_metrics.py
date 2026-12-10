@@ -1056,9 +1056,9 @@ async def test_create_app_websocket_metrics_count_accepted_connections(
 def test_parse_proc_stat_cpu_subtracts_guest_and_counts_iowait_as_idle() -> None:
     """Linux /proc/stat parser yields (busy, total) excluding guest double-counting."""
     # user=100, nice=20, sys=30, idle=800, iowait=50, irq=5, softirq=5, steal=10, guest=10, gnice=5
-    # total = 1020 - 15 = 1005 (guest/guest_nice inside user/nice); busy = 1005 - 850 = 155
+    # total = 1035 - 15 = 1020 (guest/guest_nice inside user/nice); busy = 1020 - 850 = 170
     text = "cpu  100 20 30 800 50 5 5 10 10 5\ncpu0 50 10 15 400 25 2 2 5 5 2\n"
-    assert parse_proc_stat_cpu(text) == (155.0, 1005.0)
+    assert parse_proc_stat_cpu(text) == (170.0, 1020.0)
     assert parse_proc_stat_cpu("intr 1 2 3\n") is None
     assert parse_proc_stat_cpu("cpu  10 20\n") is None
 
@@ -1188,3 +1188,33 @@ def test_server_performance_metrics_attaches_machine_snapshot() -> None:
     )
     snap = metrics.snapshot()
     assert snap.machine == fake_machine
+
+
+def test_server_machine_sampler_keeps_ram_when_psutil_swap_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A swap read failure on the psutil path still preserves RAM metrics."""
+    from types import SimpleNamespace
+
+    import psutil
+
+    monkeypatch.setattr(
+        psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=32 * 1024**3, available=10 * 1024**3),
+    )
+
+    def fail_swap():
+        raise OSError("swap unavailable")
+
+    monkeypatch.setattr(psutil, "swap_memory", fail_swap)
+    sampler = ServerMachineSampler(
+        platform_name="darwin",
+        wall_clock=lambda: 1_700_000_000.0,
+    )
+    snap = sampler.sample(10.0)
+    assert snap.mem_total == 32 * 1024**3
+    assert snap.mem_available == 10 * 1024**3
+    assert snap.swap_total is None
+    assert snap.swap_used is None
+    assert snap.swapout_per_s is None

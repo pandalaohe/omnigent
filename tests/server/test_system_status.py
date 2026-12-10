@@ -2110,7 +2110,7 @@ def test_server_view_reports_loop_delay_and_one_core_cpu(tmp_path: Path) -> None
 
 
 def test_server_view_points_and_brief_carry_machine_metrics_and_server_status_entries(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Server row and minute points carry machine metrics and valid run/server-status.d entries."""
     from omnigent.server.performance_metrics import (
@@ -2120,6 +2120,7 @@ def test_server_view_points_and_brief_carry_machine_metrics_and_server_status_en
     )
 
     now = 1_796_210_000.0
+    monkeypatch.setattr(system_status.time, "time", lambda: now)
     machine = ServerMachineSnapshot(
         cpu_pct=62.5,
         mem_available=10 * _GIB,

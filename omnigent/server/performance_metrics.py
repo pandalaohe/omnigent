@@ -625,21 +625,26 @@ class ServerMachineSampler:
                     page_size=self._page_size,
                 )
             return mem_total, mem_avail, swap_total, swap_used, swapped_out
+        mem_total = mem_avail = swap_total = swap_used = swapped_out = None
         try:
             import psutil
 
             vm = psutil.virtual_memory()
             mem_total = int(vm.total) if vm.total > 0 else None
             mem_avail = int(vm.available) if mem_total is not None else None
-            swap_total = swap_used = swapped_out = None
-            if self._platform != "win32":
+        except (OSError, RuntimeError, AttributeError, ImportError):
+            pass
+        if self._platform != "win32":
+            try:
+                import psutil
+
                 swap = psutil.swap_memory()
                 swap_total = int(swap.total)
                 swap_used = int(swap.used)
                 swapped_out = int(swap.sout)
-            return mem_total, mem_avail, swap_total, swap_used, swapped_out
-        except (OSError, RuntimeError, AttributeError, ImportError):
-            return None, None, None, None, None
+            except (OSError, RuntimeError, AttributeError, ImportError):
+                pass
+        return mem_total, mem_avail, swap_total, swap_used, swapped_out
 
     def _read_pressure(self, previous_grade: str | None) -> MemoryPressureReading:
         if self._platform.startswith("linux") and self._proc_psi_path != PSI_MEMORY_PATH:

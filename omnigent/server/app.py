@@ -3087,8 +3087,12 @@ def create_app(
                 while True:
                     await asyncio.sleep(60.0)
                     try:
+                        tick_now = time.time()
                         server_disk_pct = await asyncio.to_thread(system_status_hub.disk_usage_pct)
-                        system_status_hub.tick(time.time(), server_disk_pct=server_disk_pct)
+                        await asyncio.to_thread(system_status_hub.poll_server_status, now=tick_now)
+                        system_status_hub.tick(
+                            tick_now, server_disk_pct=server_disk_pct, poll_server=False
+                        )
                         await app_inst.state.host_load_queue.tick(system_status_hub, app_inst)
                         host_load_notices = getattr(app_inst.state, "host_load_notices", None)
                         if host_load_notices is not None:

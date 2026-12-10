@@ -443,12 +443,15 @@ class SystemStatusHub:
 
     # ── Tick ─────────────────────────────────────────────────────
 
-    def tick(self, now: float, *, server_disk_pct: float) -> bool:
+    def tick(self, now: float, *, server_disk_pct: float, poll_server: bool = True) -> bool:
         """Roll one minute forward: points, trim, findings, nudge.
 
         :param now: Current wall-clock time.
         :param server_disk_pct: Data-dir disk usage, read by the caller off
-            the event loop; this method does no blocking I/O.
+            the event loop; this method does no blocking I/O when
+            ``poll_server`` is ``False``.
+        :param poll_server: Whether to poll ``run/server-status.d`` inline
+            (callers on the event loop pass ``False`` after polling off-loop).
         :returns: ``True`` when the set of ``(finding id, level)`` changed, so
             the caller knows a nudge was published.
         """
@@ -456,7 +459,8 @@ class SystemStatusHub:
         try:
             if self._metrics is not None and self._metrics.last_snapshot is not None:
                 self._append_server_point(now, self._metrics.last_snapshot, server_disk_pct)
-            self.poll_server_status(now=now)
+            if poll_server:
+                self.poll_server_status(now=now)
             for entry in self._entries.values():
                 self._expire_load(entry, now)
                 self._close_minute(entry, now)
@@ -1439,7 +1443,9 @@ class SystemStatusHub:
 
     def poll_server_status(self, *, now: float) -> list[StatusHookEntry]:
         """Refresh server status entries and queue notices when entry values change."""
-        entries = self.server_status_entries(now=now)
+        entries, ok = self._server_status_cache.poll(self._data_dir, now=now)
+        if not ok:
+            return entries
         values = {(item.writer, item.label): item.value for item in entries}
         previous = self._server_status_values
         self._server_status_values = values

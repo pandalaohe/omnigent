@@ -809,22 +809,22 @@ async def test_server_status_d_notices_coalesce_and_skip_refreshes(enabled_notic
     assert "Server status:" in h.posts[0][1]
     assert "queue=2/4 run (door; admission)" in h.posts[0][1]
 
-    # Refresh-only rewrite: unchanged value sends no notice.
-    h.clock.now += 60
+    # Refresh-only rewrite inside the 60 s window: unchanged value sends no notice.
+    h.clock.now += 30
     _write_server_status(h, "door", "queue", "2/4 run", reason="refreshed")
     await _status_tick(h)
     assert len(h.posts) == 1
 
-    # Second change within 60 s coalesces; delivers once window elapses with latest value.
-    h.clock.now += 15
+    # Second change within 60 s of the first delivery coalesces; delivers once window elapses.
+    h.clock.now += 10
     _write_server_status(h, "door", "queue", "4/4 run")
     await _status_tick(h)
-    h.clock.now += 15
+    h.clock.now += 10
     _write_server_status(h, "door", "queue", "1/4 run")
     await _status_tick(h)
     assert len(h.posts) == 1
 
-    h.clock.now += 40
+    h.clock.now += 15
     _write_server_status(h, "door", "queue", "1/4 run")
     await _status_tick(h)
     assert len(h.posts) == 2
@@ -837,3 +837,17 @@ async def test_server_status_d_notices_coalesce_and_skip_refreshes(enabled_notic
     await _status_tick(h)
     assert len(h.posts) == 3
     assert "No longer reported: queue." in h.posts[2][1]
+
+
+async def test_server_status_d_notices_skip_non_admin_parents(enabled_notices):
+    h = enabled_notices
+    admin_parent = _parent(h)
+    _parent(h)
+    h.notifier._owner_for = lambda parent: "admin" if parent.id == admin_parent.id else "member"
+    h.notifier._is_admin_owner = lambda owner: owner == "admin"
+
+    await _status_tick(h)  # empty server-status.d baseline
+    h.clock.now += 60
+    _write_server_status(h, "door", "queue", "2/4 run")
+    await _status_tick(h)
+    assert [post[0] for post in h.posts] == [admin_parent.id]
