@@ -28,10 +28,10 @@ from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field, fields, replace
 from enum import Enum
 from os import PathLike
-from typing import Any, Literal, NoReturn, cast
+from typing import Annotated, Any, Literal, NoReturn, cast
 from urllib.parse import urlsplit
 
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 
 from omnigent.codex_rate_limits import validate_codex_rate_limits_snapshot
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
@@ -210,7 +210,12 @@ SERVER_CAPABILITIES_HEADER = "X-Omnigent-Server-Capabilities"
 SERVER_CAP_TMUX_READINESS = "tmux_readiness"
 # The server stores ``host.harness_admission`` reports; older servers reject the kind.
 SERVER_CAP_HARNESS_ADMISSION = "harness_admission"
-SERVER_CAPABILITIES: list[str] = [SERVER_CAP_TMUX_READINESS, SERVER_CAP_HARNESS_ADMISSION]
+SERVER_CAP_ANTIGRAVITY_USAGE = "antigravity_usage"
+SERVER_CAPABILITIES: list[str] = [
+    SERVER_CAP_TMUX_READINESS,
+    SERVER_CAP_HARNESS_ADMISSION,
+    SERVER_CAP_ANTIGRAVITY_USAGE,
+]
 
 # Hosts refresh launcher admission reports this often; the server ignores a
 # report older than the max age, so a stalled probe stops steering choices.
@@ -326,6 +331,7 @@ class HostFrameKind(str, Enum):
     HARNESS_ADMISSION = "host.harness_admission"
     CODEX_RATE_LIMITS = "host.codex_rate_limits"
     CLAUDE_USAGE = "host.claude_usage"
+    ANTIGRAVITY_USAGE = "host.antigravity_usage"
     LAUNCH_RUNNER = "host.launch_runner"
     LAUNCH_RUNNER_RESULT = "host.launch_runner_result"
     STOP_RUNNER = "host.stop_runner"
@@ -612,6 +618,25 @@ class HostClaudeUsageFrame:
     """Host's latest Claude plan-usage report, read without a session (opt-in)."""
 
     claude_usage: _JsonObject
+
+
+class AntigravityQuotaWindow(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    percent_used: Annotated[float, Field(ge=0, le=100, allow_inf_nan=False)]
+    resets_at: Annotated[float, Field(gt=0, allow_inf_nan=False)] | None = None
+
+
+class AntigravityUsageBuckets(BaseModel):
+    gemini: dict[Literal["5h", "7d"], AntigravityQuotaWindow]
+    claude_gpt: dict[Literal["5h", "7d"], AntigravityQuotaWindow] = Field(alias="claude-gpt")
+
+
+@dataclass
+class HostAntigravityUsageFrame:
+    """A quota-only snapshot of both official Antigravity buckets."""
+
+    buckets: AntigravityUsageBuckets
 
 
 @dataclass
@@ -2351,6 +2376,7 @@ HostFrame = (
     | HostHarnessAdmissionFrame
     | HostCodexRateLimitsFrame
     | HostClaudeUsageFrame
+    | HostAntigravityUsageFrame
     | HostLaunchRunnerFrame
     | HostLaunchRunnerResultFrame
     | HostStopRunnerFrame
@@ -2586,6 +2612,13 @@ def encode_host_frame(frame: HostFrame) -> str:
             {
                 "kind": HostFrameKind.CLAUDE_USAGE.value,
                 "claude_usage": frame.claude_usage,
+            }
+        )
+    if isinstance(frame, HostAntigravityUsageFrame):
+        return _encode_payload(
+            {
+                "kind": HostFrameKind.ANTIGRAVITY_USAGE.value,
+                "buckets": frame.buckets.model_dump(mode="json", by_alias=True, exclude_none=True),
             }
         )
     if isinstance(frame, HostLaunchRunnerFrame):
@@ -3918,6 +3951,13 @@ def _decode_known_host_frame(
             if not isinstance(report, dict):
                 raise ValueError("claude usage frame requires a report object")
             return HostClaudeUsageFrame(claude_usage=UsageReport.model_validate(report).stored())
+        case HostFrameKind.ANTIGRAVITY_USAGE:
+            try:
+                return HostAntigravityUsageFrame(
+                    AntigravityUsageBuckets.model_validate(msg.get("buckets"))
+                )
+            except ValidationError:
+                raise ValueError("invalid Antigravity usage frame") from None
         case HostFrameKind.LAUNCH_RUNNER:
             return _decode_launch_runner(msg)
         case HostFrameKind.LAUNCH_RUNNER_RESULT:
