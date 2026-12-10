@@ -243,6 +243,36 @@ async def test_recovery_after_the_scan_is_rechecked_before_the_cut(stop_env, mon
 
 
 @pytest.mark.asyncio
+async def test_settings_changed_during_the_round_resolve_products_again(stop_env, monkeypatch):
+    env = stop_env
+    post = AsyncMock(return_value={"queued": False})
+    monkeypatch.setattr(env.app.state, "quota_stop_post_event", post)
+    original = env.store.list_conversations
+
+    def edit(**kwargs):
+        page = original(**kwargs)
+        value = {
+            **env.value,
+            "limits": {
+                "account-a": {
+                    "reserve": {**env.value["limits"]["account-a"]["reserve"], "stopPct": 4}
+                }
+            },
+        }
+        env.prefs.replace_session_choice(
+            RESERVED_USER_LOCAL, value, env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"]
+        )
+        return page
+
+    monkeypatch.setattr(env.store, "list_conversations", edit)
+    products = _count_calls(monkeypatch, "omnigent.server.session_choice_runtime.session_products")
+    await enforce_stop_lines(env.app)
+    # The cut maps the session with products of the settings it reads, not the scan's.
+    assert products == [2]
+    assert post.await_count == 1
+
+
+@pytest.mark.asyncio
 async def test_unreachable_stop_retries_next_round(stop_env, monkeypatch):
     env = stop_env
     other = env.store.create_conversation(harness_override="codex-native", runner_id="e" * 32)

@@ -441,7 +441,7 @@ def stop_targets(app, owner, settings, readings, products, tiles, now, *, stoppi
         after = page.last_id
 
 
-def _stopped_tile(app, conv, products=None):
+def _stopped_tile(app, conv, resolved=None):
     from omnigent.server.session_collab import collab_owner_for
 
     def read():
@@ -455,7 +455,10 @@ def _stopped_tile(app, conv, products=None):
             conv,
             settings,
             readings,
-            session_products(app, settings) if products is None else products,
+            # Products resolved for other settings would map the session to a stale pool.
+            resolved[1]
+            if resolved is not None and resolved[0] == settings
+            else session_products(app, settings),
             floors,
             now,
         )
@@ -500,7 +503,7 @@ async def enforce_stop_lines(app):
     owners = await asyncio.to_thread(prefs.stop_line_owners)
     semaphore = asyncio.Semaphore(8)
 
-    async def cut(owner, sid, products):
+    async def cut(owner, sid, resolved):
         async with semaphore:
             try:
                 conv = await asyncio.to_thread(app.state.conversation_store.get_conversation, sid)
@@ -513,7 +516,7 @@ async def enforce_stop_lines(app):
                 ):
                     return
                 # Quota is reread at the cut: a recovery after the scan must not stop it.
-                stopped = await asyncio.to_thread(_stopped_tile, app, conv, products)
+                stopped = await asyncio.to_thread(_stopped_tile, app, conv, resolved)
                 if stopped is None:
                     return
                 tile, line = stopped
@@ -590,7 +593,11 @@ async def enforce_stop_lines(app):
                     stopping=True,
                 )
                 await asyncio.gather(
-                    *(cut(owner, sid, products) for ids in targets.values() for sid in ids)
+                    *(
+                        cut(owner, sid, (settings, products))
+                        for ids in targets.values()
+                        for sid in ids
+                    )
                 )
             except Exception:
                 _logger.exception("Quota stop round failed for owner %s", owner)
