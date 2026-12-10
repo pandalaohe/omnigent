@@ -1,7 +1,8 @@
-"""S3 acceptance tests for account_group and route claim push contract."""
+"""S3 and S5 acceptance tests for account_group, route claims, and resolve_quota_view."""
 
 from __future__ import annotations
 
+import json
 import time
 
 import httpx
@@ -13,7 +14,15 @@ from omnigent.server.auth import RESERVED_USER_LOCAL, UnifiedAuthProvider
 from omnigent.server.routes.agent_quota import create_agent_quota_router
 from omnigent.stores.host_store import HostStore
 from omnigent.usage.contract import UsageReport, UsageReportV2
-from tests.server.test_agent_quota import HOST, OWNER, _headers, _make_user, service_with_store
+from tests.server.test_agent_quota import (
+    HOST,
+    NOW,
+    OWNER,
+    _headers,
+    _make_user,
+    account,
+    service_with_store,
+)
 
 
 def _setup_app(db_uri, *, auth_provider=None):
@@ -559,3 +568,439 @@ def test_s3_v1_write_preserves_v2_sections_and_clear_fences(db_uri):
     after = service.snapshot_store.read(OWNER)["usage.account.mixed-1"]
     assert "account_group" not in after["report"]
     assert "route" not in after["report"]
+
+
+@pytest.mark.parametrize(
+    ("used", "missing", "days", "pace", "state"),
+    [
+        ([100, 80, 10], False, 2, 70, "ok"),
+        ([100, 100, 100], False, 1, 0, "exhausted"),
+        ([100, 100, 100], True, None, None, "unknown"),
+    ],
+)
+def test_s5_explicit_krill_group_matches_implicit_krill(db_uri, used, missing, days, pace, state):
+    service = service_with_store(db_uri)
+    member_ids = [f"gw-{index:028x}" for index in range(3)]
+    for index, days_left in enumerate((1, 2, 5)):
+        if missing and index == 2:
+            continue
+        service.report_account(
+            OWNER,
+            member_ids[index],
+            UsageReportV2.model_validate(
+                {
+                    "schema_version": 2,
+                    "observed_at": NOW,
+                    "source": "krill",
+                    "windows": [
+                        {
+                            "id": "card",
+                            "kind": "weekly",
+                            "used_value": used[index],
+                            "limit_value": 100,
+                            "unit": "USD",
+                            "resets_at": NOW + days_left * 86400,
+                        }
+                    ],
+                }
+            ),
+            now=NOW,
+        )
+
+    service.report_account(
+        OWNER,
+        "krill",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "source": "krill",
+                "account_group": {"members": [{"account_id": mid} for mid in member_ids]},
+            }
+        ),
+        now=NOW,
+    )
+
+    overview = service.overview(OWNER, now=NOW)
+    view = account(overview, "krill")
+    routing = service.pool_readings(QuotaContext(OWNER, None), now=NOW)["krill"]
+    _, quotas = service.quotas(QuotaContext(OWNER, None, product="codex", pool="krill"), now=NOW)
+    resolved = service.resolve_quota_view(OWNER, "krill", None, NOW)
+    assert view.group is not None
+    assert resolved is not None and resolved.group is not None
+    assert account(overview, member_ids[0]).member_of == ["krill"]
+    for reading in (view, routing, quotas["codex"], resolved):
+        assert reading.state == state
+        assert reading.pace_pct == pace
+    if days is not None:
+        assert routing.windows[0].resets_at == NOW + days * 86400
+        assert routing.windows[0].window_minutes == 10080
+    service.preferences.replace_session_choice(
+        OWNER,
+        {"codexRoutePools": {"krill": "krill"}},
+        service.preferences.session_choice(OWNER)["revision"],
+    )
+    limits = service.codex_rate_limits_for_session(
+        owner_id=OWNER, host_id=HOST, model="krill/test", now=NOW
+    )["provider_usage_limits"]
+    if days is None:
+        assert limits is None
+    else:
+        assert limits is not None
+        assert limits["windows"][0]["resets_at"] == NOW + days * 86400
+        assert limits["windows"][0]["duration_mins"] == 10080
+
+
+def test_s5_resolve_quota_view_route_matching_and_fallbacks(db_uri):
+    service = service_with_store(db_uri)
+    ep = "ep-112233445566"
+
+    # Bucket claim (models=["gemini-"]) vs catch-all, specificity, and source rejection.
+    service.report_account(
+        OWNER,
+        "ag-gemini",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "fresh_until": NOW + 600,
+                "source": "ag-router",
+                "account_group": {"bucket": "gemini", "members": [{"account_id": "m-gem"}]},
+                "route": {
+                    "product": "antigravity",
+                    "launcher": True,
+                    "host_id": HOST,
+                    "models": ["gemini-"],
+                },
+            }
+        ),
+        now=NOW,
+    )
+    service.report_account(
+        OWNER,
+        "ag-claude",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "fresh_until": NOW + 600,
+                "source": "ag-router",
+                "account_group": {"bucket": "claude-gpt", "members": [{"account_id": "m-cl"}]},
+                "route": {
+                    "product": "antigravity",
+                    "launcher": True,
+                    "host_id": HOST,
+                    "models": [],
+                },
+            }
+        ),
+        now=NOW,
+    )
+    service.report_account(
+        OWNER,
+        "m-gem",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "windows": [
+                    {
+                        "id": "weekly",
+                        "kind": "weekly",
+                        "percent_used": 20.0,
+                        "resets_at": NOW + 4 * 86400,
+                    }
+                ],
+            }
+        ),
+        now=NOW,
+    )
+    service.report_account(
+        OWNER,
+        "m-cl",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "windows": [
+                    {
+                        "id": "weekly",
+                        "kind": "weekly",
+                        "percent_used": 65.0,
+                        "resets_at": NOW + 4 * 86400,
+                    }
+                ],
+            }
+        ),
+        now=NOW,
+    )
+    gem_route = json.dumps(
+        {"product": "antigravity", "host_id": HOST, "model": "gemini-2.5", "launcher": True}
+    )
+    cl_route = json.dumps(
+        {"product": "antigravity", "host_id": HOST, "model": "claude-sonnet", "launcher": True}
+    )
+    assert service.resolve_quota_view(OWNER, "fallback", gem_route, NOW).id == "ag-gemini"  # type: ignore[union-attr]
+    assert service.resolve_quota_view(OWNER, "fallback", cl_route, NOW).id == "ag-claude"  # type: ignore[union-attr]
+
+    # Endpoint specificity beats broader product catch-all, and falls back to pool when expired.
+    service.report_account(
+        OWNER,
+        "cx-broad",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW + 10,
+                "fresh_until": NOW + 600,
+                "source": "r-broad",
+                "route": {"product": "codex", "models": []},
+                "windows": [
+                    {
+                        "id": "weekly",
+                        "kind": "weekly",
+                        "percent_used": 10.0,
+                        "resets_at": NOW + 86400,
+                    }
+                ],
+            }
+        ),
+        now=NOW + 10,
+    )
+    service.report_account(
+        OWNER,
+        "cx-specific",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "fresh_until": NOW + 300,
+                "source": "r-ep",
+                "route": {"product": "codex", "endpoint": ep, "models": []},
+                "windows": [
+                    {
+                        "id": "weekly",
+                        "kind": "weekly",
+                        "percent_used": 45.0,
+                        "resets_at": NOW + 86400,
+                    }
+                ],
+            }
+        ),
+        now=NOW,
+    )
+    service.report_account(
+        OWNER,
+        "own-pool",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "windows": [
+                    {
+                        "id": "weekly",
+                        "kind": "weekly",
+                        "percent_used": 5.0,
+                        "resets_at": NOW + 86400,
+                    }
+                ],
+            }
+        ),
+        now=NOW,
+    )
+    ep_route = json.dumps({"product": "codex", "endpoint": ep, "model": "gpt-5"})
+    assert service.resolve_quota_view(OWNER, "own-pool", ep_route, NOW + 50).id == "cx-specific"  # type: ignore[union-attr]
+    assert service.resolve_quota_view(OWNER, "own-pool", ep_route, NOW + 650).id == "own-pool"  # type: ignore[union-attr]
+
+    # Source-rejected member stays unread even in pool_readings (display_source_rejections=False).
+    service.report_account(
+        OWNER,
+        "m-gem",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW + 20,
+                "quota_source_rejection": {
+                    "status": "rejected",
+                    "reason": "bad",
+                    "last_valid_at": NOW,
+                },
+            }
+        ),
+        now=NOW + 20,
+    )
+    reading = service.pool_readings(QuotaContext(OWNER, None), now=NOW + 20)["ag-gemini"]
+    assert reading.state == "unknown"
+    assert reading.reason == "no_member_reading"
+
+
+def test_s5_nested_cx_over_krill_and_member_reserve(db_uri):
+    service = service_with_store(db_uri)
+    service.report_account(
+        OWNER,
+        "gw-1",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "source": "krill",
+                "windows": [
+                    {
+                        "id": "card",
+                        "kind": "weekly",
+                        "percent_used": 97.0,
+                        "resets_at": NOW + 5 * 86400,
+                    }
+                ],
+            }
+        ),
+        now=NOW,
+    )
+    service.report_account(
+        OWNER,
+        "krill",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "source": "krill",
+                "account_group": {"members": [{"account_id": "gw-1"}]},
+            }
+        ),
+        now=NOW,
+    )
+    service.report_account(
+        OWNER,
+        "codex-pro",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "windows": [
+                    {
+                        "id": "weekly",
+                        "kind": "weekly",
+                        "percent_used": 100.0,
+                        "resets_at": NOW + 86400,
+                    }
+                ],
+            }
+        ),
+        now=NOW,
+    )
+    service.report_account(
+        OWNER,
+        "cx-router",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "source": "cx-router",
+                "account_group": {
+                    "pick": "krill",
+                    "members": [{"account_id": "codex-pro"}, {"account_id": "krill"}],
+                },
+                "route": {"product": "codex", "endpoint": "ep-abcdef012345", "models": []},
+            }
+        ),
+        now=NOW,
+    )
+    cx_route = json.dumps({"product": "codex", "endpoint": "ep-abcdef012345"})
+    s8_view = service.resolve_quota_view(OWNER, "krill", cx_route, NOW)
+    assert s8_view is not None and s8_view.group is not None
+    assert s8_view.deciding_window == "card"
+    assert s8_view.windows[0].remaining_pct == 3.0
+
+    # Make codex-pro usable and set krill member reserve 4% on card -> krill held, codex-pro wins.
+    service.report_account(
+        OWNER,
+        "codex-pro",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW + 10,
+                "windows": [
+                    {
+                        "id": "weekly",
+                        "kind": "weekly",
+                        "percent_used": 40.0,
+                        "resets_at": NOW + 86400,
+                    }
+                ],
+            }
+        ),
+        now=NOW + 10,
+    )
+    service.preferences.replace_session_choice(
+        OWNER,
+        {"limits": {"krill": {"reserve": {"mode": "total", "window": "card", "pct": 4.0}}}},
+        service.preferences.session_choice(OWNER)["revision"],
+    )
+    s9_view = service.resolve_quota_view(OWNER, "krill", cx_route, NOW + 10)
+    assert s9_view is not None and s9_view.group is not None
+    assert s9_view.group.pick == "codex-pro"
+    assert s9_view.group.pick_disagrees is True
+    assert s9_view.deciding_window == "weekly"
+
+
+def test_s5_metadata_only_group_heartbeat_in_codex_status(db_uri):
+    service = service_with_store(db_uri)
+    later = NOW + 8 * 86400
+    service.report_account(
+        OWNER,
+        "cx-meta",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "source": "cx-router",
+                "account_group": {"members": [{"account_id": "m-codex"}]},
+            }
+        ),
+        now=NOW,
+    )
+    service.report_account(
+        OWNER,
+        "cx-meta",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": later,
+                "fresh_until": later + 300,
+                "source": "cx-router",
+                "account_group": {"members": [{"account_id": "m-codex"}]},
+            }
+        ),
+        now=later,
+    )
+    service.report_account(
+        OWNER,
+        "m-codex",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": later,
+                "windows": [
+                    {
+                        "id": "weekly",
+                        "kind": "weekly",
+                        "percent_used": 25.0,
+                        "window_minutes": 10080,
+                        "resets_at": later + 3 * 86400,
+                    }
+                ],
+            }
+        ),
+        now=later,
+    )
+    service.preferences.replace_session_choice(
+        OWNER,
+        {"codexRoutePools": {"cx": "cx-meta"}},
+        service.preferences.session_choice(OWNER)["revision"],
+    )
+    limits = service.codex_rate_limits_for_session(
+        owner_id=OWNER, host_id=HOST, model="cx/gpt-5", now=later
+    )["provider_usage_limits"]
+    assert limits is not None
+    assert limits["pool"] == "cx-meta"
+    assert limits["windows"][0]["used_percent"] == 25.0
+    assert limits["windows"][0]["duration_mins"] == 10080
