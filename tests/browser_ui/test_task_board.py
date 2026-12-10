@@ -13,6 +13,7 @@ from playwright.sync_api import Page, Request, expect
 
 from tests.browser_ui._layout_helpers import assert_layout
 from tests.browser_ui.conftest import BrowserContract
+from tests.browser_ui.task_board_contract import empty_task_board_overview
 from tests.browser_ui.test_sessions_appearance import appearance_features as appearance_features
 from tests.browser_ui.test_sessions_appearance import appearance_url as appearance_url
 
@@ -2465,6 +2466,7 @@ def test_task_board_ws_session_delta_network_log(
     browser_contract.json("/v1/me/usage", {"accounts": []})
     browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
     browser_contract.json("/v1/me/tasks/sources", {"sources": []})
+    browser_contract.json("/v1/me/tasks/overview", empty_task_board_overview(now.isoformat()))
     browser_contract.json("/v1/me/tasks", {"entries": [], "updated": now.isoformat()})
 
     alpha: dict[str, object] = {

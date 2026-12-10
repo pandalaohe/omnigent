@@ -12,6 +12,7 @@ from playwright.sync_api import Page, Request, expect
 
 from omnigent.host.file_state import file_state
 from tests.browser_ui.conftest import BrowserContract
+from tests.browser_ui.task_board_contract import empty_task_board_overview
 from tests.browser_ui.test_sessions_appearance import appearance_features as appearance_features
 from tests.browser_ui.test_sessions_appearance import appearance_url as appearance_url
 
@@ -93,6 +94,7 @@ def test_task_file_checked_on_click_shows_removed_file_git_version(
         {"hosts": [{"host_id": _HOST_ID, "name": _HOST}], "findings": [], "level": "ok"},
     )
     browser_contract.json("/v1/me/usage", {"accounts": []})
+    browser_contract.json("/v1/me/tasks/overview", empty_task_board_overview(now.isoformat()))
     browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
     browser_contract.json(
         "/v1/sessions", {"data": [], "has_more": False, "last_id": None, "first_id": None}

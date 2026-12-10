@@ -11,6 +11,7 @@ import pytest
 from playwright.sync_api import Page, Request, expect
 
 from tests.browser_ui.conftest import BrowserContract
+from tests.browser_ui.task_board_contract import empty_task_board_overview
 from tests.browser_ui.test_sessions_appearance import appearance_features as appearance_features
 from tests.browser_ui.test_sessions_appearance import appearance_url as appearance_url
 
@@ -124,6 +125,7 @@ def _board(page: Page, browser_contract: BrowserContract) -> list[list[dict[str,
         {"health_check": {"project_id": None, "host_id": None, "prompt": None}},
     )
     browser_contract.json("/v1/me/usage", {"accounts": []})
+    browser_contract.json("/v1/me/tasks/overview", empty_task_board_overview(_stamp(NOW)))
     browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
     browser_contract.json("/v1/me/tasks/history", {"entries": []})
     browser_contract.json(

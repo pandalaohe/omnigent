@@ -268,7 +268,7 @@ export function TaskBoardOverview({
             >
               <span className="tb-ov-kpi-k">
                 <Icon className="size-3.5 shrink-0" aria-hidden="true" />
-                {label}
+                <span>{label}</span>
               </span>
               <strong className="tb-ov-kpi-v">{formatNumber(value)}</strong>
               <small className="tb-ov-kpi-s" title={sub}>

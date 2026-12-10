@@ -10,6 +10,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 from playwright.sync_api import Page, Request, Route, expect
 
+from omnigent.server.auth import LEVEL_OWNER
 from omnigent.server.routes.artifacts import _inject_in_frame_assets
 from tests.browser_ui._layout_helpers import assert_layout
 from tests.browser_ui.chat._geometry_helpers import open_live
@@ -20,6 +21,7 @@ from tests.browser_ui.chat.session_contract import (
     message_item,
 )
 from tests.browser_ui.conftest import BrowserContract
+from tests.browser_ui.task_board_contract import empty_task_board_overview
 from tests.browser_ui.test_sessions_appearance import appearance_features as appearance_features
 from tests.browser_ui.test_sessions_appearance import appearance_url as appearance_url
 
@@ -325,6 +327,7 @@ def test_task_board_status_and_detail_layout(
         ],
     }
     task_api_paths: list[str] = []
+    continue_requests: list[str] = []
     stopped_session = {
         "id": "stopped-review",
         "title": "Stopped retry review",
@@ -337,6 +340,7 @@ def test_task_board_status_and_detail_layout(
         "project_id": "proj-alpha",
         "host_id": "workstation-a",
         "agent_id": "example-agent",
+        "permission_level": LEVEL_OWNER,
         "last_message_preview": "Choose the maximum number of retry attempts.",
         "linked_task": {"source": "example", "uid": "retry", "key": "ENG-1", "title": title},
     }
@@ -369,6 +373,12 @@ def test_task_board_status_and_detail_layout(
         },
     )
     browser_contract.json("/v1/sessions/stopped-review", stopped_session)
+
+    def record_continue(request: Request) -> dict[str, bool]:
+        continue_requests.append(request.url)
+        return {"queued": True, "forwarded": True}
+
+    browser_contract.json("/v1/sessions/stopped-review/events", record_continue, method="POST")
     page.on(
         "request",
         lambda req: task_api_paths.append(req.url) if "/v1/me/tasks" in req.url else None,
@@ -496,6 +506,7 @@ def test_task_board_status_and_detail_layout(
         },
     )
     browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
+    page.clock.install()
     page.set_viewport_size({"width": width, "height": height})
     page.goto(appearance_url + "/frame/task-board")
     overview_region = page.get_by_role("region", name="Overview", exact=True)
@@ -557,7 +568,8 @@ def test_task_board_status_and_detail_layout(
     stopped_panel = panel.get_by_role("region", name="Stopped", exact=True)
     expect(stopped_panel).to_be_visible()
     stopped_panel.get_by_role("button", name="Continue", exact=True).click()
-    page.get_by_role("button", name="Undo", exact=True).click()
+    page.get_by_role("button", name="Undo", exact=True).click(timeout=2000)
+    page.clock.fast_forward(4100)
     stopped_panel.get_by_role("button", name=title, exact=True).click()
     expect(panel.get_by_text("What determines this status")).to_be_visible()
     panel.get_by_role("button", name="Back in details", exact=True).click()
@@ -623,7 +635,10 @@ def test_task_board_status_and_detail_layout(
         expect(resize).not_to_be_visible()
     assert_layout(tasks_region, f"task-board-tasks-{width}", Path(output_path))
     page.screenshot(path=str(Path(output_path) / f"task-board-tasks-{width}.png"), full_page=True)
+    assert continue_requests == []
 
+    # Exercise the legacy reply drawer with a server that omits session activity totals.
+    overview_payload.pop("sessions")
     projects = [
         {
             "id": f"project-{index}",
@@ -794,6 +809,7 @@ def test_task_board_sessions_and_hosts_layout(
     browser_contract.json(
         "/v1/info", {"task_board_enabled": True, "single_user": True, "features": {}}
     )
+    browser_contract.json("/v1/me/tasks/overview", empty_task_board_overview(now_iso))
     browser_contract.json(
         "/v1/me/tasks/sources", {"sources": [{"id": "example", "name": "Example"}]}
     )
