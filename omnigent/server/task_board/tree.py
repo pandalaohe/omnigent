@@ -6,7 +6,7 @@ import time
 from collections.abc import Collection
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import Integer, case, cast, func, select
+from sqlalchemy import case, func, select
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import (
@@ -271,16 +271,8 @@ def read_task_board_tree(
                 within30d_raw, within7d_raw = session.execute(
                     select(
                         func.count(),
-                        # CockroachDB sums integers as DECIMAL; COALESCE needs one type.
-                        func.coalesce(
-                            cast(
-                                func.sum(
-                                    case((SqlTaskBoardItem.closed_key >= week_from, 1), else_=0)
-                                ),
-                                Integer,
-                            ),
-                            0,
-                        ),
+                        # A conditional COUNT is 0 on no rows and an integer on every backend.
+                        func.count(case((SqlTaskBoardItem.closed_key >= week_from, 1))),
                     ).where(
                         *store._scope(SqlTaskBoardItem, owner),
                         SqlTaskBoardItem.project_key == project,
