@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -15,11 +16,13 @@ from sqlalchemy import insert, update
 
 from omnigent.db.db_models import (
     SqlConversation,
+    SqlConversationMetadata,
     SqlDetachedCard,
     current_workspace_id,
     workspace_scope,
 )
 from omnigent.db.utils import get_or_create_engine
+from omnigent.server import session_live_state
 from omnigent.server.session_archive import ColdArchive
 from omnigent.server.session_retention import SessionRetention
 from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -29,6 +32,7 @@ from omnigent.stores.conversation_store import (
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+from omnigent.stores.session_liveness_store import SessionLivenessStore
 
 _DAY = 86400
 _NOW = int(datetime(2026, 12, 7, 12, 0, 0, tzinfo=UTC).timestamp())
@@ -255,11 +259,53 @@ async def test_cap_and_next_sweep_resumes_without_repacking(
     assert len(env.archive.generations(0, root)) == 1
     assert env.archive.generations(0, root)[0].status == "packed"
 
+    # Recomputing projection fields between sweeps leaves the packed content current.
+    with env.engine.begin() as connection:
+        connection.execute(
+            update(SqlConversationMetadata)
+            .where(SqlConversationMetadata.id == root)
+            .values(liveness_seeded=True, liveness_state="archived")
+        )
+
     second = await env.job.sweep_once(now=_NOW)
     assert second.sessions_deleted == 1 and not second.capped and second.trees_packed == 0
     assert env.store.get_conversation(root) is None
     gens = env.archive.generations(0, root)
     assert len(gens) == 1 and gens[0].status == "deleted"
+
+
+async def test_unarchiving_after_capped_delete_clears_descendant_wake(
+    env: SimpleNamespace, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, child, grandchild = _tree(env, archived_child=False)
+    agent = uuid4().hex
+    for session_id in (root, child, grandchild):
+        _age(env, session_id, agent_id=agent)
+    wake_at = _NOW + 600
+    runner_id = "retention-runner"
+    assert env.store.set_runner_id(grandchild, runner_id)
+    liveness = SessionLivenessStore(env.store)
+    monkeypatch.setattr(session_live_state, "_liveness_store", liveness)
+    report = session_live_state.report_pending_work(
+        grandchild,
+        runner_id,
+        reported_at=1,
+        handoffs=0,
+        work=session_live_state.PendingWork(0, 0, 0, wake_at),
+    )
+    assert report.result(timeout=10) is True
+    assert env.store.get_conversation(child).task_board_liveness.next_wake_at == wake_at
+
+    monkeypatch.setattr("omnigent.server.session_retention.SESSION_CAP", 1)
+    summary = await env.job.sweep_once(now=_NOW)
+    assert summary.capped and summary.sessions_deleted == 1
+    assert env.store.get_conversation(grandchild) is None
+
+    assert env.store.update_conversation(root, archived=False) is not None
+    session_live_state.submit("test_barrier", lambda: None).result(timeout=10)
+    assert env.store.get_conversation(child).task_board_liveness.next_wake_at is None
+    assert env.store.get_conversation(root).task_board_liveness.next_wake_at is None
+    assert (await env.job.sweep_once(now=_NOW)).sessions_deleted == 0
 
 
 async def test_failure_and_resumed_child_leave_rest_for_later(

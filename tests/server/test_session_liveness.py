@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import time
 from datetime import UTC, datetime
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -10,12 +11,23 @@ from sqlalchemy.orm import Session
 from omnigent.db.db_models import SqlConversation, SqlConversationMetadata, SqlHost
 from omnigent.db.enum_codecs import encode_host_status
 from omnigent.db.utils import get_or_create_engine
+from omnigent.native import native_cost_popup
+from omnigent.runner.app import create_runner_app
 from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.server import session_live_state
 from omnigent.server.task_board.models import utc_text
 from omnigent.session_liveness import Liveness, derive_liveness, stored_state
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
+from omnigent.terminals.registry import TerminalRegistry
+from tests._helpers.polling import poll_until_async
+from tests.harnesses.antigravity_native.test_antigravity_native_bridge import (
+    _AGY_TASK_DRAFT_FOOTER,
+    _AGY_TASK_ROWS,
+    _agy_task_panel_pane,
+)
+from tests.runner.helpers import make_test_terminal_instance
 from tests.server.helpers import create_test_agent
 from tests.server.integration.test_sessions_endpoints import _create_session
 from tests.server.test_task_board_overview import _group, _parse, _task
@@ -193,3 +205,78 @@ async def test_pending_work_reports_validate_binding_and_order(client, db_uri):
     session_live_state.clear_pending_work(runner)
     session_live_state.submit("test_barrier", lambda: None).result(timeout=10)
     assert conversations.get_conversation(sid).task_board_liveness.state == "idle"
+
+
+@pytest.mark.parametrize("idle_timeout", [0.0, 300.0])
+async def test_agy_pane_reports_changes_and_resets_the_stopped_hold(
+    client, db_uri, tmp_path, monkeypatch, idle_timeout
+):
+    agent = await create_test_agent(client)
+    sid = (await _create_session(client, agent["id"]))["id"]
+    conversations = SqlAlchemyConversationStore(db_uri)
+    binding = "example-background-runner"
+    runner_id = token_bound_runner_id(binding)
+    assert conversations.set_runner_id(sid, runner_id)
+
+    terminal = make_test_terminal_instance("antigravity", "main", tmp_path)
+    registry = TerminalRegistry()
+    registry._by_conversation[sid] = {("antigravity", "main"): terminal}
+    monkeypatch.setattr(native_cost_popup, "_tmux_last_client_input_at", lambda *_: None)
+    monkeypatch.setattr(native_cost_popup, "_tmux_window_activity_at", lambda *_: None)
+    screen = _agy_task_panel_pane(">", _AGY_TASK_DRAFT_FOOTER, _AGY_TASK_ROWS["one_task"])
+    capture = AsyncMock(return_value={"screen": screen})
+    monkeypatch.setattr(terminal, "read", capture)
+    post = AsyncMock(wraps=client.post)
+    monkeypatch.setattr(client, "post", post)
+    resources = SessionResourceRegistry(terminal_registry=registry)
+    monkeypatch.setattr(resources, "terminal_resource_role", lambda *_: "antigravity-native")
+    runner = create_runner_app(
+        server_client=client,
+        terminal_registry=registry,
+        resource_registry=resources,
+        auth_token=binding,
+        native_pane_idle_timeout_s=idle_timeout,
+    )
+    reaper = runner.state.native_pane_reaper
+
+    def has_report(count):
+        pending = session_live_state.pending_work_for(sid, runner_id)
+        return pending is not None and pending.async_calls == count
+
+    await reaper._scan_once()
+    await poll_until_async(lambda: has_report(1), timeout_s=10)
+    busy = conversations.get_conversation(sid).task_board_liveness
+    assert derive_liveness(busy, now=time.time() + 120, online=True) == "background"
+    await reaper._scan_once()
+
+    capture.return_value = {"screen": screen.replace("running", "completed")}
+    await reaper._scan_once()
+    await poll_until_async(lambda: has_report(0), timeout_s=10)
+    idle = conversations.get_conversation(sid).task_board_liveness
+    assert derive_liveness(idle, now=idle.idle_since + 119, online=True) == "settling"
+    assert derive_liveness(idle, now=idle.idle_since + 120, online=True) == "stopped"
+    assert [call.kwargs["json"]["data"]["async_calls"] for call in post.await_args_list] == [1, 0]
+
+
+async def test_pi_session_lists_background_coverage_as_unknown(client, db_uri):
+    agent = await create_test_agent(client)
+    sid = (await _create_session(client, agent["id"]))["id"]
+    conversations = SqlAlchemyConversationStore(db_uri)
+    assert conversations.update_conversation(sid, harness_override="pi-native") is not None
+    runner_id = token_bound_runner_id("example-pi-runner")
+    assert conversations.set_runner_id(sid, runner_id)
+    assert (
+        session_live_state.report_pending_work(
+            sid,
+            runner_id,
+            reported_at=1,
+            handoffs=0,
+            work=session_live_state.PendingWork(0, 0, 0, None),
+        ).result(timeout=10)
+        is True
+    )
+
+    response = await client.get("/v1/sessions")
+    assert response.status_code == 200, response.text
+    row = next(row for row in response.json()["data"] if row["id"] == sid)
+    assert row["background"]["unknown"] is True

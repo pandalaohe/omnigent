@@ -205,6 +205,7 @@ class NativePaneReaper:
         knob; ``<= 0`` disables legacy idle reaping. Sub-agent panes use
         :func:`resolve_sub_agent_pane_idle_timeout_s` of this value.
     :param reaper_interval_s: Seconds between scans.
+    :param observe_without_reaping: Observe live panes for display when idle reaping is disabled.
     """
 
     def __init__(
@@ -217,6 +218,7 @@ class NativePaneReaper:
         reaper_interval_s: float = _DEFAULT_REAPER_INTERVAL_S,
         runtime_token: Callable[[str], str] | None = None,
         finish_retired: Callable[[str, str, str], Awaitable[str | None]] | None = None,
+        observe_without_reaping: Callable[[PaneRef], Awaitable[None]] | None = None,
     ) -> None:
         self._list_native_panes = list_native_panes
         self._is_busy = is_busy
@@ -230,6 +232,7 @@ class NativePaneReaper:
         self._reaper_interval_s = reaper_interval_s
         self._runtime_token = runtime_token
         self._finish_retired = finish_retired
+        self._observe_without_reaping = observe_without_reaping
         # conversation_id -> monotonic time it was last observed busy.
         self._last_busy_at: dict[str, float] = {}
         # Server-managed sessions use the configurable pool policy. Their
@@ -505,8 +508,7 @@ class NativePaneReaper:
                 await self._retire_pending()
             except Exception:
                 _logger.exception("native pane reaper: pending retirement failed")
-            # ``<= 0`` disables legacy idle reaping.
-            if self._idle_timeout_s <= 0:
+            if self._idle_timeout_s <= 0 and self._observe_without_reaping is None:
                 continue
             try:
                 await self._scan_once()
@@ -515,6 +517,11 @@ class NativePaneReaper:
 
     async def _scan_once(self) -> None:
         panes = self._list_native_panes()
+        if self._idle_timeout_s <= 0:
+            if self._observe_without_reaping is not None:
+                for pane in panes:
+                    await self._observe_without_reaping(pane)
+            return
         now = time.monotonic()
         busy_convs: set[str] = set()
         unavailable_convs: set[str] = set()

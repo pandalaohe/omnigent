@@ -433,15 +433,39 @@ def _canonical_encode_value(value: Any) -> Any:
     return value
 
 
+_LIVENESS_PROJECTION_COLUMNS = frozenset(
+    {
+        "liveness_state",
+        "idle_since",
+        "next_wake_at",
+        "child_idle_until",
+        "child_next_wake_at",
+        "liveness_owner_id",
+        "liveness_root_id",
+        "liveness_archived",
+        "liveness_last_activity",
+        "liveness_seeded",
+    }
+)
+
+
 def canonical_row_hash(table_name: str, row: Mapping[str, Any]) -> str:
     """Compute a deterministic SHA-256 digest for one packed table row.
 
     Transient deletion/archive-close claim columns on ``conversations`` are
     excluded so acquiring a deletion claim does not perturb the packed digest.
+    Liveness projections are excluded so deleting a child can update a surviving
+    parent without invalidating that parent's packed content.
     """
+    if table_name == "conversations":
+        excluded = CONVERSATION_TRANSIENT_CLAIM_COLUMNS
+    elif table_name == "omnigent_conversation_metadata":
+        excluded = _LIVENESS_PROJECTION_COLUMNS
+    else:
+        excluded = frozenset()
     cleaned: dict[str, Any] = {}
     for key, value in row.items():
-        if table_name == "conversations" and key in CONVERSATION_TRANSIENT_CLAIM_COLUMNS:
+        if key in excluded:
             continue
         cleaned[key] = _canonical_encode_value(value)
     payload = f"{table_name}\0" + json.dumps(

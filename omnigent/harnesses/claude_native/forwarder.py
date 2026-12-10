@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import tempfile
 import threading
 import time
@@ -29,6 +30,7 @@ from omnigent.entities.subagent_terminal import TerminalEnvelope
 from omnigent.errors import ErrorCode
 from omnigent.harnesses.claude_compaction import read_claude_auto_compact_token_limit
 from omnigent.harnesses.claude_native.bridge import (
+    _TERMINAL_BACKGROUND_TASK_STATUSES,
     AGENT_MESSAGE_BLOCKED_BY_HOOK_CODE,
     BRIDGE_ID_LABEL_KEY,
     CONFIRMED_CLAUDE_SESSION_LABEL_KEY,
@@ -1034,6 +1036,56 @@ class DeltaForwardState:
 
 
 @dataclass
+class _MonitorWork:
+    """Track Monitor task IDs from incremental Claude transcript evidence."""
+
+    calls: set[str] = field(default_factory=set)
+    active_calls: dict[str, str] = field(default_factory=dict)
+    session_id: str | None = None
+
+    def bind(self, session_id: str, retire: Callable[[str], None]) -> None:
+        if self.session_id == session_id:
+            return
+        if self.session_id is not None:
+            retire(self.session_id)
+        self.session_id = session_id
+        self.calls.clear()
+        self.active_calls.clear()
+
+    def retire(self, report: Callable[[str, int | None], None]) -> None:
+        if self.session_id is not None:
+            report(self.session_id, None)
+
+    def observe(self, result: TranscriptReadResult) -> int:
+        for item in result.items:
+            call_id = item.data.get("call_id")
+            if not isinstance(call_id, str):
+                continue
+            if item.item_type == "function_call" and item.data.get("name") == "Monitor":
+                self.calls.add(call_id)
+            elif item.item_type == "function_call_output" and call_id in self.calls:
+                self.calls.discard(call_id)
+                output = item.data.get("output")
+                if item.data.get("is_error") is not True and isinstance(output, str):
+                    match = re.match(r"Monitor started \(task `?([\w-]{1,128})`?(?=[, )])", output)
+                    if match:
+                        self.active_calls[match[1]] = call_id
+        for notification in result.task_notifications:
+            call_id = self.active_calls.get(notification.task_id)
+            if (
+                notification.native_attachment
+                and call_id is not None
+                and notification.tool_use_id in (None, call_id)
+                and (
+                    notification.status in _TERMINAL_BACKGROUND_TASK_STATUSES
+                    or notification.status in ("timeout", "timed_out")
+                )
+            ):
+                del self.active_calls[notification.task_id]
+        return len(self.active_calls)
+
+
+@dataclass
 class _ForwardDedupeState:
     """
     Last values the forwarder POSTed, kept to suppress duplicate
@@ -1097,6 +1149,7 @@ class _ForwardDedupeState:
     provider_usage_limits: dict[str, object] | None = None
     recorded_token_usage: dict[str, int] | None = None
     observed_model: str | None = None
+    monitor_work: _MonitorWork = field(default_factory=_MonitorWork)
     posted_model: str | None = None
     observed_title: str | None = None
     posted_title: str | None = None
@@ -1589,6 +1642,8 @@ async def forward_claude_transcript_to_session(
     skip_user_messages: bool = False,
     start_at_offset: int | None = None,
     event_dispatcher: RunnerEventDispatcher | None = None,
+    on_monitor_count: Callable[[str, int | None], None] | None = None,
+    monitor_work: _MonitorWork | None = None,
 ) -> None:
     """
     Tail Claude's JSONL transcript and mirror semantic items into AP.
@@ -1647,7 +1702,8 @@ async def forward_claude_transcript_to_session(
     # Dedupe: Claude rewrites the same usage block every poll until
     # the next assistant entry; only POST on real change. Mutated in
     # place by ``_forward_available_items`` and carried across polls.
-    dedupe = _ForwardDedupeState()
+    monitor_work = monitor_work or _MonitorWork()
+    dedupe = _ForwardDedupeState(monitor_work=monitor_work)
     # Size-keyed transcript cost cache for ``_forward_session_cost`` — keeps
     # the per-poll cost reconciliation from re-parsing unchanged transcripts.
     # Reset on /clear and /fork rotations alongside ``dedupe``.
@@ -1711,6 +1767,7 @@ async def forward_claude_transcript_to_session(
                 await asyncio.to_thread(baseline_claude_transcripts, inherited_path, session_id)
         loop_failures = 0
         loop_failure_logged_at = 0.0
+        current_session_id = session_id
         while True:
             try:
                 if subagent_task is not None and subagent_task.done():
@@ -1737,6 +1794,10 @@ async def forward_claude_transcript_to_session(
                     subagent_task = None
                 async with _forward_progress_timeout(client, _FORWARD_LOOP_STALL_DEADLINE_S):
                     current_session_id = read_active_session_id(bridge_dir) or session_id
+                    if on_monitor_count is not None:
+                        monitor_work.bind(
+                            current_session_id, lambda retired: on_monitor_count(retired, None)
+                        )
                     observer_stderr_offset = await asyncio.to_thread(
                         _log_new_observer_hook_stderr,
                         bridge_dir=bridge_dir,
@@ -1819,7 +1880,7 @@ async def forward_claude_transcript_to_session(
                         # A rotated session is a fresh dedupe context — reseed
                         # so the new session's first model observation doesn't
                         # post against the prior session's baseline.
-                        dedupe = _ForwardDedupeState()
+                        dedupe = _ForwardDedupeState(monitor_work=monitor_work)
                         # The rotated session resolves to a new transcript +
                         # subagents/ dir, so prior cost entries are dead; drop
                         # them so cost is recomputed fresh for the new session.
@@ -1869,7 +1930,7 @@ async def forward_claude_transcript_to_session(
                         # A rotated session is a fresh dedupe context — reseed
                         # so the new session's first model observation doesn't
                         # post against the prior session's baseline.
-                        dedupe = _ForwardDedupeState()
+                        dedupe = _ForwardDedupeState(monitor_work=monitor_work)
                         # The rotated session resolves to a new transcript +
                         # subagents/ dir, so prior cost entries are dead; drop
                         # them so cost is recomputed fresh for the new session.
@@ -2000,6 +2061,7 @@ async def forward_claude_transcript_to_session(
                             compaction_retry_tracker=compaction_retries,
                             skip_user_messages=skip_user_messages,
                             dedupe=dedupe,
+                            on_monitor_count=on_monitor_count,
                         )
                         hook_state = await _forward_available_status_events(
                             client=client,
@@ -2109,6 +2171,8 @@ async def forward_claude_transcript_to_session(
                             response_id=state.current_response_id,
                         )
             except asyncio.CancelledError:
+                if on_monitor_count is not None:
+                    monitor_work.retire(on_monitor_count)
                 await _cancel_subagent_forward_task(subagent_task)
                 raise
             except TimeoutError:
@@ -2148,6 +2212,8 @@ async def forward_claude_transcript_to_session(
             try:
                 await asyncio.sleep(_loop_retry_delay_s(poll_interval_s, loop_failures))
             except asyncio.CancelledError:
+                if on_monitor_count is not None:
+                    monitor_work.retire(on_monitor_count)
                 await _cancel_subagent_forward_task(subagent_task)
                 raise
 
@@ -5493,6 +5559,7 @@ async def supervise_forwarder(
     skip_user_messages: bool = False,
     start_at_offset: int | None = None,
     event_dispatcher: RunnerEventDispatcher | None = None,
+    on_monitor_count: Callable[[str, int | None], None] | None = None,
 ) -> None:
     """
     Run :func:`forward_claude_transcript_to_session` under a restart supervisor.
@@ -5540,6 +5607,8 @@ async def supervise_forwarder(
     :returns: Never normally returns; cancel the task to stop it.
     """
     backoff_s = _SUPERVISOR_INITIAL_BACKOFF_S
+    # The same native process keeps running while its transcript forwarder restarts.
+    monitor_work = _MonitorWork()
     while True:
         run_started_at = _supervisor_monotonic()
         crash_exc: Exception | None = None
@@ -5556,6 +5625,8 @@ async def supervise_forwarder(
                 skip_user_messages=skip_user_messages,
                 start_at_offset=start_at_offset,
                 event_dispatcher=event_dispatcher,
+                on_monitor_count=on_monitor_count,
+                monitor_work=monitor_work,
             )
             # The forwarder loop is ``while True`` and is not expected
             # to return normally. Treat any normal return as a crash
@@ -8014,6 +8085,7 @@ async def _forward_available_items(
     dedupe: _ForwardDedupeState,
     compaction_retry_tracker: _PostRetryTracker | None = None,
     skip_user_messages: bool = False,
+    on_monitor_count: Callable[[str, int | None], None] | None = None,
 ) -> TranscriptForwardState:
     """
     Forward currently available transcript items after ``state``.
@@ -8053,6 +8125,8 @@ async def _forward_available_items(
         dedupe.pending_settled_response_id,
         dedupe.pending_settled_at,
     )
+    if on_monitor_count is not None:
+        on_monitor_count(session_id, dedupe.monitor_work.observe(result))
     if result.goal_state_observed and result.byte_offset >= dedupe.observed_goal_byte_offset:
         dedupe.observed_goal_state = result.latest_goal_state
         dedupe.observed_goal_state_known = True

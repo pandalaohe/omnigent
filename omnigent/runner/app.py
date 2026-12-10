@@ -38,6 +38,7 @@ if TYPE_CHECKING:
     from omnigent.harnesses.codex_native.app_server import CodexNativeAppServer
     from omnigent.harnesses.codex_native.bridge import CodexNativeBridgeState
     from omnigent.inner.claude_model_access import ClaudeModelAccess
+    from omnigent.inner.terminal import TerminalInstance
     from omnigent.runner.mcp_manager import RunnerMcpManager
     from omnigent.runner.tool_dispatch import UnknownSessionWorkspace
     from omnigent.terminals.registry import TerminalRegistry
@@ -135,7 +136,7 @@ from omnigent.runner.background_titles import (
     generate_background_title as run_background_title,
 )
 from omnigent.runner.background_titles.service import BACKGROUND_TITLE_MAX_PROMPT_CHARS
-from omnigent.runner.background_work_reports import BackgroundWorkReporter
+from omnigent.runner.background_work_reports import BackgroundWorkReporter, PendingWorkReporter
 from omnigent.runner.codex.goal import CodexGoalRunner
 from omnigent.runner.environment_filesystem import _MAX_READ_BYTES
 from omnigent.runner.journal_tools import (
@@ -3816,9 +3817,20 @@ def create_runner_app(
     # a tunnel reconnect republishes every status, so they are left out.
     _last_event_published_at: list[float | None] = [None]
     app.state.last_event_published_at = lambda: _last_event_published_at[0]
+    pending_work_reports = (
+        PendingWorkReporter(server_client.post, auth_token) if auth_token else None
+    )
 
     def _publish_event(session_id: str, event: Mapping[str, object]) -> None:
         event_body = cast(_JsonObject, event)
+        if event_body.get("type") == "session.pending_harness_work":
+            if pending_work_reports is not None:
+                count = event_body.get("async_calls")
+                if isinstance(count, int):
+                    pending_work_reports.observe(session_id, count)
+                else:
+                    pending_work_reports.forget(session_id)
+            return
         if (
             event_body.get("type") == "session.permission_mode"
             and event_body.get("harness") == "acp"
@@ -18481,6 +18493,8 @@ def create_runner_app(
         # below (which skips native harnesses entirely).
         # A server that rejected the background flag may have been upgraded.
         background_reports.resume()
+        if pending_work_reports is not None:
+            pending_work_reports.resume()
         if resource_registry is not None:
             try:
                 resource_registry.resync_session_statuses()
@@ -18649,7 +18663,7 @@ def create_runner_app(
         and hasattr(_pane_reaper_registry, "native_panes")
     ):
         from omnigent.harnesses.antigravity_native.bridge import (
-            agy_pane_has_running_background_tasks,
+            agy_pane_background_task_count,
         )
         from omnigent.harnesses.claude_native.bridge import approval_wait_is_fresh
         from omnigent.native.native_cost_popup import (
@@ -18668,6 +18682,7 @@ def create_runner_app(
         )
 
         background_shell_hold_since: dict[str, float] = {}
+        agy_panes_seen: set[str] = set()
 
         def _native_panes_for_reaper() -> list[PaneRef]:
             panes: list[PaneRef] = []
@@ -18692,6 +18707,13 @@ def create_runner_app(
                         )
             for gone in background_shell_hold_since.keys() - live_instance_ids:
                 del background_shell_hold_since[gone]
+            if pending_work_reports is not None:
+                agy_panes = {
+                    pane.conversation_id for pane in panes if pane.terminal_name == "antigravity"
+                }
+                for gone in agy_panes_seen - agy_panes:
+                    pending_work_reports.forget(gone)
+                agy_panes_seen.intersection_update(agy_panes)
             return panes
 
         async def _server_confirms_turn_in_flight(conv_id: str) -> bool:
@@ -18735,6 +18757,30 @@ def create_runner_app(
             resource_registry.note_external_session_status(conv_id, status)
             return False
 
+        async def _agy_background_count(pane: PaneRef, instance: TerminalInstance) -> int | None:
+            try:
+                async with asyncio.timeout(AGY_BACKGROUND_TASK_CAPTURE_TIMEOUT_S):
+                    capture = await instance.read()
+            except TimeoutError:
+                return None
+            if (
+                _pane_reaper_registry.get(pane.conversation_id, "antigravity", "main")
+                is not instance
+            ):
+                return None
+            screen = capture.get("screen")
+            if not isinstance(screen, str):
+                return None
+            count = agy_pane_background_task_count(screen)
+            if pending_work_reports is not None:
+                agy_panes_seen.add(pane.conversation_id)
+                pending_work_reports.observe(pane.conversation_id, count)
+            return count
+
+        async def _observe_agy_background(pane: PaneRef) -> None:
+            if pane.terminal_name == "antigravity" and pane.instance is not None:
+                await _agy_background_count(pane, pane.instance)
+
         async def _native_pane_is_busy(pane: PaneRef) -> bool | None:
             busy = await _native_pane_busy_without_background_shell(pane)
             if pane.terminal_name not in ("claude", "antigravity", "codex"):
@@ -18743,6 +18789,12 @@ def create_runner_app(
             if instance is None or (pane.instance is not None and pane.instance is not instance):
                 return busy
             instance_id = instance.diagnostic_id
+            count = (
+                await _agy_background_count(pane, instance)
+                if pane.terminal_name == "antigravity"
+                and (not busy or pending_work_reports is not None)
+                else None
+            )
             if busy:
                 background_shell_hold_since.pop(instance_id, None)
                 return True
@@ -18760,16 +18812,7 @@ def create_runner_app(
                 if running is None:
                     return False
             else:
-                try:
-                    async with asyncio.timeout(AGY_BACKGROUND_TASK_CAPTURE_TIMEOUT_S):
-                        capture = await instance.read()
-                except TimeoutError:
-                    running = None
-                else:
-                    screen = capture.get("screen")
-                    if not isinstance(screen, str):
-                        return False
-                    running = agy_pane_has_running_background_tasks(screen)
+                running = count > 0 if count is not None else None
             if running is False:
                 background_shell_hold_since.pop(instance_id, None)
                 return False
@@ -18910,6 +18953,7 @@ def create_runner_app(
                 conversation_id, terminal_name, token
             ),
             idle_timeout_s=native_pane_idle_timeout_s,
+            observe_without_reaping=_observe_agy_background if pending_work_reports else None,
         )
     else:
         app.state.native_pane_reaper = None

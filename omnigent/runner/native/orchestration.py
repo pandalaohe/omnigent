@@ -12521,6 +12521,9 @@ async def _auto_create_claude_terminal(
                 start_at_offset=resume_prefix_bytes,
                 auth=_runner_auth,
                 event_dispatcher=event_dispatcher,
+                on_monitor_count=lambda target, count: publish_event(
+                    target, {"type": "session.pending_harness_work", "async_calls": count}
+                ),
             )
         finally:
             if hook_auth_task is not None:

@@ -6,7 +6,7 @@ from threading import Event
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import event, insert, update
+from sqlalchemy import event, insert, select, update
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import SqlConversation, SqlConversationMetadata, SqlSessionPermission
@@ -45,6 +45,63 @@ def _seed(db_uri, *, parent=None, root=None, host=None, runner=None):
             )
         )
     return sid
+
+
+@pytest.mark.parametrize("move_before_create_refresh", [False, True])
+def test_succession_refreshes_moved_sessions_and_both_roots(
+    db_uri, monkeypatch, move_before_create_refresh
+):
+    conversations = SqlAlchemyConversationStore(db_uri)
+    store = SessionLivenessStore(conversations)
+    monkeypatch.setattr(session_live_state, "_liveness_store", store)
+    old_root = _seed(db_uri)
+    new_root = _seed(db_uri)
+    existing_child = _seed(db_uri, parent=old_root, root=old_root)
+    new_child = _seed(db_uri, parent=existing_child, root=old_root)
+    siblings = [_seed(db_uri, parent=old_root, root=old_root) for _ in range(8)]
+    store.refresh(new_root)
+    store.refresh(existing_child, shells=1)
+
+    assert conversations.get_conversation(old_root).task_board_liveness.state == "children"
+    if not move_before_create_refresh:
+        session_live_state.note_liveness_edge(new_child)
+        session_live_state.submit("test_barrier", lambda: None).result(timeout=10)
+
+    engine = get_or_create_engine(db_uri)
+    child_reads = []
+
+    def count_child_reads(_conn, _cursor, stmt, _parameters, _context, _executemany):
+        if (
+            stmt.split()[:4] == ["SELECT", "conversations.id", "FROM", "conversations"]
+            and "conversations.parent_conversation_id =" in stmt
+        ):
+            child_reads.append(stmt)
+
+    event.listen(engine, "before_cursor_execute", count_child_reads)
+    try:
+        _, moved = conversations.reassign_live_children(old_root, new_root, "rcpt-liveness")
+        assert set(moved) == {existing_child, new_child, *siblings}
+        if move_before_create_refresh:
+            session_live_state.note_liveness_edge(new_child)
+        session_live_state.submit("test_barrier", lambda: None).result(timeout=10)
+    finally:
+        event.remove(engine, "before_cursor_execute", count_child_reads)
+    assert len(child_reads) == len(moved) + 2 + int(move_before_create_refresh)
+
+    metadata = SqlConversationMetadata
+    with Session(get_or_create_engine(db_uri)) as db:
+        roots = dict(
+            db.execute(
+                select(metadata.id, metadata.liveness_root_id).where(
+                    metadata.id.in_([existing_child, new_child])
+                )
+            )
+            .tuples()
+            .all()
+        )
+    assert roots == {existing_child: new_root, new_child: new_root}
+    assert conversations.get_conversation(old_root).task_board_liveness.state == "idle"
+    assert conversations.get_conversation(new_root).task_board_liveness.state == "children"
 
 
 def test_pending_card_child_timer_failed_and_disconnect(db_uri):

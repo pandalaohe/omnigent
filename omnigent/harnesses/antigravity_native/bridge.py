@@ -1949,16 +1949,19 @@ def _agy_task_panel(lines: list[str]) -> bool:
     return bool(rows) and all(_AGY_TASK_ROW_RE.fullmatch(row) for row in rows)
 
 
-def agy_pane_has_running_background_tasks(pane: str) -> bool:
-    """Read agy's live task panel below the composer, excluding the transcript."""
+def agy_pane_background_task_count(pane: str) -> int:
+    """Count running rows in agy's live task panel below the composer."""
     lines = pane.splitlines()
     rules = [index for index, line in enumerate(lines) if _agy_separator_line(line)]
     if len(rules) < 3 or not any(
-        _AGY_TASK_FOOTER_RE.search(line) for line in lines[rules[-1] + 1 :]
+        _AGY_TASK_FOOTER_RE.search(line) or _AGY_ACTIVE_MARKER in line
+        for line in lines[rules[-1] + 1 :]
     ):
-        return False
+        return 0
     rows = lines[rules[-2] + 1 : rules[-1]]
-    return _agy_task_panel(rows) and any(row.rstrip().endswith(" running") for row in rows)
+    if not _agy_task_panel(rows):
+        return 0
+    return sum(row.rstrip().endswith(" running") for row in rows)
 
 
 def _agy_turn_running(pane: str) -> bool:

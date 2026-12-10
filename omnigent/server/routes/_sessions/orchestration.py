@@ -63,6 +63,7 @@ from omnigent.entities.conversation import (
 from omnigent.entities.permission import SessionPermission
 from omnigent.entities.subagent_terminal import TurnIdentity
 from omnigent.errors import ElicitationDeclinedError, ErrorCode, OmnigentError, WrongReplicaError
+from omnigent.harness_aliases import harness_account_key
 from omnigent.harness_availability import (
     HARNESS_BINARY_MISSING,
     HARNESS_CLI_UNRESPONSIVE,
@@ -3166,7 +3167,8 @@ def _build_session_list_item(
             async_calls=pending_work.async_calls if pending_work else 0,
             sub_agents=pending_work.sub_agents if pending_work else 0,
             queued_inputs=pending_work.queued_inputs if pending_work else 0,
-            unknown=pending_work is None,
+            unknown=pending_work is None
+            or harness_account_key(harness or conv.harness_override) == "pi",
         )
     warm_harness = (
         keep_warm_harnesses.get((conv.agent_id, conv.harness_override, conv.sub_agent_name))
