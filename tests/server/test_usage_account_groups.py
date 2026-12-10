@@ -12,6 +12,7 @@ from fastapi import FastAPI
 from omnigent.server.agent_quota import QuotaContext
 from omnigent.server.auth import RESERVED_USER_LOCAL, UnifiedAuthProvider
 from omnigent.server.routes.agent_quota import create_agent_quota_router
+from omnigent.server.session_choice import TileLimits, tile_line
 from omnigent.stores.host_store import HostStore
 from omnigent.usage.contract import UsageReport, UsageReportV2
 from tests.server.test_agent_quota import (
@@ -1004,3 +1005,382 @@ def test_s5_metadata_only_group_heartbeat_in_codex_status(db_uri):
     assert limits["pool"] == "cx-meta"
     assert limits["windows"][0]["used_percent"] == 25.0
     assert limits["windows"][0]["duration_mins"] == 10080
+
+
+def test_s5_review_guards_tile_line_sticky_liveness_and_tie_breaks(db_uri):
+    service = service_with_store(db_uri)
+    # 1. Usable group with full non-deciding monthly window + members_unread group in tile_line.
+    service.report_account(
+        OWNER,
+        "m-pin",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "product": "claude",
+                "pinned_window": "weekly",
+                "windows": [
+                    {
+                        "id": "weekly",
+                        "kind": "weekly",
+                        "percent_used": 40.0,
+                        "resets_at": NOW + 4 * 86400,
+                    },
+                    {
+                        "id": "monthly",
+                        "kind": "monthly",
+                        "percent_used": 100.0,
+                        "resets_at": NOW + 10 * 86400,
+                    },
+                ],
+            }
+        ),
+        now=NOW,
+    )
+    service.report_account(
+        OWNER,
+        "grp-pin",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "account_group": {"members": [{"account_id": "m-pin"}]},
+            }
+        ),
+        now=NOW,
+    )
+    pin_reading = service.pool_readings(QuotaContext(OWNER, None), now=NOW)["grp-pin"]
+    assert tile_line(TileLimits(), pin_reading, None, NOW).state == "ok"
+
+    service.report_account(
+        OWNER,
+        "grp-unread-mix",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "account_group": {
+                    "members": [{"account_id": "m-full"}, {"account_id": "missing"}]
+                },
+            }
+        ),
+        now=NOW,
+    )
+    service.report_account(
+        OWNER,
+        "m-full",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "windows": [
+                    {
+                        "id": "weekly",
+                        "kind": "weekly",
+                        "percent_used": 100.0,
+                        "resets_at": NOW + 86400,
+                    }
+                ],
+            }
+        ),
+        now=NOW,
+    )
+    unread_mix = service.pool_readings(QuotaContext(OWNER, None), now=NOW)["grp-unread-mix"]
+    assert tile_line(TileLimits(), unread_mix, None, NOW).state == "unknown"
+
+    # 2 & 8. Sticky membership past 7d without group report + metadata heartbeat does not fake
+    # fresh quota observations when member has no windows.
+    service.report_account(
+        OWNER,
+        "grp-sticky",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "account_group": {"pick": "m-pin", "members": [{"account_id": "m-pin"}]},
+            }
+        ),
+        now=NOW,
+    )
+    service.report_account(
+        OWNER,
+        "grp-noquota",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW + 20,
+                "account_group": {"members": [{"account_id": "never-pushed"}]},
+            }
+        ),
+        now=NOW + 20,
+    )
+    noquota_tile = service.pool_readings(QuotaContext(OWNER, None), now=NOW + 20)["grp-noquota"]
+    assert noquota_tile._pool_observations is None
+
+    later = NOW + 8 * 86400
+    service.report_account(
+        OWNER,
+        "m-pin",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": later,
+                "product": "claude",
+                "pinned_window": "weekly",
+                "windows": [
+                    {
+                        "id": "weekly",
+                        "kind": "weekly",
+                        "percent_used": 25.0,
+                        "resets_at": later + 4 * 86400,
+                    }
+                ],
+            }
+        ),
+        now=later,
+    )
+    sticky_view = account(service.overview(OWNER, now=later), "grp-sticky")
+    assert sticky_view.state == "ok"
+    assert sticky_view.group is not None and sticky_view.group.pick_source == "soonest_reset"
+    assert "grp-sticky" in account(service.overview(OWNER, now=later), "m-pin").member_of
+
+    # 3. Rejected child group makes parent group classify child as unread.
+    service.report_account(
+        OWNER,
+        "child-rej",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": later,
+                "account_group": {"members": [{"account_id": "m-pin"}]},
+            }
+        ),
+        now=later,
+    )
+    service.report_account(
+        OWNER,
+        "child-rej",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": later + 1,
+                "fresh_until": later + 60,
+                "quota_source_rejection": {"last_valid_at": later, "reason": "bad"},
+            }
+        ),
+        now=later + 1,
+    )
+    service.report_account(
+        OWNER,
+        "parent-rej",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": later + 1,
+                "account_group": {"members": [{"account_id": "child-rej"}]},
+            }
+        ),
+        now=later + 1,
+    )
+    parent_tile = service.pool_readings(QuotaContext(OWNER, None), now=later + 1)["parent-rej"]
+    assert parent_tile.state == "unknown"
+    assert parent_tile.reason == "no_member_reading"
+
+
+def test_s5_route_strict_parsing_codex_parity_native_host_and_krill_tie(db_uri):
+    service = service_with_store(db_uri)
+    ep = "ep-112233445566"
+    # 4 & 6. Product equality required, provider slot endpoint decoded, models matched on model id,
+    # and native fallback respects host scoping + populates RouteView.
+    service.report_account(
+        OWNER,
+        "cx-ep",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "fresh_until": NOW + 600,
+                "route": {"product": "codex", "endpoint": ep, "models": []},
+                "windows": [
+                    {
+                        "id": "weekly",
+                        "kind": "weekly",
+                        "percent_used": 30.0,
+                        "resets_at": NOW + 86400,
+                    }
+                ],
+            }
+        ),
+        now=NOW,
+    )
+    service.report_account(
+        OWNER,
+        "ag-gem",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "fresh_until": NOW + 600,
+                "route": {"product": "antigravity", "models": ["gemini-"]},
+                "windows": [
+                    {
+                        "id": "weekly",
+                        "kind": "weekly",
+                        "percent_used": 20.0,
+                        "resets_at": NOW + 86400,
+                    }
+                ],
+            }
+        ),
+        now=NOW,
+    )
+    service.report_account(
+        OWNER,
+        "ag-catch",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "fresh_until": NOW + 600,
+                "route": {"product": "antigravity", "models": []},
+                "windows": [
+                    {
+                        "id": "weekly",
+                        "kind": "weekly",
+                        "percent_used": 50.0,
+                        "resets_at": NOW + 86400,
+                    }
+                ],
+            }
+        ),
+        now=NOW,
+    )
+    # Product-less route never wildcards a claim; [HOST, "codex", ep] matches ep;
+    # gemini-relay/claude-sonnet matches catch-all instead of models=["gemini-"].
+    assert service.resolve_quota_view(OWNER, "fallback", "gpt-5", NOW) is None
+    assert (
+        service.resolve_quota_view(OWNER, "fb", json.dumps([HOST, "codex", ep]), NOW).id == "cx-ep"
+    )  # type: ignore[union-attr]
+    ag_res = service.resolve_quota_view(
+        OWNER, "fb", json.dumps([HOST, "antigravity", "gemini-relay/claude-sonnet"]), NOW
+    )
+    assert ag_res is not None and ag_res.id == "ag-catch"
+
+    # Host B native claude snapshot must not satisfy a host A native lookup.
+    service.report(
+        OWNER,
+        "b" * 32,
+        "claude",
+        {
+            "provider": "Claude",
+            "captured_at": NOW,
+            "seven_day": {"used_percent": 15.0, "resets_at": NOW + 86400},
+        },
+    )
+    assert (
+        service.resolve_quota_view(
+            OWNER, "claude", json.dumps({"product": "claude", "host_id": HOST}), NOW
+        )
+        is None
+    )
+    host_b_native = service.resolve_quota_view(
+        OWNER, "claude", json.dumps({"product": "claude", "host_id": "b" * 32}), NOW
+    )
+    assert host_b_native is not None and host_b_native.route is not None
+
+    # 7. Equal-reset tie-breaker matches between implicit and explicit Krill (lowest used % wins).
+    for prefix, use_group in (("imp", False), ("exp", True)):
+        # Push into separate owners on the same migrated db_uri for isolation.
+        own = f"{OWNER}-{prefix}"
+        for idx, used_amt in enumerate((80, 10)):
+            service.report_account(
+                own,
+                f"gw-{idx:028x}",
+                UsageReportV2.model_validate(
+                    {
+                        "schema_version": 2,
+                        "observed_at": NOW,
+                        "source": "krill",
+                        "windows": [
+                            {
+                                "id": "card",
+                                "kind": "weekly",
+                                "used_value": used_amt,
+                                "limit_value": 100,
+                                "unit": "USD",
+                                "resets_at": NOW + 2 * 86400,
+                            }
+                        ],
+                    }
+                ),
+                now=NOW,
+            )
+        payload: dict[str, object] = {
+            "schema_version": 2,
+            "observed_at": NOW,
+            "source": "krill",
+            "windows": [
+                {
+                    "id": "card",
+                    "kind": "other",
+                    "used_value": 90,
+                    "limit_value": 200,
+                    "unit": "USD",
+                    "resets_at": NOW + 2 * 86400,
+                }
+            ],
+        }
+        if use_group:
+            payload["account_group"] = {
+                "members": [{"account_id": f"gw-{i:028x}"} for i in range(2)]
+            }
+        service.report_account(own, "krill", UsageReportV2.model_validate(payload), now=NOW)
+        assert account(service.overview(own, now=NOW), "krill").windows[0].percent_used == 10.0
+
+    # 5. Official Codex group (members_unread at T+20) vs native snapshot at T+10 agree.
+    codex_own = f"{OWNER}-codex-group"
+    service.report_account(
+        codex_own,
+        "codex-default",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW + 20,
+                "product": "codex",
+                "account_group": {
+                    "members": [{"account_id": "m-exhausted"}, {"account_id": "m-missing"}]
+                },
+            }
+        ),
+        now=NOW + 20,
+    )
+    service.report_account(
+        codex_own,
+        "m-exhausted",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW + 20,
+                "windows": [
+                    {
+                        "id": "weekly",
+                        "kind": "weekly",
+                        "percent_used": 100.0,
+                        "resets_at": NOW + 86400,
+                    }
+                ],
+            }
+        ),
+        now=NOW + 20,
+    )
+    native = {
+        "captured_at": NOW + 10,
+        "primary": {"used_percent": 10.0, "window_minutes": 300, "resets_at": NOW + 1800},
+    }
+    _, q = service.quotas(QuotaContext(codex_own, HOST, product="codex"), now=NOW + 20)
+    status = service.codex_rate_limits_for_session(
+        owner_id=codex_own, host_id=HOST, native_snapshot=native, now=NOW + 20
+    )
+    assert q["codex"].state == "unknown"
+    assert status["rate_limits"] is None
+    assert status["provider_usage_limits"] is None
