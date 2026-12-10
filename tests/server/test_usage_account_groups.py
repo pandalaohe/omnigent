@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import json
 import time
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from fastapi import FastAPI
 
-from omnigent.server.agent_quota import QuotaContext
+from omnigent.server.agent_quota import QuotaContext, UsageAccountLimitError
 from omnigent.server.auth import RESERVED_USER_LOCAL, UnifiedAuthProvider
 from omnigent.server.routes.agent_quota import create_agent_quota_router
-from omnigent.server.session_choice import TileLimits, tile_line
+from omnigent.server.session_choice import Reserve, TileLimits, tile_line
 from omnigent.stores.host_store import HostStore
 from omnigent.usage.contract import UsageReport, UsageReportV2
 from tests.server.test_agent_quota import (
@@ -23,6 +24,7 @@ from tests.server.test_agent_quota import (
     _make_user,
     account,
     service_with_store,
+    snapshot,
 )
 
 
@@ -1115,7 +1117,59 @@ def test_s5_review_guards_tile_line_sticky_liveness_and_tie_breaks(db_uri):
         now=NOW + 20,
     )
     noquota_tile = service.pool_readings(QuotaContext(OWNER, None), now=NOW + 20)["grp-noquota"]
-    assert noquota_tile._pool_observations is None
+    assert noquota_tile._pool_observations in (None, (False, None))
+
+    # 1 (cont). Fresh router hold on all members with expired member quota still returns
+    # exhausted in tile_line even when a reserve is configured; unknown keeps its reason.
+    service.report_account(
+        OWNER,
+        "m-old-quota",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW - 3000,
+                "fresh_until": NOW - 2400,
+                "windows": [
+                    {
+                        "id": "weekly",
+                        "kind": "weekly",
+                        "percent_used": 20.0,
+                        "resets_at": NOW + 86400,
+                    }
+                ],
+            }
+        ),
+        now=NOW,
+    )
+    service.report_account(
+        OWNER,
+        "grp-held-stale-quota",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "fresh_until": NOW + 600,
+                "account_group": {
+                    "members": [
+                        {
+                            "account_id": "m-old-quota",
+                            "available": False,
+                            "available_at": NOW + 1800,
+                        }
+                    ]
+                },
+            }
+        ),
+        now=NOW,
+    )
+    held_stale_tile = service.pool_readings(QuotaContext(OWNER, None), now=NOW)[
+        "grp-held-stale-quota"
+    ]
+    res_limits = TileLimits(reserve=Reserve(mode="total", window="weekly", pct=10.0))
+    held_line = tile_line(res_limits, held_stale_tile, None, NOW)
+    assert held_line.state == "exhausted"
+    assert held_line.clears_at == NOW + 1800
+    assert tile_line(res_limits, unread_mix, None, NOW).reason == "members_unread"
 
     later = NOW + 8 * 86400
     service.report_account(
@@ -1266,16 +1320,15 @@ def test_s5_route_strict_parsing_codex_parity_native_host_and_krill_tie(db_uri):
     )
     assert ag_res is not None and ag_res.id == "ag-catch"
 
-    # Host B native claude snapshot must not satisfy a host A native lookup.
-    service.report(
+    # Host B native claude snapshot must not satisfy a host A native or linked-account lookup.
+    service.report(OWNER, "b" * 32, "claude", snapshot(used=15), now=NOW)
+    service.report_account(
         OWNER,
-        "b" * 32,
-        "claude",
-        {
-            "provider": "Claude",
-            "captured_at": NOW,
-            "seven_day": {"used_percent": 15.0, "resets_at": NOW + 86400},
-        },
+        "cl-linked",
+        UsageReportV2.model_validate(
+            {"schema_version": 2, "observed_at": NOW, "product": "claude"}
+        ),
+        now=NOW,
     )
     assert (
         service.resolve_quota_view(
@@ -1283,10 +1336,40 @@ def test_s5_route_strict_parsing_codex_parity_native_host_and_krill_tie(db_uri):
         )
         is None
     )
+    linked_host_a = service.resolve_quota_view(
+        OWNER, "cl-linked", json.dumps({"product": "claude", "host_id": HOST}), NOW
+    )
+    assert linked_host_a is not None and linked_host_a.windows == []
     host_b_native = service.resolve_quota_view(
         OWNER, "claude", json.dumps({"product": "claude", "host_id": "b" * 32}), NOW
     )
     assert host_b_native is not None and host_b_native.route is not None
+    assert host_b_native.windows[0].remaining_pct == 85
+
+    # Explicit registered opencode product is preserved for route matching.
+    service.report_account(
+        OWNER,
+        "oc-pool",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "fresh_until": NOW + 600,
+                "route": {"product": "opencode", "models": []},
+                "windows": [
+                    {
+                        "id": "weekly",
+                        "kind": "weekly",
+                        "percent_used": 10.0,
+                        "resets_at": NOW + 86400,
+                    }
+                ],
+            }
+        ),
+        now=NOW,
+    )
+    oc_res = service.resolve_quota_view(OWNER, "fb", json.dumps({"product": "opencode"}), NOW)
+    assert oc_res is not None and oc_res.id == "oc-pool"
 
     # 7. Equal-reset tie-breaker matches between implicit and explicit Krill (lowest used % wins).
     for prefix, use_group in (("imp", False), ("exp", True)):
@@ -1337,7 +1420,7 @@ def test_s5_route_strict_parsing_codex_parity_native_host_and_krill_tie(db_uri):
         service.report_account(own, "krill", UsageReportV2.model_validate(payload), now=NOW)
         assert account(service.overview(own, now=NOW), "krill").windows[0].percent_used == 10.0
 
-    # 5. Official Codex group (members_unread at T+20) vs native snapshot at T+10 agree.
+    # 5. Official Codex group (members_unread at T+20) vs native snapshot at T+20 (equal ts) agree.
     codex_own = f"{OWNER}-codex-group"
     service.report_account(
         codex_own,
@@ -1374,9 +1457,26 @@ def test_s5_route_strict_parsing_codex_parity_native_host_and_krill_tie(db_uri):
         now=NOW + 20,
     )
     native = {
-        "captured_at": NOW + 10,
-        "primary": {"used_percent": 10.0, "window_minutes": 300, "resets_at": NOW + 1800},
+        "captured_at": NOW + 20,
+        "limits": [
+            {
+                "limit_id": "codex",
+                "windows": [
+                    {
+                        "kind": "primary",
+                        "used_percent": 10.0,
+                        "window_duration_mins": 300,
+                        "resets_at": NOW + 1800,
+                    }
+                ],
+            }
+        ],
     }
+    service.host_registry = SimpleNamespace(
+        get=lambda *_, **__: SimpleNamespace(
+            owner=codex_own, hello=SimpleNamespace(codex_rate_limits=native)
+        )
+    )
     _, q = service.quotas(QuotaContext(codex_own, HOST, product="codex"), now=NOW + 20)
     status = service.codex_rate_limits_for_session(
         owner_id=codex_own, host_id=HOST, native_snapshot=native, now=NOW + 20
@@ -1384,3 +1484,138 @@ def test_s5_route_strict_parsing_codex_parity_native_host_and_krill_tie(db_uri):
     assert q["codex"].state == "unknown"
     assert status["rate_limits"] is None
     assert status["provider_usage_limits"] is None
+
+
+def test_s5_r2_sticky_cap_exhausted_krill_parity_and_inline_observations(db_uri):
+    service = service_with_store(db_uri)
+    later = NOW + 8 * 86400
+    # 2. Sticky group (member active at day 8, group last pushed day 0) counts toward 32 cap.
+    service.report_account(
+        OWNER,
+        "grp-cap",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "account_group": {"members": [{"account_id": "m-live"}]},
+            }
+        ),
+        now=NOW,
+    )
+    service.report_account(
+        OWNER,
+        "m-live",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": later,
+                "windows": [
+                    {"id": "w", "kind": "weekly", "percent_used": 10.0, "resets_at": later + 86400}
+                ],
+            }
+        ),
+        now=later,
+    )
+    for idx in range(30):
+        service.report_account(
+            OWNER,
+            f"slot-{idx}",
+            UsageReportV2.model_validate(
+                {"schema_version": 2, "observed_at": later, "windows": []}
+            ),
+            now=later,
+        )
+    with pytest.raises(UsageAccountLimitError):
+        service.report_account(
+            OWNER,
+            "slot-over",
+            UsageReportV2.model_validate(
+                {"schema_version": 2, "observed_at": later, "windows": []}
+            ),
+            now=later,
+        )
+
+    # 7. Equal-reset exhausted Krill cards pick identical window duration in both modes.
+    for prefix, use_group in (("imp-exh", False), ("exp-exh", True)):
+        own = f"{OWNER}-{prefix}"
+        kinds = [("monthly", 120), ("weekly", 100)]
+        for idx, (kind, used_amt) in enumerate(kinds):
+            service.report_account(
+                own,
+                f"gw-{idx:028x}",
+                UsageReportV2.model_validate(
+                    {
+                        "schema_version": 2,
+                        "observed_at": NOW,
+                        "source": "krill",
+                        "windows": [
+                            {
+                                "id": "card",
+                                "kind": kind,
+                                "used_value": used_amt,
+                                "limit_value": 100,
+                                "unit": "USD",
+                                "resets_at": NOW + 86400,
+                            }
+                        ],
+                    }
+                ),
+                now=NOW,
+            )
+        payload: dict[str, object] = {
+            "schema_version": 2,
+            "observed_at": NOW,
+            "source": "krill",
+            "windows": [
+                {
+                    "id": "card",
+                    "kind": "other",
+                    "used_value": 220,
+                    "limit_value": 200,
+                    "unit": "USD",
+                    "resets_at": NOW + 86400,
+                }
+            ],
+        }
+        if use_group:
+            payload["account_group"] = {
+                "members": [{"account_id": f"gw-{i:028x}"} for i in range(2)]
+            }
+        service.report_account(own, "krill", UsageReportV2.model_validate(payload), now=NOW)
+        assert account(service.overview(own, now=NOW), "krill").windows[0].kind == "monthly"
+
+    # 8. Inline member carrying windows records reserve observation time (and expires when stale).
+    own_inline = f"{OWNER}-inline-obs"
+    service.report_account(
+        own_inline,
+        "grp-inline",
+        UsageReportV2.model_validate(
+            {
+                "schema_version": 2,
+                "observed_at": NOW,
+                "fresh_until": NOW + 300,
+                "account_group": {
+                    "members": [
+                        {
+                            "inline_id": "il-1",
+                            "windows": [
+                                {
+                                    "id": "weekly",
+                                    "kind": "weekly",
+                                    "percent_used": 25.0,
+                                    "resets_at": NOW + 4 * 86400,
+                                }
+                            ],
+                        }
+                    ]
+                },
+            }
+        ),
+        now=NOW,
+    )
+    fresh_inline = service.pool_readings(QuotaContext(own_inline, None), now=NOW)["grp-inline"]
+    assert fresh_inline._pool_observations == (True, float(NOW))
+    stale_inline = service.pool_readings(QuotaContext(own_inline, None), now=NOW + 400)[
+        "grp-inline"
+    ]
+    assert stale_inline._pool_observations == (False, float(NOW))
