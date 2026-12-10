@@ -571,6 +571,7 @@ def test_page_clearance_uses_shared_threshold(
             "/v1/info",
             {"accounts_enabled": False, "single_user": False, "features": {}},
         )
+        browser_contract.json("/auth/users", {"users": []})
     elif route == "/settings/cold-archive":
         browser_contract.json(
             "/v1/info",
@@ -604,7 +605,6 @@ def test_page_clearance_uses_shared_threshold(
                 "months": [],
             },
         )
-        browser_contract.json("/auth/users", {"users": []})
     elif route == "/tasks/layout-example":
         browser_contract.json(
             "/v1/scheduled-tasks/layout-example",
@@ -649,6 +649,9 @@ def test_page_clearance_uses_shared_threshold(
         expect(page.get_by_text("Total cost", exact=True)).to_be_visible()
     elif route == "/system":
         expect(page.get_by_text("No hosts connected.", exact=True)).to_be_visible()
+    elif route == "/settings/members":
+        # Settle the member list fetch; a late refetch would fire after the mocks are gone.
+        expect(page.get_by_text("No members yet.", exact=True)).to_be_visible()
     pinned_settings_sidebar = route.startswith("/settings/") and route != "/settings/system-status"
     menu_label = "Open settings menu" if pinned_settings_sidebar else "Open sidebar"
     first_disjoint = 768
