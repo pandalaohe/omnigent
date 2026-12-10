@@ -21,7 +21,7 @@ def usage_models(
     host_id: str | None = None,
     **range_options: Any,
 ) -> dict[str, Any]:
-    overview = service.overview(owner, include_marks=False)
+    overview = service.overview(owner, include_marks=False, now=range_options.get("now"))
     account = next((view for view in overview.accounts if view.id == account_id), None)
     if account is None:
         raise LookupError("Usage account not found")
@@ -29,7 +29,6 @@ def usage_models(
         owner,
         account=account_id,
         include_models=True,
-        now=overview.generated_at,
         overview=overview,
         **range_options,
     )
