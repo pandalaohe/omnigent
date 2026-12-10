@@ -406,7 +406,6 @@ from omnigent.session_default_modes import (
     SPEED_TIER_REQUESTED_LABEL_KEY,
     valid_speed_tier,
 )
-from omnigent.session_liveness import LivenessInputs
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.comment_store import CommentStore
@@ -4015,17 +4014,7 @@ def register_core_routes(
                     LEVEL_OWNER,
                 )
             resp.permission_level = grant.level
-        # The create result is authoritative; the refresh need not read the new row back.
-        session_live_state.note_liveness_edge(
-            resp.id,
-            known=LivenessInputs(
-                archived=conv.archived,
-                root_conversation_id=conv.root_conversation_id,
-                parent_conversation_id=conv.parent_conversation_id,
-                updated_at=conv.updated_at,
-                agent_id=conv.agent_id,
-            ),
-        )
+        session_live_state.note_liveness_edge(resp.id)
         if launching_task is not None and conv is not None and source is not None:
             from omnigent.server.scheduled.run_sharing import share_launched_session
 
