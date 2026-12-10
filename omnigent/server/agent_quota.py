@@ -70,11 +70,13 @@ from omnigent.usage.analysis import (
     pool_catalog,
 )
 from omnigent.usage.contract import (
+    AccountGroupSection,
     AnalysisAccountTotal,
     AnalysisParentTotal,
     AnalysisSpan,
     PoolTotalView,
     QuotaSourceRejection,
+    RouteClaim,
     UsageAccountView,
     UsageAnalysisView,
     UsageHostView,
@@ -125,6 +127,10 @@ class UsageStorageUnavailableError(RuntimeError):
     """Writer admission requires a complete reading of durable account authority."""
 
 
+class UsageAccountGroupError(ValueError):
+    """An account group or route claim violates structural or uniqueness rules."""
+
+
 def _fresh(snapshot: dict[str, Any], now: float) -> bool:
     if not accept_snapshot(snapshot.get("captured_at"), now=now):
         return False
@@ -164,15 +170,22 @@ def _first_account_observation(record: dict[str, Any], default: float) -> float:
 
 
 def _silent_account(record: dict[str, Any], now: float) -> bool:
-    balances = (record.get("sections") or {}).get("balances") or {}
+    sections = record.get("sections") or {}
+    balances = sections.get("balances") or {}
     report = record.get("report")
+    group_section = sections.get("account_group") or {}
+    route_section = sections.get("route") or {}
     has_quota_reading = (
         report is None or report.get("windows") or record.get("activity_writer") == "otlp"
     )
+    has_group = isinstance(report, dict) and report.get("account_group") is not None
+    has_route = isinstance(report, dict) and report.get("route") is not None
     latest = max(
         float(record.get("read_at") or 0) if has_quota_reading else 0,
         float(balances.get("read_at") or 0),
         float(record.get("last_activity_read_at") or 0),
+        float(group_section.get("observed_at") or 0) if has_group else 0,
+        float(route_section.get("observed_at") or 0) if has_route else 0,
     )
     return (latest or _first_account_observation(record, now)) < now - _ACCOUNT_SILENCE_SECONDS
 
@@ -1169,6 +1182,90 @@ class AgentQuotaService:
         if active >= 32:
             raise UsageAccountLimitError("at most 32 active usage accounts per owner")
 
+    def _check_account_group_hierarchy(
+        self, scope: tuple[int, str], group_id: str, group: AccountGroupSection
+    ) -> None:
+        if any(member.account_id == group_id for member in group.members):
+            raise UsageAccountGroupError("account_group cannot include itself")
+        with self._lock:
+            children_of: dict[str, list[str]] = {}
+            for key, rec in self._accounts.items():
+                if key[:2] != scope:
+                    continue
+                raw_group = (rec.get("report") or {}).get("account_group")
+                if isinstance(raw_group, dict):
+                    children_of[key[2]] = [
+                        member["account_id"]
+                        for member in raw_group.get("members") or []
+                        if isinstance(member, dict) and isinstance(member.get("account_id"), str)
+                    ]
+        children_of[group_id] = [
+            member.account_id for member in group.members if member.account_id is not None
+        ]
+        group_nodes = set(children_of)
+        depths: dict[str, int] = {}
+        visiting: set[str] = set()
+
+        def group_depth(node: str) -> int:
+            if node in depths:
+                return depths[node]
+            if node in visiting:
+                raise UsageAccountGroupError("account_group cannot contain a cycle")
+            visiting.add(node)
+            child_depth = max(
+                (group_depth(child) for child in children_of[node] if child in group_nodes),
+                default=0,
+            )
+            visiting.remove(node)
+            depths[node] = 1 + child_depth
+            return depths[node]
+
+        for node in group_nodes:
+            if group_depth(node) > 2:
+                raise UsageAccountGroupError("account_group nesting cannot exceed depth 2")
+
+    def _check_route_claim_uniqueness(
+        self,
+        scope: tuple[int, str],
+        account_id: str,
+        claim: RouteClaim,
+        publisher: str | None,
+        now: float,
+    ) -> None:
+        if claim.models or publisher is None:
+            return
+        target_sig = (
+            claim.product,
+            claim.host_id,
+            claim.endpoint,
+            tuple(sorted(claim.model_prefixes)),
+            bool(claim.launcher),
+        )
+        with self._lock:
+            for key, rec in self._accounts.items():
+                if key[:2] != scope or key[2] == account_id or _silent_account(rec, now):
+                    continue
+                other_route = (rec.get("report") or {}).get("route")
+                if not isinstance(other_route, dict):
+                    continue
+                other_section = (rec.get("sections") or {}).get("route") or {}
+                if other_section.get("cleared"):
+                    continue
+                other_source = other_section.get("source") or rec.get("source")
+                if other_source != publisher or other_route.get("models"):
+                    continue
+                other_sig = (
+                    other_route.get("product"),
+                    other_route.get("host_id"),
+                    other_route.get("endpoint"),
+                    tuple(sorted(other_route.get("model_prefixes") or ())),
+                    bool(other_route.get("launcher")),
+                )
+                if other_sig == target_sig:
+                    raise UsageAccountGroupError(
+                        "duplicate catch-all bucket for the same route and publisher"
+                    )
+
     def note_otlp_issue(
         self, owner: str, account_id: str, kind: str, *, metric: str | None = None
     ) -> None:
@@ -1290,6 +1387,9 @@ class AgentQuotaService:
         record.setdefault(
             "activity_schema_version", (record.get("report") or {}).get("schema_version", 1)
         )
+        older_report = previous is not None and observed < float(
+            previous.get("last_report_at") or previous.get("last_attempt_at") or 0
+        )
         if report.quota_source_rejection is None:
             record["last_report_at"] = max(
                 observed, float(record.get("last_report_at") or record.get("last_attempt_at") or 0)
@@ -1299,7 +1399,7 @@ class AgentQuotaService:
         stored.pop("activity", None)
         stored.update(schema_version=2)
         if report.quota_source_rejection is None:
-            stored["observed_at"] = observed
+            stored["observed_at"] = max(observed, float(stored.get("observed_at") or 0))
         else:
             stored.setdefault("observed_at", observed)
         fields = report.model_fields_set
@@ -1315,6 +1415,8 @@ class AgentQuotaService:
             "fresh_until",
             "quota_source_rejection",
             "quota_lockout_retirement",
+            "account_group",
+            "route",
         }:
             if name != "pool_relation" or data[name] is not None:
                 stored[name] = data[name]
@@ -1325,12 +1427,24 @@ class AgentQuotaService:
             if account_id in {agent.key for agent in native_agents()}:
                 record["product"] = account_id
         previous_host = record.get("host_id")
-        record["host_id"] = stored.get("host_id") or previous_host
-        source = report.source or (event or {}).get("source") or record.get("source") or source
-        if source is not None and report.quota_source_rejection is None:
-            record["source"] = str(source)[:64]
+        if older_report and previous_host is not None:
+            stored["host_id"] = previous_host
+            record["host_id"] = previous_host
+        else:
+            record["host_id"] = stored.get("host_id") or previous_host
+        incoming_source = report.source or (event or {}).get("source") or source
+        effective_source = incoming_source or record.get("source")
+        if (
+            effective_source is not None
+            and report.quota_source_rejection is None
+            and (not older_report or record.get("source") is None)
+        ):
+            record["source"] = str(effective_source)[:64]
             record["source_at"] = observed
             stored["source"] = record["source"]
+        elif record.get("source") is not None:
+            stored["source"] = record["source"]
+        source = effective_source
         reading_sections = fields & {"windows", "balances"}
         if report.status == "unavailable" and not reading_sections:
             reading_sections = {"windows", "balances"}
@@ -1439,6 +1553,44 @@ class AgentQuotaService:
             if name == "windows":
                 windows_changed = True
                 record.update(section)
+        for name in ("account_group", "route"):
+            if name not in fields:
+                continue
+            section = dict(sections.get(name) or {})
+            last_attempt = float(section.get("last_attempt_at") or section.get("observed_at") or 0)
+            if observed < last_attempt:
+                outcome.older_sections.append(name)
+                continue
+            value = getattr(report, name)
+            if value is None:
+                stored.pop(name, None)
+                sections[name] = {
+                    "observed_at": observed,
+                    "last_attempt_at": observed,
+                    "cleared": True,
+                }
+                continue
+            if name == "account_group":
+                assert isinstance(value, AccountGroupSection)
+                self._check_account_group_hierarchy(key[:2], account_id, value)
+                publisher = None
+            else:
+                assert isinstance(value, RouteClaim)
+                publisher = str(incoming_source)[:64] if incoming_source is not None else source
+                self._check_route_claim_uniqueness(key[:2], account_id, value, publisher, now)
+            stored[name] = value.model_dump(mode="json", exclude_none=True)
+            section_fresh_until = (
+                min(float(report.fresh_until), observed + 600.0)
+                if report.fresh_until is not None
+                else observed + 600.0
+            )
+            sections[name] = {
+                "observed_at": observed,
+                "last_attempt_at": observed,
+                "fresh_until": section_fresh_until,
+                "host_id": report.host_id or previous_host,
+                **({"source": publisher} if publisher is not None else {}),
+            }
         record["sections"] = sections
         previous_rejection = record.get("quota_source_rejection") or {}
         rejection = report.quota_source_rejection
@@ -4611,7 +4763,11 @@ class AgentQuotaService:
         report = record.get("report")
         snapshot = record.get("snapshot")
         windows = (
-            report.get("windows")
+            {
+                "windows": report.get("windows"),
+                "account_group": report.get("account_group"),
+                "route": report.get("route"),
+            }
             if isinstance(report, dict)
             else snapshot.get("windows", snapshot.get("limits"))
             if isinstance(snapshot, dict)

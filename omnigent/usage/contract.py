@@ -12,6 +12,7 @@ from pydantic import (
     Field,
     HttpUrl,
     PrivateAttr,
+    StrictBool,
     StrictFloat,
     StrictInt,
     computed_field,
@@ -26,6 +27,12 @@ _Id = Annotated[
     str,
     Field(min_length=1, max_length=32, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$"),
 ]
+_MemberId = Annotated[
+    str,
+    Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$"),
+]
+_EndpointId = Annotated[str, Field(pattern=r"^ep-[0-9a-f]{12}$")]
+_NonEmptyText = Annotated[str, Field(min_length=1, max_length=128)]
 _Number = Annotated[StrictFloat | StrictInt, Field(allow_inf_nan=False)]
 
 
@@ -256,7 +263,9 @@ class WriteOutcome(BaseModel):
     held: list[EntryOutcome] = Field(default_factory=list)
     skipped: list[EntryOutcome] = Field(default_factory=list)
     warnings: list[EntryOutcome] = Field(default_factory=list)
-    older_sections: list[Literal["windows", "balances"]] = Field(default_factory=list)
+    older_sections: list[Literal["windows", "balances", "account_group", "route"]] = Field(
+        default_factory=list
+    )
 
     @model_serializer(mode="wrap")
     def serialize_outcome(self, handler):
@@ -317,6 +326,80 @@ class QuotaLockoutRetirement(BaseModel):
     published_at: Annotated[StrictFloat, Field(gt=0, allow_inf_nan=False)]
 
 
+class GroupMember(BaseModel):
+    """One member inside an account group declaration."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    account_id: _Id | None = None
+    inline_id: _MemberId | None = None
+    label: str | None = Field(default=None, max_length=64)
+    available: StrictBool | None = None
+    available_at: Annotated[_Number, Field(gt=0)] | None = None
+    windows: Annotated[list[UsageWindow], Field(max_length=4)] = Field(default_factory=list)
+    advisory: str | None = Field(default=None, max_length=128)
+
+    @property
+    def member_id(self) -> str:
+        """Return the member's unique identifier within its group."""
+        identifier = self.account_id if self.account_id is not None else self.inline_id
+        assert identifier is not None
+        return identifier
+
+    @model_validator(mode="after")
+    def validate_member(self) -> GroupMember:
+        if (self.account_id is None) == (self.inline_id is None):
+            raise ValueError("a group member must set exactly one of account_id or inline_id")
+        window_ids = [window.id for window in self.windows]
+        if len(window_ids) != len(set(window_ids)):
+            raise ValueError("member window ids must be unique")
+        return self
+
+
+class AccountGroupSection(BaseModel):
+    """Optional report-v2 section declaring a router-managed account group."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    bucket: _Id | None = None
+    members: Annotated[list[GroupMember], Field(min_length=1, max_length=16)]
+    pick: _MemberId | None = None
+
+    @model_validator(mode="after")
+    def validate_group(self) -> AccountGroupSection:
+        member_ids = [member.member_id for member in self.members]
+        if len(member_ids) != len(set(member_ids)):
+            raise ValueError("duplicate member ids")
+        if self.pick is not None and self.pick not in member_ids:
+            raise ValueError("pick must name a listed member")
+        return self
+
+
+class RouteClaim(BaseModel):
+    """Optional report-v2 claim binding launches on a route to an account or group."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    product: str = Field(min_length=1, max_length=64)
+    host_id: str | None = Field(default=None, min_length=1, max_length=128)
+    endpoint: _EndpointId | None = None
+    model_prefixes: Annotated[list[_NonEmptyText], Field(max_length=32)] = Field(
+        default_factory=list
+    )
+    launcher: StrictBool = False
+    models: Annotated[list[_NonEmptyText], Field(max_length=32)] = Field(default_factory=list)
+    limit_codes: Annotated[
+        list[Annotated[str, Field(min_length=1, max_length=64)]], Field(max_length=32)
+    ] = Field(default_factory=list)
+    default_hold_s: Annotated[_Number, Field(gt=0, le=31_622_400)] | None = None
+
+    @model_validator(mode="after")
+    def validate_claim(self) -> RouteClaim:
+        if self.launcher and self.host_id is None:
+            raise ValueError("launcher route claim requires host_id")
+        return self
+
+
 class UsageReportV2(_ReportFields):
     schema_version: Literal[2]
     windows: Annotated[list[UsageWindow], Field(max_length=16)] = Field(default_factory=list)
@@ -326,6 +409,8 @@ class UsageReportV2(_ReportFields):
     source: str | None = Field(default=None, max_length=64)
     # Optional: an older reporter omits it, which never erases a stored relation.
     pool_relation: PoolRelationClaim | None = None
+    account_group: AccountGroupSection | None = None
+    route: RouteClaim | None = None
     quota_source_rejection: QuotaSourceRejection | None = None
     quota_lockout_retirement: QuotaLockoutRetirement | None = None
 
@@ -334,7 +419,15 @@ class UsageReportV2(_ReportFields):
         rejection = self.quota_source_rejection
         if rejection is not None and (
             self.model_fields_set
-            & {"windows", "balances", "activity", "pinned_window", "pool_relation"}
+            & {
+                "windows",
+                "balances",
+                "activity",
+                "pinned_window",
+                "pool_relation",
+                "account_group",
+                "route",
+            }
             or self.status != "available"
             or (rejection.last_valid_at is not None and rejection.last_valid_at > self.observed_at)
         ):
