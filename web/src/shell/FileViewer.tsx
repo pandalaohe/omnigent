@@ -566,12 +566,20 @@ function FileViewerBody({
   // effects below only force it open, never closed, so a restored-open value
   // survives and a restored-closed value can still be opened by ?comment=.
   const [commentsOpen, setCommentsOpen] = useState(false);
+  const [addressError, setAddressError] = useState<string | null>(null);
+  // Bumped on close, session switch, viewer off-screen, unmount, and each new
+  // Address All attempt so an older in-flight send never mutates a later visit.
+  const addressAttemptRef = useRef(0);
   const commentsOpenRef = useRef(false);
   const isEditorDirtyRef = useRef(false);
   const changeCommentsOpen = useCallback(
     (next: boolean) => {
       commentsOpenRef.current = next;
       setCommentsOpen(next);
+      if (!next) {
+        addressAttemptRef.current += 1;
+        setAddressError(null);
+      }
       onUnsafeToUnmountChange?.(next || isEditorDirtyRef.current);
     },
     [onUnsafeToUnmountChange],
@@ -890,6 +898,25 @@ function FileViewerBody({
     }
     prevOpenRef.current = open;
   }, [open]);
+  // Invalidate any pending Address All attempt in the layout phase (before
+  // microtasks/paint) when the viewer goes off screen, switches session, or
+  // unmounts so late settlement never closes or alerts a subsequent visit.
+  useLayoutEffect(() => {
+    if (!open || !mediaActive) {
+      addressAttemptRef.current += 1;
+      setAddressError(null);
+    }
+  }, [open, mediaActive]);
+  useLayoutEffect(() => {
+    addressAttemptRef.current += 1;
+    setAddressError(null);
+  }, [conversationId]);
+  useLayoutEffect(
+    () => () => {
+      addressAttemptRef.current += 1;
+    },
+    [],
+  );
   // Mark the panel as initialized once comment data arrives so re-navigating
   // between files doesn't reset the user's manual open/close choice.
   useEffect(() => {
@@ -2772,9 +2799,34 @@ function FileViewerBody({
             canAddress={canEdit && sender !== null}
             addressCount={addressableCommentIds.length}
             addressFileCount={addressableFileCount}
+            addressError={addressError}
             onAddressAll={() => {
               if (!sender || addressableCommentIds.length === 0) return;
-              sender.mutate({ comment_ids: addressableCommentIds });
+              const attempt = ++addressAttemptRef.current;
+              setAddressError(null);
+              // Await mutateAsync directly rather than mutate's per-call options:
+              // annotation submissions share the same CommentSender mutation and
+              // overwrite TanStack Query's observer callbacks if they overlap.
+              void sender.mutateAsync({ comment_ids: addressableCommentIds }).then(
+                (result) => {
+                  if (addressAttemptRef.current !== attempt) return;
+                  if (result?.delivered === false) {
+                    setAddressError(
+                      "The message didn't reach the agent; the comments stay unhandled.",
+                    );
+                    return;
+                  }
+                  changeCommentsOpen(false);
+                },
+                (error) => {
+                  if (addressAttemptRef.current !== attempt) return;
+                  setAddressError(
+                    error instanceof Error && error.message
+                      ? error.message
+                      : "Couldn't send comments.",
+                  );
+                },
+              );
             }}
             onClickComment={(comment) => {
               // A data table can't show comment anchors, so picking a comment
