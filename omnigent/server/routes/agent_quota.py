@@ -295,7 +295,7 @@ def create_agent_quota_router(
             now=now,
             settings=settings,
             choice_state=state_for(request.app),
-            readings=dict(readings),
+            readings=readings,
         )
         result["savedRevision"] = saved.revision
         result["limitsVaryByCandidate"] = bool(

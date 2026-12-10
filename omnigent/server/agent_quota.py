@@ -359,8 +359,7 @@ def _quota_window_inputs(window: UsageWindow, now: float) -> tuple[float | None,
     """Used percent and length for pace, filled from amounts and the period kind."""
     used = window.percent_used
     if used is None and window.used_value is not None and window.limit_value:
-        if window.limit_value > 0:
-            used = max(0.0, min(100.0, 100 * window.used_value / window.limit_value))
+        used = max(0.0, min(100.0, window.used_value / window.limit_value * 100))
     minutes = window.window_minutes or _KIND_MINUTES.get(window.kind)
     if minutes:
         return used, float(minutes) * 60
@@ -2987,27 +2986,7 @@ class AgentQuotaService:
                     else None
                 )
                 account.freshness = "old" if account.read_at is not None else "none"
-        if include_marks and self.usage_enabled and self.hours_store is not None:
-            # The marks fold reads the display view; reuse this one when it is that view.
-            display = (
-                UsageOverview(generated_at=now, tiers=asdict(tiers), accounts=accounts, agents={})
-                if display_source_rejections
-                else None
-            )
-            try:
-                projected = self.activity(
-                    owner,
-                    range_key="h24",
-                    now=now,
-                    record_evidence=record_evidence,
-                    overview=display,
-                )
-                marks = {item["account"]: item["error_mark"] for item in projected["accounts"]}
-                for account in accounts:
-                    account.mark = marks.get(account.id)
-            except Exception:
-                _logger.warning("Could not read usage error marks", exc_info=True)
-        return UsageOverview(
+        result = UsageOverview(
             generated_at=now,
             tiers=asdict(tiers),
             accounts=accounts,
@@ -3015,6 +2994,22 @@ class AgentQuotaService:
                 agent.key: asdict(quotas.get(agent.key, missing)) for agent in native_agents()
             },
         )
+        if include_marks and self.usage_enabled and self.hours_store is not None:
+            # The marks fold reads the display view; reuse this one when it is that view.
+            try:
+                projected = self.activity(
+                    owner,
+                    range_key="h24",
+                    now=now,
+                    record_evidence=record_evidence,
+                    overview=result if display_source_rejections else None,
+                )
+                marks = {item["account"]: item["error_mark"] for item in projected["accounts"]}
+                for account in accounts:
+                    account.mark = marks.get(account.id)
+            except Exception:
+                _logger.warning("Could not read usage error marks", exc_info=True)
+        return result
 
     def _activity_meters(self, owner: str) -> dict[tuple[str, str], set[str | None]]:
         from omnigent.runtime.instruction_layers import quota_product_for_harness
