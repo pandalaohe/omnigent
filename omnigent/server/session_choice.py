@@ -2668,7 +2668,7 @@ class ProviderAttempt:
     response_id: str
     generation: int
     started_at: float
-    pool: str
+    pool: str | None
     route: str
     observed_route: str
     route_pools: Mapping[str, str]
