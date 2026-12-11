@@ -10576,6 +10576,7 @@ function nativeSendForPendingId(state: ChatState | null, pendingId: string): str
     if (block.type === "error" && block.unansweredSend?.draft?.nativePendingId === pendingId)
       return block.unansweredSend.stableId;
   }
+  return undefined;
 }
 
 async function expireNativeSendWait(wait: NativeSendWait): Promise<void> {

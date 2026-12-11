@@ -1701,7 +1701,10 @@ function UserBubble({
           <UndeliveredMessageNotice sessionId={sessionId} text={text} content={bubble.content} />
         )}
         {bubble.pending && (bubble.stillSending || bubble.sendingSinceMs !== undefined) && (
-          <PendingSendIndicator sinceMs={bubble.sendingSinceMs} sessionId={sessionId} />
+          <PendingSendIndicator
+            sinceMs={bubble.sendingSinceMs}
+            sessionId={sessionId ?? undefined}
+          />
         )}
         {visibilityToggle}
         <div className="flex max-w-full items-center justify-end gap-3 pt-1 mobile-app:py-0">
