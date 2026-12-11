@@ -138,6 +138,11 @@ SCHEDULED_TASK_OVERLAP_MODE: dict[str, int] = {
     "queue": 3,
 }
 
+SCHEDULED_TASK_RUN_PLACEMENT: dict[str, int] = {
+    "separate": 1,
+    "under_lead": 2,
+}
+
 SCHEDULED_TASK_RUN_STATUS: dict[str, int] = {
     "scheduled": 1,
     "running": 2,
@@ -415,6 +420,16 @@ def encode_scheduled_task_overlap_mode(name: str) -> int:
 def decode_scheduled_task_overlap_mode(code: int) -> str:
     """Decode a ``scheduled_tasks.overlap_mode`` int code to its name."""
     return _decode(SCHEDULED_TASK_OVERLAP_MODE, code, field="scheduled_tasks.overlap_mode")
+
+
+def encode_scheduled_task_run_placement(name: str) -> int:
+    """Encode a ``scheduled_tasks.run_placement`` name to its int code."""
+    return _encode(SCHEDULED_TASK_RUN_PLACEMENT, name, field="scheduled_tasks.run_placement")
+
+
+def decode_scheduled_task_run_placement(code: int) -> str:
+    """Decode a ``scheduled_tasks.run_placement`` int code to its name."""
+    return _decode(SCHEDULED_TASK_RUN_PLACEMENT, code, field="scheduled_tasks.run_placement")
 
 
 def encode_scheduled_task_run_status(name: str) -> int:

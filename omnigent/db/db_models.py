@@ -2885,6 +2885,8 @@ class SqlScheduledTask(OmnigentBase):
     :param overlap_mode: What a due occurrence does while the task's previous
         run is still going: start anyway (1, the default), be skipped (2) or
         wait in a queue (3).
+    :param run_placement: Where each new run starts — ``separate`` (1) or
+        ``under_lead`` (2). ``None`` reads as ``separate``.
     :param created_at: Unix epoch seconds at row creation.
     :param updated_at: Unix epoch seconds of the last write, or ``None`` if the
         row has never been updated.
@@ -2992,6 +2994,10 @@ class SqlScheduledTask(OmnigentBase):
     max_retries: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="0")
     # Stable int code: allow=1, skip=2, queue=3.
     overlap_mode: Mapped[int] = mapped_column(SmallInteger, nullable=False, server_default="1")
+    # Stable int code (see omnigent.db.enum_codecs SCHEDULED_TASK_RUN_PLACEMENT:
+    # separate=1, under_lead=2). NULL reads as separate so existing rows need
+    # no backfill.
+    run_placement: Mapped[int | None] = mapped_column(SmallInteger, nullable=True)
     created_at: Mapped[int] = mapped_column(BigInteger)
     updated_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
@@ -3012,6 +3018,7 @@ class SqlScheduledTask(OmnigentBase):
         CheckConstraint(
             "typeof(max_retries) = 'integer'", name="ck_scheduled_tasks_max_retries_integer"
         ).ddl_if(callable_=_on_sqlite_family),
+        CheckConstraint("run_placement IN (1, 2)", name="ck_scheduled_tasks_run_placement"),
         Index("ix_scheduled_tasks_due", "state", "next_run_at", "workspace_id", "id"),
         # Covers a user's task listing ordered by creation time.
         Index(

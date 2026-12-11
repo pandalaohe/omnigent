@@ -52,6 +52,7 @@ from omnigent.db.enum_codecs import (
     decode_scheduled_task_execution_target,
     decode_scheduled_task_kind,
     decode_scheduled_task_overlap_mode,
+    decode_scheduled_task_run_placement,
     decode_scheduled_task_run_prompt_dispatch,
     decode_scheduled_task_run_status,
     decode_scheduled_task_session_mode,
@@ -59,6 +60,7 @@ from omnigent.db.enum_codecs import (
     encode_scheduled_task_execution_target,
     encode_scheduled_task_kind,
     encode_scheduled_task_overlap_mode,
+    encode_scheduled_task_run_placement,
     encode_scheduled_task_run_prompt_dispatch,
     encode_scheduled_task_run_status,
     encode_scheduled_task_run_trigger_kind,
@@ -75,6 +77,7 @@ from omnigent.db.utils import (
     run_write_transaction,
 )
 from omnigent.entities import ScheduledTask, ScheduledTaskRun
+from omnigent.entities.scheduled_task import run_placement_ineligible_field
 from omnigent.errors import (
     ErrorCode,
     OmnigentError,
@@ -654,6 +657,11 @@ def _to_entity(row: SqlScheduledTask) -> ScheduledTask:
         overlap_mode=decode_scheduled_task_overlap_mode(row.overlap_mode),
         session_mode=decode_scheduled_task_session_mode(row.session_mode),
         kind=decode_scheduled_task_kind(row.kind),
+        run_placement=(
+            decode_scheduled_task_run_placement(row.run_placement)
+            if row.run_placement is not None
+            else "separate"
+        ),
         session_id=row.session_id,
         source_session_id=row.source_session_id,
         workflow_id=row.workflow_id,
@@ -912,10 +920,26 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         delegation_ref: str | None = None,
         first_run_at: int | None = None,
         kind: str = "automation",
+        run_placement: str = "separate",
         schedule_anchor: int | None = None,
     ) -> ScheduledTask:
         """Insert a new scheduled task with a required recurring ``rrule``."""
         encoded_kind = encode_scheduled_task_kind(kind)
+        encoded_run_placement = encode_scheduled_task_run_placement(run_placement)
+        if run_placement == "under_lead":
+            conflict = run_placement_ineligible_field(
+                project_id=project_id,
+                session_mode=session_mode,
+                execution_target=execution_target,
+                kind=kind,
+                source_session_id=source_session_id,
+                agent_id=agent_id,
+            )
+            if conflict is not None:
+                raise OmnigentError(
+                    f"run_placement 'under_lead' is incompatible with {conflict}",
+                    code=ErrorCode.INVALID_INPUT,
+                )
         if kind == "reminder" and not fits_reminder(
             ScheduledTask(
                 id=scheduled_task_id,
@@ -965,6 +989,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 overlap_mode=encode_scheduled_task_overlap_mode(overlap_mode),
                 session_mode=encode_scheduled_task_session_mode(session_mode),
                 kind=encoded_kind,
+                run_placement=encoded_run_placement,
                 session_id=session_id,
                 source_session_id=source_session_id,
                 workflow_id=workflow_id,
@@ -1289,6 +1314,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         host_id: str | None = _UNSET,
         execution_target: str | None = None,
         state: str | None = None,
+        run_placement: str | None = None,
         last_run_at: int | None = None,
         last_run_conversation_id: str | None = _UNSET,
         expected_schedule: ScheduledTask | None = None,
@@ -1461,6 +1487,41 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 if row.paused_by_archive_batch is not None:
                     row.paused_by_archive_batch = None
                     changed = True
+            if run_placement is not None:
+                encoded_placement = encode_scheduled_task_run_placement(run_placement)
+                current_placement = (
+                    decode_scheduled_task_run_placement(row.run_placement)
+                    if row.run_placement is not None
+                    else "separate"
+                )
+                if run_placement != current_placement:
+                    row.run_placement = encoded_placement
+                    changed = True
+            if row.kind == encode_scheduled_task_kind("reminder") and not fits_reminder(
+                _to_entity(row)
+            ):
+                # An edit that makes it recur or leave its session makes it an automation.
+                row.kind = encode_scheduled_task_kind("automation")
+                changed = True
+            if row.run_placement == encode_scheduled_task_run_placement("under_lead"):
+                conflict = run_placement_ineligible_field(
+                    project_id=row.project_id,
+                    session_mode=decode_scheduled_task_session_mode(row.session_mode),
+                    execution_target=decode_scheduled_task_execution_target(row.execution_target),
+                    kind=decode_scheduled_task_kind(row.kind),
+                    source_session_id=row.source_session_id,
+                    agent_id=_bound_agent_id(row),
+                )
+                if conflict is not None:
+                    if run_placement == "under_lead":
+                        raise OmnigentError(
+                            f"run_placement 'under_lead' is incompatible with {conflict}",
+                            code=ErrorCode.INVALID_INPUT,
+                        )
+                    # Evaluate before last-run bookkeeping so no-op/fire writes keep under_lead.
+                    if run_placement is None and changed:
+                        row.run_placement = encode_scheduled_task_run_placement("separate")
+                        changed = True
             if last_run_at is not None and row.last_run_at != last_run_at:
                 row.last_run_at = last_run_at
                 changed = True
@@ -1468,12 +1529,6 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 row.last_run_conversation_id != last_run_conversation_id
             ):
                 row.last_run_conversation_id = last_run_conversation_id
-                changed = True
-            if row.kind == encode_scheduled_task_kind("reminder") and not fits_reminder(
-                _to_entity(row)
-            ):
-                # An edit that makes it recur or leave its session makes it an automation.
-                row.kind = encode_scheduled_task_kind("automation")
                 changed = True
             # Becoming or ceasing to be a trigger changes who picks the next poll.
             trigger_changed = (

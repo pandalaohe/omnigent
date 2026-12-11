@@ -4789,3 +4789,132 @@ def test_inbox_failures_never_list_timers(store: SqlAlchemyScheduledTaskStore) -
     rest, last_cursor = store.list_inbox_failures(owner_user_id="u", after=cursor, limit=1)
     assert [failure.task_id for failure in rest] == [automation.id]
     assert last_cursor is None
+
+
+def test_run_placement_defaults_to_separate_and_round_trips(
+    store: SqlAlchemyScheduledTaskStore,
+    db_uri: str,
+) -> None:
+    """``run_placement`` defaults to ``separate``, round-trips, and NULL reads as ``separate``."""
+    defaulted = store.create(
+        scheduled_task_id=_uid("rp_default"),
+        name="default",
+        prompt="p",
+        rrule="FREQ=DAILY",
+        user_id="u",
+        agent_id=_uid("ag"),
+        timezone="UTC",
+    )
+    assert defaulted.run_placement == "separate"
+    under_lead = store.create(
+        scheduled_task_id=_uid("rp_lead"),
+        name="under lead",
+        prompt="p",
+        rrule="FREQ=DAILY",
+        user_id="u",
+        agent_id=_uid("ag"),
+        timezone="UTC",
+        project_id=_uid("proj"),
+        run_placement="under_lead",
+    )
+    assert under_lead.run_placement == "under_lead"
+    reloaded = store.get(_uid("rp_lead"))
+    assert reloaded is not None and reloaded.run_placement == "under_lead"
+    with pytest.raises(ValueError, match="run_placement"):
+        store.create(
+            scheduled_task_id=_uid("rp_bad"),
+            name="bad",
+            prompt="p",
+            rrule="FREQ=DAILY",
+            user_id="u",
+            agent_id=_uid("ag"),
+            timezone="UTC",
+            run_placement="unknown",
+        )
+    with pytest.raises(OmnigentError, match="project_id"):
+        store.create(
+            scheduled_task_id=_uid("rp_ineligible"),
+            name="no-project",
+            prompt="p",
+            rrule="FREQ=DAILY",
+            user_id="u",
+            agent_id=_uid("ag"),
+            timezone="UTC",
+            run_placement="under_lead",
+        )
+    # A NULL column (legacy/unbackfilled row) decodes as "separate".
+    engine = get_or_create_engine(db_uri)
+    with engine.begin() as conn:
+        conn.execute(
+            sa.text("UPDATE scheduled_tasks SET run_placement = NULL WHERE id = :id"),
+            {"id": uuid_to_bytes(_uid("rp_default"))},
+        )
+    null_row = store.get(_uid("rp_default"))
+    assert null_row is not None and null_row.run_placement == "separate"
+
+
+def test_update_run_placement_noop_on_null_and_implicit_reset(
+    store: SqlAlchemyScheduledTaskStore,
+    db_uri: str,
+) -> None:
+    """Updating NULL to ``separate`` is a no-op; ineligible edits reset ``under_lead``."""
+    legacy = store.create(
+        scheduled_task_id=_uid("rp_legacy"),
+        name="legacy",
+        prompt="p",
+        rrule="FREQ=DAILY",
+        user_id="u",
+        agent_id=_uid("ag"),
+        timezone="UTC",
+    )
+    engine = get_or_create_engine(db_uri)
+    with engine.begin() as conn:
+        conn.execute(
+            sa.text("UPDATE scheduled_tasks SET run_placement = NULL WHERE id = :id"),
+            {"id": uuid_to_bytes(legacy.id)},
+        )
+    noop = store.update(legacy.id, run_placement="separate")
+    assert noop is not None and noop.run_placement == "separate" and noop.updated_at is None
+    with pytest.raises(OmnigentError, match="project_id"):
+        store.update(legacy.id, run_placement="under_lead")
+
+    for suffix, patch in (
+        ("cont", {"session_mode": "continue"}),
+        ("noproj", {"project_id": None}),
+        ("sandbox", {"execution_target": "managed_sandbox"}),
+        ("lib", {"agent_id": "ca_1234567890abcdef1234567890abcdef"}),
+    ):
+        task = store.create(
+            scheduled_task_id=_uid(f"rp_reset_{suffix}"),
+            name=f"reset-{suffix}",
+            prompt="p",
+            rrule="FREQ=DAILY",
+            user_id="u",
+            agent_id=_uid("ag"),
+            timezone="UTC",
+            project_id=_uid("proj"),
+            run_placement="under_lead",
+        )
+        updated = store.update(task.id, **patch)
+        assert updated is not None and updated.run_placement == "separate", suffix
+
+    # Fire clear_project_id + last-run bookkeeping keeps under_lead until next config write.
+    cleared_task = store.create(
+        scheduled_task_id=_uid("rp_fire_clear"),
+        name="fire-clear",
+        prompt="p",
+        rrule="FREQ=DAILY",
+        user_id="u",
+        agent_id=_uid("ag"),
+        timezone="UTC",
+        project_id=_uid("proj"),
+        run_placement="under_lead",
+    )
+    assert store.clear_project_id(cleared_task.id, _uid("proj")) is True
+    stamped = store.update(
+        cleared_task.id, last_run_at=12345, last_run_conversation_id=_uid("conv_fire")
+    )
+    assert stamped is not None and stamped.project_id is None
+    assert stamped.run_placement == "under_lead"
+    edited = store.update(cleared_task.id, name="renamed-after-clear")
+    assert edited is not None and edited.run_placement == "separate"

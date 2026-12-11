@@ -39,6 +39,7 @@ from omnigent.entities.scheduled_task import (
     DEFAULT_SCHEDULED_TASK_RETRIES,
     MAX_SCHEDULED_TASK_RETRIES,
     ScheduledTaskOverlapMode,
+    run_placement_ineligible_field,
 )
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
@@ -319,6 +320,8 @@ class CreateScheduledTaskRequest(BaseModel):
     # given, else the session the first run creates. A prompt that runs a saved
     # workflow needs "new" (see ``workflow_session_reuse_error``).
     session_mode: Literal["new", "continue"] = "new"
+    # Whether each run opens as its own session or under the project's lead session.
+    run_placement: Literal["separate", "under_lead"] = "separate"
     session_id: str | None = Field(default=None, min_length=1)
     # Unpinned connected-host tasks resolve an online host and its home at fire time.
     # Omission or null selects the default; empty strings are invalid.
@@ -403,6 +406,7 @@ class UpdateScheduledTaskRequest(BaseModel):
     max_retries: int | None = Field(default=None, ge=0, le=MAX_SCHEDULED_TASK_RETRIES)
     overlap_mode: ScheduledTaskOverlapMode | None = None
     session_mode: Literal["new", "continue"] | None = None
+    run_placement: Literal["separate", "under_lead"] | None = None
     # Null makes a continue-mode task's next run start a new session.
     session_id: str | None = Field(default=None, min_length=1)
     workspace: str | None = Field(default=None, min_length=1)
@@ -585,6 +589,7 @@ def _to_response(
         "max_retries": task.max_retries,
         "overlap_mode": task.overlap_mode,
         "session_mode": task.session_mode,
+        "run_placement": task.run_placement,
         "session_id": task.session_id,
         "source_session_id": task.source_session_id,
         "workflow_id": workflow_id,
@@ -840,6 +845,20 @@ def _clone_request(task: ScheduledTask) -> CreateScheduledTaskRequest:
             # The request model rejects a mode this release doesn't accept.
             "overlap_mode": cast(ScheduledTaskOverlapMode, task.overlap_mode),
             "session_mode": "continue" if task.session_mode == "continue" else "new",
+            "run_placement": (
+                task.run_placement
+                if task.run_placement == "under_lead"
+                and run_placement_ineligible_field(
+                    project_id=task.project_id,
+                    session_mode=task.session_mode,
+                    execution_target=task.execution_target,
+                    kind=task.kind,
+                    source_session_id=task.source_session_id,
+                    agent_id=task.agent_id,
+                )
+                is None
+                else "separate"
+            ),
             "workspace": task.workspace,
             "base_branch": task.base_branch,
             "host_id": task.host_id,
@@ -1898,7 +1917,7 @@ def create_scheduled_tasks_router(
             is None
         ):
             # A run files nothing into a deleted project, so the copy starts unfiled.
-            create = create.model_copy(update={"project_id": None})
+            create = create.model_copy(update={"project_id": None, "run_placement": "separate"})
         # Settings saved before their release feature was turned off are not copied.
         if not retries_supported(request):
             create = create.model_copy(update={"max_retries": 0})
@@ -1924,6 +1943,11 @@ def create_scheduled_tasks_router(
             conversation_store=conversation_store,
             permission_store=permission_store,
         )
+        if cloned_from is None and body.run_placement == "under_lead":
+            raise OmnigentError(
+                "run_placement 'under_lead' is not supported",
+                code=ErrorCode.INVALID_INPUT,
+            )
         # Older runners used source_session_id only as a project prefill hint.
         # Normalize their authenticated caller stamp before validating history-copy semantics.
         if (
@@ -2122,6 +2146,7 @@ def create_scheduled_tasks_router(
                     max_retries=max_retries,
                     overlap_mode=body.overlap_mode,
                     session_mode=body.session_mode,
+                    run_placement=body.run_placement,
                     session_id=body.session_id,
                     source_session_id=source_copy.id if source_copy is not None else None,
                     workflow_id=workflow_id,
@@ -2789,6 +2814,11 @@ def create_scheduled_tasks_router(
             request, stored.session_id, stored.project_id, rrule=stored.rrule
         )
         _refuse_timer(stored)
+        if body.run_placement == "under_lead":
+            raise OmnigentError(
+                "run_placement 'under_lead' is not supported",
+                code=ErrorCode.INVALID_INPUT,
+            )
         _reject_proactive_agent(body.agent_id)
         existing = without_legacy_sandbox_workspace(stored)
         legacy_workspace = existing.workspace != stored.workspace
@@ -2814,7 +2844,13 @@ def create_scheduled_tasks_router(
             if field_name in body.model_fields_set:
                 explicit_nulls.discard(field_name)
         fields["explicit_null_fields"] = sorted(explicit_nulls) or None
-        for name in ("session_mode", "mcp_services", "max_retries", "overlap_mode"):
+        for name in (
+            "session_mode",
+            "run_placement",
+            "mcp_services",
+            "max_retries",
+            "overlap_mode",
+        ):
             if fields.get(name) is None:
                 fields.pop(name, None)
         _require_retry_support(request, fields.get("max_retries", 0))

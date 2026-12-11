@@ -198,3 +198,21 @@ def test_a_create_names_either_a_prompt_or_a_workflow(
 ) -> None:
     with pytest.raises(ValidationError, match=re.escape(message)):
         CreateScheduledTaskRequest(**{**_BODY, **fields})
+
+
+def test_run_placement_schema_defaults_and_bounds() -> None:
+    assert CreateScheduledTaskRequest(**_BODY).run_placement == "separate"
+    assert CreateScheduledTaskRequest(**_BODY, run_placement="under_lead").run_placement == (
+        "under_lead"
+    )
+    schema = CreateScheduledTaskRequest.model_json_schema()["properties"]["run_placement"]
+    assert schema["default"] == "separate"
+    assert set(schema["enum"]) == {"separate", "under_lead"}
+    with pytest.raises(ValidationError, match="run_placement"):
+        CreateScheduledTaskRequest(**_BODY, run_placement="other")
+
+    assert UpdateScheduledTaskRequest().run_placement is None
+    assert UpdateScheduledTaskRequest(run_placement="separate").run_placement == "separate"
+    assert UpdateScheduledTaskRequest(run_placement="under_lead").run_placement == "under_lead"
+    with pytest.raises(ValidationError, match="run_placement"):
+        UpdateScheduledTaskRequest(run_placement="other")
