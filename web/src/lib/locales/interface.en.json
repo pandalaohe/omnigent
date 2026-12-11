@@ -283,6 +283,7 @@
   "mcpSecretPlaceholder": "Enter API key or token",
   "mcpSecretNeverShownHint": "Stored encrypted on the server; never shown again after saving.",
   "mcpOAuthSectionTitle": "OAuth settings",
+  "mcpOAuthCallbackOriginHint": "Providers that require an HTTPS or loopback callback work when Omnigent is opened over HTTPS or http://127.0.0.1:<port> (for example, via an SSH tunnel).",
   "mcpOAuthDiscover": "Discover OAuth",
   "mcpOAuthDiscovered": "OAuth endpoints discovered from the server.",
   "mcpOAuthDiscoveredWithDcr": "OAuth endpoints discovered; dynamic client registration is supported.",

@@ -38,6 +38,7 @@ import { interfaceText } from "@/lib/interfaceText";
 import { registryRequest, type RegistryService } from "@/lib/mcpRegistry";
 import {
   deleteAdminMcpService,
+  setAdminMcpServiceDefault,
   takeoverAdminMcpService,
   testAdminMcpService,
   type AdminMcpCapabilities,
@@ -484,7 +485,7 @@ function ServiceConnection({
                 {interfaceText("mcpSourceManaged")}
               </span>
             )}
-            {canManage && service.default && (
+            {canManage && source === "file" && service.default && (
               <span className="inline-flex items-center rounded-full bg-secondary px-2 py-0.5 text-[11px] text-secondary-foreground">
                 {interfaceText("mcpOnForNewSessions")}
               </span>
@@ -657,6 +658,21 @@ function ServiceConnection({
         )}
         {canManage && adminService?.source === "settings" && (
           <>
+            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-border/70 px-2 py-1 text-xs text-muted-foreground">
+              <Switch
+                data-settings-row-action="toggleDefault"
+                aria-label={`${interfaceText("mcpOnForNewSessions")} (${service.title})`}
+                checked={adminService.default}
+                disabled={busy}
+                onCheckedChange={(checked) =>
+                  void run(async () => {
+                    await setAdminMcpServiceDefault(adminService.id, checked);
+                    await onChanged();
+                  })
+                }
+              />
+              <span>{interfaceText("mcpOnForNewSessions")}</span>
+            </label>
             <Button
               data-settings-row-action="edit"
               size="sm"

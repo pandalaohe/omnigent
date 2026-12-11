@@ -11,6 +11,7 @@ import {
   listAdminMcpServices,
   McpAdminFieldError,
   saveAdminMcpService,
+  setAdminMcpServiceDefault,
   takeoverAdminMcpService,
   testAdminMcpService,
   type AdminMcpCapabilities,
@@ -32,6 +33,7 @@ vi.mock("@/lib/mcpRegistryAdmin", async (importOriginal) => {
     discoverAdminMcpOAuth: vi.fn(),
     testAdminMcpService: vi.fn(),
     saveAdminMcpService: vi.fn(),
+    setAdminMcpServiceDefault: vi.fn(),
     takeoverAdminMcpService: vi.fn(),
     deleteAdminMcpService: vi.fn(),
   };
@@ -532,5 +534,46 @@ describe("McpServiceForm", () => {
     fireEvent.click(cancelButtons[0]);
     fireEvent.click(screen.getByRole("button", { name: "Clear" }));
     expect(screen.getByRole("button", { name: "Test connection" })).toBeDisabled();
+  });
+
+  it("toggles per-service default for new sessions inline on Settings-managed rows", async () => {
+    vi.mocked(registryRequest).mockResolvedValue({ data: [] });
+    vi.mocked(listAdminMcpServices).mockResolvedValue({
+      services: [FILE_SERVICE, MANAGED_API_KEY],
+      capabilities: CAPS_FULL,
+    });
+    vi.mocked(setAdminMcpServiceDefault).mockResolvedValueOnce({
+      service: { ...MANAGED_API_KEY, default: false },
+      capabilities: CAPS_FULL,
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <McpRegistryConnections />
+      </QueryClientProvider>,
+    );
+
+    const toggle = await screen.findByRole("switch", {
+      name: "On for new sessions (Docs search)",
+    });
+    expect(toggle).toBeChecked();
+    fireEvent.click(toggle);
+    await waitFor(() => expect(setAdminMcpServiceDefault).toHaveBeenCalledWith("docs", false));
+  });
+
+  it("shows generic HTTPS/loopback callback help line in the OAuth section", () => {
+    render(
+      <McpServiceForm
+        open
+        mode="add"
+        initial={null}
+        capabilities={CAPS_FULL}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "OAuth" }));
+    expect(screen.getByText(/http:\/\/127\.0\.0\.1:<port>/i)).toBeVisible();
   });
 });

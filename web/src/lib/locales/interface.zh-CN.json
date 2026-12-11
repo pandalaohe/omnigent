@@ -283,6 +283,7 @@
   "mcpSecretPlaceholder": "输入 API Key 或 Token",
   "mcpSecretNeverShownHint": "在服务端加密保存，保存后不再回显。",
   "mcpOAuthSectionTitle": "OAuth 配置",
+  "mcpOAuthCallbackOriginHint": "仅接受 HTTPS 或回环地址回调的 OAuth 服务，可通过 HTTPS 或 http://127.0.0.1:<port>（如 SSH 隧道）打开 Omnigent 完成连接。",
   "mcpOAuthDiscover": "自动发现 OAuth",
   "mcpOAuthDiscovered": "已从服务端发现 OAuth 端点。",
   "mcpOAuthDiscoveredWithDcr": "已发现 OAuth 端点，支持动态客户端注册。",

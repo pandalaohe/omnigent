@@ -5285,7 +5285,7 @@ def server(
     if github_config is not None:
         from omnigent.stores.credential_store import build_secret_cipher
 
-        cipher = build_secret_cipher()
+        cipher = build_secret_cipher(auto_generate_dir=art_loc)
         if cipher is None:
             logging.getLogger(__name__).error(
                 "GitHub App is configured but disabled: set OMNIGENT_CREDENTIAL_ENC_KEY "
@@ -5305,7 +5305,7 @@ def server(
     if databricks_config is not None:
         from omnigent.stores.credential_store import build_secret_cipher
 
-        dbx_cipher = build_secret_cipher()
+        dbx_cipher = build_secret_cipher(auto_generate_dir=art_loc)
         if dbx_cipher is None:
             logging.getLogger(__name__).error(
                 "Databricks Connect is configured but disabled: set the credential "
@@ -5318,7 +5318,7 @@ def server(
 
     from omnigent.server.mcp_registry import build_mcp_registry_from_env
 
-    mcp_registry = build_mcp_registry_from_env(db_uri, always_enable=True)
+    mcp_registry = build_mcp_registry_from_env(db_uri, always_enable=True, secret_dir=art_loc)
 
     # Accounts mode ergonomics: when accounts mode is selected
     # (OMNIGENT_AUTH_ENABLED=1 without OIDC config, or an explicit

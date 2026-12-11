@@ -458,7 +458,7 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
     if github_config is not None:
         from omnigent.stores.credential_store import build_secret_cipher
 
-        cipher = build_secret_cipher()
+        cipher = build_secret_cipher(auto_generate_dir=artifact_dir)
         if cipher is None:
             logger.error(
                 "GitHub App is configured but disabled: set OMNIGENT_CREDENTIAL_ENC_KEY "
@@ -476,7 +476,7 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
     if databricks_config is not None:
         from omnigent.stores.credential_store import build_secret_cipher
 
-        dbx_cipher = build_secret_cipher()
+        dbx_cipher = build_secret_cipher(auto_generate_dir=artifact_dir)
         if dbx_cipher is None:
             logger.error(
                 "Databricks Connect is configured but disabled: set the credential "
@@ -489,7 +489,9 @@ def build_app(resolved_config: _ResolvedConfig | None = None) -> _BuiltApp:
 
     from omnigent.server.mcp_registry import build_mcp_registry_from_env
 
-    mcp_registry = build_mcp_registry_from_env(database_url, always_enable=True)
+    mcp_registry = build_mcp_registry_from_env(
+        database_url, always_enable=True, secret_dir=artifact_dir
+    )
 
     app = create_app(
         host_session_recovery=True,

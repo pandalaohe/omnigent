@@ -797,6 +797,9 @@ export function McpServiceForm({
                     {interfaceText("mcpOAuthDiscover")}
                   </Button>
                 </div>
+                <p className="text-xs text-muted-foreground">
+                  {interfaceText("mcpOAuthCallbackOriginHint")}
+                </p>
                 {discoverNote && (
                   <p role="status" className="text-xs text-emerald-700 dark:text-emerald-400">
                     {discoverNote}

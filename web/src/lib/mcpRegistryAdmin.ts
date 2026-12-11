@@ -178,6 +178,20 @@ export function saveAdminMcpService(
   );
 }
 
+export function setAdminMcpServiceDefault(
+  serviceId: string,
+  isDefault: boolean,
+): Promise<{ service: AdminMcpService; capabilities: AdminMcpCapabilities }> {
+  return adminRequest<{ service: AdminMcpService; capabilities: AdminMcpCapabilities }>(
+    `/services/${encodeURIComponent(serviceId)}/default`,
+    {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ default: isDefault }),
+    },
+  );
+}
+
 export function takeoverAdminMcpService(
   serviceId: string,
 ): Promise<{ service: AdminMcpService; capabilities: AdminMcpCapabilities }> {

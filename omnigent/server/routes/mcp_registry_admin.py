@@ -32,7 +32,7 @@ from omnigent.server.mcp_registry import (
     OAuthConfig,
     is_allowed_admin_mcp_env_name,
     list_available_mcp_env_names,
-    resolve_server_public_url,
+    resolve_oauth_callback_base,
     service_to_stored_record,
 )
 from omnigent.server.routes._auth_helpers import require_user
@@ -117,6 +117,11 @@ class AdminMcpServiceTestInput(BaseModel):
     allow_http: StrictBool | None = None
 
 
+class AdminMcpServiceDefaultInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    default: StrictBool
+
+
 class AdminOAuthDiscoverInput(BaseModel):
     """Body of ``POST /v1/mcp-registry/admin/oauth/discover``."""
 
@@ -166,21 +171,9 @@ def _valid_secret_value(value: str) -> str | None:
 
 
 def _resolve_callback_base(registry: McpRegistry, request: Request) -> str | None:
-    base = registry.config.public_url or resolve_server_public_url()
-    if base:
-        return base
-    # Fall back to request origin only in local single-user mode or explicit loopback,
-    # avoiding trusting arbitrary Host headers on multi-user deployments.
-    base_path = getattr(request.app.state, "base_path", "")
-    candidate = f"{request.url.scheme}://{request.url.netloc}{base_path}".rstrip("/")
-    parsed = _safe_urlsplit(candidate)
-    if parsed is None:
-        return None
-    if parsed.scheme == "http" and parsed.hostname in {"localhost", "127.0.0.1"}:
-        return candidate
-    if parsed.scheme == "https" and local_single_user_enabled():
-        return candidate
-    return None
+    return resolve_oauth_callback_base(
+        registry, request, allow_direct_https=local_single_user_enabled()
+    )
 
 
 def _serialize_admin_service(
@@ -935,6 +928,50 @@ def create_mcp_registry_admin_router(
         except ValueError as exc:
             raise _field_error({"id": str(exc)}) from None
 
+        await asyncio.to_thread(registry.reload_from_store)
+        snap = registry.snapshot()
+        entry = snap.services[service_id]
+        return {
+            "service": await asyncio.to_thread(_serialize_admin_service, registry, entry, snap),
+            "capabilities": _capabilities_payload(registry, request),
+        }
+
+    @router.patch(
+        "/mcp-registry/admin/services/{service_id}/default",
+        dependencies=[Depends(require_trusted_origin)],
+    )
+    async def set_admin_service_default(
+        service_id: str, request: Request, body: AdminMcpServiceDefaultInput
+    ) -> dict[str, Any]:
+        if registry.service_store is None:
+            raise HTTPException(
+                503, "MCP service storage is not enabled on this server", headers=_NO_STORE
+            )
+        existing_settings = await asyncio.to_thread(registry.service_store.get, service_id)
+        if existing_settings is None:
+            if registry.file_service(service_id) is not None:
+                raise HTTPException(
+                    409,
+                    f"MCP service {service_id!r} is defined in the server file; "
+                    "take it over first to manage it in Settings.",
+                    headers=_NO_STORE,
+                )
+            raise HTTPException(404, f"MCP service {service_id!r} not found", headers=_NO_STORE)
+
+        record = existing_settings.model_copy(update={"default": bool(body.default)})
+        actor_id = await _actor(request)
+        cipher = registry.store._cipher if registry.store is not None else None
+        await asyncio.to_thread(
+            lambda: registry.service_store.upsert_with_credentials(  # type: ignore[union-attr]
+                record,
+                actor=actor_id,
+                require_admin=_require_admin_in_store(),
+                credential_ops=(),
+                cipher=cipher,
+                file_service_ids=registry.file_service_ids(),
+                max_services=MAX_MCP_REGISTRY_SERVICES,
+            )
+        )
         await asyncio.to_thread(registry.reload_from_store)
         snap = registry.snapshot()
         entry = snap.services[service_id]

@@ -39,6 +39,7 @@ export const MCP_SERVICES_ENTRY = settingsEntry({
         saveToken: "Save token",
         manageAccount: "Manage account in Sandbox Integrations",
         manageHere: "Manage here",
+        toggleDefault: "Default for new sessions",
         edit: "Edit",
         remove: "Remove",
       },

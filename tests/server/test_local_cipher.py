@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import os
+from pathlib import Path
 
 import pytest
 import sqlalchemy as sa
@@ -171,3 +172,94 @@ def test_local_cipher_with_credential_store_at_rest(db_uri: str) -> None:
     store2 = CredentialStore(db_uri, LocalSecretCipher(os.urandom(32)))
     rotated = store2.get("__workspace_settings__", "mcp-svc-key:docs", with_secret=True)
     assert rotated is not None and rotated.secret is None
+
+
+def test_auto_generated_local_key_persists_with_0600_and_env_overrides(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import stat
+
+    from omnigent.stores.credential_store.local_cipher import (
+        CREDENTIAL_LOCAL_KEY_FILENAME,
+        load_or_generate_local_key,
+    )
+
+    _clear_cipher_env(monkeypatch)
+    secret_dir = tmp_path / "data"
+    cipher1 = build_secret_cipher(auto_generate_dir=secret_dir)
+    assert isinstance(cipher1, LocalSecretCipher)
+    key_file = secret_dir / CREDENTIAL_LOCAL_KEY_FILENAME
+    assert key_file.is_file()
+    if os.name == "posix":
+        assert stat.S_IMODE(key_file.stat().st_mode) == 0o600
+    first_raw = key_file.read_text(encoding="ascii")
+
+    # Second boot reuses the exact same key and decrypts data encrypted by boot 1.
+    ct = cipher1.encrypt("persisted-secret", context=CTX_A)
+    cipher2 = build_secret_cipher(auto_generate_dir=secret_dir)
+    assert isinstance(cipher2, LocalSecretCipher)
+    assert key_file.read_text(encoding="ascii") == first_raw
+    assert cipher2.decrypt(ct, context=CTX_A) == "persisted-secret"
+    assert load_or_generate_local_key(secret_dir) == cipher1._master_key
+
+    # Explicit env var overrides the on-disk key without touching the file.
+    override_b64 = _gen_key_b64()
+    monkeypatch.setenv(CREDENTIAL_LOCAL_KEY_ENV_VAR, override_b64)
+    cipher_env = build_secret_cipher(auto_generate_dir=secret_dir)
+    assert isinstance(cipher_env, LocalSecretCipher)
+    assert cipher_env.decrypt(ct, context=CTX_A) is None
+    assert key_file.read_text(encoding="ascii") == first_raw
+
+    # Explicit KMS selector with missing KMS key never falls back to local key file.
+    _clear_cipher_env(monkeypatch)
+    monkeypatch.setenv(CREDENTIAL_CIPHER_ENV_VAR, "kms")
+    with pytest.raises(ValueError, match="key is unset"):
+        build_secret_cipher(auto_generate_dir=secret_dir)
+
+
+def test_auto_generated_local_key_fails_loud_on_malformed_or_symlink(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.stores.credential_store.local_cipher import CREDENTIAL_LOCAL_KEY_FILENAME
+
+    _clear_cipher_env(monkeypatch)
+    key_file = tmp_path / CREDENTIAL_LOCAL_KEY_FILENAME
+    key_file.write_text("not-valid-base64!!!\n", encoding="ascii")
+    with pytest.raises(ValueError, match="malformed"):
+        build_secret_cipher(auto_generate_dir=tmp_path)
+    # File must NOT be overwritten on error.
+    assert key_file.read_text(encoding="ascii") == "not-valid-base64!!!\n"
+
+    key_file.write_text("", encoding="ascii")
+    with pytest.raises(ValueError, match="malformed"):
+        build_secret_cipher(auto_generate_dir=tmp_path)
+
+    # Short decoded key (<32B) fails loud.
+    key_file.write_text(base64.b64encode(b"short").decode("ascii") + "\n", encoding="ascii")
+    with pytest.raises(ValueError, match="malformed"):
+        build_secret_cipher(auto_generate_dir=tmp_path)
+
+    # Symlink target is refused.
+    if os.name == "posix":
+        sym_dir = tmp_path / "sym"
+        sym_dir.mkdir()
+        real_target = tmp_path / "real.key"
+        real_target.write_text(_gen_key_b64() + "\n", encoding="ascii")
+        (sym_dir / CREDENTIAL_LOCAL_KEY_FILENAME).symlink_to(real_target)
+        with pytest.raises(ValueError, match="symlink"):
+            build_secret_cipher(auto_generate_dir=sym_dir)
+
+
+def test_auto_generated_local_key_concurrent_startup_converges(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from omnigent.stores.credential_store.local_cipher import load_or_generate_local_key
+
+    _clear_cipher_env(monkeypatch)
+    secret_dir = tmp_path / "race"
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: load_or_generate_local_key(secret_dir), range(8)))
+    assert len(set(results)) == 1
+    assert len(results[0]) == 32

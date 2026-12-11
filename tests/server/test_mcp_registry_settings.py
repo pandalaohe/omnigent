@@ -6,7 +6,9 @@ import base64
 import json
 import os
 from contextlib import asynccontextmanager
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, Mock
 from urllib.parse import parse_qs, urlsplit
 
@@ -813,3 +815,266 @@ def test_ssrf_guard_blocks_dns_metadata_alias_even_in_lan_mode(
     monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
     with pytest.raises(ConnectionError, match="cloud metadata"):
         _resolve_and_validate_ips("alias.lan", 80, allow_internal=True)
+
+
+def test_build_mcp_registry_auto_generates_persistent_secrets_and_env_overrides(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import stat
+
+    from omnigent.server.mcp_registry import MCP_OAUTH_STATE_SECRET_FILENAME
+    from omnigent.stores.credential_store.local_cipher import CREDENTIAL_LOCAL_KEY_FILENAME
+
+    for var in (
+        "OMNIGENT_MCP_REGISTRY",
+        "OMNIGENT_CREDENTIAL_CIPHER",
+        "OMNIGENT_CREDENTIAL_LOCAL_KEY",
+        "OMNIGENT_CREDENTIAL_KMS_KEY_ID",
+        "OMNIGENT_CREDENTIAL_VAULT_KEY",
+        "OMNIGENT_MCP_OAUTH_STATE_SECRET",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    secret_dir = tmp_path / "data"
+    reg1 = build_mcp_registry_from_env(db_uri, always_enable=True, secret_dir=secret_dir)
+    assert reg1 is not None
+    assert reg1.store is not None
+    assert reg1.cipher_backend == "local"
+    assert len(reg1.state_secret) >= 32
+    key_file = secret_dir / CREDENTIAL_LOCAL_KEY_FILENAME
+    state_file = secret_dir / MCP_OAUTH_STATE_SECRET_FILENAME
+    assert key_file.is_file() and state_file.is_file()
+    if os.name == "posix":
+        assert stat.S_IMODE(key_file.stat().st_mode) == 0o600
+        assert stat.S_IMODE(state_file.stat().st_mode) == 0o600
+
+    # Restart reuses both secrets verbatim.
+    reg2 = build_mcp_registry_from_env(db_uri, always_enable=True, secret_dir=secret_dir)
+    assert reg2 is not None
+    assert reg2.state_secret == reg1.state_secret
+
+    # Env override wins without modifying the persisted file.
+    override_state = "s" * 48
+    monkeypatch.setenv("OMNIGENT_MCP_OAUTH_STATE_SECRET", override_state)
+    reg_env = build_mcp_registry_from_env(db_uri, always_enable=True, secret_dir=secret_dir)
+    assert reg_env is not None
+    assert reg_env.state_secret == override_state
+    assert state_file.read_text(encoding="ascii").strip() == reg1.state_secret
+
+    # Malformed OAuth state secret file fails loud without overwriting.
+    monkeypatch.delenv("OMNIGENT_MCP_OAUTH_STATE_SECRET")
+    state_file.write_text("too-short\n", encoding="ascii")
+    with pytest.raises(ValueError, match="malformed"):
+        build_mcp_registry_from_env(db_uri, always_enable=True, secret_dir=secret_dir)
+    assert state_file.read_text(encoding="ascii") == "too-short\n"
+
+
+@pytest.mark.asyncio
+async def test_oauth_loopback_origin_works_even_when_accounts_base_url_is_set(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from urllib.parse import parse_qs, urlsplit
+
+    from omnigent.server.mcp_registry import resolve_oauth_callback_base
+
+    monkeypatch.delenv("OMNIGENT_PUBLIC_URL", raising=False)
+    monkeypatch.setenv("OMNIGENT_ACCOUNTS_BASE_URL", "https://remote.example.test:18312")
+    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
+    monkeypatch.delenv("OMNIGENT_MCP_REGISTRY", raising=False)
+
+    registry = build_mcp_registry_from_env(db_uri, always_enable=True, secret_dir=tmp_path / "sec")
+    assert registry is not None
+
+    app = FastAPI()
+    app.state.mcp_registry_auth = None
+    app.include_router(create_mcp_registry_router(registry, None), prefix="/v1")
+    app.include_router(create_mcp_registry_admin_router(registry), prefix="/v1")
+
+    # Add an OAuth service via admin REST over loopback (SSH tunnel origin).
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://127.0.0.1:18807",
+    ) as client:
+        caps_resp = await client.get("/v1/mcp-registry/admin/services")
+        assert caps_resp.status_code == 200
+        caps = caps_resp.json()["capabilities"]
+        assert caps["cipher_configured"] is True
+        assert caps["oauth_state_secret_configured"] is True
+        assert caps["public_url_configured"] is True
+
+        put_resp = await client.put(
+            "/v1/mcp-registry/admin/services/loopback_svc",
+            json={
+                "title": "Loopback OAuth",
+                "url": "https://provider.example.test/mcp",
+                "auth": "oauth",
+                "oauth": {
+                    "authorize_url": "https://auth.example.test/authorize",
+                    "token_url": "https://auth.example.test/token",
+                    "client_id": "cid-loopback",
+                    "scopes": ["read"],
+                },
+                "tools": [],
+            },
+        )
+        assert put_resp.status_code == 200
+
+        connect_resp = await client.get(
+            "/v1/connections/mcp-loopback_svc/connect",
+            params={"return_to": "/settings?tab=mcp"},
+            follow_redirects=False,
+        )
+        assert connect_resp.status_code == 302
+        qs = parse_qs(urlsplit(connect_resp.headers["location"]).query)
+        assert qs["redirect_uri"] == [
+            "http://127.0.0.1:18807/v1/connections/mcp-loopback_svc/callback"
+        ]
+        state = qs["state"][0]
+
+        captured_exchange: dict[str, str] = {}
+
+        async def fake_exchange(_service: Any, form: dict[str, str]) -> dict[str, Any]:
+            captured_exchange.update(form)
+            return {"access_token": "tok-loopback-ok", "token_type": "Bearer"}
+
+        monkeypatch.setattr(registry, "exchange", fake_exchange)
+
+        cb_resp = await client.get(
+            "/v1/connections/mcp-loopback_svc/callback",
+            params={"code": "auth-code-123", "state": state},
+            follow_redirects=False,
+        )
+        assert cb_resp.status_code == 302
+        assert "mcp-loopback_svc=connected" in cb_resp.headers["location"]
+        assert (
+            captured_exchange["redirect_uri"]
+            == "http://127.0.0.1:18807/v1/connections/mcp-loopback_svc/callback"
+        )
+
+    # Reverse-proxied request carrying X-Forwarded-Proto resolves to OMNIGENT_ACCOUNTS_BASE_URL.
+    fake_req = SimpleNamespace(
+        url=urlsplit("http://127.0.0.1:8000/v1/connections/mcp-loopback_svc/connect"),
+        headers={"x-forwarded-proto": "https"},
+        app=app,
+    )
+    assert resolve_oauth_callback_base(registry, fake_req) == "https://remote.example.test:18312"
+
+
+@pytest.mark.asyncio
+async def test_per_service_default_switch_live_and_session_opt_out(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "0")
+    monkeypatch.delenv("OMNIGENT_MCP_REGISTRY", raising=False)
+
+    # Seed one file service so we can also assert 409 on file-only default toggle.
+    file_cfg = McpRegistryConfig(
+        services=[
+            McpService(
+                id="file_only",
+                title="File only",
+                url="https://file.example.test/mcp",
+                auth="none",
+                tools=["ping"],
+            )
+        ],
+        default_services=[],
+    )
+    cipher = LocalSecretCipher(os.urandom(32))
+    store = CredentialStore(db_uri, cipher)
+    svc_store = McpServiceStore(db_uri)
+    registry = McpRegistry(file_cfg, store, service_store=svc_store, state_secret="z" * 40)
+    registry.reload_from_store()
+
+    auth = _HeaderAuth()
+    perms = _StubPermissions({"admin"})
+    app = FastAPI()
+
+    @app.exception_handler(OmnigentError)
+    async def _on_omnigent_error(_request, exc: OmnigentError):
+        return JSONResponse(status_code=exc.http_status, content={"detail": exc.message})
+
+    app.state.mcp_registry_auth = auth
+    app.include_router(create_mcp_registry_router(registry, auth), prefix="/v1")
+    app.include_router(
+        create_mcp_registry_admin_router(registry, auth_provider=auth, permission_store=perms),
+        prefix="/v1",
+    )
+
+    spec = AgentSpec(spec_version=1, name="test-agent")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app),
+        base_url="http://testserver",
+    ) as client:
+        # Create an api_key service with default=False and a saved key.
+        put_resp = await client.put(
+            "/v1/mcp-registry/admin/services/docs",
+            headers={"X-Test-User": "admin"},
+            json={
+                "title": "Docs",
+                "url": "https://docs.example.test/mcp",
+                "auth": "api_key",
+                "secret": "tok-default-switch-secret",
+                "tools": ["search"],
+                "default": False,
+            },
+        )
+        assert put_resp.status_code == 200
+        assert put_resp.json()["service"]["default"] is False
+        assert resolve_session_mcp_selection(registry, spec, "member").labels == {}
+
+        # Non-admin cannot toggle default.
+        denied = await client.patch(
+            "/v1/mcp-registry/admin/services/docs/default",
+            headers={"X-Test-User": "member"},
+            json={"default": True},
+        )
+        assert denied.status_code == 403
+
+        # File-defined service returns 409 until taken over in Settings.
+        conflict = await client.patch(
+            "/v1/mcp-registry/admin/services/file_only/default",
+            headers={"X-Test-User": "admin"},
+            json={"default": True},
+        )
+        assert conflict.status_code == 409
+
+        # Unknown service returns 404.
+        missing = await client.patch(
+            "/v1/mcp-registry/admin/services/unknown_svc/default",
+            headers={"X-Test-User": "admin"},
+            json={"default": True},
+        )
+        assert missing.status_code == 404
+
+        # Flip default ON: live for new sessions, secret preserved untouched.
+        on_resp = await client.patch(
+            "/v1/mcp-registry/admin/services/docs/default",
+            headers={"X-Test-User": "admin"},
+            json={"default": True},
+        )
+        assert on_resp.status_code == 200
+        assert on_resp.json()["service"]["default"] is True
+        assert on_resp.json()["service"]["secret_set"] is True
+        assert registry.admin_key_secret("docs") == "tok-default-switch-secret"
+
+        # New session without explicit_services gets it automatically (UI/API/agent).
+        auto_sel = resolve_session_mcp_selection(registry, spec, "member")
+        assert auto_sel.source == "default"
+        assert auto_sel.labels == {"omnigent.mcp_service.docs": "1"}
+
+        # A single session can still opt out explicitly with explicit_services=[].
+        opt_out = resolve_session_mcp_selection(registry, spec, "member", explicit_services=[])
+        assert opt_out.source == "explicit"
+        assert opt_out.labels == {}
+
+        # Flip default OFF: new sessions stop attaching it; secret still preserved.
+        off_resp = await client.patch(
+            "/v1/mcp-registry/admin/services/docs/default",
+            headers={"X-Test-User": "admin"},
+            json={"default": False},
+        )
+        assert off_resp.status_code == 200
+        assert off_resp.json()["service"]["default"] is False
+        assert registry.admin_key_secret("docs") == "tok-default-switch-secret"
+        assert resolve_session_mcp_selection(registry, spec, "member").labels == {}

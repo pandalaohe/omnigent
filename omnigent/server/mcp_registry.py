@@ -34,7 +34,10 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, model_validator
 from omnigent.entities import ProviderConnection
 from omnigent.server.mcp_apps import APP_READ_TIMEOUT, read_tool_app
 from omnigent.server.routes.connections_base import ConnectionError, ConnectStart
-from omnigent.stores.credential_store.local_cipher import LocalSecretCipher
+from omnigent.stores.credential_store.local_cipher import (
+    LocalSecretCipher,
+    load_or_generate_secret_file,
+)
 from omnigent.stores.credential_store.secret_cipher import (
     KmsSecretCipher,
     SecretCipher,
@@ -46,6 +49,11 @@ from omnigent.stores.mcp_service_store import McpServiceStore, StoredMcpService,
 from omnigent.stores.proactive_agent_settings_store import WORKSPACE_SETTINGS_USER
 
 _logger = logging.getLogger(__name__)
+_DEFAULT_BUILD_SECRET_CIPHER = build_secret_cipher
+
+#: Filename persisted inside the server's data directory alongside
+#: ``accounts-cookie-secret`` when ``OMNIGENT_MCP_OAUTH_STATE_SECRET`` is unset.
+MCP_OAUTH_STATE_SECRET_FILENAME = "mcp-oauth-state-secret"
 
 
 @functools.cache
@@ -169,6 +177,93 @@ def resolve_server_public_url(explicit: str | None = None) -> str | None:
         if cleaned and _valid_public_url(cleaned):
             return cleaned
     return None
+
+
+def _direct_loopback_origin(request: Any | None) -> str | None:
+    """Return ``http://127.0.0.1:<port><base_path>`` / ``localhost`` when directly accessed.
+
+    Ignores requests carrying ``X-Forwarded-Host`` or ``X-Forwarded-Proto`` so
+    reverse-proxied traffic still resolves to the configured public/accounts URL.
+    """
+    if request is None:
+        return None
+    headers = getattr(request, "headers", None)
+    if headers is not None and (
+        headers.get("x-forwarded-host") or headers.get("x-forwarded-proto")
+    ):
+        return None
+    url = getattr(request, "url", None)
+    if url is None:
+        return None
+    if getattr(url, "scheme", None) != "http" or getattr(url, "hostname", None) not in {
+        "localhost",
+        "127.0.0.1",
+    }:
+        return None
+    app = getattr(request, "app", None)
+    base_path = getattr(getattr(app, "state", None), "base_path", "") if app is not None else ""
+    candidate = f"{url.scheme}://{url.netloc}{base_path}".rstrip("/")
+    return candidate if _valid_public_url(candidate) else None
+
+
+def resolve_oauth_callback_base(
+    registry: McpRegistry,
+    request: Any | None = None,
+    *,
+    allow_direct_https: bool = False,
+) -> str | None:
+    """Resolve the OAuth callback origin for *request*.
+
+    Precedence:
+    1. Explicit MCP public URL (``registry.config.public_url`` or ``OMNIGENT_PUBLIC_URL``).
+    2. Direct loopback request origin (``http://127.0.0.1:<port>`` or ``localhost``,
+       e.g. an admin connecting over an SSH tunnel), even if ``OMNIGENT_ACCOUNTS_BASE_URL``
+       points at a separate public host, so session cookies and loopback callbacks match.
+    3. ``OMNIGENT_ACCOUNTS_BASE_URL``.
+    4. Direct ``https`` request origin when *allow_direct_https* is enabled.
+    """
+    for explicit in (registry.config.public_url, os.environ.get("OMNIGENT_PUBLIC_URL")):
+        cleaned = (explicit or "").strip().rstrip("/")
+        if cleaned and _valid_public_url(cleaned):
+            return cleaned
+    loopback = _direct_loopback_origin(request)
+    if loopback:
+        return loopback
+    accounts_base = (os.environ.get("OMNIGENT_ACCOUNTS_BASE_URL") or "").strip().rstrip("/")
+    if accounts_base and _valid_public_url(accounts_base):
+        return accounts_base
+    if allow_direct_https and request is not None:
+        url = getattr(request, "url", None)
+        if url is not None and getattr(url, "scheme", None) == "https":
+            app = getattr(request, "app", None)
+            base_path = (
+                getattr(getattr(app, "state", None), "base_path", "") if app is not None else ""
+            )
+            candidate = f"{url.scheme}://{url.netloc}{base_path}".rstrip("/")
+            if _valid_public_url(candidate):
+                return candidate
+    return None
+
+
+def _validate_oauth_state_secret(raw: str) -> str:
+    cleaned = raw.strip()
+    if len(cleaned) < 32:
+        raise ValueError("must be at least 32 characters")
+    if any(ch.isspace() for ch in cleaned) or not cleaned.isascii():
+        raise ValueError("must be single-line ASCII without whitespace")
+    return cleaned
+
+
+def load_or_generate_mcp_oauth_state_secret(data_dir: str | os.PathLike[str]) -> str:
+    """Return the MCP OAuth state signing secret from *data_dir*, generating once."""
+    path = Path(data_dir) / MCP_OAUTH_STATE_SECRET_FILENAME
+    return load_or_generate_secret_file(
+        path,
+        generator=lambda: secrets.token_urlsafe(48),
+        validator=_validate_oauth_state_secret,
+        label="MCP OAuth state secret",
+        env_hint="OMNIGENT_MCP_OAUTH_STATE_SECRET",
+    )
 
 
 def cipher_backend_name(cipher: SecretCipher | None) -> str | None:
@@ -488,6 +583,7 @@ class McpRegistry:
         *,
         service_store: McpServiceStore | None = None,
         cipher_backend: str | None = None,
+        state_secret: str | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._file_config = config
@@ -506,7 +602,11 @@ class McpRegistry:
             raise ValueError(
                 "MCP account connections require the existing KMS or Vault cipher (or local key)"
             )
-        self.state_secret = os.environ.get("OMNIGENT_MCP_OAUTH_STATE_SECRET", "")
+        self.state_secret = (
+            state_secret
+            if state_secret is not None
+            else os.environ.get("OMNIGENT_MCP_OAUTH_STATE_SECRET", "")
+        )
         if any(s.oauth for s in config.services) and len(self.state_secret) < 32:
             raise ValueError(
                 "Set OMNIGENT_MCP_OAUTH_STATE_SECRET to at least 32 random characters"
@@ -737,7 +837,7 @@ class McpRegistry:
                 default_set.discard(record.id)
 
         ordered_services = list(merged.values())
-        public_url = resolve_server_public_url(self._file_config.public_url)
+        public_url = self._file_config.public_url
         new_config = McpRegistryConfig.model_construct(
             public_url=public_url,
             services=ordered_services,
@@ -1223,12 +1323,20 @@ class McpRegistry:
         )
 
 
-def build_mcp_registry_from_env(db_uri: str, *, always_enable: bool = False) -> McpRegistry | None:
+def build_mcp_registry_from_env(
+    db_uri: str,
+    *,
+    always_enable: bool = False,
+    secret_dir: str | os.PathLike[str] | None = None,
+) -> McpRegistry | None:
     """Build the configured catalog, requiring a cipher for token-backed file services.
 
     When *always_enable* is ``True`` (used by ``omnigent server`` and the Docker
     entrypoint), returns a live DB-backed registry even when ``OMNIGENT_MCP_REGISTRY``
-    is unset so Settings → MCP is always available.
+    is unset so Settings → MCP is always available. When *secret_dir* is also
+    supplied and no external credential cipher or OAuth state secret is set in the
+    environment, persistent ``0o600`` keys are generated once under *secret_dir*
+    so typed secrets and OAuth work out of the box on single-node deployments.
     """
     config = McpRegistryConfig.from_env()
     if config is None:
@@ -1239,7 +1347,25 @@ def build_mcp_registry_from_env(db_uri: str, *, always_enable: bool = False) -> 
     needs_cipher = any(
         service.auth in {"oauth", "bearer", "api_key"} for service in config.services
     )
-    cipher = build_secret_cipher() if (always_enable or needs_cipher) else None
+    cipher: SecretCipher | None = None
+    if always_enable or needs_cipher:
+        if (
+            always_enable
+            and secret_dir is not None
+            and build_secret_cipher is _DEFAULT_BUILD_SECRET_CIPHER
+        ):
+            cipher = build_secret_cipher(auto_generate_dir=secret_dir)
+        else:
+            cipher = build_secret_cipher()
+
+    env_state_secret = os.environ.get("OMNIGENT_MCP_OAUTH_STATE_SECRET", "").strip()
+    if env_state_secret:
+        state_secret = env_state_secret
+    elif always_enable and secret_dir is not None:
+        state_secret = load_or_generate_mcp_oauth_state_secret(secret_dir)
+    else:
+        state_secret = ""
+
     store = CredentialStore(db_uri, cipher) if cipher else None
     service_store = McpServiceStore(db_uri) if always_enable else None
     registry = McpRegistry(
@@ -1247,6 +1373,7 @@ def build_mcp_registry_from_env(db_uri: str, *, always_enable: bool = False) -> 
         store,
         service_store=service_store,
         cipher_backend=cipher_backend_name(cipher),
+        state_secret=state_secret,
     )
     if service_store is not None:
         registry.reload_from_store()
@@ -1270,12 +1397,7 @@ class McpOAuthHooks:
         return {}
 
     def redirect_uri(self, request: Any | None = None) -> str:
-        base = self.registry.config.public_url or resolve_server_public_url()
-        if not base and request is not None:
-            base_path = getattr(request.app.state, "base_path", "")
-            candidate = f"{request.url.scheme}://{request.url.netloc}{base_path}".rstrip("/")
-            if _valid_public_url(candidate):
-                base = candidate
+        base = resolve_oauth_callback_base(self.registry, request, allow_direct_https=True)
         if not base:
             raise ConnectionError(
                 "public_url is not configured for OAuth callbacks (set OMNIGENT_PUBLIC_URL)"
