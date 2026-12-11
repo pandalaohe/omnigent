@@ -43,6 +43,7 @@ from omnigent.server.routes.sessions import routes_core
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -520,6 +521,8 @@ async def test_identity_start_inherits_project_launch_defaults(
             body=body,
             user_id=user_id,
             project_store=projects,
+            request=request,
+            apply_calling_defaults=True,
             factory=app.state.factory,
             source_session_id=kwargs.get("identity_source"),
         )
@@ -556,6 +559,7 @@ async def test_identity_start_inherits_project_launch_defaults(
         ),
         user_id=ALICE,
         project_store=projects,
+        apply_calling_defaults=True,
         factory=app.state.factory,
     )
     assert (explicit.body.host_id, explicit.body.workspace, explicit.body.git) == (
@@ -1068,49 +1072,48 @@ async def test_an_identitys_own_host_wins_over_the_projects(board: Any, db_uri: 
     assert len(own_worktrees) == 1 and saved_worktrees == []
 
 
-async def test_an_ordinary_project_create_still_takes_no_saved_host(
+async def test_an_ordinary_project_create_honors_an_explicitly_cleared_host(
     board: Any, db_uri: str
 ) -> None:
-    """Only identity starts take the saved host: an ordinary create's client chooses its
-    own, so the server still leaves it off, and a saved worktree still needs one sent."""
+    """An explicit null clears the saved host, but a worktree still requires a host."""
     client, app, project_id = board
     async with _alice_host(app, db_uri) as (host_id, worktrees):
         await _save_launch_defaults(client, project_id, host_id=host_id)
-        created = await client.post(
-            "/v1/sessions", json={"project_id": project_id}, headers=AS_ALICE
-        )
+        body = {"project_id": project_id, "host_id": None}
+        created = await client.post("/v1/sessions", json=body, headers=AS_ALICE)
         assert created.status_code == 201, created.text
         session = SqlAlchemyConversationStore(db_uri).get_conversation(created.json()["id"])
         assert session is not None and session.host_id is None
         git = {"branch_name": "feature/project"}
         await _save_launch_defaults(client, project_id, host_id=host_id, git=git)
-        refused = await client.post(
-            "/v1/sessions", json={"project_id": project_id}, headers=AS_ALICE
-        )
+        refused = await client.post("/v1/sessions", json=body, headers=AS_ALICE)
         assert refused.status_code == 400, refused.text
         assert "git worktree creation requires host_id" in refused.text
     assert worktrees == []
 
 
-async def test_with_factory_off_an_identity_create_takes_no_saved_host(
+async def test_with_factory_off_session_create_ignores_identity_overrides(
     board: Any, db_uri: str, tmp_path: Path
 ) -> None:
-    """With the factory flag off the server ignores the identity, as before, so the
-    create takes neither its overrides nor the project's saved host."""
+    """Without Factory, a cleared host stays cleared and the role worktree is ignored."""
     client, app, project_id = board
     async with _alice_host(app, db_uri) as (host_id, worktrees):
         await _save_launch_defaults(client, project_id, host_id=host_id)
         builder = await _create(
             client, project_id, "Builder", session_overrides={"use_worktree": True}
         )
-        off, _provider = _app(db_uri, tmp_path / "off", "")
+        off, _provider = _app(db_uri, tmp_path, "")
         try:
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=off), base_url="http://test"
             ) as off_client:
                 created = await off_client.post(
                     "/v1/sessions",
-                    json={"project_id": project_id, "project_identity_id": builder},
+                    json={
+                        "project_id": project_id,
+                        "project_identity_id": builder,
+                        "host_id": None,
+                    },
                     headers=AS_ALICE,
                 )
         finally:
@@ -1118,6 +1121,7 @@ async def test_with_factory_off_an_identity_create_takes_no_saved_host(
     assert created.status_code == 201, created.text
     session = SqlAlchemyConversationStore(db_uri).get_conversation(created.json()["id"])
     assert session is not None and session.host_id is None and session.git_branch is None
+    assert PROJECT_IDENTITY_LABEL_KEY not in session.labels
     assert worktrees == []
 
 

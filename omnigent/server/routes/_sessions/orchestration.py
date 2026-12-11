@@ -168,7 +168,7 @@ from omnigent.server._elicitation_registry import (
     _ParkedHarnessElicitation,
     _PreResolvedHarnessElicitation,
 )
-from omnigent.server.agent_session_scope import require_session_scope
+from omnigent.server.agent_session_scope import agent_scope_enabled, require_session_scope
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_READ,
@@ -14593,11 +14593,11 @@ async def _settle_orphaned_running_rows(
     convs: Sequence[Conversation],
     *,
     conversation_store: ConversationStore,
+    request: Request,
     liveness_lookup: Callable[[list[str]], dict[str, SessionLiveness]] | None,
     host_store: HostStore | None,
     may_settle: Callable[[Conversation], bool],
     host_session_recoverer: HostSessionRecoverer | None = None,
-    request: Request | None = None,
 ) -> None:
     """
     Settle rows whose persisted ``running`` outlived their runner, before a read.
@@ -14609,6 +14609,7 @@ async def _settle_orphaned_running_rows(
 
     :param convs: Rows about to be serialized.
     :param conversation_store: Store performing the conditional transition.
+    :param request: Connection whose agent scope applies to any status change.
     :param liveness_lookup: Bulk runner/host liveness lookup; ``None`` skips.
     :param host_store: Host registrations, for the sleeping-host hold.
     :param may_settle: Whether the caller may settle a row, e.g. owners only.
@@ -14625,7 +14626,7 @@ async def _settle_orphaned_running_rows(
         and not runner_seen_is_fresh(conv.runner_last_seen)
         and may_settle(conv)
     ]
-    if request is not None:
+    if suspects and agent_scope_enabled(request):
         changeable = []
         for conv in suspects:
             try:
