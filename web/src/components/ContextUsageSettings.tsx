@@ -1,5 +1,6 @@
 import { interfaceText } from "@/lib/interfaceText";
-import type { SettingsEntry } from "@/pages/settings/search/catalog/types";
+import type { AgentMatrixOwner } from "@/pages/settings/search/catalog/harnesses";
+import { SettingsDataRegion } from "@/pages/settings/search/settingsOwnership";
 import { ChevronRightIcon, PlusIcon, TriangleAlertIcon, XIcon } from "lucide-react";
 import {
   useEffect,
@@ -906,7 +907,7 @@ export function AgentContextLimits({
   agentName: string;
   harness: string;
   readOnly?: boolean;
-  owner?: SettingsEntry;
+  owner?: AgentMatrixOwner;
 }) {
   const preferences = useUsageContextPreferences();
   const { data: hosts = [] } = useHosts();
@@ -1056,7 +1057,10 @@ export function AgentContextLimits({
   const renderMatrixRow = (model: string, hiddenRow = false) => {
     const rowLabel = model || "All models";
     return (
-      <tr
+      <SettingsDataRegion
+        as="tr"
+        entry={owner}
+        region="contextCells"
         key={model || "__all_models__"}
         hidden={hiddenRow}
         data-testid={`agent-context-row-${slug(model || "all-models")}`}
@@ -1166,7 +1170,7 @@ export function AgentContextLimits({
             </td>
           );
         })}
-      </tr>
+      </SettingsDataRegion>
     );
   };
 
@@ -1211,7 +1215,6 @@ export function AgentContextLimits({
         tabIndex={0}
         aria-label="Context limits"
         data-settings-control={owner ? `${owner.id}:contextMatrix` : undefined}
-        data-settings-region={owner ? `${owner.id}:contextCells` : undefined}
         data-testid="agent-context-matrix"
         className="max-w-full overflow-x-auto rounded-lg border border-border outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >

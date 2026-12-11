@@ -8,6 +8,7 @@ import { Badge } from "@/components/ui/badge";
 import type { AgentControlsSnapshot } from "@/lib/agentControlsApi";
 import { interfaceText } from "@/lib/interfaceText";
 import { Link } from "@/lib/routing";
+import { uiLanguage } from "@/lib/uiLanguage";
 import { LayeredEditor, LayeredEditorAction } from "@/components/LayeredEditor";
 import { LayeredOwn, LayeredTable, type LayeredTableProps } from "@/components/LayeredTable";
 import { SettingsFormRow } from "@/components/SettingsFields";
@@ -800,8 +801,9 @@ export function AgentDefaultsTable({
                   row,
                   agentSettingsHost(row, hostList, visibleHostId, capabilities),
                 )}
-                aria-label={`${label(row)} details`}
-                data-settings-row-action="open"
+                {...settingsControlProps(AGENT_CALLING_DEFAULTS_ENTRY, "agentLink", {
+                  runtime: label(row),
+                })}
                 aria-description={kind ?? undefined}
                 className="flex min-h-11 min-w-0 items-center justify-between gap-1 px-2.5 text-left hover:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                 componentId="settings.agents.detail"
@@ -815,14 +817,20 @@ export function AgentDefaultsTable({
                 {canEditPermissions && (
                   <button
                     type="button"
-                    aria-label={interfaceText("agentControlsEditAgentPermissions", {
-                      agent: label(row),
-                    })}
+                    {...(linkToDetails
+                      ? settingsControlProps(AGENT_CALLING_DEFAULTS_ENTRY, "agentModels", {
+                          runtime: label(row),
+                          variant: uiLanguage === "zh-CN" ? "permissionsZh" : "permissions",
+                        })
+                      : {
+                          "aria-label": interfaceText("agentControlsEditAgentPermissions", {
+                            agent: label(row),
+                          }),
+                        })}
                     title={interfaceText("agentControlsEditAgentPermissions", {
                       agent: label(row),
                     })}
                     data-testid={`edit-agent-permissions-${row}`}
-                    data-settings-row-action={linkToDetails ? "editModels" : undefined}
                     className="flex min-h-11 w-11 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
                     onClick={(event) => {
                       event.stopPropagation();
@@ -835,14 +843,20 @@ export function AgentDefaultsTable({
                 {canEditModels && (
                   <button
                     type="button"
-                    aria-label={interfaceText("agentControlsEditAgentModels", {
-                      agent: label(row),
-                    })}
+                    {...(linkToDetails
+                      ? settingsControlProps(AGENT_CALLING_DEFAULTS_ENTRY, "agentModels", {
+                          runtime: label(row),
+                          variant: uiLanguage === "zh-CN" ? "modelsZh" : undefined,
+                        })
+                      : {
+                          "aria-label": interfaceText("agentControlsEditAgentModels", {
+                            agent: label(row),
+                          }),
+                        })}
                     title={interfaceText("agentControlsEditAgentModels", {
                       agent: label(row),
                     })}
                     data-testid={`edit-agent-models-${row}`}
-                    data-settings-row-action={linkToDetails ? "editModels" : undefined}
                     className="flex min-h-11 w-11 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
                     onClick={(event) => {
                       event.stopPropagation();

@@ -15,7 +15,8 @@ import { ApiError } from "@/lib/sessionsApi";
 import { useDesktopHostId } from "@/lib/desktopHostId";
 import { revealLabel } from "@/shell/RevealInFileManager";
 import { WorkspacePickerDialog } from "@/shell/WorkspacePickerDialog";
-import type { SettingsEntry } from "./search/catalog/types";
+import type { HarnessDetailOwner } from "./search/catalog/harnesses";
+import { SettingsDataRegion } from "./search/settingsOwnership";
 
 const LABELS: Record<string, string> = {
   model: "Model",
@@ -52,7 +53,7 @@ export function AgentSettingsFolder({
 }: {
   host: Host;
   harness: string;
-  owner?: SettingsEntry;
+  owner?: HarnessDetailOwner;
 }) {
   // A target change discards drafts and operation notices, including in-flight results.
   return (
@@ -67,7 +68,7 @@ function FolderCard({
 }: {
   host: Host;
   harness: string;
-  owner?: SettingsEntry;
+  owner?: HarnessDetailOwner;
 }) {
   const client = useQueryClient();
   const online = host.status === "online";
@@ -235,9 +236,10 @@ function FolderCard({
         <p className="mt-2 text-sm text-muted-foreground">No settings file yet.</p>
       )}
       {view && !query.isError && (
-        <div
+        <SettingsDataRegion
+          entry={owner}
+          region="folderFields"
           className="mt-3 divide-y divide-border"
-          data-settings-region={owner ? `${owner.id}:folderFields` : undefined}
         >
           {view.fields.map((field) => {
             const label = LABELS[field.key] ?? field.key;
@@ -343,7 +345,7 @@ function FolderCard({
               </div>
             );
           })}
-        </div>
+        </SettingsDataRegion>
       )}
       <datalist id={listId}>
         {models.data?.map((model) => (

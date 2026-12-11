@@ -6,6 +6,7 @@ import {
 import { HARNESS_CREDENTIAL_COPY } from "@/lib/harnessSetup";
 import { NATIVE_CODING_AGENTS } from "@/lib/nativeCodingAgents";
 
+import type { CUSTOM_AGENT_DETAIL_ENTRY } from "./customAgents";
 import { type SettingsEntry, settingsEntry, settingsEntryFamily } from "./types";
 
 /** A harness the app knows, by its native id, such as `claude-native`. */
@@ -97,6 +98,7 @@ export type HarnessCredentialActionName = "switch" | "signInAgain";
 
 /** A harness's own page: the setup warning's fix, section tabs, and its title row. */
 export type HarnessDetailEntry = SettingsEntry & {
+  readonly id: `harness-${NativeHarnessId}-detail`;
   readonly parts: Readonly<Record<"back" | "fixAction" | "section", string>>;
   readonly nameAlternatives: {
     readonly fixAction: Readonly<Record<HarnessFixActionName, string>>;
@@ -270,7 +272,7 @@ export const HARNESS_DETAIL_ENTRIES = settingsEntryFamily({
     const name = harnessName(harness);
     const hasInventory = inventoryFamilyOf(harness) !== undefined;
     const page = {
-      id: `harness-${harness}-detail`,
+      id: `harness-${harness}-detail` as const,
       section: "agents" as const,
       harness,
       label: name,
@@ -508,24 +510,38 @@ export const AGENT_CALLING_DEFAULTS_ENTRY = settingsEntry({
     sessionHelp: "How session defaults are chosen",
     carryOver: "Reuse last session choices",
     projectAgent: "New project agent",
+    agentLink: "Agent details",
+    agentEdit: "Edit agent defaults",
+    agentCell: "Edit agent on host",
+    agentModels: "Edit agent model names",
   },
   partChoices: { field: ["Model", "Thinking", "Permission", "Prompt", "Provider", "Speed"] },
   nameAlternatives: { selectCells: { done: "Done selecting" } },
   regions: {
-    agents: {
-      rowActions: {
-        open: { dataName: true },
-        edit: { dataName: true },
-        editModels: { dataName: true },
-        cell: { dataName: true },
-      },
-    },
     hosts: { rowActions: { choose: { dataName: true } } },
   },
-  nameTemplates: { fold: { before: "Not installed (", after: ")" } },
+  nameTemplates: {
+    fold: { before: "Not installed (", after: ")" },
+    agentLink: { before: "", after: " details" },
+    agentEdit: { before: "Edit ", variants: { select: { before: "Select " } } },
+    agentCell: { before: "Edit ", variants: { select: { before: "Select " } } },
+    agentModels: {
+      before: "Edit ",
+      after: " model names",
+      variants: {
+        permissions: { before: "Edit ", after: " permission tiers" },
+        modelsZh: { before: "编辑 ", after: " 模型名称" },
+        permissionsZh: { before: "编辑 ", after: " 权限档位" },
+      },
+    },
+  },
   presence: {
     fold: { states: ["uninstalled rows"] },
     projectAgent: { states: ["session options with host"] },
+    agentLink: { states: ["agent rows"] },
+    agentEdit: { states: ["editable agent rows"] },
+    agentCell: { states: ["editable agent cells"] },
+    agentModels: { states: ["agent controls available"] },
   },
   overlays: { projectAgent: { runtimeChoices: { fixed: ["No template", "Unavailable agent"] } } },
 });
@@ -581,6 +597,9 @@ export const HARNESS_DETAIL_OTHER_ENTRY = settingsEntry({
   regions: MACHINE_SETUP_REGIONS,
   overlays: { connectModels: { captured: true } },
 });
+
+export type HarnessDetailOwner = HarnessDetailEntry | typeof HARNESS_DETAIL_OTHER_ENTRY;
+export type AgentMatrixOwner = HarnessDetailOwner | typeof CUSTOM_AGENT_DETAIL_ENTRY;
 
 export const HARNESS_TERMINAL_ACCESS_OTHER_ENTRY = settingsEntry({
   id: "harness-other-terminal-access",

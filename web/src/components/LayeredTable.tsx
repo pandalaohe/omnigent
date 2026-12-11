@@ -7,6 +7,8 @@ import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/comp
 import type { LayeredLevel } from "@/lib/layeredValues";
 import { cn } from "@/lib/utils";
 import type { SettingsControlProps } from "@/pages/settings/search/settingsControl";
+import { settingsControlProps } from "@/pages/settings/search/settingsControl";
+import { AGENT_CALLING_DEFAULTS_ENTRY } from "@/pages/settings/search/catalog/harnesses";
 
 export interface LayeredTableRow {
   id: string;
@@ -295,21 +297,27 @@ export function LayeredTable({
   ) {
     const isSelected =
       !!levels?.length && levels.every(({ row, col }) => selected.has(selectionKey(row, col)));
+    const fullName = summary ? `${ariaLabel}: ${summary}` : ariaLabel;
+    const templated = settingsAgents && (at.level === "row" || at.level === "cell");
+    const runtime = fullName.replace(/^(Edit |Select )/, "");
     const button = (
       <button
         type="button"
-        aria-label={summary ? `${ariaLabel}: ${summary}` : ariaLabel}
-        title={summary ? `${ariaLabel}: ${summary}` : ariaLabel}
+        {...(templated
+          ? at.level === "row"
+            ? settingsControlProps(AGENT_CALLING_DEFAULTS_ENTRY, "agentEdit", {
+                runtime,
+                variant: selecting ? "select" : undefined,
+              })
+            : settingsControlProps(AGENT_CALLING_DEFAULTS_ENTRY, "agentCell", {
+                runtime,
+                variant: selecting ? "select" : undefined,
+              })
+          : { "aria-label": fullName })}
+        title={fullName}
         aria-pressed={selecting ? isSelected : undefined}
         disabled={selecting && levels?.length === 0}
         data-testid={cellTestId}
-        data-settings-row-action={
-          settingsAgents && at.level === "row"
-            ? "edit"
-            : settingsAgents && at.level === "cell"
-              ? "cell"
-              : undefined
-        }
         className={cn(
           "lt-b flex size-full min-h-11 min-w-0 flex-col items-start justify-center gap-0.5 px-2.5 py-1.75 text-left outline-none transition-colors hover:bg-muted aria-expanded:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring",
           clash && "pr-11 md:pr-8",
@@ -339,11 +347,7 @@ export function LayeredTable({
     );
     return (
       <tr key={`row:${row.id}`} className="[&:last-child>*]:border-b-0">
-        <th
-          scope="row"
-          data-settings-region-row={settingsAgents ? true : undefined}
-          className={cn("lt-c z-10", LEVEL_CELL, firstColumn)}
-        >
+        <th scope="row" className={cn("lt-c z-10", LEVEL_CELL, firstColumn)}>
           <div
             className={cn(
               "flex size-full min-w-0 items-stretch",
@@ -411,11 +415,7 @@ export function LayeredTable({
           const cell = renderCell(row.id, col.id);
           const at: LayeredCellLevel = { level: "cell", row: row.id, col: col.id };
           return (
-            <td
-              key={col.id}
-              data-settings-region-row={settingsAgents ? true : undefined}
-              className={cn("relative", LEVEL_CELL, BODY_COLUMN)}
-            >
+            <td key={col.id} className={cn("relative", LEVEL_CELL, BODY_COLUMN)}>
               {cell.unavailable ? (
                 <span className="flex size-full min-h-11 items-center px-2.5 py-1.75 text-muted-foreground">
                   {cell.unavailable}

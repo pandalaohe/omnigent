@@ -284,9 +284,8 @@ export function CallingDefaultsSection() {
           <Link
             to={`${customAgentSettingsPath(id)}${fromSessions.some((agent) => agent.id === id) ? "?source=session" : ""}`}
             state={{ fromAgentsTable: true }}
-            aria-label={`${name} details`}
+            {...settingsControlProps(AGENT_CALLING_DEFAULTS_ENTRY, "agentLink", { runtime: name })}
             aria-description={kind ?? undefined}
-            data-settings-row-action="open"
             componentId="settings.agents.detail"
             className="flex min-h-11 min-w-0 items-center justify-between gap-2 px-2.5 text-left hover:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
@@ -330,6 +329,31 @@ export function CallingDefaultsSection() {
     if (row.fetched_at === null) return newest;
     return newest === null ? row.fetched_at : Math.max(newest, row.fetched_at);
   }, null);
+
+  const hostChoices = (showStatus: boolean) => (
+    <SettingsDataRegion entry={AGENT_CALLING_DEFAULTS_ENTRY} region="hosts">
+      <Segmented
+        settingsRowAction="choose"
+        label="Host"
+        value={host?.host_id ?? ""}
+        onChange={setSelectedHostId}
+        className="flex-wrap"
+        options={hostList.map((candidate) => ({
+          value: candidate.host_id,
+          label: showStatus ? (
+            <span className="min-w-0 truncate">
+              {candidate.name || candidate.host_id}
+              {candidate.status !== "online" ? " (offline)" : ""}
+            </span>
+          ) : (
+            candidate.name || candidate.host_id
+          ),
+          title: showStatus ? candidate.name || candidate.host_id : undefined,
+          testId: showStatus ? `calling-defaults-host-${candidate.host_id}` : undefined,
+        }))}
+      />
+    </SettingsDataRegion>
+  );
 
   return (
     <div className="flex min-w-0 flex-col gap-6" data-testid="calling-defaults-section">
@@ -474,64 +498,48 @@ export function CallingDefaultsSection() {
         )}
       {(visibleHarnesses.length > 0 || detailRows.length > 0) && (
         <>
-          {mobile && host && hostList.length > 1 && (
-            <SettingsDataRegion entry={AGENT_CALLING_DEFAULTS_ENTRY} region="hosts">
-              <Segmented
-                settingsRowAction="choose"
-                label="Host"
-                options={hostList.map((candidate) => ({
-                  value: candidate.host_id,
-                  label: candidate.name || candidate.host_id,
-                }))}
-                value={host.host_id}
-                onChange={setSelectedHostId}
-                className="flex-wrap"
-              />
-            </SettingsDataRegion>
+          {mobile && host && hostList.length > 1 && hostChoices(false)}
+          {field === "prompt" || field === "provider" ? (
+            <AgentContextTable
+              field={field}
+              hosts={hostList}
+              visibleHostId={mobile ? host?.host_id : undefined}
+              harnesses={visibleHarnesses}
+              names={names}
+              agentIds={agentIds}
+              capabilities={capabilities}
+              detailRows={detailRows}
+              foldUnavailable
+            />
+          ) : (
+            <AgentDefaultsTable
+              hosts={hostList}
+              visibleHostId={mobile ? host?.host_id : undefined}
+              master={master}
+              catalogs={catalogs}
+              capabilities={capabilities}
+              agentControls={agentControls}
+              field={field}
+              harnesses={visibleHarnesses}
+              names={names}
+              agentIds={agentIds}
+              linkToDetails
+              detailRows={detailRows}
+              foldUnavailable
+              onLoadCatalog={loadCatalog}
+              onEditAgentPermissions={
+                field === "permission" && agentControls
+                  ? (harness) => setEditingPermissionHarness(harness)
+                  : undefined
+              }
+              onEditAgentModels={
+                field === "model" && agentControls
+                  ? (harness) => setEditingModelHarness(harness)
+                  : undefined
+              }
+              onChange={(next) => patchCallingDefaults(callingDefaultsPatch(master, next))}
+            />
           )}
-          <SettingsDataRegion entry={AGENT_CALLING_DEFAULTS_ENTRY} region="agents">
-            {field === "prompt" || field === "provider" ? (
-              <AgentContextTable
-                field={field}
-                hosts={hostList}
-                visibleHostId={mobile ? host?.host_id : undefined}
-                harnesses={visibleHarnesses}
-                names={names}
-                agentIds={agentIds}
-                capabilities={capabilities}
-                detailRows={detailRows}
-                foldUnavailable
-              />
-            ) : (
-              <AgentDefaultsTable
-                hosts={hostList}
-                visibleHostId={mobile ? host?.host_id : undefined}
-                master={master}
-                catalogs={catalogs}
-                capabilities={capabilities}
-                agentControls={agentControls}
-                field={field}
-                harnesses={visibleHarnesses}
-                names={names}
-                agentIds={agentIds}
-                linkToDetails
-                detailRows={detailRows}
-                foldUnavailable
-                onLoadCatalog={loadCatalog}
-                onEditAgentPermissions={
-                  field === "permission" && agentControls
-                    ? (harness) => setEditingPermissionHarness(harness)
-                    : undefined
-                }
-                onEditAgentModels={
-                  field === "model" && agentControls
-                    ? (harness) => setEditingModelHarness(harness)
-                    : undefined
-                }
-                onChange={(next) => patchCallingDefaults(callingDefaultsPatch(master, next))}
-              />
-            )}
-          </SettingsDataRegion>
         </>
       )}
       {agentControls && editingPermissionHarness !== null && (
@@ -646,26 +654,7 @@ export function CallingDefaultsSection() {
                   className="h-auto w-full rounded-none! bg-transparent p-0"
                 />
               ) : (
-                <SettingsDataRegion entry={AGENT_CALLING_DEFAULTS_ENTRY} region="hosts">
-                  <Segmented
-                    settingsRowAction="choose"
-                    label="Host"
-                    value={host?.host_id ?? ""}
-                    onChange={setSelectedHostId}
-                    className="flex-wrap"
-                    options={hostList.map((candidate) => ({
-                      value: candidate.host_id,
-                      label: (
-                        <span className="min-w-0 truncate">
-                          {candidate.name || candidate.host_id}
-                          {candidate.status !== "online" ? " (offline)" : ""}
-                        </span>
-                      ),
-                      title: candidate.name || candidate.host_id,
-                      testId: `calling-defaults-host-${candidate.host_id}`,
-                    }))}
-                  />
-                </SettingsDataRegion>
+                hostChoices(true)
               )}
               {host && (
                 <div className="flex min-w-0 flex-col gap-2 rounded-md border p-3">

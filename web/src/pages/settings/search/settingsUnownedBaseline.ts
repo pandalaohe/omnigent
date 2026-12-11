@@ -91,7 +91,7 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/components/AgentContextTable.tsx › ContextTable › Link": {
-    count: 2,
+    count: 1,
     reason: FORK_CONTROL_REASON,
   },
   "src/components/AgentContextTable.tsx › PromptTable › Button": {
@@ -104,10 +104,6 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
   },
   "src/components/AgentDefaultsTable.tsx › AgentDefaultsTable › button": {
     count: 2,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/AgentDefaultsTable.tsx › AgentDefaultsTable › Link": {
-    count: 1,
     reason: FORK_CONTROL_REASON,
   },
   "src/components/AgentDefaultsTable.tsx › AgentLayerEditor › Button": {
@@ -319,10 +315,6 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 2,
     reason: FORK_CONTROL_REASON,
   },
-  "src/components/CallingDefaultsSection.tsx › CallingDefaultsSection › SettingsDataRegion": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
   "src/components/CompositeTiersEditorSheet.tsx › CompositeTiersEditorSheet › Button": {
     count: 4,
     reason: FORK_CONTROL_REASON,
@@ -344,10 +336,6 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/components/CompositeTiersEditorSheet.tsx › CompositeTiersEditorSheet › p": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/CallingDefaultsSection.tsx › CallingDefaultsSection › Link": {
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
@@ -1142,10 +1130,6 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/components/composer/HarnessPicker.tsx › HarnessPickerSubContent › DropdownMenuSubContent": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/settings/TerminalBarEditor.tsx › SortableKeyTile › button": {
     count: 1,
     reason: FORK_CONTROL_REASON,
   },

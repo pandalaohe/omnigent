@@ -658,7 +658,7 @@ function SurfaceEditor({
               {rowError.message}
             </p>
           ) : null}
-          <SettingsDataRegion entry={entry} region="keys" className="mt-2 grid gap-2">
+          <div className="mt-2 grid gap-2">
             {pageNumbers.map((pageNumber) => {
               const pageIndex = pageNumber - 1;
               const pageKeys = pages[pageIndex];
@@ -676,93 +676,99 @@ function SurfaceEditor({
                     data-key-grid
                     className={`relative grid grid-cols-12 gap-[2px]${pageIndex === 0 ? " pt-5" : ""}`}
                   >
-                    {pageIndex === 0
-                      ? pack.pinned.map((key, index) => (
-                          <SortableKeyTile
-                            key={`${rowName}-pinned-${key.id}`}
-                            barKey={key}
-                            row={rowName}
-                            index={index}
-                            pinned
-                            onOpen={() => {
-                              if (!dragStartedRef.current) openSheet(key, false, rowName, index);
-                            }}
-                          />
-                        ))
-                      : pack.pinned.map((key) => (
-                          <PinnedCopy key={`${rowName}-copy-${key.id}`} barKey={key} />
-                        ))}
-                    {pageIndex === 0 ? (
-                      <button
-                        type="button"
-                        {...settingsControlProps(entry, "drag")}
-                        data-pin-handle
-                        aria-label={`Drag to change how many ${rowLabel.toLowerCase()} keys are pinned`}
-                        onPointerDown={(event) => startPinDrag(rowName, event)}
-                        onPointerMove={movePinDrag}
-                        onPointerUp={finishPinDrag}
-                        onPointerCancel={finishPinDrag}
-                        onLostPointerCapture={finishPinDrag}
-                        style={{
-                          left: `clamp(0.625rem, ${(pack.pinned.reduce((sum, key) => sum + key.width, 0) / ROW_CELLS) * 100}%, calc(100% - 0.625rem))`,
-                        }}
-                        className="absolute top-0 z-10 flex h-4 w-5 -translate-x-1/2 items-center justify-center rounded border border-border bg-card text-muted-foreground touch-none"
-                      >
-                        <MenuIcon className="size-4" aria-hidden />
-                      </button>
-                    ) : null}
-                    {pageKeys.map((key) => {
-                      const absoluteIndex = row.keys.findIndex((item) => item.id === key.id);
-                      return (
-                        <SortableKeyTile
-                          key={`${rowName}-${pageIndex}-${key.id}`}
-                          barKey={key}
-                          row={rowName}
-                          index={absoluteIndex}
-                          pinned={false}
-                          onOpen={() => {
-                            if (!dragStartedRef.current)
-                              openSheet(key, false, rowName, absoluteIndex);
-                          }}
-                        />
-                      );
-                    })}
-                    {gaps > 0 ? (
-                      <PageEndDropZone
-                        row={rowName}
-                        index={
-                          row.pinned +
-                          pages.slice(0, pageIndex + 1).reduce((sum, page) => sum + page.length, 0)
-                        }
-                        cells={gaps}
-                      >
-                        <button
-                          type="button"
-                          data-settings-row-action="addPage"
-                          aria-label={`Add key at ${rowLabel.toLowerCase()} page ${pageIndex + 1}`}
-                          onClick={() =>
-                            openSheet(
-                              newKey(),
-                              true,
-                              rowName,
-                              row.pinned +
+                    <SettingsDataRegion entry={entry} region="keys" className="contents">
+                      {[
+                        ...pack.pinned.map((key, index) => ({
+                          kind: "pinned" as const,
+                          key,
+                          index,
+                        })),
+                        ...(pageIndex === 0 ? [{ kind: "handle" as const }] : []),
+                        ...pageKeys.map((key) => ({ kind: "key" as const, key })),
+                        ...(gaps > 0 ? [{ kind: "gap" as const }] : []),
+                      ].map((item) => {
+                        if (item.kind === "handle")
+                          return (
+                            <button
+                              key="handle"
+                              type="button"
+                              {...settingsControlProps(entry, "drag")}
+                              data-pin-handle
+                              aria-label={`Drag to change how many ${rowLabel.toLowerCase()} keys are pinned`}
+                              onPointerDown={(event) => startPinDrag(rowName, event)}
+                              onPointerMove={movePinDrag}
+                              onPointerUp={finishPinDrag}
+                              onPointerCancel={finishPinDrag}
+                              onLostPointerCapture={finishPinDrag}
+                              style={{
+                                left: `clamp(0.625rem, ${(pack.pinned.reduce((sum, key) => sum + key.width, 0) / ROW_CELLS) * 100}%, calc(100% - 0.625rem))`,
+                              }}
+                              className="absolute top-0 z-10 flex h-4 w-5 -translate-x-1/2 items-center justify-center rounded border border-border bg-card text-muted-foreground touch-none"
+                            >
+                              <MenuIcon className="size-4" aria-hidden />
+                            </button>
+                          );
+                        if (item.kind === "gap")
+                          return (
+                            <PageEndDropZone
+                              key="gap"
+                              row={rowName}
+                              index={
+                                row.pinned +
                                 pages
                                   .slice(0, pageIndex + 1)
-                                  .reduce((sum, page) => sum + page.length, 0),
-                            )
-                          }
-                          style={{ gridColumn: "span 1" }}
-                          className="flex h-11 items-center justify-center rounded-[7px] border border-dashed border-border text-muted-foreground"
-                        >
-                          <PlusIcon className="size-4" aria-hidden />
-                        </button>
-                      </PageEndDropZone>
-                    ) : null}
+                                  .reduce((sum, page) => sum + page.length, 0)
+                              }
+                              cells={gaps}
+                            >
+                              <button
+                                type="button"
+                                data-settings-row-action="addPage"
+                                aria-label={`Add key at ${rowLabel.toLowerCase()} page ${pageIndex + 1}`}
+                                onClick={() =>
+                                  openSheet(
+                                    newKey(),
+                                    true,
+                                    rowName,
+                                    row.pinned +
+                                      pages
+                                        .slice(0, pageIndex + 1)
+                                        .reduce((sum, page) => sum + page.length, 0),
+                                  )
+                                }
+                                style={{ gridColumn: "span 1" }}
+                                className="flex h-11 items-center justify-center rounded-[7px] border border-dashed border-border text-muted-foreground"
+                              >
+                                <PlusIcon className="size-4" aria-hidden />
+                              </button>
+                            </PageEndDropZone>
+                          );
+                        if (item.kind === "pinned" && pageIndex !== 0)
+                          return <PinnedCopy key={`copy-${item.key.id}`} barKey={item.key} />;
+                        const index =
+                          item.kind === "pinned"
+                            ? item.index
+                            : row.keys.findIndex((key) => key.id === item.key.id);
+                        return (
+                          <SortableKeyTile
+                            key={`${item.kind}-${item.key.id}`}
+                            barKey={item.key}
+                            row={rowName}
+                            index={index}
+                            pinned={item.kind === "pinned"}
+                            onOpen={() => {
+                              if (!dragStartedRef.current)
+                                openSheet(item.key, false, rowName, index);
+                            }}
+                          />
+                        );
+                      })}
+                    </SettingsDataRegion>
                   </div>
                 </div>
               );
             })}
-          </SettingsDataRegion>
+          </div>
         </section>
       </SettingsItem>
     );

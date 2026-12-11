@@ -26,7 +26,8 @@ import { customAgentForPicker, useCustomAgents } from "@/lib/customAgentsApi";
 import { setPickerAgentHidden } from "@/lib/pickerEntryVisibility";
 import { useProjectHostAgents } from "@/lib/projectHostAgents";
 import { Link } from "@/lib/routing";
-import type { SettingsEntry } from "./search/catalog/types";
+import type { AgentMatrixOwner, HarnessDetailOwner } from "./search/catalog/harnesses";
+import { SettingsDataRegion } from "./search/settingsOwnership";
 
 const DEFAULT_FIELDS: readonly { id: AgentField; label: string }[] = [
   { id: "model", label: "Model" },
@@ -42,7 +43,7 @@ function AgentCallingDefaults({
 }: {
   harness: string;
   readOnly?: boolean;
-  owner?: SettingsEntry;
+  owner?: AgentMatrixOwner;
 }) {
   const { data: hosts = [] } = useHosts();
   const master = useCallingDefaults();
@@ -94,7 +95,6 @@ function AgentCallingDefaults({
         tabIndex={0}
         aria-label={interfaceText("agentDetailDefaults")}
         data-settings-control={owner ? `${owner.id}:defaultsMatrix` : undefined}
-        data-settings-region={owner ? `${owner.id}:defaultsCells` : undefined}
         data-testid="agent-defaults-matrix"
         className="max-w-full outline-none focus-visible:ring-2 focus-visible:ring-ring @[40rem]/settings:overflow-x-auto @[40rem]/settings:rounded-lg @[40rem]/settings:border @[40rem]/settings:border-border"
       >
@@ -123,7 +123,10 @@ function AgentCallingDefaults({
           </thead>
           <tbody className="flex flex-col gap-1.5 @[40rem]/settings:table-row-group">
             {applicable.map((host) => (
-              <tr
+              <SettingsDataRegion
+                as="tr"
+                entry={owner}
+                region="defaultsCells"
                 key={host.host_id}
                 data-testid={`agent-defaults-host-${host.host_id}`}
                 className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-1 rounded-lg border border-border p-2 @[40rem]/settings:table-row @[40rem]/settings:rounded-none @[40rem]/settings:border-0 @[40rem]/settings:p-0"
@@ -161,7 +164,7 @@ function AgentCallingDefaults({
                     />
                   </td>
                 ))}
-              </tr>
+              </SettingsDataRegion>
             ))}
           </tbody>
         </table>
@@ -264,7 +267,7 @@ export function HarnessAgentPreferences({
   agentId?: string;
   name: string;
   omitPickerVisibility?: boolean;
-  owner?: SettingsEntry;
+  owner?: HarnessDetailOwner;
 }) {
   const registry = useAgentRegistry();
   const product = agentId ? registry.legacyProducts[agentId] : undefined;
@@ -294,7 +297,7 @@ export function InstalledAgentPreferences({
   name?: string;
   harness: string | null;
   omitPickerVisibility?: boolean;
-  owner?: SettingsEntry;
+  owner?: AgentMatrixOwner;
 }) {
   const registry = useAgentRegistry();
   const product = registry.items.find((item) => item.key === `harness:${harness}`);

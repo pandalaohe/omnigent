@@ -777,6 +777,14 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     scenario: "web › unified overview",
     ready: ["Session picker", { label: "Search agents" }],
     hides: HARNESS_PAGE_HIDES,
+    states: {
+      "agent-calling-defaults": [
+        "agent rows",
+        "editable agent rows",
+        "editable agent cells",
+        "agent controls available",
+      ],
+    },
   },
   ...NATIVE_HARNESS_IDS.filter((harness) => !isInventoryPageHarness(harness)).map(
     harnessPageScenario,
@@ -1725,7 +1733,11 @@ async function auditScenario(
     if (fold) {
       drivenStates.set(
         AGENT_CALLING_DEFAULTS_ENTRY.id,
-        new Set(["uninstalled rows", "session options with host"]),
+        new Set([
+          ...(drivenStates.get(AGENT_CALLING_DEFAULTS_ENTRY.id) ?? []),
+          "uninstalled rows",
+          "session options with host",
+        ]),
       );
     }
     let pageFindings = auditSettingsDomFindings({
