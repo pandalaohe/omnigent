@@ -616,7 +616,7 @@ export function ErrorBanner({
                 title={headline}
                 className={cn(
                   "min-w-0 leading-6",
-                  code === SESSION_ROTATION_FAILED_CODE
+                  code === SESSION_ROTATION_FAILED_CODE || sendRecovery
                     ? "break-words whitespace-normal"
                     : "truncate whitespace-nowrap",
                   warning ? "text-warning" : neutral ? "text-foreground" : "text-destructive",
