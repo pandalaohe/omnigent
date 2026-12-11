@@ -203,9 +203,7 @@ describe("AnnotationComposer content and keys", () => {
       "aria-keyshortcuts",
       "Enter",
     );
-    expect(screen.getByRole("button", { name: "Send", exact: true })).not.toHaveAttribute(
-      "aria-keyshortcuts",
-    );
+    expect(screen.getByRole("button", { name: /^Send$/ })).not.toHaveAttribute("aria-keyshortcuts");
     fireEvent.keyDown(textarea, { key: "Enter" });
     expect(onSubmit).toHaveBeenLastCalledWith("", "stack");
     act(() => writeShortcutPreference("stackComment", { enabled: false }));
