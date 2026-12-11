@@ -10,6 +10,8 @@
 const { hasHostLocalAccess } = require("./hostIdentity");
 
 const crypto = require("node:crypto");
+const { once } = require("node:events");
+const { aborted } = require("node:util");
 const { captureCredentialSafePage } = require("./browserCredentialWatch");
 const { buildBrowserActionScriptForExecution } = require("./browserActionScript.mjs");
 const { EXTRA_BROWSER_ACTIONS, performExtraBrowserAction } = require("./browserExtraActions");
@@ -324,9 +326,17 @@ async function measureWebContentsContentWidth(webContents) {
 }
 
 const MAX_FAVICON_BYTES = 16 * 1024;
+const MAX_FAVICON_INPUT_BYTES = 256 * 1024;
+// A data URL can encode each byte as a three-character percent escape.
+const MAX_FAVICON_CANDIDATE_LENGTH = MAX_FAVICON_INPUT_BYTES * 3 + 128;
+const FAVICON_SIZE = 32;
+const FAVICON_DECODE_WORLD_ID = 997;
 const MAX_FAVICON_REDIRECTS = 5;
 const FAVICON_FETCH_TIMEOUT_MS = 5000;
 const viewFavicons = new WeakMap();
+const RASTER_FAVICON_TYPE =
+  /^image\/(?:apng|avif|bmp|gif|ico|jpeg|jpg|pjpeg|png|vnd\.microsoft\.icon|webp|x-icon|x-ms-bmp|x-png)$/;
+const SVG_FAVICON_TYPE = "image/svg+xml";
 
 const FAVICON_CREDENTIAL_PART = new RegExp(
   [
@@ -364,15 +374,19 @@ function faviconUrlCarriesCredential({ username, password, pathname, search, has
  * Validate a candidate favicon declared by a page before selecting or fetching it.
  *
  * @param {unknown} value
- * @returns {{ kind: "data", value: string } | { kind: "remote", url: string } | null}
+ * @returns {{ kind: "data" | "large-data", value: string } | { kind: "remote", url: string } | null}
  */
 function parseFaviconCandidate(value) {
-  if (typeof value !== "string") return null;
+  if (typeof value !== "string" || value.length > MAX_FAVICON_CANDIDATE_LENGTH) return null;
   const trimmed = value.trim();
   if (!trimmed) return null;
-  if (/^data:image\/[a-z0-9.+-]+(?:;[^,]*)?,/i.test(trimmed)) {
-    return Buffer.byteLength(trimmed, "utf8") <= MAX_FAVICON_BYTES
-      ? { kind: "data", value: trimmed }
+  const mime = /^data:(image\/[a-z0-9.+-]+)(?:;[^,]*)?,/i.exec(trimmed)?.[1].toLowerCase();
+  if (mime) {
+    if (Buffer.byteLength(trimmed, "utf8") <= MAX_FAVICON_BYTES) {
+      return { kind: "data", value: trimmed };
+    }
+    return RASTER_FAVICON_TYPE.test(mime) || mime === SVG_FAVICON_TYPE
+      ? { kind: "large-data", value: trimmed }
       : null;
   }
   try {
@@ -389,11 +403,71 @@ function parseFaviconCandidate(value) {
   return null;
 }
 
-async function readBoundedImageResponse(response) {
+async function shrinkFavicon(webContents, base64, mime, signal) {
+  const code = `(async () => {
+    const bytes = Uint8Array.from(atob(${JSON.stringify(base64)}), (char) => char.charCodeAt(0));
+    const blob = new Blob([bytes], { type: ${JSON.stringify(mime)} });
+    let bitmap;
+    let svgUrl;
+    try {
+      let image;
+      let width;
+      let height;
+      if (blob.type === "image/svg+xml") {
+        // Chromium disables scripts and external loads when SVG is used as an image.
+        svgUrl = URL.createObjectURL(blob);
+        image = new Image();
+        image.src = svgUrl;
+        await image.decode();
+        width = image.naturalWidth;
+        height = image.naturalHeight;
+      } else {
+        bitmap = await createImageBitmap(blob);
+        image = bitmap;
+        width = bitmap.width;
+        height = bitmap.height;
+      }
+      const scale = Math.min(1, ${FAVICON_SIZE} / Math.max(width, height));
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(width * scale));
+      canvas.height = Math.max(1, Math.round(height * scale));
+      canvas.getContext("2d").drawImage(image, 0, 0, canvas.width, canvas.height);
+      return canvas.toDataURL("image/png");
+    } finally {
+      bitmap?.close();
+      if (svgUrl) URL.revokeObjectURL(svgUrl);
+    }
+  })()`;
+  try {
+    // Electron otherwise queues this call until loading stops and then targets the current page.
+    if (webContents.isLoadingMainFrame?.()) await once(webContents, "did-stop-loading", { signal });
+    if (
+      signal.aborted ||
+      webContents.isDestroyed?.() ||
+      !webContents.getURL() ||
+      webContents.isLoadingMainFrame?.()
+    ) {
+      return null;
+    }
+    // Decode with Chromium's sandboxed image codecs, including ICO on macOS and Linux.
+    const png = await webContents.executeJavaScriptInIsolatedWorld?.(FAVICON_DECODE_WORLD_ID, [
+      { code },
+    ]);
+    return typeof png === "string" &&
+      png.startsWith("data:image/png;base64,") &&
+      png.length <= MAX_FAVICON_BYTES
+      ? png
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readBoundedImageResponse(response, webContents, signal) {
   const cancelBody = () => {
     void response?.body?.cancel?.().catch(() => {});
   };
-  if (!response?.ok) {
+  if (!response?.ok || signal.aborted) {
     cancelBody();
     return null;
   }
@@ -404,52 +478,30 @@ async function readBoundedImageResponse(response) {
     cancelBody();
     return null;
   }
+  const canShrink = RASTER_FAVICON_TYPE.test(mime) || mime === SVG_FAVICON_TYPE;
+  const dataPrefix = `data:${mime};base64,`;
+  const maxPassThroughBytes = 3 * Math.floor((MAX_FAVICON_BYTES - dataPrefix.length) / 4);
+  const maxBytes = canShrink ? MAX_FAVICON_INPUT_BYTES : maxPassThroughBytes;
   const contentLength =
     typeof response.headers?.get === "function"
       ? Number(response.headers.get("content-length"))
       : Number.NaN;
-  if (Number.isFinite(contentLength) && contentLength > MAX_FAVICON_BYTES) {
+  if (contentLength > maxBytes || !response.body) {
     cancelBody();
     return null;
   }
-  let buf;
-  if (typeof response.body?.getReader === "function") {
-    const reader = response.body.getReader();
-    const chunks = [];
-    let total = 0;
-    const readNextChunk = async () => {
-      const { done, value } = await reader.read();
-      if (done) return Buffer.concat(chunks, total);
-      if (value) {
-        total += value.byteLength;
-        if (total > MAX_FAVICON_BYTES) {
-          void reader.cancel?.().catch(() => {});
-          return null;
-        }
-        chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
-      }
-      return readNextChunk();
-    };
-    try {
-      buf = await readNextChunk();
-      if (!buf) return null;
-    } catch {
-      void reader.cancel?.().catch(() => {});
-      return null;
-    }
-  } else if (typeof response.arrayBuffer === "function") {
-    const ab = await response.arrayBuffer();
-    if (!ab || ab.byteLength > MAX_FAVICON_BYTES) {
-      cancelBody();
-      return null;
-    }
-    buf = Buffer.from(ab);
-  } else {
-    cancelBody();
-    return null;
+  const chunks = [];
+  let total = 0;
+  // Leaving the stream early cancels it, including for chunked responses with no length header.
+  for await (const chunk of response.body) {
+    total += chunk.byteLength;
+    if (total > maxBytes || signal.aborted) return null;
+    chunks.push(chunk);
   }
-  const dataUrl = `data:${mime};base64,${buf.toString("base64")}`;
-  return Buffer.byteLength(dataUrl, "utf8") <= MAX_FAVICON_BYTES ? dataUrl : null;
+  if (signal.aborted || total === 0) return null;
+  const base64 = Buffer.concat(chunks, total).toString("base64");
+  if (total <= maxPassThroughBytes) return dataPrefix + base64;
+  return shrinkFavicon(webContents, base64, mime, signal);
 }
 
 /**
@@ -492,7 +544,7 @@ async function fetchGuardedFaviconDataUrl({ url, webContents, checkNavigation, s
         return null;
       }
     }
-    return readBoundedImageResponse(response);
+    return readBoundedImageResponse(response, webContents, signal);
   };
   return fetchHop(url, MAX_FAVICON_REDIRECTS);
 }
@@ -533,13 +585,23 @@ function attachNavListeners({ conversationId, webContents, send, getEntry, check
     const { canGoBack, canGoForward } = readNavState(webContents);
     send("browser-nav-state", { conversationId, canGoBack, canGoForward });
   };
-  // Full main-frame navigation (loadURL, redirects, back/forward, reload).
-  webContents.on("did-navigate", (_e, url) => {
-    if (!url || url === "about:blank") firstContentWidths.delete(webContents);
+  const clearPageFavicon = () => {
     navGeneration += 1;
     cancelFaviconFetch();
     viewFavicons.set(webContents, null);
+  };
+  // Full main-frame navigation (loadURL, redirects, back/forward, reload).
+  webContents.on("did-navigate", (_e, url) => {
+    if (!url || url === "about:blank") firstContentWidths.delete(webContents);
+    clearPageFavicon();
     emitUrl(url);
+  });
+  // Electron commits error pages without emitting did-navigate.
+  webContents.on("did-fail-load", (_e, _code, _description, _url, isMainFrame) => {
+    if (!isMainFrame) return;
+    clearPageFavicon();
+    const url = webContents.getURL();
+    if (url && url !== "about:blank") emitPageMetadata(url);
   });
   // SPA route changes / hash links / history.pushState within the same doc.
   webContents.on("did-navigate-in-page", (_e, url, isMainFrame) => {
@@ -582,18 +644,33 @@ function attachNavListeners({ conversationId, webContents, send, getEntry, check
       }
       const candidate = candidates[index];
       if (candidate.kind === "data") return candidate.value;
-      const fetched = await fetchGuardedFaviconDataUrl({
-        url: candidate.url,
-        webContents,
-        checkNavigation,
-        signal: controller.signal,
-      });
+      let fetched;
+      try {
+        if (candidate.kind === "large-data") {
+          // This branch only receives a validated data: URL. No network access is involved.
+          const response = await fetch(candidate.value, { signal: controller.signal });
+          fetched = await readBoundedImageResponse(response, webContents, controller.signal);
+        } else {
+          fetched = await fetchGuardedFaviconDataUrl({
+            url: candidate.url,
+            webContents,
+            checkNavigation,
+            signal: controller.signal,
+          });
+        }
+      } catch {
+        // An invalid data URL or interrupted body leaves any later candidates eligible.
+        fetched = null;
+      }
       return fetched || tryCandidate(index + 1);
     };
     void (async () => {
       let resolved = null;
       try {
-        resolved = await tryCandidate(0);
+        resolved = await Promise.race([
+          tryCandidate(0),
+          aborted(controller.signal, controller).then(() => null),
+        ]);
       } finally {
         clearTimeout(timer);
         if (faviconAbort === controller) faviconAbort = null;
@@ -601,7 +678,7 @@ function attachNavListeners({ conversationId, webContents, send, getEntry, check
       if (myGen !== navGeneration || myFetchId !== faviconFetchSeq || webContents.isDestroyed?.()) {
         return;
       }
-      viewFavicons.set(webContents, resolved);
+      viewFavicons.set(webContents, controller.signal.aborted ? null : resolved);
       const urlAfter = webContents.getURL();
       if (urlAfter && urlAfter !== "about:blank") emitPageMetadata(urlAfter);
     })();

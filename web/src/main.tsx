@@ -163,9 +163,11 @@ function RootApp({ initialInfo }: { initialInfo: ServerInfo | "loading" }) {
     if (info.branding?.app_name) document.title = info.branding.app_name;
     const faviconUrl = info.branding?.logos.favicon;
     if (!faviconUrl) return;
-    let link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+    document.getElementById("site-favicon-ico")?.remove();
+    let link = document.querySelector<HTMLLinkElement>("#site-favicon");
     if (!link) {
       link = document.createElement("link");
+      link.id = "site-favicon";
       link.rel = "icon";
       document.head.appendChild(link);
     }
