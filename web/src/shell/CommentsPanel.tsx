@@ -58,6 +58,8 @@ export interface CommentsPanelProps {
   /** Files those drafts come from. Defaults to 1. */
   addressFileCount?: number;
   addressPending: boolean;
+  /** Error message from the most recent "Address All" attempt, if it failed. */
+  addressError?: string | null;
   /**
    * When false, the add-comment form and all edit/delete buttons are hidden
    * (read-only access). When true, the add-comment form is shown, but the
@@ -121,6 +123,7 @@ export function CommentsPanel({
   addressCount = comments.length,
   addressFileCount = 1,
   addressPending,
+  addressError,
   canEdit = true,
   readOnlyMessage = "You have read-only access to this session.",
   pendingBodyRef,
@@ -409,6 +412,15 @@ export function CommentsPanel({
           )}
         </div>
       </div>
+
+      {addressError && (
+        <p
+          role="alert"
+          className="shrink-0 border-b border-border bg-destructive/10 px-3 py-2 text-xs text-destructive"
+        >
+          {addressError}
+        </p>
+      )}
 
       {/* Tabs */}
       <div className="flex shrink-0 border-b border-border">

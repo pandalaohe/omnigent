@@ -14,7 +14,7 @@
 //  12. Comments are marked seen (inbox-clearing registry) only while the
 //      comments panel is open — never from merely opening the file.
 
-import { type ComponentProps, useMemo } from "react";
+import { type ComponentProps, startTransition, useLayoutEffect, useMemo, useState } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, type UseQueryResult } from "@tanstack/react-query";
 import { BrowserRouter, MemoryRouter, useSearchParams } from "react-router-dom";
@@ -169,6 +169,7 @@ vi.mock("./CommentsPanel", () => ({
     activeSelection,
     addressCount,
     addressFileCount,
+    addressError,
   }: {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     onClickComment?: (comment: any) => void;
@@ -182,6 +183,7 @@ vi.mock("./CommentsPanel", () => ({
     activeSelection?: { comment_id?: string; start_index?: number; end_index?: number } | null;
     addressCount?: number;
     addressFileCount?: number;
+    addressError?: string | null;
   }) => (
     <div
       data-testid="comments-panel"
@@ -191,6 +193,7 @@ vi.mock("./CommentsPanel", () => ({
       data-address-count={addressCount}
       data-address-file-count={addressFileCount}
     >
+      {addressError && <p role="alert">{addressError}</p>}
       {[...(comments ?? []), ...(addressedComments ?? [])].map((c: { id: string }) => (
         <button
           key={c.id}
@@ -423,6 +426,7 @@ interface RenderProps {
   open?: boolean;
   mediaActive?: boolean;
   viewport?: "desktop" | "mobile";
+  conversationId?: string;
   path?: string;
   /**
    * Initial URL search string (without leading "?"), e.g. "diff=1" or
@@ -446,6 +450,7 @@ interface RenderProps {
   onShowChanges?: () => void;
   /** The client the tree reads through, so a test can wait for a query to settle. */
   queryClient?: QueryClient;
+  onCommentsOpenChange?: (open: boolean) => void;
 }
 
 /**
@@ -467,6 +472,7 @@ function viewerTree({
   open = false,
   mediaActive,
   viewport,
+  conversationId = "conv_1",
   path = "file1.py",
   initialSearch = "",
   onClose = vi.fn(),
@@ -482,6 +488,7 @@ function viewerTree({
   comparisonDiff,
   onShowChanges,
   queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+  onCommentsOpenChange,
 }: RenderProps = {}) {
   const url = initialSearch ? `/?${initialSearch}` : "/";
   return (
@@ -499,7 +506,7 @@ function viewerTree({
           open={open}
           mediaActive={mediaActive}
           viewport={viewport}
-          conversationId="conv_1"
+          conversationId={conversationId}
           path={path}
           onClose={onClose}
           onCloseTab={onCloseTab ?? (escapeCloses ? onClose : undefined)}
@@ -512,6 +519,7 @@ function viewerTree({
           linkedCommentId={linkedCommentId}
           comparisonDiff={comparisonDiff}
           onShowChanges={onShowChanges}
+          onCommentsOpenChange={onCommentsOpenChange}
         />
       </MemoryRouter>
     </QueryClientProvider>
@@ -1651,10 +1659,10 @@ describe("FileViewer URL sync — comment param (write)", () => {
 
 describe("FileViewer addressed selection", () => {
   it("keeps the selected comment active while Address All moves it", () => {
-    const mutate = vi.fn();
+    const mutateAsync = vi.fn(() => new Promise<never>(() => {}));
     useOptionalCommentSenderMock.mockReturnValue({
-      mutate,
-      mutateAsync: vi.fn(),
+      mutate: vi.fn(),
+      mutateAsync,
       isPending: false,
     });
     const comment = makeComment("c1");
@@ -1665,7 +1673,7 @@ describe("FileViewer addressed selection", () => {
     fireEvent.click(screen.getByRole("button", { name: "comment c1" }));
     fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
 
-    expect(mutate).toHaveBeenCalledWith({ comment_ids: ["c1"] });
+    expect(mutateAsync).toHaveBeenCalledWith({ comment_ids: ["c1"] });
     expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-active-comment-id", "c1");
   });
 });
@@ -1691,10 +1699,10 @@ describe("FileViewer Address All", () => {
     ["the open file and others", [makeComment("c1"), sentHere], ["c1", "c2"], 2],
     ["only other files", [sentHere], ["c2"], 1],
   ])("sends drafts from %s in one message", (_label, fileComments, expectedIds, fileCount) => {
-    const mutate = vi.fn();
+    const mutateAsync = vi.fn(() => new Promise<never>(() => {}));
     useOptionalCommentSenderMock.mockReturnValue({
-      mutate,
-      mutateAsync: vi.fn(),
+      mutate: vi.fn(),
+      mutateAsync,
       isPending: false,
     });
     // The session-wide list may lag behind this file's list: c4 is still a draft there,
@@ -1714,18 +1722,18 @@ describe("FileViewer Address All", () => {
     fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
     fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
 
-    expect(mutate).toHaveBeenCalledTimes(1);
-    expect(mutate).toHaveBeenCalledWith({ comment_ids: expectedIds });
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
+    expect(mutateAsync).toHaveBeenCalledWith({ comment_ids: expectedIds });
     const panel = screen.getByTestId("comments-panel");
     expect(panel).toHaveAttribute("data-address-count", String(expectedIds.length));
     expect(panel).toHaveAttribute("data-address-file-count", String(fileCount));
   });
 
   it("does not send or count local review comments on any path", () => {
-    const mutate = vi.fn();
+    const mutateAsync = vi.fn();
     useOptionalCommentSenderMock.mockReturnValue({
-      mutate,
-      mutateAsync: vi.fn(),
+      mutate: vi.fn(),
+      mutateAsync,
       isPending: false,
     });
     const localHere = { ...localReview, id: "pr-here", path: "file1.py" };
@@ -1737,7 +1745,7 @@ describe("FileViewer Address All", () => {
     fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
     fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
 
-    expect(mutate).not.toHaveBeenCalled();
+    expect(mutateAsync).not.toHaveBeenCalled();
     const panel = screen.getByTestId("comments-panel");
     expect(panel).toHaveAttribute("data-address-count", "0");
     expect(panel).toHaveAttribute("data-address-file-count", "0");
@@ -1749,10 +1757,10 @@ describe("FileViewer Address All", () => {
     ["file", "loading", { data: undefined, isPending: true }],
     ["file", "failed", { data: undefined, isError: true }],
   ] as const)("sends nothing until the %s list loads (%s)", (unavailableList, _state, query) => {
-    const mutate = vi.fn();
+    const mutateAsync = vi.fn(() => new Promise<never>(() => {}));
     useOptionalCommentSenderMock.mockReturnValue({
-      mutate,
-      mutateAsync: vi.fn(),
+      mutate: vi.fn(),
+      mutateAsync,
       isPending: false,
     });
     const unavailableQuery = query as unknown as ReturnType<typeof useComments>;
@@ -1766,24 +1774,24 @@ describe("FileViewer Address All", () => {
     fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
     fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
 
-    expect(mutate).not.toHaveBeenCalled();
+    expect(mutateAsync).not.toHaveBeenCalled();
     expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-address-count", "0");
 
     loaded = true;
     rerender(viewerTree({ open: true, path: "file1.py" }));
     fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
 
-    expect(mutate).toHaveBeenCalledTimes(1);
-    expect(mutate).toHaveBeenCalledWith({ comment_ids: ["c1", "c2"] });
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
+    expect(mutateAsync).toHaveBeenCalledWith({ comment_ids: ["c1", "c2"] });
   });
 
   it.each(["session", "file"] as const)(
     "keeps sending cached drafts when the %s list's refresh fails",
     (failedList) => {
-      const mutate = vi.fn();
+      const mutateAsync = vi.fn(() => new Promise<never>(() => {}));
       useOptionalCommentSenderMock.mockReturnValue({
-        mutate,
-        mutateAsync: vi.fn(),
+        mutate: vi.fn(),
+        mutateAsync,
         isPending: false,
       });
       useCommentsMock.mockImplementation((_sessionId, path) => {
@@ -1796,10 +1804,302 @@ describe("FileViewer Address All", () => {
       fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
       fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
 
-      expect(mutate).toHaveBeenCalledWith({ comment_ids: ["c1", "c2"] });
+      expect(mutateAsync).toHaveBeenCalledWith({ comment_ids: ["c1", "c2"] });
       expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-address-count", "2");
     },
   );
+
+  interface SendResult {
+    formatted_message: string;
+    sent_comment_ids: string[];
+    attachments: never[];
+    delivered: boolean;
+  }
+
+  function mockDeferredSender() {
+    const calls: { resolve: (value: SendResult) => void; reject: (err: Error) => void }[] = [];
+    const mutate = vi.fn();
+    const mutateAsync = vi.fn(
+      () =>
+        new Promise<SendResult>((resolve, reject) => {
+          calls.push({ resolve, reject });
+        }),
+    );
+    const requireCall = (index: number) => {
+      const call = calls[index];
+      if (!call) {
+        throw new Error(`Expected deferred call at index ${index}, got ${calls.length}`);
+      }
+      return call;
+    };
+    useOptionalCommentSenderMock.mockReturnValue({ mutate, mutateAsync, isPending: false });
+    return { calls, requireCall, mutate, mutateAsync };
+  }
+
+  it("closes the comments panel after Address All succeeds", async () => {
+    const onCommentsOpenChange = vi.fn();
+    const { requireCall, mutate, mutateAsync } = mockDeferredSender();
+    useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
+
+    renderViewer({ open: true, path: "file1.py", onCommentsOpenChange });
+    fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+    expect(screen.getByTestId("comments-panel")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
+    expect(mutate).not.toHaveBeenCalled();
+    expect(mutateAsync).toHaveBeenCalledWith({ comment_ids: ["c1"] });
+    // Still open while pending.
+    expect(screen.getByTestId("comments-panel")).toBeInTheDocument();
+
+    await act(async () => {
+      requireCall(0).resolve({
+        formatted_message: "please address these",
+        sent_comment_ids: ["c1"],
+        attachments: [],
+        delivered: true,
+      });
+    });
+
+    expect(screen.queryByTestId("comments-panel")).toBeNull();
+    expect(onCommentsOpenChange).toHaveBeenLastCalledWith(false);
+  });
+
+  it("keeps the comments panel open and shows the error when Address All fails", async () => {
+    const { requireCall } = mockDeferredSender();
+    useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
+
+    renderViewer({ open: true, path: "file1.py" });
+    fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+    fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
+
+    await act(async () => {
+      requireCall(0).reject(new Error("500 Internal Server Error"));
+    });
+
+    expect(screen.getByTestId("comments-panel")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("500 Internal Server Error");
+  });
+
+  it("keeps the comments panel open with an error when delivery returns delivered: false", async () => {
+    const { requireCall } = mockDeferredSender();
+    useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
+
+    renderViewer({ open: true, path: "file1.py" });
+    fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+    fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
+
+    await act(async () => {
+      requireCall(0).resolve({
+        formatted_message: "please address these",
+        sent_comment_ids: ["c1"],
+        attachments: [],
+        delivered: false,
+      });
+    });
+
+    expect(screen.getByTestId("comments-panel")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "The message didn't reach the agent; the comments stay unhandled.",
+    );
+  });
+
+  it("clears the Address All error on manual close and retry", async () => {
+    let mode: "error" | "pending" = "error";
+    const mutateAsync = vi.fn(() =>
+      mode === "error" ? Promise.reject(new Error("Network error")) : new Promise<never>(() => {}),
+    );
+    useOptionalCommentSenderMock.mockReturnValue({
+      mutate: vi.fn(),
+      mutateAsync,
+      isPending: false,
+    });
+    useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
+
+    renderViewer({ open: true, path: "file1.py" });
+    fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("Network error");
+
+    // Retrying clears the stale error immediately before the attempt settles.
+    mode = "pending";
+    fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // Fail again, then manually close and reopen — stale error is gone.
+    mode = "error";
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("Network error");
+    fireEvent.click(screen.getByRole("button", { name: "Hide comments" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("ignores late Address All settlement after hiding and reopening the sidebar", async () => {
+    const { requireCall } = mockDeferredSender();
+    useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
+
+    renderViewer({ open: true, path: "file1.py" });
+    fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+    fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
+
+    // Hide and reopen before the in-flight send settles.
+    fireEvent.click(screen.getByRole("button", { name: "Hide comments" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+
+    await act(async () => {
+      requireCall(0).resolve({
+        formatted_message: "ok",
+        sent_comment_ids: ["c1"],
+        attachments: [],
+        delivered: true,
+      });
+    });
+    expect(screen.getByTestId("comments-panel")).toBeInTheDocument();
+
+    // Hidden+reopened attempts that reject or return delivered: false must not leak onto the new visit.
+    fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
+    fireEvent.click(screen.getByRole("button", { name: "Hide comments" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+    await act(async () => {
+      requireCall(1).reject(new Error("late failure"));
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
+    fireEvent.click(screen.getByRole("button", { name: "Hide comments" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+    await act(async () => {
+      requireCall(2).resolve({
+        formatted_message: "ok",
+        sent_comment_ids: ["c1"],
+        attachments: [],
+        delivered: false,
+      });
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("ignores late Address All settlement after the workspace collapses (mediaActive=false) and reopens", async () => {
+    const { requireCall } = mockDeferredSender();
+    useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
+
+    const { rerender } = renderViewer({ open: true, mediaActive: true, path: "file1.py" });
+    fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+    fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
+
+    // Collapse the workspace (viewer stays mounted with open=true, mediaActive=false) then reopen.
+    rerender(viewerTree({ open: true, mediaActive: false, path: "file1.py" }));
+    rerender(viewerTree({ open: true, mediaActive: true, path: "file1.py" }));
+
+    await act(async () => {
+      requireCall(0).resolve({
+        formatted_message: "ok",
+        sent_comment_ids: ["c1"],
+        attachments: [],
+        delivered: true,
+      });
+    });
+    expect(screen.getByTestId("comments-panel")).toBeInTheDocument();
+
+    // A rejection settled after collapse/reopen must not leak an alert onto the reopened sidebar.
+    fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
+    rerender(viewerTree({ open: true, mediaActive: false, path: "file1.py" }));
+    rerender(viewerTree({ open: true, mediaActive: true, path: "file1.py" }));
+
+    await act(async () => {
+      requireCall(1).reject(new Error("collapsed failure"));
+    });
+    expect(screen.getByTestId("comments-panel")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("ignores late Address All settlement after switching sessions", async () => {
+    const { requireCall } = mockDeferredSender();
+    useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
+
+    const { rerender } = renderViewer({ open: true, conversationId: "conv_1", path: "file1.py" });
+    fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+    fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
+
+    rerender(viewerTree({ open: true, conversationId: "conv_2", path: "file1.py" }));
+    await act(async () => {
+      requireCall(0).resolve({
+        formatted_message: "ok",
+        sent_comment_ids: ["c1"],
+        attachments: [],
+        delivered: true,
+      });
+    });
+
+    expect(screen.getByTestId("comments-panel")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // Also verify late rejection from an earlier session does not surface on conv_2.
+    rerender(viewerTree({ open: true, conversationId: "conv_1", path: "file1.py" }));
+    fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
+    rerender(viewerTree({ open: true, conversationId: "conv_2", path: "file1.py" }));
+    await act(async () => {
+      requireCall(1).reject(new Error("conv_1 error"));
+    });
+
+    expect(screen.getByTestId("comments-panel")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("invalidates a pending Address All attempt in the layout phase when session changes before passive effects", async () => {
+    const { requireCall } = mockDeferredSender();
+    useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
+
+    let settled = false;
+    function CommitProbe({ convId }: { convId: string }) {
+      useLayoutEffect(() => {
+        if (convId === "conv_2" && !settled) {
+          settled = true;
+          // Runs after FileViewer commits + runs its layout effects, before passive effects.
+          queueMicrotask(() => {
+            requireCall(0).resolve({
+              formatted_message: "ok",
+              sent_comment_ids: ["c1"],
+              attachments: [],
+              delivered: true,
+            });
+          });
+        }
+      }, [convId]);
+      return null;
+    }
+
+    let triggerSwitch: (() => void) | undefined;
+    function SwitchHarness() {
+      const [convId, setConvId] = useState("conv_1");
+      triggerSwitch = () => startTransition(() => setConvId("conv_2"));
+      return (
+        <>
+          {viewerTree({ open: true, conversationId: convId, path: "file1.py" })}
+          <CommitProbe convId={convId} />
+        </>
+      );
+    }
+
+    render(<SwitchHarness />);
+    fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+    fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
+
+    // Trigger outside act so React runs commit + useLayoutEffect, drains microtasks
+    // (settling call 0), and only then flushes passive useEffect.
+    triggerSwitch?.();
+    await waitFor(() => expect(settled).toBe(true));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByTestId("comments-panel")).toBeInTheDocument();
+  });
 });
 
 describe("FileViewer copy-link button", () => {

@@ -935,4 +935,40 @@ describe("CommentsPanel Address All", () => {
     act(() => screen.getByRole("button", { name: /^Address All/ }).focus());
     expect(screen.queryByRole("tooltip")).toBeNull();
   });
+
+  it("renders an alert when addressError is provided and omits it otherwise", () => {
+    const { rerender } = render(
+      <CommentsPanel
+        comments={[makeComment("c1")]}
+        addressedComments={[]}
+        activeSelection={null}
+        onAddComment={vi.fn()}
+        onAddressAll={vi.fn()}
+        onEditComment={vi.fn()}
+        onDeleteComment={vi.fn()}
+        onClickComment={vi.fn()}
+        canAddress
+        addressPending={false}
+        addressError={null}
+      />,
+    );
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    rerender(
+      <CommentsPanel
+        comments={[makeComment("c1")]}
+        addressedComments={[]}
+        activeSelection={null}
+        onAddComment={vi.fn()}
+        onAddressAll={vi.fn()}
+        onEditComment={vi.fn()}
+        onDeleteComment={vi.fn()}
+        onClickComment={vi.fn()}
+        canAddress
+        addressPending={false}
+        addressError="500 Internal Server Error"
+      />,
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent("500 Internal Server Error");
+  });
 });
