@@ -15,7 +15,19 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, TypeVar
 
-from sqlalchemy import and_, case, delete, distinct, func, or_, select, tuple_, union_all
+from sqlalchemy import (
+    Numeric,
+    and_,
+    case,
+    cast,
+    delete,
+    distinct,
+    func,
+    or_,
+    select,
+    tuple_,
+    union_all,
+)
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -4180,7 +4192,12 @@ class TaskBoardStore:
                 # Whole local days: widen by an hour so the day buckets at the edges
                 # are complete, then keep only the requested day numbers.
                 offset_seconds = tz_offset_minutes * 60
-                day_expr = func.floor((SqlTaskBoardCloseHour.hour_utc + offset_seconds) / 86400.0)
+                # Decimal, not float division: CockroachDB rejects int / float, and a
+                # float boundary could floor a whole day one number down.
+                day_expr = func.floor(
+                    cast(SqlTaskBoardCloseHour.hour_utc + offset_seconds, Numeric(20, 4))
+                    / cast(86400, Numeric(20, 4))
+                )
                 statement = select(
                     day_expr.label("day_index"),
                     SqlTaskBoardCloseHour.project_key,
