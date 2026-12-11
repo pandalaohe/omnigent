@@ -2736,6 +2736,7 @@ def create_app(
     from omnigent.server.admin_list import resolve_data_dir
     from omnigent.server.agent_quota import AgentQuotaService, UsageStorageUnavailableError
     from omnigent.server.routes.agent_quota import create_agent_quota_router
+    from omnigent.server.routes.test_environments import create_test_environments_router
     from omnigent.server.server_config import (
         attention_hub_enabled,
         task_board_enabled,
@@ -3813,6 +3814,12 @@ def create_app(
         prefix="/v1",
     )
     app.state.host_model_catalog_cache_store = host_model_catalog_cache_store
+    app.include_router(
+        create_test_environments_router(
+            resolve_data_dir(), conversation_store, auth_provider, permission_store
+        ),
+        prefix="/v1",
+    )
     if isinstance(conversation_store, SqlAlchemyConversationStore):
         conversation_store.set_task_board_archive_hook(None)
         conversation_store.set_post_archive_hook(None)

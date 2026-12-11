@@ -736,9 +736,11 @@ def _is_symlink_or_reparse(st: object) -> bool:
     return bool(attrs & _WIN_FILE_ATTRIBUTE_REPARSE_POINT)
 
 
-def _read_bounded_regular_file(path: Path, *, max_bytes: int) -> bytes | None:
+def _read_bounded_regular_file(
+    path: Path, *, max_bytes: int, dir_fd: int | None = None
+) -> bytes | None:
     """Open *path* no-follow/non-blocking, fstat as regular file, read bounded bytes."""
-    lstat_res = os.lstat(path)
+    lstat_res = os.lstat(path) if dir_fd is None else os.lstat(path, dir_fd=dir_fd)
     if _is_symlink_or_reparse(lstat_res) or not stat.S_ISREG(lstat_res.st_mode):
         return None
     if lstat_res.st_size > max_bytes:
@@ -752,10 +754,14 @@ def _read_bounded_regular_file(path: Path, *, max_bytes: int) -> bytes | None:
         | getattr(os, "O_NOFOLLOW", 0)
         | getattr(os, "O_BINARY", 0)
     )
-    fd = os.open(path, flags)
+    fd = os.open(path, flags) if dir_fd is None else os.open(path, flags, dir_fd=dir_fd)
     try:
         fd_st = os.fstat(fd)
-        if not stat.S_ISREG(fd_st.st_mode) or fd_st.st_size > max_bytes:
+        if (
+            not stat.S_ISREG(fd_st.st_mode)
+            or fd_st.st_size > max_bytes
+            or not os.path.samestat(lstat_res, fd_st)
+        ):
             return None
         chunks: list[bytes] = []
         remaining = max_bytes + 1
