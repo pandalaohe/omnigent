@@ -14,7 +14,7 @@ import { BOARD_PREFERENCES_KEY } from "./taskBoardPreferences";
 import { ROUTE_VIEW_KEY } from "./taskBoardRouteView";
 import { taskProgress, type BoardTask, type TaskSource } from "./taskBoardData";
 import * as boardAttentionData from "./boardAttentionData";
-import type { BoardSession } from "./taskBoardNative";
+import { boardSessionDetailKey, type BoardSession } from "./taskBoardNative";
 import { usageBoardData } from "@/pages/usageBoard/usageBoardFixtures";
 import type { UsageOverview } from "@/pages/usageBoard/usageBoardData";
 
@@ -1212,7 +1212,12 @@ it("holds both views on the running frame after an equal-timestamp list read and
   });
   expect(treeRow).toHaveAccessibleDescription("Waiting for your reply");
   const client = clients.at(-1)!;
-  act(() => client.setQueryData(["taskBoard", "session", idle.id], idle));
+  act(() =>
+    client.setQueryData(
+      boardSessionDetailKey(idle.id, JSON.stringify([mocks.server, "/", mocks.viewer])),
+      idle,
+    ),
+  );
   const fetch = mocks.fetch.getMockImplementation()!;
   const heldRead = holdListResponse();
   const readStarted = vi.fn(() => heldRead.promise);

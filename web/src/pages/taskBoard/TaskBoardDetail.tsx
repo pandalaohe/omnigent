@@ -150,6 +150,7 @@ const toolDuration = (seconds: number) => {
 export function TaskBoardDetail({
   task,
   tasks,
+  relationContextReady = true,
   sessions,
   onSelect,
   onClose,
@@ -162,6 +163,7 @@ export function TaskBoardDetail({
 }: {
   task: BoardTask;
   tasks: BoardTask[];
+  relationContextReady?: boolean;
   sessions: BoardSession[];
   onSelect: (task: BoardTask) => void;
   onClose: () => void;
@@ -264,8 +266,9 @@ export function TaskBoardDetail({
         const direct = baseById.get(id);
         if (direct) return [direct.id];
         const norm = normalizeOmnigentSessionId(id);
-        if (norm) return [baseByNorm.get(norm)?.id ?? norm];
-        return current["omnigent.ai:source"] === "native" ? [id] : [];
+        const listed = norm && baseByNorm.get(norm);
+        if (listed) return [listed.id];
+        return current["omnigent.ai:source"] === "native" ? [norm ?? id] : [];
       }),
     ),
   ];
@@ -684,7 +687,7 @@ export function TaskBoardDetail({
       task={current}
       board={tasks}
       base={relationSides}
-      ready={query.fetchStatus === "idle"}
+      ready={relationContextReady && query.fetchStatus === "idle"}
       sessionsById={baseById}
       onSelect={onSelect}
     />

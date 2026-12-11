@@ -15,14 +15,18 @@ import {
   sessionWaitingState,
 } from "./taskBoardSessionData";
 import type { BoardTask } from "./taskBoardData";
-import type { BoardSession } from "./taskBoardNative";
+import { boardSessionDetailKey, type BoardSession } from "./taskBoardNative";
 import type { DisplaySession } from "./taskBoardDisplay";
 import type { SourceCache } from "./taskBoardSnapshotData";
 
 const now = Date.parse("2026-11-12T04:00:00Z"),
   asOf = new Date(now).toISOString();
 const fetcher = vi.hoisted(() => vi.fn());
-vi.mock("@/lib/identity", () => ({ authenticatedFetch: fetcher }));
+vi.mock("@/lib/identity", () => ({
+  authenticatedFetch: fetcher,
+  getCurrentUserId: () => "viewer",
+  subscribeIdentity: () => () => {},
+}));
 const clients: QueryClient[] = [];
 afterEach(() => {
   cleanup();
@@ -453,7 +457,7 @@ it("reorders a newly waiting child from refreshed detail without fetching childr
   await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(9));
   await waitFor(() => expect(client.isFetching()).toBe(0));
   await act(async () =>
-    client.setQueryData(["taskBoard", "session", "two"], {
+    client.setQueryData(boardSessionDetailKey("two", JSON.stringify(["mount:0", "/", "viewer"])), {
       ...list[2],
       status: "waiting",
       need: "Approve the next step",

@@ -602,7 +602,7 @@ export interface TaskBoardRoutesProps {
   attentionByRef?: Map<string, AttentionRowRecord>;
   onSelect: (task: BoardTask, contextTasks?: BoardTask[]) => void;
   onSelectTaskRef?: (target: TimelineTarget) => void;
-  onScopeTasksChange?: (tasks: BoardTask[]) => void;
+  onScopeTasksChange?: (tasks: BoardTask[], ready: boolean) => void;
   onExpandTimeline?: (projectKey: string | null, seriesId?: string | null) => void;
   onOpenHistory?: (projectKey: string, groupId: string) => void;
 }
@@ -793,6 +793,11 @@ export function TaskBoardRoutes({
       ),
     [seriesDoneInitialQuery.data?.entries, hiddenSet],
   );
+  const scopeTasksReady = parentFilterId
+    ? !parentFamilyQuery.isPending
+    : activeProject === null
+      ? !treeQuery.isPending
+      : !scopeOpenQuery.isPending && (activeGroup === null || !seriesDoneInitialQuery.isPending);
 
   // Report currently loaded tasks upward so SidePanel and waiting badge stay populated with 0 extra calls.
   useEffect(() => {
@@ -802,17 +807,18 @@ export function TaskBoardRoutes({
         ...(parentFamilyQuery.data.parent ? [parentFamilyQuery.data.parent] : []),
         ...parentFamilyQuery.data.children,
       ];
-      onScopeTasksChange(fam);
+      onScopeTasksChange(fam, scopeTasksReady);
       return;
     }
     const merged = [...rawScopeOpenTasks, ...rawSeriesDoneInitial];
-    onScopeTasksChange(merged);
+    onScopeTasksChange(merged, scopeTasksReady);
   }, [
     onScopeTasksChange,
     parentFilterId,
     parentFamilyQuery.data,
     rawScopeOpenTasks,
     rawSeriesDoneInitial,
+    scopeTasksReady,
   ]);
 
   const sessionsById = useMemo(

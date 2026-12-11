@@ -262,7 +262,11 @@ function TaskBoardContent({
   useBoardKeyboard({ Escape: sidePanel.closeTop }, sidePanel.top?.kind === "sheet");
   const boardControls = { ...boardFilters, sidePanel, preferences, updatePreferences };
   const [sidePanelContextTasks, setSidePanelContextTasks] = useState<BoardTask[]>([]);
-  const [treeScopeTasks, setTreeScopeTasks] = useState<BoardTask[]>([]);
+  const [treeScope, setTreeScope] = useState({ tasks: EMPTY_TASKS, ready: false });
+  const treeScopeTasks = treeScope.tasks;
+  const updateTreeScope = useCallback((tasks: BoardTask[], ready: boolean) => {
+    setTreeScope({ tasks, ready });
+  }, []);
   const panel =
     sidePanel.item === "attention:waiting"
       ? "waiting"
@@ -758,7 +762,7 @@ function TaskBoardContent({
               else setSidePanelContextTasks([task]);
             }}
             onSelectTaskRef={openTaskRefInPanel}
-            onScopeTasksChange={setTreeScopeTasks}
+            onScopeTasksChange={updateTreeScope}
             onExpandTimeline={openTimelinePage}
             onOpenHistory={handleOpenHistory}
           />
@@ -840,6 +844,7 @@ function TaskBoardContent({
               task={linkedTask}
               sourceCache={tasksQuery.data?.sourceCaches?.[linkedTask["omnigent.ai:source"]]}
               tasks={sidePanelTasks.length ? sidePanelTasks : [linkedTask]}
+              relationContextReady={!isTreeSurface || treeScope.ready}
               sessions={prompts.sessions}
               followSeries={cardFollowAction}
               boardMark={(() => {

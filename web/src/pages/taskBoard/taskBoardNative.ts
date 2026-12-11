@@ -870,13 +870,17 @@ export function useBoardPromptSessions(sessions: BoardSession[]) {
   return { sessions: merged, loading, failed };
 }
 
+export function boardSessionDetailKey(id: string, viewerScope: string) {
+  return ["taskBoard", "session", id, viewerScope] as const;
+}
+
 export function useBoardSessionDetails(ids: string[], visibleIds = ids) {
   const cadence = useBoardCadence();
   const viewerScope = useBoardReadScope();
   const visible = new Set(visibleIds);
   return useQueries({
     queries: [...new Set(ids)].map((id) => ({
-      queryKey: ["taskBoard", "session", viewerScope, id],
+      queryKey: boardSessionDetailKey(id, viewerScope),
       enabled: visible.has(id),
       notifyOnChangeProps: ["data", "error", "status"],
       queryFn: () =>
