@@ -226,7 +226,12 @@ async def test_session_get_info_loads_usage_only_when_asked() -> None:
     assert client.get_calls == [
         (
             f"/v1/sessions/{_SESSION_ID}",
-            {**_EXPECTED_TRIM_PARAMS, "include_usage": "true", "include_live_status": "true"},
+            {
+                **_EXPECTED_TRIM_PARAMS,
+                "include_usage": "true",
+                "include_live_status": "true",
+                "include_preview": "true",
+            },
         )
     ]
 
