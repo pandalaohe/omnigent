@@ -465,7 +465,9 @@ def test_bound_runner_can_report_after_archival_only_for_its_owner(policy, owned
     target.archived = True
     target.title = "Archived session"
     permissions = Mock()
-    permissions.get.return_value = SimpleNamespace(level=LEVEL_OWNER if owned else LEVEL_READ)
+    permissions.get.return_value = SimpleNamespace(
+        level=LEVEL_OWNER if owned else LEVEL_READ, user_id="owner@example.test"
+    )
     auth = Mock()
     auth.get_user_id.return_value = "owner@example.test"
     scope = AgentSessionScope(store, permission_store=permissions, auth_provider=auth)
