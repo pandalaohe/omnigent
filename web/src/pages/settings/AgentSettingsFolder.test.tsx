@@ -57,6 +57,11 @@ function mount(target = host, harness = "codex-native") {
   return { ...render(tree(target)), client, tree };
 }
 
+async function chooseModel(value: string) {
+  fireEvent.change(screen.getByRole("combobox", { name: "New Model" }), { target: { value } });
+  fireEvent.click(await screen.findByRole("option", { name: new RegExp(value) }));
+}
+
 beforeEach(() => {
   view = structuredClone(initial);
   requests = [];
@@ -68,9 +73,22 @@ beforeEach(() => {
     const method = init?.method ?? "GET";
     const body = init?.body ? JSON.parse(String(init.body)) : {};
     requests.push({ path, method, body });
-    if (path.includes("model-options"))
+    if (path.includes("calling-defaults"))
       return Response.json({
-        models: [{ id: view.root.endsWith("second") ? "second-model" : "first-model" }],
+        rows: [
+          {
+            host_id: host.host_id,
+            harness: "codex-native",
+            fetched_at: 100,
+            stale: false,
+            error: null,
+            models: [
+              { id: view.root.endsWith("second") ? "second-model" : "first-model" },
+              { id: "model-two" },
+              { id: "rejected-model" },
+            ],
+          },
+        ],
       });
     if (readError) return Response.json({ detail: "Unavailable" }, { status: readError });
     if (method !== "GET" && refusal)
@@ -152,7 +170,7 @@ describe("Settings folder", () => {
         mounted.client.setQueryData(agentFolderQueryKey(host.host_id, nextHarness), initial);
       await screen.findByText("model-one");
       fireEvent.click(screen.getByRole("button", { name: "Change Model" }));
-      fireEvent.change(screen.getByLabelText("New Model"), { target: { value: "model-two" } });
+      await chooseModel("model-two");
       fireEvent.click(screen.getByRole("button", { name: "Save" }));
       await waitFor(() => expect(finishSave).toBeDefined());
       mounted.rerender(mounted.tree(host, nextHarness));
@@ -206,7 +224,7 @@ describe("Settings folder", () => {
     mount();
     await screen.findByText("model-one");
     fireEvent.click(screen.getByRole("button", { name: "Change Model" }));
-    fireEvent.change(screen.getByLabelText("New Model"), { target: { value: "model-two" } });
+    await chooseModel("model-two");
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(finishSave).toBeDefined());
     act(() => {
@@ -291,7 +309,7 @@ describe("Settings folder", () => {
     mount();
     await screen.findByText("model-one");
     fireEvent.click(screen.getByRole("button", { name: "Change Model" }));
-    await waitFor(() => expect(document.querySelector('option[value="first-model"]')).toBeTruthy());
+    await chooseModel("first-model");
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     fireEvent.click(screen.getByRole("button", { name: "Change settings folder" }));
     fireEvent.click(screen.getByRole("button", { name: "Choose second folder" }));
@@ -299,10 +317,7 @@ describe("Settings folder", () => {
     expect(screen.getByText("/opt/work/second")).toBeTruthy();
     expect(screen.getByText("Not signed in under this folder")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Change Model" }));
-    await waitFor(() =>
-      expect(document.querySelector('option[value="second-model"]')).toBeTruthy(),
-    );
-    expect(document.querySelector('option[value="first-model"]')).toBeNull();
+    await chooseModel("second-model");
   });
 
   it.each(["Changed since", "Changed since. Not undone."])(
@@ -383,9 +398,7 @@ describe("Settings folder", () => {
     mount();
     await screen.findByText("model-one");
     fireEvent.click(screen.getByRole("button", { name: "Change Model" }));
-    fireEvent.change(screen.getByLabelText("New Model"), {
-      target: { value: "rejected-model" },
-    });
+    await chooseModel("rejected-model");
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await screen.findByText("The agent didn't keep this value. Current settings are shown.");
     expect(screen.getByText("model-one")).toBeTruthy();

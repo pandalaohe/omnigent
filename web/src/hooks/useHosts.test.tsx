@@ -1,10 +1,11 @@
 import { focusManager, QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
-import { startTransition, Suspense, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { sandboxHostChoice, SANDBOX_HOST_CHOICE } from "@/lib/hostPreferences";
 import { callingDefaultCatalogQueryKey } from "@/lib/callingDefaultCatalogQuery";
+import { listCallingDefaultCatalogs } from "@/lib/callingDefaultsApi";
 
 import {
   cancelHarnessLogin,
@@ -64,18 +65,36 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("host catalog refresh", () => {
-  it("keeps AG CLI previews visible to Model list and out of selection", async () => {
-    const row = {
-      id: "preview-model",
-      source: { kind: "agy-cli-preview", label: "AG CLI (ACP unverified)" },
-    };
-    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ models: [row] })));
+describe("host model catalog", () => {
+  const row = (
+    hostId: string,
+    harness: string,
+    models: { id: string }[],
+    error: string | null = null,
+  ) => ({
+    host_id: hostId,
+    harness,
+    models,
+    fetched_at: 100,
+    stale: error !== null,
+    error,
+  });
+
+  it("refreshes both the defaults table and launch picker through one catalog", async () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const before = row("host", "codex", [{ id: "before" }]);
+    const after = row("host", "codex", [{ id: "after" }]);
+    fetchMock
+      .mockResolvedValueOnce(mockResponse({ rows: [before] }))
+      .mockResolvedValueOnce(mockResponse({ rows: [after] }))
+      .mockResolvedValueOnce(mockResponse({ rows: [after] }));
     const { result } = renderHook(
       () => ({
-        choices: useHostModelOptions("host", "ag-acp", true, { poll: false }),
-        preview: useHostModelOptions("host", "ag-acp", true, { poll: false, includePreview: true }),
+        launch: useHostModelOptions("host", "codex"),
+        defaults: useQuery({
+          queryKey: callingDefaultCatalogQueryKey(),
+          queryFn: listCallingDefaultCatalogs,
+        }),
       }),
       {
         wrapper: ({ children }) => (
@@ -83,94 +102,111 @@ describe("host catalog refresh", () => {
         ),
       },
     );
-    await waitFor(() => expect(result.current.preview.data).toEqual([row]));
+    await waitFor(() => expect(result.current.launch.data).toEqual(before.models));
+    expect(result.current.defaults.data).toEqual([before]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock.mock.calls[0][0]).toContain("/v1/calling-defaults/catalogs?cached_only=true");
+    await act(async () => {
+      await refreshHostModelOptions(client, "host", "codex");
+    });
+    await waitFor(() => expect(result.current.launch.data).toEqual(after.models));
+    expect(result.current.defaults.data).toEqual([after]);
+    expect(fetchMock.mock.calls[1][0]).toContain("/v1/calling-defaults/sync");
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({
+      host_id: "host",
+      harness: "codex",
+    });
+  });
+
+  it("keeps AG CLI previews visible to Model list and out of selection", async () => {
+    const model = {
+      id: "preview-model",
+      source: { kind: "agy-cli-preview", label: "AG CLI (ACP unverified)" },
+    };
+    fetchMock.mockResolvedValueOnce(mockResponse({ rows: [row("host", "ag-acp", [model])] }));
+    const { result } = renderHook(
+      () => ({
+        choices: useHostModelOptions("host", "ag-acp", true, { poll: false }),
+        preview: useHostModelOptions("host", "ag-acp", true, { poll: false, includePreview: true }),
+      }),
+      { wrapper },
+    );
+    await waitFor(() => expect(result.current.preview.data).toEqual([model]));
     expect(result.current.choices.data).toEqual([]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it.each([200, 502])(
-    "updates active ACP delivery labels after a %i model probe",
-    async (status) => {
-      const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-      let injectsPrompt = true;
-      const { result } = renderHook(
-        () =>
-          useQuery({
-            queryKey: callingDefaultCatalogQueryKey(),
-            queryFn: async () => ({
-              rows: [{ host_id: "host", harness: "acp:neutral", injects_prompt: injectsPrompt }],
-            }),
-            initialData: {
-              rows: [{ host_id: "host", harness: "acp:neutral", injects_prompt: true }],
-            },
-            staleTime: Infinity,
-          }),
-        {
-          wrapper: ({ children }) => (
-            <QueryClientProvider client={client}>{children}</QueryClientProvider>
-          ),
-        },
+  it("selects only the requested host and canonical harness", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({
+        rows: [
+          row("other", "codex-native", [{ id: "other-host" }]),
+          row("host", "codex", [{ id: "other-harness" }]),
+          row("host", "codex-native", [{ id: "available" }]),
+        ],
+      }),
+    );
+    const { result } = renderHook(() => useHostModelOptions("host", "native-codex"), { wrapper });
+    await waitFor(() => expect(result.current.data).toEqual([{ id: "available" }]));
+  });
+
+  it("isolates identical host and harness catalogs across servers", async () => {
+    const server = vi.spyOn(host, "getOmnigentServerIdentity").mockReturnValue("server-a");
+    const models = [{ id: "model-a" }];
+    fetchMock.mockResolvedValueOnce(mockResponse({ rows: [row("host", "codex-native", models)] }));
+    const { result, rerender } = renderHook(
+      ({ enabled }) => useHostModelOptions("host", "codex-native", enabled),
+      { initialProps: { enabled: true }, wrapper },
+    );
+    await waitFor(() => expect(result.current.data).toEqual(models));
+    server.mockReturnValue("server-b");
+    rerender({ enabled: false });
+    expect(result.current.data).toBeUndefined();
+    server.mockReturnValue("server-a");
+    rerender({ enabled: false });
+    expect(result.current.data).toEqual(models);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not fetch without a selected host", () => {
+    renderHook(() => useHostModelOptions(null, "claude-native"), { wrapper });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("surfaces a failed refresh and leaves its last successful row in shared storage", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const failed = row("host", "acp:neutral", [{ id: "old" }], "probe failed");
+    fetchMock.mockResolvedValue(mockResponse({ rows: [failed] }));
+    const { result } = renderHook(() => useHostModelOptions("host", "acp:neutral"), {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    });
+    await waitFor(() => expect(result.current.data).toEqual([]));
+    await act(async () => {
+      await expect(refreshHostModelOptions(client, "host", "acp:neutral")).rejects.toThrow(
+        "probe failed",
       );
-      expect(result.current.data.rows[0].injects_prompt).toBe(true);
-      fetchMock.mockImplementationOnce(async () => {
-        injectsPrompt = false;
-        return mockResponse(
-          status === 200 ? { models: [{ id: "available" }] } : { detail: "probe failed" },
-          status,
-        );
-      });
-      await act(async () => {
-        const refresh = refreshHostModelOptions(client, "host", "acp:neutral", "force");
-        if (status === 200) await expect(refresh).resolves.toEqual([{ id: "available" }]);
-        else await expect(refresh).rejects.toThrow("probe failed");
-      });
-      await waitFor(() => expect(result.current.data.rows[0].injects_prompt).toBe(false));
-    },
-  );
-
-  it("fetches without static abort APIs and clears the fallback timer on success", async () => {
-    const originalTimeout = AbortSignal.timeout;
-    const originalAny = AbortSignal.any;
-    Object.defineProperty(AbortSignal, "timeout", { configurable: true, value: undefined });
-    Object.defineProperty(AbortSignal, "any", { configurable: true, value: undefined });
-    vi.useFakeTimers();
-    fetchMock.mockResolvedValue(mockResponse({ models: [{ id: "available" }] }));
-    try {
-      const client = new QueryClient({ defaultOptions: { queries: { gcTime: Infinity } } });
-      await expect(refreshHostModelOptions(client, "host", "codex", "force")).resolves.toEqual([
-        { id: "available" },
-      ]);
-      expect(fetchMock).toHaveBeenCalledTimes(1);
-      expect(vi.getTimerCount()).toBe(0);
-    } finally {
-      vi.useRealTimers();
-      Object.defineProperty(AbortSignal, "timeout", { configurable: true, value: originalTimeout });
-      Object.defineProperty(AbortSignal, "any", { configurable: true, value: originalAny });
-    }
+    });
+    expect(client.getQueryData(callingDefaultCatalogQueryKey())).toEqual([failed]);
   });
 
-  it("sends auto and force to the same endpoint and keeps cached rows after a failed probe", async () => {
-    const client = new QueryClient();
-    const key = ["host-model-options", "host_1", "codex-native", host.getOmnigentServerIdentity()];
-    const first = [
-      { id: "gpt-a", isDefault: true, serviceTiers: [{ id: "priority", name: "Fast" }] },
-    ];
-    client.setQueryData(key, [{ id: "old" }]);
-    fetchMock.mockResolvedValueOnce(mockResponse({ models: first }));
-    await expect(
-      refreshHostModelOptions(client, "host_1", "codex-native", "auto"),
-    ).resolves.toEqual(first);
-    expect(fetchMock.mock.calls[0][0]).toBe(
-      "/v1/hosts/host_1/harnesses/codex-native/model-options?refresh=auto",
+  it("clears the previous host's choices when another host reports a catalog error", async () => {
+    fetchMock.mockResolvedValue(
+      mockResponse({
+        rows: [
+          row("host-a", "codex", [{ id: "from-a" }]),
+          row("host-b", "codex", [{ id: "old-b" }], "unavailable"),
+        ],
+      }),
     );
-    expect(client.getQueryData(key)).toEqual(first);
-    fetchMock.mockResolvedValueOnce(mockResponse({ detail: "probe failed" }, 503));
-    await expect(
-      refreshHostModelOptions(client, "host_1", "codex-native", "force"),
-    ).rejects.toThrow("probe failed");
-    expect(fetchMock.mock.calls[1][0]).toBe(
-      "/v1/hosts/host_1/harnesses/codex-native/model-options?refresh=force",
-    );
-    expect(client.getQueryData(key)).toEqual(first);
+    const { result, rerender } = renderHook(({ hostId }) => useHostModelOptions(hostId, "codex"), {
+      initialProps: { hostId: "host-a" },
+      wrapper,
+    });
+    await waitFor(() => expect(result.current.data).toEqual([{ id: "from-a" }]));
+    rerender({ hostId: "host-b" });
+    expect(result.current.data).toEqual([]);
   });
 });
 
@@ -990,438 +1026,6 @@ describe("useInstallHarness + useInstallingHarnesses (concurrent installs)", () 
       "codex-native": false,
       "pi-native": true,
     });
-  });
-});
-
-describe("useHostModelOptions", () => {
-  it.each([200, 502])(
-    "keeps the last good ACP options after an empty refresh (%i)",
-    async (status) => {
-      const client = new QueryClient();
-      const harness = "acp:neutral";
-      const key = ["host-model-options", "host", harness, host.getOmnigentServerIdentity()];
-      const previous = [{ id: "previous" }];
-      client.setQueryData(key, previous);
-      fetchMock.mockResolvedValueOnce(
-        mockResponse(status === 200 ? { models: [] } : { detail: "empty catalog" }, status),
-      );
-
-      await expect(refreshHostModelOptions(client, "host", harness, "force")).rejects.toThrow();
-      expect(client.getQueryData(key)).toEqual(previous);
-    },
-  );
-
-  it("ends a stalled request without automatic timeout retries and allows retry", async () => {
-    const controller = new AbortController();
-    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValue(controller.signal);
-    fetchMock
-      .mockImplementationOnce(
-        (_url, init) =>
-          new Promise((_resolve, reject) => {
-            init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true });
-          }),
-      )
-      .mockResolvedValue(mockResponse({ models: [{ id: "recovered" }] }));
-    try {
-      const { result } = renderHook(() => useHostModelOptions("host_1", "codex-native"), {
-        wrapper,
-      });
-      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
-      expect(result.current.isLoading).toBe(true);
-      await act(async () =>
-        controller.abort(new DOMException("Host request timed out", "TimeoutError")),
-      );
-      await waitFor(() => expect(result.current.isError).toBe(true));
-      expect(result.current.isLoading).toBe(false);
-      expect(result.current.isFetching).toBe(false);
-      expect(fetchMock).toHaveBeenCalledTimes(1);
-      expect(timeout).toHaveBeenCalledWith(8_000);
-      timeout.mockRestore();
-      await act(async () => {
-        await result.current.refetch();
-      });
-      await waitFor(() => expect(result.current.data).toEqual([{ id: "recovered" }]));
-    } finally {
-      timeout.mockRestore();
-    }
-  });
-
-  it("loads the selected host's pre-launch catalog", async () => {
-    fetchMock.mockResolvedValueOnce(
-      mockResponse({
-        models: [
-          {
-            id: "sonnet",
-            model: "system.ai.claude-sonnet-4-6[1m]",
-            displayName: "Sonnet 4.6",
-          },
-        ],
-      }),
-    );
-
-    const { result } = renderHook(() => useHostModelOptions("host_1", "claude-native"), {
-      wrapper,
-    });
-    await waitFor(() => expect(result.current.isSuccess).toBe(true));
-
-    expect(fetchMock.mock.calls[0][0]).toBe(
-      "/v1/hosts/host_1/harnesses/claude-native/model-options",
-    );
-    expect(result.current.data?.map((model) => model.displayName)).toEqual(["Sonnet 4.6"]);
-  });
-
-  it("isolates identical host and harness catalogs across servers in one QueryClient", async () => {
-    const server = vi.spyOn(host, "getOmnigentServerIdentity").mockReturnValue("server-a");
-    const models = [{ id: "model-a", displayName: "Model A" }];
-    fetchMock.mockResolvedValueOnce(mockResponse({ models }));
-    const { result, rerender } = renderHook(
-      ({ enabled }) => useHostModelOptions("host_1", "codex-native", enabled),
-      { initialProps: { enabled: true }, wrapper },
-    );
-    await waitFor(() => expect(result.current.data).toEqual(models));
-    server.mockReturnValue("server-b");
-    rerender({ enabled: false });
-    expect(result.current.data).toBeUndefined();
-    server.mockReturnValue("server-a");
-    rerender({ enabled: false });
-    expect(result.current.data).toEqual(models);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
-
-  it("does not fetch without a selected host", async () => {
-    renderHook(() => useHostModelOptions(null, "claude-native"), { wrapper });
-    await Promise.resolve();
-    expect(fetchMock).not.toHaveBeenCalled();
-  });
-
-  it("surfaces the host probe error from a non-OK response", async () => {
-    fetchMock.mockResolvedValue(
-      mockResponse({ detail: "the codex model probe failed — see the host log" }, 502),
-    );
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    try {
-      const { result } = renderHook(() => useHostModelOptions("host_1", "codex-native"), {
-        wrapper,
-      });
-      await vi.advanceTimersByTimeAsync(30_000);
-      await waitFor(() => expect(result.current.isError).toBe(true));
-      expect(result.current.error?.message).toBe("the codex model probe failed — see the host log");
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("polls the host's catalog every 15 s while mounted", async () => {
-    // The host re-resolves its provider per request, so an open picker must
-    // follow a provider change on the host without being remounted.
-    fetchMock.mockResolvedValue(
-      mockResponse({ models: [{ id: "opus", model: "claude-opus-5", displayName: "Opus 5" }] }),
-    );
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    try {
-      const { result } = renderHook(() => useHostModelOptions("host_1", "claude-native"), {
-        wrapper,
-      });
-      await waitFor(() => expect(result.current.isSuccess).toBe(true));
-      expect(fetchMock).toHaveBeenCalledTimes(1);
-
-      await vi.advanceTimersByTimeAsync(15_000);
-      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("prefetches once, polls when selected, and stops when deselected", async () => {
-    fetchMock.mockResolvedValue(mockResponse({ models: [{ id: "swe-2" }] }));
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    try {
-      const { result, rerender } = renderHook(
-        ({ enabled, poll }) => useHostModelOptions("host_1", "devin-native", enabled, { poll }),
-        { wrapper, initialProps: { enabled: false, poll: false } },
-      );
-      await vi.advanceTimersByTimeAsync(30_000);
-      expect(fetchMock).not.toHaveBeenCalled();
-
-      rerender({ enabled: true, poll: false });
-      await waitFor(() => expect(result.current.isSuccess).toBe(true));
-      await vi.advanceTimersByTimeAsync(30_000);
-      focusManager.setFocused(false);
-      focusManager.setFocused(true);
-      await vi.advanceTimersByTimeAsync(100);
-      expect(fetchMock).toHaveBeenCalledTimes(1);
-
-      rerender({ enabled: true, poll: true });
-      await vi.advanceTimersByTimeAsync(15_000);
-      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
-
-      rerender({ enabled: true, poll: false });
-      await vi.advanceTimersByTimeAsync(30_000);
-      expect(fetchMock).toHaveBeenCalledTimes(2);
-      expect(result.current.data).toEqual([{ id: "swe-2" }]);
-    } finally {
-      focusManager.setFocused(undefined);
-      vi.useRealTimers();
-    }
-  });
-
-  it("does not retry a failed inactive prefetch", async () => {
-    fetchMock.mockResolvedValue(mockResponse({ detail: "CLI unavailable" }, 502));
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    try {
-      const { result } = renderHook(
-        () => useHostModelOptions("host_1", "devin-native", true, { poll: false }),
-        { wrapper },
-      );
-      await waitFor(() => expect(result.current.isError).toBe(true));
-      await vi.advanceTimersByTimeAsync(60_000);
-      expect(fetchMock).toHaveBeenCalledTimes(1);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it.each([false, true])(
-    "immediately recovers a failed prefetch on selection (StrictMode: %s)",
-    async (reactStrictMode) => {
-      fetchMock
-        .mockResolvedValueOnce(mockResponse({ detail: "catalog warming up" }, 502))
-        .mockResolvedValue(mockResponse({ models: [{ id: "swe-2" }] }));
-      const { result, rerender } = renderHook(
-        ({ poll }) => useHostModelOptions("host_1", "devin-native", true, { poll }),
-        { wrapper, reactStrictMode, initialProps: { poll: false } },
-      );
-      await waitFor(() => expect(result.current.isError).toBe(true));
-      expect(fetchMock).toHaveBeenCalledTimes(1);
-
-      rerender({ poll: true });
-      await waitFor(() => expect(result.current.isSuccess).toBe(true));
-      expect(fetchMock).toHaveBeenCalledTimes(2);
-      expect(result.current.data).toEqual([{ id: "swe-2" }]);
-    },
-  );
-
-  it.each([false, true])(
-    "retries a shared request while another observer is active (initiator started active: %s)",
-    async (initiallyActive) => {
-      let finishRequest!: (response: Response) => void;
-      fetchMock
-        .mockReturnValueOnce(
-          new Promise<Response>((resolve) => {
-            finishRequest = resolve;
-          }),
-        )
-        .mockResolvedValue(mockResponse({ models: [{ id: "swe-2" }] }));
-      const client = new QueryClient();
-      const sharedWrapper = ({ children }: { children: ReactNode }) => (
-        <QueryClientProvider client={client}>{children}</QueryClientProvider>
-      );
-      const initiator = renderHook(
-        ({ poll }) => useHostModelOptions("host_1", "devin-native", true, { poll }),
-        { wrapper: sharedWrapper, initialProps: { poll: initiallyActive } },
-      );
-      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
-      const active = renderHook(() => useHostModelOptions("host_1", "devin-native"), {
-        wrapper: sharedWrapper,
-      });
-      initiator.rerender({ poll: false });
-      finishRequest(mockResponse({ detail: "catalog warming up" }, 502));
-
-      await waitFor(() => expect(active.result.current.isSuccess).toBe(true), { timeout: 3_000 });
-      expect(fetchMock).toHaveBeenCalledTimes(2);
-      expect(initiator.result.current.data).toEqual([{ id: "swe-2" }]);
-    },
-  );
-
-  it.each(["host", "harness", "client"])(
-    "does not borrow retries from an active observer of another %s",
-    async (scope) => {
-      let finishRequest!: (response: Response) => void;
-      fetchMock
-        .mockReturnValueOnce(
-          new Promise<Response>((resolve) => {
-            finishRequest = resolve;
-          }),
-        )
-        .mockResolvedValue(mockResponse({ models: [{ id: "other-model" }] }));
-      const client = new QueryClient();
-      const sharedWrapper = ({ children }: { children: ReactNode }) => (
-        <QueryClientProvider client={client}>{children}</QueryClientProvider>
-      );
-      vi.useFakeTimers({ shouldAdvanceTime: true });
-      try {
-        const inactive = renderHook(
-          () => useHostModelOptions("host_1", "devin-native", true, { poll: false }),
-          { wrapper: sharedWrapper },
-        );
-        const active = renderHook(
-          () =>
-            useHostModelOptions(
-              scope === "host" ? "host_2" : "host_1",
-              scope === "harness" ? "claude-native" : "devin-native",
-            ),
-          { wrapper: scope === "client" ? wrapper : sharedWrapper },
-        );
-        await waitFor(() => expect(active.result.current.isSuccess).toBe(true));
-        finishRequest(mockResponse({ detail: "CLI unavailable" }, 502));
-        await waitFor(() => expect(inactive.result.current.isError).toBe(true));
-        await vi.advanceTimersByTimeAsync(5_000);
-        expect(fetchMock).toHaveBeenCalledTimes(2);
-      } finally {
-        vi.useRealTimers();
-      }
-    },
-  );
-
-  it.each(["unmounts", "switches hosts"])(
-    "stops retries when the last active observer %s",
-    async (change) => {
-      let finishRequest!: (response: Response) => void;
-      fetchMock
-        .mockReturnValueOnce(
-          new Promise<Response>((resolve) => {
-            finishRequest = resolve;
-          }),
-        )
-        .mockResolvedValue(mockResponse({ models: [{ id: "other-model" }] }));
-      const client = new QueryClient();
-      const sharedWrapper = ({ children }: { children: ReactNode }) => (
-        <QueryClientProvider client={client}>{children}</QueryClientProvider>
-      );
-      vi.useFakeTimers({ shouldAdvanceTime: true });
-      try {
-        const inactive = renderHook(
-          () => useHostModelOptions("host_1", "devin-native", true, { poll: false }),
-          { wrapper: sharedWrapper },
-        );
-        const active = renderHook(({ hostId }) => useHostModelOptions(hostId, "devin-native"), {
-          wrapper: sharedWrapper,
-          initialProps: { hostId: "host_1" },
-        });
-        expect(fetchMock).toHaveBeenCalledTimes(1);
-        if (change === "unmounts") active.unmount();
-        else active.rerender({ hostId: "host_2" });
-        finishRequest(mockResponse({ detail: "CLI unavailable" }, 502));
-        await waitFor(() => expect(inactive.result.current.isError).toBe(true));
-        await vi.advanceTimersByTimeAsync(5_000);
-        expect(fetchMock).toHaveBeenCalledTimes(change === "unmounts" ? 1 : 2);
-      } finally {
-        vi.useRealTimers();
-      }
-    },
-  );
-
-  it("does not restart exhausted retries while the failed harness stays selected", async () => {
-    fetchMock.mockResolvedValue(mockResponse({ detail: "catalog unavailable" }, 502));
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    try {
-      const { result, rerender } = renderHook(
-        ({ poll }) => useHostModelOptions("host_1", "devin-native", true, { poll }),
-        { wrapper, initialProps: { poll: false } },
-      );
-      await waitFor(() => expect(result.current.isError).toBe(true));
-      rerender({ poll: true });
-      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
-      await vi.advanceTimersByTimeAsync(23_000);
-      expect(result.current.isError).toBe(true);
-      expect(result.current.isFetching).toBe(false);
-      expect(fetchMock).toHaveBeenCalledTimes(8);
-
-      rerender({ poll: true });
-      await vi.advanceTimersByTimeAsync(1_000);
-      expect(fetchMock).toHaveBeenCalledTimes(8);
-      rerender({ poll: false });
-      await vi.advanceTimersByTimeAsync(30_000);
-      expect(fetchMock).toHaveBeenCalledTimes(8);
-
-      rerender({ poll: true });
-      await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(9));
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("keeps the committed retry policy when a deselection render suspends", async () => {
-    let finishRequest!: (response: Response) => void;
-    fetchMock
-      .mockReturnValueOnce(
-        new Promise<Response>((resolve) => {
-          finishRequest = resolve;
-        }),
-      )
-      .mockResolvedValue(mockResponse({ models: [{ id: "swe-2" }] }));
-    const QueryWrapper = wrapper;
-    const suspended = new Promise<never>(() => {});
-    const onRender = vi.fn();
-    const { result, rerender } = renderHook(
-      ({ poll, suspend }) => {
-        const query = useHostModelOptions("host_1", "devin-native", true, { poll });
-        onRender(poll);
-        if (suspend) throw suspended;
-        return query;
-      },
-      {
-        wrapper: ({ children }) => (
-          <QueryWrapper>
-            <Suspense fallback={null}>{children}</Suspense>
-          </QueryWrapper>
-        ),
-        initialProps: { poll: true, suspend: false },
-      },
-    );
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
-    act(() => startTransition(() => rerender({ poll: false, suspend: true })));
-    expect(onRender).toHaveBeenCalledWith(false);
-
-    finishRequest(mockResponse({ detail: "catalog warming up" }, 502));
-    await waitFor(() => expect(result.current.isSuccess).toBe(true), { timeout: 3_000 });
-    expect(fetchMock).toHaveBeenCalledTimes(2);
-  });
-
-  it.each(["deselected", "unavailable"])(
-    "stops retrying when the harness becomes %s during a request",
-    async (state) => {
-      let finishRequest!: (response: Response) => void;
-      fetchMock.mockReturnValue(
-        new Promise<Response>((resolve) => {
-          finishRequest = resolve;
-        }),
-      );
-      vi.useFakeTimers({ shouldAdvanceTime: true });
-      try {
-        const { result, rerender } = renderHook(
-          ({ enabled, poll }) => useHostModelOptions("host_1", "devin-native", enabled, { poll }),
-          { wrapper, initialProps: { enabled: true, poll: true } },
-        );
-        await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
-        rerender({ enabled: state !== "unavailable", poll: state !== "deselected" });
-        finishRequest(mockResponse({ detail: "CLI unavailable" }, 502));
-        await waitFor(() => expect(result.current.isError).toBe(true));
-        await vi.advanceTimersByTimeAsync(60_000);
-        expect(fetchMock).toHaveBeenCalledTimes(1);
-      } finally {
-        vi.useRealTimers();
-      }
-    },
-  );
-
-  it("ends a retry sequence when deselected during backoff", async () => {
-    fetchMock.mockResolvedValue(mockResponse({ detail: "CLI unavailable" }, 502));
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    try {
-      const { result, rerender } = renderHook(
-        ({ poll }) => useHostModelOptions("host_1", "devin-native", true, { poll }),
-        { wrapper, initialProps: { poll: true } },
-      );
-      await waitFor(() => expect(result.current.failureCount).toBe(1));
-      rerender({ poll: false });
-      await vi.advanceTimersByTimeAsync(60_000);
-      // The already-scheduled retry may finish, but must not schedule more.
-      expect(fetchMock).toHaveBeenCalledTimes(2);
-      expect(result.current.isError).toBe(true);
-    } finally {
-      vi.useRealTimers();
-    }
   });
 });
 

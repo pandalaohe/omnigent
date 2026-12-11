@@ -85,7 +85,7 @@ describe("ProjectLandingIcon", () => {
 
     await waitFor(() => expect(updateMock).toHaveBeenCalledTimes(1));
     // The whole prior config survives; only `icon` is added.
-    expect(updateMock).toHaveBeenCalledWith("p_1", { ...config, icon: "🔥" });
+    expect(updateMock).toHaveBeenCalledWith("p_1", { ...config, icon: "🔥" }, config);
   });
 
   it("selects a Tabler icon by default and preserves the loaded config", async () => {
@@ -97,7 +97,7 @@ describe("ProjectLandingIcon", () => {
     fireEvent.click(await screen.findByTestId("pick-rocket"));
 
     await waitFor(() => expect(updateMock).toHaveBeenCalledTimes(1));
-    expect(updateMock).toHaveBeenCalledWith("p_1", { ...config, icon: "tabler:rocket" });
+    expect(updateMock).toHaveBeenCalledWith("p_1", { ...config, icon: "tabler:rocket" }, config);
   });
 
   it("removes the icon while preserving the other defaults", async () => {
@@ -106,7 +106,11 @@ describe("ProjectLandingIcon", () => {
     fireEvent.click(screen.getByTestId("project-icon-remove"));
 
     await waitFor(() => expect(updateMock).toHaveBeenCalledTimes(1));
-    expect(updateMock).toHaveBeenCalledWith("p_1", { host_id: "h1" });
+    expect(updateMock).toHaveBeenCalledWith(
+      "p_1",
+      { host_id: "h1" },
+      expect.objectContaining({ host_id: "h1" }),
+    );
   });
 
   it("does not write before the config has loaded (guards the data-loss race)", async () => {
@@ -131,6 +135,6 @@ describe("ProjectLandingIcon", () => {
     // The label-only folder is promoted (created) first, then the icon is set
     // on the fresh first-class id.
     expect(createMock).toHaveBeenCalledWith("Work");
-    expect(updateMock).toHaveBeenCalledWith("p_new", { icon: "🔥" });
+    expect(updateMock).toHaveBeenCalledWith("p_new", { icon: "🔥" }, {});
   });
 });

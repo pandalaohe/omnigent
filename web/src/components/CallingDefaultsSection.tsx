@@ -8,6 +8,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowRightIcon, LayersIcon, PlusIcon } from "lucide-react";
 
 import { AgentDefaultsTable, type AgentField } from "@/components/AgentDefaultsTable";
+import { ModelOverridesPanel } from "@/components/ModelOverridesPanel";
 import { AgentContextTable } from "@/components/AgentContextTable";
 import { AgentNameTag, nonNativeAgentKind } from "@/components/AgentNameTag";
 import { AgentPermissionEditorSheet } from "@/components/AgentPermissionEditorSheet";
@@ -49,8 +50,7 @@ import { customAgentsSettingsEnabled } from "@/lib/capabilities";
 import { Link, useLocation } from "@/lib/routing";
 import {
   callingDefaultHarnesses,
-  patchCallingDefaults,
-  callingDefaultsPatch,
+  saveCallingDefaults,
   useCallingDefaults,
   useCallingLastEnabled,
   writeCallingLastEnabled,
@@ -75,20 +75,13 @@ import { AGENT_CALLING_DEFAULTS_ENTRY } from "@/pages/settings/search/catalog/ha
 import { SettingsItem } from "@/pages/settings/search/SettingsItem";
 import { settingsControlProps } from "@/pages/settings/search/settingsControl";
 import { SettingsDataRegion } from "@/pages/settings/search/settingsOwnership";
+import { readLegacyCallingDefaultsDrafts } from "@/lib/userPreferencesSync";
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
 const EMPTY_CATALOGS: CallingDefaultsCatalogRow[] = [];
-
-function catalogFor(
-  catalogs: readonly CallingDefaultsCatalogRow[],
-  hostId: string,
-  harness: string,
-): CallingDefaultsCatalogRow | undefined {
-  return catalogs.find((row) => row.host_id === hostId && row.harness === harness);
-}
 
 function lastSyncLabel(fetchedAt: number | null): string {
   if (fetchedAt === null) return "Not synced yet";
@@ -139,6 +132,7 @@ export function CallingDefaultsSection() {
   const [tiersEditorOpen, setTiersEditorOpen] = useState(false);
   const [resettingUnreadable, setResettingUnreadable] = useState(false);
   const master = useCallingDefaults();
+  const earlierDrafts = readLegacyCallingDefaultsDrafts();
   const carryOver = useCallingLastEnabled();
   const { data: agents } = useAvailableAgents();
   const customCatalog = useCustomAgents();
@@ -152,8 +146,8 @@ export function CallingDefaultsSection() {
   });
   const catalogs = catalogQuery.data ?? EMPTY_CATALOGS;
   const [syncing, setSyncing] = useState(false);
+  const [overridesOpen, setOverridesOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const requestedPairs = useRef(new Set<string>());
   const alive = useRef(true);
 
   useEffect(() => {
@@ -179,20 +173,6 @@ export function CallingDefaultsSection() {
     } finally {
       if (alive.current) setSyncing(false);
     }
-  };
-
-  const loadCatalog = (hostId: string, harness: string) => {
-    const catalog = catalogFor(catalogs, hostId, harness);
-    if (catalog && !catalog.stale && !catalog.error) return;
-    const key = JSON.stringify([catalogKey, hostId, harness]);
-    if (requestedPairs.current.has(key)) return;
-    requestedPairs.current.add(key);
-    void syncCallingDefaults({ hostId, harness })
-      .then(reloadCatalogs)
-      .catch((err: unknown) => {
-        if (alive.current) setError(errorText(err));
-      })
-      .finally(() => requestedPairs.current.delete(key));
   };
 
   const hostList = hosts ?? [];
@@ -505,7 +485,10 @@ export function CallingDefaultsSection() {
                 linkToDetails
                 detailRows={detailRows}
                 foldUnavailable
-                onLoadCatalog={loadCatalog}
+                onRefreshCatalog={async (hostId, harness) => {
+                  await syncCallingDefaults({ hostId, harness });
+                  await reloadCatalogs();
+                }}
                 onEditAgentPermissions={
                   field === "permission" && agentControls
                     ? (harness) => setEditingPermissionHarness(harness)
@@ -516,11 +499,49 @@ export function CallingDefaultsSection() {
                     ? (harness) => setEditingModelHarness(harness)
                     : undefined
                 }
-                onChange={(next) => patchCallingDefaults(callingDefaultsPatch(master, next))}
+                onChange={(next, before) => saveCallingDefaults(before, next)}
               />
             )}
           </SettingsDataRegion>
         </>
+      )}
+      {field === "model" && (
+        <SettingsDataRegion entry={AGENT_CALLING_DEFAULTS_ENTRY} region="agents">
+          {earlierDrafts.length > 0 && (
+            <details className="space-y-2 rounded-lg border p-3 text-sm">
+              <summary className="cursor-pointer">{interfaceText("overrideLegacyDrafts")}</summary>
+              <p className="text-muted-foreground">{interfaceText("overrideLegacyDraftsHelp")}</p>
+              {earlierDrafts.map((draft, index) => {
+                if (!draft || typeof draft !== "object") return null;
+                return (
+                  <div key={index} className="space-y-1">
+                    {Object.entries(draft).flatMap(([hostId, rows]) => {
+                      if (!rows || typeof rows !== "object") return [];
+                      return Object.entries(rows).map(([harness, fields]) => {
+                        if (!fields || typeof fields !== "object") return null;
+                        return (
+                          <p key={`${hostId}/${harness}`} className="break-all">
+                            {hosts?.find((host) => host.host_id === hostId)?.name ?? hostId} ·{" "}
+                            {harness}
+                            {" · "}
+                            {Object.entries(fields)
+                              .filter(
+                                ([, value]) =>
+                                  typeof value === "string" || typeof value === "boolean",
+                              )
+                              .map(([key, value]) => `${key}: ${String(value)}`)
+                              .join(" · ")}
+                          </p>
+                        );
+                      });
+                    })}
+                  </div>
+                );
+              })}
+            </details>
+          )}
+          <ModelOverridesPanel open={overridesOpen} onOpenChange={setOverridesOpen} />
+        </SettingsDataRegion>
       )}
       {agentControls && editingPermissionHarness !== null && (
         <AgentPermissionEditorSheet

@@ -270,6 +270,7 @@ import { HelpTip } from "@/components/HelpTip";
 import { PromptNotSent } from "@/components/PromptNotSent";
 import { listCallingDefaultCatalogs, type CallingDefaultsProblem } from "@/lib/callingDefaultsApi";
 import { callingDefaultCatalogQueryKey } from "@/lib/callingDefaultCatalogQuery";
+import { interfaceText } from "@/lib/interfaceText";
 import { getCliServerUrl, getOmnigentHostConfig, getOmnigentServerIdentity } from "@/lib/host";
 import { quoteShellArgument } from "@/lib/shell";
 import { readLastAgentId, writeLastAgentId } from "@/lib/agentPreferences";
@@ -1376,7 +1377,6 @@ export function AgentHarnessPicker({
   sandboxSelected,
   allowCreateCustomAgent = true,
   onOpenChange,
-  onConfigOpen,
   open: controlledOpen,
   dropdownModal = false,
   contentClassName,
@@ -1454,8 +1454,6 @@ export function AgentHarnessPicker({
   // `triggerLabelClassName`).
   /** Notified when the picker dropdown opens/closes. */
   onOpenChange?: (open: boolean) => void;
-  /** Refresh the selected host's model catalog when its config menu opens. */
-  onConfigOpen?: () => void;
   /** Controlled visibility; pair with onOpenChange and update open when it fires.
    * Omit open to let the picker manage its own visibility. */
   open?: boolean;
@@ -1681,15 +1679,6 @@ export function AgentHarnessPicker({
   const [menuPage, setMenuPage] = useState<"custom" | "config" | null>(null);
   const [foldedOpen, setFoldedOpen] = useState(false);
   const [configAgentId, setConfigAgentId] = useState<string | null>(null);
-  const lastRefreshedConfigId = useRef<string | null>(null);
-  useEffect(() => {
-    if (configAgentId === null) {
-      lastRefreshedConfigId.current = null;
-    } else if (lastRefreshedConfigId.current !== configAgentId) {
-      lastRefreshedConfigId.current = configAgentId;
-      onConfigOpen?.();
-    }
-  }, [configAgentId, onConfigOpen]);
   const [focusConfigAgentId, setFocusConfigAgentId] = useState<string | null>(null);
   // Reset to the main list whenever the menu closes so it never reopens on a
   // stale drill-in page or expanded fold.
@@ -5249,14 +5238,14 @@ function NewChatLandingContent({
     setModelRefreshBusy(false);
     setModelRefreshError(null);
   }, [refreshTarget]);
-  const refreshModels = async (mode: "auto" | "force") => {
+  const refreshModels = async () => {
     if (!selectedHostId || !selectionHarness || sandboxSelected || modelRefreshBusy) return;
     const target = refreshTarget;
     const requestId = ++refreshRequestId.current;
     setModelRefreshBusy(true);
     setModelRefreshError(null);
     try {
-      await refreshHostModelOptions(queryClient, selectedHostId, selectionHarness, mode);
+      await refreshHostModelOptions(queryClient, selectedHostId, selectionHarness);
     } catch (error) {
       if (refreshTargetRef.current === target && refreshRequestId.current === requestId) {
         setModelRefreshError(error instanceof Error ? error.message : "Model refresh failed");
@@ -5667,7 +5656,7 @@ function NewChatLandingContent({
                     disabled={modelRefreshBusy || creating}
                     onClick={(event) => {
                       event.stopPropagation();
-                      void refreshModels("force");
+                      void refreshModels();
                     }}
                     className="rounded p-1 hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring disabled:opacity-50"
                   >
@@ -5704,21 +5693,9 @@ function NewChatLandingContent({
                 pickerModelOptions.length === 0 &&
                 !sandboxOffersHarnessDefault && (
                   <div className="whitespace-normal px-2 py-1 text-xs text-muted-foreground">
-                    {pickerModelsError?.message ?? "Models unavailable"}
+                    {(sandboxSelected && pickerModelsError?.message) ||
+                      interfaceText("modelCatalogUnavailable")}
                   </div>
-                )}
-              {!pickerModelsLoading &&
-                pickerModelOptions.length === 0 &&
-                genericModelHarness !== null && (
-                  <Input
-                    aria-label="Model"
-                    placeholder="Agent's default"
-                    value={pickedModel}
-                    onChange={(event) =>
-                      selectPickerModel(event.target.value.trim() || MODEL_SELECT_DEFAULT)
-                    }
-                    onKeyDown={(event) => event.stopPropagation()}
-                  />
                 )}
             </>
           ),
@@ -10213,7 +10190,6 @@ function NewChatLandingContent({
                     the selected entry's submenu owns run configuration. */}
                         <AgentHarnessPicker
                           appearance={isMobileViewport ? "header" : "composer"}
-                          onConfigOpen={() => void refreshModels("auto")}
                           openNonce={modelPickerOpenNonce}
                           shortcutKeys={MODEL_PICKER_KEYS}
                           cyclePreview={
@@ -10722,6 +10698,7 @@ function NewChatLandingContent({
       <CreateAgentDialog
         open={createAgentOpen}
         onOpenChange={setCreateAgentOpen}
+        catalogHostId={selectedHostId ?? cachedPickerOptions?.hostId ?? undefined}
         onCreate={(input) => {
           setPendingAgent(input);
           handleSelectPending();

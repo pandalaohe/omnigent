@@ -76,15 +76,16 @@ import {
   callingDefaultParent,
   callingHarnessLabel,
   resolveProjectInheritedField,
-  setCallingDefaultField,
+  saveCallingDefaults,
   useCallingDefaults,
   type CallingDefaultField,
 } from "@/lib/callingDefaults";
+import type { CallingDefaultsCatalogRow } from "@/lib/callingDefaultsApi";
 import {
-  listCallingDefaultCatalogs,
-  syncCallingDefaults,
-  type CallingDefaultsCatalogRow,
-} from "@/lib/callingDefaultsApi";
+  refreshCallingDefaultCatalogs,
+  useCallingDefaultCatalogs,
+} from "@/lib/callingDefaultCatalogQuery";
+import { interfaceText } from "@/lib/interfaceText";
 import { sandboxOptionLabel } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { nativeModelLabel, normalizeEffortLabel } from "@/lib/composerModelLabel";
@@ -203,6 +204,7 @@ interface DirectoryRow {
 
 /** One harness entry inside a host's calling-defaults draft. */
 interface HarnessSetDraft {
+  harnessWide?: CallingDefaultField[];
   speed?: string | null;
   permission?: string | null;
   model: string | null;
@@ -212,8 +214,7 @@ interface HarnessSetDraft {
 /** One host's draft: its directory entry plus `config.calling_defaults[host]`. */
 interface HostRowDraft extends DirectoryRow {
   agentId: string | null;
-  /** Per-harness overrides; only the effective default agent's harness is
-   *  rendered and persisted on Save. */
+  /** Per-harness overrides; the default agent's row is rendered here. */
   harnesses: Record<string, HarnessSetDraft>;
 }
 
@@ -272,6 +273,12 @@ function sanitizeHarnessSet(value: unknown): HarnessSetDraft {
   for (const field of ["speed", "permission"] as const) {
     if (typeof value[field] === "string" && value[field] !== "") set[field] = value[field];
   }
+  const scoped = value.harness_wide;
+  if (Array.isArray(scoped)) {
+    set.harnessWide = (["model", "effort", "speed", "permission"] as const).filter(
+      (field) => scoped.includes(field) && set[field] != null,
+    );
+  }
   return set;
 }
 
@@ -327,32 +334,25 @@ function seedHostRows(entries: ProjectHostEntry[], config: ProjectConfig): HostR
   return rows;
 }
 
-/** Build the server-shaped `config.calling_defaults`, keeping only each host's
- *  effective default agent's harness row when agents are resolved. */
+/** Build the server-shaped `config.calling_defaults` and retain other harness rows. */
 function buildCallingDefaults(
   rows: readonly HostRowDraft[],
-  agents?: readonly AvailableAgent[],
-  projectAgentId?: string | null,
+  _agents?: readonly AvailableAgent[],
+  _projectAgentId?: string | null,
 ): ProjectConfig["calling_defaults"] {
   const defaults: NonNullable<ProjectConfig["calling_defaults"]> = {};
   for (const row of rows) {
     const entry: NonNullable<ProjectConfig["calling_defaults"]>[string] = {};
     if (row.agentId) entry.agent_id = row.agentId;
-    const effectiveAgentId = row.agentId ?? projectAgentId ?? null;
-    const resolvedAgent =
-      agents && effectiveAgentId ? (agents.find((a) => a.id === effectiveAgentId) ?? null) : null;
-    const keepOnlyHarness =
-      agents && (effectiveAgentId === null || resolvedAgent !== null)
-        ? selectedHarnessFor(resolvedAgent)
-        : undefined;
     const harnesses: NonNullable<typeof entry.harnesses> = {};
     for (const [harness, set] of Object.entries(row.harnesses)) {
-      if (keepOnlyHarness !== undefined && harness !== keepOnlyHarness) continue;
-      const clean: { model?: string; effort?: string; speed?: string; permission?: string } = {};
+      const clean: NonNullable<typeof entry.harnesses>[string] = {};
       if (set.model) clean.model = set.model;
       if (set.effort) clean.effort = set.effort;
       if (set.speed) clean.speed = set.speed;
       if (set.permission) clean.permission = set.permission;
+      const scoped = set.harnessWide?.filter((field) => clean[field] != null);
+      if (scoped?.length) clean.harness_wide = scoped;
       if (Object.keys(clean).length > 0) harnesses[harness] = clean;
     }
     if (Object.keys(harnesses).length > 0) entry.harnesses = harnesses;
@@ -424,16 +424,6 @@ function catalogAccepts(row: CallingDefaultsCatalogRow, model: string): boolean 
   return row.models.some((option) => option.id === model || option.model === model);
 }
 
-/** Merge filtered-sync rows over the loaded list, replacing matching pairs. */
-function mergeCatalogRows(
-  previous: readonly CallingDefaultsCatalogRow[],
-  next: readonly CallingDefaultsCatalogRow[],
-): CallingDefaultsCatalogRow[] {
-  const byPair = new Map(previous.map((row) => [pairKey(row.host_id, row.harness), row]));
-  for (const row of next) byPair.set(pairKey(row.host_id, row.harness), row);
-  return [...byPair.values()];
-}
-
 function catalogModelLabel(
   catalogs: readonly CallingDefaultsCatalogRow[],
   hostId: string,
@@ -448,6 +438,7 @@ function catalogModelLabel(
 }
 
 const CALLING_FIELDS = ["model", "effort", "speed", "permission"] as const;
+const EMPTY_CATALOGS: CallingDefaultsCatalogRow[] = [];
 /** The list row's chip: agent · model · effort, or the unset fallback. */
 function hostRowSummary(
   row: HostRowDraft,
@@ -490,96 +481,6 @@ function hookStatusLabel(status: string): string {
   return status === "timed_out" ? "timed out" : status;
 }
 
-const SYNC_ALL_KEY = ["calling-defaults", "sync-all"] as const;
-const SYNC_ALL_STALE_MS = 5 * 60_000;
-
-/**
- * The cached `(host, harness)` catalogs behind the model dropdowns. Opening
- * the dialog lists the cached rows and starts one full sync (every online
- * host × configured harness, same as Settings › Calling defaults › "Sync
- * models"), replacing the list when it lands. Failures are ignored — the
- * cached rows stay, and a missing pair still offers the stored value +
- * Default. Reopens within five minutes share the in-flight / fresh sync.
- */
-function useCallingDefaultCatalogs(open: boolean) {
-  const queryClient = useQueryClient();
-  const [catalogs, setCatalogs] = useState<CallingDefaultsCatalogRow[]>([]);
-  const [refreshing, setRefreshing] = useState(false);
-  const requestedPairs = useRef(new Set<string>());
-  const alive = useRef(true);
-  useEffect(() => {
-    alive.current = true;
-    return () => {
-      alive.current = false;
-    };
-  }, []);
-  useEffect(() => {
-    if (!open) return;
-    // Scoped to this opening: responses from an earlier opening are dropped,
-    // and a list answering after the sync must not overwrite its rows.
-    let active = true;
-    let synced = false;
-    requestedPairs.current.clear();
-    void listCallingDefaultCatalogs()
-      .then((rows) => {
-        if (active && !synced) setCatalogs(rows);
-      })
-      .catch(() => {
-        // Dropdowns fall back to the stored value + Default.
-      });
-    const lastSync = queryClient.getQueryState(SYNC_ALL_KEY);
-    const fresh =
-      lastSync?.status === "success" && Date.now() - lastSync.dataUpdatedAt < SYNC_ALL_STALE_MS;
-    if (!fresh) {
-      setRefreshing(true);
-      void queryClient
-        .fetchQuery({
-          queryKey: SYNC_ALL_KEY,
-          queryFn: () => syncCallingDefaults(),
-          staleTime: SYNC_ALL_STALE_MS,
-        })
-        .then((rows) => {
-          if (!active) return;
-          synced = true;
-          // The sync is the snapshot; only pairs a per-host dropdown synced
-          // during this opening survive it.
-          setCatalogs((previous) =>
-            mergeCatalogRows(
-              previous.filter((row) =>
-                requestedPairs.current.has(pairKey(row.host_id, row.harness)),
-              ),
-              rows,
-            ),
-          );
-        })
-        .catch(() => {
-          // A failed sync leaves the cached rows in place.
-        })
-        .finally(() => {
-          if (active) setRefreshing(false);
-        });
-    }
-    return () => {
-      active = false;
-      setRefreshing(false);
-    };
-  }, [open, queryClient]);
-  const ensureCatalog = (hostId: string, harness: string) => {
-    if (catalogFor(catalogs, hostId, harness) !== undefined) return;
-    const key = pairKey(hostId, harness);
-    if (requestedPairs.current.has(key)) return;
-    requestedPairs.current.add(key);
-    void syncCallingDefaults({ hostId, harness })
-      .then((rows) => {
-        if (alive.current) setCatalogs((previous) => mergeCatalogRows(previous, rows));
-      })
-      .catch(() => {
-        // A failed sync leaves the pair absent; the dropdown stays usable.
-      });
-  };
-  return { catalogs, ensureCatalog, refreshing };
-}
-
 // Inside the <form>, Radix's hidden native <select> reports a new controlled
 // value it has no option for yet as ""; no item has value "", so it's no pick.
 function onPick(handler: (value: string) => void): (value: string) => void {
@@ -594,7 +495,6 @@ function HostModelSelect({
   models,
   testId,
   disabled,
-  onOpen,
   onOpenChange,
   onChange,
   inheritLabel,
@@ -603,23 +503,24 @@ function HostModelSelect({
   models: readonly NativeModelOption[];
   testId: string;
   disabled?: boolean;
-  onOpen?: () => void;
   onOpenChange?: (open: boolean) => void;
   onChange: (model: string | null) => void;
   inheritLabel?: string;
 }) {
+  const missing = value && !models.some((model) => model.id === value || model.model === value);
   const options = models.map((model) => ({ id: model.id, label: nativeModelLabel(model) }));
   if (value && !options.some((option) => option.id === value)) {
-    options.unshift({ id: value, label: value });
+    options.unshift({
+      id: value,
+      label:
+        missing && models.length ? interfaceText("modelCatalogUnlisted", { model: value }) : value,
+    });
   }
   return (
     <Select
       value={value ?? MODEL_SELECT_DEFAULT}
       onValueChange={onPick((next) => onChange(next === MODEL_SELECT_DEFAULT ? null : next))}
-      onOpenChange={(open) => {
-        if (open) onOpen?.();
-        onOpenChange?.(open);
-      }}
+      onOpenChange={onOpenChange}
       disabled={disabled}
     >
       <SelectTrigger className="h-8 w-full min-w-0" aria-label="Model" data-testid={testId}>
@@ -628,7 +529,11 @@ function HostModelSelect({
       <SelectContent position="popper" align="start" className="w-(--radix-select-trigger-width)">
         <SelectItem value={MODEL_SELECT_DEFAULT}>Default</SelectItem>
         {options.map((option) => (
-          <SelectItem key={option.id} value={option.id}>
+          <SelectItem
+            key={option.id}
+            value={option.id}
+            disabled={Boolean(missing && option.id === value)}
+          >
             <span className="block min-w-0 truncate" title={option.label}>
               {option.label}
             </span>
@@ -645,7 +550,6 @@ function HostEffortMeter({
   levels,
   testId,
   disabled,
-  onOpen,
   onChange,
   inherited,
   resetTestId,
@@ -654,7 +558,6 @@ function HostEffortMeter({
   levels: readonly string[];
   testId: string;
   disabled?: boolean;
-  onOpen?: () => void;
   onChange: (effort: string | null) => void;
   inherited?: string | null;
   /** Id of the Reset button this meter replaces. */
@@ -663,7 +566,6 @@ function HostEffortMeter({
   return (
     <div
       data-testid={testId}
-      onFocusCapture={() => onOpen?.()}
       ref={(node) => {
         if (node === null || resetTestId === undefined) return;
         node
@@ -789,6 +691,7 @@ export function ProjectSettingsDialog({
   // The dialog open (or project) whose drafts have been seeded, so a later
   // entries refetch (another client's folder change) can't overwrite edited drafts.
   const seededKeyRef = useRef<string | null>(null);
+  const expectedConfig = useRef<ProjectConfig>({});
   // Undefined keeps inheritance live while the account default refreshes.
   const alwaysUseWorktree = useAlwaysUseWorktree();
   const [worktreeOverride, setWorktreeOverride] = useState<boolean | undefined>();
@@ -817,7 +720,34 @@ export function ProjectSettingsDialog({
     harness: string;
   } | null>(null);
   const tabsId = useId();
-  const { catalogs, ensureCatalog, refreshing } = useCallingDefaultCatalogs(open);
+  const { data: catalogs = EMPTY_CATALOGS } = useCallingDefaultCatalogs(open);
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshFailed, setRefreshFailed] = useState(false);
+  const refreshModels = async (catalogHostId?: string, harness?: string) => {
+    setRefreshing(true);
+    setRefreshFailed(false);
+    try {
+      await refreshCallingDefaultCatalogs(
+        queryClient,
+        catalogHostId || harness ? { hostId: catalogHostId, harness } : undefined,
+      );
+    } catch {
+      setRefreshFailed(true);
+    } finally {
+      setRefreshing(false);
+    }
+  };
+  const refreshModelsButton = (catalogHostId?: string, harness?: string) => (
+    <Button
+      type="button"
+      variant="ghost"
+      size="sm"
+      loading={refreshing}
+      onClick={() => void refreshModels(catalogHostId, harness)}
+    >
+      {interfaceText("modelCatalogRefresh")}
+    </Button>
+  );
   // The single host-row set. A label-only folder has no stored project yet, so
   // there is nothing to fetch until Save promotes it.
   const {
@@ -919,6 +849,7 @@ export function ProjectSettingsDialog({
     if (seededKeyRef.current === seedKey) return;
     seededKeyRef.current = seedKey;
     const c: ProjectConfig = stored ?? {};
+    expectedConfig.current = c;
     setHostId(c.host_id ?? NONE);
     setOrchestrationDraft(seedOrchestrationDraft(c.orchestration));
     setBlockedByHost(normalizeBlockedAgents(c.blocked_agents) ?? {});
@@ -1118,8 +1049,7 @@ export function ProjectSettingsDialog({
     const agentUnresolved = agentId != null && selectedAgent === null;
     if (supportsModelDefault && model !== NONE) config.model = model;
     else if (!agentUnresolved) delete config.model;
-    // Per-host sets are rebuilt from the drafts: only the default agent's own
-    // harness row is written so inert other-harness rows drop on save.
+    // Per-host sets are rebuilt from the drafts while retaining stored harness rows.
     const callingDefaults = buildCallingDefaults(
       hostRows,
       agents !== undefined ? agentList : undefined,
@@ -1181,6 +1111,16 @@ export function ProjectSettingsDialog({
           !row.agentId &&
           !agentId
         ) {
+          expectedConfig.current = {
+            ...expectedConfig.current,
+            calling_defaults: {
+              ...expectedConfig.current.calling_defaults,
+              [row.hostId]: {
+                ...expectedConfig.current.calling_defaults?.[row.hostId],
+                agent_id: written.host_agent_id,
+              },
+            },
+          };
           const draftBlocked = projectBlockedAgents(config, row.hostId);
           if (draftBlocked.has(written.host_agent_id)) {
             setBlockedTemplateNotice(true);
@@ -1235,7 +1175,13 @@ export function ProjectSettingsDialog({
         });
       }
       try {
-        await updateConfig.mutateAsync({ id, name: projectName, config });
+        const saved = await updateConfig.mutateAsync({
+          id,
+          name: projectName,
+          config,
+          expectedConfig: expectedConfig.current,
+        });
+        expectedConfig.current = saved.config ?? config;
       } catch {
         // updateConfig.isError renders the server message below.
         return;
@@ -1323,13 +1269,13 @@ export function ProjectSettingsDialog({
   // With no options and nothing stored, the select could only render "No
   // default" — an action it can't perform. Disable it and say why.
   const modelPickerEmpty = modelOptions.length === 0 && model === NONE;
-  const modelHint = refreshing
-    ? "Refreshing models…"
+  const modelHint = refreshFailed
+    ? interfaceText("modelCatalogUnavailable")
     : storedModelNotOffered
       ? "Not offered by every host — pick another model or set it per host below"
       : modelPickerEmpty
         ? offerRows.length === 0
-          ? "No model catalog available — connect a host to choose from its models"
+          ? interfaceText("modelCatalogUnavailable")
           : "No model is offered by every host — set the model per host below"
         : "Default model for new sessions with this agent";
   // Offer the control only for a model-taking harness; when it can only render
@@ -1715,10 +1661,15 @@ export function ProjectSettingsDialog({
         );
         return;
       }
+      const nextMaster = { ...masterDefaults, [row.hostId]: { ...masterDefaults[row.hostId] } };
+      const nextHarness = { ...nextMaster[row.hostId][harness] };
       for (const field of CALLING_FIELDS) {
         const value = row.harnesses[harness]?.[field] ?? inheritedFor(row, harness, field).value;
-        setCallingDefaultField(row.hostId, harness, field, value ?? null);
+        if (value != null) nextHarness[field] = value;
+        else Reflect.deleteProperty(nextHarness, field);
       }
+      nextMaster[row.hostId][harness] = nextHarness;
+      await saveCallingDefaults(masterDefaults, nextMaster);
       setMasterSelection(null);
       setCopyMessage("Host defaults saved. Projects with their own changes keep them.");
     } catch (error) {
@@ -1924,7 +1875,8 @@ export function ProjectSettingsDialog({
 
   const renderHarnessSetFields = (row: HostRowDraft, harness: string) => {
     const set = row.harnesses[harness] ?? { model: null, effort: null };
-    const models = catalogFor(catalogs, row.hostId, harness)?.models ?? [];
+    const catalog = catalogFor(catalogs, row.hostId, harness);
+    const models = catalog?.error ? [] : (catalog?.models ?? []);
     const effectiveModel = set.model ?? inheritedFor(row, harness, "model").value;
     const levels = effortLevelsForSet(harness, models, { ...set, model: effectiveModel });
     const resetFieldButton = (field: "model" | "speed" | "permission") => (
@@ -1948,19 +1900,26 @@ export function ProjectSettingsDialog({
     );
     return (
       <>
-        <Field label="Model" hint="Default model for new sessions on this host">
-          <div className="flex min-w-0 gap-1">
+        <Field
+          label="Model"
+          hint={
+            models.length
+              ? "Default model for new sessions on this host"
+              : interfaceText("modelCatalogUnavailable")
+          }
+        >
+          <div className="flex min-w-0 flex-wrap gap-1">
             <HostModelSelect
               value={set.model}
               models={models}
               inheritLabel={inheritedFieldLabel(row, harness, "model")}
               testId={`project-settings-host-model-${row.hostId}`}
               disabled={isLoading || saving}
-              onOpen={() => ensureCatalog(row.hostId, harness)}
               onOpenChange={onDropdownOpenChange}
               onChange={(next) => setHarnessField(row.hostId, harness, "model", next)}
             />
             {resetFieldButton("model")}
+            {refreshModelsButton(row.hostId, harness)}
           </div>
         </Field>
         <Field label="Effort" hint="Default thinking effort for new sessions on this host">
@@ -1976,7 +1935,6 @@ export function ProjectSettingsDialog({
               testId={`project-settings-host-effort-${row.hostId}`}
               resetTestId={`project-settings-host-reset-effort-${row.hostId}`}
               disabled={isLoading || saving}
-              onOpen={() => ensureCatalog(row.hostId, harness)}
               onChange={(next) => setHarnessField(row.hostId, harness, "effort", next)}
             />
           </div>
@@ -2629,6 +2587,7 @@ export function ProjectSettingsDialog({
         </Field>
         {supportsModelDefault && (
           <Field label="Model" hint={modelHint}>
+            {refreshModelsButton()}
             <Select
               value={model}
               onValueChange={setModel}

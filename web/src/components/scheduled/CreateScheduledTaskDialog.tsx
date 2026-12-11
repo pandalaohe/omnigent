@@ -1465,11 +1465,24 @@ export function CreateScheduledTaskDialog({
         models={{
           testId: "task-agent-models",
           header: "Models",
-          leading: harnessSettings.catalogMessage ? (
-            <p className="px-2 py-1 text-xs text-muted-foreground">
-              {harnessSettings.catalogMessage}
-            </p>
-          ) : undefined,
+          leading: (
+            <div className="flex flex-wrap items-center justify-between px-2 text-xs text-muted-foreground">
+              {harnessSettings.catalogMessage && (
+                <span role="status">{harnessSettings.catalogMessage}</span>
+              )}
+              {harnessSettings.refreshModels && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  loading={harnessSettings.refreshingModels}
+                  onClick={harnessSettings.refreshModels}
+                >
+                  {interfaceText("modelCatalogRefresh")}
+                </Button>
+              )}
+            </div>
+          ),
           choices: [
             {
               key: "__default__",
@@ -1480,8 +1493,12 @@ export function CreateScheduledTaskDialog({
             },
             ...automationModelOptions.map((option) => ({
               key: option.id,
-              label: option.displayName ?? option.id,
+              label:
+                harnessSettings.models.length > 0 && !harnessSettings.models.includes(option)
+                  ? interfaceText("modelCatalogUnlisted", { model: option.id })
+                  : (option.displayName ?? option.id),
               checked: displayedModel === option.id,
+              disabled: !harnessSettings.models.includes(option),
               onSelect: () => handleModelChange(option.id),
               testId: `task-agent-model-${option.id}`,
               modelOption: option,
@@ -3266,3 +3283,4 @@ export { isBackdropOverlay, isInsidePopper, shouldGuardDialogDismiss };
 function sameServices(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((service) => right.includes(service));
 }
+import { interfaceText } from "@/lib/interfaceText";

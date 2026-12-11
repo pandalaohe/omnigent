@@ -1,6 +1,10 @@
-import { useId, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { callingDefaultCatalogQueryKey } from "@/lib/callingDefaultCatalogQuery";
+import { useState } from "react";
+import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import {
+  callingDefaultCatalogQueryKey,
+  refreshCallingDefaultCatalogs,
+} from "@/lib/callingDefaultCatalogQuery";
+import { interfaceText } from "@/lib/interfaceText";
 import { SortableContext, verticalListSortingStrategy } from "@dnd-kit/sortable";
 import { ChoiceDragContext, ChoiceDraggable } from "./ChoiceDrag";
 import { insertAtAnchor } from "./choiceDrop";
@@ -16,11 +20,7 @@ import {
 import { canonicalNativeHarness } from "@/lib/nativeHarnessModes";
 import { SESSION_CHOICE_ENTRY } from "../search/catalog/general";
 import { settingsControlProps } from "../search/settingsControl";
-import {
-  SettingsOwner,
-  settingsOverlayProps,
-  settingsRuntimeChoiceProps,
-} from "../search/settingsOwnership";
+import { SettingsOwner, settingsRuntimeChoiceProps } from "../search/settingsOwnership";
 import { CHOICE_SELECT } from "./ChoiceLinkEditor";
 import { ChoiceCandidateCheck } from "./ChoiceCandidateCheck";
 import { limitRuleErrors, moveLimitRule, replaceLimitRules } from "./choiceLimitEdits";
@@ -41,17 +41,25 @@ function ScopeFields({
   labelPrefix?: string;
   onChange: (scope: ChoiceLimitScope) => void;
 }) {
-  const listId = useId();
   const agents = useAvailableAgents();
   const hosts = useHosts();
   const agent = agents.data?.find((item) => item.id === scope.agent);
   const agentOptions = agents.data ?? [];
   const hostOptions = hosts.data ?? [];
+  const queryClient = useQueryClient();
+  const refresh = useMutation({
+    mutationFn: () =>
+      refreshCallingDefaultCatalogs(queryClient, {
+        hostId: scope.host ?? undefined,
+        harness: agent?.harness ?? undefined,
+      }),
+  });
   const models = [
     ...new Set(
       catalogs
         .filter(
           (row) =>
+            !row.error &&
             (!scope.host || row.host_id === scope.host) &&
             agent?.harness &&
             canonicalNativeHarness(row.harness.replaceAll("_", "-")) ===
@@ -174,12 +182,11 @@ function ScopeFields({
       </label>
       <label className="grid min-w-0 gap-1 text-sm">
         Model
-        <Input
+        <select
           {...settingsControlProps(SESSION_CHOICE_ENTRY, "scopeModel", {
             runtime: labelPrefix,
           })}
-          list={listId}
-          placeholder="All models"
+          className={CHOICE_SELECT}
           value={scope.model ?? ""}
           onChange={(e) => {
             const next = { ...scope };
@@ -187,17 +194,41 @@ function ScopeFields({
             else Reflect.deleteProperty(next, "model");
             onChange(next);
           }}
-        />
-        <datalist id={listId} {...settingsOverlayProps(SESSION_CHOICE_ENTRY, "scopeModel")}>
+        >
+          <option value="">All models</option>
+          {scope.model && !models.includes(scope.model) && (
+            <option value={scope.model} disabled>
+              {scope.model}
+            </option>
+          )}
           {models.map((model) => (
             <option
               key={model}
               value={model}
               {...settingsRuntimeChoiceProps(SESSION_CHOICE_ENTRY, "scopeModel")}
-            />
+            >
+              {model}
+            </option>
           ))}
-        </datalist>
-        <span className="break-words text-muted-foreground">{scope.model ?? "All models"}</span>
+        </select>
+        {agent?.harness && (
+          <div className="flex flex-wrap items-center gap-2">
+            <Button
+              type="button"
+              variant="ghost"
+              size="sm"
+              loading={refresh.isPending}
+              onClick={() => refresh.mutate()}
+            >
+              {interfaceText("modelCatalogRefresh")}
+            </Button>
+            {(!models.length || refresh.isError) && (
+              <span className="text-xs text-muted-foreground">
+                {interfaceText("modelCatalogUnavailable")}
+              </span>
+            )}
+          </div>
+        )}
       </label>
     </div>
   );

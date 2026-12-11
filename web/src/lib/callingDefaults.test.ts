@@ -1,7 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const { queuePatchMock } = vi.hoisted(() => ({ queuePatchMock: vi.fn() }));
+const { accountFetch, accountFence } = vi.hoisted(() => ({
+  accountFetch: vi.fn(),
+  accountFence: vi.fn(() => true),
+}));
 vi.mock("./userPreferencesSync", () => ({ queueUserPreferencePatch: queuePatchMock }));
+vi.mock("./identity", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("./identity")>()),
+  authenticatedFetch: accountFetch,
+  captureIdentityFence: () => accountFence,
+}));
 
 import {
   callingLayerOptions,
@@ -18,6 +27,7 @@ import {
   recordCallingLast,
   removeCallingDefaultEntry,
   setCallingDefaultField,
+  saveCallingDefaults,
   writeCallingLastEnabled,
 } from "./callingDefaults";
 import layeredCasesJson from "./__fixtures__/layeredCases.json?raw";
@@ -35,6 +45,35 @@ const layeredCases: {
 
 const DEFAULTS_KEY = "omnigent:calling-defaults";
 const LAST_KEY = "omnigent:calling-last";
+
+it("commits only the browser-edited leaf after an agent changed a sibling", async () => {
+  const before = { desktop: { codex: { model: "old-model", effort: "low" } } };
+  const live = { desktop: { codex: { model: "new-model", effort: "low" } } };
+  const saved = { desktop: { codex: { model: "new-model", effort: "high" } } };
+  accountFetch
+    .mockResolvedValueOnce(new Response(JSON.stringify({ settings: live, revision: "live" })))
+    .mockResolvedValueOnce(new Response(JSON.stringify({ settings: saved })));
+  await saveCallingDefaults(before, { desktop: { codex: { model: "old-model", effort: "high" } } });
+  expect(JSON.parse(accountFetch.mock.calls[1][1].body)).toEqual({
+    expected_revision: "live",
+    patches: [{ host_id: "desktop", harness: "codex", fields: { effort: "high" } }],
+  });
+  expect(readCallingDefaults()).toEqual(saved);
+  accountFetch.mockReset();
+});
+
+it("does not apply account changes after the connection switches during the read", async () => {
+  accountFence.mockReturnValue(false);
+  accountFetch.mockResolvedValueOnce(
+    new Response(JSON.stringify({ settings: {}, revision: "old" })),
+  );
+  await expect(saveCallingDefaults({}, { "*": { codex: { model: "offered" } } })).rejects.toThrow(
+    "Account connection changed",
+  );
+  expect(accountFetch).toHaveBeenCalledTimes(1);
+  accountFetch.mockReset();
+  accountFence.mockReturnValue(true);
+});
 
 describe("shared permission layers", () => {
   it.each(layeredCases.permissionCases)("$name", (testCase) => {

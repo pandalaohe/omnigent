@@ -5,19 +5,18 @@ import {
   useQueryClient,
   type QueryClient,
 } from "@tanstack/react-query";
-import { useEffect, useLayoutEffect, useRef } from "react";
+import { useEffect } from "react";
 import { authenticatedFetch } from "@/lib/identity";
 import { isSandboxHostChoice, readLastHostChoice } from "@/lib/hostPreferences";
-import { withHostRequestTimeout } from "@/lib/hostRequestTimeout";
-import { getOmnigentServerIdentity } from "@/lib/host";
-import { harnessAccountKey } from "@/lib/nativeHarnessModes";
+import { canonicalNativeHarness, harnessAccountKey } from "@/lib/nativeHarnessModes";
 import {
   providerUsageLimitsFromWire,
   type ProviderUsageLimitsSnapshot,
 } from "@/lib/providerUsageLimits";
-import { isAcpHarness } from "@/lib/agentLabels";
-import { callingDefaultCatalogQueryKey } from "@/lib/callingDefaultCatalogQuery";
-import { selectableModelCatalog } from "@/lib/modelReference";
+import {
+  refreshCallingDefaultCatalogs,
+  useCallingDefaultCatalogs,
+} from "@/lib/callingDefaultCatalogQuery";
 import { ApiError, apiErrorFromResponse } from "@/lib/sessionsApi";
 import type { NativeModelOption } from "@/lib/types";
 
@@ -590,149 +589,39 @@ export function useNewChatHostId(): string | null {
   return hosts?.find((host) => host.status === "online")?.host_id ?? null;
 }
 
-async function fetchHostModelOptions(
-  hostId: string,
-  harness: string,
-  refresh?: "auto" | "force",
-  timeoutMs = 8_000,
-): Promise<NativeModelOption[]> {
-  const suffix = refresh ? `?refresh=${refresh}` : "";
-  return withHostRequestTimeout(
-    async (signal) => {
-      const res = await authenticatedFetch(
-        `/v1/hosts/${encodeURIComponent(hostId)}/harnesses/${encodeURIComponent(harness)}/model-options${suffix}`,
-        { signal },
-      );
-      if (!res.ok) {
-        let detail = `${res.status} ${res.statusText}`;
-        try {
-          const body = (await res.json()) as { detail?: unknown };
-          if (typeof body.detail === "string" && body.detail) detail = body.detail;
-        } catch {
-          // Non-JSON error body — keep the status-line detail.
-        }
-        throw new ApiError(detail, res.status, null);
-      }
-      const body = (await res.json()) as { models?: NativeModelOption[]; error?: string };
-      const models = body.models ?? [];
-      // Backward compatibility with servers that encoded probe failure in a 200.
-      if (body.error) throw new Error(body.error);
-      return models;
-    },
-    undefined,
-    timeoutMs,
-  );
-}
-
-/** Refresh a catalog while retaining the last usable rows if the probe fails. */
 export async function refreshHostModelOptions(
   queryClient: QueryClient,
   hostId: string,
   harness: string,
-  mode: "auto" | "force",
-  { timeoutMs = 8_000 }: { timeoutMs?: number } = {},
 ): Promise<NativeModelOption[]> {
-  const server = getOmnigentServerIdentity();
-  const queryKey = ["host-model-options", hostId, harness, server];
-  await queryClient.cancelQueries({ queryKey, exact: true });
-  try {
-    const models = await fetchHostModelOptions(
-      hostId,
-      harness,
-      mode,
-      harness === "ag-acp" ? 145_000 : timeoutMs,
-    );
-    if (isAcpHarness(harness) && models.length === 0) {
-      throw new Error("ACP probe returned an empty model catalog");
-    }
-    await queryClient.cancelQueries({ queryKey, exact: true });
-    queryClient.setQueryData(queryKey, models);
-    return models;
-  } finally {
-    if (isAcpHarness(harness)) {
-      await queryClient.invalidateQueries({ queryKey: callingDefaultCatalogQueryKey(server) });
-    }
-  }
+  const rows = await refreshCallingDefaultCatalogs(queryClient, { hostId, harness });
+  const row = rows.find(
+    (candidate) =>
+      candidate.host_id === hostId && candidate.harness === canonicalNativeHarness(harness),
+  );
+  if (!row || row.error) throw new Error(row?.error ?? "Model catalog unavailable");
+  return row.models;
 }
 
-// A shared request may start from an inactive observer while another needs retries.
-const modelCatalogPollers = new WeakMap<QueryClient, Map<string, number>>();
-
-/** Model choices available before launch, resolved on the selected host. */
+/** Model choices available before launch, read from the shared server catalog. */
 export function useHostModelOptions(
   hostId: string | null,
   harness: string,
   enabled = true,
-  {
-    poll = true,
-    timeoutMs = 8_000,
-    includePreview = false,
-  }: { poll?: boolean; timeoutMs?: number; includePreview?: boolean } = {},
+  { poll = true, includePreview = false }: { poll?: boolean; includePreview?: boolean } = {},
 ) {
-  const queryClient = useQueryClient();
-  const canRefresh = enabled && hostId !== null && poll;
-  const server = getOmnigentServerIdentity();
-  const queryKey = ["host-model-options", hostId, harness, server];
-  const pollerKey = JSON.stringify([hostId, harness, server]);
-  // Only committed selections participate; suspended renders leave retries alone.
-  useLayoutEffect(() => {
-    if (!canRefresh) return;
-    let pollers = modelCatalogPollers.get(queryClient);
-    if (!pollers) {
-      pollers = new Map();
-      modelCatalogPollers.set(queryClient, pollers);
-    }
-    pollers.set(pollerKey, (pollers.get(pollerKey) ?? 0) + 1);
-    return () => {
-      const remaining = (pollers.get(pollerKey) ?? 1) - 1;
-      if (remaining > 0) pollers.set(pollerKey, remaining);
-      else pollers.delete(pollerKey);
-      if (pollers.size === 0) modelCatalogPollers.delete(queryClient);
-    };
-  }, [queryClient, pollerKey, canRefresh]);
-  const query = useQuery({
-    queryKey,
-    select: includePreview ? undefined : selectableModelCatalog,
-    queryFn: async () => {
-      const models = await fetchHostModelOptions(
-        hostId as string,
-        harness,
-        undefined,
-        harness === "ag-acp" ? 145_000 : timeoutMs,
+  const canonical = canonicalNativeHarness(harness);
+  return useCallingDefaultCatalogs(
+    enabled && hostId !== null,
+    (rows) => {
+      const row = rows.find(
+        (candidate) => candidate.host_id === hostId && candidate.harness === canonical,
       );
-      if (
-        isAcpHarness(harness) &&
-        models.length === 0 &&
-        queryClient.getQueryData<NativeModelOption[]>(queryKey)?.length
-      ) {
-        throw new Error("ACP probe returned an empty model catalog");
-      }
-      return models;
+      if (row?.error && !includePreview) return [];
+      return (includePreview ? row?.preview_models : undefined) ?? row?.models ?? [];
     },
-    enabled: enabled && hostId !== null,
-    // Poll the active picker for provider changes; inactive harnesses can
-    // fetch eagerly without periodic refreshes or background retries.
-    staleTime: 15_000,
-    refetchInterval: canRefresh ? 15_000 : false,
-    ...(!poll && { refetchOnWindowFocus: false, refetchOnReconnect: false }),
-    // Retry boot-probe races while any picker uses this catalog. Persistent
-    // failures surface after bounded backoff (~22 s).
-    retry: (failureCount, error) =>
-      error.name !== "TimeoutError" &&
-      !(error instanceof ApiError && error.status === 504) &&
-      (modelCatalogPollers.get(queryClient)?.get(pollerKey) ?? 0) > 0 &&
-      failureCount < 6,
-    retryDelay: (attempt) => Math.min(5_000, 1_000 * 2 ** attempt),
-  });
-  const previouslyRefreshing = useRef(canRefresh);
-  const { isError, isFetching, refetch } = query;
-  useEffect(() => {
-    const becameSelected = canRefresh && !previouslyRefreshing.current;
-    previouslyRefreshing.current = canRefresh;
-    // Retry failed prefetches on selection without restarting exhausted retries.
-    if (becameSelected && isError && !isFetching) void refetch();
-  }, [canRefresh, isError, isFetching, refetch]);
-  return query;
+    poll,
+  );
 }
 
 export interface InstallHarnessResult {

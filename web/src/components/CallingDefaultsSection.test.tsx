@@ -21,6 +21,20 @@ import { writeAgentBadgePreferences } from "@/lib/agentBadgePreferences";
 import { InstalledAgentPreferences } from "@/pages/settings/AgentDetailPreferences";
 import { setProjectHostAgent } from "@/lib/projectHostAgents";
 
+vi.mock("@/lib/callingDefaults", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/callingDefaults")>();
+  return {
+    ...actual,
+    saveCallingDefaults: (
+      before: Parameters<typeof actual.callingDefaultsPatch>[0],
+      after: Parameters<typeof actual.callingDefaultsPatch>[1],
+    ) => {
+      actual.patchCallingDefaults(actual.callingDefaultsPatch(before, after));
+      return Promise.resolve();
+    },
+  };
+});
+
 const mocks = vi.hoisted(() => ({
   hosts: [] as Record<string, unknown>[],
   capabilities: {} as Record<string, HarnessCapability>,
@@ -106,6 +120,7 @@ vi.mock("@/hooks/useInstructionLayers", () => ({
   }),
 }));
 vi.mock("@/lib/userPreferencesSync", () => ({
+  readLegacyCallingDefaultsDrafts: () => [],
   queueUserPreferencePatch: (...args: unknown[]) => mocks.queuePatch(...args),
 }));
 
@@ -717,7 +732,7 @@ describe("CallingDefaultsSection", () => {
       fireEvent.click(await screen.findByRole("option", { name: "Standard" }));
       fireEvent.click(screen.getByRole("button", { name: "Save" }));
       expect(readMaster()["host-a"][harness]).toEqual({ speed: "standard" });
-      fireEvent.click(screen.getByRole("button", { name: "Undo" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Undo" }));
       expect(readMaster()["host-a"][harness]).toEqual({ speed: "fast" });
     },
   );

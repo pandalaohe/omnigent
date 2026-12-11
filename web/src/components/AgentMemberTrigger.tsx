@@ -1,4 +1,5 @@
-import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useState } from "react";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 
 import { ComposerAgentIcon } from "@/components/composer/ComposerAgentIcon";
 import { AgentNameTag } from "@/components/AgentNameTag";
@@ -9,16 +10,15 @@ import {
   HarnessPickerConfigRow,
 } from "@/components/composer/HarnessPicker";
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
-import { Input } from "@/components/ui/input";
-import { useHostModelOptions, type Host } from "@/hooks/useHosts";
+import { refreshHostModelOptions, useHostModelOptions, type Host } from "@/hooks/useHosts";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import {
   SECTION_LABELS,
   SECTION_ORDER,
   type RegistryHarnessOption,
 } from "@/hooks/useAgentRegistry";
-import { CLAUDE_NATIVE_MODELS } from "@/lib/claudeNativeModels";
-import { normalizeEffortLabel } from "@/lib/composerModelLabel";
+import { nativeModelLabel, normalizeEffortLabel } from "@/lib/composerModelLabel";
+import { interfaceText } from "@/lib/interfaceText";
 import { effortLevelsFor, reconcileEffortOnModelChange } from "@/lib/modelEffortOptions";
 import { sessionDefaultModeOptions } from "@/lib/sessionDefaultModes";
 import { reconcileSpeed } from "@/lib/speedTiers";
@@ -82,19 +82,6 @@ export function AgentMemberTrigger({
   const [section, setSection] = useState<Section | null>(null);
   const isMobile = useIsMobileViewport();
   const [showUndeployed, setShowUndeployed] = useState(false);
-  const [modelDraft, setModelDraft] = useState("");
-  const [manualModelEntry, setManualModelEntry] = useState(false);
-  const modelInputRef = useRef<HTMLInputElement>(null);
-  // The manual entry starts as the "Other model…" menu item — Radix's arrow
-  // navigation skips a bare input, so entering the input happens by hand.
-  useEffect(() => {
-    if (manualModelEntry && section === "model") modelInputRef.current?.focus();
-  }, [manualModelEntry, section]);
-  // Closing the Model submenu restores its item, so keyboard arrows can reach
-  // the input again on the next visit.
-  useEffect(() => {
-    if (section !== "model") setManualModelEntry(false);
-  }, [section]);
   // A member's own host decides its catalog; without one the New Chat host
   // does, exactly as before the per-member host existed.
   const catalogHostId = hostId ?? sessionHostId;
@@ -103,22 +90,14 @@ export function AgentMemberTrigger({
     harness,
     catalogHostId !== null,
   );
-  const rows = useMemo(() => hostModelOptions ?? [], [hostModelOptions]);
-  // Same option sources as the scheduled-task fields: the host catalog, else
-  // the static Claude aliases for a Claude harness. The current value is
-  // always listed so a saved pick the catalog no longer carries stays visible.
-  const modelOptions = useMemo(() => {
-    const options =
-      rows.length > 0
-        ? rows.map((option) => ({ id: option.id, label: option.displayName ?? option.id }))
-        : harness.startsWith("claude")
-          ? CLAUDE_NATIVE_MODELS.map((option) => ({ id: option.id, label: option.label }))
-          : [];
-    if (model !== null && !options.some((option) => option.id === model)) {
-      options.push({ id: model, label: model });
-    }
-    return options;
-  }, [rows, harness, model]);
+  const rows = hostModelOptions ?? [];
+  const client = useQueryClient();
+  const refresh = useMutation({
+    mutationFn: (target: { host: string; harness: string }) =>
+      refreshHostModelOptions(client, target.host, target.harness),
+  });
+  const modelOptions = rows.map((option) => ({ id: option.id, label: nativeModelLabel(option) }));
+  const missingModel = model !== null && !modelOptions.some((option) => option.id === model);
   const effortLevels = effortLevelsFor(harness, rows, model);
   const speedOptions = sessionDefaultModeOptions(harness, "speed", rows, model);
   const speedLabel =
@@ -190,12 +169,6 @@ export function AgentMemberTrigger({
         ...(speed !== null ? { speed: null } : {}),
         hostId: nextHostId,
       });
-  };
-  const commitModelDraft = () => {
-    const trimmed = modelDraft.trim();
-    if (trimmed === "") return;
-    selectModel(trimmed);
-    setModelDraft("");
   };
   const submenuProps = (name: Section) => ({
     open: section === name,
@@ -314,6 +287,12 @@ export function AgentMemberTrigger({
         models={{
           testId: "agent-member-models",
           header: "Models",
+          leading:
+            rows.length === 0 ? (
+              <span role="status" className="px-2 text-xs text-muted-foreground">
+                {interfaceText("modelCatalogUnavailable")}
+              </span>
+            ) : undefined,
           choices: [
             {
               key: DEFAULT_ROW_KEY,
@@ -330,40 +309,28 @@ export function AgentMemberTrigger({
               testId: `agent-member-model-${option.id}`,
               data: { "data-model-id": option.id },
             })),
+            ...(missingModel
+              ? [
+                  {
+                    key: model,
+                    label: rows.length ? interfaceText("modelCatalogUnlisted", { model }) : model,
+                    checked: true,
+                    disabled: true,
+                  },
+                ]
+              : []),
           ],
         }}
       />
-      {/* A harness the host can't probe for models (Cursor) or no reachable
-      host at all leaves only "Default", but Create requires a model id.
-      The manual entry is a menu item: arrow keys skip a bare input. */}
-      {manualModelEntry ? (
-        <Input
-          ref={modelInputRef}
-          aria-label="Model id"
-          placeholder="Model id…"
-          value={modelDraft}
-          onChange={(event) => setModelDraft(event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter") {
-              event.preventDefault();
-              event.stopPropagation();
-              commitModelDraft();
-              return;
-            }
-            // Keeps menu typeahead and arrow navigation off the field.
-            event.stopPropagation();
-          }}
-          data-testid="agent-member-model-input"
-        />
-      ) : (
+      {catalogHostId !== null && (
         <DropdownMenuItem
-          data-testid="agent-member-model-other"
+          disabled={refresh.isPending}
           onSelect={(event) => {
             event.preventDefault();
-            setManualModelEntry(true);
+            refresh.mutate({ host: catalogHostId, harness });
           }}
         >
-          Other model…
+          {interfaceText(refresh.isPending ? "agentControlsModelSyncing" : "modelCatalogRefresh")}
         </DropdownMenuItem>
       )}
     </>
@@ -442,7 +409,6 @@ export function AgentMemberTrigger({
         setOpen(next);
         if (!next) {
           setSection(null);
-          setModelDraft("");
           setShowUndeployed(false);
         }
       }}

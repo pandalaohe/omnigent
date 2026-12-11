@@ -1,9 +1,10 @@
-import { useId, useState } from "react";
+import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FolderIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { type Host, useHostModelOptions } from "@/hooks/useHosts";
+import { CatalogModelField } from "@/components/CatalogModelField";
+import { refreshHostModelOptions, type Host } from "@/hooks/useHosts";
 import {
   agentFolderQueryKey,
   requestAgentFolderSettings,
@@ -65,10 +66,6 @@ function FolderCard({ host, harness }: { host: Host; harness: string }) {
   const [choosing, setChoosing] = useState(false);
   const [notice, setNotice] = useState<{ text: string; error?: boolean } | null>(null);
   const localHostId = useDesktopHostId();
-  const models = useHostModelOptions(host.host_id, harness, online && editing === "model", {
-    poll: false,
-  });
-  const listId = useId();
   const operation = useMutation({
     mutationFn: (change: AgentFolderChange) =>
       requestAgentFolderSettings(host.host_id, harness, change),
@@ -102,7 +99,7 @@ function FolderCard({ host, harness }: { host: Host; harness: string }) {
               : `${LABELS[change.key] ?? change.key} saved.`,
       });
       if (change.action === "root") {
-        void client.resetQueries({ queryKey: ["host-model-options", host.host_id] });
+        void refreshHostModelOptions(client, host.host_id, harness).catch(() => {});
         void client.invalidateQueries({ queryKey: ["hosts"] });
         void client.invalidateQueries({ queryKey: ["harness-startup", host.host_id] });
       }
@@ -261,15 +258,26 @@ function FolderCard({ host, harness }: { host: Host; harness: string }) {
                     }}
                   >
                     <div className="flex flex-wrap items-center gap-2">
-                      <Input
-                        autoFocus
-                        aria-label={`New ${label}`}
-                        className="h-8 min-w-40 flex-1"
-                        value={draft}
-                        onChange={(event) => setDraft(event.target.value)}
-                        disabled={locked}
-                        list={field.key === "model" ? listId : undefined}
-                      />
+                      {["model", "defaultModel"].includes(field.key) ? (
+                        <CatalogModelField
+                          hostId={host.host_id}
+                          harness={harness}
+                          value={draft || null}
+                          label={`New ${label}`}
+                          modelValue="model"
+                          onChange={(model) => setDraft(model ?? "")}
+                          disabled={locked}
+                        />
+                      ) : (
+                        <Input
+                          autoFocus
+                          aria-label={`New ${label}`}
+                          className="h-8 min-w-40 flex-1"
+                          value={draft}
+                          onChange={(event) => setDraft(event.target.value)}
+                          disabled={locked}
+                        />
+                      )}
                       <Button size="sm" type="submit" disabled={locked}>
                         {busy ? "Saving…" : "Save"}
                       </Button>
@@ -288,11 +296,6 @@ function FolderCard({ host, harness }: { host: Host; harness: string }) {
                       {view.family !== "codex" && " Spacing may change."}
                       {view.family === "agy" && " A running Antigravity may overwrite this."}
                     </p>
-                    {field.key === "model" && models.isError && (
-                      <p className="text-xs text-warning">
-                        Couldn't load model choices. Enter a model by name.
-                      </p>
-                    )}
                   </form>
                 )}
               </div>
@@ -300,13 +303,6 @@ function FolderCard({ host, harness }: { host: Host; harness: string }) {
           })}
         </div>
       )}
-      <datalist id={listId}>
-        {models.data?.map((model) => (
-          <option key={model.id} value={model.model ?? model.id}>
-            {model.displayName ?? model.id}
-          </option>
-        ))}
-      </datalist>
       {notice && (
         <p
           role={notice.error ? "alert" : "status"}
