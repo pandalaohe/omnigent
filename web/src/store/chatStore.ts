@@ -13127,7 +13127,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         pendingUserMessages: s.pendingUserMessages.map((p) => {
           const matches =
             (p.pendingId ?? p.tempId) === event.pendingId ||
-            ((event.canDismiss || event.received) &&
+            ((event.canDismiss || (event.received && p.nativeSendStartedAtMs !== undefined)) &&
               !p.pendingId &&
               event.stableId &&
               p.stableId === event.stableId);

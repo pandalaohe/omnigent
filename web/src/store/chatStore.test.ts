@@ -25000,7 +25000,7 @@ describe("chatStore — startStreamPump reconnect loop", () => {
     { snapshot: "a stale snapshot", serverHasInput: false },
     { snapshot: "a fresh snapshot", serverHasInput: true },
   ])(
-    "ignores an early received frame through a reconnect with $snapshot, then commits the send once",
+    "retains an early native receipt through a reconnect with $snapshot, then commits the send once",
     async ({ serverHasInput }) => {
       const id = "conv_early_received";
       seedSession(id, []);
@@ -25039,8 +25039,9 @@ describe("chatStore — startStreamPump reconnect loop", () => {
         },
         id,
       );
-      // Ignored: no bubble carries that pending id before the POST returns.
-      expect(useChatStore.getState().pendingUserMessages).toEqual([sent]);
+      expect(useChatStore.getState().pendingUserMessages).toMatchObject([
+        { tempId: sent!.tempId, pendingId: "pending_early", received: true },
+      ]);
 
       seedPendingInputs(
         id,
@@ -25067,8 +25068,11 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       await sendPromise;
       const [posted] = useChatStore.getState().pendingUserMessages;
       expect(useChatStore.getState().pendingUserMessages).toHaveLength(1);
-      expect(posted).toMatchObject({ tempId: sent!.tempId, pendingId: "pending_early" });
-      expect(posted).not.toHaveProperty("received");
+      expect(posted).toMatchObject({
+        tempId: sent!.tempId,
+        pendingId: "pending_early",
+        received: true,
+      });
       handleSessionEvent(
         {
           type: "session_input_consumed",
