@@ -2338,6 +2338,51 @@ async def test_created_session_refuses_an_unusable_permission_mode(
     assert {conversation.id for conversation in store.list_conversations().data} == before
 
 
+@pytest.mark.parametrize(
+    ("harness", "permission_mode", "label", "error"),
+    [
+        ("codex", "ask-for-approval", "omnigent.codex_sdk.approval_mode", None),
+        ("codex", "read-only", "omnigent.codex_sdk.approval_mode", None),
+        ("claude-sdk", "auto", "omnigent.claude_sdk.permission_mode", None),
+        ("codex", "full-access", None, "skips approval"),
+        ("claude-sdk", "bypassPermissions", None, "skips approval"),
+        ("claude-sdk", "dontAsk", None, "skips approval"),
+        (
+            "codex",
+            "auto",
+            None,
+            "is not a mode of 'codex'; use one of 'approve-for-me', 'ask-for-approval', "
+            "'read-only'",
+        ),
+        ("codex", "default", "omnigent.codex_sdk.approval_mode", None),
+    ],
+)
+async def test_created_sdk_session_takes_the_requested_permission_mode(
+    auth_client, peers, db_uri, harness, permission_mode, label, error
+):
+    source, _, _ = peers
+    worker_agent_id = await _upload_native_worker(auth_client, harness=harness)
+    response = await auth_client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": worker_agent_id,
+            "parent_session_id": source["id"],
+            "permission_mode": permission_mode,
+        },
+        headers={CREATE_ORIGIN_HEADER: CREATE_ORIGIN_AGENT},
+    )
+    if error is not None:
+        assert response.status_code == 400, response.text
+        assert error in response.text
+        return
+    assert response.status_code == 201, response.text
+    worker = SqlAlchemyConversationStore(db_uri).get_conversation(response.json()["id"])
+    # The legacy Codex "default" is stored as the preset it always meant.
+    expected = "ask-for-approval" if permission_mode == "default" else permission_mode
+    assert worker.labels[label] == expected
+    assert worker.terminal_launch_args is None
+
+
 @pytest.mark.parametrize("orchestration_environment", ["workflows"], indirect=True)
 @pytest.mark.parametrize("placement", ["child", "managed"])
 async def test_created_session_starts_as_a_run_of_a_saved_workflow(
