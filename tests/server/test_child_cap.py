@@ -233,28 +233,47 @@ async def test_cancelled_multipart_insert_keeps_slot_locked_until_writer_finishe
     store.set_labels(parent_id, {CHILD_CAP_LABEL_KEY: "1"})
     entered, release = threading.Event(), threading.Event()
     second_attempt = asyncio.Event()
+    second_admitted = asyncio.Event()
+    rollback_started, finish_rollback = asyncio.Event(), asyncio.Event()
+    cancelled_ids: list[str] = []
     original_insert = routes_core._create_session_from_bundle
     original_hold = ChildCapLocks.hold
+    original_delete = SqlAlchemyConversationStore.delete_conversation
     attempts = 0
 
     def held_insert(*args, **kwargs):
-        if not entered.is_set():
+        first_insert = not entered.is_set()
+        if first_insert:
             entered.set()
             assert release.wait(5)
-        return original_insert(*args, **kwargs)
+        result = original_insert(*args, **kwargs)
+        if first_insert:
+            cancelled_ids.append(result.session_id)
+        return result
+
+    async def held_delete(self, session_id):
+        if session_id in cancelled_ids:
+            rollback_started.set()
+            await finish_rollback.wait()
+        return await original_delete(self, session_id)
 
     @asynccontextmanager
     async def traced_hold(self, session_id):
         nonlocal attempts
+        is_contender = False
         if session_id == parent_id:
             attempts += 1
-            if attempts == 2:
+            is_contender = attempts == 2
+            if is_contender:
                 second_attempt.set()
         async with original_hold(self, session_id):
+            if is_contender:
+                second_admitted.set()
             yield
 
     monkeypatch.setattr(routes_core, "_create_session_from_bundle", held_insert)
     monkeypatch.setattr(ChildCapLocks, "hold", traced_hold)
+    monkeypatch.setattr(SqlAlchemyConversationStore, "delete_conversation", held_delete)
     headers = {CREATE_ORIGIN_HEADER: CREATE_ORIGIN_AGENT}
 
     async def create(mode):
@@ -282,20 +301,33 @@ async def test_cancelled_multipart_insert_keeps_slot_locked_until_writer_finishe
         )
 
     first = asyncio.create_task(create("multipart"))
+    requests = [first]
     try:
         assert await asyncio.to_thread(entered.wait, 5)
         first.cancel()
         second = asyncio.create_task(create(contender_mode))
+        requests.append(second)
         await asyncio.wait_for(second_attempt.wait(), 5)
-        assert not second.done()
+        assert not second_admitted.is_set()
         assert store.count_counted_children(parent_id) == 0
+        release.set()
+
+        await asyncio.wait_for(rollback_started.wait(), 5)
+        assert not second_admitted.is_set()
+        assert store.count_counted_children(parent_id) == 1
+        finish_rollback.set()
+
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        response = await second
     finally:
         release.set()
-    with pytest.raises(asyncio.CancelledError):
-        await first
-    response = await second
-    assert response.status_code == 409, response.text
-    assert response.json()["detail"]["code"] == "child_cap"
+        finish_rollback.set()
+        await asyncio.gather(*requests, return_exceptions=True)
+
+    assert response.status_code == 201, response.text
+    [cancelled_id] = cancelled_ids
+    assert store.get_conversation(cancelled_id) is None
     assert store.count_counted_children(parent_id) == 1
 
 
