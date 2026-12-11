@@ -5672,7 +5672,10 @@ async def test_sys_session_send_in_flight_child_waits_runner_without_relaunch(
             message_posts.append(body)
             if len(message_posts) == 1:
                 return httpx.Response(202, json={"queued": True, "forwarded": False})
-            return httpx.Response(202, json={"queued": True})
+            return httpx.Response(
+                202,
+                json={"queued": True, "forwarded": True, "delivery_outcome": "queued"},
+            )
         return httpx.Response(404, json={"error": str(request.url)})
 
     async with httpx.AsyncClient(
@@ -5693,7 +5696,8 @@ async def test_sys_session_send_in_flight_child_waits_runner_without_relaunch(
             runner_app._session_inboxes_ref.pop("conv_parent_inflight", None)
 
     payload = json.loads(output)
-    assert payload["status"] == "running"
+    assert payload["status"] == "queued"
+    assert payload["delivery_outcome"] == "queued"
     assert len(message_posts) == 2
     assert retry_posts == [], "an online runner needs no relaunch"
 
@@ -17204,6 +17208,7 @@ def _running_child_server_handler(
     child_busy: bool = False,
     delete_posts: list[int] | None = None,
     events_status: int = 200,
+    delivery_outcome: str = "queued",
 ) -> Any:
     """Build a MockTransport handler for a named-mode in-flight-send test.
 
@@ -17213,8 +17218,9 @@ def _running_child_server_handler(
     accidental untracked create is caught. ``events_status`` forces the child's
     /events response code (e.g. 500 to exercise a post failure), and any DELETE
     of the child is recorded in ``delete_posts`` so a test can assert a still-live
-    turn is never torn down. The child's /events answers with the server's real
-    ``queued`` acknowledgement, which does not say whether the message started a turn.
+    turn is never torn down. ``delivery_outcome`` sets the child /events
+    receipt (``"started"`` for a newly accepted turn, ``"queued"`` for a
+    buffered one).
     """
 
     async def _handler(request: httpx.Request) -> httpx.Response:
@@ -17252,7 +17258,15 @@ def _running_child_server_handler(
             event_posts.append(json.loads(request.content))
             if events_status >= 400:
                 return httpx.Response(events_status, json={"error": "event post failed"})
-            return httpx.Response(202, json={"queued": True, "item_id": "item_steer"})
+            return httpx.Response(
+                202,
+                json={
+                    "queued": True,
+                    "forwarded": True,
+                    "delivery_outcome": delivery_outcome,
+                    "item_id": "item_steer",
+                },
+            )
         return httpx.Response(404, json={"error": str(request.url)})
 
     return _handler
@@ -17315,8 +17329,14 @@ async def test_named_send_reuses_tracked_in_flight_entry_without_restamp(
     entry.status = work_status
     original_work_id = entry.work_id
 
+    expected_outcome = "started" if work_status == "waiting" else "queued"
     handler = _running_child_server_handler(
-        parent_id, child_id, stamped=stamped, event_posts=event_posts, create_posts=create_posts
+        parent_id,
+        child_id,
+        stamped=stamped,
+        event_posts=event_posts,
+        create_posts=create_posts,
+        delivery_outcome=expected_outcome,
     )
     try:
         output = await _run_named_continuation(parent_id, handler)
@@ -17327,9 +17347,10 @@ async def test_named_send_reuses_tracked_in_flight_entry_without_restamp(
 
     assert "already has a launching or running turn" not in output
     payload = json.loads(output)
-    # A steered in-flight turn reports "running" (it continues the live turn),
-    # not "launching" (which would arm the launch-timeout reaper).
-    assert payload["status"] == "running"
+    # Waiting starts a new turn ("running") while running buffers ("queued");
+    # neither reports "launching" (which would arm the launch-timeout reaper).
+    assert payload["status"] == ("running" if work_status == "waiting" else "queued")
+    assert payload["delivery_outcome"] == expected_outcome
     assert payload["conversation_id"] == child_id
     assert create_posts == [], "steering must not create a duplicate child session"
     # The load-bearing invariant against misattribution: no re-stamp, and the
@@ -17510,7 +17531,8 @@ async def test_named_send_adopts_busy_child_as_running_not_launching(
     assert create_posts == []
     if reported_start:
         payload = json.loads(output)
-        assert payload["status"] == "running"
+        assert payload["status"] == "queued"
+        assert payload["delivery_outcome"] == "queued"
         assert payload["conversation_id"] == child_id
         assert work.status == "running"
         assert len(event_posts) == 1
@@ -17618,6 +17640,7 @@ async def test_named_send_registers_fresh_when_tracked_turn_already_ended(
         event_posts=event_posts,
         create_posts=create_posts,
         child_busy=True,
+        delivery_outcome="started",
     )
 
     async def handler(request: httpx.Request) -> httpx.Response:
@@ -17732,6 +17755,7 @@ async def test_named_send_registers_fresh_when_tracked_turn_already_ended(
 
                 payload = json.loads(output)
                 assert payload["status"] == "running"
+                assert payload["delivery_outcome"] == "started"
                 # The replacement's dispatch id must own its eventual completion.
                 assert len(stamped) == 1
                 assert work.work_id == stamped[0]
@@ -17856,7 +17880,8 @@ async def test_in_flight_send_serializes_concurrent_adopts(
             subagent_work.unregister_subagent_work(child_id)
             subagent_work._session_inboxes_ref.pop(parent_id, None)
 
-    assert all(json.loads(o)["status"] == "running" for o in outputs)
+    assert all(json.loads(o)["status"] == "queued" for o in outputs)
+    assert all(json.loads(o)["delivery_outcome"] == "queued" for o in outputs)
     assert len(event_posts) == 2, "both concurrent sends deliver their message"
     # Exactly one dispatch id is stamped (the adopt); the second send reuses the
     # now-running entry. Both handles point at the same coherent work entry.
@@ -18026,7 +18051,10 @@ async def test_send_by_session_id_reuses_running_child_without_restamp() -> None
             return httpx.Response(200, json={"ok": True})
         if request.method == "POST" and request.url.path == "/v1/sessions/conv_byid_coder/events":
             event_posts.append(json.loads(request.content))
-            return httpx.Response(200, json={"ok": True})
+            return httpx.Response(
+                202,
+                json={"queued": True, "forwarded": True, "delivery_outcome": "started"},
+            )
         return httpx.Response(404, json={"error": str(request.url)})
 
     entry = subagent_work.register_subagent_work(
@@ -18061,6 +18089,7 @@ async def test_send_by_session_id_reuses_running_child_without_restamp() -> None
     assert "already has a launching or running turn" not in output
     payload = json.loads(output)
     assert payload["status"] == "running"
+    assert payload["delivery_outcome"] == "started"
     assert payload["conversation_id"] == "conv_byid_coder"
     assert stamped == [], "reusing a tracked in-flight turn must not re-stamp a new id"
     assert work is not None and work.work_id == original_work_id
@@ -18110,7 +18139,10 @@ async def test_send_by_session_id_steers_busy_child_without_work_entry(
             return httpx.Response(200, json={"ok": True})
         if request.method == "POST" and path == f"/v1/sessions/{child_id}/events":
             event_posts.append(json.loads(request.content))
-            return httpx.Response(202, json={"queued": True})
+            return httpx.Response(
+                202,
+                json={"queued": True, "forwarded": True, "delivery_outcome": "queued"},
+            )
         return httpx.Response(404, json={"error": str(request.url)})
 
     monkeypatch.setattr(subagent_work, "register_child_session", lambda *a, **k: None)
@@ -18143,7 +18175,8 @@ async def test_send_by_session_id_steers_busy_child_without_work_entry(
         runner_app._session_inboxes_ref.pop(parent_id, None)
 
     payload = json.loads(output)
-    assert payload["status"] == "running"
+    assert payload["status"] == "queued"
+    assert payload["delivery_outcome"] == "queued"
     assert payload["conversation_id"] == child_id
     assert len(event_posts) == 1
     assert work_status == "running"
