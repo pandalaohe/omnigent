@@ -8452,6 +8452,7 @@ async function rehydrateWindowOnReconnect(
       withoutRebuiltUserInputCards(tail, windowBlocks),
     );
     const pendingPatch = recoveredPendingInputPatch(
+      id,
       s,
       settlementBlocks.filter((b) => b.ctx.itemId && !seen.has(b.ctx.itemId)),
       settlementItems,
@@ -8732,6 +8733,7 @@ async function reconcileOnReconnect(
       ...shellSettlement,
     };
     const pendingPatch = recoveredPendingInputPatch(
+      id,
       { ...s, ...shellSettlement },
       settlementBlocks.filter((b) => b.ctx.itemId && !seen.has(b.ctx.itemId)),
       items,
@@ -12006,6 +12008,7 @@ function* recoveredInputReceipts(
 }
 
 function recoveredPendingInputPatch(
+  id: string,
   s: PendingInputState,
   recovered: AnyBlock[],
   history: ConversationItem[],
@@ -12053,6 +12056,7 @@ function recoveredPendingInputPatch(
           true,
         ),
       };
+      if (block.submission?.stableId) recordInFlightNativeDelivery(id, block.submission.stableId);
       continue;
     }
     let at = -1;
@@ -12090,7 +12094,9 @@ function recoveredPendingInputPatch(
         if (
           head &&
           eligible(head) &&
-          head.nativeSendStartedAtMs === undefined &&
+          (head.nativeSendStartedAtMs === undefined ||
+            head.pendingId !== undefined ||
+            head.received) &&
           (!namedReceiptSuccessors.has(head.tempId) ||
             head.pendingId !== undefined ||
             head.received) &&
@@ -12101,6 +12107,9 @@ function recoveredPendingInputPatch(
       }
     }
     if (at >= 0) {
+      const matched = state.pendingUserMessages[at];
+      if (matched?.stableId && matched.nativeSendStartedAtMs !== undefined)
+        recordInFlightNativeDelivery(id, matched.stableId);
       state = {
         ...state,
         pendingUserMessages: state.pendingUserMessages.filter((_, index) => index !== at),
