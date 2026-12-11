@@ -164,6 +164,7 @@ function RootApp({ initialInfo }: { initialInfo: ServerInfo | "loading" }) {
     const faviconUrl = info.branding?.logos.favicon;
     if (!faviconUrl) return;
     document.getElementById("site-favicon-ico")?.remove();
+    document.getElementById("site-favicon-png")?.remove();
     let link = document.querySelector<HTMLLinkElement>("#site-favicon");
     if (!link) {
       link = document.createElement("link");
