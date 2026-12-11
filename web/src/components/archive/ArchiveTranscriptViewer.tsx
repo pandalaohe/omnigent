@@ -39,12 +39,15 @@ import { cn } from "@/lib/utils";
 import { BubbleView, collectBubbleMarkdown } from "@/pages/ChatPage";
 import { TurnRail, type Turn } from "@/pages/TurnRail";
 import type { Conversation } from "@/hooks/useConversations";
+import { ARCHIVE_TRANSCRIPT_ENTRY } from "@/pages/settings/search/catalog/archived";
+import { settingsControlProps } from "@/pages/settings/search/settingsControl";
 
 interface ArchiveTranscriptViewerProps {
   conversation: Conversation | null;
   onBack?: () => void;
   className?: string;
   returnFocusRef?: RefObject<HTMLElement | null>;
+  inSettings?: boolean;
 }
 
 interface SelectedQuote {
@@ -125,6 +128,7 @@ export function ArchiveTranscriptViewer({
   onBack,
   className,
   returnFocusRef,
+  inSettings = false,
 }: ArchiveTranscriptViewerProps) {
   const navigate = useNavigate();
   const rebasePath = useRebasePath();
@@ -355,6 +359,9 @@ export function ArchiveTranscriptViewer({
   }
 
   const title = conversation.title?.trim() || "Untitled session";
+  const rowAction = (
+    action: keyof typeof ARCHIVE_TRANSCRIPT_ENTRY.regions.transcript.rowActions,
+  ) => (inSettings ? { "data-settings-row-action": action } : {});
   const sessionLink = getSessionDeepLink(conversation.id, rebasePath);
   const copy = (value: string, key: string) => {
     void copyText(value).then(() => setCopied(key));
@@ -362,6 +369,7 @@ export function ArchiveTranscriptViewer({
 
   return (
     <section
+      data-settings-region={inSettings ? `${ARCHIVE_TRANSCRIPT_ENTRY.id}:transcript` : undefined}
       className={cn(
         "flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-background",
         className,
@@ -370,7 +378,13 @@ export function ArchiveTranscriptViewer({
     >
       <header className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-2">
         {onBack && (
-          <Button type="button" variant="ghost" size="icon-sm" onClick={onBack}>
+          <Button
+            {...rowAction("back")}
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            onClick={onBack}
+          >
             <ArrowLeftIcon className="size-4" />
             <span className="sr-only">Back to archive list</span>
           </Button>
@@ -392,6 +406,7 @@ export function ArchiveTranscriptViewer({
             variant="ghost"
             size="icon-sm"
             aria-label="Copy session ID"
+            {...rowAction("copyId")}
             onClick={() => copy(conversation.id, "session-id")}
           >
             {copied === "session-id" ? <CheckIcon /> : <CopyIcon />}
@@ -403,6 +418,7 @@ export function ArchiveTranscriptViewer({
             variant="ghost"
             size="icon-sm"
             aria-label="Copy session link"
+            {...rowAction("copyLink")}
             onClick={() => copy(sessionLink, "session-link")}
           >
             {copied === "session-link" ? <CheckIcon /> : <LinkIcon />}
@@ -414,6 +430,7 @@ export function ArchiveTranscriptViewer({
             variant="ghost"
             size="icon-sm"
             aria-label="Open full session"
+            {...rowAction("openFull")}
             onClick={() => navigate(`/c/${conversation.id}`)}
           >
             <ExternalLinkIcon />
@@ -429,6 +446,7 @@ export function ArchiveTranscriptViewer({
             value={sessionSearch}
             onChange={(event) => setSessionSearch(event.target.value)}
             aria-label="Search this archived session"
+            {...(inSettings ? settingsControlProps(ARCHIVE_TRANSCRIPT_ENTRY, "search") : {})}
             placeholder="Search this session…"
             className="h-8 pl-8 text-base md:text-sm"
           />
@@ -450,6 +468,7 @@ export function ArchiveTranscriptViewer({
               variant="ghost"
               size="icon-xs"
               aria-label="Previous session search match"
+              {...rowAction("previousMatch")}
               disabled={matches.length < 2}
               onClick={() =>
                 setMatchIndex((current) => (current - 1 + matches.length) % matches.length)
@@ -462,6 +481,7 @@ export function ArchiveTranscriptViewer({
               variant="ghost"
               size="icon-xs"
               aria-label="Next session search match"
+              {...rowAction("nextMatch")}
               disabled={matches.length < 2}
               onClick={() => setMatchIndex((current) => (current + 1) % matches.length)}
             >
@@ -479,6 +499,7 @@ export function ArchiveTranscriptViewer({
           <ExplainedAction content="Copy the selected words together with source metadata and a deep link, ready to paste into another session as directed context.">
             <Button
               aria-label="Copy citation"
+              {...rowAction("citation")}
               type="button"
               variant="outline"
               size="icon-sm"
@@ -509,6 +530,8 @@ export function ArchiveTranscriptViewer({
             {markerIndexes.map((index) => (
               <button
                 key={index}
+                data-settings-region-row={inSettings || undefined}
+                {...rowAction("match")}
                 type="button"
                 aria-label={`Open search match ${index + 1}`}
                 aria-current={matchIndex === index || undefined}
@@ -540,6 +563,7 @@ export function ArchiveTranscriptViewer({
               size="icon-sm"
               className="rounded-full"
               aria-label="Previous turn"
+              {...rowAction("previousTurn")}
               disabled={activeTurnIndex === 0}
               onClick={() => jumpToTurn(Math.max(0, activeTurnIndex - 1))}
             >
@@ -554,6 +578,7 @@ export function ArchiveTranscriptViewer({
               size="icon-sm"
               className="rounded-full"
               aria-label="Next turn"
+              {...rowAction("nextTurn")}
               disabled={activeTurnIndex >= turnBubbleIndexes.length - 1}
               onClick={() =>
                 jumpToTurn(Math.min(turnBubbleIndexes.length - 1, activeTurnIndex + 1))
@@ -566,6 +591,8 @@ export function ArchiveTranscriptViewer({
         <div
           ref={transcriptRef}
           data-testid="archive-transcript"
+          aria-label="Archived conversation"
+          {...rowAction("transcript")}
           tabIndex={0}
           className={cn(
             "h-full min-h-0 min-w-0 overflow-x-hidden overflow-y-auto px-3 pt-4 pb-[calc(4rem+env(safe-area-inset-bottom))] md:pb-4",
@@ -639,6 +666,7 @@ export function ArchiveTranscriptViewer({
                   size="sm"
                   disabled={historyQuery.isFetchingNextPage}
                   onClick={loadEarlier}
+                  {...rowAction(historyQuery.isFetchingNextPage ? "loadingEarlier" : "loadEarlier")}
                 >
                   {historyQuery.isFetchingNextPage ? "Loading…" : "Load earlier conversation"}
                 </Button>
@@ -651,6 +679,7 @@ export function ArchiveTranscriptViewer({
                     variant="ghost"
                     size="xs"
                     onClick={() => setShowMatchWindow(false)}
+                    {...rowAction("fullConversation")}
                   >
                     View full conversation
                   </Button>
@@ -694,6 +723,7 @@ export function ArchiveTranscriptViewer({
                             variant="ghost"
                             size="xs"
                             aria-label="Copy message citation"
+                            {...rowAction("messageCitation")}
                             onClick={() =>
                               copy(
                                 citation(text, conversation, link, target),
@@ -715,6 +745,7 @@ export function ArchiveTranscriptViewer({
                             variant="ghost"
                             size="icon-sm"
                             aria-label="Copy message link"
+                            {...rowAction("messageLink")}
                             onClick={() => copy(link, `link:${bubbleKey(bubble)}`)}
                           >
                             {copied === `link:${bubbleKey(bubble)}` ? <CheckIcon /> : <LinkIcon />}
@@ -737,6 +768,7 @@ export function ArchiveTranscriptViewer({
                 size="icon-sm"
                 className="absolute right-3 bottom-[calc(0.75rem+env(safe-area-inset-bottom))] z-20 rounded-full shadow-md max-md:size-11 md:bottom-3"
                 aria-label="Jump to end of session"
+                {...rowAction("end")}
                 onClick={jumpToBottom}
               >
                 <ArrowDownToLineIcon className="size-4" />

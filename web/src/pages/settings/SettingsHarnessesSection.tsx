@@ -648,13 +648,9 @@ function HarnessDetail({
   const header = (
     <header className="space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        {detail ? (
-          <SettingsOwner entry={detail} part="back">
-            <BackButton label="Agents" to="/settings/agents" className="mb-0" />
-          </SettingsOwner>
-        ) : (
+        <SettingsOwner entry={detail ?? HARNESS_DETAIL_OTHER_ENTRY} part="back">
           <BackButton label="Agents" to="/settings/agents" className="mb-0" />
-        )}
+        </SettingsOwner>
         {hostSwitcher}
       </div>
       <div className="flex flex-wrap items-center justify-between gap-x-6 gap-y-2">
@@ -799,6 +795,7 @@ function HarnessDetail({
         {header}
         <div className="mt-4 flex flex-col gap-4">
           <HarnessAgentPreferences
+            owner={detail ?? HARNESS_DETAIL_OTHER_ENTRY}
             harness={entry.harness}
             agentId={entry.agentId}
             name={entry.agentName}
@@ -831,8 +828,16 @@ function HarnessDetail({
           {terminalAccessCard}
         </div>
         <div className="flex min-w-0 flex-col gap-4">
-          <AgentSettingsFolder host={host} harness={entry.harness} />
-          <AgentModelList host={host} harness={entry.harness} />
+          <AgentSettingsFolder
+            host={host}
+            harness={entry.harness}
+            owner={detail ?? HARNESS_DETAIL_OTHER_ENTRY}
+          />
+          <AgentModelList
+            host={host}
+            harness={entry.harness}
+            owner={detail ?? HARNESS_DETAIL_OTHER_ENTRY}
+          />
         </div>
       </div>
       {host.status === "online" ? (
@@ -906,6 +911,7 @@ function HarnessDetail({
           className="space-y-2.5"
         >
           <HarnessAgentPreferences
+            owner={detail ?? HARNESS_DETAIL_OTHER_ENTRY}
             harness={entry.harness}
             agentId={entry.agentId}
             name={entry.agentName}
@@ -950,6 +956,7 @@ function HarnessDetail({
   }
   return (
     <SettingsItem entry={detail ?? HARNESS_DETAIL_OTHER_ENTRY}>
+      {!detail && <span className="sr-only">{HARNESS_DETAIL_OTHER_ENTRY.label}</span>}
       {renderTabbedShell(
         !host ? null : status.ready ? (
           <p className="text-ui text-muted-foreground">

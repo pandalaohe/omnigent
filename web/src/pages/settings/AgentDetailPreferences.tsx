@@ -26,6 +26,7 @@ import { customAgentForPicker, useCustomAgents } from "@/lib/customAgentsApi";
 import { setPickerAgentHidden } from "@/lib/pickerEntryVisibility";
 import { useProjectHostAgents } from "@/lib/projectHostAgents";
 import { Link } from "@/lib/routing";
+import type { SettingsEntry } from "./search/catalog/types";
 
 const DEFAULT_FIELDS: readonly { id: AgentField; label: string }[] = [
   { id: "model", label: "Model" },
@@ -34,7 +35,15 @@ const DEFAULT_FIELDS: readonly { id: AgentField; label: string }[] = [
   { id: "speed", label: "Speed" },
 ];
 
-function AgentCallingDefaults({ harness, readOnly }: { harness: string; readOnly?: boolean }) {
+function AgentCallingDefaults({
+  harness,
+  readOnly,
+  owner,
+}: {
+  harness: string;
+  readOnly?: boolean;
+  owner?: SettingsEntry;
+}) {
   const { data: hosts = [] } = useHosts();
   const master = useCallingDefaults();
   const capabilities = useHarnessCapabilities();
@@ -84,6 +93,8 @@ function AgentCallingDefaults({ harness, readOnly }: { harness: string; readOnly
         role="region"
         tabIndex={0}
         aria-label={interfaceText("agentDetailDefaults")}
+        data-settings-control={owner ? `${owner.id}:defaultsMatrix` : undefined}
+        data-settings-region={owner ? `${owner.id}:defaultsCells` : undefined}
         data-testid="agent-defaults-matrix"
         className="max-w-full outline-none focus-visible:ring-2 focus-visible:ring-ring @[40rem]/settings:overflow-x-auto @[40rem]/settings:rounded-lg @[40rem]/settings:border @[40rem]/settings:border-border"
       >
@@ -131,6 +142,7 @@ function AgentCallingDefaults({ harness, readOnly }: { harness: string; readOnly
                 {DEFAULT_FIELDS.map((field) => (
                   <td
                     key={`${host.host_id}:${field.id}`}
+                    data-settings-region-row={owner ? true : undefined}
                     className="col-span-2 grid grid-cols-subgrid items-center @[40rem]/settings:table-cell @[40rem]/settings:border-r @[40rem]/settings:border-b @[40rem]/settings:border-border @[40rem]/settings:px-2.5 @[40rem]/settings:py-1 @[40rem]/settings:align-middle @[40rem]/settings:last:border-r-0 [tr:last-child_&]:@[40rem]/settings:border-b-0"
                   >
                     <span className="min-w-0 text-ui text-foreground @[40rem]/settings:hidden">
@@ -139,7 +151,13 @@ function AgentCallingDefaults({ harness, readOnly }: { harness: string; readOnly
                     <AgentDefaultsTable
                       {...sharedProps}
                       field={field.id}
-                      detail={{ harness, host: host.host_id, readOnly, cellOnly: true }}
+                      detail={{
+                        harness,
+                        host: host.host_id,
+                        readOnly,
+                        cellOnly: true,
+                        settingsOwned: !!owner,
+                      }}
                     />
                   </td>
                 ))}
@@ -240,11 +258,13 @@ export function HarnessAgentPreferences({
   agentId,
   name,
   omitPickerVisibility = false,
+  owner,
 }: {
   harness: string;
   agentId?: string;
   name: string;
   omitPickerVisibility?: boolean;
+  owner?: SettingsEntry;
 }) {
   const registry = useAgentRegistry();
   const product = agentId ? registry.legacyProducts[agentId] : undefined;
@@ -256,9 +276,9 @@ export function HarnessAgentPreferences({
           <AgentPickerVisibility id={agentId} name={product?.name ?? name} />
         </SettingsFormGrid>
       )}
-      <AgentCallingDefaults harness={harness} />
+      <AgentCallingDefaults harness={harness} owner={owner} />
       <KeepWarmTable detail={{ row: key }} />
-      <AgentContextLimits agentName={product?.name ?? name} harness={harness} />
+      <AgentContextLimits agentName={product?.name ?? name} harness={harness} owner={owner} />
     </>
   );
 }
@@ -268,11 +288,13 @@ export function InstalledAgentPreferences({
   name,
   harness,
   omitPickerVisibility = false,
+  owner,
 }: {
   agentId: string;
   name?: string;
   harness: string | null;
   omitPickerVisibility?: boolean;
+  owner?: SettingsEntry;
 }) {
   const registry = useAgentRegistry();
   const product = registry.items.find((item) => item.key === `harness:${harness}`);
@@ -306,16 +328,16 @@ export function InstalledAgentPreferences({
               </Link>
             </p>
           )}
-          <AgentCallingDefaults harness={harness} readOnly />
+          <AgentCallingDefaults harness={harness} readOnly owner={owner} />
           {own ? (
             <KeepWarmTable detail={{ row: agentId }} />
           ) : (
             product && <KeepWarmTable detail={{ row: product.key, readOnly: true }} />
           )}
           {ownName ? (
-            <AgentContextLimits agentName={ownName} harness={harness} />
+            <AgentContextLimits agentName={ownName} harness={harness} owner={owner} />
           ) : product?.name ? (
-            <AgentContextLimits agentName={product.name} harness={harness} readOnly />
+            <AgentContextLimits agentName={product.name} harness={harness} readOnly owner={owner} />
           ) : null}
         </>
       )}

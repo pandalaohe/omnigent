@@ -30,6 +30,13 @@ import {
 import { toast } from "sonner";
 import { MinusIcon, PinIcon, MenuIcon, PlusIcon, RotateCcwIcon, SaveIcon } from "lucide-react";
 
+import {
+  MOBILE_KEY_BAR_ENTRY,
+  MOBILE_KEY_ROW_FAMILY,
+} from "@/pages/settings/search/catalog/shortcuts";
+import { SettingsDataRegion } from "@/pages/settings/search/settingsOwnership";
+import { SettingsItem } from "@/pages/settings/search/SettingsItem";
+import { settingsControlId, settingsControlProps } from "@/pages/settings/search/settingsControl";
 import { SettingRow } from "@/components/SettingsFields";
 import { TerminalKeyContent } from "@/components/blocks/TerminalKeyContent";
 import { Button } from "@/components/ui/button";
@@ -112,6 +119,7 @@ function PageEndDropZone({
   return (
     <div
       ref={setNodeRef}
+      data-settings-region-row
       data-drop-end={`${row}:${index}`}
       className="grid h-11 gap-[2px]"
       style={{
@@ -172,6 +180,7 @@ function SortableKeyTile({
   return (
     <div
       ref={sortable.setNodeRef}
+      data-settings-region-row
       style={style}
       className="relative min-w-0 motion-reduce:transition-none!"
     >
@@ -180,6 +189,7 @@ function SortableKeyTile({
         ref={sortable.setActivatorNodeRef}
         {...sortable.attributes}
         {...sortable.listeners}
+        data-settings-row-action="edit"
         data-editor-key={barKey.id}
         aria-label={`Edit ${barKey.label}, ${barKey.width} ${barKey.width === 1 ? "cell" : "cells"}${pinned ? ", pinned" : ""}`}
         onClick={(event) => {
@@ -234,30 +244,37 @@ export function TerminalBarEditor({
   // whenever the category hides or the browser changes history entries.
   const editorKey = visible ? `visible:${navigationKey ?? ""}` : "hidden";
   return (
-    <Tabs
-      value={activeSurface}
-      onValueChange={(value) => setSelectedSurface(value as KeySurface)}
-      className="mt-4"
-    >
-      <TabsList aria-label="Terminal key bar page" className="h-11!">
-        {surfaces.map((id) => (
-          <TabsTrigger key={id} value={id} className="px-3">
-            {SURFACE_LABELS[id]}
-          </TabsTrigger>
+    <SettingsItem entry={MOBILE_KEY_BAR_ENTRY}>
+      <span className="sr-only">{MOBILE_KEY_BAR_ENTRY.label}</span>
+      <Tabs
+        value={activeSurface}
+        onValueChange={(value) => setSelectedSurface(value as KeySurface)}
+        className="mt-4"
+      >
+        <TabsList
+          {...settingsControlProps(MOBILE_KEY_BAR_ENTRY, "surface")}
+          aria-label="Terminal key bar page"
+          className="h-11!"
+        >
+          {surfaces.map((id) => (
+            <TabsTrigger key={id} value={id} className="px-3">
+              {SURFACE_LABELS[id]}
+            </TabsTrigger>
+          ))}
+        </TabsList>
+        {surfaces.map((surface) => (
+          <TabsContent value={surface} key={surface}>
+            <SurfaceEditor
+              key={editorKey}
+              surface={surface}
+              layout={resolved.keys[surface]}
+              preset={resolved.preset[surface]}
+              fallback={resolved.source === "fallback"}
+            />
+          </TabsContent>
         ))}
-      </TabsList>
-      {surfaces.map((surface) => (
-        <TabsContent value={surface} key={surface}>
-          <SurfaceEditor
-            key={editorKey}
-            surface={surface}
-            layout={resolved.keys[surface]}
-            preset={resolved.preset[surface]}
-            fallback={resolved.source === "fallback"}
-          />
-        </TabsContent>
-      ))}
-    </Tabs>
+      </Tabs>
+    </SettingsItem>
   );
 }
 
@@ -577,168 +594,177 @@ function SurfaceEditor({
     const pages = pack.pages;
     const pageNumbers = pages.map((_, index) => index + 1);
     const rowLabel = rowName === "top" ? "Top row" : "Bottom row";
+    const entry = MOBILE_KEY_ROW_FAMILY.entry(rowName);
     return (
-      <section key={rowName} className="mt-4" aria-label={rowLabel}>
-        <div className="flex flex-wrap items-center gap-2">
-          <h4 className="text-ui font-medium">
-            {rowLabel} · {pages.length === 1 ? "1 page" : `${pages.length} pages`}
-            {pages.length > MAX_ROW_PAGES ? ` · limit ${MAX_ROW_PAGES}` : ""}
-          </h4>
-          {rowName === "bottom" ? (
-            <label className="flex items-center gap-2 text-sm">
-              <Switch
-                checked={row.enabled}
-                onCheckedChange={(enabled) => {
-                  const target = rowClone(row);
-                  target.enabled = enabled;
-                  persist(withRow(bar, rowName, target));
-                }}
-                aria-label="Show bottom terminal key row"
-              />
-              On
-            </label>
-          ) : null}
-          <span className="ml-auto flex items-center gap-1 text-sm text-muted-foreground">
-            Pin first
-            <Button
-              type="button"
-              variant="outline"
-              size="icon-xs"
-              aria-label={`Unpin one ${rowLabel.toLowerCase()} key`}
-              disabled={row.pinned === 0}
-              onClick={() => setPinned(rowName, row.pinned - 1)}
-            >
-              <MinusIcon />
-            </Button>
-            <span data-testid={`terminal-bar-pinned-${rowName}`}>{row.pinned}</span>
-            <Button
-              type="button"
-              variant="outline"
-              size="icon-xs"
-              aria-label={`Pin one more ${rowLabel.toLowerCase()} key`}
-              onClick={() => setPinned(rowName, row.pinned + 1)}
-            >
-              <PlusIcon />
-            </Button>
-          </span>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            onClick={() => openSheet(newKey(), true, rowName, row.keys.length)}
-          >
-            <PlusIcon /> Add key
-          </Button>
-        </div>
-        {rowError?.row === rowName ? (
-          <p role="status" className="mt-2 text-sm text-destructive">
-            {rowError.message}
-          </p>
-        ) : null}
-        <div className="mt-2 grid gap-2">
-          {pageNumbers.map((pageNumber) => {
-            const pageIndex = pageNumber - 1;
-            const pageKeys = pages[pageIndex];
-            const used = pageKeys.reduce((total, key) => total + key.width, 0);
-            const gaps = Math.max(0, pack.pagerCells - used);
-            return (
-              <div
-                key={`${rowName}-page-${pageNumber}`}
-                className="rounded-lg border border-border/70 p-2"
+      <SettingsItem key={rowName} entry={entry}>
+        <section className="mt-4" aria-label={rowLabel}>
+          <div className="flex flex-wrap items-center gap-2">
+            <h4 className="text-ui font-medium">
+              {rowLabel} · {pages.length === 1 ? "1 page" : `${pages.length} pages`}
+              {pages.length > MAX_ROW_PAGES ? ` · limit ${MAX_ROW_PAGES}` : ""}
+            </h4>
+            {rowName === "bottom" ? (
+              <label className="flex items-center gap-2 text-sm">
+                <Switch
+                  data-settings-control={settingsControlId(entry, "enabled")}
+                  checked={row.enabled}
+                  onCheckedChange={(enabled) => {
+                    const target = rowClone(row);
+                    target.enabled = enabled;
+                    persist(withRow(bar, rowName, target));
+                  }}
+                  aria-label="Show bottom terminal key row"
+                />
+                On
+              </label>
+            ) : null}
+            <span className="ml-auto flex items-center gap-1 text-sm text-muted-foreground">
+              Pin first
+              <Button
+                type="button"
+                variant="outline"
+                size="icon-xs"
+                {...settingsControlProps(entry, "unpin")}
+                aria-label={`Unpin one ${rowLabel.toLowerCase()} key`}
+                disabled={row.pinned === 0}
+                onClick={() => setPinned(rowName, row.pinned - 1)}
               >
-                <p className="mb-1 text-sm text-muted-foreground">
-                  page {pageIndex + 1} · {ROW_CELLS - gaps} cells
-                </p>
+                <MinusIcon />
+              </Button>
+              <span data-testid={`terminal-bar-pinned-${rowName}`}>{row.pinned}</span>
+              <Button
+                type="button"
+                variant="outline"
+                size="icon-xs"
+                {...settingsControlProps(entry, "pin")}
+                aria-label={`Pin one more ${rowLabel.toLowerCase()} key`}
+                onClick={() => setPinned(rowName, row.pinned + 1)}
+              >
+                <PlusIcon />
+              </Button>
+            </span>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              {...settingsControlProps(entry, "add")}
+              onClick={() => openSheet(newKey(), true, rowName, row.keys.length)}
+            >
+              <PlusIcon /> Add key
+            </Button>
+          </div>
+          {rowError?.row === rowName ? (
+            <p role="status" className="mt-2 text-sm text-destructive">
+              {rowError.message}
+            </p>
+          ) : null}
+          <SettingsDataRegion entry={entry} region="keys" className="mt-2 grid gap-2">
+            {pageNumbers.map((pageNumber) => {
+              const pageIndex = pageNumber - 1;
+              const pageKeys = pages[pageIndex];
+              const used = pageKeys.reduce((total, key) => total + key.width, 0);
+              const gaps = Math.max(0, pack.pagerCells - used);
+              return (
                 <div
-                  data-key-grid
-                  className={`relative grid grid-cols-12 gap-[2px]${pageIndex === 0 ? " pt-5" : ""}`}
+                  key={`${rowName}-page-${pageNumber}`}
+                  className="rounded-lg border border-border/70 p-2"
                 >
-                  {pageIndex === 0
-                    ? pack.pinned.map((key, index) => (
-                        <SortableKeyTile
-                          key={`${rowName}-pinned-${key.id}`}
-                          barKey={key}
-                          row={rowName}
-                          index={index}
-                          pinned
-                          onOpen={() => {
-                            if (!dragStartedRef.current) openSheet(key, false, rowName, index);
-                          }}
-                        />
-                      ))
-                    : pack.pinned.map((key) => (
-                        <PinnedCopy key={`${rowName}-copy-${key.id}`} barKey={key} />
-                      ))}
-                  {pageIndex === 0 ? (
-                    <button
-                      type="button"
-                      data-pin-handle
-                      aria-label={`Drag to change how many ${rowLabel.toLowerCase()} keys are pinned`}
-                      onPointerDown={(event) => startPinDrag(rowName, event)}
-                      onPointerMove={movePinDrag}
-                      onPointerUp={finishPinDrag}
-                      onPointerCancel={finishPinDrag}
-                      onLostPointerCapture={finishPinDrag}
-                      style={{
-                        left: `clamp(0.625rem, ${(pack.pinned.reduce((sum, key) => sum + key.width, 0) / ROW_CELLS) * 100}%, calc(100% - 0.625rem))`,
-                      }}
-                      className="absolute top-0 z-10 flex h-4 w-5 -translate-x-1/2 items-center justify-center rounded border border-border bg-card text-muted-foreground touch-none"
-                    >
-                      <MenuIcon className="size-4" aria-hidden />
-                    </button>
-                  ) : null}
-                  {pageKeys.map((key) => {
-                    const absoluteIndex = row.keys.findIndex((item) => item.id === key.id);
-                    return (
-                      <SortableKeyTile
-                        key={`${rowName}-${pageIndex}-${key.id}`}
-                        barKey={key}
-                        row={rowName}
-                        index={absoluteIndex}
-                        pinned={false}
-                        onOpen={() => {
-                          if (!dragStartedRef.current)
-                            openSheet(key, false, rowName, absoluteIndex);
-                        }}
-                      />
-                    );
-                  })}
-                  {gaps > 0 ? (
-                    <PageEndDropZone
-                      row={rowName}
-                      index={
-                        row.pinned +
-                        pages.slice(0, pageIndex + 1).reduce((sum, page) => sum + page.length, 0)
-                      }
-                      cells={gaps}
-                    >
+                  <p className="mb-1 text-sm text-muted-foreground">
+                    page {pageIndex + 1} · {ROW_CELLS - gaps} cells
+                  </p>
+                  <div
+                    data-key-grid
+                    className={`relative grid grid-cols-12 gap-[2px]${pageIndex === 0 ? " pt-5" : ""}`}
+                  >
+                    {pageIndex === 0
+                      ? pack.pinned.map((key, index) => (
+                          <SortableKeyTile
+                            key={`${rowName}-pinned-${key.id}`}
+                            barKey={key}
+                            row={rowName}
+                            index={index}
+                            pinned
+                            onOpen={() => {
+                              if (!dragStartedRef.current) openSheet(key, false, rowName, index);
+                            }}
+                          />
+                        ))
+                      : pack.pinned.map((key) => (
+                          <PinnedCopy key={`${rowName}-copy-${key.id}`} barKey={key} />
+                        ))}
+                    {pageIndex === 0 ? (
                       <button
                         type="button"
-                        aria-label={`Add key at ${rowLabel.toLowerCase()} page ${pageIndex + 1}`}
-                        onClick={() =>
-                          openSheet(
-                            newKey(),
-                            true,
-                            rowName,
-                            row.pinned +
-                              pages
-                                .slice(0, pageIndex + 1)
-                                .reduce((sum, page) => sum + page.length, 0),
-                          )
-                        }
-                        style={{ gridColumn: "span 1" }}
-                        className="flex h-11 items-center justify-center rounded-[7px] border border-dashed border-border text-muted-foreground"
+                        {...settingsControlProps(entry, "drag")}
+                        data-pin-handle
+                        aria-label={`Drag to change how many ${rowLabel.toLowerCase()} keys are pinned`}
+                        onPointerDown={(event) => startPinDrag(rowName, event)}
+                        onPointerMove={movePinDrag}
+                        onPointerUp={finishPinDrag}
+                        onPointerCancel={finishPinDrag}
+                        onLostPointerCapture={finishPinDrag}
+                        style={{
+                          left: `clamp(0.625rem, ${(pack.pinned.reduce((sum, key) => sum + key.width, 0) / ROW_CELLS) * 100}%, calc(100% - 0.625rem))`,
+                        }}
+                        className="absolute top-0 z-10 flex h-4 w-5 -translate-x-1/2 items-center justify-center rounded border border-border bg-card text-muted-foreground touch-none"
                       >
-                        <PlusIcon className="size-4" aria-hidden />
+                        <MenuIcon className="size-4" aria-hidden />
                       </button>
-                    </PageEndDropZone>
-                  ) : null}
+                    ) : null}
+                    {pageKeys.map((key) => {
+                      const absoluteIndex = row.keys.findIndex((item) => item.id === key.id);
+                      return (
+                        <SortableKeyTile
+                          key={`${rowName}-${pageIndex}-${key.id}`}
+                          barKey={key}
+                          row={rowName}
+                          index={absoluteIndex}
+                          pinned={false}
+                          onOpen={() => {
+                            if (!dragStartedRef.current)
+                              openSheet(key, false, rowName, absoluteIndex);
+                          }}
+                        />
+                      );
+                    })}
+                    {gaps > 0 ? (
+                      <PageEndDropZone
+                        row={rowName}
+                        index={
+                          row.pinned +
+                          pages.slice(0, pageIndex + 1).reduce((sum, page) => sum + page.length, 0)
+                        }
+                        cells={gaps}
+                      >
+                        <button
+                          type="button"
+                          data-settings-row-action="addPage"
+                          aria-label={`Add key at ${rowLabel.toLowerCase()} page ${pageIndex + 1}`}
+                          onClick={() =>
+                            openSheet(
+                              newKey(),
+                              true,
+                              rowName,
+                              row.pinned +
+                                pages
+                                  .slice(0, pageIndex + 1)
+                                  .reduce((sum, page) => sum + page.length, 0),
+                            )
+                          }
+                          style={{ gridColumn: "span 1" }}
+                          className="flex h-11 items-center justify-center rounded-[7px] border border-dashed border-border text-muted-foreground"
+                        >
+                          <PlusIcon className="size-4" aria-hidden />
+                        </button>
+                      </PageEndDropZone>
+                    ) : null}
+                  </div>
                 </div>
-              </div>
-            );
-          })}
-        </div>
-      </section>
+              );
+            })}
+          </SettingsDataRegion>
+        </section>
+      </SettingsItem>
     );
   };
 
@@ -757,6 +783,7 @@ function SurfaceEditor({
     <div className="space-y-3 phone:[&_[data-slot=setting-row]]:min-h-11">
       <SettingRow label="Show key bar on this page">
         <Switch
+          {...settingsControlProps(MOBILE_KEY_BAR_ENTRY, "enabled")}
           checked={bar.enabled}
           onCheckedChange={(enabled) => persist({ ...bar, enabled })}
           aria-label="Show key bar on this page"
@@ -764,6 +791,7 @@ function SurfaceEditor({
       </SettingRow>
       <SettingRow label="Only while the phone keyboard is up">
         <Switch
+          {...settingsControlProps(MOBILE_KEY_BAR_ENTRY, "keyboard")}
           checked={bar.showRows === "keyboard"}
           onCheckedChange={(onlyWithKeyboard) => {
             const { showRows: _showRows, ...withoutKeyboardGate } = bar;
@@ -820,12 +848,18 @@ function SurfaceEditor({
       </DndContext>
 
       <div className="flex flex-wrap items-center gap-2 phone:gap-y-4">
-        <Button type="button" variant="outline" onClick={restoreDefaults}>
+        <Button
+          type="button"
+          variant="outline"
+          {...settingsControlProps(MOBILE_KEY_BAR_ENTRY, "restore")}
+          onClick={restoreDefaults}
+        >
           <RotateCcwIcon /> Restore defaults
         </Button>
         <Button
           type="button"
           variant="outline"
+          {...settingsControlProps(MOBILE_KEY_BAR_ENTRY, "save")}
           onClick={() => {
             if (persist(bar, { savePreset: true })) toast("Preset saved");
           }}
@@ -836,6 +870,7 @@ function SurfaceEditor({
           <Button
             type="button"
             variant="outline"
+            {...settingsControlProps(MOBILE_KEY_BAR_ENTRY, "load")}
             onClick={() =>
               persist(withRows(bar, preset), { before: bar, message: "Loaded my preset" })
             }
@@ -851,6 +886,11 @@ function SurfaceEditor({
         <Button
           type="button"
           variant="outline"
+          {...settingsControlProps(
+            MOBILE_KEY_BAR_ENTRY,
+            "copy",
+            surface === "native" ? { alternative: "shell" } : undefined,
+          )}
           onClick={() => {
             const { keys } = resolveTerminalKeys({ ...readMobileAssistantPreferences() });
             persist(withRows(keys[surface], keys[otherSurface]), {

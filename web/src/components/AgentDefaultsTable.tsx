@@ -129,7 +129,13 @@ export interface AgentDefaultsTableProps {
   linkToDetails?: boolean;
   visibleHostId?: string;
   foldUnavailable?: boolean;
-  detail?: { harness: string; host: string; readOnly?: boolean; cellOnly?: boolean };
+  detail?: {
+    harness: string;
+    host: string;
+    readOnly?: boolean;
+    cellOnly?: boolean;
+    settingsOwned?: boolean;
+  };
   onEditAgentPermissions?: (harness: string) => void;
   onEditAgentModels?: (harness: string) => void;
   onChange: (table: CallingDefaultsTable) => void;
@@ -669,7 +675,7 @@ export function AgentDefaultsTable({
     );
   }
   if (detail) {
-    const { harness: row, host: col, readOnly, cellOnly = false } = detail;
+    const { harness: row, host: col, readOnly, cellOnly = false, settingsOwned } = detail;
     if (
       (field === "model" && !callingDefaultHasModels(row, capabilities)) ||
       (field !== "model" && optionsFor(row, col).length === 0 && !master[col]?.[row]?.[field])
@@ -687,6 +693,7 @@ export function AgentDefaultsTable({
           renderEditor(
             { level: "cell", row, col },
             <Button
+              data-settings-row-action={settingsOwned ? "edit" : undefined}
               variant="outline"
               size="sm"
               className="h-auto min-h-6 max-w-full justify-start py-0.5 text-left whitespace-normal"
@@ -726,12 +733,18 @@ export function AgentDefaultsTable({
             onChange={setSelectedField}
           />
         )}
-        <HelpTip label="About agent defaults">
+        <HelpTip
+          label="About agent defaults"
+          data-settings-control={
+            linkToDetails ? `${AGENT_CALLING_DEFAULTS_ENTRY.id}:defaultsHelp` : undefined
+          }
+        >
           A cell beats its headers. The agent row beats an unmarked host; Host wins reverses those
           headers. A project can override these in its settings.
         </HelpTip>
       </div>
       <LayeredTable
+        settingsAgents={linkToDetails}
         label={`${FIELDS.find((item) => item.value === field)?.label} defaults`}
         cornerLabel={field === "permission" ? "All agents" : "Agent"}
         cornerDetail={
@@ -788,6 +801,7 @@ export function AgentDefaultsTable({
                   agentSettingsHost(row, hostList, visibleHostId, capabilities),
                 )}
                 aria-label={`${label(row)} details`}
+                data-settings-row-action="open"
                 aria-description={kind ?? undefined}
                 className="flex min-h-11 min-w-0 items-center justify-between gap-1 px-2.5 text-left hover:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                 componentId="settings.agents.detail"
@@ -808,6 +822,7 @@ export function AgentDefaultsTable({
                       agent: label(row),
                     })}
                     data-testid={`edit-agent-permissions-${row}`}
+                    data-settings-row-action={linkToDetails ? "editModels" : undefined}
                     className="flex min-h-11 w-11 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
                     onClick={(event) => {
                       event.stopPropagation();
@@ -827,6 +842,7 @@ export function AgentDefaultsTable({
                       agent: label(row),
                     })}
                     data-testid={`edit-agent-models-${row}`}
+                    data-settings-row-action={linkToDetails ? "editModels" : undefined}
                     className="flex min-h-11 w-11 shrink-0 items-center justify-center rounded-sm text-muted-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
                     onClick={(event) => {
                       event.stopPropagation();

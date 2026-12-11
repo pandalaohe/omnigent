@@ -15,6 +15,7 @@ import { ApiError } from "@/lib/sessionsApi";
 import { useDesktopHostId } from "@/lib/desktopHostId";
 import { revealLabel } from "@/shell/RevealInFileManager";
 import { WorkspacePickerDialog } from "@/shell/WorkspacePickerDialog";
+import type { SettingsEntry } from "./search/catalog/types";
 
 const LABELS: Record<string, string> = {
   model: "Model",
@@ -44,12 +45,30 @@ function failure(error: unknown): string {
   return "Couldn't reach the settings folder. Try again.";
 }
 
-export function AgentSettingsFolder({ host, harness }: { host: Host; harness: string }) {
+export function AgentSettingsFolder({
+  host,
+  harness,
+  owner,
+}: {
+  host: Host;
+  harness: string;
+  owner?: SettingsEntry;
+}) {
   // A target change discards drafts and operation notices, including in-flight results.
-  return <FolderCard key={`${host.host_id}:${harness}`} host={host} harness={harness} />;
+  return (
+    <FolderCard key={`${host.host_id}:${harness}`} host={host} harness={harness} owner={owner} />
+  );
 }
 
-function FolderCard({ host, harness }: { host: Host; harness: string }) {
+function FolderCard({
+  host,
+  harness,
+  owner,
+}: {
+  host: Host;
+  harness: string;
+  owner?: SettingsEntry;
+}) {
   const client = useQueryClient();
   const online = host.status === "online";
   const queryKey = agentFolderQueryKey(host.host_id, harness);
@@ -149,12 +168,18 @@ function FolderCard({ host, harness }: { host: Host; harness: string }) {
             disabled={locked || editing !== null}
             onClick={() => setChoosing(true)}
             aria-label="Change settings folder"
+            data-settings-control={owner ? `${owner.id}:changeFolder` : undefined}
           >
             Change
           </Button>
         )}
         {view && (
-          <Button size="sm" variant="ghost" onClick={() => void openPath()}>
+          <Button
+            size="sm"
+            variant="ghost"
+            data-settings-control={owner ? `${owner.id}:folderPath` : undefined}
+            onClick={() => void openPath()}
+          >
             {supportsFileReveal() && localHostId === host.host_id ? revealLabel(true) : "Copy path"}
           </Button>
         )}
@@ -178,7 +203,10 @@ function FolderCard({ host, harness }: { host: Host; harness: string }) {
         <p className="mt-2 text-sm text-muted-foreground">Loading settings…</p>
       )}
       {query.isError && (
-        <div className="mt-2 flex flex-wrap items-center gap-2 text-sm">
+        <div
+          data-settings-region={owner ? `${owner.id}:folderStatus` : undefined}
+          className="mt-2 flex flex-wrap items-center gap-2 text-sm"
+        >
           <p role="alert">{failure(query.error)}</p>
           {!unknownFolder && (
             <Button
@@ -186,6 +214,7 @@ function FolderCard({ host, harness }: { host: Host; harness: string }) {
               variant="outline"
               disabled={!online || busy || query.isFetching}
               onClick={() => void query.refetch()}
+              data-settings-row-action={owner ? "retry" : undefined}
             >
               Retry
             </Button>
@@ -206,11 +235,18 @@ function FolderCard({ host, harness }: { host: Host; harness: string }) {
         <p className="mt-2 text-sm text-muted-foreground">No settings file yet.</p>
       )}
       {view && !query.isError && (
-        <div className="mt-3 divide-y divide-border">
+        <div
+          className="mt-3 divide-y divide-border"
+          data-settings-region={owner ? `${owner.id}:folderFields` : undefined}
+        >
           {view.fields.map((field) => {
             const label = LABELS[field.key] ?? field.key;
             return (
-              <div key={field.key} className="py-3 first:pt-0 last:pb-0">
+              <div
+                key={field.key}
+                data-settings-region-row={owner ? true : undefined}
+                className="py-3 first:pt-0 last:pb-0"
+              >
                 <div className="flex flex-wrap items-center gap-2 text-sm">
                   <span className="font-medium">{label}</span>
                   <span className="min-w-0 break-all text-muted-foreground">
@@ -222,6 +258,7 @@ function FolderCard({ host, harness }: { host: Host; harness: string }) {
                       variant="ghost"
                       disabled={locked || editing !== null}
                       aria-label={`Change ${label}`}
+                      data-settings-row-action={owner ? "change" : undefined}
                       onClick={() => {
                         setEditing(field.key);
                         setDraft(field.present ? String(field.value ?? "") : "");
@@ -237,6 +274,7 @@ function FolderCard({ host, harness }: { host: Host; harness: string }) {
                       variant="ghost"
                       disabled={locked || editing !== null}
                       aria-label={`Undo ${label}`}
+                      data-settings-row-action={owner ? "undo" : undefined}
                       onClick={() => operation.mutate({ action: "undo", key: field.key })}
                     >
                       Undo
@@ -264,19 +302,26 @@ function FolderCard({ host, harness }: { host: Host; harness: string }) {
                       <Input
                         autoFocus
                         aria-label={`New ${label}`}
+                        data-settings-row-field={owner ? "value" : undefined}
                         className="h-8 min-w-40 flex-1"
                         value={draft}
                         onChange={(event) => setDraft(event.target.value)}
                         disabled={locked}
                         list={field.key === "model" ? listId : undefined}
                       />
-                      <Button size="sm" type="submit" disabled={locked}>
+                      <Button
+                        size="sm"
+                        type="submit"
+                        disabled={locked}
+                        data-settings-row-action={owner && !busy ? "save" : undefined}
+                      >
                         {busy ? "Saving…" : "Save"}
                       </Button>
                       <Button
                         size="sm"
                         variant="ghost"
                         type="button"
+                        data-settings-row-action={owner ? "cancel" : undefined}
                         disabled={busy}
                         onClick={() => setEditing(null)}
                       >

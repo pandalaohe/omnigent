@@ -103,13 +103,18 @@ function focusCandidates(row: HTMLElement, entry: SettingsEntry, part?: string):
 
 function focusableCandidates(row: HTMLElement, entry: SettingsEntry, part?: string): HTMLElement[] {
   if (part === undefined) {
+    if (
+      entry.section === "shortcuts" &&
+      (entry.shortcutId || entry.id.startsWith("shortcut-action.")) &&
+      row.hasAttribute("tabindex") &&
+      !row.closest(HIDDEN_FROM_FOCUS)
+    ) {
+      return [row];
+    }
     const named = entry.focus === undefined ? null : partControl(row, entry, entry.focus);
     const first = named ?? ownedControls(row)[0] ?? null;
     if (first) return [first];
-    // Shortcut rows without a catalog-owned control can receive focus as a whole.
-    return entry.shortcutId && row.hasAttribute("tabindex") && !row.closest(HIDDEN_FROM_FOCUS)
-      ? [row]
-      : [];
+    return [];
   }
   const main = partControl(row, entry, "");
   if (part === "") return main ? [main] : [];

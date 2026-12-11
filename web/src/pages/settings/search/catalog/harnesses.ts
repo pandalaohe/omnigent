@@ -121,6 +121,36 @@ const HARNESS_SECTIONS = [
   HARNESS_SECTION_LABELS.connections,
 ] as const;
 
+const MACHINE_SETUP_PARTS = {
+  folderPath: "Copy path",
+  changeFolder: "Change settings folder",
+  refreshModels: "Refresh",
+  connectModels: "Connect your own",
+} as const;
+
+const MACHINE_SETUP_PRESENCE = {
+  folderPath: { states: ["settings folder loaded"] },
+  changeFolder: { states: ["settings folder choosable"] },
+  refreshModels: { states: ["model list shown"] },
+  connectModels: { states: ["model list shown"] },
+} as const;
+
+const MACHINE_SETUP_REGIONS = {
+  folderStatus: { rowActions: { retry: "Retry" } },
+  modelGuide: { rowActions: { copy: "Copy rules" } },
+  contextCells: { rowActions: { edit: { dataName: true } } },
+  defaultsCells: { rowActions: { edit: { dataName: true } } },
+  folderFields: {
+    rowActions: {
+      change: { dataName: true },
+      undo: { dataName: true },
+      save: "Save",
+      cancel: "Cancel",
+    },
+    rowFields: { value: { before: "New " } },
+  },
+} as const;
+
 /** A harness's Credential card, whose button signs in again or switches account. */
 export type HarnessCredentialEntry = SettingsEntry & {
   readonly parts: Readonly<Record<"credentialAction", string>>;
@@ -252,10 +282,19 @@ export const HARNESS_DETAIL_ENTRIES = settingsEntryFamily({
         back: "Back to Agents",
         fixAction: "Set up",
         section: `${name} sections`,
+        defaultsMatrix: "Defaults per host",
+        contextMatrix: "Context limits",
+        contextComputer: "Computer",
+        ...MACHINE_SETUP_PARTS,
         ...FIX_DIALOG_PARTS,
       },
       partChoices: { ...FIX_DIALOG_PART_CHOICES, section: [...HARNESS_SECTIONS] },
       nameAlternatives: {
+        folderPath: {
+          finder: "Open in Finder",
+          explorer: "Open in File Explorer",
+          fileManager: "Open in file manager",
+        },
         fixAction: {
           install: "Install",
           update: "Update",
@@ -264,8 +303,15 @@ export const HARNESS_DETAIL_ENTRIES = settingsEntryFamily({
         },
         ...FIX_DIALOG_ALTERNATIVES,
       },
-      presence: { fixAction: { states: ["needs setup"] }, ...fixDialogPresence("fixAction") },
-      overlays: { fixAction: FIX_DIALOG_OVERLAY },
+      presence: {
+        fixAction: { states: ["needs setup"] },
+        defaultsMatrix: { states: ["configured host"] },
+        contextComputer: { states: ["multiple computers"] },
+        ...MACHINE_SETUP_PRESENCE,
+        ...fixDialogPresence("fixAction"),
+      },
+      regions: MACHINE_SETUP_REGIONS,
+      overlays: { fixAction: FIX_DIALOG_OVERLAY, connectModels: { captured: true } },
     };
     if (!hasInventory) return settingsEntry(page);
     return settingsEntry({
@@ -283,7 +329,7 @@ export const HARNESS_DETAIL_ENTRIES = settingsEntryFamily({
       },
       presence: { ...page.presence, tab: { states: ["lists its inventory"] } },
       // Each plugin and skill row opens its own page, where its harness has one.
-      regions: { plugins: OPENS_BY_NAME, skills: OPENS_BY_NAME },
+      regions: { ...page.regions, plugins: OPENS_BY_NAME, skills: OPENS_BY_NAME },
     }) as InventoryHarnessDetailEntry;
   },
 });
@@ -300,7 +346,7 @@ export const HARNESS_CREDENTIAL_ENTRIES = settingsEntryFamily({
       id: `harness-${harness}-credential`,
       section: "agents",
       harness,
-      label: "Credential",
+      label: "Sign-in",
       description: `How ${harnessName(harness)} signs in on a machine, and changing it.`,
       keywords: ["credential", "sign in", "account", "login", "api key"],
       parts: {
@@ -451,10 +497,37 @@ export const AGENT_CALLING_DEFAULTS_ENTRY = settingsEntry({
     "model names",
     "model mapping",
   ],
-  parts: { fold: "Not installed" },
-  regions: { agents: OPENS_BY_NAME },
+  parts: {
+    fold: "Not installed",
+    field: "Agent setting",
+    settingsHelp: "About agent settings",
+    syncModels: "Sync models",
+    defaultsHelp: "About agent defaults",
+    selectCells: "Select cells",
+    sessionOptions: "New session options",
+    sessionHelp: "How session defaults are chosen",
+    carryOver: "Reuse last session choices",
+    projectAgent: "New project agent",
+  },
+  partChoices: { field: ["Model", "Thinking", "Permission", "Prompt", "Provider", "Speed"] },
+  nameAlternatives: { selectCells: { done: "Done selecting" } },
+  regions: {
+    agents: {
+      rowActions: {
+        open: { dataName: true },
+        edit: { dataName: true },
+        editModels: { dataName: true },
+        cell: { dataName: true },
+      },
+    },
+    hosts: { rowActions: { choose: { dataName: true } } },
+  },
   nameTemplates: { fold: { before: "Not installed (", after: ")" } },
-  presence: { fold: { states: ["uninstalled rows"] } },
+  presence: {
+    fold: { states: ["uninstalled rows"] },
+    projectAgent: { states: ["session options with host"] },
+  },
+  overlays: { projectAgent: { runtimeChoices: { fixed: ["No template", "Unavailable agent"] } } },
 });
 
 export const HARNESS_TERMINAL_ACCESS_ENTRIES = settingsEntryFamily({
@@ -480,19 +553,40 @@ export const HARNESS_DETAIL_OTHER_ENTRY = settingsEntry({
   id: "harness-other-detail",
   section: "agents",
   label: "Agent details",
+  // The generic DOM owner is shared by runtime harness routes and has no route of its own.
+  available: () => false,
   description: "Settings sections for a host-reported or SDK agent.",
   keywords: ["agent", "harness", "setup", "defaults", "limits"],
   parts: {
     back: "Back to Agents",
     section: "Harness sections",
+    defaultsMatrix: "Defaults per host",
+    contextMatrix: "Context limits",
+    contextComputer: "Computer",
+    ...MACHINE_SETUP_PARTS,
   },
   partChoices: { section: [...HARNESS_SECTIONS] },
+  nameAlternatives: {
+    folderPath: {
+      finder: "Open in Finder",
+      explorer: "Open in File Explorer",
+      fileManager: "Open in file manager",
+    },
+  },
+  presence: {
+    defaultsMatrix: { states: ["configured host"] },
+    contextComputer: { states: ["multiple computers"] },
+    ...MACHINE_SETUP_PRESENCE,
+  },
+  regions: MACHINE_SETUP_REGIONS,
+  overlays: { connectModels: { captured: true } },
 });
 
 export const HARNESS_TERMINAL_ACCESS_OTHER_ENTRY = settingsEntry({
   id: "harness-other-terminal-access",
   section: "agents",
   label: "Allow terminal use",
+  available: () => false,
   description: "Allow sessions for this agent on all hosts to use Omnigent terminal tools.",
   keywords: ["terminal", "terminals", "shell", "tools", "all hosts", "允许使用终端"],
   revealedBy: {

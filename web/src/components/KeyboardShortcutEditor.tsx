@@ -84,13 +84,24 @@ import {
   toEditableKeyEvent,
 } from "@/pages/settings/mergedShortcuts";
 import {
+  MAC_KEY_POSITIONS_ENTRY,
+  SHORTCUT_FILTER_ENTRY,
+  SHORTCUT_GROUP_ENTRIES,
+  TERMINAL_SHORTCUTS_ENTRY,
+  TERMINAL_BINDING_ENTRIES,
   SHORTCUT_CATEGORIES,
   SHORTCUT_CATEGORIES_ENTRY,
   SHORTCUTS_SEARCH_ENTRY,
 } from "@/pages/settings/search/catalog/shortcuts";
 import { parseChordQuery } from "@/pages/settings/search/chordQuery";
 import { SettingsItem } from "@/pages/settings/search/SettingsItem";
-import { parseSettingsHash, settingsControlProps } from "@/pages/settings/search/settingsControl";
+import {
+  parseSettingsHash,
+  settingsControlId,
+  settingsControlProps,
+} from "@/pages/settings/search/settingsControl";
+import { settingsOverlayProps } from "@/pages/settings/search/settingsOwnership";
+import { editableShortcutSettingsEntry } from "@/pages/settings/search/shortcutEntries";
 import { ShortcutSettingsRow } from "@/pages/settings/search/ShortcutSettingsRow";
 
 const EMPTY_FOLDED_GROUPS: ReadonlySet<string> = new Set();
@@ -238,6 +249,7 @@ function ShortcutBindingButton({
   recording,
   onRecord,
   terminal = false,
+  controlProps,
 }: {
   label: string;
   platform: ShortcutPlatform | null;
@@ -245,6 +257,7 @@ function ShortcutBindingButton({
   recording: boolean;
   onRecord: () => void;
   terminal?: boolean;
+  controlProps?: { "data-settings-control": string };
 }) {
   const displayPlatform = platform ?? currentShortcutPlatform();
   const targetLabel = platform
@@ -253,6 +266,7 @@ function ShortcutBindingButton({
   return (
     <button
       type="button"
+      {...controlProps}
       onClick={onRecord}
       aria-label={`Record ${targetLabel} for ${label}`}
       aria-pressed={recording}
@@ -771,17 +785,20 @@ export function KeyboardShortcutEditor() {
             />
           </div>
         </SettingsItem>
-        <label className="flex shrink-0 items-center gap-2 text-ui">
-          <Switch
-            aria-label="Changed only"
-            checked={changedOnly}
-            onCheckedChange={(value) => {
-              stopRecording();
-              updateFilters({ search, changedOnly: value });
-            }}
-          />
-          Changed only
-        </label>
+        <SettingsItem entry={SHORTCUT_FILTER_ENTRY}>
+          <label className="flex shrink-0 items-center gap-2 text-ui">
+            <Switch
+              {...settingsControlProps(SHORTCUT_FILTER_ENTRY, "toggle")}
+              aria-label="Changed only"
+              checked={changedOnly}
+              onCheckedChange={(value) => {
+                stopRecording();
+                updateFilters({ search, changedOnly: value });
+              }}
+            />
+            Changed only
+          </label>
+        </SettingsItem>
       </div>
       <p className="mb-4 text-sm text-muted-foreground">Click a shortcut to record.</p>
       {error ? (
@@ -798,417 +815,473 @@ export function KeyboardShortcutEditor() {
   const renderCategory = (categoryId: ShortcutCategory, groups: typeof visibleGroups) => (
     <>
       {categoryId === "general" && showMacKeyPositions && (
-        <div className="mb-4 rounded-xl border border-border bg-card px-3 py-2">
+        <SettingsItem
+          entry={MAC_KEY_POSITIONS_ENTRY}
+          className="mb-4 rounded-xl border border-border bg-card px-3 py-2"
+        >
           <SettingRow
             label="Use Windows key positions"
             hint="Default shortcuts use ⌘ where Windows uses Alt, and ⌃ where Windows uses Ctrl. Shortcuts you record yourself stay as recorded."
           >
             <Switch
+              {...settingsControlProps(MAC_KEY_POSITIONS_ENTRY, "toggle")}
               checked={readMacWindowsKeyPositions()}
               onCheckedChange={(checked) => writeMacWindowsKeyPositions(checked)}
               aria-label="Use Windows key positions"
             />
           </SettingRow>
-        </div>
+        </SettingsItem>
       )}
       {groups.map((group) => (
-        <details
+        <SettingsItem
           key={group.id}
-          open={isGroupOpen(group.id)}
-          className="mb-2 rounded-xl border border-border bg-card px-3 py-2 last:mb-0"
+          className="last:[&>details]:mb-0"
+          entry={SHORTCUT_GROUP_ENTRIES.find((entry) => entry.id === `shortcut-group.${group.id}`)}
         >
-          <summary
-            className="cursor-pointer select-none text-ui font-medium"
-            onClick={(event) => {
-              event.preventDefault();
-              toggleGroup(group.id);
-            }}
+          <details
+            key={group.id}
+            open={isGroupOpen(group.id)}
+            className="mb-2 rounded-xl border border-border bg-card px-3 py-2"
           >
-            {group.label}
-            {group.note ? (
-              <span className="ml-1.5 font-normal text-muted-foreground/70">· {group.note}</span>
-            ) : null}
-          </summary>
-          <ul className="mt-1">
-            {group.items.map((item) => {
-              if (item.kind === "readonly") {
-                return (
-                  <ShortcutSettingsRow
-                    key={item.key}
-                    row={item.row}
-                    group={{ title: group.label }}
-                    className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 py-2 last:border-b-0 last:pb-0 @[40rem]/settings:py-1.5 @[40rem]/settings:last:pb-0"
-                  >
-                    <span className="min-w-32 flex-1 text-ui text-foreground">
-                      {item.row.label}
-                    </span>
-                    <span className="flex shrink-0 items-center gap-1">
-                      {item.row.keys.map((key) => (
-                        <Fragment key={`${item.key}-${key}`}>
-                          <Kbd>{key}</Kbd>
-                        </Fragment>
-                      ))}
-                      {item.row.alternateKeys ? (
-                        <>
-                          <span className="px-0.5 text-sm text-muted-foreground/70">or</span>
-                          {item.row.alternateKeys.map((key) => (
-                            <Kbd key={`${item.key}-alternate-${key}`}>{key}</Kbd>
-                          ))}
-                        </>
-                      ) : null}
-                    </span>
-                  </ShortcutSettingsRow>
-                );
-              }
-
-              const definition = DEFAULT_SHORTCUT_DEFINITIONS[item.actionId];
-              const actionPreference = preferences.actions[definition.id];
-              const platformOverrides = actionPreference?.platformOverrides ?? {};
-              const missingPlatforms = SHORTCUT_PLATFORMS.filter(
-                (platform) => platformOverrides[platform.id] === undefined,
-              );
-              const enabled = isShortcutActionEnabled(definition.id);
-              const rowClassName =
-                "border-b border-border/60 py-1.5 last:border-b-0 last:pb-0 @[40rem]/settings:py-1 @[40rem]/settings:last:pb-0";
-              const rowContent = (
-                <>
-                  <div className="flex flex-wrap items-center gap-2 phone:min-h-11 phone:gap-5">
-                    <span className="min-w-32 flex-1">
-                      <span className="block text-ui text-foreground">{definition.label}</span>
-                      {definition.note ? (
-                        <span className="block text-xs text-muted-foreground">
-                          {definition.note}
-                        </span>
-                      ) : null}
-                      {!actionPreference?.common && !platformOverrides.macos
-                        ? macWindowsKeyPositionNotes(definition.id, defaultContext).map((note) => (
-                            <span key={note} className="block text-xs text-muted-foreground">
-                              {note}
-                            </span>
-                          ))
-                        : null}
-                    </span>
-                    <Switch
-                      checked={enabled}
-                      onCheckedChange={(checked) => setEnabled(definition.id, checked)}
-                      aria-label={`${enabled ? "Disable" : "Enable"} ${definition.label} shortcut`}
-                      className="scale-90 phone:after:min-h-[calc(44px/0.9)] phone:after:min-w-[calc(44px/0.9)]"
-                    />
-                    <ShortcutBindingButton
-                      label={definition.label}
-                      platform={null}
-                      bindings={actionPreference?.common ?? defaultsFor(definition.id)}
-                      recording={
-                        recording !== null &&
-                        "actionId" in recording &&
-                        recording.actionId === definition.id &&
-                        recording.platform === null
-                      }
-                      onRecord={() => startRecording({ actionId: definition.id, platform: null })}
-                    />
-                    <TooltipProvider>
-                      <Tooltip>
-                        <TooltipTrigger asChild>
-                          <span className="inline-flex">
-                            <Button
-                              type="button"
-                              variant="ghost"
-                              size="icon-sm"
-                              aria-label={`Restore default shortcut for ${definition.label}`}
-                              disabled={!isChanged(definition.id)}
-                              onClick={() => {
-                                stopRecording();
-                                resetShortcutPreference(definition.id);
-                                setError(null);
-                              }}
-                            >
-                              <RotateCcwIcon />
-                            </Button>
-                          </span>
-                        </TooltipTrigger>
-                        <TooltipContent>{`Restore default shortcut for ${definition.label}`}</TooltipContent>
-                      </Tooltip>
-                    </TooltipProvider>
-                    <DropdownMenu>
-                      <DropdownMenuTrigger asChild>
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon-xs"
-                          disabled={missingPlatforms.length === 0}
-                          aria-label={`Add system override for ${definition.label}`}
-                        >
-                          <PlusIcon />
-                        </Button>
-                      </DropdownMenuTrigger>
-                      <DropdownMenuContent align="end">
-                        {missingPlatforms.map((platform) => (
-                          <DropdownMenuItem
-                            key={platform.id}
-                            onSelect={(event) => {
-                              event.preventDefault();
-                              addPlatformOverride(definition.id, platform.id);
-                            }}
-                          >
-                            {platform.label}
-                          </DropdownMenuItem>
-                        ))}
-                      </DropdownMenuContent>
-                    </DropdownMenu>
-                  </div>
-                  {SHORTCUT_PLATFORMS.filter(
-                    (platform) => platformOverrides[platform.id] !== undefined,
-                  ).map((platform) => (
-                    <div
-                      key={platform.id}
-                      data-testid={`shortcut-platform-${definition.id}-${platform.id}`}
-                      className="mt-1 ml-4 flex flex-wrap items-center gap-2 border-l border-border/60 pl-3 phone:mt-3 phone:min-h-11 phone:gap-5"
+            <summary
+              {...(SHORTCUT_GROUP_ENTRIES.find((entry) => entry.id === `shortcut-group.${group.id}`)
+                ? { "data-settings-control": `shortcut-group.${group.id}:disclosure` }
+                : {})}
+              className="cursor-pointer select-none text-ui font-medium"
+              onClick={(event) => {
+                event.preventDefault();
+                toggleGroup(group.id);
+              }}
+            >
+              {group.label}
+              {group.note ? (
+                <span className="ml-1.5 font-normal text-muted-foreground/70">· {group.note}</span>
+              ) : null}
+            </summary>
+            <ul className="mt-1">
+              {group.items.map((item) => {
+                if (item.kind === "readonly") {
+                  return (
+                    <ShortcutSettingsRow
+                      key={item.key}
+                      row={item.row}
+                      group={{ title: group.label }}
+                      className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 py-2 last:border-b-0 last:pb-0 @[40rem]/settings:py-1.5 @[40rem]/settings:last:pb-0"
                     >
-                      <span className="min-w-20 flex-1 text-sm text-muted-foreground">
-                        {platform.label}
+                      <span className="min-w-32 flex-1 text-ui text-foreground">
+                        {item.row.label}
                       </span>
+                      <span className="flex shrink-0 items-center gap-1">
+                        {item.row.keys.map((key) => (
+                          <Fragment key={`${item.key}-${key}`}>
+                            <Kbd>{key}</Kbd>
+                          </Fragment>
+                        ))}
+                        {item.row.alternateKeys ? (
+                          <>
+                            <span className="px-0.5 text-sm text-muted-foreground/70">or</span>
+                            {item.row.alternateKeys.map((key) => (
+                              <Kbd key={`${item.key}-alternate-${key}`}>{key}</Kbd>
+                            ))}
+                          </>
+                        ) : null}
+                      </span>
+                    </ShortcutSettingsRow>
+                  );
+                }
+
+                const definition = DEFAULT_SHORTCUT_DEFINITIONS[item.actionId];
+                const entry = editableShortcutSettingsEntry(item.actionId, group.label);
+                const actionPreference = preferences.actions[definition.id];
+                const platformOverrides = actionPreference?.platformOverrides ?? {};
+                const missingPlatforms = SHORTCUT_PLATFORMS.filter(
+                  (platform) => platformOverrides[platform.id] === undefined,
+                );
+                const enabled = isShortcutActionEnabled(definition.id);
+                const rowClassName =
+                  "border-b border-border/60 py-1.5 last:border-b-0 last:pb-0 @[40rem]/settings:py-1 @[40rem]/settings:last:pb-0";
+                const rowContent = (
+                  <>
+                    <div className="flex flex-wrap items-center gap-2 phone:min-h-11 phone:gap-5">
+                      <span className="min-w-32 flex-1">
+                        <span className="block text-ui text-foreground">{definition.label}</span>
+                        {definition.note ? (
+                          <span className="block text-xs text-muted-foreground">
+                            {definition.note}
+                          </span>
+                        ) : null}
+                        {!actionPreference?.common && !platformOverrides.macos
+                          ? macWindowsKeyPositionNotes(definition.id, defaultContext).map(
+                              (note) => (
+                                <span key={note} className="block text-xs text-muted-foreground">
+                                  {note}
+                                </span>
+                              ),
+                            )
+                          : null}
+                      </span>
+                      <Switch
+                        {...{ "data-settings-control": settingsControlId(entry, "enabled") }}
+                        checked={enabled}
+                        onCheckedChange={(checked) => setEnabled(definition.id, checked)}
+                        aria-label={`${enabled ? "Disable" : "Enable"} ${definition.label} shortcut`}
+                        className="scale-90 phone:after:min-h-[calc(44px/0.9)] phone:after:min-w-[calc(44px/0.9)]"
+                      />
                       <ShortcutBindingButton
+                        controlProps={{
+                          "data-settings-control": settingsControlId(entry, "record"),
+                        }}
                         label={definition.label}
-                        platform={platform.id}
-                        bindings={
-                          platformOverrides[platform.id] ?? defaultsFor(definition.id, platform.id)
-                        }
+                        platform={null}
+                        bindings={actionPreference?.common ?? defaultsFor(definition.id)}
                         recording={
                           recording !== null &&
                           "actionId" in recording &&
                           recording.actionId === definition.id &&
-                          recording.platform === platform.id
+                          recording.platform === null
                         }
-                        onRecord={() =>
-                          startRecording({ actionId: definition.id, platform: platform.id })
-                        }
+                        onRecord={() => startRecording({ actionId: definition.id, platform: null })}
                       />
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon-xs"
-                        aria-label={`Restore ${platform.label} shortcut for ${definition.label}`}
-                        onClick={() => resetPlatform(definition.id, platform.id)}
-                      >
-                        <RotateCcwIcon />
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon-xs"
-                        aria-label={`Delete ${platform.label} override for ${definition.label}`}
-                        onClick={() => deleteShortcutPlatformOverride(definition.id, platform.id)}
-                      >
-                        <Trash2Icon />
-                      </Button>
+                      <TooltipProvider>
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <span className="inline-flex">
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon-sm"
+                                {...{
+                                  "data-settings-control": settingsControlId(entry, "restore"),
+                                }}
+                                aria-label={`Restore default shortcut for ${definition.label}`}
+                                disabled={!isChanged(definition.id)}
+                                onClick={() => {
+                                  stopRecording();
+                                  resetShortcutPreference(definition.id);
+                                  setError(null);
+                                }}
+                              >
+                                <RotateCcwIcon />
+                              </Button>
+                            </span>
+                          </TooltipTrigger>
+                          <TooltipContent>{`Restore default shortcut for ${definition.label}`}</TooltipContent>
+                        </Tooltip>
+                      </TooltipProvider>
+                      <DropdownMenu>
+                        <DropdownMenuTrigger asChild>
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon-xs"
+                            disabled={missingPlatforms.length === 0}
+                            {...{ "data-settings-control": settingsControlId(entry, "add") }}
+                            aria-label={`Add system override for ${definition.label}`}
+                          >
+                            <PlusIcon />
+                          </Button>
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end" {...settingsOverlayProps(entry, "add")}>
+                          <div data-settings-region={`${entry.id}:platforms`}>
+                            {missingPlatforms.map((platform) => (
+                              <DropdownMenuItem
+                                key={platform.id}
+                                data-settings-row-action={platform.id}
+                                onSelect={(event) => {
+                                  event.preventDefault();
+                                  addPlatformOverride(definition.id, platform.id);
+                                }}
+                              >
+                                {platform.label}
+                              </DropdownMenuItem>
+                            ))}
+                          </div>
+                        </DropdownMenuContent>
+                      </DropdownMenu>
                     </div>
-                  ))}
-                  {definition.id === "pollSessions" && <SessionNavigationSettings />}
-                </>
-              );
-
-              return item.anchorRow ? (
-                <ShortcutSettingsRow
-                  key={item.key}
-                  row={item.anchorRow}
-                  group={{ title: group.label }}
-                  data-testid={`shortcut-editor-row-${definition.id}`}
-                  className={rowClassName}
-                >
-                  {rowContent}
-                </ShortcutSettingsRow>
-              ) : (
-                <li
-                  key={item.key}
-                  data-testid={`shortcut-editor-row-${definition.id}`}
-                  className={rowClassName}
-                >
-                  {rowContent}
-                </li>
-              );
-            })}
-          </ul>
-        </details>
-      ))}
-      {categoryId === "menus" && showTerminalGroup && (
-        <details
-          open={isGroupOpen("terminal")}
-          className="mb-2 rounded-xl border border-border bg-card px-3 py-2 last:mb-0"
-        >
-          <summary
-            className="cursor-pointer select-none text-ui font-medium"
-            onClick={(event) => {
-              event.preventDefault();
-              toggleGroup("terminal");
-            }}
-          >
-            {TERMINAL_GROUP_LABEL}
-          </summary>
-          <p className="mt-2 text-sm text-muted-foreground">
-            Applies to hardware keys while the terminal has focus. Physical Cmd+C, Cmd+K and Cmd+R
-            keep their usual behavior with By name. The browser or system can reserve shortcuts such
-            as Cmd+N and Win combinations.
-          </p>
-          <label className="mt-2 flex flex-wrap items-center justify-between gap-2 text-ui">
-            Client platform
-            <select
-              className={TERMINAL_SELECT_CLASS}
-              value={terminalPlatform}
-              onChange={(event) => {
-                stopRecording();
-                setEditingCustomMap(false);
-                setError(null);
-                setTerminalPlatform(event.target.value as ShortcutPlatform);
-              }}
-            >
-              {SHORTCUT_PLATFORMS.map(({ id, label }) => (
-                <option key={id} value={id}>
-                  {label}
-                </option>
-              ))}
-            </select>
-          </label>
-          {matchesTerminalMap && (
-            <div className="border-b border-border/60 py-2">
-              <label className="flex flex-wrap items-center justify-between gap-2 text-ui">
-                {TERMINAL_MODIFIER_MAP_LABEL}
-                <select
-                  className={TERMINAL_SELECT_CLASS}
-                  value={editingCustomMap ? "custom" : (terminalPreset ?? "custom")}
-                  onChange={(event) => {
-                    const preset = event.target.value as
-                      keyof typeof TERMINAL_MODIFIER_PRESETS | "custom";
-                    setEditingCustomMap(preset === "custom");
-                    if (preset !== "custom") saveTerminalMap(TERMINAL_MODIFIER_PRESETS[preset]);
-                  }}
-                >
-                  <option value="byName">{TERMINAL_MODIFIER_PRESET_LABELS.byName}</option>
-                  <option value="altAsCmd">{TERMINAL_MODIFIER_PRESET_LABELS.altAsCmd}</option>
-                  <option value="swapAltCmd">{TERMINAL_MODIFIER_PRESET_LABELS.swapAltCmd}</option>
-                  <option value="custom">{TERMINAL_MODIFIER_PRESET_LABELS.custom}</option>
-                </select>
-              </label>
-              {terminalMapHints.length > 0 && (
-                <p className="mt-1 text-xs text-muted-foreground">{terminalMapHints.join(" ")}</p>
-              )}
-              {(editingCustomMap || !terminalPreset) && (
-                <div className="mt-2 grid gap-2">
-                  {TERMINAL_PHYSICAL_MODIFIERS.map(([physical, label]) => (
-                    <label
-                      className="flex flex-wrap items-center justify-between gap-2 text-ui"
-                      key={physical}
-                    >
-                      {label}
-                      <select
-                        className={TERMINAL_SELECT_CLASS}
-                        value={terminalMap[physical]}
-                        onChange={(event) =>
-                          saveTerminalMap({
-                            ...terminalMap,
-                            [physical]: event.target.value as ModifierRole,
-                          })
-                        }
+                    {SHORTCUT_PLATFORMS.filter(
+                      (platform) => platformOverrides[platform.id] !== undefined,
+                    ).map((platform) => (
+                      <div
+                        key={platform.id}
+                        data-testid={`shortcut-platform-${definition.id}-${platform.id}`}
+                        className="mt-1 ml-4 flex flex-wrap items-center gap-2 border-l border-border/60 pl-3 phone:mt-3 phone:min-h-11 phone:gap-5"
                       >
-                        <option value="ctrl">Ctrl</option>
-                        <option value="alt">Alt / Option</option>
-                        <option value="cmd">Command</option>
-                      </select>
-                    </label>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-          {matchesPasteBox && (
-            <div className="border-b border-border/60 py-2">
-              <label className="flex flex-wrap items-center justify-between gap-2 text-ui">
-                {TERMINAL_PASTE_BOX_LABEL}
-                <select
-                  aria-describedby={pasteBoxDescriptionId}
-                  className={TERMINAL_SELECT_CLASS}
-                  value={pasteBoxMode}
-                  onChange={(event) => {
-                    stopRecording();
-                    saveTerminalChange({
-                      platform: terminalPlatform,
-                      field: "pasteBoxMode",
-                      value: event.target.value as TerminalPasteBoxMode,
-                    });
-                  }}
-                >
-                  {Object.entries(TERMINAL_PASTE_BOX_LABELS).map(([value, label]) => (
-                    <option key={value} value={value}>
-                      {label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <p id={pasteBoxDescriptionId} className="mt-1 text-xs text-muted-foreground">
-                Choose when a terminal paste shortcut or button opens an editable text box.
-              </p>
-            </div>
-          )}
-          {terminalRows.length > 0 && (
-            <ul className="mt-1">
-              {terminalRows.map((id) => {
-                const { label } = TERMINAL_BINDINGS[id];
-                const binding = terminalPreferences.bindings?.[id];
-                const hasOverride = binding?.platformOverrides?.[terminalPlatform] !== undefined;
-                const bindings = terminalBindingsFor(terminalPreferences, id, terminalPlatform);
-                const physicalBindings = bindings.flatMap((chord) =>
-                  remappedTerminalBindingLabels(chord, terminalMap, terminalPlatform),
+                        <span className="min-w-20 flex-1 text-sm text-muted-foreground">
+                          {platform.label}
+                        </span>
+                        <ShortcutBindingButton
+                          controlProps={{
+                            "data-settings-control": settingsControlId(
+                              entry,
+                              `record-${platform.id}`,
+                            ),
+                          }}
+                          label={definition.label}
+                          platform={platform.id}
+                          bindings={
+                            platformOverrides[platform.id] ??
+                            defaultsFor(definition.id, platform.id)
+                          }
+                          recording={
+                            recording !== null &&
+                            "actionId" in recording &&
+                            recording.actionId === definition.id &&
+                            recording.platform === platform.id
+                          }
+                          onRecord={() =>
+                            startRecording({ actionId: definition.id, platform: platform.id })
+                          }
+                        />
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-xs"
+                          {...{
+                            "data-settings-control": settingsControlId(
+                              entry,
+                              `restore-${platform.id}`,
+                            ),
+                          }}
+                          aria-label={`Restore ${platform.label} shortcut for ${definition.label}`}
+                          onClick={() => resetPlatform(definition.id, platform.id)}
+                        >
+                          <RotateCcwIcon />
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-xs"
+                          {...{
+                            "data-settings-control": settingsControlId(
+                              entry,
+                              `delete-${platform.id}`,
+                            ),
+                          }}
+                          aria-label={`Delete ${platform.label} override for ${definition.label}`}
+                          onClick={() => deleteShortcutPlatformOverride(definition.id, platform.id)}
+                        >
+                          <Trash2Icon />
+                        </Button>
+                      </div>
+                    ))}
+                    {definition.id === "pollSessions" && (
+                      <SessionNavigationSettings entry={entry} />
+                    )}
+                  </>
                 );
+
                 return (
-                  <li
-                    key={id}
-                    className="flex flex-wrap items-center gap-2 border-b border-border/60 py-1.5 last:border-b-0 phone:min-h-11"
+                  <ShortcutSettingsRow
+                    key={item.key}
+                    entry={entry}
+                    group={{ title: group.label }}
+                    data-testid={`shortcut-editor-row-${definition.id}`}
+                    className={rowClassName}
                   >
-                    <div className="min-w-32 flex-1 text-ui">
-                      <span>{label}</span>
-                      {physicalBindings.length > 0 && (
-                        <p className="text-xs text-muted-foreground">
-                          Press {physicalBindings.join(" or ")}
-                        </p>
-                      )}
-                    </div>
-                    <ShortcutBindingButton
-                      label={label}
-                      platform={terminalPlatform}
-                      bindings={bindings}
-                      recording={
-                        recording !== null &&
-                        "terminalId" in recording &&
-                        recording.terminalId === id &&
-                        recording.platform === terminalPlatform
-                      }
-                      onRecord={() =>
-                        startRecording({ terminalId: id, platform: terminalPlatform })
-                      }
-                      terminal
-                    />
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon-sm"
-                      disabled={!hasOverride}
-                      aria-label={`Restore ${platformLabel(terminalPlatform)} shortcut for ${label}`}
-                      onClick={() => {
-                        stopRecording();
-                        saveTerminalChange({
-                          platform: terminalPlatform,
-                          field: id,
-                          value: null,
-                        });
-                      }}
-                    >
-                      <RotateCcwIcon />
-                    </Button>
-                  </li>
+                    {rowContent}
+                  </ShortcutSettingsRow>
                 );
               })}
             </ul>
-          )}
-        </details>
+          </details>
+        </SettingsItem>
+      ))}
+      {categoryId === "menus" && showTerminalGroup && (
+        <SettingsItem entry={TERMINAL_SHORTCUTS_ENTRY}>
+          <details
+            open={isGroupOpen("terminal")}
+            className="mb-2 rounded-xl border border-border bg-card px-3 py-2 last:mb-0"
+          >
+            <summary
+              {...settingsControlProps(TERMINAL_SHORTCUTS_ENTRY, "disclosure")}
+              className="cursor-pointer select-none text-ui font-medium"
+              onClick={(event) => {
+                event.preventDefault();
+                toggleGroup("terminal");
+              }}
+            >
+              {TERMINAL_GROUP_LABEL}
+            </summary>
+            <p className="mt-2 text-sm text-muted-foreground">
+              Applies to hardware keys while the terminal has focus. Physical Cmd+C, Cmd+K and Cmd+R
+              keep their usual behavior with By name. The browser or system can reserve shortcuts
+              such as Cmd+N and Win combinations.
+            </p>
+            <label className="mt-2 flex flex-wrap items-center justify-between gap-2 text-ui">
+              Client platform
+              <select
+                {...settingsControlProps(TERMINAL_SHORTCUTS_ENTRY, "platform")}
+                className={TERMINAL_SELECT_CLASS}
+                value={terminalPlatform}
+                onChange={(event) => {
+                  stopRecording();
+                  setEditingCustomMap(false);
+                  setError(null);
+                  setTerminalPlatform(event.target.value as ShortcutPlatform);
+                }}
+              >
+                {SHORTCUT_PLATFORMS.map(({ id, label }) => (
+                  <option key={id} value={id}>
+                    {label}
+                  </option>
+                ))}
+              </select>
+            </label>
+            {matchesTerminalMap && (
+              <div className="border-b border-border/60 py-2">
+                <label className="flex flex-wrap items-center justify-between gap-2 text-ui">
+                  {TERMINAL_MODIFIER_MAP_LABEL}
+                  <select
+                    {...settingsControlProps(TERMINAL_SHORTCUTS_ENTRY, "mapping")}
+                    className={TERMINAL_SELECT_CLASS}
+                    value={editingCustomMap ? "custom" : (terminalPreset ?? "custom")}
+                    onChange={(event) => {
+                      const preset = event.target.value as
+                        keyof typeof TERMINAL_MODIFIER_PRESETS | "custom";
+                      setEditingCustomMap(preset === "custom");
+                      if (preset !== "custom") saveTerminalMap(TERMINAL_MODIFIER_PRESETS[preset]);
+                    }}
+                  >
+                    <option value="byName">{TERMINAL_MODIFIER_PRESET_LABELS.byName}</option>
+                    <option value="altAsCmd">{TERMINAL_MODIFIER_PRESET_LABELS.altAsCmd}</option>
+                    <option value="swapAltCmd">{TERMINAL_MODIFIER_PRESET_LABELS.swapAltCmd}</option>
+                    <option value="custom">{TERMINAL_MODIFIER_PRESET_LABELS.custom}</option>
+                  </select>
+                </label>
+                {terminalMapHints.length > 0 && (
+                  <p className="mt-1 text-xs text-muted-foreground">{terminalMapHints.join(" ")}</p>
+                )}
+                {(editingCustomMap || !terminalPreset) && (
+                  <div className="mt-2 grid gap-2">
+                    {TERMINAL_PHYSICAL_MODIFIERS.map(([physical, label]) => (
+                      <label
+                        className="flex flex-wrap items-center justify-between gap-2 text-ui"
+                        key={physical}
+                      >
+                        {label}
+                        <select
+                          {...settingsControlProps(TERMINAL_SHORTCUTS_ENTRY, physical)}
+                          className={TERMINAL_SELECT_CLASS}
+                          value={terminalMap[physical]}
+                          onChange={(event) =>
+                            saveTerminalMap({
+                              ...terminalMap,
+                              [physical]: event.target.value as ModifierRole,
+                            })
+                          }
+                        >
+                          <option value="ctrl">Ctrl</option>
+                          <option value="alt">Alt / Option</option>
+                          <option value="cmd">Command</option>
+                        </select>
+                      </label>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+            {matchesPasteBox && (
+              <div className="border-b border-border/60 py-2">
+                <label className="flex flex-wrap items-center justify-between gap-2 text-ui">
+                  {TERMINAL_PASTE_BOX_LABEL}
+                  <select
+                    {...settingsControlProps(TERMINAL_SHORTCUTS_ENTRY, "paste")}
+                    aria-describedby={pasteBoxDescriptionId}
+                    className={TERMINAL_SELECT_CLASS}
+                    value={pasteBoxMode}
+                    onChange={(event) => {
+                      stopRecording();
+                      saveTerminalChange({
+                        platform: terminalPlatform,
+                        field: "pasteBoxMode",
+                        value: event.target.value as TerminalPasteBoxMode,
+                      });
+                    }}
+                  >
+                    {Object.entries(TERMINAL_PASTE_BOX_LABELS).map(([value, label]) => (
+                      <option key={value} value={value}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <p id={pasteBoxDescriptionId} className="mt-1 text-xs text-muted-foreground">
+                  Choose when a terminal paste shortcut or button opens an editable text box.
+                </p>
+              </div>
+            )}
+            {terminalRows.length > 0 && (
+              <ul className="mt-1">
+                {terminalRows.map((id) => {
+                  const { label } = TERMINAL_BINDINGS[id];
+                  const entry = TERMINAL_BINDING_ENTRIES.find(
+                    (candidate) => candidate.id === `terminal-binding.${id}`,
+                  )!;
+                  const binding = terminalPreferences.bindings?.[id];
+                  const hasOverride = binding?.platformOverrides?.[terminalPlatform] !== undefined;
+                  const bindings = terminalBindingsFor(terminalPreferences, id, terminalPlatform);
+                  const physicalBindings = bindings.flatMap((chord) =>
+                    remappedTerminalBindingLabels(chord, terminalMap, terminalPlatform),
+                  );
+                  return (
+                    <li key={id} className="border-b border-border/60 py-1.5 last:border-b-0">
+                      <SettingsItem
+                        entry={entry}
+                        className="flex flex-wrap items-center gap-2 phone:min-h-11"
+                      >
+                        <div className="min-w-32 flex-1 text-ui">
+                          <span>{label}</span>
+                          {physicalBindings.length > 0 && (
+                            <p className="text-xs text-muted-foreground">
+                              Press {physicalBindings.join(" or ")}
+                            </p>
+                          )}
+                        </div>
+                        <ShortcutBindingButton
+                          controlProps={{
+                            "data-settings-control": settingsControlId(entry, "record"),
+                          }}
+                          label={label}
+                          platform={terminalPlatform}
+                          bindings={bindings}
+                          recording={
+                            recording !== null &&
+                            "terminalId" in recording &&
+                            recording.terminalId === id &&
+                            recording.platform === terminalPlatform
+                          }
+                          onRecord={() =>
+                            startRecording({ terminalId: id, platform: terminalPlatform })
+                          }
+                          terminal
+                        />
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="icon-sm"
+                          disabled={!hasOverride}
+                          data-settings-control={settingsControlId(entry, "restore")}
+                          aria-label={`Restore ${platformLabel(terminalPlatform)} shortcut for ${label}`}
+                          onClick={() => {
+                            stopRecording();
+                            saveTerminalChange({
+                              platform: terminalPlatform,
+                              field: id,
+                              value: null,
+                            });
+                          }}
+                        >
+                          <RotateCcwIcon />
+                        </Button>
+                      </SettingsItem>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </details>
+        </SettingsItem>
       )}
     </>
   );

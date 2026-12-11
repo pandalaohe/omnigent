@@ -16,6 +16,8 @@ import {
   type SessionCollabPreferences,
 } from "@/lib/sessionCollabPreferences";
 import { cn } from "@/lib/utils";
+import { HOST_COLORS_ENTRY } from "@/pages/settings/search/catalog/appearance";
+import { SettingsDataRegion } from "@/pages/settings/search/settingsOwnership";
 
 const HINTS = {
   enabled:
@@ -45,6 +47,7 @@ function HostColorRow({ host, preferences }: { host: Host; preferences: HostColo
       className="flex items-center justify-between gap-4"
       data-testid="host-color-row"
       data-host-id={host.host_id}
+      data-settings-region-row
     >
       <span className="min-w-0 truncate text-sm text-foreground">{name}</span>
       <div className="flex shrink-0 items-center gap-1.5">
@@ -53,6 +56,7 @@ function HostColorRow({ host, preferences }: { host: Host; preferences: HostColo
             key={entry.key}
             type="button"
             aria-label={`${name} colour: ${entry.key}`}
+            data-settings-row-action={entry.key}
             aria-pressed={selected === entry.key}
             title={entry.key}
             onClick={() => patchHostColor(host.host_id, entry.key)}
@@ -68,6 +72,7 @@ function HostColorRow({ host, preferences }: { host: Host; preferences: HostColo
         ) : (
           <button
             type="button"
+            data-settings-row-action="reset"
             onClick={() => patchHostColor(host.host_id, null)}
             className="ml-1 text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground"
           >
@@ -258,16 +263,18 @@ export function HostColorsSettings() {
   const preferences = useHostColorPreferences();
   return (
     <div data-testid="host-colors-settings">
-      <p className="mb-3 text-sm text-muted-foreground">
-        The badge beside a sub-agent in the Agents rail takes its colour from its host. Hosts
-        without a pick get a stable automatic colour from their name.
-      </p>
+      <p className="mb-1 text-ui text-foreground">{HOST_COLORS_ENTRY.label}</p>
+      <p className="mb-3 text-sm text-muted-foreground">{HOST_COLORS_ENTRY.description}</p>
       {hosts && hosts.length > 0 ? (
-        <div className="flex flex-col gap-3">
+        <SettingsDataRegion
+          entry={HOST_COLORS_ENTRY}
+          region="hosts"
+          className="flex flex-col gap-3"
+        >
           {hosts.map((host) => (
             <HostColorRow key={host.host_id} host={host} preferences={preferences} />
           ))}
-        </div>
+        </SettingsDataRegion>
       ) : (
         <p className="text-sm text-muted-foreground">No hosts are connected yet.</p>
       )}

@@ -38,6 +38,23 @@ export function agentDetailTabFor(
   const target = parseSettingsHash(hash);
   if (target) {
     if (target.id === page.detailEntryId && target.part) {
+      if (
+        ["defaultsMatrix", "contextMatrix", "contextComputer"].includes(target.part) &&
+        page.tabs.includes("limits")
+      )
+        return "limits";
+      if (
+        [
+          "folderPath",
+          "changeFolder",
+          "retryFolder",
+          "refreshModels",
+          "connectModels",
+          "copyModelRules",
+        ].includes(target.part) &&
+        page.tabs.includes("setup")
+      )
+        return "setup";
       if (target.part === "tab" && page.tabs.includes("connections")) return "connections";
       if (CUSTOM_AGENT_CONFIG_PARTS.has(target.part) && page.tabs.includes("config")) {
         return "config";

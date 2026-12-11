@@ -303,28 +303,8 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
-  "src/components/ApprovalTimeoutSettings.tsx › ApprovalTimeoutSettings › Input": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/ApprovalTimeoutSettings.tsx › ApprovalTimeoutSettings › Switch": {
-    count: 2,
-    reason: FORK_CONTROL_REASON,
-  },
   "src/components/ArchiveWorktreeTierChoices.tsx › ArchiveWorktreeTierChoices › input": {
     count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/ArtifactSharingSettings.tsx › ArtifactSharingSettings › Button": {
-    count: 3,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/ArtifactSharingSettings.tsx › ArtifactSharingSettings › Input": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/ArtifactSharingSettings.tsx › ArtifactSharingSettings › Switch": {
-    count: 2,
     reason: FORK_CONTROL_REASON,
   },
   "src/components/BuiltinPromptEditor.tsx › BuiltinPromptEditor › Button": {
@@ -336,7 +316,7 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/components/CallingDefaultsSection.tsx › CallingDefaultsSection › Button": {
-    count: 3,
+    count: 2,
     reason: FORK_CONTROL_REASON,
   },
   "src/components/CallingDefaultsSection.tsx › CallingDefaultsSection › SettingsDataRegion": {
@@ -379,19 +359,7 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 3,
     reason: FORK_CONTROL_REASON,
   },
-  "src/components/CallingDefaultsSection.tsx › CallingDefaultsSection › SelectTrigger": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/CallingDefaultsSection.tsx › CallingDefaultsSection › Switch": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
   "src/components/CallingDefaultsSection.tsx › CallingDefaultsSection › summary": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/ChatReserveWidthSetting.tsx › ChatReserveWidthSetting › Button": {
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
@@ -440,10 +408,6 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/components/ConnectedAppsSettings.tsx › ConnectedAppsSettings › a": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/ContextUsageSettings.tsx › AgentContextLimits › Button": {
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
@@ -553,19 +517,11 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/components/KeyboardShortcutEditor.tsx › KeyboardShortcutEditor › Switch": {
-    count: 3,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/KeyboardShortcutEditor.tsx › KeyboardShortcutEditor › option": {
-    count: 9,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/KeyboardShortcutEditor.tsx › KeyboardShortcutEditor › select": {
-    count: 4,
+    count: 1,
     reason: FORK_CONTROL_REASON,
   },
   "src/components/KeyboardShortcutEditor.tsx › KeyboardShortcutEditor › summary": {
-    count: 2,
+    count: 1,
     reason: FORK_CONTROL_REASON,
   },
   "src/components/KeyboardShortcutEditor.tsx › ShortcutBindingButton › button": {
@@ -677,7 +633,7 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/components/SessionCollabSettings.tsx › HostColorRow › button": {
-    count: 2,
+    count: 1,
     reason: FORK_CONTROL_REASON,
   },
   "src/components/SessionCollabSettings.tsx › SessionCollabSettings › Switch": {
@@ -700,18 +656,6 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
-  "src/components/SessionNavigationSettings.tsx › GoalMarkersSetting › Switch": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/SessionNavigationSettings.tsx › MobileSessionTitleSetting › Switch": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/SessionNavigationSettings.tsx › OpenAtLatestSetting › Switch": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
   "src/components/SessionNavigationSettings.tsx › SessionNavigationSettings › Input": {
     count: 1,
     reason: FORK_CONTROL_REASON,
@@ -728,32 +672,12 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 2,
     reason: FORK_CONTROL_REASON,
   },
-  "src/components/SoundAlertSettings.tsx › SoundAlertSettings › Button": {
-    count: 3,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/SoundAlertSettings.tsx › SoundAlertSettings › Input": {
-    count: 2,
-    reason: FORK_CONTROL_REASON,
-  },
   "src/components/SoundAlertSettings.tsx › SoundAlertSettings › SelectContent": {
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
   "src/components/SoundAlertSettings.tsx › SoundAlertSettings › SelectItem": {
     count: 2,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/SoundAlertSettings.tsx › SoundAlertSettings › SelectTrigger": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/SoundAlertSettings.tsx › SoundAlertSettings › Switch": {
-    count: 4,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/SoundAlertSettings.tsx › SoundAlertSettings › input": {
-    count: 1,
     reason: FORK_CONTROL_REASON,
   },
   "src/components/StandingApprovalDefaults.tsx › StandingApprovalDefaults › Button": {
@@ -793,34 +717,6 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/components/VoiceInputSettings.tsx › SettingsSelect › SelectTrigger": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/VoiceInputSettings.tsx › VoiceInputSettings › Button": {
-    count: 5,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/VoiceInputSettings.tsx › VoiceInputSettings › SelectContent": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/VoiceInputSettings.tsx › VoiceInputSettings › SelectItem": {
-    count: 2,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/VoiceInputSettings.tsx › VoiceInputSettings › SelectTrigger": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/VoiceInputSettings.tsx › VoiceInputSettings › Switch": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/VoiceInputSettings.tsx › VoiceInputSettings › Textarea": {
-    count: 3,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/VoiceInputSettings.tsx › VoiceInputSettings › input": {
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
@@ -1253,20 +1149,12 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
-  "src/components/settings/TerminalBarEditor.tsx › SurfaceEditor › Button": {
-    count: 7,
-    reason: FORK_CONTROL_REASON,
-  },
   "src/components/settings/TerminalBarEditor.tsx › SurfaceEditor › Switch": {
-    count: 3,
+    count: 1,
     reason: FORK_CONTROL_REASON,
   },
   "src/components/settings/TerminalBarEditor.tsx › SurfaceEditor › button": {
-    count: 2,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/components/settings/TerminalBarEditor.tsx › TerminalBarEditor › TabsTrigger": {
-    count: 2,
+    count: 1,
     reason: FORK_CONTROL_REASON,
   },
   "src/components/settings/TerminalKeyIconPicker.tsx › TerminalKeyIconPicker › Button": {
@@ -1313,25 +1201,11 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 3,
     reason: FORK_CONTROL_REASON,
   },
-  "src/pages/SettingsPage.tsx › AppearanceSection › a": { count: 1, reason: FORK_CONTROL_REASON },
-  "src/pages/SettingsPage.tsx › ArchiveTabs › Link": { count: 2, reason: FORK_CONTROL_REASON },
   "src/pages/SettingsPage.tsx › ArchivedBulkActionBar › Button": {
     count: 5,
     reason: FORK_CONTROL_REASON,
   },
   "src/pages/SettingsPage.tsx › ArchivedBulkActionBar › DialogContent": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/SettingsPage.tsx › ArchivedListPane › Button": {
-    count: 2,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/SettingsPage.tsx › ArchivedListPane › DialogContent": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/SettingsPage.tsx › ArchivedListPane › summary": {
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
@@ -1344,25 +1218,11 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/pages/SettingsPage.tsx › ArchivedRow › Button": { count: 3, reason: FORK_CONTROL_REASON },
-  "src/pages/SettingsPage.tsx › ArchivedRow › button": { count: 1, reason: FORK_CONTROL_REASON },
   "src/pages/SettingsPage.tsx › CompactProgressIndicatorControl › Switch": {
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
-  "src/pages/SettingsPage.tsx › DeleteWorktreesOnArchiveControl › Button": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/SettingsPage.tsx › DeleteWorktreesOnArchiveControl › summary": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
   "src/pages/SettingsPage.tsx › ExpandableSettings › summary": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/SettingsPage.tsx › GeneralSection › Link": { count: 6, reason: FORK_CONTROL_REASON },
-  "src/pages/SettingsPage.tsx › InheritLastRightRailTabSetting › Switch": {
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
