@@ -498,6 +498,7 @@ export interface SendDraftContent {
   replyDraft?: StoredReplyDraft;
   sentText?: string;
   sentReplyDraft?: StoredReplyDraft;
+  nativePendingId?: string;
   viewingDismissed?: boolean;
 }
 

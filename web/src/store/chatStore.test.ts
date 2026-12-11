@@ -9503,9 +9503,9 @@ describe("chatStore — delivered-but-unacked send", () => {
   );
 
   /** Send "ship it" with its POST held open; returns its stable id and a way to drop the POST. */
-  async function holdNativeSend(): Promise<{
+  async function holdNativeSend(text = "ship it"): Promise<{
     stableId: string;
-    accept: () => void;
+    accept: (pendingId?: string) => void;
     drop: () => void;
     refuse: () => void;
     sent: Promise<boolean>;
@@ -9516,7 +9516,7 @@ describe("chatStore — delivered-but-unacked send", () => {
       isNativeTerminalSession: true,
     });
     let drop: (() => void) | undefined;
-    let accept: (() => void) | undefined;
+    let accept: ((pendingId?: string) => void) | undefined;
     let refuse: (() => void) | undefined;
     let stableId = "";
     fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
@@ -9525,8 +9525,8 @@ describe("chatStore — delivered-but-unacked send", () => {
           .stable_id;
         return new Promise<Response>((resolve, reject) => {
           drop = () => reject(new TypeError("Load failed"));
-          accept = () =>
-            resolve(mockResponse({ queued: true, forwarded: true, pending_id: stableId }));
+          accept = (pendingId = stableId) =>
+            resolve(mockResponse({ queued: true, forwarded: true, pending_id: pendingId }));
           refuse = () =>
             resolve(
               mockResponse(
@@ -9538,10 +9538,115 @@ describe("chatStore — delivered-but-unacked send", () => {
       }
       return defaultFetchHandler(input, init);
     });
-    const sent = useChatStore.getState().send("ship it", "agent_xyz");
+    const sent = useChatStore.getState().send(text, "agent_xyz");
     await vi.waitFor(() => expect(drop).toBeDefined());
     return { stableId, accept: accept!, drop: drop!, refuse: refuse!, sent };
   }
+
+  it("clears a restored draft on a late receipt naming only the pending input", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const { stableId, accept, sent } = await holdNativeSend();
+    accept("runner_pending");
+    await sent;
+    await vi.advanceTimersByTimeAsync(300_000);
+    requestNativeSendDraft("conv_existing", stableId);
+    expect(takeFailedSendDraft("conv_existing", false)?.stableId).toBe(stableId);
+
+    handleSessionEvent({
+      type: "session_input_consumed",
+      itemId: "runner_mirror",
+      itemType: "message",
+      clearedPendingId: "runner_pending",
+      data: { role: "user", content: [{ type: "input_text", text: "ship it" }] },
+    });
+    expect(errorCards()).toEqual([]);
+    expect(useChatStore.getState().restoredSendDraft).toMatchObject({ stableId, delivered: true });
+  });
+
+  it("keeps a received native input queued past the recovery deadline", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const { stableId, accept, sent } = await holdNativeSend();
+    handleSessionEvent({
+      type: "session_input_sending",
+      pendingId: "runner_pending",
+      sinceMs: null,
+      stableId,
+      received: true,
+    });
+    accept("runner_pending");
+    await sent;
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(errorCards()).toEqual([]);
+    expect(useChatStore.getState().pendingUserMessages).toMatchObject([
+      { stableId, received: true },
+    ]);
+  });
+
+  it("never expires a native send settled by a legacy shell receipt", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const { accept, sent } = await holdNativeSend("!ls");
+    accept("runner_pending");
+    await sent;
+    handleSessionEvent({
+      type: "terminal_command",
+      itemId: "legacy_shell",
+      kind: "input",
+      input: "ls",
+      responseId: "legacy_response",
+      stdout: null,
+      stderr: null,
+    });
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(errorCards()).toEqual([]);
+    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+  });
+
+  it("waits for a successful readback if the first visibility-return snapshot fails", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    onTestFinished(() => {
+      hidden.mockRestore();
+    });
+    const { stableId, drop, sent } = await holdNativeSend();
+    hidden.mockReturnValue(true);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.advanceTimersByTimeAsync(360_000);
+    let failed = false;
+    fetchMock.mockImplementation((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/v1/sessions/conv_existing/items")) {
+        failed = true;
+        return Promise.reject(new TypeError("still offline"));
+      }
+      return defaultFetchHandler(input, init);
+    });
+    hidden.mockReturnValue(false);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.waitFor(() => expect(failed).toBe(true));
+    await vi.advanceTimersByTimeAsync(100);
+    expect(errorCards()).toEqual([]);
+    expect(pendingNativeIds()).toEqual([stableId]);
+    seedSession("conv_existing", [
+      { ...userMessage("recovered", "ship it"), web_stable_id: stableId },
+    ]);
+    fetchMock.mockImplementation(defaultFetchHandler);
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(pendingNativeIds()).toEqual([]);
+    expect(errorCards()).toEqual([]);
+    drop();
+    await sent;
+  });
 
   it("shows sending at one minute and settles a native receipt at two minutes", async () => {
     vi.useFakeTimers();
@@ -31454,6 +31559,25 @@ describe("a send cut off by a reload", () => {
     expect(useChatStore.getState().blocks).toEqual([]);
     requestNativeSendDraft(id, stableId);
     expect(takeFailedSendDraft(id, false)).toBeNull();
+  });
+
+  it("uses a completed exact-item receipt to recover a timed send without a duplicate bubble", async () => {
+    const id = "conv_reload";
+    const stableId = "stable_reload_delivered";
+    const started = Date.now() - 60_000;
+    seedSession(id, [{ ...userMessage("settled", "ship it"), id: stableId }]);
+    rememberUnsentSend(id, {
+      stableId,
+      text: "ship it",
+      authorId: "user_a",
+      awaitingDelivery: true,
+      nativeSendStartedAtMs: started,
+      deliveryDeadline: started + 300_000,
+    });
+    await useChatStore.getState().switchTo(id);
+    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+    expect(useChatStore.getState().blocks.map((block) => block.type)).toEqual(["user_message"]);
+    expect(peekUnsentSend(id)).toBeNull();
   });
 
   it("retains both refused sends on a snapshot and keeps either draft while the composer is occupied", async () => {

@@ -1215,6 +1215,7 @@ export interface ConversationState {
     /** Carried over from `failedSendDraft.serverRefused`; see there. */
     serverRefused?: boolean;
     nativeDelivery?: "unconfirmed" | "refused";
+    nativePendingId?: string;
     delivered: boolean;
     /**
      * A reloaded send whose sender `/v1/me` has not confirmed yet. Delivery still
@@ -2476,6 +2477,7 @@ export const ACTIVE_SESSION_STATUS_RECONCILE_TIMEOUT_MS = SESSION_READ_TIMEOUT_M
 // A send whose POST is still open after this says so on its bubble.
 export const SEND_STILL_SENDING_AFTER_MS = 10_000;
 const NATIVE_SEND_CONFIRMATION_MS = 5 * 60_000;
+const NATIVE_SEND_READBACK_RETRY_MS = 10_000;
 // After the stream reconnects, `reconcileActiveSessionStatus` runs once
 // immediately — but a server that just restarted may not have reprocessed the
 // in-flight turn's completion yet, so that read can see a stale "running" and
@@ -4141,6 +4143,8 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         });
       } else {
         endPlanStop();
+        if (nativeSendWait && postResult.pendingId)
+          linkNativePendingId(nativeSendWait, postResult.pendingId);
         if (postResult.pendingId && viewingSource) {
           recordSentViewingSource(sessionId, [postResult.pendingId], viewingSource);
         }
@@ -7273,7 +7277,7 @@ async function bindStream(
       const serverPending = pendingInputsById(session.pendingInputs);
       let snapshotPending: PendingUserMessage[];
       if (!hydratePending) {
-        snapshotPending = syncPendingSendTimes(state.pendingUserMessages, serverPending);
+        snapshotPending = syncPendingSendTimes(id, state.pendingUserMessages, serverPending);
       } else {
         const stableIds = new Set(Array.from(serverPending.values(), (p) => p.stableId));
         const committedIds = new Set(allBlocks.map((b) => b.ctx.itemId));
@@ -10506,8 +10510,51 @@ function stopNativeSendWait(wait: NativeSendWait): void {
   if (nativeSendWaits.get(wait.stableId) === wait) nativeSendWaits.delete(wait.stableId);
 }
 
+function linkNativePendingId(wait: NativeSendWait, pendingId: string): void {
+  const { conversationId, stableId } = wait;
+  wait.draft = { ...wait.draft, nativePendingId: pendingId };
+  const save = peekUnsentSends(conversationId).find((send) => send.stableId === stableId);
+  if (save) rememberUnsentSend(conversationId, { ...save, nativePendingId: pendingId });
+  if (!wait.cardShown) return;
+  const saved = peekRestoredSend(conversationId);
+  if (saved?.stableId === stableId)
+    rememberRestoredSend(conversationId, { ...saved, nativePendingId: pendingId });
+  setterFor(conversationId)((state) => ({
+    blocks: state.blocks.map((block) => {
+      const send = block.type === "error" ? block.unansweredSend : undefined;
+      return block.type === "error" && send?.draft && send.stableId === stableId
+        ? {
+            ...block,
+            unansweredSend: { ...send, draft: { ...send.draft, nativePendingId: pendingId } },
+          }
+        : block;
+    }),
+    ...(state.failedSendDraft?.stableId === stableId
+      ? { failedSendDraft: { ...state.failedSendDraft, nativePendingId: pendingId } }
+      : {}),
+    ...(state.restoredSendDraft?.stableId === stableId
+      ? { restoredSendDraft: { ...state.restoredSendDraft, nativePendingId: pendingId } }
+      : {}),
+  }));
+}
+
+function nativeSendForPendingId(state: ChatState | null, pendingId: string): string | undefined {
+  const pending = state?.pendingUserMessages.find(
+    (p) => p.nativeSendStartedAtMs !== undefined && (p.pendingId ?? p.tempId) === pendingId,
+  );
+  if (pending?.stableId) return pending.stableId;
+  const restored = state?.restoredSendDraft;
+  if (restored?.nativePendingId === pendingId) return restored.stableId;
+  const failed = state?.failedSendDraft;
+  if (failed?.nativePendingId === pendingId) return failed.stableId;
+  for (const block of state?.blocks ?? []) {
+    if (block.type === "error" && block.unansweredSend?.draft?.nativePendingId === pendingId)
+      return block.unansweredSend.stableId;
+  }
+}
+
 async function expireNativeSendWait(wait: NativeSendWait): Promise<void> {
-  const { conversationId: id, stableId, tempId, draft, deadline } = wait;
+  const { conversationId: id, stableId, tempId, deadline } = wait;
   if (nativeSendWaits.get(stableId) !== wait || wait.checking) return;
   if (typeof document !== "undefined" && document.hidden) {
     wait.needsReadback = true;
@@ -10532,8 +10579,11 @@ async function expireNativeSendWait(wait: NativeSendWait): Promise<void> {
       );
       nativeSendReadbacks.set(id, readback);
     }
+    let verdict: ReconnectBackfill = "failed";
     try {
-      await readback;
+      verdict = await readback;
+    } catch {
+      // Keep the bubble while the readback cannot be applied.
     } finally {
       if (nativeSendReadbacks.get(id) === readback) nativeSendReadbacks.delete(id);
       wait.checking = false;
@@ -10544,10 +10594,19 @@ async function expireNativeSendWait(wait: NativeSendWait): Promise<void> {
       void expireNativeSendWait(wait);
       return;
     }
+    if (verdict !== "applied") {
+      wait.needsReadback = true;
+      wait.timer = setTimeout(() => void expireNativeSendWait(wait), NATIVE_SEND_READBACK_RETRY_MS);
+      return;
+    }
   }
   stopNativeSendWait(wait);
   const current = setterForState(id);
   if (!current) return;
+  if (current.pendingUserMessages.some((p) => p.stableId === stableId && p.received)) {
+    forgetUnsentSend(id, stableId);
+    return;
+  }
   if (
     mirrorNamesSend(current.blocks, stableId) ||
     current.settledShellInputs.some((entry) => entry.stableId === stableId) ||
@@ -10559,10 +10618,13 @@ async function expireNativeSendWait(wait: NativeSendWait): Promise<void> {
     )
   ) {
     forgetUnsentSend(id, stableId);
+    setterFor(id)((s) => ({
+      pendingUserMessages: s.pendingUserMessages.filter((p) => p.stableId !== stableId),
+    }));
     return;
   }
   wait.cardShown = true;
-  setterFor(id)((s) => withNativeSendCard(s, tempId, stableId, draft, deadline));
+  setterFor(id)((s) => withNativeSendCard(s, tempId, stableId, wait.draft, deadline));
 }
 
 function hasWaitingNativeResend(conversationId: string, stableId: string): boolean {
@@ -10661,6 +10723,9 @@ function withNativeSendCard(
   deadline: number | undefined,
   { refused = false, alreadyShown = false } = {},
 ): Partial<ChatState> {
+  const nativePendingId =
+    draft.nativePendingId ??
+    state.pendingUserMessages.find((entry) => entry.stableId === stableId)?.pendingId;
   const pendingUserMessages = state.pendingUserMessages.filter(
     (entry) => entry.tempId !== tempId && entry.stableId !== stableId,
   );
@@ -10677,7 +10742,12 @@ function withNativeSendCard(
         : {}),
     };
   const wasRefused = existing?.type === "error" && existing.unansweredSend?.refused;
-  const card = pendingNativeSendCard(stableId, draft, deadline, refused || wasRefused === true);
+  const card = pendingNativeSendCard(
+    stableId,
+    nativePendingId ? { ...draft, nativePendingId } : draft,
+    deadline,
+    refused || wasRefused === true,
+  );
   return {
     pendingUserMessages,
     ...settleDeliveryCards(
@@ -11076,6 +11146,7 @@ export function takeFailedSendDraft(
         : {}),
       serverRefused: failed.serverRefused,
       ...(failed.nativeDelivery ? { nativeDelivery: failed.nativeDelivery } : {}),
+      ...(failed.nativePendingId ? { nativePendingId: failed.nativePendingId } : {}),
       delivered: false,
     };
     // A reload keeps the composer's text but not its files, so only plain text is tracked.
@@ -11089,6 +11160,7 @@ export function takeFailedSendDraft(
         text: failed.text,
         authorId,
         ...(failed.nativeDelivery ? { nativeDelivery: failed.nativeDelivery } : {}),
+        ...(failed.nativePendingId ? { nativePendingId: failed.nativePendingId } : {}),
         ...(failed.replyDraft ? { replyDraft: failed.replyDraft } : {}),
         ...(failed.sentText !== undefined ? { sentText: failed.sentText } : {}),
         ...(failed.sentReplyDraft ? { sentReplyDraft: failed.sentReplyDraft } : {}),
@@ -11231,6 +11303,19 @@ function recoverUnsentSends(
     return null;
   }
   const namedReceipts = new Set(confirmedWebSendIds(items));
+  const completedUserIds = new Set(
+    items.flatMap((item) =>
+      isMessageItem(item) &&
+      item.role === "user" &&
+      item.status === "completed" &&
+      !snapshotRefusesSend(snapshot, item.id)
+        ? [item.id]
+        : [],
+    ),
+  );
+  const receivedByStableId = new Set(
+    snapshot.pendingInputs?.filter((input) => input.received).map((input) => input.stableId),
+  );
   if (
     restored?.nativeDelivery &&
     restored.authorId === viewerId &&
@@ -11258,7 +11343,15 @@ function recoverUnsentSends(
   const pendingCards: ErrorBlock[] = [];
   const pendingMessages: PendingUserMessage[] = [];
   for (const send of unsent) {
-    if (!send.awaitingDelivery || send.authorId !== viewerId || namedReceipts.has(send.stableId)) {
+    if (
+      !send.awaitingDelivery ||
+      send.authorId !== viewerId ||
+      namedReceipts.has(send.stableId) ||
+      (send.nativeSendStartedAtMs !== undefined &&
+        completedUserIds.has(send.stableId) &&
+        !send.deliveryRefused) ||
+      receivedByStableId.has(send.stableId)
+    ) {
       forgetUnsentSend(conversationId, send.stableId);
       continue;
     }
@@ -11277,6 +11370,7 @@ function recoverUnsentSends(
         tempId,
         stableId,
         nativeSendStartedAtMs,
+        ...(send.nativePendingId ? { pendingId: send.nativePendingId } : {}),
         createdAtS: Math.floor(nativeSendStartedAtMs / 1000),
         author: viewerId,
         content: [{ type: "input_text", text: send.sentText ?? send.text }],
@@ -11421,6 +11515,7 @@ function restoredSendAfterReload(
     ...(send.nativeDelivery
       ? { nativeDelivery: namedRefusal ? "refused" : send.nativeDelivery }
       : {}),
+    ...(send.nativePendingId ? { nativePendingId: send.nativePendingId } : {}),
     delivered: confirmedWebSendIds(items).includes(send.stableId),
     ...(viewerId === null ? { senderUnconfirmed: true } : {}),
   };
@@ -11881,6 +11976,7 @@ function isShellCommandBubble(
 
 /** Settle durable identities on both the live and history paths. */
 function settleShellInputs(
+  conversationId: string | null,
   state: PendingInputState,
   inputs: Pick<TerminalCommandEvent, "itemId" | "submission" | "input">[],
   allowLegacy = false,
@@ -11891,7 +11987,7 @@ function settleShellInputs(
     const { itemId, submission } = input;
     if (submission?.stableId) {
       consumedIds.add(submission.stableId);
-      if (inFlightSends.has(submission.stableId)) inFlightSends.set(submission.stableId, true);
+      recordInFlightNativeDelivery(conversationId, submission.stableId);
     }
     if (
       submission === undefined &&
@@ -11910,6 +12006,10 @@ function settleShellInputs(
       return input.input !== null && isShellCommandBubble(p, input.input);
     });
     const popped = pendingUserMessages[at];
+    if (popped?.stableId && popped.nativeSendStartedAtMs !== undefined) {
+      consumedIds.add(popped.stableId);
+      recordInFlightNativeDelivery(conversationId, popped.stableId);
+    }
     if (popped) pendingUserMessages = pendingUserMessages.filter((_, index) => index !== at);
     const previous = settledShellInputs.find((entry) => entry.itemId === itemId);
     settledShellInputs = [
@@ -11918,7 +12018,7 @@ function settleShellInputs(
         itemId,
         tempId: popped?.tempId ?? previous?.tempId,
         pendingId: submission?.pendingId ?? popped?.pendingId ?? previous?.pendingId,
-        stableId: submission?.stableId ?? previous?.stableId,
+        stableId: submission?.stableId ?? popped?.stableId ?? previous?.stableId,
         // Modern shells never generate legacy skip receipts; text is not an identity.
         contentKey: submission === undefined && popped ? contentKeyOf(popped.content) : undefined,
       },
@@ -11933,6 +12033,7 @@ function settleShellInputs(
 
 function recoverShellInputs(state: ChatState, blocks: AnyBlock[]) {
   return settleShellInputs(
+    state.conversationId,
     state,
     blocks.flatMap((block) =>
       block.type === "terminal_command" &&
@@ -11958,13 +12059,23 @@ function pendingInputsById(inputs: PendingInput[] | undefined): Map<string, Pend
 }
 
 function syncPendingSendTimes(
+  conversationId: string,
   messages: PendingUserMessage[],
   inputs: Map<string, PendingInput>,
 ): PendingUserMessage[] {
+  const byStableId = new Map(
+    Array.from(inputs.values())
+      .filter((p) => p.stableId)
+      .map((p) => [p.stableId, p]),
+  );
   return messages.map((message) => {
-    const input = inputs.get(message.pendingId ?? message.tempId);
+    const input =
+      inputs.get(message.pendingId ?? message.tempId) ??
+      (message.nativeSendStartedAtMs !== undefined ? byStableId.get(message.stableId) : undefined);
     if (!input) return message;
     const received = message.received || input.received;
+    if (received && message.nativeSendStartedAtMs !== undefined && message.stableId)
+      recordInFlightNativeDelivery(conversationId, message.stableId);
     const canDismiss = message.canDismiss || input.canDismiss;
     return input.sendingSinceMs !== message.sendingSinceMs ||
       received !== message.received ||
@@ -12022,6 +12133,7 @@ function recoveredPendingInputPatch(
     p !== undefined && pendingById.has(p.pendingId ?? p.tempId);
   let state: PendingInputState = {
     pendingUserMessages: syncPendingSendTimes(
+      id,
       s.pendingUserMessages.filter(
         (p) =>
           serverInputs === undefined ||
@@ -12051,12 +12163,12 @@ function recoveredPendingInputPatch(
       state = {
         ...state,
         ...settleShellInputs(
+          id,
           state,
           [{ itemId: block.ctx.itemId, input: block.input, submission: block.submission }],
           true,
         ),
       };
-      if (block.submission?.stableId) recordInFlightNativeDelivery(id, block.submission.stableId);
       continue;
     }
     let at = -1;
@@ -12095,8 +12207,7 @@ function recoveredPendingInputPatch(
           head &&
           eligible(head) &&
           (head.nativeSendStartedAtMs === undefined ||
-            head.pendingId !== undefined ||
-            head.received) &&
+            (!block.ctx.deliveryUnconfirmed && (head.pendingId !== undefined || head.received))) &&
           (!namedReceiptSuccessors.has(head.tempId) ||
             head.pendingId !== undefined ||
             head.received) &&
@@ -13013,23 +13124,27 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
     case "session_input_sending": {
       if (sourceConversationId === null) break;
       setterFor(sourceConversationId)((s) => ({
-        pendingUserMessages: s.pendingUserMessages.map((p) =>
-          ((p.pendingId ?? p.tempId) === event.pendingId ||
-            (event.canDismiss &&
+        pendingUserMessages: s.pendingUserMessages.map((p) => {
+          const matches =
+            (p.pendingId ?? p.tempId) === event.pendingId ||
+            ((event.canDismiss || event.received) &&
               !p.pendingId &&
               event.stableId &&
-              p.stableId === event.stableId)) &&
-          (p.sendingSinceMs !== (event.sinceMs ?? undefined) ||
+              p.stableId === event.stableId);
+          if (!matches) return p;
+          if (event.received && p.stableId && p.nativeSendStartedAtMs !== undefined)
+            recordInFlightNativeDelivery(sourceConversationId, p.stableId);
+          return p.sendingSinceMs !== (event.sinceMs ?? undefined) ||
             (event.received === true && !p.received) ||
-            (event.canDismiss === true && !p.canDismiss))
+            (event.canDismiss === true && !p.canDismiss)
             ? {
                 ...p,
                 sendingSinceMs: event.sinceMs ?? undefined,
-                ...(event.received === true ? { received: true } : {}),
+                ...(event.received === true ? { received: true, pendingId: event.pendingId } : {}),
                 ...(event.canDismiss ? { canDismiss: true, pendingId: event.pendingId } : {}),
               }
-            : p,
-        ),
+            : p;
+        }),
       }));
       break;
     }
@@ -13090,11 +13205,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         !deliveryUnconfirmed && event.itemType === "message" && event.data.role === "user";
       const clearedSendId =
         confirmedUserMessage && !alias && event.clearedPendingId && sourceConversationId
-          ? setterForState(sourceConversationId)?.pendingUserMessages.find(
-              (p) =>
-                p.nativeSendStartedAtMs !== undefined &&
-                (p.pendingId ?? p.tempId) === event.clearedPendingId,
-            )?.stableId
+          ? nativeSendForPendingId(setterForState(sourceConversationId), event.clearedPendingId)
           : undefined;
       if (confirmedUserMessage) {
         recordInFlightNativeDelivery(sourceConversationId, event.itemId);
@@ -13455,6 +13566,9 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
             at = s.pendingUserMessages.indexOf(head);
           }
         }
+        const matched = s.pendingUserMessages[at];
+        if (matched?.stableId && matched.nativeSendStartedAtMs !== undefined)
+          recordInFlightNativeDelivery(sourceConversationId, matched.stableId);
         return {
           ...(at >= 0
             ? { pendingUserMessages: s.pendingUserMessages.filter((_, i) => i !== at) }
@@ -13466,7 +13580,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
     case "terminal_command": {
       if (event.kind !== "input") return;
       applyToConversation((s) => {
-        const shell = settleShellInputs(s, [event], true);
+        const shell = settleShellInputs(sourceConversationId, s, [event], true);
         const stableId = event.submission?.stableId;
         return stableId
           ? {

@@ -17,6 +17,7 @@ export interface UnsentSend {
   awaitingDelivery?: true;
   deliveryDeadline?: number;
   nativeSendStartedAtMs?: number;
+  nativePendingId?: string;
   deliveryRefused?: true;
   /** The sender (`getCurrentUserId`), so another account in this tab can't recover it. */
   authorId: string;
@@ -31,6 +32,7 @@ export interface RestoredSend {
   sentReplyDraft?: StoredReplyDraft;
   viewingDismissed?: boolean;
   nativeDelivery?: "unconfirmed" | "refused";
+  nativePendingId?: string;
   /** The sender, as on {@link UnsentSend}. */
   authorId: string;
 }
@@ -82,6 +84,7 @@ function parseSend(entry: unknown): UnsentSend | null {
     stableId,
     authorId,
     ...parseViewingFields(entry),
+    ...parseNativePendingId(entry),
     ...(awaitingDelivery === true ? { awaitingDelivery: true } : {}),
     ...(typeof deliveryDeadline === "number" && Number.isFinite(deliveryDeadline)
       ? { deliveryDeadline }
@@ -107,8 +110,15 @@ function parseRestored(entry: unknown): RestoredSend | null {
     stableId,
     authorId,
     ...parseViewingFields(entry),
+    ...parseNativePendingId(entry),
     ...(nativeDelivery === "unconfirmed" || nativeDelivery === "refused" ? { nativeDelivery } : {}),
   };
+}
+
+function parseNativePendingId(entry: object): Pick<UnsentSend, "nativePendingId"> {
+  return "nativePendingId" in entry && typeof entry.nativePendingId === "string"
+    ? { nativePendingId: entry.nativePendingId }
+    : {};
 }
 
 function parseQueue(entry: unknown): UnsentSend[] | null {
