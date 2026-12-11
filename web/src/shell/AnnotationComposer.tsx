@@ -113,12 +113,14 @@ export function AnnotationComposer({
 
   // The box stays hidden until measured; the effect (not layout) because the
   // preview container's ref is attached after this child's layout pass.
+  // A preview in another document (the Browser pane's overlay) is observed from its own window.
   useEffect(() => {
     measure();
     window.addEventListener("resize", measure);
     const preview = previewRef.current;
-    const observer =
-      preview && typeof ResizeObserver !== "undefined" ? new ResizeObserver(measure) : null;
+    const view = (preview?.ownerDocument.defaultView ?? null) as typeof globalThis | null;
+    const Observer = view?.ResizeObserver ?? globalThis.ResizeObserver;
+    const observer = preview && Observer ? new Observer(measure) : null;
     if (preview) observer?.observe(preview);
     return () => {
       window.removeEventListener("resize", measure);
@@ -189,6 +191,7 @@ export function AnnotationComposer({
       <textarea
         ref={textareaRef}
         rows={docked ? 2 : 3}
+        aria-label="What should change?"
         placeholder="What should change?"
         value={note}
         onChange={(event) => {

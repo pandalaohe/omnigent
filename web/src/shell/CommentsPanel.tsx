@@ -49,7 +49,8 @@ export interface CommentsPanelProps {
   onAddressAll: () => void;
   onEditComment: (id: string, body: string) => void;
   onDeleteComment: (id: string) => void;
-  onClickComment: (comment: Comment) => void;
+  /** Selects a comment's anchor; without it the cards are not clickable. */
+  onClickComment?: (comment: Comment) => void;
   /** When false, "Address All" is disabled (no agent registered). */
   canAddress: boolean;
   /** Draft comments "Address All" sends, including other files'. Defaults to `comments.length`. */
@@ -90,6 +91,8 @@ export interface CommentsPanelProps {
   onClose?: () => void;
   /** Extra classes for the panel's root, for a caller that sizes it differently. */
   className?: string;
+  /** When false, no resize handle and no stored width: the caller sizes the panel. Default true. */
+  resizable?: boolean;
 }
 
 type Tab = "open" | "addressed";
@@ -128,6 +131,7 @@ export function CommentsPanel({
   now,
   onClose,
   className,
+  resizable = true,
 }: CommentsPanelProps) {
   const currentTime = now ?? new Date();
   const [body, setBody] = useState("");
@@ -139,6 +143,7 @@ export function CommentsPanel({
   const selectedCardRef = useRef<HTMLDivElement>(null);
   const autoRouteRef = useRef<{ selection: ActiveSelection; tab: Tab } | null>(null);
   const { width, containerRef, isDesktop, handleProps } = useResizableCommentsPanel();
+  const sized = isDesktop && resizable;
 
   // Editing or deleting a comment is author-only (the backend enforces this
   // too; this just hides the affordances). A comment with no recorded author
@@ -342,14 +347,14 @@ export function CommentsPanel({
     <div
       ref={containerRef}
       data-testid="comments-panel"
-      style={isDesktop && width != null ? { width } : undefined}
+      style={sized && width != null ? { width } : undefined}
       className={cn(
         "relative flex shrink-0 flex-col overflow-hidden border-border w-full h-64 border-t md:h-auto md:border-t-0 md:border-l",
         className,
       )}
     >
       {/* Resize handle — desktop only (mobile stacks the panel full-width below) */}
-      {isDesktop && (
+      {sized && (
         <div
           {...handleProps}
           className="absolute inset-y-0 left-0 z-10 w-1 cursor-col-resize hover:bg-primary/30 active:bg-primary/50 transition-colors"
@@ -513,7 +518,7 @@ export function CommentsPanel({
                     isSelected={isSelected}
                     isOrphan={orphanIds?.has(c.id)}
                     cardRef={isSelected ? selectedCardRef : undefined}
-                    onClick={() => onClickComment(c)}
+                    onClick={onClickComment ? () => onClickComment(c) : undefined}
                     onDelete={canDelete(c) ? () => onDeleteComment(c.id) : undefined}
                     onEdit={canModify(c) ? (newBody) => onEditComment(c.id, newBody) : undefined}
                     onCopyLink={onCopyCommentLink ? () => onCopyCommentLink(c.id) : undefined}
@@ -538,7 +543,7 @@ export function CommentsPanel({
                   isSelected={isSelected}
                   isOrphan={orphanIds?.has(c.id)}
                   cardRef={isSelected ? selectedCardRef : undefined}
-                  onClick={() => onClickComment(c)}
+                  onClick={onClickComment ? () => onClickComment(c) : undefined}
                   onDelete={canDelete(c) ? () => onDeleteComment(c.id) : undefined}
                   onCopyLink={onCopyCommentLink ? () => onCopyCommentLink(c.id) : undefined}
                   now={currentTime}
@@ -645,7 +650,7 @@ function CommentCard({
         "rounded-lg border p-3 space-y-2 transition-colors",
         isSelected
           ? "border-primary bg-primary/10 ring-1 ring-primary/30 cursor-default"
-          : "border-border bg-muted/20 cursor-pointer hover:border-foreground/20",
+          : cn("border-border bg-muted/20", onClick && "cursor-pointer hover:border-foreground/20"),
       )}
       onClick={() => {
         if (!editing) onClick?.();

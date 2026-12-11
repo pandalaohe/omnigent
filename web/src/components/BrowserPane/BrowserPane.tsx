@@ -27,7 +27,8 @@ import {
   StarIcon,
   BookOpenIcon,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { QueryClientContext } from "@tanstack/react-query";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   ADDRESS_BAR_KEYS,
@@ -76,6 +77,13 @@ import {
   DesktopDesignTools,
   useHasDesktopDesignTools,
 } from "@/components/BrowserPane/designTools/LazyDesktopDesignTools";
+import {
+  BrowserCommentSender,
+  BrowserCommentsPanel,
+  BrowserCommentsToggle,
+  useStackedComments,
+} from "@/components/BrowserPane/designTools/annotateStack/BrowserComments";
+import { browserCommentPath } from "@/components/BrowserPane/designTools/annotateStack/commentPath";
 
 /** Renderer CSS-pixel bounds pushed to the main process (converted to window
  *  DIPs there via the host zoom factor). */
@@ -321,6 +329,14 @@ export function BrowserPane({
   const [designModeError, setDesignModeError] = useState<string | null>(null);
   // The design tools replace design mode, unless the shell predates them or they can't load.
   const hasDesignTools = useHasDesktopDesignTools();
+  // With the design tools, a web page's annotations stack in the session's comments for it
+  // (a pane rendered without the app's query client keeps one-shot Annotate).
+  const hasQueryClient = useContext(QueryClientContext) !== undefined;
+  const commentPath = hasDesignTools && hasQueryClient ? browserCommentPath(pageUrl) : "";
+  const commentSessionId = browserViewOwnerId(conversationId);
+  const [commentsOpen, setCommentsOpen] = useState(false);
+  const pageRowRef = useRef<HTMLDivElement | null>(null);
+  const commentsStacked = useStackedComments(pageRowRef, hasView && commentsOpen);
   // "Import cookies from Chrome" needs BOTH an optional bridge method (older
   // shells predate it) and the shell's desktop feature flag (macOS only).
   const [cookieImportSupported, setCookieImportSupported] = useState(false);
@@ -1084,12 +1100,23 @@ export function BrowserPane({
             <CookieIcon className="size-4" />
           </button>
         )}
+        {commentPath && (
+          <BrowserCommentsToggle
+            sessionId={commentSessionId}
+            path={commentPath}
+            open={commentsOpen}
+            disabled={!hasView}
+            onToggle={() => setCommentsOpen((open) => !open)}
+          />
+        )}
         <DesktopDesignTools
           viewId={conversationId}
           hasView={hasView}
           active={active}
           url={pageUrl}
           container={containerRef}
+          stackAnnotations={commentPath !== ""}
+          onAnnotationStacked={() => setCommentsOpen(true)}
         />
         <button
           type="button"
@@ -1132,7 +1159,24 @@ export function BrowserPane({
            would otherwise paint over the handle, making it impossible to grab.
            Margin, not padding: getBoundingClientRect() excludes margin but
            includes padding, so only a margin moves rect.left. */
-        <div ref={containerRef} className="ml-1 min-h-0 min-w-0 flex-1" />
+        <div
+          ref={pageRowRef}
+          className={cn("flex min-h-0 min-w-0 flex-1", commentsStacked ? "flex-col" : "flex-row")}
+        >
+          <div
+            ref={containerRef}
+            className={cn("ml-1 min-h-0 min-w-0 flex-1", commentsStacked && "min-h-32")}
+          />
+          {commentsOpen && commentPath && (
+            <BrowserCommentSender sessionId={commentSessionId}>
+              <BrowserCommentsPanel
+                sessionId={commentSessionId}
+                path={commentPath}
+                stacked={commentsStacked}
+              />
+            </BrowserCommentSender>
+          )}
+        </div>
       ) : (
         <div className="flex min-h-0 flex-1 items-center justify-center bg-card px-6 py-8 text-center text-muted-foreground text-ui">
           <OpenElsewhereHint viewId={conversationId}>

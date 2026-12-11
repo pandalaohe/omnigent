@@ -593,7 +593,9 @@ describe(
         const sent = JSON.stringify(messages[beforeMessages]);
         assert.ok(sent.includes(instruction));
         assert.ok(sent.includes("#scenario-period"));
-        assert.match(sent, /Design Mode/);
+        // Annotate keeps a web page's notes as its comments and sends them as review comments.
+        assert.match(sent, /Element annotation 1/);
+        assert.ok(sent.includes(`Page: ${fixture.url}`));
         assert.match(sent, /input_image/, "the element's screenshot goes with it");
         await eventually(
           async () => (await window.getByText(MOCK_REPLY, { exact: true }).count()) > 0,

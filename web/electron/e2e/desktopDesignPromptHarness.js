@@ -247,16 +247,32 @@ async function launchDesignDesktop(tmpDir, recordDir, serverUrl, env = {}) {
   const { _electron } = require("playwright");
   const userDataDir = path.join(tmpDir, "user-data");
   fs.mkdirSync(userDataDir);
-  fs.writeFileSync(
-    path.join(userDataDir, "settings.json"),
-    JSON.stringify({
-      server_url: serverUrl,
-      update_mode: "none",
-      update_auto_install: false,
-    }),
-  );
+  // Seed both profile locations, matching main.js's development userData path.
+  for (const profile of [userDataDir, path.join(userDataDir, "Omnigent Dev")]) {
+    fs.mkdirSync(profile, { recursive: true });
+    fs.writeFileSync(
+      path.join(profile, "settings.json"),
+      JSON.stringify({
+        server_url: serverUrl,
+        update_mode: "none",
+        update_auto_install: false,
+        // The fixture pages are served on loopback, which the desktop app otherwise asks about.
+        browser_access: { allowed: ["127.0.0.1"] },
+      }),
+    );
+  }
   const executablePath = process.env.OMNIGENT_DESKTOP_EXECUTABLE;
-  const args = [...(executablePath ? [] : [APP_ROOT]), `--user-data-dir=${userDataDir}`];
+  // Development builds derive userData from appData, overriding --user-data-dir: redirect
+  // appData before main.js loads, as desktopHarness does, so no developer profile is used.
+  const profileBootstrap = path.join(userDataDir, "isolate-profile.cjs");
+  fs.writeFileSync(
+    profileBootstrap,
+    `require("electron").app.setPath("appData", ${JSON.stringify(userDataDir)});\n`,
+  );
+  const args = [
+    ...(executablePath ? [] : ["-r", profileBootstrap, APP_ROOT]),
+    `--user-data-dir=${userDataDir}`,
+  ];
   if (process.env.OMNIGENT_PW_NO_SANDBOX) args.push("--no-sandbox", "--disable-dev-shm-usage");
   const electronApp = await _electron.launch({
     ...(executablePath ? { executablePath } : {}),

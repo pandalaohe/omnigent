@@ -30,6 +30,7 @@ from omnigent.entities.element_annotation import (
     element_anchor_screenshot,
     is_element_anchor_prefix,
     parse_element_anchor,
+    sanitized_page_url,
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, AuthProvider
@@ -163,6 +164,24 @@ def _location_lines(comment: Comment) -> list[str]:
     return lines
 
 
+_MAX_PAGE_LINE = 2000
+
+
+def _path_line(path: str) -> str:
+    """Name the commented file, or the web page a browser annotation was made on.
+
+    :param path: The comments' path, e.g. ``"src/App.tsx"`` or ``"https://example.com/docs"``.
+    :returns: ``"File: <path>"``, or ``"Page: <url>"`` for an http(s) address.
+    """
+    if not path.startswith(("http://", "https://")):
+        return f"File: {_escape_line_breaks(path)}"
+    # Only the address the page was annotated on: no credentials, query or fragment.
+    page = _escape_line_breaks(sanitized_page_url(path)) or "(unreadable page address)"
+    if len(page) > _MAX_PAGE_LINE:
+        page = page[: _MAX_PAGE_LINE - 1] + "…"
+    return f"Page: {page}"
+
+
 def _rows_by_path(
     comments: list[Comment],
     screenshot_files: VisitorScreenshotFiles | None = None,
@@ -244,7 +263,7 @@ def _format_message(
     image_count = 0
     for path, rows in _rows_by_path(owner_comments):
         lines.append("")
-        lines.append(f"File: {_escape_line_breaks(path)}")
+        lines.append(_path_line(path))
         for index, (comment, anchor) in enumerate(rows):
             if index:
                 lines.append("")
@@ -268,7 +287,7 @@ def _format_message(
         lines.append(VISITOR_FEEDBACK_HEADER)
         for path, rows in _rows_by_path(visitor_comments, screenshot_files, reference_time):
             lines.append("")
-            lines.append(f"File: {_escape_line_breaks(path)}")
+            lines.append(_path_line(path))
             for index, (comment, anchor) in enumerate(rows):
                 if index:
                     lines.append("")
