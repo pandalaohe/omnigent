@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -17,6 +18,7 @@ from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import LEVEL_OWNER, UnifiedAuthProvider
 from omnigent.server.routes.task_board import create_task_board_router
+from omnigent.server.task_board import tree
 from omnigent.server.task_board.models import ReportError, TaskBoardLimits, parse_report, utc_text
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -112,8 +114,10 @@ async def test_tree_endpoint_reads_scope_counts_and_opened_project_now(
     tree_client: httpx.AsyncClient,
     store: TaskBoardStore,
     project_store: SqlAlchemyProjectStore,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Tree reads counter rows for all projects and computes now counts only for opened project."""
+    monkeypatch.setattr(tree, "time", SimpleNamespace(time=NOW.timestamp))
     proj_alpha = project_store.create("11111111111111111111111111111111", "Alpha Workspace", OWNER)
     proj_beta = project_store.create("22222222222222222222222222222222", "Beta Service", OWNER)
 

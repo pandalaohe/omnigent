@@ -15,7 +15,7 @@ import {
   sessionWaitingState,
 } from "./taskBoardSessionData";
 import type { BoardTask } from "./taskBoardData";
-import { boardSessionDetailKey, type BoardSession } from "./taskBoardNative";
+import type { BoardSession } from "./taskBoardNative";
 import type { DisplaySession } from "./taskBoardDisplay";
 import type { SourceCache } from "./taskBoardSnapshotData";
 
@@ -453,16 +453,14 @@ it("reorders a newly waiting child from refreshed detail without fetching childr
       updated_at: now / 1000 - 10 - index,
     })),
   ];
-  const { container, client } = mount([], list);
+  const details = [...list];
+  const { container, client } = mount([], list, { details });
   await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(9));
   await waitFor(() => expect(client.isFetching()).toBe(0));
-  await act(async () =>
-    client.setQueryData(boardSessionDetailKey("two", JSON.stringify(["mount:0", "/", "viewer"])), {
-      ...list[2],
-      status: "waiting",
-      need: "Approve the next step",
-    }),
-  );
+  details[2] = { ...list[2], status: "waiting", need: "Approve the next step" };
+  await act(async () => {
+    await client.refetchQueries({ queryKey: ["taskBoard", "session", "two"], type: "active" });
+  });
   await waitFor(() =>
     expect(container.querySelector(".tb-session-line.child")?.getAttribute("data-session-id")).toBe(
       "two",
