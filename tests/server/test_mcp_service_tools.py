@@ -57,8 +57,25 @@ def test_mcp_service_tools_registered_and_reserved() -> None:
         assert _BUILTIN_REGISTRY[name] is None
 
     manager = ToolManager(AgentSpec(spec_version=1, name="demo", description="demo"))
-    schemas = {schema["function"]["name"] for schema in manager.get_tool_schemas()}
-    assert expected <= schemas
+    schemas_by_name = {schema["function"]["name"]: schema for schema in manager.get_tool_schemas()}
+    assert expected <= set(schemas_by_name)
+
+    # Tool schemas must NEVER accept raw secret values (keep secrets out of model context).
+    upsert_fn = schemas_by_name["sys_mcp_service_upsert"]["function"]
+    upsert_props = upsert_fn["parameters"]["properties"]
+    assert "secret" not in upsert_props
+    assert "token_env" in upsert_props
+    assert "clear_secret" in upsert_props
+    oauth_props = upsert_props["oauth"]["properties"]
+    assert "client_secret" not in oauth_props
+    assert "client_secret_env" in oauth_props
+    assert "clear_client_secret" in oauth_props
+    assert "Settings -> MCP" in upsert_fn["description"]
+
+    test_fn = schemas_by_name["sys_mcp_service_test"]["function"]
+    assert "secret" not in test_fn["parameters"]["properties"]
+    assert "token_env" in test_fn["parameters"]["properties"]
+    assert "Settings -> MCP" in test_fn["description"]
 
     # Sensitive mutations must stay user-only for child approval offers.
     assert "sys_mcp_service_upsert" in USER_ONLY_TOOLS
@@ -111,7 +128,8 @@ def test_approval_policy_asks_only_for_secret_writes_and_deletes() -> None:
     assert res_del["result"] == "ASK"
     assert "docs" in res_del["reason"]
 
-    # Upsert with secret ASKs and NEVER echoes the secret value.
+    # Upsert attempting to pass raw secret is DENIED (directs user to Settings -> MCP)
+    # and NEVER echoes the secret value.
     res_secret = ask_on_mcp_service_sensitive_write(
         {
             "type": "tool_call",
@@ -126,7 +144,8 @@ def test_approval_policy_asks_only_for_secret_writes_and_deletes() -> None:
             },
         }
     )
-    assert res_secret["result"] == "ASK"
+    assert res_secret["result"] == "DENY"
+    assert "Settings -> MCP" in res_secret["reason"]
     assert secret_value not in res_secret["reason"]
 
     # Upsert clearing secret ASKs.
@@ -142,7 +161,7 @@ def test_approval_policy_asks_only_for_secret_writes_and_deletes() -> None:
     )
     assert res_clear["result"] == "ASK"
 
-    # Upsert with oauth.client_secret ASKs and NEVER echoes secret.
+    # Upsert attempting to pass raw oauth.client_secret is DENIED and NEVER echoes secret.
     res_oauth = ask_on_mcp_service_sensitive_write(
         {
             "type": "tool_call",
@@ -157,8 +176,25 @@ def test_approval_policy_asks_only_for_secret_writes_and_deletes() -> None:
             },
         }
     )
-    assert res_oauth["result"] == "ASK"
+    assert res_oauth["result"] == "DENY"
+    assert "Settings -> MCP" in res_oauth["reason"]
     assert secret_value not in res_oauth["reason"]
+
+    # Upsert clearing oauth client secret ASKs.
+    res_clear_oauth = ask_on_mcp_service_sensitive_write(
+        {
+            "type": "tool_call",
+            "target": "sys_mcp_service_upsert",
+            "data": {
+                "name": "sys_mcp_service_upsert",
+                "arguments": {
+                    "service_id": "oauth_svc",
+                    "oauth": {"clear_client_secret": True},
+                },
+            },
+        }
+    )
+    assert res_clear_oauth["result"] == "ASK"
 
     # Dynamic client registration also triggers ASK.
     res_dcr = ask_on_mcp_service_sensitive_write(
@@ -204,11 +240,10 @@ def test_approval_policy_asks_only_for_secret_writes_and_deletes() -> None:
         },
     )
     sanitized = json.loads(_sanitized_mcp_admin_error(fake_resp))
-    assert sanitized == {
-        "error": "validation_failed",
-        "status": 422,
-        "invalid_fields": ["secret"],
-    }
+    assert sanitized["error"] == "validation_failed"
+    assert sanitized["status"] == 422
+    assert sanitized["invalid_fields"] == ["secret"]
+    assert "Settings -> MCP" in sanitized["next_step"]
     assert secret_value not in json.dumps(sanitized)
 
     # Non-secret upsert (auth=none / env / tools edit) ALLOWs.
@@ -338,24 +373,24 @@ async def test_runner_dispatch_crud_test_and_zero_secret_leak(
         assert [s["id"] for s in listed["services"]] == ["seed"]
         assert "OMNIGENT_MCP_DOCS_TOKEN" in listed["env_names"]
 
-        # Test draft
-        tested = json.loads(
-            await _execute_mcp_service_tool(
-                "sys_mcp_service_test",
-                json.dumps(
-                    {
-                        "url": "https://docs.example.test/mcp",
-                        "auth": "api_key",
-                        "secret": secret_val,
-                    }
-                ),
-                server_client=client,
-            )
+        # Raw secret arguments are rejected by both test and upsert tools without echoing.
+        rej_test_raw = await _execute_mcp_service_tool(
+            "sys_mcp_service_test",
+            json.dumps(
+                {
+                    "url": "https://docs.example.test/mcp",
+                    "auth": "api_key",
+                    "secret": secret_val,
+                }
+            ),
+            server_client=client,
         )
-        assert tested == {"tools": ["search_docs"]}
+        assert secret_val not in rej_test_raw
+        rej_test = json.loads(rej_test_raw)
+        assert rej_test["error"] == "secret_not_allowed_in_tool"
+        assert "Settings -> MCP" in rej_test["message"]
 
-        # Upsert with secret
-        upserted_raw = await _execute_mcp_service_tool(
+        rej_upsert_raw = await _execute_mcp_service_tool(
             "sys_mcp_service_upsert",
             json.dumps(
                 {
@@ -365,6 +400,94 @@ async def test_runner_dispatch_crud_test_and_zero_secret_leak(
                     "auth": "api_key",
                     "secret": secret_val,
                     "tools": ["search_docs"],
+                }
+            ),
+            server_client=client,
+        )
+        assert secret_val not in rej_upsert_raw
+        assert json.loads(rej_upsert_raw)["error"] == "secret_not_allowed_in_tool"
+
+        rej_oauth_raw = await _execute_mcp_service_tool(
+            "sys_mcp_service_upsert",
+            json.dumps(
+                {
+                    "service_id": "oauth_docs",
+                    "title": "OAuth Docs",
+                    "url": "https://docs.example.test/mcp",
+                    "auth": "oauth",
+                    "oauth": {
+                        "authorize_url": "https://auth.example.test/authorize",
+                        "token_url": "https://auth.example.test/token",
+                        "client_id": "cid",
+                        "client_secret": secret_val,
+                    },
+                }
+            ),
+            server_client=client,
+        )
+        assert secret_val not in rej_oauth_raw
+        assert json.loads(rej_oauth_raw)["error"] == "secret_not_allowed_in_tool"
+
+        # Attempting to create an auth=api_key service via tool (no saved secret yet)
+        # directs the agent to ask the user to enter it in Settings -> MCP.
+        needs_ui_raw = await _execute_mcp_service_tool(
+            "sys_mcp_service_upsert",
+            json.dumps(
+                {
+                    "service_id": "docs",
+                    "title": "Docs",
+                    "url": "https://docs.example.test/mcp",
+                    "auth": "api_key",
+                    "tools": ["search_docs"],
+                }
+            ),
+            server_client=client,
+        )
+        needs_ui = json.loads(needs_ui_raw)
+        assert needs_ui["error"] == "validation_failed"
+        assert needs_ui["invalid_fields"] == ["secret"]
+        assert "Settings -> MCP" in needs_ui["next_step"]
+
+        # Test draft using server env var succeeds without raw secret values.
+        tested = json.loads(
+            await _execute_mcp_service_tool(
+                "sys_mcp_service_test",
+                json.dumps(
+                    {
+                        "url": "https://docs.example.test/mcp",
+                        "auth": "env",
+                        "token_env": "OMNIGENT_MCP_DOCS_TOKEN",
+                    }
+                ),
+                server_client=client,
+            )
+        )
+        assert tested == {"tools": ["search_docs"]}
+
+        # User saves the api_key secret directly via Settings REST; agent can then
+        # update non-secret metadata, read, test by service_id, and delete without secrets.
+        rest_save = await client.put(
+            "/v1/mcp-registry/admin/services/docs",
+            json={
+                "title": "Docs",
+                "url": "https://docs.example.test/mcp",
+                "auth": "api_key",
+                "secret": secret_val,
+                "tools": ["search_docs"],
+                "default": False,
+            },
+        )
+        assert rest_save.status_code == 200
+
+        upserted_raw = await _execute_mcp_service_tool(
+            "sys_mcp_service_upsert",
+            json.dumps(
+                {
+                    "service_id": "docs",
+                    "title": "Docs Updated",
+                    "url": "https://docs.example.test/mcp",
+                    "auth": "api_key",
+                    "tools": ["search_docs"],
                     "default": True,
                 }
             ),
@@ -373,6 +496,7 @@ async def test_runner_dispatch_crud_test_and_zero_secret_leak(
         assert secret_val not in upserted_raw
         upserted = json.loads(upserted_raw)
         assert upserted["service"]["secret_set"] is True
+        assert upserted["service"]["default"] is True
 
         # Get never returns secret
         got_raw = await _execute_mcp_service_tool(

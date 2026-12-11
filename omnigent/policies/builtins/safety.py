@@ -422,13 +422,13 @@ def ask_on_mcp_service_sensitive_write(event: PolicyEvent) -> PolicyResponse:
             "reason": f"Agent wants to remove MCP service {service_id!r}. Approve?",
         }
     actions: list[str] = []
-    raw_secret = args.get("secret")
-    if isinstance(raw_secret, str) and raw_secret != "":
-        actions.append("set or replace API key/token")
-    elif raw_secret is not None and raw_secret != "":
+    if "secret" in args:
         return {
             "result": "DENY",
-            "reason": "Invalid sys_mcp_service_upsert call: secret must be a string",
+            "reason": (
+                "Raw secrets cannot be passed to sys_mcp_service_upsert; "
+                "ask the user to enter the secret directly in Settings -> MCP."
+            ),
         }
     if "clear_secret" in args and not isinstance(args["clear_secret"], bool):
         return {
@@ -439,14 +439,12 @@ def ask_on_mcp_service_sensitive_write(event: PolicyEvent) -> PolicyResponse:
         actions.append("clear saved API key/token")
     oauth = args.get("oauth")
     if isinstance(oauth, dict):
-        raw_cs = oauth.get("client_secret")
-        if isinstance(raw_cs, str) and raw_cs != "":
-            actions.append("set or replace OAuth client secret")
-        elif raw_cs is not None and raw_cs != "":
+        if "client_secret" in oauth:
             return {
                 "result": "DENY",
                 "reason": (
-                    "Invalid sys_mcp_service_upsert call: oauth.client_secret must be a string"
+                    "Raw OAuth client secrets cannot be passed to sys_mcp_service_upsert; "
+                    "ask the user to enter the secret directly in Settings -> MCP."
                 ),
             }
         if "clear_client_secret" in oauth and not isinstance(oauth["clear_client_secret"], bool):

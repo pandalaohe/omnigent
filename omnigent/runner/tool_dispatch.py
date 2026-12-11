@@ -9478,6 +9478,12 @@ _MCP_ADMIN_STATUS_CODES: dict[int, str] = {
 }
 
 
+_MCP_SECRET_UI_GUIDANCE = (
+    "Agent tools cannot accept raw API keys or OAuth client secrets. "
+    "Ask the user to enter or replace the secret directly in Settings -> MCP."
+)
+
+
 def _sanitized_mcp_admin_error(resp: httpx.Response) -> str:
     """Return a credential-safe error payload for failed MCP admin REST calls.
 
@@ -9509,7 +9515,10 @@ def _sanitized_mcp_admin_error(resp: httpx.Response) -> str:
                 if joined in _SAFE_MCP_ADMIN_FIELDS and joined not in invalid_fields:
                     invalid_fields.append(joined)
         if invalid_fields:
-            payload["invalid_fields"] = sorted(dict.fromkeys(invalid_fields))
+            deduped = sorted(dict.fromkeys(invalid_fields))
+            payload["invalid_fields"] = deduped
+            if any(field in {"secret", "oauth.client_secret"} for field in deduped):
+                payload["next_step"] = _MCP_SECRET_UI_GUIDANCE
     return json.dumps(payload)
 
 
@@ -9563,13 +9572,19 @@ async def _execute_mcp_service_tool(
             return json.dumps(resp.json())
 
         if tool_name == "sys_mcp_service_test":
+            if "secret" in args:
+                return json.dumps(
+                    {
+                        "error": "secret_not_allowed_in_tool",
+                        "message": _MCP_SECRET_UI_GUIDANCE,
+                    }
+                )
             allowed_test = {
                 "service_id",
                 "url",
                 "auth",
                 "header",
                 "header_format",
-                "secret",
                 "token_env",
                 "timeout",
                 "allow_http",
@@ -9590,6 +9605,14 @@ async def _execute_mcp_service_tool(
             return json.dumps(resp.json())
 
         if tool_name == "sys_mcp_service_upsert":
+            oauth_arg = args.get("oauth")
+            if "secret" in args or (isinstance(oauth_arg, dict) and "client_secret" in oauth_arg):
+                return json.dumps(
+                    {
+                        "error": "secret_not_allowed_in_tool",
+                        "message": _MCP_SECRET_UI_GUIDANCE,
+                    }
+                )
             service_id = args.get("service_id")
             if not isinstance(service_id, str) or not service_id.strip():
                 raise ValueError("sys_mcp_service_upsert requires 'service_id'")

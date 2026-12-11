@@ -94,7 +94,9 @@ class SysMcpServiceTestTool(Tool):
         return (
             "Test an MCP service or unsaved draft by running tools/list and returning the "
             "discovered tool names. Pass service_id to reuse a saved service's URL or stored "
-            "secret without re-supplying it. Requires deployment admin access."
+            "secret without supplying raw credentials. Agent tools never accept raw secrets: "
+            "use auth='env' with token_env, or ask the user to save the secret in "
+            "Settings -> MCP first. Requires deployment admin access."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -122,7 +124,6 @@ class SysMcpServiceTestTool(Tool):
                         },
                         "header": {"type": "string"},
                         "header_format": {"type": "string", "enum": ["bearer", "raw"]},
-                        "secret": {"type": "string"},
                         "token_env": {"type": "string"},
                         "timeout": {"type": "integer", "minimum": 1, "maximum": 300},
                         "allow_http": {"type": "boolean"},
@@ -146,8 +147,12 @@ class SysMcpServiceUpsertTool(Tool):
         return (
             "Create or update a server-wide MCP service live in Settings (applies immediately "
             "without restart), or set takeover_file=true to copy a file-defined service into "
-            "Settings. Setting, replacing, or clearing a secret (secret or oauth.client_secret) "
-            "requires user approval. Never returns secret values. Requires admin access."
+            "Settings. Raw secret values (API keys or OAuth client secrets) are never accepted "
+            "by agent tools so secrets stay out of model context and session history: use "
+            "token_env or oauth.client_secret_env for server env vars, or ask the user to enter "
+            "the secret directly in Settings -> MCP. Clearing a saved secret (clear_secret or "
+            "oauth.clear_client_secret) or dynamic OAuth registration requires user approval. "
+            "Never returns secret values. Requires admin access."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -173,10 +178,6 @@ class SysMcpServiceUpsertTool(Tool):
                         "auth": {"type": "string", "enum": _AUTH_ENUM},
                         "header": {"type": "string"},
                         "header_format": {"type": "string", "enum": ["bearer", "raw"]},
-                        "secret": {
-                            "type": "string",
-                            "description": "Typed API key/token for auth=api_key (encrypted).",
-                        },
                         "clear_secret": {"type": "boolean"},
                         "token_env": {"type": "string"},
                         "oauth": {
@@ -185,7 +186,6 @@ class SysMcpServiceUpsertTool(Tool):
                                 "authorize_url": {"type": "string"},
                                 "token_url": {"type": "string"},
                                 "client_id": {"type": "string"},
-                                "client_secret": {"type": "string"},
                                 "clear_client_secret": {"type": "boolean"},
                                 "client_secret_env": {"type": "string"},
                                 "scopes": {"type": "array", "items": {"type": "string"}},
