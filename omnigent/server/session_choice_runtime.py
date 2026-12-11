@@ -1232,6 +1232,7 @@ def _context_request(
     independent: bool = False,
     master: dict | None = None,
     project_config: dict | None = None,
+    calling_project_config: Any = _UNSET,
     block_host: str | None = None,
     use_block_host: bool = False,
     additional_agents: tuple[str, ...] = (),
@@ -1354,6 +1355,7 @@ def _context_request(
         for agent, harness in catalog_harnesses.items()
         if (ids := usable_catalog(records.get(harness or ""))) is not None
     }
+    calling_config = project_config if calling_project_config is _UNSET else calling_project_config
     calling_models = {}
     if resolve_legacy_models:
         from omnigent.calling_defaults import check_offered, resolve_calling
@@ -1364,7 +1366,7 @@ def _context_request(
             resolution = resolve_calling(
                 explicit={"agent_id": agent},
                 explicit_fields={"agent_id"},
-                project_config=project_config,
+                project_config=calling_config,
                 master=master or {},
                 host_id=host,
                 agent_harness=harnesses.get,
@@ -1383,6 +1385,10 @@ def _context_request(
                 row_id=evidence.row_id,
             ):
                 evidence = replace(evidence, outcome="missing")
+            elif evidence.target is None and evidence.outcome == "missing":
+                # Claude CLI aliases can launch even when the catalog only
+                # advertises the concrete model. Use the shared check above.
+                evidence = replace(evidence, outcome="unverified")
             calling_models[agent] = evidence
     effective_models = {}
     if settings.schema_version == 2:
@@ -1392,7 +1398,7 @@ def _context_request(
             resolution = resolve_calling(
                 explicit={"agent_id": agent},
                 explicit_fields={"agent_id"},
-                project_config=project_config,
+                project_config=calling_config,
                 master=master or {},
                 host_id=host,
                 agent_harness=lambda _, bound_harness=harness: bound_harness,
@@ -2113,6 +2119,7 @@ async def admit_create(
     user_id: str | None,
     *,
     project: Any = _UNSET,
+    calling_project: Any = _UNSET,
 ) -> AsyncIterator[CreateChoice | _AdmitBodyOverride | None]:
     from omnigent.calling_defaults import default_agent_for_host_or_legacy
     from omnigent.runner.routing import routing_host_id
@@ -2175,6 +2182,8 @@ async def admit_create(
         )
         projects = getattr(app.state, "project_store", None)
         project = projects.get(project_id, user_id=user_id) if projects and project_id else None
+    if calling_project is _UNSET:
+        calling_project = project
     override = (
         (project.config.get("orchestration") or {}).get("session_choice") if project else None
     )
@@ -2344,6 +2353,7 @@ async def admit_create(
             caller,
             user_id=user_id,
             project_config=project.config if project else None,
+            calling_project_config=calling_project.config if calling_project else None,
             load_controls=True,
             managed=body.host_type == "managed",
             sandbox_provider=body.sandbox_provider,
@@ -2460,10 +2470,17 @@ async def admit_create(
                             settings, link, pool, product, request, host=host, work_type=work.id
                         )
                 else:
-                    configured_model = await _named_calling_model(
-                        app, body, project, user_id, host
-                    )
+                    configured_model = None
                     seed = saved_link if saved_link is not None else Link(agent=body.agent_id)
+                    if not needs_route_model(
+                        settings,
+                        seed,
+                        request.products.get(seed.agent_id),
+                        request.provider_groups,
+                    ):
+                        configured_model = await _named_calling_model(
+                            app, body, calling_project, user_id, host
+                        )
                     if configured_model is not None:
                         probe_link = seed.model_copy(update={"model": configured_model.model})
                         object.__setattr__(probe_link, "_model_resolution", configured_model)

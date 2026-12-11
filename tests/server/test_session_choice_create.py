@@ -870,7 +870,9 @@ async def test_codex_default_route_is_admitted_against_its_actual_tile(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("model_source", ["explicit", "agent-default", "missing"])
+@pytest.mark.parametrize(
+    "model_source", ["explicit", "agent-default", "missing", "master-other-pool"]
+)
 async def test_codex_meter_sessions_persist_through_create_queue_and_stop_targets(
     choice_env, db_uri, monkeypatch, model_source
 ):
@@ -887,6 +889,12 @@ async def test_codex_meter_sessions_persist_through_create_queue_and_stop_target
         "route-primary": "pool-primary",
         "route-secondary": "pool-secondary",
     }
+    if model_source == "master-other-pool":
+        env.prefs.patch_namespace(
+            RESERVED_USER_LOCAL,
+            "calling_defaults",
+            {HOST: {"codex-native": {"model": "route-secondary/gpt-example"}}},
+        )
     monkeypatch.setattr(
         "omnigent.server.routes._sessions.helpers._resolve_harness_impl",
         lambda *a, **kw: "codex-native",
@@ -915,11 +923,13 @@ async def test_codex_meter_sessions_persist_through_create_queue_and_stop_target
     children = []
     monkeypatch.setattr(
         "omnigent.server.routes._sessions.helpers._resolve_llm_model",
-        lambda *a, **kw: None if model_source == "missing" else "gpt-example",
+        lambda *a, **kw: (
+            None if model_source in {"missing", "master-other-pool"} else "gpt-example"
+        ),
     )
     for _ in range(3):
         response = await create(env)
-        if model_source == "missing":
+        if model_source in {"missing", "master-other-pool"}:
             assert response.status_code == 409, response.text
             assert response.json()["detail"]["reason"] == "Choose a model for this Codex route"
             return
@@ -4071,7 +4081,11 @@ async def test_create_with_named_agent_resolves_omitted_calling_fields(
 
 
 @pytest.mark.parametrize("link_model", ["opus", None])
-async def test_routed_child_without_project_inherits_master_effort(claude_choice_env, link_model):
+async def test_routed_child_without_project_inherits_master_effort(
+    claude_choice_env, db_uri, link_model
+):
+    from omnigent.stores.host_model_catalog_cache_store import HostModelCatalogCacheStore
+
     env = claude_choice_env
     save_claude_link(env, 1, link_model)
     env.prefs.patch_namespace(
@@ -4079,6 +4093,11 @@ async def test_routed_child_without_project_inherits_master_effort(claude_choice
         "calling_defaults",
         {HOST: {"claude-native": {"effort": "xhigh", "model": "sonnet"}}},
     )
+    catalogs = HostModelCatalogCacheStore(db_uri)
+    catalogs.upsert(
+        HOST, "claude-native", [{"id": "claude-sonnet-5-5", "isDefault": True}], int(time.time())
+    )
+    env.app.state.host_model_catalog_cache_store = catalogs
 
     response = await create(env, agent_id=env.claude_agent_id)
 
@@ -4264,34 +4283,37 @@ async def test_child_choice_effort_respects_explicit_null(claude_choice_env):
 
 
 @pytest.mark.asyncio
-async def test_child_choice_effort_uses_workspace_project(claude_choice_env, monkeypatch):
+@pytest.mark.parametrize("named", [False, True])
+async def test_child_choice_effort_uses_workspace_project(claude_choice_env, monkeypatch, named):
     from omnigent.server.routes._sessions import orchestration
 
     env = claude_choice_env
-    save_claude_link(env, 2, "opus")
+    save_claude_link(env, 1 if named else 2, None if named else "opus")
     source, target = (
         env.projects.create(
             project_id,
             name,
             None,
             config=claude_calling_defaults(
-                env.claude_agent_id, {"model": "opus", "effort": effort}
+                env.claude_agent_id, {"model": model, "effort": effort}
             ),
         )
-        for project_id, name, effort in (
-            ("c" * 32, "Source project", "xhigh"),
-            ("d" * 32, "Workspace project", "high"),
+        for project_id, name, model, effort in (
+            ("c" * 32, "Source project", "opus", "xhigh"),
+            ("d" * 32, "Workspace project", "sonnet" if named else "opus", "high"),
         )
     )
     env.store.set_conversation_project(env.parent.id, source.id)
     env.app.state.host_registry = SimpleNamespace(get=lambda _: None)
     monkeypatch.setattr(orchestration, "project_owning_workspace", AsyncMock(return_value=target))
 
-    response = await create(env, workspace="/opt/work/target")
+    named_args = {"agent_id": env.claude_agent_id, "user_named": True} if named else {}
+    response = await create(env, workspace="/opt/work/target", **named_args)
 
     assert response.status_code == 201, response.text
     body = response.json()
     assert body["project_id"] == target.id
+    assert body["model_override"] == ("sonnet" if named else "opus")
     assert body["reasoning_effort"] == "high"
     assert body["session_choice"]["effortSource"] == "project_host"
 

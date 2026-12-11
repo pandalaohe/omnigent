@@ -1893,14 +1893,14 @@ def _catalog_for_model_lookup(
 
 
 def resolved_link(settings: SessionChoice, link: Link, request: ChoiceRequest) -> Link:
-    if link.model is None and (default := request.calling_models.get(link.agent_id)) is not None:
-        link = link.model_copy(update={"model": default.model})
-        object.__setattr__(link, "_model_resolution", default)
-        return link
     if needs_route_model(
         settings, link, request.products.get(link.agent_id), request.provider_groups
     ):
         link = link.model_copy(update={"model": request.default_models.get(link.agent_id)})
+    elif link.model is None and (default := request.calling_models.get(link.agent_id)) is not None:
+        link = link.model_copy(update={"model": default.model})
+        object.__setattr__(link, "_model_resolution", default)
+        return link
     if link.model is not None:
         from omnigent.server.model_resolution import resolve_catalog_model
 

@@ -18961,20 +18961,35 @@ async def _create_session_from_existing_agent(
             conversation_store, agent_store, runner_router, body, request, **kwargs
         )
     if not getattr(body, "require_work_type", False):
-        caller_id = body.parent_session_id or kwargs.get("created_by_session_id")
-        caller = (
-            await asyncio.to_thread(conversation_store.get_conversation, caller_id)
-            if caller_id
-            else None
+        user_id = kwargs.get("user_id")
+        project_ctx = await _resolve_create_project_context(
+            conversation_store=conversation_store,
+            body=body,
+            request=request,
+            user_id=user_id,
+            project_store=kwargs.get("project_store")
+            or getattr(request.app.state, "project_store", None),
+            created_by_project_id=kwargs.get("created_by_project_id"),
         )
-        async with admit_create(request.app, body, caller, kwargs.get("user_id")) as selection:
+        caller = project_ctx.parent_conv
+        source_id = kwargs.get("created_by_session_id")
+        if caller is None and body.parent_session_id is None and source_id is not None:
+            caller = await asyncio.to_thread(conversation_store.get_conversation, source_id)
+        async with admit_create(
+            request.app,
+            project_ctx.body,
+            caller,
+            user_id,
+            calling_project=project_ctx.effective_project,
+        ) as selection:
             return await _create_session_from_existing_agent_impl(
                 conversation_store,
                 agent_store,
                 runner_router,
-                selection.body if selection else body,
+                selection.body if selection else project_ctx.body,
                 request,
                 choice_admission=selection if isinstance(selection, CreateChoice) else None,
+                pre_resolved_context=project_ctx,
                 **kwargs,
             )
 
