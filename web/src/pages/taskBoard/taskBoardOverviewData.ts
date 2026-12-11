@@ -3,6 +3,7 @@ import type { BoardTask, TaskProgress } from "./taskBoardData";
 import { readBoardJson, useBoardReadScope } from "./taskBoardRead";
 import type { BoardSchedule, BoardSession } from "./taskBoardNative";
 import { useBoardCadence } from "./taskBoardPreferences";
+import type { BoardDocFile, DocKind } from "./taskBoardDocumentsData";
 import { DAY, HOUR } from "./taskBoardRouteData";
 import { collectActionableSessionPrompts, sessionReplyTier } from "./boardAttentionData";
 
@@ -102,6 +103,12 @@ export interface OverviewSessionCounts {
   by_project: { project: string | null; stopped: number; moving: number }[];
 }
 
+export interface DocsTodaySummary {
+  n: number;
+  by_kind: Record<DocKind, number>;
+  rows: BoardDocFile[];
+}
+
 export interface OverviewResponse {
   asOf: string;
   project: string | null;
@@ -126,6 +133,7 @@ export interface OverviewResponse {
   timeline: OverviewTimeline;
   projects: OverviewProjectStats[];
   sessions?: OverviewSessionCounts;
+  docs_today?: DocsTodaySummary;
 }
 
 export type WaitKindId = "card" | "reply" | "decide" | "stall";
@@ -711,6 +719,13 @@ export function useTaskBoardOverview(
       const params = new URLSearchParams();
       if (project) params.set("project", project);
       if (project && series != null) params.set("group", series);
+      if (!project) {
+        const now = new Date();
+        params.set(
+          "since",
+          new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString(),
+        );
+      }
       const qs = params.toString();
       return readBoardJson<OverviewResponse>(`/v1/me/tasks/overview${qs ? `?${qs}` : ""}`, signal);
     },

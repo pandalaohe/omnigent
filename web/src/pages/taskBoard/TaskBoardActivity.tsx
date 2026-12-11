@@ -7,7 +7,7 @@ import type { SourceCache } from "./taskBoardSnapshotData";
 import { readBoardJson, type BoardData, type BoardTask, type TaskSource } from "./taskBoardData";
 import type { BoardSession } from "./taskBoardNative";
 import { localDay } from "./taskBoardActivityData";
-import { TaskBoardHistory } from "./TaskBoardHistory";
+import { TaskBoardHistory, type HistoryScope } from "./TaskBoardHistory";
 import { TaskBoardToday } from "./TaskBoardToday";
 import { t } from "./taskBoardText";
 import "./taskBoardActivity.css";
@@ -31,7 +31,7 @@ export function TaskBoardActivity({
   sourceCaches?: Record<string, SourceCache>;
   sources?: TaskSource[];
   hiddenSources?: string[];
-  historyScope?: { project?: string; group?: string };
+  historyScope?: HistoryScope;
 }) {
   const cadence = useBoardCadence(),
     info = useServerInfo();

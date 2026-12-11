@@ -19,6 +19,19 @@ import { DEFAULT_PAGE_UNITS } from "./boardPaging";
 
 export const BOARD_PREFERENCES_KEY = TASK_BOARD_STORAGE_KEY;
 export const QUOTA_ORDER_LIMIT = 64;
+export const DOC_FILTER_LIMIT = 20;
+export const docFilterKinds = ["all", "html", "md", "image", "pdf", "other"] as const;
+export type DocFilterKind = (typeof docFilterKinds)[number];
+export const docFilterTimes = ["today", "7d", "all"] as const;
+export type DocFilterTime = (typeof docFilterTimes)[number];
+export interface BoardDocFilter {
+  id: string;
+  name: string;
+  q: string;
+  suffix: string;
+  kind: DocFilterKind;
+  time: DocFilterTime;
+}
 export const boardViews = [
   "overview",
   "sessions",
@@ -75,6 +88,7 @@ export interface BoardPreferences {
   laneOrder: string[];
   savedViews: SavedBoardView[];
   savedFilters: SavedBoardFilter[];
+  docFilters?: BoardDocFilter[];
   doneDays: number;
   doneMin: number;
   maxUnits: number;
@@ -142,6 +156,26 @@ function savedFilters(value: unknown): SavedBoardFilter[] {
           : [];
       })
     : [];
+}
+function parseDocFilters(value: unknown): BoardDocFilter[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  return value
+    .flatMap((item) => {
+      const entry = record(item);
+      const id = typeof entry.id === "string" ? entry.id.trim() : "";
+      const name = typeof entry.name === "string" ? entry.name.trim() : "";
+      if (!id || id.length > 64 || !name || name.length > 40) return [];
+      const q = typeof entry.q === "string" ? entry.q.slice(0, 200) : "";
+      const suffix = typeof entry.suffix === "string" ? entry.suffix.slice(0, 200) : "";
+      const kind = docFilterKinds.includes(entry.kind as DocFilterKind)
+        ? (entry.kind as DocFilterKind)
+        : "all";
+      const time = docFilterTimes.includes(entry.time as DocFilterTime)
+        ? (entry.time as DocFilterTime)
+        : "7d";
+      return [{ id, name, q, suffix, kind, time }];
+    })
+    .slice(0, DOC_FILTER_LIMIT);
 }
 function savedViews(value: unknown): SavedBoardView[] {
   return Array.isArray(value)
@@ -235,6 +269,7 @@ function readPreferences(): { preferences: BoardPreferences; storage: StorageSta
         laneOrder: strings(value.laneOrder),
         savedFilters: savedFilters(value.savedFilters),
         savedViews: savedViews(value.savedViews),
+        docFilters: parseDocFilters(value.docFilters),
         doneDays: bounded(value.doneDays, 0, 90, boardDefaults.doneDays),
         doneMin: bounded(value.doneMin, 0, 50, boardDefaults.doneMin),
         maxUnits: bounded(value.maxUnits, 1, 50, boardDefaults.maxUnits),

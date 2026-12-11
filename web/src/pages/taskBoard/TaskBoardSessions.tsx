@@ -28,6 +28,8 @@ import { getCurrentUserId } from "@/lib/identity";
 import { downloadSessionFile } from "@/lib/filesApi";
 import { triggerBrowserDownload } from "@/hooks/useFileContent";
 import { readBoardJson, useBoardReadScope } from "./taskBoardRead";
+import { TaskSessionDocumentsBlock } from "./TaskBoardCardDocuments";
+import type { DocJumpTarget } from "./taskBoardDocumentsData";
 import {
   isMovingState,
   isStoppedState,
@@ -456,6 +458,7 @@ export function TaskBoardSessionDetail({
   sessionActions,
   sourceCaches,
   sidePanel,
+  onOpenDocuments,
 }: {
   sessionId: string;
   seed?: BoardSession;
@@ -465,6 +468,7 @@ export function TaskBoardSessionDetail({
   tasks: BoardTask[];
   sourceCaches?: Record<string, SourceCache>;
   sidePanel: ReturnType<typeof useBoardSidePanel>;
+  onOpenDocuments?: (target: DocJumpTarget) => void;
 }) {
   const client = useQueryClient();
   const navigate = useNavigate();
@@ -999,6 +1003,8 @@ export function TaskBoardSessionDetail({
           </div>
         </div>
       )}
+
+      <TaskSessionDocumentsBlock tasks={mergedBoundTasks} onOpenDocuments={onOpenDocuments} />
 
       {archived && sessionActions ? (
         <ArchivedSessionDocuments sessionId={sessionId} />

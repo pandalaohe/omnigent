@@ -45,6 +45,8 @@ import {
 } from "./taskBoardPresentation";
 import { BoardAgentLogo } from "./BoardIdentityMark";
 import { TaskSourceDetails } from "./TaskSourceDetails";
+import { TaskCardDocumentsBlock } from "./TaskBoardCardDocuments";
+import type { DocJumpTarget } from "./taskBoardDocumentsData";
 import { TaskBoardFoldText } from "./TaskBoardFoldText";
 import {
   BoardRequestLink,
@@ -143,6 +145,7 @@ export function TaskBoardDetail({
   selectedSessionId,
   inSidePanel = false,
   followSeries,
+  onOpenDocuments,
 }: {
   task: BoardTask;
   tasks: BoardTask[];
@@ -157,6 +160,7 @@ export function TaskBoardDetail({
     pending?: boolean;
     onToggle: () => void;
   };
+  onOpenDocuments?: (target: DocJumpTarget) => void;
 }) {
   const cadence = useBoardCadence();
   const client = useQueryClient();
@@ -853,15 +857,22 @@ export function TaskBoardDetail({
       {inSidePanel && relationsBlock}
       {sessionsBlock}
       {checklistBlock}
-      <TaskSourceDetails
-        display={display}
-        part={inSidePanel ? "files" : undefined}
-        fallbackHost={fallbackHost}
-        openSessions={openSessions}
-        hosts={hosts}
-        aliases={hostAliases}
-        hasParent={hasParent}
+      <TaskCardDocumentsBlock
+        task={current}
+        onOpenDocuments={onOpenDocuments}
+        fallback={
+          <TaskSourceDetails
+            display={display}
+            part="files"
+            fallbackHost={fallbackHost}
+            openSessions={openSessions}
+            hosts={hosts}
+            aliases={hostAliases}
+            hasParent={hasParent}
+          />
+        }
       />
+      {!inSidePanel && <TaskSourceDetails display={display} part="details" hasParent={hasParent} />}
       {inSidePanel ? (
         <TaskBoardFold id={`more:${id}`} className="tb-dc-more" summary={t("detail.more")}>
           {facts}

@@ -54,6 +54,8 @@ import {
   useBoardAppearance,
 } from "./TaskBoardDisplaySettings";
 import { TaskBoardDetail } from "./TaskBoardDetail";
+import { TaskBoardDocuments } from "./TaskBoardDocuments";
+import type { DocJumpTarget } from "./taskBoardDocumentsData";
 import { TaskBoardRoutes } from "./TaskBoardRoutes";
 import { taskScopeGroupId, taskScopeProjectKey } from "./taskBoardTreeModel";
 import {
@@ -195,6 +197,7 @@ function TaskBoardContent({
   const mobile = useIsMobileViewport();
   const queryClient = useQueryClient();
   const [followToggling, setFollowToggling] = useState(false);
+  const [docJump, setDocJump] = useState<DocJumpTarget | null>(null);
   const [unattendedMarks, setUnattendedMarks] = useBoardTabState<ReadonlyMap<string, string>>(
     "overview.unattendedMarks",
     () => new Map(),
@@ -208,6 +211,9 @@ function TaskBoardContent({
   const overviewScope = isTimeline ? timelineRoute.scope : null;
 
   const overviewQuery = useTaskBoardOverview(overviewScope, true, timelineRoute.series);
+  const documentsAvailable = view === "documents" || Boolean(overviewQuery.data?.docs_today);
+  const historyQuery =
+    view === "history" ? new URLSearchParams(location.hash.slice(1)).get("q") : null;
   const tasksQuery = useTaskBoardData(!isOverviewSurface && !isTreeSurface && view !== "documents");
   const sessionsQuery = useBoardSessions();
   const system = useBoardSystem();
@@ -552,7 +558,7 @@ function TaskBoardContent({
   );
 
   const switchTab = useCallback(
-    (nextView: BoardPage, filters?: BoardFilters, timelineHash?: string) => {
+    (nextView: BoardPage, filters?: BoardFilters, targetHash?: string) => {
       setSidePanelContextTasks([]);
       const saved = tabRoutes.get(nextView);
       const search = writeBoardFilters(
@@ -560,7 +566,7 @@ function TaskBoardContent({
         filters ?? readBoardFilters(new URLSearchParams(saved?.search)),
       ).toString();
       const hash =
-        timelineHash ??
+        targetHash ??
         (nextView === view
           ? location.hash
           : saved?.hash || (nextView === "timeline" ? "#tab=tl" : `#tab=${nextView}`));
@@ -613,11 +619,12 @@ function TaskBoardContent({
   );
 
   const handleOpenHistory = useCallback(
-    (projectKey: string, groupId: string) => {
-      switchTab("history", {
-        project: projectKey || undefined,
-        group: projectKey ? groupId : groupId || undefined,
-      });
+    (projectKey: string, groupId: string | undefined, query?: string) => {
+      switchTab(
+        "history",
+        { project: projectKey || undefined, group: groupId },
+        query ? `#${new URLSearchParams({ tab: "history", q: query })}` : "#tab=history",
+      );
     },
     [switchTab],
   );
@@ -628,7 +635,20 @@ function TaskBoardContent({
       ? sessionCounts.moving.running + sessionCounts.moving.background + sessionCounts.moving.timer
       : mergedOverview?.runningSessionCount,
     routes: mergedOverview?.overview.tiles.now,
+    documents: overviewQuery.data?.docs_today?.n,
   };
+
+  const openDocuments = useCallback(
+    (target?: DocJumpTarget) => {
+      if (target) setDocJump(target);
+      if (view === "documents") {
+        sidePanel.close();
+      } else {
+        switchTab("documents");
+      }
+    },
+    [view, sidePanel, switchTab],
+  );
 
   const scopeTitle = useMemo(() => {
     if (!overviewScope || !overviewQuery.data) return null;
@@ -848,6 +868,7 @@ function TaskBoardContent({
             onExpandTimeline={() => openTimelinePage(null)}
             onSelectTask={openTaskRefInPanel}
             onSelectProject={handleSelectProject}
+            onOpenDocuments={documentsAvailable ? openDocuments : undefined}
           />
         ) : null
       ) : null}
@@ -859,7 +880,24 @@ function TaskBoardContent({
             {t("board.sourceUpdating")}
           </p>
         )}
-      {view === "documents" && <section aria-label={t("view.documents")} />}
+      {view === "documents" && (
+        <TaskBoardDocuments
+          sessions={prompts.sessions}
+          hosts={system.data?.hosts ?? []}
+          preferences={preferences}
+          updatePreferences={updatePreferences}
+          jumpTarget={docJump}
+          onConsumeJump={() => setDocJump(null)}
+          onOpenTask={(target) => {
+            if ("source" in target) openTaskRefInPanel(target);
+            else sidePanel.open(taskIdentity(target));
+          }}
+          onOpenSession={openSessionInPanel}
+          onOpenHistory={({ project, group, query }) =>
+            handleOpenHistory(project ?? "", group, query)
+          }
+        />
+      )}
       {(["history", "today"] as const).map((activityView) =>
         view === activityView && tasksQuery.data ? (
           <TaskBoardActivity
@@ -868,8 +906,14 @@ function TaskBoardContent({
             hiddenSources={activityView === "history" ? preferences.hiddenSources : []}
             historyScope={
               activityView === "history" &&
-              (boardFilters.filters.project || boardFilters.filters.group !== undefined)
-                ? { project: boardFilters.filters.project, group: boardFilters.filters.group }
+              (boardFilters.filters.project ||
+                boardFilters.filters.group !== undefined ||
+                historyQuery)
+                ? {
+                    project: boardFilters.filters.project,
+                    group: boardFilters.filters.group,
+                    query: historyQuery ?? undefined,
+                  }
                 : undefined
             }
             sourceCaches={tasksQuery.data?.sourceCaches}
@@ -1035,6 +1079,7 @@ function TaskBoardContent({
               tasks={tasks}
               sourceCaches={tasksQuery.data?.sourceCaches}
               sidePanel={sidePanel}
+              onOpenDocuments={documentsAvailable ? openDocuments : undefined}
             />
           ) : linkedTask ? (
             <TaskBoardDetail
@@ -1055,6 +1100,7 @@ function TaskBoardContent({
                 sidePanel.openNested(taskIdentity(task));
               }}
               onClose={sidePanel.close}
+              onOpenDocuments={documentsAvailable ? openDocuments : undefined}
             />
           ) : singleItemQuery.isError ? (
             <ReadFailure

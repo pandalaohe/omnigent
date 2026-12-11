@@ -161,6 +161,7 @@ export function useTaskBoardLayers(canonicalSearch?: string) {
   return {
     item,
     top,
+    hasSheet: layers.some((layer) => layer.kind === "sheet"),
     canStepBack:
       top?.kind === "panel" && (panelIndex < layers.length - 1 || top.fromLinkedPanel === true),
     openPanel,

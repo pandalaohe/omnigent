@@ -1634,7 +1634,9 @@ it("defaults to Overview with one task request and opens Timeline as a board tab
   const overview = await screen.findByRole("region", { name: "Overview" });
   expect(overview).toBeVisible();
   const taskCalls = mocks.tasks.mock.calls.map(([path]) => String(path));
-  expect(taskCalls).toEqual(["/v1/me/tasks/overview"]);
+  const today = new Date();
+  const midnight = new Date(today.getFullYear(), today.getMonth(), today.getDate()).toISOString();
+  expect(taskCalls).toEqual([`/v1/me/tasks/overview?${new URLSearchParams({ since: midnight })}`]);
 
   fireEvent.click(within(overview).getByRole("button", { name: "Expand" }));
   const tlPage = await screen.findByRole("region", { name: "Timeline · All projects" });
@@ -1915,7 +1917,9 @@ it("loads Overview and Timeline for a resolved anonymous viewer", async () => {
   expect(await screen.findByRole("option", { name: "Local project" })).toBeVisible();
   const timeline = screen.getByRole("region", { name: "Timeline · All projects" });
   expect(timeline.querySelector(".tb-tl")).toBeVisible();
-  expect(mocks.tasks).toHaveBeenCalledWith("/v1/me/tasks/overview");
+  expect(mocks.tasks).toHaveBeenCalledWith(
+    expect.stringMatching(/^\/v1\/me\/tasks\/overview\?since=/),
+  );
   expect(mocks.tasks).toHaveBeenCalledWith("/v1/me/tasks/tree");
 });
 

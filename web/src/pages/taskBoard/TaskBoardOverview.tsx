@@ -26,6 +26,8 @@ import { closeNativeTask, patchNativeTask, reopenNativeTask } from "./taskAttent
 import { readBoardJson } from "./taskBoardRead";
 import type { BoardTask } from "./taskBoardData";
 import { TaskBoardStoppedList, type StoppedListProps } from "./TaskBoardStopped";
+import { TaskBoardDocumentsToday } from "./TaskBoardDocumentsToday";
+import type { DocJumpTarget } from "./taskBoardDocumentsData";
 
 export function unattendedTaskRevision(task: { updated?: string | null; sequence?: number }) {
   return JSON.stringify([task.updated ? Date.parse(task.updated) : null, task.sequence ?? 0]);
@@ -192,6 +194,7 @@ export function TaskBoardOverview({
   onExpandTimeline,
   onSelectTask,
   onSelectProject,
+  onOpenDocuments,
 }: {
   merged: MergedOverview;
   hosts: SystemStatusHost[];
@@ -209,6 +212,7 @@ export function TaskBoardOverview({
   onExpandTimeline: () => void;
   onSelectTask: (target: TimelineTarget) => void;
   onSelectProject: (projectKey: string) => void;
+  onOpenDocuments?: (target?: DocJumpTarget) => void;
 }) {
   const [quietOpen, setQuietOpen] = useBoardTabState("overview.quietOpen", false);
   const { overview, stalledCount, activeProjects, quietProjects } = merged;
@@ -368,6 +372,12 @@ export function TaskBoardOverview({
             </span>
           </div>
         </section>
+
+        <TaskBoardDocumentsToday
+          docsToday={overview.docs_today}
+          preferences={preferences}
+          onOpenDocuments={onOpenDocuments}
+        />
       </div>
 
       <TaskBoardHostRail

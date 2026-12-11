@@ -4009,3 +4009,37 @@ def test_settings_model_providers_compact_split(
         path=str(shot_dir / f"lay010-s5-create-{lang}-{width}.png"),
         full_page=True,
     )
+
+
+@pytest.mark.parametrize(("width", "height"), [(1440, 900), (1180, 860), (390, 844)])
+def test_task_board_documents_layout(
+    page: Page,
+    browser_contract: BrowserContract,
+    appearance_url: str,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    from tests.browser_ui.test_task_board_documents import _setup_documents_contract
+
+    _setup_documents_contract(browser_contract)
+    shots = Path(output_path)
+    page.set_viewport_size({"width": width, "height": height})
+    page.goto(appearance_url + "/frame/task-board#tab=documents")
+
+    docs_root = page.get_by_test_id("task-board-documents")
+    expect(docs_root).to_be_visible()
+    task_btn = docs_root.get_by_role("button", name=re.compile("Documents web"))
+    expect(task_btn).to_be_visible()
+    task_btn.click()
+    md_btn = docs_root.get_by_role("button", name=re.compile("design-r6.md"))
+    expect(md_btn).to_be_visible()
+    md_btn.click()
+    expect(docs_root.get_by_role("heading", name="design-r6.md")).to_be_visible()
+
+    assert_layout(docs_root, f"task-board-documents-{width}", shots)
+    page.screenshot(path=str(shots / f"task-board-documents-{width}.png"), full_page=True)
+    if width < 720:
+        docs_root.get_by_role("button", name="Back").click()
+        assert_layout(docs_root, f"task-board-documents-list-{width}", shots)
+        page.screenshot(path=str(shots / f"task-board-documents-list-{width}.png"), full_page=True)

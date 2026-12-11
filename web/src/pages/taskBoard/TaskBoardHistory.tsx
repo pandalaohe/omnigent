@@ -50,11 +50,18 @@ function useProjectLabels(sources: TaskSource[] | undefined) {
   }, [projects, sources]);
 }
 
-function scopeFilters(scope?: { project?: string; group?: string }): HistoryFilters {
+export interface HistoryScope {
+  project?: string;
+  group?: string;
+  query?: string;
+}
+
+function scopeFilters(scope?: HistoryScope): HistoryFilters {
   return {
     ...emptyHistoryFilters,
     project: scope?.project ?? "",
     series: scope?.group ?? "",
+    q: scope?.query ?? "",
   };
 }
 
@@ -69,10 +76,14 @@ export function TaskBoardHistory({
   sources?: TaskSource[];
   now: number;
   onSelect: (task: BoardTask, contextTasks?: BoardTask[]) => void;
-  initialScope?: { project?: string; group?: string };
+  initialScope?: HistoryScope;
 }) {
-  const scopeKey = `${initialScope?.project ?? ""}\u0000${initialScope?.group ?? ""}`;
-  const hasScope = Boolean(initialScope?.project || initialScope?.group);
+  const scopeKey = JSON.stringify([
+    initialScope?.project,
+    initialScope?.group,
+    initialScope?.query,
+  ]);
+  const hasScope = Boolean(initialScope?.project || initialScope?.group || initialScope?.query);
   const [mode, setMode] = useBoardTabState<HistoryMode>("history.mode", "query");
   const [request, setRequest] = useBoardTabState<HistoryRequest | null>("history.request", () =>
     hasScope
