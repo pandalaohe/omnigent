@@ -1213,6 +1213,7 @@ function QuestionForm({
                       type="checkbox"
                       id={inputId}
                       name={groupName}
+                      value={opt.label}
                       checked={checked}
                       onChange={() => handleMultiToggle(currentKey, opt.label)}
                       onFocus={() => setHighlight(index)}
@@ -1237,6 +1238,7 @@ function QuestionForm({
                     type="radio"
                     id={inputId}
                     name={groupName}
+                    value={opt.label}
                     checked={checked}
                     onChange={() => handleSingleSelect(currentKey, opt.label)}
                     onFocus={() => setHighlight(index)}

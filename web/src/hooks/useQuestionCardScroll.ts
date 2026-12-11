@@ -28,9 +28,10 @@ export function useQuestionCardScroll(
   const { step, selection, questionRef, actionsRef } = navigation ?? {};
   const previous = useRef({ step, selection });
   useLayoutEffect(() => {
-    const changed = step !== previous.current.step || selection !== previous.current.selection;
+    const stepped = step !== previous.current.step;
+    const picked = selection !== previous.current.selection;
     previous.current = { step, selection };
-    if (!changed || step === undefined) return;
+    if ((!stepped && !picked) || step === undefined) return;
     const question = questionRef?.current;
     const scroller = question?.closest("[role='log']")?.firstElementChild;
     if (!question || !(scroller instanceof HTMLElement) || !scroller.contains(question)) return;
@@ -47,14 +48,25 @@ export function useQuestionCardScroll(
 
     let bounds = question.getBoundingClientRect();
     const actionsBottom = actionsRef?.current?.getBoundingClientRect().bottom ?? bounds.bottom;
-    if (actionsBottom - bounds.top > height) {
+    // A selection can push the navigation below the composer by adding a preview.
+    // The question heading can stay clipped while the user is answering it.
+    if (!stepped && actionsBottom <= bottom) return;
+    if (!stepped || actionsBottom - bounds.top > height) {
       // Preserve the active answer and navigation together when the entire fieldset cannot fit.
+      const selected = Array.isArray(selection) ? selection.at(-1) : selection;
+      const selectedInput = Array.from(
+        question.querySelectorAll<HTMLInputElement>("input:checked"),
+      ).find((input) => input.value === selected);
       const row =
-        question.querySelector("input:checked")?.closest("label") ??
+        selectedInput?.closest("label") ??
+        question.querySelector("input:focus")?.closest("label") ??
         question.querySelector('[data-highlighted="true"]') ??
         question.querySelector("label");
       const rowBounds = row?.getBoundingClientRect();
-      if (rowBounds && (bounds.height > height || actionsBottom - rowBounds.top <= height)) {
+      if (
+        rowBounds &&
+        (!stepped || bounds.height > height || actionsBottom - rowBounds.top <= height)
+      ) {
         bounds = rowBounds;
       }
     }

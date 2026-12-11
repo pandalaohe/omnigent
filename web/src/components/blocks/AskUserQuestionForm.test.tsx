@@ -929,7 +929,11 @@ describe("AskUserQuestionForm — keyboard", () => {
     renderKeyboardForm(
       questionsOf([
         first,
-        { ...second, options: [{ label: "C" }, { label: "D", preview: "Details" }] },
+        {
+          ...second,
+          multiSelect: true,
+          options: [{ label: "C" }, { label: "D", preview: "Details" }],
+        },
       ]),
       { asyncTranscript: true },
     );
@@ -950,8 +954,11 @@ describe("AskUserQuestionForm — keyboard", () => {
         if (this instanceof HTMLLabelElement && this.textContent === "D") {
           return new DOMRect(0, 1280 - viewport.scrollTop, 390, 40);
         }
+        if (this instanceof HTMLLabelElement && this.textContent === "C") {
+          return new DOMRect(0, 1250 - viewport.scrollTop, 390, 24);
+        }
         if (this === back.parentElement) {
-          const top = secondQuestion ? (preview ? 1570 : 1500) : 1790;
+          const top = secondQuestion ? (preview ? 1600 : 1500) : 1790;
           return new DOMRect(0, top - viewport.scrollTop, 390, 40);
         }
         return new DOMRect();
@@ -968,10 +975,18 @@ describe("AskUserQuestionForm — keyboard", () => {
       expect(document.activeElement).toBe(card());
       expect(viewport.scrollTop).toBe(1200);
 
-      fireEvent.click(screen.getByRole("radio", { name: "D" }));
+      viewport.scrollTop = 1240;
+      // The legend is clipped, but the choice without a preview and the navigation already fit.
+      fireEvent.click(screen.getByRole("checkbox", { name: "C" }));
+      expect.soft(viewport.scrollTop).toBe(1240);
+
+      viewport.scrollTop = 1240;
+      const previewOption = screen.getByRole("checkbox", { name: "D" });
+      fireEvent.click(previewOption);
       const afterPick = viewport.scrollTop;
-      expect(afterPick).toBeGreaterThan(1200);
-      expect(back.parentElement?.getBoundingClientRect().bottom).toBeLessThan(400);
+      expect.soft(afterPick).toBeGreaterThan(1240);
+      expect.soft(back.parentElement?.getBoundingClientRect().bottom).toBeLessThan(400);
+      expect(previewOption.closest("label")?.getBoundingClientRect().top).toBeGreaterThanOrEqual(8);
 
       fireEvent.click(back, { detail: 1 });
       expect(progress()).toContain("Question 1 of 2");
