@@ -19211,6 +19211,11 @@ async def _create_session_from_existing_agent_impl(
         )
         body = project_ctx.body
     request_fields_set = project_ctx.request_fields_set
+    effort_cleared = (
+        "reasoning_effort" in request_fields_set
+        and body.reasoning_effort is None
+        and (choice_admission is None or not choice_admission.inherit_default_effort)
+    )
     explicit_project_label = "omni_project" in (body.labels or {})
     parent_conv = project_ctx.parent_conv
     parent_project = project_ctx.parent_project
@@ -19263,6 +19268,7 @@ async def _create_session_from_existing_agent_impl(
             or independent_j1_default
             or effective_choice_source == "explicit_agent"
         ),
+        apply_project_modes=created_by_session_id is None or independent_j1_default,
         apply_project_placement_defaults=created_by_session_id is None,
         parent_project=parent_project,
         calling_project=(
@@ -20616,7 +20622,7 @@ async def _create_session_from_existing_agent_impl(
             else validated_launch_args,
         )
 
-    if reasoning_effort is None:
+    if reasoning_effort is None and not effort_cleared:
         effort_spec: AgentSpec | None = sub_spec if sub_spec is not None else own_spec
         spec_effort = effort_spec.executor.reasoning_effort if effort_spec is not None else None
         if spec_effort is not None:

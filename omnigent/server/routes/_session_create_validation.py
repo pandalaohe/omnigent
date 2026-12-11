@@ -250,6 +250,7 @@ async def resolve_create_calling(
     warnings: list[str] | None = None,
     apply_model_map: bool = True,
     routing_requested: bool = False,
+    apply_project_modes: bool = True,
 ) -> CallingResolution:
     """Resolve one create's agent / model / effort from a request's stores.
 
@@ -292,6 +293,7 @@ async def resolve_create_calling(
         warnings=warnings,
         apply_model_map=apply_model_map,
         routing_requested=routing_requested,
+        apply_project_modes=apply_project_modes,
     )
 
 
@@ -314,6 +316,7 @@ async def resolve_create_calling_stores(
     warnings: list[str] | None = None,
     apply_model_map: bool = True,
     routing_requested: bool = False,
+    apply_project_modes: bool = True,
 ) -> CallingResolution:
     """Resolve one create's agent / model / effort through the shared chain.
 
@@ -420,6 +423,7 @@ async def resolve_create_calling_stores(
         agent_harness=agent_harness,
         model_resolver=model_context.resolve if not routing_requested or pinned_model else None,
         agent_controls=controls_doc,
+        apply_project_modes=apply_project_modes,
         permission_options=lambda host_id, harness: next(
             (
                 row.get("permission_options", [])
@@ -509,6 +513,7 @@ async def resolve_project_session_create(
     request: Request | None = None,
     apply_calling_defaults: bool = False,
     apply_project_calling_defaults: bool = True,
+    apply_project_modes: bool = True,
     apply_project_placement_defaults: bool | None = None,
     parent_project: Project | None = None,
     calling_project: Project | None = None,
@@ -719,6 +724,7 @@ async def resolve_project_session_create(
             warnings=warnings,
             apply_model_map=apply_model_map,
             routing_requested=routing_requested,
+            apply_project_modes=apply_project_modes,
         )
         if (
             "agent_id" not in fields_set

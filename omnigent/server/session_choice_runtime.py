@@ -17,7 +17,12 @@ from fastapi import HTTPException
 
 from omnigent.entities import Conversation
 from omnigent.harness_aliases import canonicalize_harness
-from omnigent.models.model_reference import canonical_model, canonical_pool, canonical_pool_values
+from omnigent.models.model_reference import (
+    ModelResolution,
+    canonical_model,
+    canonical_pool,
+    canonical_pool_values,
+)
 from omnigent.quota_pace import QuotaTiers
 from omnigent.runtime.instruction_layers import agent_key_for_harness
 from omnigent.server.agent_quota import QuotaContext
@@ -1064,7 +1069,7 @@ async def context_request(
     options["prune_exclusions"] = prune_exclusions
     # A managed sandbox or an inherited binding does not launch through this host.
     options["check_launcher_admission"] = not managed and inherited_snapshot is None
-    if settings.schema_version == 2:
+    if settings.schema_version == 2 or options.get("resolve_legacy_models"):
         options["master"] = await load_master(owner, app.state.user_preferences_store)
 
     request = await asyncio.to_thread(
@@ -1234,6 +1239,7 @@ def _context_request(
     catalog_override_agent: str | None = None,
     prune_exclusions: bool = True,
     check_launcher_admission: bool = True,
+    resolve_legacy_models: bool = False,
 ) -> ChoiceRequest:
     from omnigent.harness_availability import harness_launch_availability
     from omnigent.host.frames import HARNESS_ADMISSION_MAX_AGE_S, HarnessAdmission
@@ -1348,6 +1354,36 @@ def _context_request(
         for agent, harness in catalog_harnesses.items()
         if (ids := usable_catalog(records.get(harness or ""))) is not None
     }
+    calling_models = {}
+    if resolve_legacy_models:
+        from omnigent.calling_defaults import check_offered, resolve_calling
+        from omnigent.server.model_resolution import ResolutionContext
+
+        context = ResolutionContext(host, records, groups, controls=controls_doc)
+        for agent in default_agents - unavailable:
+            resolution = resolve_calling(
+                explicit={"agent_id": agent},
+                explicit_fields={"agent_id"},
+                project_config=project_config,
+                master=master or {},
+                host_id=host,
+                agent_harness=harnesses.get,
+                model_resolver=context.resolve,
+            )
+            evidence = resolution.model_resolution
+            if evidence is None:
+                continue
+            if check_offered(
+                harness=resolution.harness or "",
+                model=evidence.model,
+                effort=None,
+                catalog=records.get(resolution.harness or ""),
+                sources=resolution.sources,
+                host_id=host,
+                row_id=evidence.row_id,
+            ):
+                evidence = replace(evidence, outcome="missing")
+            calling_models[agent] = evidence
     effective_models = {}
     if settings.schema_version == 2:
         from omnigent.calling_defaults import resolve_calling
@@ -1436,6 +1472,7 @@ def _context_request(
         named_agent,
         default_models,
         effective_models,
+        calling_models=calling_models,
         quota_tiers=quota_tiers,
         quota_periods=quota_periods,
         provider_groups=groups,
@@ -1838,7 +1875,8 @@ def _explicit_named_link(
     )
     if settings.schema_version == 2:
         request = replace(request, products={**request.products, link.agent_id: product})
-    link = resolved_link(settings, link, request)
+    if body.model_override is not None:
+        link = resolved_link(settings, link, request)
     tier_links = (
         [
             resolved_link(settings, item, request)
@@ -2033,6 +2071,40 @@ def _choice_default_effort(
     return None, None
 
 
+async def _named_calling_model(
+    app: Any, body: Any, project: Any, user_id: str | None, host: str
+) -> ModelResolution | None:
+    """Resolve and validate an omitted named model before checking its pool."""
+    from omnigent.server.routes._session_create_validation import resolve_create_calling_stores
+
+    explicit = {
+        "agent_id": body.agent_id,
+        "reasoning_effort": None,
+        "speed": None,
+        "permission": None,
+    }
+    if body.harness_override is not None:
+        explicit["harness_override"] = body.harness_override
+    result = await resolve_create_calling_stores(
+        user_id=user_id,
+        project=project,
+        host_id=host,
+        explicit=explicit,
+        explicit_fields=set(explicit),
+        path_label="session_create",
+        host_store=getattr(app.state, "host_store", None),
+        agent_store=app.state.agent_store,
+        agent_cache=app.state.agent_cache,
+        preferences_store=getattr(app.state, "user_preferences_store", None),
+        catalog_store=getattr(app.state, "host_model_catalog_cache_store", None),
+        permission_store=app.state.permission_store,
+        conversation_store=app.state.conversation_store,
+    )
+    if result.sources["model"] in {"project_host", "project_legacy", "master", "master_native"}:
+        return result.model_resolution
+    return None
+
+
 @asynccontextmanager
 async def admit_create(
     app: Any,
@@ -2042,11 +2114,7 @@ async def admit_create(
     *,
     project: Any = _UNSET,
 ) -> AsyncIterator[CreateChoice | _AdmitBodyOverride | None]:
-    from omnigent.calling_defaults import (
-        default_agent_for_host_or_legacy,
-        load_master,
-        resolve_calling,
-    )
+    from omnigent.calling_defaults import default_agent_for_host_or_legacy
     from omnigent.runner.routing import routing_host_id
     from omnigent.server.auth import LEVEL_READ
     from omnigent.server.routes._auth_helpers import require_access
@@ -2294,6 +2362,11 @@ async def admit_create(
             if body.agent_id and not body.user_named and not body.choice_reason
             else None,
             independent=body.parent_session_id is None,
+            resolve_legacy_models=(
+                settings.schema_version == 1
+                and not named
+                and "model_override" not in body.model_fields_set
+            ),
         )
         readings, running, floors = await asyncio.to_thread(inputs, app, settings, request, now)
         request = await authorize_agents(app, request)
@@ -2375,7 +2448,7 @@ async def admit_create(
                     )
             work, _ = resolve_work_type(settings, body.work_type)
             failure: Skipped | None = None
-            if body.model_override is None:
+            if "model_override" not in body.model_fields_set:
                 saved_link = _first_named_chain_link(settings, host, work.id, body.agent_id)
                 if saved_link is not None and saved_link.model:
                     model_was_omitted = False
@@ -2387,29 +2460,27 @@ async def admit_create(
                             settings, link, pool, product, request, host=host, work_type=work.id
                         )
                 else:
-                    configured_model = None
-                    if "model_override" not in body.model_fields_set:
-                        explicit = {"agent_id": body.agent_id}
-                        if catalog_harness is not None:
-                            explicit["harness_override"] = catalog_harness
-                        configured_model = resolve_calling(
-                            explicit=explicit,
-                            explicit_fields=set(explicit),
-                            project_config=project.config if project else None,
-                            master=await load_master(
-                                owner, getattr(app.state, "user_preferences_store", None)
-                            ),
-                            host_id=host,
-                            agent_harness=request.harnesses.get,
-                        ).model
+                    configured_model = await _named_calling_model(
+                        app, body, project, user_id, host
+                    )
                     seed = saved_link if saved_link is not None else Link(agent=body.agent_id)
                     if configured_model is not None:
-                        seed = seed.model_copy(update={"model": configured_model})
-                    probe_link = resolved_link(
-                        settings,
-                        seed,
-                        request,
-                    )
+                        probe_link = seed.model_copy(update={"model": configured_model.model})
+                        object.__setattr__(probe_link, "_model_resolution", configured_model)
+                        if settings.schema_version == 1:
+                            product = request.products.get(probe_link.agent_id)
+                            pool = pool_of(settings, probe_link, product, request.provider_groups)
+                            probe_link = _with_named_pool_cap(
+                                settings,
+                                probe_link,
+                                pool,
+                                product,
+                                request,
+                                host=host,
+                                work_type=work.id,
+                            )
+                    else:
+                        probe_link = resolved_link(settings, seed, request)
                     failure = _paused_skip(settings, probe_link, request, running)
                     if (
                         failure is None
@@ -2608,7 +2679,7 @@ async def admit_create(
         }
         # A named pick with a gap leaves that field to the create resolver.
         # A routed pick keeps its model and the compatibility rules for effort.
-        if not named or link.model is not None:
+        if not named or link.model is not None or "model_override" in body.model_fields_set:
             update_fields["model_override"] = link.model
         if not named or link.effort is not None:
             update_fields["reasoning_effort"] = link.effort

@@ -1617,31 +1617,31 @@ async def claude_model_catalog(
     return out
 
 
-_CLAUDE_MODEL_DEFAULT_EFFORT = {
-    "claude-fable-5-2": "medium",
-    "claude-fable-5-1": "high",
-    "claude-fable-5": "high",
-    "claude-opus-5-5": "medium",
-    "claude-sonnet-5-5": "medium",
-    "claude-haiku-5-5": "medium",
-    "claude-opus-5": "high",
-    "claude-sonnet-5": "high",
-    "claude-opus-4-8": "high",
-    "claude-opus-4-7": "xhigh",
-    "claude-opus-4-6": "high",
-    "claude-sonnet-4-6": "high",
-}
-
-
-def _claude_catalog_efforts(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+def _claude_catalog_efforts(
+    rows: list[dict[str, object]], claude_config: ClaudeNativeUcodeConfig | None
+) -> list[dict[str, object]]:
     """Add default effort metadata without caching the user's effort settings."""
-    from omnigent.host.agent_settings import agent_settings_launch_env
+    from omnigent.host.harness_startup import env_wrapper_chdir, env_wrapper_environment
+    from omnigent.models.model_fallbacks import CLAUDE_CODE_DEFAULT_EFFORT_BY_MODEL
     from omnigent.onboarding.ambient import claude_user_settings_path
     from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
 
-    env = {**os.environ, **agent_settings_launch_env("claude")}
+    command, args, env = _claude_model_probe_invocation(claude_config, stream_input=True)
+    cwd = Path.home()
+    if Path(command).name == "env":
+        wrapper = env_wrapper_environment(command, args, env)
+        if wrapper is None:
+            return rows
+        chdir = env_wrapper_chdir(command, args, env)
+        if chdir is not None:
+            cwd /= chdir
+        if not wrapper.inherit:
+            env.clear()
+        for name in wrapper.unset:
+            env.pop(name, None)
+        env.update(wrapper.variables)
     try:
-        saved = json.loads(claude_user_settings_path(env=env).read_text(encoding="utf-8"))
+        saved = json.loads(claude_user_settings_path(cwd=cwd, env=env).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         saved = {}
     if not isinstance(saved, dict):
@@ -1662,7 +1662,7 @@ def _claude_catalog_efforts(rows: list[dict[str, object]]) -> list[dict[str, obj
                 for level in (
                     overrides.get("effortLevel") if isinstance(overrides, dict) else None,
                     saved.get("effortLevel"),
-                    _CLAUDE_MODEL_DEFAULT_EFFORT.get(model_family),
+                    CLAUDE_CODE_DEFAULT_EFFORT_BY_MODEL.get(model_family),
                 )
                 if isinstance(level, str) and level in CLAUDE_EFFORTS
             ),
@@ -1737,7 +1737,7 @@ async def claude_launch_catalog(
     rows = await model_catalog_store.ensure_catalog(
         "claude-native", fingerprint, lambda: claude_model_catalog(claude_config)
     )
-    return await asyncio.to_thread(_claude_catalog_efforts, rows) if rows else rows
+    return await asyncio.to_thread(_claude_catalog_efforts, rows, claude_config) if rows else rows
 
 
 async def claude_reprobed_launch_catalog(
@@ -1759,7 +1759,7 @@ async def claude_reprobed_launch_catalog(
     rows = await model_catalog_store.reprobe_catalog(
         "claude-native", fingerprint, lambda: claude_model_catalog(claude_config)
     )
-    return await asyncio.to_thread(_claude_catalog_efforts, rows) if rows else rows
+    return await asyncio.to_thread(_claude_catalog_efforts, rows, claude_config) if rows else rows
 
 
 def claude_launch_catalog_is_stale(claude_config: ClaudeNativeUcodeConfig | None) -> bool:

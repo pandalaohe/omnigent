@@ -30,7 +30,9 @@ function LevelBlock({ filled, inherited }: { filled: boolean; inherited: boolean
 }
 
 export function defaultLevelLabel(level?: string): string {
-  return level ? interfaceText("effortDefaultWithLevel", { level }) : interfaceText("effortDefault");
+  return level
+    ? interfaceText("effortDefaultWithLevel", { level })
+    : interfaceText("effortDefault");
 }
 
 /** Compact, non-interactive amount indicator for a model chip. */
@@ -55,19 +57,21 @@ export function LevelGlyph({
     >
       {inherited && level === 0 ? (
         <CircleDot aria-hidden="true" className="size-3 text-muted-foreground" />
-      ) : Array.from({ length: total }, (_, index) => (
-        <span
-          key={index}
-          className={cn(
-            "h-2 w-1 rounded-xs",
-            index < level
-              ? inherited
-                ? "bg-companion/45"
-                : "bg-companion"
-              : "bg-muted-foreground/20",
-          )}
-        />
-      ))}
+      ) : (
+        Array.from({ length: total }, (_, index) => (
+          <span
+            key={index}
+            className={cn(
+              "h-2 w-1 rounded-xs",
+              index < level
+                ? inherited
+                  ? "bg-companion/45"
+                  : "bg-companion"
+                : "bg-muted-foreground/20",
+            )}
+          />
+        ))
+      )}
     </span>
   );
 }
@@ -142,7 +146,9 @@ export function LevelMeter<T extends string>({
         {value === null && shown < 0 && (
           <CircleDot aria-hidden="true" className="mr-1 inline size-3 text-muted-foreground" />
         )}
-        {selected < 0 ? (unsetLabel ?? defaultLevelLabel(options[shown]?.label)) : options[selected].label}
+        {selected < 0
+          ? (unsetLabel ?? defaultLevelLabel(options[shown]?.label))
+          : options[selected].label}
       </span>
       {value !== null && (
         <button
@@ -239,7 +245,10 @@ export function MenuLevelRow<T extends string>({
           {value === null && shown < 0 && (
             <CircleDot aria-hidden="true" className="mr-1 inline size-3 text-muted-foreground" />
           )}
-          {label}: {selected < 0 ? (unsetLabel ?? defaultLevelLabel(options[shown]?.label)) : options[selected].label}
+          {label}:{" "}
+          {selected < 0
+            ? (unsetLabel ?? defaultLevelLabel(options[shown]?.label))
+            : options[selected].label}
         </span>
         {value !== null && onUnset && (
           <button

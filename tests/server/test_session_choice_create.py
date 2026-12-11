@@ -4070,21 +4070,88 @@ async def test_create_with_named_agent_resolves_omitted_calling_fields(
         assert session["session_choice"]["effortSource"] == source
 
 
-async def test_routed_child_without_project_inherits_master_effort(claude_choice_env):
+@pytest.mark.parametrize("link_model", ["opus", None])
+async def test_routed_child_without_project_inherits_master_effort(claude_choice_env, link_model):
     env = claude_choice_env
-    save_claude_link(env, 1, "opus")
+    save_claude_link(env, 1, link_model)
     env.prefs.patch_namespace(
-        RESERVED_USER_LOCAL, "calling_defaults", {HOST: {"claude-native": {"effort": "xhigh"}}}
+        RESERVED_USER_LOCAL,
+        "calling_defaults",
+        {HOST: {"claude-native": {"effort": "xhigh", "model": "sonnet"}}},
     )
 
-    response = await create(env)
+    response = await create(env, agent_id=env.claude_agent_id)
 
     assert response.status_code == 201, response.text
     session = response.json()
-    assert session["model_override"] == "opus"
+    assert (
+        session["model_override"] == session["session_choice"]["model"] == (link_model or "sonnet")
+    )
     assert session["reasoning_effort"] == "xhigh"
     assert session["session_choice"]["effort"] == "xhigh"
     assert session["session_choice"]["effortSource"] == "master"
+
+
+async def test_named_default_model_respects_legacy_pool_pause(claude_choice_env):
+    env = claude_choice_env
+    save_claude_link(env, 1, None)
+    env.settings["presets"][1]["links"] = [
+        {"agent": env.claude_agent_id, "model": "opus", "maxRunning": 0}
+    ]
+    env.prefs.replace_session_choice(
+        RESERVED_USER_LOCAL,
+        env.settings,
+        env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"],
+    )
+    env.prefs.patch_namespace(
+        RESERVED_USER_LOCAL, "calling_defaults", {HOST: {"claude-native": {"model": "opus"}}}
+    )
+
+    response = await create(env, agent_id=env.claude_agent_id, user_named=True)
+
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "agent_paused"
+
+
+async def test_named_default_model_rejects_a_fresh_catalog_miss(claude_choice_env, db_uri):
+    from omnigent.stores.host_model_catalog_cache_store import HostModelCatalogCacheStore
+
+    env = claude_choice_env
+    save_claude_link(env, 1, None)
+    env.prefs.patch_namespace(
+        RESERVED_USER_LOCAL,
+        "calling_defaults",
+        {HOST: {"claude-native": {"model": "retired-model"}}},
+    )
+    catalogs = HostModelCatalogCacheStore(db_uri)
+    catalogs.upsert(HOST, "claude-native", [{"id": "opus", "isDefault": True}], int(time.time()))
+    env.app.state.host_model_catalog_cache_store = catalogs
+
+    response = await create(env, agent_id=env.claude_agent_id, user_named=True)
+
+    assert response.status_code == 400, response.text
+    assert "retired-model" in response.text
+    assert "not offered" in response.text
+
+
+async def test_named_create_clears_saved_link_model_and_effort(claude_choice_env):
+    env = claude_choice_env
+    save_claude_link(env, 1, "opus", "xhigh")
+
+    response = await create(
+        env,
+        agent_id=env.claude_agent_id,
+        user_named=True,
+        model_override=None,
+        reasoning_effort=None,
+    )
+
+    assert response.status_code == 201, response.text
+    session = response.json()
+    assert session["model_override"] is None
+    assert session["reasoning_effort"] is None
+    assert session["session_choice"].get("model") is None
+    assert session["session_choice"].get("effort") is None
 
 
 @pytest.mark.asyncio
