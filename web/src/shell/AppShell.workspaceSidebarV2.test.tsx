@@ -233,7 +233,7 @@ import { useWorkspaceEnvironment } from "@/hooks/useWorkspaceChangedFiles";
 import { LEVEL_READ } from "@/lib/permissionsApi";
 import { readRecentWorkspaceFiles } from "@/lib/recentWorkspaceFiles";
 import { TEMP_CONV_ID_PREFIX } from "@/lib/tempConversationId";
-import { useChatStore } from "@/store/chatStore";
+import { bindConversationForTest, useChatStore } from "@/store/chatStore";
 import { openTasksTab, showTasksTabBesideChat } from "@/store/sessionTasksActions";
 import { AppShell } from "./AppShell";
 import { setSplitOnScreen } from "./chatPaneToolbarHost";
@@ -676,8 +676,31 @@ describe("workspace_sidebar_v2", () => {
     expect(await screen.findByRole("button", { name: "Collapse right panel" })).toBeInTheDocument();
   });
 
+  it("keeps the session's own tab when a session with tasks opens", async () => {
+    bindConversationForTest("conv_ws", {
+      todos: [{ content: "Only item", status: "pending", activeForm: "" }],
+      loadingConversation: false,
+    });
+    onTestFinished(() => {
+      bindConversationForTest(null);
+    });
+    setViewport(DESKTOP);
+    renderShell(withFlag(true));
+    await settleRoutes();
+    expect(workspaceTabsSessions.openWorkspacePage).not.toHaveBeenCalledWith("conv_ws", "tasks");
+
+    act(() => openTasksTab("conv_ws"));
+    await waitFor(() =>
+      expect(workspaceTabsSessions.openWorkspacePage).toHaveBeenCalledWith("conv_ws", "tasks"),
+    );
+    const tasksCalls = vi
+      .mocked(workspaceTabsSessions.openWorkspacePage)
+      .mock.calls.filter(([, page]) => page === "tasks");
+    expect(tasksCalls).toHaveLength(1);
+  });
+
   it.each([
-    ["keeps it collapsed when the session opens", "session-open", "Expand right panel"],
+    ["reveals it for the agent's first plan", "first-plan", "Collapse right panel"],
     ["reveals it for a click", "click", "Collapse right panel"],
   ] as const)(
     "shows the Tasks page in a collapsed sidebar, and %s",
@@ -693,9 +716,7 @@ describe("workspace_sidebar_v2", () => {
       expect(screen.getByRole("button", { name: "Expand right panel" })).toBeInTheDocument();
 
       act(() =>
-        requestedBy === "click"
-          ? openTasksTab("conv_ws")
-          : showTasksTabBesideChat("conv_ws", requestedBy),
+        requestedBy === "click" ? openTasksTab("conv_ws") : showTasksTabBesideChat("conv_ws"),
       );
 
       await waitFor(() =>
