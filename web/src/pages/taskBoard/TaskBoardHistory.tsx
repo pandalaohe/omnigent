@@ -533,8 +533,8 @@ function ProjectGroups({
           </div>
         );
       })}
-      {groups.isSuccess && !rows.length && <p className="hq-empty">{t("hq.noGroups")}</p>}
-      <ActivityPages page={current} total={rows.length} size={size} onChange={setPage} />
+      {groups.isSuccess && !visible.length && <p className="hq-empty">{t("hq.noGroups")}</p>}
+      <ActivityPages page={current} total={visible.length} size={size} onChange={setPage} />
     </div>
   );
 }
