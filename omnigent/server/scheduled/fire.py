@@ -142,6 +142,7 @@ from omnigent.server.scheduled.harness_settings import (
     permission_mode_launch_options,
     role_source_launch_options,
     scheduled_agent_harness,
+    scheduled_calling_inputs,
     unattended_permission_mode_allowed,
     validate_scheduled_permission_harness_support,
     validate_scheduled_permission_mode,
@@ -2458,20 +2459,7 @@ async def _resolve_fire_calling(
         return task
     await _assert_fire_agent_allowed(deps, task)
     project = await _task_project(deps, task)
-    explicit: dict[str, Any] = {
-        "agent_id": task.agent_id,
-        "model_override": task.model_override,
-        "reasoning_effort": task.reasoning_effort,
-        "speed": task.speed,
-    }
-    explicit_fields: set[str] = {"agent_id"}
-    if task.model_override is not None:
-        explicit_fields.add("model_override")
-    if task.reasoning_effort is not None:
-        explicit_fields.add("reasoning_effort")
-    if task.speed is not None:
-        explicit_fields.add("speed")
-    explicit_fields.update(task.explicit_null_fields or ())
+    explicit, explicit_fields = scheduled_calling_inputs(task)
     resolution = await resolve_create_calling_stores(
         user_id=task.user_id,
         project=project,
@@ -2484,6 +2472,8 @@ async def _resolve_fire_calling(
         agent_cache=deps.agent_cache,
         preferences_store=deps.preferences_store,
         catalog_store=deps.catalog_store,
+        permission_store=deps.permission_store,
+        conversation_store=deps.conversation_store,
     )
     if notes is not None:
         notes.extend(resolution.notes)

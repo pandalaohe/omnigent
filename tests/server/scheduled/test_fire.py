@@ -562,6 +562,8 @@ class _FakeHost:
     # Read by the calling-defaults readiness check (unknown → passes).
     name: str | None = None
     configured_harnesses: dict[str, object] | None = None
+    status: str = "online"
+    updated_at: int = field(default_factory=lambda: int(time.time()))
 
 
 class _FakeSandboxConfig:
@@ -1688,12 +1690,16 @@ def _chain_deps(
     catalog_store: FakeCatalogStore | None = None,
 ) -> FireDeps:
     """Deps whose agent ``ag_1`` resolves to *harness* plus the chain stores."""
+    task = store.get("task_1")
+    assert task is not None
+    owner = task.user_id or RESERVED_USER_LOCAL
     return _deps(
         store,
         permission_store=FakePermissionStore(),
         conversation_store=conv_store,
         agent_store=FakeAgentStore({"ag_1": _FakeAgent("ag_1", bundle_location="ag_1/hash")}),
         agent_cache=FakeAgentCache(harness=harness, reasoning_effort=spec_effort),
+        host_store=FakeHostStore({"host_1": _FakeHost("host_1", owner)}),
         project_store=project_store,
         preferences_store=preferences_store,
         catalog_store=catalog_store,
@@ -1934,8 +1940,10 @@ async def test_deleted_project_falls_back_to_master_and_warns(
 
 
 @pytest.mark.asyncio
-async def test_fire_attempts_an_unlisted_default_with_a_visible_resolution_note() -> None:
-    """A catalog miss keeps the saved default; a label makes the uncertainty visible."""
+@pytest.mark.parametrize("catalog_error", [None, "probe failed"])
+async def test_fire_refuses_an_inherited_model_only_with_usable_catalog(
+    catalog_error: str | None,
+) -> None:
     conv_store = FakeConversationStore()
     store = FakeScheduledTaskStore(
         rows={"task_1": _task(user_id="alice@example.com", project_id="proj_1")}
@@ -1943,12 +1951,13 @@ async def test_fire_attempts_an_unlisted_default_with_a_visible_resolution_note(
     deps = _chain_deps(
         store,
         conv_store,
+        harness="codex",
         project_store=_project(
             {
                 "calling_defaults": {
                     "host_1": {
                         "agent_id": "ag_1",
-                        "harnesses": {"claude-native": {"model": "gpt-6-sol"}},
+                        "harnesses": {"codex": {"model": "older-model"}},
                     }
                 }
             }
@@ -1956,28 +1965,34 @@ async def test_fire_attempts_an_unlisted_default_with_a_visible_resolution_note(
         catalog_store=FakeCatalogStore(
             [
                 _catalog_row(
-                    "claude-native",
-                    [{"id": "gpt-6-luna", "supportedReasoningEfforts": ["low"]}],
+                    "codex",
+                    [{"id": "provider/current-model", "isDefault": True}],
+                    error=catalog_error,
                 )
             ]
         ),
     )
 
+    dispatched: list[str | None] = []
+
     async def _launch(conv: Any, task: Any) -> None:
-        return None
+        dispatched.append(task.model_override)
 
     on_fire = build_on_fire(deps, launch_dispatch=_launch)
     await on_fire(0, "task_1")
     await _drain()
 
-    from omnigent.server.model_resolution import notes_from_labels
-
-    assert len(conv_store.created) == 1
-    assert conv_store.updated[0]["model_override"] == "gpt-6-sol"
-    notes = notes_from_labels(conv_store.created[0]["labels"])
-    assert notes[0]["saved"] == "gpt-6-sol" and notes[0]["outcome"] == "missing"
     assert len(store.runs) == 1
-    assert store.runs[0]["status"] == "running"
+    run = store.runs[0]
+    if catalog_error:
+        assert run["status"] == "running"
+        assert dispatched == ["older-model"]
+    else:
+        assert run["status"] == "failed"
+        assert "'older-model'" in run["error"]
+        assert "provider/current-model" in run["error"]
+        assert not conv_store.created
+        assert dispatched == []
 
 
 @pytest.mark.asyncio

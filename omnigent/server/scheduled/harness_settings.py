@@ -10,7 +10,7 @@ from typing import Any
 
 from omnigent.codex_approval_modes import decode_codex_permission_observation
 from omnigent.db.workspace_cache import WorkspaceScopedCache
-from omnigent.entities import Conversation
+from omnigent.entities import Conversation, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import canonicalize_harness, is_native_harness
 from omnigent.native.permission_modes import (
@@ -120,6 +120,19 @@ async def scheduled_agent_harness(agent: Any, agent_cache: Any) -> str | None:
     """Resolve the saved agent; return None when its harness cannot be determined."""
     harness, _ = await _scheduled_agent_executor(agent, agent_cache)
     return harness
+
+
+def scheduled_calling_inputs(task: ScheduledTask) -> tuple[dict[str, Any], set[str]]:
+    """Build the same calling-default inputs for preview and fire."""
+    fields = {
+        "agent_id": task.agent_id,
+        "model_override": task.model_override,
+        "reasoning_effort": task.reasoning_effort,
+        "speed": task.speed,
+    }
+    supplied = {key for key, value in fields.items() if value is not None}
+    supplied.update(task.explicit_null_fields or ())
+    return fields, supplied
 
 
 def permission_mode_launch_options(

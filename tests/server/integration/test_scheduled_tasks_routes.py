@@ -53,6 +53,7 @@ from omnigent.server.scheduled.workflow_automations import (
     CONTINUED_SESSION_MESSAGE,
     TASK_SESSION_MESSAGE,
 )
+from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import (
@@ -61,6 +62,7 @@ from omnigent.stores.conversation_store import (
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+from omnigent.stores.host_model_catalog_cache_store import HostModelCatalogCacheStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
@@ -1928,6 +1930,42 @@ async def test_create_pinned_host_without_workspace_persists_null_workspace(
     assert got.status_code == 200
     assert got.json()["host_id"] == "4b653f6031f35d168cc0b37caa1306d1"
     assert got.json()["workspace"] is None
+
+
+async def test_create_and_update_report_the_model_for_the_pinned_host(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, tmp_path: Path
+) -> None:
+    from tests.server.routes.test_calling_defaults_routes import AGENT_ID, _bundle
+
+    owner = "alice@example.com"
+    host_id = "4b653f6031f35d168cc0b37caa1306d1"
+    prefs = auth_app.state.user_preferences_store = SqlAlchemyUserPreferencesStore(db_uri)
+    cache = auth_app.state.host_model_catalog_cache_store = HostModelCatalogCacheStore(db_uri)
+    LocalArtifactStore(str(tmp_path / "artifacts")).put("agent/bundle", _bundle("codex"))
+    auth_app.state.agent_store.create(AGENT_ID, "Codex task", "agent/bundle")
+    prefs.patch_namespace(owner, "calling_defaults", {host_id: {"codex": {"model": "retired"}}})
+    cache.upsert(host_id, "codex", [{"id": "provider/current", "isDefault": True}], 100)
+
+    created = await auth_client.post(
+        "/v1/scheduled-tasks", json=_create_body(agent_id=AGENT_ID), headers=_headers()
+    )
+    assert created.status_code == 200, created.text
+    result = created.json()
+    assert result["model_override"] is None
+    preview = result["model_for_run"]
+    assert preview["source"] == "blocked"
+    assert "'retired'" in preview["problem"] and "provider/current" in preview["problem"]
+
+    url = f"/v1/scheduled-tasks/{result['id']}"
+    edited = await auth_client.patch(
+        url, json={"model_override": "provider/current"}, headers=_headers()
+    )
+    assert edited.status_code == 200, edited.text
+    assert edited.json()["model_for_run"] == {
+        "model": "provider/current",
+        "host_id": host_id,
+        "source": "explicit",
+    }
 
 
 async def test_create_pinned_host_without_workspace_rejects_nonexistent_host(
