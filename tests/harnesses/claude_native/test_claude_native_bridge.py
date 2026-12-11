@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import errno
-import importlib
 import io
 import itertools
 import json
@@ -11367,23 +11366,20 @@ async def test_session_create_relay_waits_for_created_handle(
     from omnigent.runner import subagent_work, tool_dispatch
     from omnigent.runner.tool_dispatch import execute_tool
 
-    # Load the create path's lazy imports first so a cold run fits the 0.3 s budget.
-    for module_name in (
-        "omnigent.entities.subagent_terminal",
-        "omnigent.sandbox.copy_on_write",
-        "omnigent.server.schemas",
-    ):
-        importlib.import_module(module_name)
-    monkeypatch.setattr(claude_native_bridge, "_TOOL_CALL_TIMEOUT_S", 0.3)
-    monkeypatch.setattr(claude_native_bridge, "_TOOL_RELAY_POST_TIMEOUT_S", 0.4)
-    monkeypatch.setattr(tool_dispatch, "_SESSION_CREATE_FINALIZE_TIMEOUT_S", 0.01, raising=False)
+    monkeypatch.setattr(claude_native_bridge, "_TOOL_CALL_TIMEOUT_S", 10.0)
+    monkeypatch.setattr(claude_native_bridge, "_TOOL_RELAY_POST_TIMEOUT_S", 11.0)
+    create_started, release_create = asyncio.Event(), asyncio.Event()
+    message_started, release_message = asyncio.Event(), asyncio.Event()
+    if slow_phase == "message":
+        # Expire the delivery budget while the POST is held by the mock server.
+        monkeypatch.setattr(tool_dispatch, "_SESSION_CREATE_FINALIZE_TIMEOUT_S", 0.0)
     creates = 0
-    posts = 0
+    posts: list[httpx.Request] = []
     parent_id = "relay_create_parent"
     detail = "runner_unavailable: Timed out waiting for runner stream relay to subscribe"
 
     async def handler(request: httpx.Request) -> httpx.Response:
-        nonlocal creates, posts
+        nonlocal creates
         if request.method == "GET":
             return httpx.Response(200, json={"id": parent_id})
         if request.method == "PATCH":
@@ -11391,11 +11387,13 @@ async def test_session_create_relay_waits_for_created_handle(
         if request.url.path == "/v1/sessions":
             creates += 1
             if slow_phase == "create":
-                await asyncio.sleep(0.05)
+                create_started.set()
+                await release_create.wait()
             return httpx.Response(201, json={"id": "slow_child", "agent_id": "ag_x"})
-        posts += 1
+        posts.append(request)
         if slow_phase == "message":
-            await asyncio.sleep(0.05)
+            message_started.set()
+            await release_message.wait()
         return httpx.Response(message_status, text=detail)
 
     async with httpx.AsyncClient(
@@ -11418,17 +11416,26 @@ async def test_session_create_relay_waits_for_created_handle(
             tool_executor=execute,
             loop=asyncio.get_running_loop(),
         )
-        try:
-            result = await asyncio.to_thread(
+        call = asyncio.create_task(
+            asyncio.to_thread(
                 claude_native_bridge._call_relay_tool,
                 tmp_path / "bridge",
                 "sys_session_create",
                 {"agent_id": "ag_x", "message": "start"},
             )
+        )
+        try:
+            if slow_phase == "create":
+                await asyncio.wait_for(create_started.wait(), timeout=5)
+                assert not call.done()
+                assert not posts
+                release_create.set()
+            result = await call
             info = json.loads(result["content"][0]["text"])
-            assert info["conversation_id"] == "slow_child"
-            assert not result.get("isError")
+            assert not result.get("isError"), result
+            assert info.get("conversation_id") == "slow_child", info
             if slow_phase == "message":
+                await asyncio.wait_for(message_started.wait(), timeout=5)
                 assert info["initial_message"]["status"] == "pending"
                 assert "sys_session_get_info" in info["initial_message"]["detail"]
                 assert "re-create" in info["initial_message"]["detail"]
@@ -11441,14 +11448,32 @@ async def test_session_create_relay_waits_for_created_handle(
                     "detail": f"503 {detail}",
                     "guidance": tool_dispatch._UNCONFIRMED_FIRST_TASK_GUIDANCE,
                 }
-            assert creates == posts == 1
         finally:
-            # Drain a timed-out dispatch before closing its HTTP client.
-            await asyncio.sleep(0.1)
-            relay.close()
-            subagent_work.unregister_subagent_work_for_session("slow_child")
-            subagent_work.unregister_child_session("slow_child")
-            subagent_work._session_inboxes_ref.pop(parent_id, None)
+            release_create.set()
+            release_message.set()
+            await asyncio.gather(call, return_exceptions=True)
+            deliveries = [
+                task
+                for task in tool_dispatch._SESSION_CREATE_DELIVERIES
+                if task.get_name() == "create-message-slow_child"
+            ]
+            try:
+                await asyncio.wait_for(asyncio.gather(*deliveries), timeout=5)
+            finally:
+                await asyncio.to_thread(relay.close)
+                subagent_work.unregister_subagent_work_for_session("slow_child")
+                subagent_work.unregister_child_session("slow_child")
+                subagent_work._session_inboxes_ref.pop(parent_id, None)
+
+        assert creates == len(posts) == 1
+        [first_message] = posts
+        assert (first_message.method, first_message.url.path) == (
+            "POST",
+            "/v1/sessions/slow_child/events",
+        )
+        item = json.loads(first_message.content)
+        assert item["type"] == "message"
+        assert item["data"]["content"] == [{"type": "input_text", "text": "start"}]
 
 
 @pytest.mark.asyncio
