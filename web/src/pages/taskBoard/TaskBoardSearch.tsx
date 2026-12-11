@@ -2,6 +2,11 @@ import { useState } from "react";
 import { Command } from "cmdk";
 import { CheckIcon, SearchIcon, XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import {
+  eventMatchesShortcutAction,
+  isPlainEnter,
+  ownsShortcutKey,
+} from "@/lib/keyboardShortcutPreferences";
 import { t } from "./taskBoardText";
 
 export interface BoardSearchOption {
@@ -57,16 +62,22 @@ export function TaskBoardSearch({
             onValueChange={setQuery}
             placeholder={t("search.placeholder")}
             aria-label={label}
+            data-owns-command-enter
             onKeyDown={(event) => {
-              if (event.key === "Enter") {
+              if (!ownsShortcutKey(event.nativeEvent)) return;
+              const selectAll = eventMatchesShortcutAction(event, "selectAllTaskBoardMatches");
+              if (selectAll || isPlainEnter(event)) {
                 event.preventDefault();
                 event.stopPropagation();
-                if (event.ctrlKey || event.metaKey) pick(filtered.map((option) => option.id));
+                if (selectAll) pick(filtered.map((option) => option.id));
                 else {
                   const id = filtered.find((option) => option.id === active)?.id ?? filtered[0]?.id;
                   if (id) pick([id]);
                 }
                 event.currentTarget.select();
+              } else if (event.key === "Enter") {
+                // cmdk handles Enter at its root, including modified chords.
+                event.stopPropagation();
               } else if (event.key === "Escape") {
                 event.preventDefault();
                 event.stopPropagation();

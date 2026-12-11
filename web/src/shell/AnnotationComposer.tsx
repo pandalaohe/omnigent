@@ -12,6 +12,14 @@ import {
   useState,
 } from "react";
 import { QuestionDictationControls } from "@/components/QuestionDictationControls";
+import { shortcutText, useShortcutHint } from "@/components/KeyboardShortcut";
+import {
+  eventMatchesShortcutAction,
+  isPlainEnter,
+  isShortcutActionEnabled,
+  ownsShortcutKey,
+  resolveShortcutBindings,
+} from "@/lib/keyboardShortcutPreferences";
 import { cn } from "@/lib/utils";
 
 export interface AnnotationComposerProps {
@@ -28,6 +36,8 @@ export interface AnnotationComposerProps {
 }
 
 const COMPOSER_GAP = 8;
+
+export const ANNOTATION_SHORTCUT_INPUT_ATTRIBUTE = "data-annotation-shortcut-input";
 
 /** Windows narrower than this (phones) dock the box to the preview's bottom edge. */
 export const ANNOTATION_DOCK_MAX_WIDTH = 640;
@@ -78,6 +88,12 @@ export function AnnotationComposer({
   // While a dictation take is live its keys commit or discard the take, so the
   // box's own keys and buttons stand down.
   const [listening, setListening] = useState(false);
+  const stackShortcut = useShortcutHint("stackComment");
+  const sendsOnEnter =
+    !isShortcutActionEnabled("stackComment") ||
+    !resolveShortcutBindings("stackComment").some(
+      ({ code, modifiers }) => code === "Enter" && modifiers.length === 0,
+    );
   const noteRef = useRef(note);
   noteRef.current = note;
   const revisionRef = useRef(0);
@@ -155,10 +171,12 @@ export function AnnotationComposer({
   };
 
   const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (listening) return;
-    if (event.key !== "Enter" || event.nativeEvent.isComposing || event.shiftKey) return;
+    if (listening || !ownsShortcutKey(event.nativeEvent)) return;
+    const stack = eventMatchesShortcutAction(event, "stackComment");
+    if (!stack && !isPlainEnter(event)) return;
     event.preventDefault();
-    onSubmit(note, event.metaKey || event.ctrlKey ? "stack" : "send");
+    event.stopPropagation();
+    onSubmit(note, stack ? "stack" : "send");
   };
 
   const docked = layout?.docked === true;
@@ -189,6 +207,8 @@ export function AnnotationComposer({
         {label}
       </div>
       <textarea
+        data-owns-command-enter
+        {...{ [ANNOTATION_SHORTCUT_INPUT_ATTRIBUTE]: "" }}
         ref={textareaRef}
         rows={docked ? 2 : 3}
         aria-label="What should change?"
@@ -224,18 +244,20 @@ export function AnnotationComposer({
         <button
           type="button"
           disabled={listening}
+          aria-keyshortcuts={stackShortcut.aria}
           className={cn(buttonClass, "bg-popover hover:bg-secondary")}
           onClick={() => onSubmit(note, "stack")}
         >
-          Stack ⌘↵
+          Stack{stackShortcut.keys.length > 0 && ` ${shortcutText(stackShortcut.keys)}`}
         </button>
         <button
           type="button"
           disabled={listening}
+          aria-keyshortcuts={sendsOnEnter ? "Enter" : undefined}
           className={cn(buttonClass, "bg-secondary hover:bg-secondary/80")}
           onClick={() => onSubmit(note, "send")}
         >
-          Send ↵
+          Send{sendsOnEnter && " ↵"}
         </button>
       </div>
     </div>

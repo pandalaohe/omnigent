@@ -26,6 +26,10 @@ import type { Comment } from "@/hooks/useComments";
 import { isFilePositionPending } from "./filePositionState";
 import { pendingWorkItems } from "@/lib/pendingWork";
 import { unloadBlocked } from "@/test/unloadBlocked";
+import {
+  resetShortcutPreference,
+  writeShortcutPreference,
+} from "@/lib/keyboardShortcutPreferences";
 
 const codeViewerRenders = vi.hoisted(() => vi.fn());
 const codeViewerComments = vi.hoisted(() => vi.fn());
@@ -831,6 +835,26 @@ describe("FileViewer mobile keyboard inset", () => {
 });
 
 describe("FileViewer annotate toolbar button", () => {
+  it("tracks the effective annotation-mode binding", () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+    try {
+      renderViewer({ open: true, path: "page.html" });
+      fireEvent.click(screen.getByRole("button", { name: "report annotate off" }));
+      const toggle = screen.getByRole("button", { name: "Annotate" });
+      expect(toggle).toHaveAttribute("aria-keyshortcuts", "Alt+Shift+.");
+      act(() =>
+        writeShortcutPreference("toggleAnnotationMode", {
+          common: [{ code: "KeyJ", modifiers: ["control"] }],
+        }),
+      );
+      expect(toggle).toHaveAttribute("aria-keyshortcuts", "Control+J");
+    } finally {
+      act(() => resetShortcutPreference("toggleAnnotationMode"));
+      platform.mockRestore();
+    }
+  });
+
   it("shows the preview's annotate toggle in the toolbar with its pressed state", () => {
     annotateToggle.mockClear();
     useCommentsMock.mockReturnValue(makeCommentsQuery([]));
@@ -4509,6 +4533,29 @@ describe("FileViewer Cmd+F opens find on Monaco surfaces", () => {
     renderViewer({ open: true, path: "docs/report.pdf" });
     fireEvent.keyDown(window, { key: "f", ctrlKey: true });
     expect(searchOpenOf("code-viewer")).toBe("true");
+  });
+
+  it("lets the focused annotation field use a rebound Ctrl+F before PDF Find", () => {
+    platform = "Win32";
+    writeShortcutPreference("stackComment", { common: [{ code: "KeyF", modifiers: ["control"] }] });
+    const input = document.createElement("textarea");
+    input.setAttribute("data-annotation-shortcut-input", "");
+    try {
+      renderViewer({ open: true, path: "docs/report.pdf" });
+      screen.getByTestId("file-viewer").append(input);
+      input.focus();
+      const handled = vi.fn();
+      input.addEventListener("keydown", handled);
+      fireEvent.keyDown(input, { key: "f", code: "KeyF", ctrlKey: true });
+      expect(handled).toHaveBeenCalledOnce();
+      expect(searchOpenOf("code-viewer")).toBe("false");
+
+      fireEvent.keyDown(window, { key: "f", code: "KeyF", ctrlKey: true });
+      expect(searchOpenOf("code-viewer")).toBe("true");
+    } finally {
+      input.remove();
+      resetShortcutPreference("stackComment");
+    }
   });
 
   it("does NOT claim Cmd+F, set data-find-owner, or offer Find in file on a deleted PDF file", () => {

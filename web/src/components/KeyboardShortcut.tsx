@@ -4,6 +4,7 @@ import type { ReactNode } from "react";
 export { CompactKbd, CompactShortcutKeys } from "@/components/ui/kbd";
 import {
   KEYBOARD_SHORTCUTS_CHANGED_EVENT,
+  currentShortcutPlatform,
   hasCustomShortcutBindings,
   isShortcutActionEnabled,
   resolveShortcutBindings,
@@ -63,7 +64,7 @@ export const SETTINGS_KEYS = registryShortcutKeys("settings.open", { desktopMenu
 
 /** A chord as plain text for native `title` tooltips: "⌘R" on macOS, "Ctrl+R" elsewhere. */
 export function shortcutText(keys: readonly string[]): string {
-  return keys.join(IS_MAC ? "" : "+");
+  return keys.join(currentShortcutPlatform() === "macos" ? "" : "+");
 }
 
 /** Labels for an action's first binding, or `[]` when disabled/unbound. */

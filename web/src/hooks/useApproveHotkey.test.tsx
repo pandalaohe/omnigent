@@ -22,6 +22,7 @@ vi.mock("@/shell/FilesPanel", () => ({
 import { AskUserQuestionForm } from "@/components/blocks/AskUserQuestionForm";
 import { castAskUserQuestionPayload } from "@/lib/askUserQuestion";
 import { setEmbedRoot } from "@/lib/host";
+import { setShortcutRecordingActive } from "@/lib/keyboardShortcutPreferences";
 import { FilesPanelDrawer } from "@/shell/FilesPanelDrawer";
 import { CodeMirrorComposerInput } from "@/components/composer/engine/testing/codeMirrorComposer";
 import {
@@ -140,6 +141,20 @@ describe("useApproveHotkey", () => {
   it("Cmd+Enter accepts the pending approval (macOS)", () => {
     blocks = [pending];
     renderHook(() => useApproveHotkey(true));
+    press();
+    expect(submitApproval).toHaveBeenCalledWith("e1", "accept");
+  });
+
+  it("leaves Command+Enter to the shortcut recorder even with a pending approval", () => {
+    blocks = [pending];
+    renderHook(() => useApproveHotkey(true));
+    setShortcutRecordingActive(true);
+    try {
+      press();
+      expect(submitApproval).not.toHaveBeenCalled();
+    } finally {
+      setShortcutRecordingActive(false);
+    }
     press();
     expect(submitApproval).toHaveBeenCalledWith("e1", "accept");
   });

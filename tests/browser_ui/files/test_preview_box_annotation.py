@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import struct
 import zlib
 from pathlib import Path
@@ -16,6 +17,7 @@ from tests.browser_ui.files.test_file_line_navigation import BrowserSession, _op
 seeded_session = session_contract.seeded_session
 
 _ELEMENT_PREFIX = "__element__"
+_STACK_BUTTON = re.compile(r"^Stack(?: |$)")
 
 
 def _png_chunk(kind: bytes, data: bytes) -> bytes:
@@ -224,7 +226,7 @@ def test_image_box_stacks_and_opens_comments(
     composer.get_by_placeholder("What should change?").fill("Lighten the dark block")
     page.screenshot(path=str(Path(output_path) / "image-box-1280.png"))
 
-    composer.get_by_role("button", name="Stack ⌘↵").click()
+    composer.get_by_role("button", name=_STACK_BUTTON).click()
     expect(viewer.get_by_text("Address All")).to_be_visible()
     expect(viewer.get_by_text("image region").first).to_be_visible()
     anchor = _saved_anchor(saved)
@@ -269,7 +271,7 @@ def test_pdf_box_keeps_page_and_text(
     composer.get_by_placeholder("What should change?").fill("Say which quarter")
     page.screenshot(path=str(Path(output_path) / "pdf-box-1280.png"))
 
-    composer.get_by_role("button", name="Stack ⌘↵").click()
+    composer.get_by_role("button", name=_STACK_BUTTON).click()
     expect(viewer.get_by_text("Address All")).to_be_visible()
     anchor = _saved_anchor(saved)
     assert anchor["surface"] == {"type": "pdf", "page": 1}
@@ -303,14 +305,14 @@ def test_phone_touch_box_docks_the_note_bar(
     # Docked against the bottom of the panel, not the bottom of the image.
     viewer_bottom = viewer_box["y"] + viewer_box["height"]
     assert abs(composer_box["y"] + composer_box["height"] - viewer_bottom) <= 2
-    for name in ("Stack ⌘↵", "Send ↵"):
+    for name in (_STACK_BUTTON, "Send ↵"):
         button_box = composer.get_by_role("button", name=name).bounding_box()
         assert button_box is not None and button_box["height"] >= 36
     assert_layout(composer, "box-note-bar-390", Path(output_path))
     page.screenshot(path=str(Path(output_path) / "image-box-390.png"))
 
     composer.get_by_placeholder("What should change?").fill("Crop to the block")
-    composer.get_by_role("button", name="Stack ⌘↵").click()
+    composer.get_by_role("button", name=_STACK_BUTTON).click()
     expect(viewer.get_by_text("Address All")).to_be_visible()
     assert _saved_anchor(saved)["surface"] == {"type": "image"}
     page.screenshot(path=str(Path(output_path) / "image-stacked-390.png"))

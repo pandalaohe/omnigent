@@ -34,6 +34,11 @@ import { taskRef, type AttentionRowRecord } from "./taskAttentionApi";
 import { HistoryUntickedBadge } from "./TaskAttentionGlyphs";
 import { t, formatDate } from "./taskBoardText";
 import { boardExitProps } from "@/lib/boardFrame";
+import {
+  eventMatchesShortcutAction,
+  isPlainEnter,
+  ownsShortcutKey,
+} from "@/lib/keyboardShortcutPreferences";
 import { Link } from "@/lib/routing";
 
 export function HistoryStrip({
@@ -616,11 +621,17 @@ export function TaskBoardHistory({
                           placeholder={t("g6.searchSources")}
                           value={search}
                           onChange={(e) => setSearch(e.target.value)}
+                          data-owns-command-enter
                           onKeyDown={(e) => {
-                            if (e.key === "Enter") {
+                            if (!ownsShortcutKey(e.nativeEvent)) return;
+                            const selectAll = eventMatchesShortcutAction(
+                              e,
+                              "selectAllTaskBoardMatches",
+                            );
+                            if (selectAll || isPlainEnter(e)) {
                               e.preventDefault();
-                              if (e.ctrlKey || e.metaKey)
-                                changeSet(key, [...new Set([...selected, ...list])]);
+                              e.stopPropagation();
+                              if (selectAll) changeSet(key, [...new Set([...selected, ...list])]);
                               else if (list[0])
                                 changeSet(
                                   key,

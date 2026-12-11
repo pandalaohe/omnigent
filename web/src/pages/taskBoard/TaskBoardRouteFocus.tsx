@@ -1,5 +1,10 @@
 import { useState, useRef, useEffect, type CSSProperties } from "react";
 import { ChevronDownIcon, ChevronRightIcon, XIcon } from "lucide-react";
+import {
+  eventMatchesShortcutAction,
+  isPlainEnter,
+  ownsShortcutKey,
+} from "@/lib/keyboardShortcutPreferences";
 import { t } from "./taskBoardText";
 import { routeState, type MapGroup, type RouteEntry } from "./taskBoardRouteModel";
 
@@ -189,17 +194,22 @@ export function TaskBoardRouteFocus({
           ref={input}
           value={query}
           placeholder={t("routes.focusPlaceholder")}
+          data-owns-command-enter
           onChange={(event) => {
             setQuery(event.target.value);
             setActive(0);
             setPage(0);
           }}
           onKeyDown={(event) => {
-            if (event.key === "Enter") {
+            if (!ownsShortcutKey(event.nativeEvent)) return;
+            const selectAll = eventMatchesShortcutAction(event, "selectAllTaskBoardMatches");
+            if (selectAll || isPlainEnter(event)) {
               event.preventDefault();
-              if (event.ctrlKey || event.metaKey) toggle(visible);
+              event.stopPropagation();
+              if (selectAll) toggle(visible);
               else if (visible[active]) toggle([visible[active]]);
               event.currentTarget.select();
+              return;
             }
             if (event.key === "ArrowDown" || event.key === "ArrowUp") {
               event.preventDefault();
