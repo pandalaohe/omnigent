@@ -15,6 +15,7 @@ from playwright.sync_api import Page, Request, Route, expect
 from tests.browser_ui._layout_helpers import assert_layout
 from tests.browser_ui.conftest import BrowserContract
 from tests.browser_ui.task_board_contract import empty_task_board_overview
+from tests.browser_ui.test_sessions_appearance import appearance_features as appearance_features
 from tests.browser_ui.test_sessions_appearance import appearance_url as appearance_url
 
 NOW_ISO = "2026-12-10T12:00:00Z"
@@ -102,6 +103,22 @@ def _doc_files() -> list[dict[str, Any]]:
             "old": False,
             "version": None,
         },
+        {
+            "id": "file-git-1",
+            "source_id": "feed",
+            "uid": "u-open-1",
+            "project_key": "proj-1",
+            "group_id": "TKB",
+            "host": "workstation-a",
+            "name": "retired-report.html",
+            "path": "/opt/work/project/docs/retired-report.html",
+            "ext": "html",
+            "kind": "html",
+            "size": 64,
+            "modified": "2026-12-08T12:00:00Z",
+            "old": True,
+            "version": None,
+        },
     ]
 
 
@@ -169,29 +186,41 @@ def _setup_documents_contract(browser_contract: BrowserContract) -> dict[str, An
         },
     )
     browser_contract.json("/v1/me/tasks/attention", {"items": [], "clearedSinceYesterday": 0})
+    browser_contract.json("/v1/me/tasks/attention/item", {"checklist": [], "events": []})
+    browser_contract.json(
+        "/v1/me/attention/settings",
+        {
+            "personal": {
+                "timezone": "UTC",
+                "auto_watch": {"created": False, "dispatched": False, "replied": False},
+                "window_minutes": 30,
+                "wake_cap_hour": 2,
+                "wake_cap_day": 20,
+                "quiet_hours": {"enabled": False, "start": "22:00", "end": "08:00"},
+                "digests": [],
+            },
+            "project": {"coordinator_session_id": None, "close_gate": "off"},
+        },
+    )
+    browser_contract.json("/v1/me/tasks/history", {"entries": []})
     browser_contract.json(
         "/v1/me/tasks/item",
         tasks_list[0],
     )
+    live_session = {
+        "id": "sess-live-a",
+        "title": "Docs implementer",
+        "status": "running",
+        "host_id": "host-a",
+        "host_online": True,
+        "runner_online": True,
+        "updated_at": int(time.time()),
+        "metadata": {"task": {"source": "feed", "uid": "u-open-1"}},
+    }
     browser_contract.json(
-        "/v1/sessions",
-        {
-            "data": [
-                {
-                    "id": "sess-live-a",
-                    "title": "Docs implementer",
-                    "status": "running",
-                    "host_id": "host-a",
-                    "host_online": True,
-                    "runner_online": True,
-                    "updated_at": int(time.time()),
-                    "metadata": {"task": {"source": "feed", "uid": "u-open-1"}},
-                }
-            ],
-            "has_more": False,
-            "last_id": None,
-        },
+        "/v1/sessions", {"data": [live_session], "has_more": False, "last_id": None}
     )
+    browser_contract.json("/v1/sessions/sess-live-a", live_session)
     browser_contract.json(
         "/v1/system/status",
         {
@@ -208,6 +237,9 @@ def _setup_documents_contract(browser_contract: BrowserContract) -> dict[str, An
     def get_prefs(_request: Request) -> dict[str, Any]:
         return {"version": 1, "settings": {"task_board": dict(stored_prefs)}}
 
+    def get_me(request: Request) -> dict[str, Any]:
+        return {"user_id": "local", "is_admin": True, "preferences": get_prefs(request)}
+
     def patch_prefs(request: Request) -> dict[str, Any]:
         payload = json.loads(request.post_data or "{}")
         tb = payload["value"]
@@ -215,6 +247,7 @@ def _setup_documents_contract(browser_contract: BrowserContract) -> dict[str, An
         calls["prefs"].append(json.dumps(tb))
         return {"version": 1, "settings": {"task_board": dict(stored_prefs)}}
 
+    browser_contract.json("/v1/me", get_me)
     browser_contract.json("/v1/me/preferences", get_prefs)
     browser_contract.json("/v1/me/preferences/task_board", patch_prefs, method="PATCH")
 
@@ -223,13 +256,13 @@ def _setup_documents_contract(browser_contract: BrowserContract) -> dict[str, An
         project = qs.get("project", [None])[0]
         if not project:
             return {
-                "total": 5,
+                "total": len(files),
                 "projects": [
                     {
                         "project": "proj-1",
                         "name": "Omnigent",
-                        "hosts": [{"host": "workstation-a", "n": 3}],
-                        "n": 5,
+                        "hosts": [{"host": "workstation-a", "n": 4}],
+                        "n": len(files),
                         "last": NOW_ISO,
                     }
                 ],
@@ -242,7 +275,7 @@ def _setup_documents_contract(browser_contract: BrowserContract) -> dict[str, An
                     "group": "TKB",
                     "name": "Task board",
                     "tasks": 2,
-                    "files": 3,
+                    "files": 4,
                     "active": True,
                     "last": NOW_ISO,
                 },
@@ -297,7 +330,7 @@ def _setup_documents_contract(browser_contract: BrowserContract) -> dict[str, An
                     "group_id": "TKB",
                     "closed": False,
                     "archived": False,
-                    "n": 2,
+                    "n": 3,
                     "last": NOW_ISO,
                 },
                 {
@@ -344,40 +377,40 @@ def _setup_documents_contract(browser_contract: BrowserContract) -> dict[str, An
         calls["filesystem"].append(request.url)
         parsed = urlparse(request.url)
         raw_path = parsed.path.split("/filesystem", 1)[-1]
+        assert parse_qs(parsed.query).get("download") == ["true"]
         if raw_path.endswith(".md"):
             route.fulfill(
-                status=200,
-                content_type="application/json",
-                body=json.dumps(
-                    {
-                        "object": "session.environment.filesystem.file_content",
-                        "path": "/opt/work/project/docs/design-r6.md",
-                        "content_type": "text/markdown",
-                        "encoding": "utf-8",
-                        "content": "# Design R6\n\nRendered via Documents viewer.",
-                        "bytes": 46,
-                    }
-                ),
+                content_type="text/markdown",
+                body="# Design R6\n\nRendered via Documents viewer.",
             )
             return
         route.fulfill(
-            status=200,
-            content_type="application/json",
-            body=json.dumps(
-                {
-                    "object": "session.environment.filesystem.file_content",
-                    "path": raw_path,
-                    "content_type": "text/plain",
-                    "encoding": "utf-8",
-                    "content": "ok",
-                    "bytes": 2,
-                }
-            ),
+            content_type="text/html",
+            body="<h1>Prototype preview</h1>",
         )
 
     browser_contract.json("/v1/me/tasks/files/tree", tree_route)
     browser_contract.json("/v1/me/tasks/files/tasks", tasks_route)
     browser_contract.json("/v1/me/tasks/files", files_route)
+    browser_contract.json(
+        "/v1/hosts/host-a/file-state",
+        {
+            "state": "removed",
+            "version": {"commit": "abcdef0", "bytes": 64},
+            "removed_by": None,
+            "content": "<!doctype html><h1>Retired report from Git</h1>",
+        },
+    )
+    artifact_path = "/v1/artifacts/documents-example/prototype-r6.html"
+    browser_contract.json(
+        "/v1/sessions/sess-live-a/artifacts",
+        {"url": artifact_path, "nonce": "browser-contract", "kind": "file", "expires_at": None},
+        method="POST",
+    )
+    browser_contract.route(
+        browser_contract.base_url + artifact_path,
+        lambda route: route.fulfill(content_type="text/html", body="<h1>Prototype preview</h1>"),
+    )
     browser_contract.route(
         f"{browser_contract.base_url}/v1/sessions/sess-live-a/resources/environments/default/filesystem/**",
         fs_route,
@@ -412,6 +445,9 @@ def test_task_board_documents_clickthrough_and_jump_in(
     docs_root = page.get_by_test_id("task-board-documents")
     expect(docs_root).to_be_visible()
     expect(docs_root.get_by_role("heading", name="prototype-r6.html")).to_be_visible()
+    expect(
+        docs_root.frame_locator('iframe[title="HTML preview"]').get_by_text("Prototype preview")
+    ).to_be_visible()
     assert any("focus_uid=u-open-1" in url for url in calls["tasks"])
 
     # No horizontal overflow on the documents root across 1440 / 1180 / 390
@@ -434,7 +470,7 @@ def test_task_board_documents_clickthrough_and_jump_in(
     tree_nav = docs_root.get_by_role("navigation", name="Documents")
     expect(tree_nav.get_by_role("button", name=re.compile("Omnigent"))).to_be_visible()
     tree_nav.get_by_role("button", name=re.compile("Omnigent")).click()
-    expect(tree_nav.get_by_text("TKB")).to_be_visible()
+    expect(tree_nav.get_by_role("button", name="TKB Task board 2")).to_be_visible()
     expect(tree_nav.get_by_text("Series finished")).to_be_visible()
     expect(tree_nav.get_by_text("Tasks without a series")).to_be_visible()
 
@@ -450,13 +486,30 @@ def test_task_board_documents_clickthrough_and_jump_in(
     expect(md_btn).to_be_visible()
     md_btn.click()
     expect(docs_root.get_by_role("heading", name="design-r6.md")).to_be_visible()
+    expect(docs_root.get_by_text("Rendered via Documents viewer.")).to_be_visible()
     assert len(calls["filesystem"]) >= 1
 
     if width < 720:
+        docs_root.get_by_role("button", name="Task DOCS-27").click()
+        panel = page.get_by_role("complementary", name="Selected item details")
+        expect(panel.get_by_role("region", name="Details: Documents web")).to_be_visible()
+        expect(docs_root.get_by_role("heading", name="design-r6.md")).to_be_hidden()
+        panel.get_by_role("button", name="Back in details").click()
+        expect(panel).to_be_hidden()
+        expect(docs_root.get_by_role("heading", name="design-r6.md")).to_be_visible()
         back_btn = docs_root.get_by_role("button", name="Back")
         expect(back_btn).to_be_visible()
         back_btn.click()
         expect(docs_root.get_by_role("heading", name="design-r6.md")).to_be_hidden()
+
+    if width == 1440:
+        docs_root.get_by_role("button", name=re.compile(r"retired-report\.html")).click()
+        frame = docs_root.frame_locator('iframe[title="HTML preview from Git"]')
+        expect(frame.get_by_role("heading", name="Retired report from Git")).to_be_visible()
+        expect(frame.locator("head > meta[http-equiv='Content-Security-Policy']")).to_have_count(1)
+        expect(docs_root.locator('iframe[title="HTML preview from Git"]')).to_have_attribute(
+            "sandbox", ""
+        )
 
     # Switch to second task (oversized 5 MB & no-live-session checks)
     docs_root.get_by_role("button", name=re.compile("No series task")).click()
@@ -483,6 +536,13 @@ def test_task_board_documents_clickthrough_and_jump_in(
     dialog = page.get_by_role("dialog")
     expect(dialog).to_be_visible()
     dialog.get_by_role("textbox").fill("Recent HTML specs")
-    dialog.get_by_role("button", name="Save", exact=True).click()
+    with page.expect_response(
+        lambda response: (
+            response.request.method == "PATCH"
+            and urlparse(response.url).path == "/v1/me/preferences/task_board"
+        )
+    ) as patch:
+        dialog.get_by_role("button", name="Save", exact=True).click()
+    assert patch.value.ok
     expect(dialog).to_have_count(0)
     assert any("Recent HTML specs" in entry for entry in calls["prefs"])

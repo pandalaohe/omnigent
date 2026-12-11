@@ -1,12 +1,4 @@
-import {
-  useCallback,
-  useContext,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type CSSProperties,
-} from "react";
+import { useCallback, useContext, useEffect, useMemo, useState, type CSSProperties } from "react";
 import {
   ChevronDownIcon,
   ChevronRightIcon,
@@ -29,7 +21,9 @@ import {
   formatDocBytes,
   formatDocTime,
   resolveDocFilters,
+  splitDocKey,
   useDocScopeTasks,
+  useTaskDocuments,
   useDocTaskFiles,
   useDocTreeProjects,
   useDocTreeSeries,
@@ -128,11 +122,30 @@ function formatTimeLabel(time: DocFilterTime): string {
   return t(`docs.list.time.${time}`);
 }
 
+function DocsListRetry({
+  continuation,
+  restart,
+}: {
+  continuation: boolean;
+  restart: () => Promise<void>;
+}) {
+  return (
+    <div className="tb-docs-list-msg tb-docs-list-msg--err" role="alert">
+      <span>{t(continuation ? "docs.list.continuationFailed" : "docs.list.failed")}</span>
+      <Button type="button" variant="ghost" size="sm" onClick={() => void restart()}>
+        {t("docs.viewer.retry")}
+      </Button>
+    </div>
+  );
+}
+
 function TreeProjectBranch({
   project,
   expanded,
   endedOpen,
   scope,
+  revealGroup,
+  onRevealGroup,
   onToggleExpand,
   onToggleEndedOpen,
   onSelectProject,
@@ -142,6 +155,8 @@ function TreeProjectBranch({
   expanded: boolean;
   endedOpen: boolean;
   scope: DocScope;
+  revealGroup?: string;
+  onRevealGroup: () => void;
   onToggleExpand: () => void;
   onToggleEndedOpen: (open: boolean) => void;
   onSelectProject: () => void;
@@ -167,6 +182,13 @@ function TreeProjectBranch({
     }
     return { activeSeries: active, endedSeries: ended, unassigned: none };
   }, [seriesQuery.data?.series]);
+
+  useEffect(() => {
+    if (revealGroup !== undefined && seriesQuery.isSuccess) {
+      if (endedSeries.some((series) => series.group === revealGroup)) onToggleEndedOpen(true);
+      onRevealGroup();
+    }
+  }, [revealGroup, seriesQuery.isSuccess, endedSeries, onToggleEndedOpen, onRevealGroup]);
 
   const endedFilesTotal = useMemo(
     () => endedSeries.reduce((acc, item) => acc + item.files, 0),
@@ -220,7 +242,7 @@ function TreeProjectBranch({
               >
                 <span className="tb-docs-series-code">{s.group}</span>
                 <span className="tb-docs-series-name">{s.name || s.group}</span>
-                <span className="tb-docs-tree-count">{s.files}</span>
+                <span className="tb-docs-tree-count">{s.tasks}</span>
               </button>
             );
           })}
@@ -228,12 +250,7 @@ function TreeProjectBranch({
           {endedSeries.length > 0 && (
             <details
               className="tb-docs-tree-ended"
-              open={
-                endedOpen ||
-                (scope.kind === "series" &&
-                  scope.project === project.project &&
-                  endedSeries.some((series) => series.group === scope.group))
-              }
+              open={endedOpen}
               onToggle={(e) => onToggleEndedOpen(e.currentTarget.open)}
             >
               <summary>
@@ -257,7 +274,7 @@ function TreeProjectBranch({
                     >
                       <span className="tb-docs-series-code">{s.group}</span>
                       <span className="tb-docs-series-name">{s.name || s.group}</span>
-                      <span className="tb-docs-tree-count">{s.files}</span>
+                      <span className="tb-docs-tree-count">{s.tasks}</span>
                     </button>
                   );
                 })}
@@ -276,7 +293,7 @@ function TreeProjectBranch({
               onClick={() => onSelectSeries(unassigned)}
             >
               <span className="tb-docs-series-name">{t("docs.tree.unassigned")}</span>
-              <span className="tb-docs-tree-count">{unassigned.files}</span>
+              <span className="tb-docs-tree-count">{unassigned.tasks}</span>
             </button>
           )}
         </div>
@@ -292,7 +309,7 @@ function DocTaskFilesPanel({
   onChangeSort,
   selectedFileId,
   onSelectFile,
-  onAutoMatchFile,
+  jumpFileId,
   onOpenTask,
   onOpenHistory,
 }: {
@@ -302,7 +319,7 @@ function DocTaskFilesPanel({
   onChangeSort: (next: DocSortOrder) => void;
   selectedFileId: string | null;
   onSelectFile: (file: DocFileEntry, task: DocTaskRow) => void;
-  onAutoMatchFile?: (files: DocFileEntry[], task: DocTaskRow) => void;
+  jumpFileId: string | null;
   onOpenTask: (sourceId: string, uid: string) => void;
   onOpenHistory: (task: DocTaskRow) => void;
 }) {
@@ -313,11 +330,17 @@ function DocTaskFilesPanel({
     filters,
   );
 
+  const matchingFile = filesQuery.data?.files.find((file) => file.id === jumpFileId);
+  const jumpFilesQuery = useTaskDocuments(
+    task.source_id,
+    task.uid,
+    Boolean(jumpFileId && filesQuery.isSuccess && !matchingFile),
+  );
+  const jumpFile =
+    matchingFile ?? jumpFilesQuery.data?.files.find((file) => file.id === jumpFileId);
   useEffect(() => {
-    if (filesQuery.data?.files && onAutoMatchFile) {
-      onAutoMatchFile(filesQuery.data.files, task);
-    }
-  }, [filesQuery.data?.files, onAutoMatchFile, task]);
+    if (jumpFile) onSelectFile(jumpFile, task);
+  }, [jumpFile, onSelectFile, task]);
 
   return (
     <div className="tb-docs-tfiles">
@@ -409,7 +432,7 @@ function DocTaskAccordionRow({
   onChangeSort,
   selectedFileId,
   onSelectFile,
-  onAutoMatchFile,
+  jumpFileId,
   onOpenTask,
   onOpenHistory,
 }: {
@@ -421,17 +444,27 @@ function DocTaskAccordionRow({
   onChangeSort: (next: DocSortOrder) => void;
   selectedFileId: string | null;
   onSelectFile: (file: DocFileEntry, task: DocTaskRow) => void;
-  onAutoMatchFile?: (files: DocFileEntry[], task: DocTaskRow) => void;
+  jumpFileId: string | null;
   onOpenTask: (sourceId: string, uid: string) => void;
   onOpenHistory: (task: DocTaskRow) => void;
 }) {
+  const taskKey = splitDocKey(task.key);
   return (
     <div className={`tb-docs-task${isOpen ? " is-open" : ""}`}>
       <button type="button" className="tb-docs-task-hdr" aria-expanded={isOpen} onClick={onToggle}>
         <span className="tb-docs-tree-chev" aria-hidden="true">
           {isOpen ? <ChevronDownIcon size={14} /> : <ChevronRightIcon size={14} />}
         </span>
-        {task.key && <code className="tb-docs-task-key">{task.key}</code>}
+        <code className="tb-docs-task-key">
+          {taskKey ? (
+            <>
+              <small>{taskKey[0]}</small>
+              <strong>{taskKey[1]}</strong>
+            </>
+          ) : (
+            t("docs.list.noTaskKey")
+          )}
+        </code>
         <span className="tb-docs-task-title">{task.title || task.uid}</span>
         {task.archived && <span className="tb-docs-tag">{t("docs.list.archived")}</span>}
         <span className="tb-docs-task-meta">
@@ -448,7 +481,7 @@ function DocTaskAccordionRow({
           onChangeSort={onChangeSort}
           selectedFileId={selectedFileId}
           onSelectFile={onSelectFile}
-          onAutoMatchFile={onAutoMatchFile}
+          jumpFileId={jumpFileId}
           onOpenTask={onOpenTask}
           onOpenHistory={onOpenHistory}
         />
@@ -510,7 +543,8 @@ export function TaskBoardDocuments({
     taskKey?: string | null;
   } | null>(null);
   const layers = useContext(BoardLayers);
-  const mobileViewerOpen = layers?.hasSheet ?? false;
+  const mobileViewerOpen =
+    selectedDoc !== null && layers?.top?.kind === "sheet" && layers.top.id === "documents";
   const openMobileViewer = layers?.openLayer;
   const closeMobileViewer = layers?.closeTop;
 
@@ -520,7 +554,10 @@ export function TaskBoardDocuments({
   const modal = useBoardModal();
 
   const [focusTask, setFocusTask] = useState<{ sourceId: string; uid: string } | null>(null);
-  const pendingJumpFileIdRef = useRef<string | null>(null);
+  const [jumpFileId, setJumpFileId] = useState<string | null>(null);
+  const [revealClosedTask, setRevealClosedTask] = useState(false);
+  const [revealSeries, setRevealSeries] = useState<{ project: string; group: string } | null>(null);
+  const consumeSeriesReveal = useCallback(() => setRevealSeries(null), []);
 
   const savedFilters = useMemo(
     () => resolveDocFilters(preferences.docFilters),
@@ -550,7 +587,6 @@ export function TaskBoardDocuments({
     if (!jumpTarget) return;
     setTabState((prev) => {
       const nextExpanded = { ...prev.expandedProjects };
-      const nextEndedSeries = { ...prev.endedSeriesOpen };
       let nextScope: DocScope = { kind: "all" };
       if (jumpTarget.projectKey && jumpTarget.groupId !== undefined) {
         nextExpanded[jumpTarget.projectKey] = true;
@@ -573,16 +609,22 @@ export function TaskBoardDocuments({
         presetId: jumpTarget.preset?.id ?? null,
         openTaskKey: nextOpenKey,
         expandedProjects: nextExpanded,
-        endedSeriesOpen: nextEndedSeries,
         endedTasksOpen: Boolean(jumpTarget.closed),
       };
     });
     if (jumpTarget.sourceId && jumpTarget.uid) {
       setFocusTask({ sourceId: jumpTarget.sourceId, uid: jumpTarget.uid });
+      setRevealClosedTask(!jumpTarget.closed);
     } else {
       setFocusTask(null);
+      setRevealClosedTask(false);
     }
-    pendingJumpFileIdRef.current = jumpTarget.fileId ?? null;
+    setRevealSeries(
+      jumpTarget.projectKey && jumpTarget.groupId
+        ? { project: jumpTarget.projectKey, group: jumpTarget.groupId }
+        : null,
+    );
+    setJumpFileId(jumpTarget.fileId ?? null);
     onConsumeJump?.();
   }, [jumpTarget, onConsumeJump, setTabState]);
 
@@ -607,28 +649,16 @@ export function TaskBoardDocuments({
   );
 
   useEffect(() => {
-    if (!focusTask || !openTasksQuery.data) return;
+    if (!focusTask || !revealClosedTask || !openTasksQuery.data) return;
+    setRevealClosedTask(false);
     const foundInOpen = openTasks.some(
       (tk) => tk.source_id === focusTask.sourceId && tk.uid === focusTask.uid,
     );
-    if (!foundInOpen && !endedTasksOpen) {
+    if (!foundInOpen) {
       setTabState((prev) => ({ ...prev, endedTasksOpen: true }));
     }
-  }, [focusTask, openTasks, openTasksQuery.data, endedTasksOpen, setTabState]);
-
-  const handleAutoMatchFile = useCallback(
-    (files: DocFileEntry[], task: DocTaskRow) => {
-      const targetId = pendingJumpFileIdRef.current;
-      if (!targetId) return;
-      const hit = files.find((f) => f.id === targetId);
-      if (hit) {
-        pendingJumpFileIdRef.current = null;
-        setSelectedDoc({ file: hit, taskTitle: task.title ?? undefined, taskKey: task.key });
-        if (isMobileSheet) openMobileViewer?.("sheet", "documents");
-      }
-    },
-    [isMobileSheet, openMobileViewer],
-  );
+  }, [focusTask, openTasks, openTasksQuery.data, revealClosedTask, setTabState]);
+  const focusedTaskKey = focusTask ? `${focusTask.sourceId}:${focusTask.uid}` : null;
 
   const firstPage = openTasksQuery.data?.pages[0];
   const closedMatched = firstPage?.closed_matched ?? { tasks: 0, files: 0 };
@@ -676,6 +706,7 @@ export function TaskBoardDocuments({
 
   const selectFile = useCallback(
     (file: DocFileEntry, task: DocTaskRow) => {
+      setJumpFileId(null);
       setSelectedDoc({
         file,
         taskTitle: task.title ?? undefined,
@@ -827,6 +858,8 @@ export function TaskBoardDocuments({
               expanded={Boolean(expandedProjects[proj.project])}
               endedOpen={Boolean(endedSeriesOpen[proj.project])}
               scope={scope}
+              revealGroup={revealSeries?.project === proj.project ? revealSeries.group : undefined}
+              onRevealGroup={consumeSeriesReveal}
               onToggleExpand={() =>
                 setTabState((prev) => ({
                   ...prev,
@@ -890,7 +923,11 @@ export function TaskBoardDocuments({
         />
       )}
 
-      <section className="tb-docs-list" aria-label={scopeHeading}>
+      <section
+        className="tb-docs-list"
+        aria-label={scopeHeading}
+        style={isMobileSheet && mobileViewerOpen ? { visibility: "hidden" } : undefined}
+      >
         <header className="tb-docs-lhdr">
           <div className="tb-docs-lhdr-top">
             {isCompactTree && (
@@ -1048,7 +1085,10 @@ export function TaskBoardDocuments({
             </div>
           )}
           {openTasksQuery.isError && (
-            <div className="tb-docs-list-msg tb-docs-list-msg--err">{t("docs.list.failed")}</div>
+            <DocsListRetry
+              continuation={openTasksQuery.isFetchNextPageError}
+              restart={openTasksQuery.restart}
+            />
           )}
           {!openTasksQuery.isPending &&
             !openTasksQuery.isError &&
@@ -1076,14 +1116,14 @@ export function TaskBoardDocuments({
                 onChangeSort={(nextSort) => setTabState((prev) => ({ ...prev, sort: nextSort }))}
                 selectedFileId={selectedDoc?.file.id ?? null}
                 onSelectFile={selectFile}
-                onAutoMatchFile={handleAutoMatchFile}
+                jumpFileId={key === focusedTaskKey ? jumpFileId : null}
                 onOpenTask={handleOpenTaskCard}
                 onOpenHistory={handleOpenHistoryForTask}
               />
             );
           })}
 
-          {openTasksQuery.hasNextPage && (
+          {openTasksQuery.hasNextPage && !openTasksQuery.isFetchNextPageError && (
             <div className="tb-docs-more">
               <Button
                 type="button"
@@ -1117,6 +1157,12 @@ export function TaskBoardDocuments({
                 {closedTasksQuery.isPending && (
                   <div className="tb-docs-list-msg">{t("docs.list.loading")}</div>
                 )}
+                {closedTasksQuery.isError && (
+                  <DocsListRetry
+                    continuation={closedTasksQuery.isFetchNextPageError}
+                    restart={closedTasksQuery.restart}
+                  />
+                )}
                 {closedTasks.map((task) => {
                   const key = taskKeyOf(task);
                   const isOpen = openTaskKey === key;
@@ -1138,13 +1184,13 @@ export function TaskBoardDocuments({
                       }
                       selectedFileId={selectedDoc?.file.id ?? null}
                       onSelectFile={selectFile}
-                      onAutoMatchFile={handleAutoMatchFile}
+                      jumpFileId={key === focusedTaskKey ? jumpFileId : null}
                       onOpenTask={handleOpenTaskCard}
                       onOpenHistory={handleOpenHistoryForTask}
                     />
                   );
                 })}
-                {closedTasksQuery.hasNextPage && (
+                {closedTasksQuery.hasNextPage && !closedTasksQuery.isFetchNextPageError && (
                   <div className="tb-docs-more">
                     <Button
                       type="button"

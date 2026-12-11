@@ -163,7 +163,10 @@ export function useTaskBoardLayers(canonicalSearch?: string) {
     top,
     hasSheet: layers.some((layer) => layer.kind === "sheet"),
     canStepBack:
-      top?.kind === "panel" && (panelIndex < layers.length - 1 || top.fromLinkedPanel === true),
+      top?.kind === "panel" &&
+      (panelIndex < layers.length - 1 ||
+        top.fromLinkedPanel === true ||
+        layers[panelIndex - 1]?.kind === "sheet"),
     openPanel,
     closePanel,
     closeTop: () => rewind(top ? (retiredModal ? 2 : 1) : 0),

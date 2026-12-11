@@ -1,4 +1,4 @@
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import type { QueryFunctionContext } from "@tanstack/react-query";
 import type { SystemStatusHost } from "@/hooks/useSystemStatus";
 import type { BoardTask } from "./taskBoardData";
@@ -259,8 +259,6 @@ export function pickLiveSessionForHost(
   candidates.sort((a, b) => {
     const prefDiff = Number(preferred.has(b.id)) - Number(preferred.has(a.id));
     if (prefDiff !== 0) return prefDiff;
-    const runningDiff = Number(b.status === "running") - Number(a.status === "running");
-    if (runningDiff !== 0) return runningDiff;
     return (b.updated_at ?? 0) - (a.updated_at ?? 0);
   });
   const chosen = candidates[0]!;
@@ -367,20 +365,22 @@ export function useDocScopeTasks(
   enabled = true,
 ) {
   const readScope = useBoardReadScope();
-  return useInfiniteQuery({
-    queryKey: [
-      "taskBoard",
-      "docsTasks",
-      readScope,
-      scope,
-      filters.q,
-      filters.suffix,
-      filters.kind,
-      filters.since ?? "",
-      closed,
-      focus?.sourceId ?? "",
-      focus?.uid ?? "",
-    ],
+  const client = useQueryClient();
+  const queryKey = [
+    "taskBoard",
+    "docsTasks",
+    readScope,
+    scope,
+    filters.q,
+    filters.suffix,
+    filters.kind,
+    filters.since ?? "",
+    closed,
+    focus?.sourceId ?? "",
+    focus?.uid ?? "",
+  ] as const;
+  const query = useInfiniteQuery({
+    queryKey,
     enabled,
     initialPageParam: undefined as string | undefined,
     queryFn: ({ pageParam, signal }) =>
@@ -388,6 +388,10 @@ export function useDocScopeTasks(
     getNextPageParam: (lastPage) => lastPage.next_cursor ?? undefined,
     retry: false,
   });
+  return {
+    ...query,
+    restart: () => client.resetQueries({ queryKey, exact: true }),
+  };
 }
 
 export function useDocTaskFiles(

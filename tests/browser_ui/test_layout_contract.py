@@ -4029,6 +4029,10 @@ def test_task_board_documents_layout(
 
     docs_root = page.get_by_test_id("task-board-documents")
     expect(docs_root).to_be_visible()
+    if width >= 1180:
+        tree = docs_root.get_by_role("navigation", name="Documents")
+        tree.get_by_role("button", name=re.compile("Omnigent")).click()
+        expect(tree.get_by_text("Task board")).to_be_visible()
     task_btn = docs_root.get_by_role("button", name=re.compile("Documents web"))
     expect(task_btn).to_be_visible()
     task_btn.click()
@@ -4036,6 +4040,7 @@ def test_task_board_documents_layout(
     expect(md_btn).to_be_visible()
     md_btn.click()
     expect(docs_root.get_by_role("heading", name="design-r6.md")).to_be_visible()
+    expect(docs_root.get_by_text("Rendered via Documents viewer.")).to_be_visible()
 
     assert_layout(docs_root, f"task-board-documents-{width}", shots)
     page.screenshot(path=str(shots / f"task-board-documents-{width}.png"), full_page=True)

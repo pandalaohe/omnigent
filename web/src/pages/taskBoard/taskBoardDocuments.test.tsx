@@ -18,6 +18,7 @@ import {
   type DocFileEntry,
 } from "./taskBoardDocumentsData";
 import { TaskBoardDocuments } from "./TaskBoardDocuments";
+import { TaskBoardDocumentsViewer } from "./TaskBoardDocumentsViewer";
 import { TaskBoardOverview } from "./TaskBoardOverview";
 import { TaskBoardDetail } from "./TaskBoardDetail";
 import { TaskBoardSessionDetail } from "./TaskBoardSessions";
@@ -240,7 +241,8 @@ describe("S18b TaskBoardDocuments", () => {
     },
   ];
 
-  function installDocApiMocks(requests: string[], { paged = false } = {}) {
+  function installDocApiMocks(requests: string[], { paged = false, stalePage = false } = {}) {
+    let rejectContinuation = stalePage;
     mockFetch.mockImplementation(async (input: RequestInfo | URL) => {
       const url = new URL(String(input), "http://localhost");
       requests.push(`${url.pathname}${url.search}`);
@@ -295,6 +297,10 @@ describe("S18b TaskBoardDocuments", () => {
         const closed = url.searchParams.get("closed") === "true";
         const group = url.searchParams.get("group");
         const cursor = url.searchParams.get("cursor");
+        if (cursor && rejectContinuation) {
+          rejectContinuation = false;
+          return jsonResponse({ error: { code: "stale_cursor" } }, 409);
+        }
         if (closed) {
           return jsonResponse({
             tasks: [
@@ -396,14 +402,7 @@ describe("S18b TaskBoardDocuments", () => {
         });
       }
       if (url.pathname.includes("/filesystem/")) {
-        return jsonResponse({
-          object: "session.environment.filesystem.file_content",
-          path: "/opt/work/project/docs/design-r6.md",
-          content_type: "text/markdown",
-          encoding: "utf-8",
-          content: "# Design R6",
-          bytes: 11,
-        });
+        return new Response("# Design R6", { headers: { "Content-Type": "text/markdown" } });
       }
       return jsonResponse({});
     });
@@ -524,9 +523,9 @@ describe("S18b TaskBoardDocuments", () => {
     await vi.waitFor(() => expect(screen.getByText(/2,000|2000/)).toBeInTheDocument());
   });
 
-  it("uses the same time window for the first page, the continuation, and the expanded task", async () => {
+  it("restarts an expired continuation and pins the time window across pages and task files", async () => {
     const requests: string[] = [];
-    installDocApiMocks(requests, { paged: true });
+    installDocApiMocks(requests, { paged: true, stalePage: true });
     const { Wrapper } = makeWrapper();
     render(
       <TaskBoardDocuments
@@ -541,7 +540,11 @@ describe("S18b TaskBoardDocuments", () => {
       { wrapper: Wrapper },
     );
 
-    fireEvent.click(await screen.findByRole("button", { name: "Show 50 more" }));
+    const more = () => screen.findByRole("button", { name: "Show 50 more" });
+    fireEvent.click(await more());
+    expect(await screen.findByRole("alert")).toHaveTextContent("Retry from the first page");
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    fireEvent.click(await more());
     expect(await screen.findByRole("button", { name: /No series task/ })).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: /Documents web/ }));
     expect(await screen.findByText("design-r6.md")).toBeVisible();
@@ -551,11 +554,119 @@ describe("S18b TaskBoardDocuments", () => {
     expect(first).toBeDefined();
     const since = query(first!).get("since");
     expect(since).toBeTruthy();
+    expect(
+      requests.filter((path) => path.includes("/files/tasks?") && !query(path).has("cursor")),
+    ).toHaveLength(2);
     for (const url of requests.filter(
       (path) => path.includes("/files/tasks?") || path.includes("/files?"),
     )) {
       expect(query(url).get("since")).toBe(since);
     }
+  });
+
+  it("waits for the task session before loading a relative preview and keys by the selected workspace", async () => {
+    let resolveTask!: (response: Response) => void;
+    const firstTask = new Promise<Response>((resolve) => {
+      resolveTask = resolve;
+    });
+    const requestedSessions: string[] = [];
+    mockFetch.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname === "/v1/me/tasks/item") {
+        const uid = url.searchParams.get("uid");
+        if (uid === "u1") return firstTask;
+        return jsonResponse(uid === "u2" ? { "omnigent.ai:workedBy": [{ session: "s-new" }] } : {});
+      }
+      const [, session] = /^\/v1\/sessions\/([^/]+).*\/filesystem\//.exec(url.pathname) ?? [];
+      if (session) {
+        requestedSessions.push(session);
+        return new Response(session, {
+          headers: {
+            "Content-Type": "text/markdown",
+            "Content-Length": url.pathname.endsWith("large.md")
+              ? String(DOC_VIEW_MAX_BYTES + 1)
+              : String(session.length),
+          },
+        });
+      }
+      return jsonResponse({});
+    });
+    const { Wrapper } = makeWrapper();
+    const file = { ...sampleFiles[1], path: "notes.md", host: "h-a" };
+    const view = (entry: DocFileEntry) => (
+      <TaskBoardDocumentsViewer
+        file={entry}
+        sessions={[
+          { id: "s-linked", host_id: "h-a", status: "idle", updated_at: 100 },
+          { id: "s-new", host_id: "h-a", status: "running", updated_at: 200 },
+        ]}
+        hosts={[]}
+        onOpenTask={vi.fn()}
+        onOpenSession={vi.fn()}
+        onOpenHistory={vi.fn()}
+      />
+    );
+    const { rerender } = render(view(file), { wrapper: Wrapper });
+    expect(screen.getByText("Loading file content…")).toBeVisible();
+    expect(requestedSessions).toEqual([]);
+    resolveTask(jsonResponse({ "omnigent.ai:workedBy": [{ session: "s-linked" }] }));
+    expect(await screen.findByTestId("mock-code-viewer")).toHaveAttribute(
+      "data-content",
+      "s-linked",
+    );
+    rerender(view({ ...file, id: "different-task-file", uid: "u2" }));
+    await waitFor(() =>
+      expect(screen.getByTestId("mock-code-viewer")).toHaveAttribute("data-content", "s-new"),
+    );
+    rerender(view({ ...file, id: "unlinked-file", uid: "u3" }));
+    expect(await screen.findByText(/No linked live session/)).toBeVisible();
+    expect(requestedSessions).toEqual(["s-linked", "s-new"]);
+    rerender(view({ ...file, path: "large.md" }));
+    expect(await screen.findByText(/exceeds 5 MB viewer cap/)).toBeVisible();
+    expect(screen.queryByTestId("mock-code-viewer")).not.toBeInTheDocument();
+  });
+
+  it("opens removed HTML from the scoped Git response without asking for a live artifact", async () => {
+    const requests: string[] = [];
+    mockFetch.mockImplementation(async (input: RequestInfo | URL) => {
+      const url = new URL(String(input), "http://localhost");
+      requests.push(url.pathname);
+      return url.pathname === "/v1/hosts/h-a/file-state"
+        ? jsonResponse({
+            state: "removed",
+            version: { commit: "abcdef0", bytes: 35 },
+            removed_by: null,
+            content: "<!doctype html><h1>Restored view</h1>",
+          })
+        : jsonResponse({});
+    });
+    const { Wrapper } = makeWrapper();
+    render(
+      <TaskBoardDocumentsViewer
+        file={{ ...sampleFiles[0], old: true, path: "C:/project/report.html" }}
+        sessions={[]}
+        hosts={[
+          {
+            host_id: "h-a",
+            name: "workstation-a",
+            state: "online",
+            owner: null,
+            since: null,
+            last_snapshot: null,
+            last_runner_count: 0,
+          },
+        ]}
+        onOpenTask={vi.fn()}
+        onOpenSession={vi.fn()}
+        onOpenHistory={vi.fn()}
+      />,
+      { wrapper: Wrapper },
+    );
+    const frame = await screen.findByTitle("HTML preview from Git");
+    expect(frame).toHaveAttribute("sandbox", "");
+    expect(frame.getAttribute("srcdoc")).toMatch(/^<!doctype html><html><head><meta /);
+    expect(frame.getAttribute("srcdoc")).toContain("<h1>Restored view</h1>");
+    expect(requests).toEqual(["/v1/me/tasks/item", "/v1/hosts/h-a/file-state"]);
   });
 
   it("renders Overview 文档 · 今天 block and Task/Session card 文档 blocks", async () => {
