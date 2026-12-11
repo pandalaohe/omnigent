@@ -536,10 +536,6 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 2,
     reason: FORK_CONTROL_REASON,
   },
-  "src/components/LayeredTable.tsx › LayeredTable › tr": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
   "src/components/SessionActionMenuItem.tsx › SessionActionMenuItem › a": {
     count: 1,
     reason: FORK_CONTROL_REASON,

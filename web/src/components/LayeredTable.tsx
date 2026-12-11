@@ -458,7 +458,7 @@ export function LayeredTable({
 
   function renderDetailRow(row: LayeredDetailRow) {
     return (
-      <tr key={`detail:${row.id}`} data-settings-region-row className="[&:last-child>*]:border-b-0">
+      <tr key={`detail:${row.id}`} className="[&:last-child>*]:border-b-0">
         <th scope="row" className={cn("lt-c z-10", LEVEL_CELL, firstColumn)}>
           {row.content}
         </th>
