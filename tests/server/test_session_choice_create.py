@@ -4360,7 +4360,7 @@ async def test_child_choice_effort_checks_native_launch_model(
         "c" * 32,
         "Example project",
         None,
-        config=claude_calling_defaults(env.claude_agent_id, {"model": "opus", "effort": "xhigh"}),
+        config=claude_calling_defaults(env.claude_agent_id, {"effort": "xhigh"}),
     )
     env.store.set_conversation_project(env.parent.id, project.id)
     catalogs = HostModelCatalogCacheStore(db_uri)
