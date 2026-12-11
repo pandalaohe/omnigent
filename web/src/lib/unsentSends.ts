@@ -16,6 +16,7 @@ export interface UnsentSend {
   /** Native message POST started. A reload still needs its delivery verdict. */
   awaitingDelivery?: true;
   deliveryDeadline?: number;
+  nativeSendStartedAtMs?: number;
   deliveryRefused?: true;
   /** The sender (`getCurrentUserId`), so another account in this tab can't recover it. */
   authorId: string;
@@ -59,12 +60,20 @@ function parseViewingFields(
 function parseSend(entry: unknown): UnsentSend | null {
   const draft = readComposerDraft(entry);
   if (!draft?.text || typeof entry !== "object" || entry === null) return null;
-  const { stableId, authorId, awaitingDelivery, deliveryDeadline, deliveryRefused } = entry as {
+  const {
+    stableId,
+    authorId,
+    awaitingDelivery,
+    deliveryDeadline,
+    deliveryRefused,
+    nativeSendStartedAtMs,
+  } = entry as {
     stableId?: unknown;
     authorId?: unknown;
     awaitingDelivery?: unknown;
     deliveryDeadline?: unknown;
     deliveryRefused?: unknown;
+    nativeSendStartedAtMs?: unknown;
   };
   // A record with no sender can't be matched to the viewer.
   if (typeof stableId !== "string" || typeof authorId !== "string") return null;
@@ -78,6 +87,9 @@ function parseSend(entry: unknown): UnsentSend | null {
       ? { deliveryDeadline }
       : {}),
     ...(deliveryRefused === true ? { deliveryRefused: true } : {}),
+    ...(typeof nativeSendStartedAtMs === "number" && Number.isFinite(nativeSendStartedAtMs)
+      ? { nativeSendStartedAtMs }
+      : {}),
   };
 }
 

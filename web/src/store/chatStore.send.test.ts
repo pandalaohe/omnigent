@@ -1885,19 +1885,17 @@ describe("chatStore — delivered-but-unacked send", () => {
     commitMirror("0".repeat(32), "file a single PR");
     dropEventPosts();
     await useChatStore.getState().send("file a single PR", "agent_xyz");
-    expect(errorCards()).toEqual([
-      expect.objectContaining({
-        level: "info",
-        unansweredSend: expect.objectContaining({ stableId: expect.any(String) }),
-      }),
-    ]);
+    const pending = () => useChatStore.getState().pendingUserMessages;
+    expect(errorCards()).toEqual([]);
+    expect(pending()).toMatchObject([{ stableId: expect.any(String) }]);
 
-    const stableId = errorCards()[0]!.unansweredSend!.stableId;
+    const stableId = pending()[0]!.stableId!;
     commitMirror("0".repeat(32), "file a single PR");
     commitMirror("1".repeat(32), "file a single PR");
-    expect(errorCards()).toHaveLength(1);
+    expect(pending()).toMatchObject([{ stableId }]);
     commitNamedMirror("2".repeat(32), "file a single PR", stableId);
     expect(errorCards()).toEqual([]);
+    expect(pending()).toEqual([]);
   });
 
   it("flips a restored draft to delivered and stops the stable-id reuse", () => {

@@ -815,6 +815,8 @@ export interface PendingUserMessage {
   stillSending?: boolean;
   /** Original server send time while the runner is delivering this input. */
   sendingSinceMs?: number;
+  /** Local submission time, independent of when the runner began forwarding. */
+  nativeSendStartedAtMs?: number;
   /** The native agent accepted this input; a running turn may still hold it queued. */
   received?: boolean;
   canDismiss?: boolean;
@@ -2111,6 +2113,25 @@ const interruptRequestsInFlight = new Set<string>();
  */
 const inFlightSends = new Map<string, boolean>();
 const inFlightSendSessions = new Map<string, string>();
+interface NativeSendWait {
+  conversationId: string;
+  tempId: string;
+  stableId: string;
+  draft: SendDraftContent;
+  deadline: number;
+  timer?: ReturnType<typeof setTimeout>;
+  needsReadback: boolean;
+  checking: boolean;
+  cardShown: boolean;
+}
+const nativeSendWaits = new Map<string, NativeSendWait>();
+const nativeSendReadbacks = new Map<string, Promise<ReconnectBackfill>>();
+conversationRegistry.subscribeDisposed((id) => {
+  for (const wait of nativeSendWaits.values()) {
+    if (wait.conversationId === id) stopNativeSendWait(wait);
+  }
+  nativeSendReadbacks.delete(id);
+});
 const waitingNativeResends = new Set<{
   conversationId: string;
   stableId: string;
@@ -2454,7 +2475,7 @@ export const SESSION_READ_TIMEOUT_MS = 15_000;
 export const ACTIVE_SESSION_STATUS_RECONCILE_TIMEOUT_MS = SESSION_READ_TIMEOUT_MS;
 // A send whose POST is still open after this says so on its bubble.
 export const SEND_STILL_SENDING_AFTER_MS = 10_000;
-const NATIVE_SEND_CONFIRMATION_MS = 30_000;
+const NATIVE_SEND_CONFIRMATION_MS = 5 * 60_000;
 // After the stream reconnects, `reconcileActiveSessionStatus` runs once
 // immediately — but a server that just restarted may not have reprocessed the
 // in-flight turn's completion yet, so that read can see a stale "running" and
@@ -2530,6 +2551,8 @@ export function initChatStore(client: QueryClient): void {
   // the next one (production calls this once at boot; tests call it per case).
   // The send latch is per-conversation state now, cleared with the registry above.
   sendChains.clear();
+  for (const wait of nativeSendWaits.values()) stopNativeSendWait(wait);
+  nativeSendReadbacks.clear();
   queuedHeadUploads.clear();
   startupReads.clear();
   queryClient = client;
@@ -3561,6 +3584,18 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       isSideChatCommand(composerPartsToText(orderedParts), hasAttachments);
     const compacts =
       opts?.command === "compact" || isCompactControl(targetState?.sessionHarness, text, files);
+    const tracksNativeDelivery = (state: ChatState | null) =>
+      state?.isNativeTerminalSession === true &&
+      (!opts?.onError || nativeResendId !== undefined) &&
+      !opts?.external &&
+      !compacts &&
+      !opensSideChat &&
+      !(
+        (state.sessionHarness ?? targetState?.sessionHarness) === "claude-native" &&
+        !hasAttachments &&
+        /^\s*\/btw(?:\s|$)/.test(text)
+      );
+    const submittedAt = Date.now();
     if (compacts && rejectBusyCompact(pinnedId ?? get().conversationId)) {
       opts?.onError?.("Compact is disabled while a chat is in progress");
       return false;
@@ -3677,7 +3712,10 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
                 stableId,
                 content,
                 ...(initialDraft ? { initialDraft } : {}),
-                createdAtS: Math.floor(Date.now() / 1000),
+                createdAtS: Math.floor(submittedAt / 1000),
+                ...(tracksNativeDelivery(targetState) && !initialDraft
+                  ? { nativeSendStartedAtMs: submittedAt }
+                  : {}),
                 ...(selfAuthor !== null ? { author: selfAuthor } : {}),
                 ...(sentMidTurn ? { sentMidTurn } : {}),
                 ...(viewingSource ? { viewingSource } : {}),
@@ -3738,8 +3776,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     // A parked message keeps its reload-recovery record until Remove or Retry settles it.
     let keepUnsentRecord = false;
     let nativeDeliveryDeadline: number | undefined;
-    let nativeResponseTimer: ReturnType<typeof setTimeout> | undefined;
-    let nativeNoticeShown = false;
+    let nativeSendWait: NativeSendWait | undefined;
     let keepPendingRecord = false;
     let initialDispatched = false;
     const initialSendPending = () => {
@@ -3984,6 +4021,11 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
           postingState?.sessionStatus !== "running";
       }
       const latchNow = hasAttachments ? ownsTurnLatch : initialDraft !== undefined;
+      const nativeStartedAt = tracksNativeDelivery(postingState)
+        ? initialDraft
+          ? Date.now()
+          : submittedAt
+        : undefined;
       if (initialDraft) initialDispatched = true;
       if (latchNow) ownedLatchAt = Date.now();
       setterFor(sessionId)((state) => {
@@ -3992,6 +4034,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
             ...pending,
             stableId,
             content: serverContent,
+            ...(nativeStartedAt === undefined ? {} : { nativeSendStartedAtMs: nativeStartedAt }),
             ...(hasAttachments ? { sentMidTurn: sentWhileRunning } : {}),
           })),
           ...(latchNow
@@ -4005,25 +4048,16 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         };
       });
       posting = true;
-      const noTranscriptEcho =
-        opensSideChat ||
-        ((postingState?.sessionHarness ?? targetState?.sessionHarness) === "claude-native" &&
-          !hasAttachments &&
-          /^\s*\/btw(?:\s|$)/.test(text));
-      if (
-        postingState?.isNativeTerminalSession &&
-        (!opts?.onError || resendWait) &&
-        !opts?.external &&
-        !compacts &&
-        !noTranscriptEcho
-      ) {
-        nativeDeliveryDeadline = Date.now() + NATIVE_SEND_CONFIRMATION_MS;
+      if (nativeStartedAt !== undefined) {
+        nativeDeliveryDeadline = nativeStartedAt + NATIVE_SEND_CONFIRMATION_MS;
+        keepPendingRecord = true;
         if (savedSend) {
           rememberUnsentSend(sessionId, {
             ...savedSend,
             stableId,
             awaitingDelivery: true,
             deliveryDeadline: nativeDeliveryDeadline,
+            nativeSendStartedAtMs: nativeStartedAt,
           });
         }
         if (
@@ -4033,14 +4067,13 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         )
           forgetUnsentSend(sessionId, resendWait.stableId);
         if (resendWait) waitingNativeResends.delete(resendWait);
-        nativeResponseTimer = setTimeout(() => {
-          if (inFlightSends.get(stableId) !== false) return;
-          nativeNoticeShown = true;
-          keepPendingRecord = true;
-          setterFor(sessionId)((state) =>
-            withNativeSendCard(state, tempId, stableId, sendDraft, nativeDeliveryDeadline),
-          );
-        }, NATIVE_SEND_CONFIRMATION_MS);
+        nativeSendWait = startNativeSendWait(
+          sessionId,
+          tempId,
+          stableId,
+          sendDraft,
+          nativeDeliveryDeadline,
+        );
       }
       const postResult = await withStillSendingMark(sessionId, tempId, () => {
         const post = postConversationEvent(
@@ -4073,14 +4106,16 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       const accepted = postDeliveredInput(postResult);
       if (nativeDeliveryDeadline !== undefined && !accepted && !postResult.denied) {
         if (inFlightSends.get(stableId) === true) return true;
-        keepPendingRecord = true;
+        if (nativeSendWait) stopNativeSendWait(nativeSendWait);
         setterFor(sessionId)((state) =>
           withNativeSendCard(state, tempId, stableId, sendDraft, nativeDeliveryDeadline, {
             refused: true,
-            alreadyShown: nativeNoticeShown,
+            alreadyShown: nativeSendWait?.cardShown,
           }),
         );
       } else if (postResult.denied) {
+        if (nativeSendWait) stopNativeSendWait(nativeSendWait);
+        keepPendingRecord = false;
         opts?.onDenied?.();
         // Target the session this send posted to: the user may have navigated
         // away while the POST was open, and settling the VISIBLE conversation
@@ -4088,7 +4123,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         setterFor(sessionId)((s) => {
           const patch: Partial<ChatState> = {
             pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
-            ...(nativeNoticeShown
+            ...(nativeSendWait?.cardShown
               ? withNativeSendCard(s, tempId, stableId, sendDraft, nativeDeliveryDeadline, {
                   refused: true,
                   alreadyShown: true,
@@ -4318,6 +4353,13 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         !callerHandlesError &&
         !parkable;
       keepPendingRecord = keepsNativeDraft && !deliveredDespiteFailure;
+      const stillWaitingForNativeDelivery =
+        nativeSendWait !== undefined &&
+        nativeSendWaits.get(stableId) === nativeSendWait &&
+        keepsNativeDraft &&
+        !deliveredDespiteFailure &&
+        !refusedThisAttempt;
+      if (nativeSendWait && !stillWaitingForNativeDelivery) stopNativeSendWait(nativeSendWait);
       if (
         !callerHandlesError &&
         !deliveredDespiteFailure &&
@@ -4435,17 +4477,19 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // Roll back the optimistic bubble — no server idle will fire. A parked send moves to
       // `failedUploads` instead, so the consumed-event FIFO never sees it.
       failSet((s) =>
-        keepsNativeDraft && !deliveredDespiteFailure && parked === null
-          ? withNativeSendCard(s, tempId, stableId, sendDraft, nativeDeliveryDeadline, {
-              refused:
-                refusedThisAttempt &&
-                (posting || stableId !== resendWait?.stableId || resendWait?.refused === true),
-              alreadyShown: nativeNoticeShown,
-            })
-          : {
-              pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
-              ...(parked !== null ? { failedUploads: [...s.failedUploads, parked] } : {}),
-            },
+        stillWaitingForNativeDelivery
+          ? {}
+          : keepsNativeDraft && !deliveredDespiteFailure && parked === null
+            ? withNativeSendCard(s, tempId, stableId, sendDraft, nativeDeliveryDeadline, {
+                refused:
+                  refusedThisAttempt &&
+                  (posting || stableId !== resendWait?.stableId || resendWait?.refused === true),
+                alreadyShown: nativeSendWait?.cardShown,
+              })
+            : {
+                pendingUserMessages: s.pendingUserMessages.filter((p) => p.tempId !== tempId),
+                ...(parked !== null ? { failedUploads: [...s.failedUploads, parked] } : {}),
+              },
       );
       if (native && deliveredDespiteFailure) return true;
       // A delivered send needs no card. One the server never answered may still
@@ -4505,7 +4549,6 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       return false;
     } finally {
       endProgress();
-      clearTimeout(nativeResponseTimer);
       if (resendWait) waitingNativeResends.delete(resendWait);
       if (tracksInFlight) {
         inFlightSends.delete(stableId);
@@ -5532,6 +5575,10 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
         const retained = withoutDeliveredSendFailureCards(state.blocks, confirmedIds, []);
         return {
           ...retractDeliveredSendDraft(state, confirmedIds, "consumed"),
+          pendingUserMessages: withoutPersistedPendingSends(
+            state.pendingUserMessages,
+            confirmedIds,
+          ),
           ...settleDeliveryCards(state.conversationId, [...unique, ...retained], deliveryProof),
           loadedItemIds: mergeLoadedItemIds(
             state.loadedItemIds,
@@ -6024,11 +6071,15 @@ function setterFor(conversationId: string | null): Setter {
 }
 
 function removeDismissedInput(conversationId: string, pendingId: string): void {
-  setterFor(conversationId)((state) => ({
-    pendingUserMessages: state.pendingUserMessages.filter(
-      (message) => (message.pendingId ?? message.tempId) !== pendingId,
-    ),
-  }));
+  setterFor(conversationId)((state) => {
+    const message = state.pendingUserMessages.find((p) => (p.pendingId ?? p.tempId) === pendingId);
+    const wait = message?.stableId && nativeSendWaits.get(message.stableId);
+    if (wait && wait.conversationId === conversationId) {
+      stopNativeSendWait(wait);
+      forgetUnsentSend(conversationId, wait.stableId);
+    }
+    return { pendingUserMessages: state.pendingUserMessages.filter((p) => p !== message) };
+  });
 }
 
 export async function dismissNativePendingInput(
@@ -7270,10 +7321,14 @@ async function bindStream(
             }
           : null;
       const pendingUserMessages = withoutPersistedPendingSends(
-        snapshotPending,
+        mergeRecoveredNativeSends(snapshotPending, recovered?.pendingMessages ?? []),
         new Set([...persistedSendIds, ...nativeSendDraftIds(allBlocks)]),
       );
       const failedSendDraft = state.failedSendDraft ?? recovered?.draft ?? null;
+      const shellPatch = recoverShellInputs(
+        { ...state, pendingUserMessages, failedSendDraft },
+        allBlocks,
+      );
       return {
         ...effectiveBindingPatch,
         // A failure re-read that landed during the fetch is newer than this snapshot.
@@ -7282,16 +7337,17 @@ async function bindStream(
           : {}),
         loadedItemIds: items.map((item) => item.id),
         failedSendDraft,
+        ...shellPatch,
         ...settleDeliveryCards(
           id,
           syntheticError !== null ? [...allBlocks, syntheticError] : allBlocks,
           [...persistedSendIds],
           session,
+          shellPatch.pendingUserMessages ?? pendingUserMessages,
         ),
         ...(reloadedSend !== null && state.restoredSendDraft === null
           ? { restoredSendDraft: reloadedSend }
           : {}),
-        ...recoverShellInputs({ ...state, pendingUserMessages, failedSendDraft }, allBlocks),
         loadingConversation: false,
         hasMoreHistory: page.hasMore,
         oldestItemId,
@@ -8412,18 +8468,20 @@ async function rehydrateWindowOnReconnect(
         preGapElicitations.cards,
         id,
       ) ?? merged;
+    const shellPatch = recoverShellInputs({ ...s, ...pendingPatch }, freshBlocks);
     return {
       ...statusPatch,
       // Same persisted-item evidence as the reconnect path: a rehydrated item
       // can be a send whose POST died in the gap.
       ...reconcileSendDraftWithSnapshot(s, freshItemIds, session, deliveryProof),
       ...pendingPatch,
-      ...recoverShellInputs({ ...s, ...pendingPatch }, freshBlocks),
+      ...shellPatch,
       ...settleDeliveryCards(
         id,
         snapshotCompactionSpinners(blocks, s.activeResponse, statusPatch.activeResponse) ?? blocks,
         deliveryProof,
         session,
+        shellPatch.pendingUserMessages,
       ),
       loadedItemIds: fresh.items.map((item) => item.id),
       hasMoreHistory: fresh.hasMore,
@@ -8703,8 +8761,15 @@ async function reconcileOnReconnect(
       committedUserTextsOf(unseen),
       session,
     );
-    const delivery = settleDeliveryCards(id, nextBlocks, deliveryProof, session);
+    const delivery = settleDeliveryCards(
+      id,
+      nextBlocks,
+      deliveryProof,
+      session,
+      pendingPatch.pendingUserMessages,
+    );
     nextBlocks = delivery.blocks;
+    if (delivery.pendingUserMessages) patch.pendingUserMessages = delivery.pendingUserMessages;
     if (delivery.failedSendDraft) patch.failedSendDraft = delivery.failedSendDraft;
     if (delivery.restoredSendDraft) patch.restoredSendDraft = delivery.restoredSendDraft;
     // Recover elicitation state the dead socket swallowed: gap-fired
@@ -8790,7 +8855,14 @@ function recycleStreamIfStale(): void {
 if (typeof document !== "undefined") {
   document.addEventListener("visibilitychange", () => {
     presenceIdle.handleVisibilityChange(document.hidden);
-    if (!document.hidden) recycleStreamIfStale();
+    if (document.hidden) {
+      for (const wait of nativeSendWaits.values()) wait.needsReadback = true;
+    } else {
+      recycleStreamIfStale();
+      for (const wait of nativeSendWaits.values()) {
+        if (wait.needsReadback && Date.now() >= wait.deadline) void expireNativeSendWait(wait);
+      }
+    }
   });
 }
 if (typeof window !== "undefined") {
@@ -10393,6 +10465,102 @@ function confirmedWebSendIds(items: readonly ConversationItem[]): string[] {
 
 function recordInFlightNativeDelivery(conversationId: string | null, stableId: string): void {
   if (inFlightSendSessions.get(stableId) === conversationId) inFlightSends.set(stableId, true);
+  const wait = nativeSendWaits.get(stableId);
+  if (wait && wait.conversationId === conversationId) {
+    stopNativeSendWait(wait);
+    forgetUnsentSend(wait.conversationId, stableId);
+  }
+}
+
+function startNativeSendWait(
+  conversationId: string,
+  tempId: string,
+  stableId: string,
+  draft: SendDraftContent,
+  deadline: number,
+): NativeSendWait {
+  const previous = nativeSendWaits.get(stableId);
+  if (previous) stopNativeSendWait(previous);
+  const wait: NativeSendWait = {
+    conversationId,
+    tempId,
+    stableId,
+    draft,
+    deadline,
+    needsReadback: typeof document !== "undefined" && document.hidden,
+    checking: false,
+    cardShown: false,
+  };
+  nativeSendWaits.set(stableId, wait);
+  wait.timer = setTimeout(
+    () => void expireNativeSendWait(wait),
+    Math.max(0, deadline - Date.now()),
+  );
+  return wait;
+}
+
+function stopNativeSendWait(wait: NativeSendWait): void {
+  clearTimeout(wait.timer);
+  if (nativeSendWaits.get(wait.stableId) === wait) nativeSendWaits.delete(wait.stableId);
+}
+
+async function expireNativeSendWait(wait: NativeSendWait): Promise<void> {
+  const { conversationId: id, stableId, tempId, draft, deadline } = wait;
+  if (nativeSendWaits.get(stableId) !== wait || wait.checking) return;
+  if (typeof document !== "undefined" && document.hidden) {
+    wait.needsReadback = true;
+    return;
+  }
+  const state = setterForState(id);
+  if (!state) {
+    stopNativeSendWait(wait);
+    return;
+  }
+  if (wait.needsReadback) {
+    wait.checking = true;
+    wait.needsReadback = false;
+    let readback = nativeSendReadbacks.get(id);
+    if (!readback) {
+      readback = reconcileOnReconnect(
+        id,
+        setterFor(id),
+        () => setterForState(id) ?? state,
+        undefined,
+        false,
+      );
+      nativeSendReadbacks.set(id, readback);
+    }
+    try {
+      await readback;
+    } finally {
+      if (nativeSendReadbacks.get(id) === readback) nativeSendReadbacks.delete(id);
+      wait.checking = false;
+    }
+    if (nativeSendWaits.get(stableId) !== wait) return;
+    if (document.hidden || wait.needsReadback) {
+      // A second background interval overlapped this read.
+      void expireNativeSendWait(wait);
+      return;
+    }
+  }
+  stopNativeSendWait(wait);
+  const current = setterForState(id);
+  if (!current) return;
+  if (
+    mirrorNamesSend(current.blocks, stableId) ||
+    current.settledShellInputs.some((entry) => entry.stableId === stableId) ||
+    current.blocks.some(
+      (block) =>
+        block.type === "user_message" &&
+        block.ctx.itemId === stableId &&
+        !block.ctx.deliveryUnconfirmed,
+    )
+  ) {
+    forgetUnsentSend(id, stableId);
+    return;
+  }
+  wait.cardShown = true;
+  setterFor(id)((s) => withNativeSendCard(s, tempId, stableId, draft, deadline));
 }
 
 function hasWaitingNativeResend(conversationId: string, stableId: string): boolean {
@@ -10491,7 +10659,9 @@ function withNativeSendCard(
   deadline: number | undefined,
   { refused = false, alreadyShown = false } = {},
 ): Partial<ChatState> {
-  const pendingUserMessages = state.pendingUserMessages.filter((entry) => entry.tempId !== tempId);
+  const pendingUserMessages = state.pendingUserMessages.filter(
+    (entry) => entry.tempId !== tempId && entry.stableId !== stableId,
+  );
   const index = state.blocks.findIndex(
     (block) => block.type === "error" && block.unansweredSend?.stableId === stableId,
   );
@@ -10549,6 +10719,21 @@ function newPendingSendCards(blocks: AnyBlock[], recovered: ErrorBlock[]): Error
   );
 }
 
+function mergeRecoveredNativeSends(
+  pending: PendingUserMessage[],
+  recovered: PendingUserMessage[],
+): PendingUserMessage[] {
+  if (recovered.length === 0) return pending;
+  const recoveredById = new Map(recovered.map((send) => [send.stableId, send]));
+  const merged = pending.map((send) => {
+    const local = recoveredById.get(send.stableId);
+    if (!local) return send;
+    recoveredById.delete(send.stableId);
+    return { ...send, nativeSendStartedAtMs: local.nativeSendStartedAtMs };
+  });
+  return [...merged, ...recoveredById.values()];
+}
+
 function nativeSendDraftIds(blocks: AnyBlock[]): string[] {
   return blocks.flatMap((block) =>
     block.type === "error" && block.unansweredSend?.draft ? [block.unansweredSend.stableId] : [],
@@ -10560,6 +10745,7 @@ function settleDeliveryCards(
   blocks: AnyBlock[],
   proof: readonly string[] = [],
   snapshot?: Session,
+  pendingMessages?: PendingUserMessage[],
 ): Pick<ChatState, "blocks"> & Partial<ChatState> {
   if (conversationId === null) {
     return { blocks: reconcileDeliveryCards(blocks, proof) };
@@ -10567,10 +10753,14 @@ function settleDeliveryCards(
   const state = setterForState(conversationId);
   const queued = useChatStore.getState().queuedMessages;
   const waits = [...waitingNativeResends].filter((wait) => wait.conversationId === conversationId);
+  const activeSends = [...nativeSendWaits.values()].filter(
+    (send) => send.conversationId === conversationId,
+  );
   if (
     !state?.restoredSendDraft?.nativeDelivery &&
     !state?.failedSendDraft?.nativeDelivery &&
     waits.length === 0 &&
+    activeSends.length === 0 &&
     !queued.some((message) => message.conversationId === conversationId && message.nativeResend) &&
     !blocks.some((block) => block.type === "error" && block.unansweredSend?.draft)
   ) {
@@ -10611,7 +10801,29 @@ function settleDeliveryCards(
     if (!delivered.has(stableId))
       Object.assign(refusalPatch, markNativeSendRefused(conversationId, stableId));
   }
-  const remaining = blocks.flatMap<AnyBlock>((block) => {
+  const refusedSends = new Set<string>();
+  const refusedCards: ErrorBlock[] = [];
+  for (const send of activeSends) {
+    if (delivered.has(send.stableId)) {
+      recordInFlightNativeDelivery(conversationId, send.stableId);
+    } else if (rejected.has(send.stableId)) {
+      stopNativeSendWait(send);
+      send.cardShown = true;
+      refusedSends.add(send.stableId);
+      refusedCards.push(pendingNativeSendCard(send.stableId, send.draft, send.deadline, true));
+    }
+  }
+  const activeSendIds = new Set(activeSends.map((send) => send.stableId));
+  const remaining = [...blocks, ...refusedCards].flatMap<AnyBlock>((block) => {
+    if (
+      block.type === "error" &&
+      block.code === "native_input_delivery_uncertain" &&
+      block.inputStableId &&
+      activeSendIds.has(block.inputStableId)
+    )
+      return [];
+    if (block.ctx.deliveryUnconfirmed && block.ctx.itemId && activeSendIds.has(block.ctx.itemId))
+      return [];
     const send = block.type === "error" ? block.unansweredSend : undefined;
     if (!send?.draft) return [block];
     if (delivered.has(send.stableId)) {
@@ -10629,7 +10841,14 @@ function settleDeliveryCards(
       ? [block]
       : [pendingNativeSendCard(send.stableId, send.draft, send.deadline, true)];
   });
-  return { blocks: reconcileDeliveryCards(remaining, proof), ...refusalPatch };
+  const pending = pendingMessages ?? state?.pendingUserMessages;
+  return {
+    blocks: reconcileDeliveryCards(remaining, proof),
+    ...refusalPatch,
+    ...(pending && refusedSends.size > 0
+      ? { pendingUserMessages: withoutPersistedPendingSends(pending, refusedSends) }
+      : {}),
+  };
 }
 
 /** Keep the first card's position and prefer the durable error when it arrives. */
@@ -10985,6 +11204,7 @@ function recoverUnsentSends(
 ): {
   draft?: NonNullable<ConversationState["failedSendDraft"]>;
   pendingCards: ErrorBlock[];
+  pendingMessages: PendingUserMessage[];
 } | null {
   // A send still open in this tab, or a message parked on its bubble, owns its own record.
   const current = conversationRegistry.peek(conversationId)?.getState();
@@ -10992,6 +11212,7 @@ function recoverUnsentSends(
   const unsent = peekUnsentSends(conversationId).filter(
     (record) =>
       !inFlightSends.has(record.stableId) &&
+      !nativeSendWaits.has(record.stableId) &&
       !hasWaitingNativeResend(conversationId, record.stableId) &&
       !parkedHere.some((p) => p.uploadFailure?.stableId === record.stableId),
   );
@@ -11032,20 +11253,36 @@ function recoverUnsentSends(
       forgetRestoredSend(conversationId);
     unsent.push(saved);
   }
-  const pendingCards = unsent.flatMap((send) => {
+  const pendingCards: ErrorBlock[] = [];
+  const pendingMessages: PendingUserMessage[] = [];
+  for (const send of unsent) {
     if (!send.awaitingDelivery || send.authorId !== viewerId || namedReceipts.has(send.stableId)) {
       forgetUnsentSend(conversationId, send.stableId);
-      return [];
+      continue;
     }
-    return [
-      pendingNativeSendCard(
-        send.stableId,
-        { ...send, files: [] },
-        send.deliveryDeadline,
-        send.deliveryRefused,
-      ),
-    ];
-  });
+    const draft = { ...send, files: [] };
+    const refused = send.deliveryRefused || snapshotRefusesSend(snapshot, send.stableId);
+    const { nativeSendStartedAtMs, deliveryDeadline, stableId } = send;
+    if (
+      !refused &&
+      nativeSendStartedAtMs !== undefined &&
+      deliveryDeadline !== undefined &&
+      deliveryDeadline > Date.now()
+    ) {
+      const tempId = `pending_native_${stableId}`;
+      startNativeSendWait(conversationId, tempId, stableId, draft, deliveryDeadline);
+      pendingMessages.push({
+        tempId,
+        stableId,
+        nativeSendStartedAtMs,
+        createdAtS: Math.floor(nativeSendStartedAtMs / 1000),
+        author: viewerId,
+        content: [{ type: "input_text", text: send.sentText ?? send.text }],
+      });
+    } else {
+      pendingCards.push(pendingNativeSendCard(stableId, draft, deliveryDeadline, refused));
+    }
+  }
   if (queued.length > 0) {
     rememberQueuedSends(
       conversationId,
@@ -11074,14 +11311,14 @@ function recoverUnsentSends(
     (send) => send.authorId === viewerId && !deliveredIds.has(send.stableId),
   );
   const [first] = sends;
-  if (first === undefined) return { pendingCards };
+  if (first === undefined) return { pendingCards, pendingMessages };
   const selected =
     restored?.authorId === viewerId ? restored.viewingDismissed : first.viewingDismissed;
   if (sends.some((send) => send.viewingDismissed !== selected)) {
     // Incompatible choices can't share a composer draft. Hold each row for a
     // deliberate retry or edit, including when the composer is already occupied.
     restoreRecoveredViewingQueue(conversationId, sends);
-    return { pendingCards };
+    return { pendingCards, pendingMessages };
   }
   // Joined as drafts, not text, so each message keeps its reply cards.
   const joined = sends
@@ -11090,6 +11327,7 @@ function recoverUnsentSends(
   const replyDraft = snapshotReplyDraft(joined);
   return {
     pendingCards,
+    pendingMessages,
     draft: {
       conversationId,
       text: serializeReplyDraft(joined),
@@ -11242,7 +11480,7 @@ function restoreUnsentSendOnceIdentified(
         snapshot,
       ),
       pendingUserMessages: withoutPersistedPendingSends(
-        state.pendingUserMessages,
+        mergeRecoveredNativeSends(state.pendingUserMessages, recovered.pendingMessages),
         new Set(nativeSendDraftIds(recovered.pendingCards)),
       ),
     }));
@@ -11376,7 +11614,9 @@ function pendingMatchesConsumedEvent(
   // to the server through its POST id or a runner sending timestamp.
   if (
     event.clearedPendingId == null &&
-    (pending.pendingId || pending.sendingSinceMs !== undefined)
+    (pending.pendingId ||
+      pending.sendingSinceMs !== undefined ||
+      pending.nativeSendStartedAtMs !== undefined)
   ) {
     return false;
   }
@@ -11783,6 +12023,7 @@ function recoveredPendingInputPatch(
         (p) =>
           serverInputs === undefined ||
           !pendingAtReconnectStart.has(p.tempId) ||
+          p.nativeSendStartedAtMs !== undefined ||
           p.sendingSinceMs === undefined ||
           (p.stableId !== undefined && persistedSendIds.has(p.stableId)) ||
           isStillPending(p),
@@ -11825,7 +12066,11 @@ function recoveredPendingInputPatch(
       !isSystemUserContent(block.content, block.runtimeNotice)
     ) {
       at = state.pendingUserMessages.findIndex(
-        (p) => eligible(p) && block.ctx.itemId && (p.stableId ?? p.tempId) === block.ctx.itemId,
+        (p) =>
+          eligible(p) &&
+          block.ctx.itemId &&
+          (p.stableId ?? p.tempId) === block.ctx.itemId &&
+          (p.nativeSendStartedAtMs === undefined || !block.ctx.deliveryUnconfirmed),
       );
       if (
         at < 0 &&
@@ -11845,6 +12090,7 @@ function recoveredPendingInputPatch(
         if (
           head &&
           eligible(head) &&
+          head.nativeSendStartedAtMs === undefined &&
           (!namedReceiptSuccessors.has(head.tempId) ||
             head.pendingId !== undefined ||
             head.received) &&
@@ -12785,6 +13031,18 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
     }
     case "session_input_consumed": {
       const deliveryUnconfirmed = event.data.delivery_confirmed === false;
+      // A native input can be persisted before the runner gives a delivery verdict.
+      if (
+        deliveryUnconfirmed &&
+        setterForState(sourceConversationId ?? "")?.pendingUserMessages.some(
+          (p) =>
+            p.nativeSendStartedAtMs !== undefined &&
+            ((p.stableId && p.stableId === (event.webStableId ?? event.itemId)) ||
+              (event.clearedPendingId != null &&
+                (p.pendingId ?? p.tempId) === event.clearedPendingId)),
+        )
+      )
+        return;
       if (event.itemType === "error" && event.clearedPendingId !== null) {
         applyToConversation((s) => ({
           pendingUserMessages: s.pendingUserMessages.filter(
@@ -12821,9 +13079,18 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       const alias = deliveryUnconfirmed ? undefined : event.webStableId;
       const confirmedUserMessage =
         !deliveryUnconfirmed && event.itemType === "message" && event.data.role === "user";
+      const clearedSendId =
+        confirmedUserMessage && !alias && event.clearedPendingId && sourceConversationId
+          ? setterForState(sourceConversationId)?.pendingUserMessages.find(
+              (p) =>
+                p.nativeSendStartedAtMs !== undefined &&
+                (p.pendingId ?? p.tempId) === event.clearedPendingId,
+            )?.stableId
+          : undefined;
       if (confirmedUserMessage) {
         recordInFlightNativeDelivery(sourceConversationId, event.itemId);
         if (alias) recordInFlightNativeDelivery(sourceConversationId, alias);
+        if (clearedSendId) recordInFlightNativeDelivery(sourceConversationId, clearedSendId);
         // A receipt can beat the identity probe that would recreate its pending card.
         if (sourceConversationId) {
           forgetUnsentSend(sourceConversationId, event.itemId);
@@ -12838,7 +13105,9 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       }
       applyToConversation((s) => {
         const committedIds = new Set(
-          deliveryUnconfirmed ? [] : [event.itemId, ...(alias ? [alias] : [])],
+          deliveryUnconfirmed
+            ? []
+            : [event.itemId, ...(alias ? [alias] : []), ...(clearedSendId ? [clearedSendId] : [])],
         );
         // A late copy of an item already shown is not a new message.
         const content =
@@ -12888,6 +13157,11 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       //      client).
       applyToConversation((s) => {
         const eventContent = userContentFromEvent(event);
+        const namesPendingSend = (p: PendingUserMessage) =>
+          (alias !== undefined && p.stableId === alias) ||
+          (confirmedUserMessage &&
+            p.nativeSendStartedAtMs !== undefined &&
+            p.stableId === event.itemId);
         const runtimeNotice = event.data.runtime_notice === true;
         const pendingHead = s.pendingUserMessages.find((p) => !p.standaloneSkill);
         // A message no human typed (a /loop run) was never an optimistic bubble here, so
@@ -12922,7 +13196,7 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
           const cleared = event.clearedPendingId;
           const at = s.pendingUserMessages.findIndex(
             (p) =>
-              (alias !== undefined && p.stableId === alias) ||
+              namesPendingSend(p) ||
               (cleared != null && (p.tempId === cleared || p.pendingId === cleared)),
           );
           if (at >= 0) {
@@ -12988,10 +13262,10 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
 
         // 1. Drop by id when the server names the drained entry.
         const cleared = event.clearedPendingId;
-        if (cleared || alias) {
+        if (cleared || confirmedUserMessage) {
           const idx = s.pendingUserMessages.findIndex(
             (p) =>
-              (alias !== undefined && p.stableId === alias) ||
+              namesPendingSend(p) ||
               (cleared != null && (p.tempId === cleared || p.pendingId === cleared)),
           );
           if (idx >= 0) {
@@ -13182,7 +13456,22 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
       return;
     case "terminal_command": {
       if (event.kind !== "input") return;
-      applyToConversation((s) => settleShellInputs(s, [event], true));
+      applyToConversation((s) => {
+        const shell = settleShellInputs(s, [event], true);
+        const stableId = event.submission?.stableId;
+        return stableId
+          ? {
+              ...shell,
+              ...settleDeliveryCards(
+                sourceConversationId,
+                s.blocks,
+                [stableId],
+                undefined,
+                shell.pendingUserMessages,
+              ),
+            }
+          : shell;
+      });
       return;
     }
     case "session_interrupted":
