@@ -1,4 +1,4 @@
-import { useContext, useLayoutEffect, type RefObject } from "react";
+import { useContext, useLayoutEffect, useRef, type RefObject } from "react";
 import {
   ConversationScrollLockContext,
   isQuestionCardScrollHeld,
@@ -10,13 +10,53 @@ export function useQuestionCardScroll(
   rootRef: RefObject<HTMLDivElement | null>,
   held: boolean,
   field: HTMLTextAreaElement | null,
+  step: number | null,
+  questionRef: RefObject<HTMLFieldSetElement | null>,
+  actionsRef: RefObject<HTMLDivElement | null>,
 ) {
-  const hold = useContext(ConversationScrollLockContext)?.holdQuestionCard;
+  const lock = useContext(ConversationScrollLockContext);
+  const hold = lock?.holdQuestionCard;
   useLayoutEffect(() => {
     const root = rootRef.current;
     if (!held || !root?.closest(".session-chat-transcript")) return undefined;
     return hold?.(root);
   }, [held, hold, rootRef]);
+
+  const previousStep = useRef(step);
+  useLayoutEffect(() => {
+    const changed = step !== previousStep.current;
+    previousStep.current = step;
+    if (!changed || step === null) return;
+    const question = questionRef.current;
+    const scroller = question?.closest("[role='log']")?.firstElementChild;
+    if (!question || !(scroller instanceof HTMLElement) || !scroller.contains(question)) return;
+    const scrollRect = scroller.getBoundingClientRect();
+    const composer = scroller
+      .closest("[data-chat-surface]")
+      ?.querySelector<HTMLElement>(".chat-composer-form");
+    const composerTop = composer?.getBoundingClientRect().top ?? scrollRect.bottom;
+    const headerInset = parseFloat(getComputedStyle(question).scrollMarginTop) || 0;
+    const top = scrollRect.top + headerInset + 8;
+    const bottom = Math.min(scrollRect.bottom - 32, composerTop - 8);
+    const height = bottom - top;
+    if (height <= 0) return;
+
+    let bounds = question.getBoundingClientRect();
+    if (bounds.height > height) {
+      // An oversized question can still show the selected row or the first answer.
+      bounds =
+        question.querySelector<HTMLElement>('[data-highlighted="true"]')?.getBoundingClientRect() ??
+        question.querySelector("label")?.getBoundingClientRect() ??
+        bounds;
+    }
+    const actionsBottom = actionsRef.current?.getBoundingClientRect().bottom ?? bounds.bottom;
+    const end = actionsBottom - bounds.top <= height ? actionsBottom : bounds.bottom;
+    const delta =
+      bounds.top < top || end - bounds.top > height ? bounds.top - top : Math.max(0, end - bottom);
+    if (Math.abs(delta) < 1) return;
+    if (delta < 0 && !isQuestionCardScrollHeld(scroller)) lock?.stopScroll();
+    scroller.scrollTop += delta;
+  }, [actionsRef, lock, questionRef, step]);
 
   useLayoutEffect(() => {
     const log = field?.closest<HTMLElement>("[role='log']");

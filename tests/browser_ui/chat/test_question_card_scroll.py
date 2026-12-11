@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import pytest
@@ -15,7 +16,17 @@ _TEXT = "Streaming text with enough words to wrap in the transcript. " * 20
 _QUESTION = "Describe the change."
 
 
-def _question(chat: ChatSessionContract, card_id: str, question: str) -> None:
+def _question(
+    chat: ChatSessionContract,
+    card_id: str,
+    question: str,
+    *,
+    context: str = "",
+    count: int = 1,
+) -> None:
+    options = [{"label": "Use the default", "description": ""}]
+    if count > 1:
+        options.append({"label": "Choose an alternative", "description": ""})
     chat.emit(
         {
             "event": "response.elicitation_request",
@@ -28,17 +39,100 @@ def _question(chat: ChatSessionContract, card_id: str, question: str) -> None:
                     "policy_name": "claude_async_question",
                     "async_kind": "question",
                     "ask_user_question": {
+                        "context": context,
                         "questions": [
                             {
-                                "question": question,
-                                "options": [{"label": "Use the default", "description": ""}],
+                                "question": question if count == 1 else f"{question} {index}",
+                                "options": options,
                             }
-                        ]
+                            for index in range(1, count + 1)
+                        ],
                     },
                 },
             },
         }
     )
+
+
+@pytest.mark.parametrize(
+    "width",
+    [
+        1440,
+        pytest.param(390, marks=pytest.mark.browser_context_args(has_touch=True, is_mobile=True)),
+    ],
+)
+def test_long_context_keeps_question_controls_visible_after_each_step(
+    page: Page, chat_session_contract: ChatSessionContract, output_path: str, width: int
+) -> None:
+    page.set_viewport_size({"width": width, "height": 844})
+    chat = chat_session_contract
+    chat.harness = "claude-native"
+    chat.contract.json(
+        f"/v1/sessions/{chat.session_id}/host-terminals", {"terminals": [], "complete": True}
+    )
+    chat.set_items(
+        [message_item("review-request", "user", "Review the updates.", response_id="review")]
+    )
+    page.goto(chat.url)
+    chat.wait_for_stream()
+    chat.emit_busy("review")
+    chat.emit({"event": "response.created", "data": {"id": "review", "status": "in_progress"}})
+    context = "\n\n".join(
+        f"Update {index}. The project team reviewed the changes and left notes for this decision."
+        for index in range(1, 37)
+    )
+    _question(chat, "long-card", "Review item", context=context, count=8)
+
+    card = page.get_by_test_id("bottom-elicitation")
+    progress = card.get_by_test_id("ask-user-question-progress")
+    option = card.get_by_text("Choose an alternative", exact=True)
+    next_button = card.get_by_role("button", name="Next question")
+    back_button = card.get_by_role("button", name="Previous question")
+    field = card.get_by_role("textbox", name="Custom answer")
+    scroller = page.locator(_SCROLLER)
+    output = Path(output_path)
+    output.mkdir(parents=True, exist_ok=True)
+
+    def check_step(index: int, image: str) -> None:
+        expect(progress).to_have_text(f"Question {index} of 8:")
+        for control in (option, next_button):
+            expect(control).to_be_in_viewport(ratio=1)
+            assert control.evaluate(
+                """el => {
+                  const row = el.getBoundingClientRect();
+                  const composer = el.closest('[data-chat-surface]')
+                    .querySelector('.chat-composer-form').getBoundingClientRect();
+                  return row.bottom <= composer.top && document.elementFromPoint(
+                    (row.left + row.right) / 2, (row.top + row.bottom) / 2
+                  )?.closest('[data-question-card]') === el.closest('[data-question-card]');
+                }"""
+            )
+        assert scroller.evaluate("el => el.scrollTop") > 0
+        page.screenshot(path=str(output / f"card-scroll-{width}-{image}.png"))
+
+    expect(progress).to_have_text("Question 1 of 8:")
+    expect(card.get_by_test_id("ask-user-question-context")).to_be_attached()
+    assert card.get_by_test_id("ask-user-question-context").evaluate(
+        "el => el.clientHeight > el.closest('[role=log]').firstElementChild.clientHeight"
+    )
+    _expect_following(page)
+    check_step(1, "1-initial")
+    option.click()
+    check_step(1, "2-option-picked")
+    # Exercise keyboard focus transfer as well as pointer navigation.
+    card.get_by_role("radio", name="Choose an alternative").press("ArrowRight")
+    check_step(2, "3-keyboard-next")
+    option.click()
+    next_button.click()
+    check_step(3, "4-pointer-next")
+    expect(back_button).to_be_in_viewport(ratio=1)
+    back_button.click()
+    check_step(2, "5-back")
+    next_button.click()
+    expect(field).to_be_in_viewport(ratio=1)
+    field.fill("Use the notes from the latest review.")
+    field.press("ControlOrMeta+Enter")
+    check_step(4, "6-text-next")
 
 
 @pytest.mark.parametrize(

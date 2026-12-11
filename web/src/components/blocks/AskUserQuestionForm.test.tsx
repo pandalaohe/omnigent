@@ -136,7 +136,13 @@ function renderKeyboardForm(
     composer = true,
     before,
     onAbort,
-  }: { composer?: boolean; before?: ReactNode; onAbort?: () => void } = {},
+    asyncTranscript = false,
+  }: {
+    composer?: boolean;
+    before?: ReactNode;
+    onAbort?: () => void;
+    asyncTranscript?: boolean;
+  } = {},
 ) {
   const onSubmit = vi.fn();
   const onReject = vi.fn();
@@ -144,19 +150,25 @@ function renderKeyboardForm(
   render(
     <QueryClientProvider client={client}>
       <FileViewerContext.Provider value={FILE_VIEWER}>
-        <div>
-          {composer && (
-            <div data-composer-card>
-              <textarea data-testid="composer" defaultValue="draft" />
-            </div>
-          )}
-          {before}
-          <AskUserQuestionForm
-            questions={questions}
-            onSubmit={onSubmit}
-            onReject={onReject}
-            onAbort={onAbort}
-          />
+        <div role={asyncTranscript ? "log" : undefined}>
+          <div data-testid={asyncTranscript ? "scroll-viewport" : undefined}>
+            {composer && (
+              <div data-composer-card>
+                <textarea data-testid="composer" defaultValue="draft" />
+              </div>
+            )}
+            {before}
+            <AskUserQuestionForm
+              questions={questions}
+              onSubmit={onSubmit}
+              onReject={onReject}
+              onAbort={onAbort}
+              asyncTarget={
+                asyncTranscript ? { sessionId: "session-1", cardId: "card-1" } : undefined
+              }
+              context={asyncTranscript ? "Long shared context. ".repeat(100) : undefined}
+            />
+          </div>
         </div>
         <HotkeyHost />
       </FileViewerContext.Provider>
@@ -910,6 +922,48 @@ describe("AskUserQuestionForm — keyboard", () => {
 
     expect(progress()).toContain("Question 2 of 2");
     expect(document.activeElement).toBe(card());
+  });
+
+  it("keeps the visible options in place on Next and reveals clipped options on Back", () => {
+    renderKeyboardForm(questionsOf(TWO_QUESTIONS), { asyncTranscript: true });
+    const viewport = screen.getByTestId("scroll-viewport");
+    viewport.scrollTop = 1200;
+    const bounds = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this === viewport) return new DOMRect(0, 0, 390, 400);
+        if (this instanceof HTMLFieldSetElement) {
+          const top = this.textContent?.includes("Second?") ? 1260 : 1600;
+          return new DOMRect(0, top - viewport.scrollTop, 390, 180);
+        }
+        if (this.contains(screen.getByTestId("ask-user-question-prev")) && !this.contains(card())) {
+          const top = progress().includes("2 of") ? 1450 : 1790;
+          return new DOMRect(0, top - viewport.scrollTop, 390, 40);
+        }
+        return new DOMRect();
+      });
+    const nativeFocus = card().focus.bind(card());
+    const focus = vi.spyOn(card(), "focus").mockImplementation((options) => {
+      // A scrolling focus on the oversized root brings the shared context back into view.
+      if (!options?.preventScroll) viewport.scrollTop = 0;
+      nativeFocus(options);
+    });
+    try {
+      fireEvent.click(screen.getByTestId("ask-user-question-next"), { detail: 0 });
+      expect(progress()).toContain("Question 2 of 2");
+      expect(document.activeElement).toBe(card());
+      expect(viewport.scrollTop).toBe(1200);
+
+      fireEvent.click(screen.getByTestId("ask-user-question-prev"), { detail: 1 });
+      expect(progress()).toContain("Question 1 of 2");
+      expect(viewport.scrollTop).toBeGreaterThan(1200);
+      expect(
+        screen.getByTestId("ask-user-question-section").getBoundingClientRect().bottom,
+      ).toBeLessThan(viewport.getBoundingClientRect().bottom);
+    } finally {
+      focus.mockRestore();
+      bounds.mockRestore();
+    }
   });
 
   it("moves focus to the card root for a focused Prev button", () => {
