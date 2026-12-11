@@ -1,7 +1,7 @@
 """Split the hourly close counters by outcome.
 
 Revision ID: a93c20261211
-Revises: a86c20261208
+Revises: a94d20261209
 Create Date: 2026-12-11 00:00:00.000000
 
 Adds ``done_n`` and ``failed_n`` to ``task_board_close_hours`` so the History
@@ -25,7 +25,7 @@ from omnigent.db.migrations.versions.a82c20261207_drop_legacy_session_todos_colu
 from omnigent.server.task_board.models import OPEN_PROGRESS
 
 revision: str = "a93c20261211"
-down_revision: str | Sequence[str] | None = "a86c20261208"
+down_revision: str | Sequence[str] | None = "a94d20261209"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 

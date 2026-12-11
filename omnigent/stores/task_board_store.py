@@ -24,8 +24,6 @@ from sqlalchemy.orm import Session, aliased
 from sqlalchemy.sql.selectable import Join
 
 from omnigent.db.db_models import (
-    SqlConversation,
-    SqlConversationMetadata,
     SqlProject,
     SqlTaskBoardAttention,
     SqlTaskBoardAttentionEvent,
@@ -410,24 +408,6 @@ def _local_day_index(timestamp: float, offset_minutes: int) -> int:
 
 def _local_day_text(day_index: int) -> str:
     return (datetime(1970, 1, 1, tzinfo=UTC) + timedelta(days=day_index)).date().isoformat()
-
-
-def _decode_usage(value: Any) -> dict[str, Any]:
-    """Decode a persisted ``session_usage`` document, tolerating any malformed shape."""
-    if isinstance(value, dict):
-        return dict(value)
-    if isinstance(value, (bytes, bytearray, memoryview)):
-        try:
-            value = bytes(value).decode("utf-8")
-        except UnicodeDecodeError:
-            return {}
-    if isinstance(value, str) and value:
-        try:
-            loaded = json.loads(value)
-        except ValueError:
-            return {}
-        return loaded if isinstance(loaded, dict) else {}
-    return {}
 
 
 def _created_timestamp(body: dict[str, Any], fallback: float) -> float:
@@ -4107,14 +4087,21 @@ class TaskBoardStore:
         before: str | None = None,
         bucket: str = "hour",
         tz_offset_minutes: int = 0,
+        include_groups: bool = False,
     ) -> dict[str, Any]:
         """Close and open counts per hour, or per local day when *bucket* is ``day``.
 
-        Day rows are whole local days at *tz_offset_minutes* (browser
-        ``-getTimezoneOffset()``): a row exists only for a day with a counter hour in
-        the window. Counter hours are floored to the hour, so at a non-whole-hour
-        offset a close within the first hour straddling local midnight falls in the
-        earlier day.
+        Day rows are whole local days at *tz_offset_minutes* (the browser offset at
+        the range start, ``-new Date(from).getTimezoneOffset()``): a row exists only
+        for a day with a counter hour in the window, and the day holding *before* is
+        included whole. Counter hours are floored to the hour, so a close within the
+        first hour straddling local midnight falls in the earlier day; a range that
+        crosses a daylight-saving change is bucketed at its start offset, so up to
+        one hour of a transition day can land in its neighbour.
+
+        ``include_groups`` adds the number of distinct series closed in the window.
+        It reads the items (one bounded statement over the window's closes), so it
+        stays opt-in and needs both bounds.
         """
         if bucket not in _COUNT_BUCKETS:
             raise ReportError("bad_value", "bucket", "bucket must be hour or day")
@@ -4131,12 +4118,20 @@ class TaskBoardStore:
         if before_ts is not None:
             to_hour = math.ceil(before_ts / 3600.0) * 3600
         day_from = _local_day_index(after_ts, tz_offset_minutes) if after_ts is not None else None
-        day_to = _local_day_index(before_ts, tz_offset_minutes) if before_ts is not None else None
+        # Whole days through the day holding *before*: a boundary computed at one offset
+        # but landing an hour into the previous day (a DST-crossing range end) must not
+        # drop that day.
+        day_to = (
+            math.ceil((before_ts + tz_offset_minutes * 60) / 86400.0)
+            if before_ts is not None
+            else None
+        )
 
         def read(session: Session) -> dict[str, Any]:
             days: list[dict[str, Any]] = []
             hours: list[dict[str, Any]] = []
             by_project: dict[str, list[int]] = {}
+            latest: dict[str, int] = {}
             total = [0, 0, 0, 0]  # closed, opened, done, failed
 
             def account(project_key: str, values: list[int]) -> None:
@@ -4171,6 +4166,8 @@ class TaskBoardStore:
                     closed, done, failed = _close_split(closed_n, done_n, failed_n)
                     opened = int(opened_n)
                     account(str(project_key), [closed, opened, done, failed])
+                    if hour_utc > latest.get(str(project_key), -1):
+                        latest[str(project_key)] = int(hour_utc)
                     hours.append(
                         {
                             "hour": utc_text(float(hour_utc)),
@@ -4191,20 +4188,29 @@ class TaskBoardStore:
                     func.sum(SqlTaskBoardCloseHour.opened_n),
                     func.sum(SqlTaskBoardCloseHour.done_n),
                     func.sum(SqlTaskBoardCloseHour.failed_n),
+                    func.max(SqlTaskBoardCloseHour.hour_utc),
                 ).where(*self._scope(SqlTaskBoardCloseHour, owner))
                 if project is not None:
                     statement = statement.where(SqlTaskBoardCloseHour.project_key == project)
                 if from_hour is not None:
                     statement = statement.where(SqlTaskBoardCloseHour.hour_utc >= from_hour - 3600)
                 if to_hour is not None:
-                    statement = statement.where(SqlTaskBoardCloseHour.hour_utc < to_hour + 3600)
+                    statement = statement.where(SqlTaskBoardCloseHour.hour_utc < to_hour)
                 rows = session.execute(
                     statement.group_by(day_expr, SqlTaskBoardCloseHour.project_key).order_by(
                         day_expr,
                         SqlTaskBoardCloseHour.project_key,
                     )
                 ).all()
-                for day_index, project_key, closed_n, opened_n, done_n, failed_n in rows:
+                for (
+                    day_index,
+                    project_key,
+                    closed_n,
+                    opened_n,
+                    done_n,
+                    failed_n,
+                    last_hour,
+                ) in rows:
                     day_index = int(day_index)
                     if day_from is not None and day_index < day_from:
                         continue
@@ -4213,6 +4219,8 @@ class TaskBoardStore:
                     closed, done, failed = _close_split(closed_n, done_n, failed_n)
                     opened = int(opened_n or 0)
                     account(str(project_key), [closed, opened, done, failed])
+                    if last_hour is not None and int(last_hour) > latest.get(str(project_key), -1):
+                        latest[str(project_key)] = int(last_hour)
                     days.append(
                         {
                             "day": _local_day_text(day_index),
@@ -4226,7 +4234,11 @@ class TaskBoardStore:
                     )
 
             group_counts: dict[str, int] = {}
-            visible = tuple(guard_sources(session, owner, None))
+            visible = (
+                tuple(guard_sources(session, owner, None))
+                if include_groups and after_ts is not None and before_ts is not None
+                else ()
+            )
             if visible:
                 group_statement = (
                     select(
@@ -4273,10 +4285,11 @@ class TaskBoardStore:
                         "failed": totals[3],
                         "cancelled": totals[0] - totals[2] - totals[3],
                         "groups": group_counts.get(proj, 0),
+                        "latest": (utc_text(float(latest[proj])) if proj in latest else None),
                     }
                     for proj, totals in sorted(by_project.items())
                 ],
-                "groups": sum(group_counts.values()),
+                "groups": sum(group_counts.values()) if visible else None,
             }
             if bucket == "hour":
                 payload["hours"] = hours
@@ -4334,7 +4347,7 @@ class TaskBoardStore:
             labels: dict[str, str | None] = {}
             totals: dict[str, list[int]] = {}  # closed, done, failed
             latest: dict[str, float] = {}
-            days: dict[tuple[str, str], list[int]] = {}  # (group, day) -> closed, done, failed
+            series_days: dict[str, dict[str, list[int]]] = {}
             for group_id, body, progress, closed_key in session.execute(statement).all():
                 group_id = str(group_id or "")
                 closed_at = float(closed_key)
@@ -4342,8 +4355,9 @@ class TaskBoardStore:
                 if group_id not in totals:
                     totals[group_id] = [0, 0, 0]
                     labels[group_id] = _group_label(body)
+                    series_days[group_id] = {}
                 totals[group_id][0] += 1
-                day_bucket = days.setdefault((group_id, day_text), [0, 0, 0])
+                day_bucket = series_days[group_id].setdefault(day_text, [0, 0, 0])
                 day_bucket[0] += 1
                 if progress == "completed":
                     totals[group_id][1] += 1
@@ -4374,8 +4388,7 @@ class TaskBoardStore:
                                 "failed": counts[2],
                                 "cancelled": counts[0] - counts[1] - counts[2],
                             }
-                            for (owner_group, day_text), counts in sorted(days.items())
-                            if owner_group == group_id
+                            for day_text, counts in sorted(series_days[group_id].items())
                         ],
                     }
                     for group_id in sorted(totals)
@@ -4384,8 +4397,17 @@ class TaskBoardStore:
 
         return self._read("read_task_project_groups", read)
 
-    def read_item_sessions(self, owner: str, source: str, uid: str) -> dict[str, Any]:
-        """The sessions that worked one task, with their own usage when recorded."""
+    def read_item_sessions(
+        self, owner: str, source: str, uid: str, *, limit: int = 200
+    ) -> dict[str, Any]:
+        """The sessions that worked one task: their spans only.
+
+        Session metadata is deliberately not read here: the task's spans come from a
+        report and authorize nothing, so titles/hosts/tokens stay behind the session
+        routes' own access checks. The client joins its authorized session list.
+        """
+        if limit < 1 or limit > 500:
+            raise ReportError("bad_value", "limit", "Limit out of range")
 
         def read(session: Session) -> dict[str, Any]:
             rows = session.execute(
@@ -4400,68 +4422,22 @@ class TaskBoardStore:
                     SqlTaskBoardSessionTask.uid == uid,
                 )
                 .order_by(SqlTaskBoardSessionTask.last_at.desc())
-                .limit(100)
+                .limit(limit + 1)
             ).all()
-            if not rows:
-                return {"source": source, "uid": uid, "sessions": []}
-            sessions: dict[str, dict[str, Any]] = {}
-            for session_id, first_at, last_at in rows:
-                sessions[session_id] = {
-                    "session": session_id,
-                    "firstAt": utc_text(float(first_at)),
-                    "lastAt": utc_text(float(last_at)),
-                    "host": None,
-                    "agent": None,
-                    "title": None,
-                    "tokens": None,
-                    "costUsd": None,
-                }
-            identity: dict[str, str] = {}
-            for session_id in sessions:
-                try:
-                    identity[session_id] = uuid_to_bytes(session_id).hex()
-                except (InvalidUuidError, ValueError, AttributeError):
-                    continue
-            by_identity = {bare: session_id for session_id, bare in identity.items()}
-            if by_identity:
-                metadata = (
-                    select(
-                        SqlConversationMetadata.id,
-                        SqlConversationMetadata.host_id,
-                        SqlConversationMetadata.session_usage,
-                        SqlConversation.agent_id,
-                        SqlConversation.title,
-                    )
-                    .join(
-                        SqlConversation,
-                        and_(
-                            SqlConversation.workspace_id == SqlConversationMetadata.workspace_id,
-                            SqlConversation.id == SqlConversationMetadata.id,
-                        ),
-                    )
-                    .where(SqlConversationMetadata.id.in_(tuple(by_identity)))
-                )
-                for conv_id, host_id, usage_text, agent_id, title in session.execute(metadata):
-                    session_id = by_identity.get(conv_id)
-                    if session_id is None:
-                        continue
-                    target = sessions[session_id]
-                    target["host"] = host_id
-                    target["agent"] = agent_id
-                    target["title"] = title
-                    usage = _decode_usage(usage_text)
-                    if usage:
-                        total = usage.get("total_tokens")
-                        if total is None:
-                            total = int(usage.get("input_tokens") or 0) + int(
-                                usage.get("output_tokens") or 0
-                            )
-                        target["tokens"] = int(total)
-                        cost = usage.get("total_cost_usd")
-                        if cost is not None:
-                            with suppress(TypeError, ValueError):
-                                target["costUsd"] = float(cost)
-            return {"source": source, "uid": uid, "sessions": list(sessions.values())}
+            page = rows[:limit]
+            return {
+                "source": source,
+                "uid": uid,
+                "sessions": [
+                    {
+                        "session": session_id,
+                        "firstAt": utc_text(float(first_at)),
+                        "lastAt": utc_text(float(last_at)),
+                    }
+                    for session_id, first_at, last_at in page
+                ],
+                "truncated": len(rows) > limit,
+            }
 
         return self._read("read_task_item_sessions", read)
 

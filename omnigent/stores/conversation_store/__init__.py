@@ -3082,12 +3082,16 @@ class ConversationStore(ABC):
         ...
 
     @abstractmethod
-    def list_daily_costs(self, user_id: str, since_day_utc: str) -> list[tuple[str, float]]:
+    def list_daily_costs(
+        self, user_id: str, since_day_utc: str, through_day_utc: str | None = None
+    ) -> list[tuple[str, float]]:
         """
         Return per-day cost rows for a user from ``since_day_utc`` onward.
 
         :param user_id: The user to read, e.g. ``"alice@example.com"``.
         :param since_day_utc: Inclusive lower-bound UTC day as ``"YYYY-MM-DD"``.
+        :param through_day_utc: Inclusive upper-bound UTC day, or ``None`` for
+            every recorded day at or after the lower bound.
         :returns: List of ``(day_utc, cost_usd)`` tuples, ascending by day.
             Days with no spend are omitted.
         """

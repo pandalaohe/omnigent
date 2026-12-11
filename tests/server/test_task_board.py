@@ -1739,7 +1739,18 @@ def test_close_counts_split_outcomes_and_reopen_moves(store):
         1,
     )
     assert counts["opened"] == 4
-    assert counts["groups"] == 1
+    # The distinct-series count costs an item read, so it stays opt-in and bounded.
+    assert counts["groups"] is None
+    # Native closes use the live clock, so the window follows it too; their tasks
+    # carry no series, which is one distinct (empty) key.
+    live = datetime.now(UTC)
+    bounded = store.read_counts(
+        "owner",
+        after=utc_text((live - timedelta(minutes=5)).timestamp()),
+        before=utc_text((live + timedelta(minutes=5)).timestamp()),
+        include_groups=True,
+    )
+    assert bounded["groups"] == 1
     assert {
         row["project"]: (row["closed"], row["done"], row["cancelled"])
         for row in counts["projects"]
@@ -1760,7 +1771,9 @@ def test_close_counts_split_outcomes_and_reopen_moves(store):
         "after": utc_text(midnight.timestamp()),
         "before": utc_text((midnight + timedelta(days=1)).timestamp()),
     }
-    daily = store.read_counts("owner", bucket="day", tz_offset_minutes=480, **window)
+    daily = store.read_counts(
+        "owner", bucket="day", tz_offset_minutes=480, include_groups=True, **window
+    )
     assert "hours" not in daily and "days" in daily
     assert {
         (row["day"], row["project"]): (row["closed"], row["done"], row["cancelled"])
@@ -1864,38 +1877,50 @@ def test_project_groups_reads_one_project_in_bounded_statements(db_uri, store):
     assert sum(row["closed"] for row in small["groups"]) == 10
 
 
-def test_summary_routes_serve_the_expanded_reads(board_client, store):
+async def test_summary_routes_serve_the_expanded_reads(board_client, store):
     owner = "owner@example.com"
     store.write(owner, "example", parse(group(_closed_task("s1"))), NOW)
     response = await board_client.get(
-        "/v1/me/tasks/counts", params={"bucket": "day", "tz_offset_minutes": 480}
+        "/v1/me/tasks/counts",
+        params={
+            "bucket": "day",
+            "tz_offset_minutes": 480,
+            "include_groups": "1",
+            "from": utc_text((NOW - timedelta(days=1)).timestamp()),
+            "to": utc_text((NOW + timedelta(days=1)).timestamp()),
+        },
     )
     assert response.status_code == 200
     payload = response.json()
     assert payload["days"][0]["project"] == "src:example"
     assert payload["groups"] == 1
+    without = (await board_client.get("/v1/me/tasks/counts", params={"bucket": "day"})).json()
+    assert without["groups"] is None
     assert (await board_client.get("/v1/me/tasks/counts?bucket=week")).status_code == 422
     assert (
         await board_client.get("/v1/me/tasks/counts?tz_offset_minutes=1440")
     ).status_code == 422
+    bounds = {
+        "from": utc_text((NOW - timedelta(days=1)).timestamp()),
+        "to": utc_text((NOW + timedelta(days=1)).timestamp()),
+    }
     groups = await board_client.get(
-        "/v1/me/tasks/summary/groups", params={"project": "src:example"}
+        "/v1/me/tasks/summary/groups", params={"project": "src:example", **bounds}
     )
     assert groups.status_code == 200
     assert [row["group"] for row in groups.json()["groups"]] == ["g1"]
+    # An unbounded expansion would scan every item, so both bounds are required.
+    assert (
+        await board_client.get("/v1/me/tasks/summary/groups", params={"project": "src:example"})
+    ).status_code == 422
 
 
-def test_item_sessions_reads_work_spans_and_usage(db_uri, store):
-    """Sessions that worked a task come back ordered by last work, with their usage."""
+def test_item_sessions_reads_only_the_task_spans(store):
+    """Task spills stay spans; session metadata is read behind the session routes."""
     import uuid as uuid_module
-
-    from sqlalchemy.orm import Session as OrmSession
-
-    from omnigent.db.db_models import SqlConversation, SqlConversationMetadata
 
     owner = "owner"
     first_session, second_session = uuid_module.uuid4().hex, uuid_module.uuid4().hex
-    agent = uuid_module.uuid4().hex
     store.write(
         owner,
         "example",
@@ -1914,42 +1939,11 @@ def test_item_sessions_reads_work_spans_and_usage(db_uri, store):
         ),
         NOW,
     )
-    with OrmSession(get_or_create_engine(db_uri)) as session:
-        for session_id, title in ((first_session, "First"), (second_session, "Second")):
-            session.add(
-                SqlConversation(
-                    workspace_id=0,
-                    id=session_id,
-                    created_at=int(NOW.timestamp()),
-                    updated_at=int(NOW.timestamp()),
-                    title=title,
-                    root_conversation_id=session_id,
-                    agent_id=agent,
-                )
-            )
-            session.add(
-                SqlConversationMetadata(
-                    workspace_id=0,
-                    id=session_id,
-                    kind=1,
-                    host_id=uuid_module.uuid4().hex,
-                    workspace="/opt/work",
-                    session_usage=json.dumps(
-                        {"input_tokens": 100, "output_tokens": 20, "total_cost_usd": 0.5}
-                    ),
-                )
-            )
-        session.commit()
-
     payload = store.read_item_sessions(owner, "example", "eng-1")
     assert {row["session"] for row in payload["sessions"]} == {first_session, second_session}
     for row in payload["sessions"]:
         assert row["firstAt"] == STAMP
-        assert row["agent"] == agent
-        assert row["host"] is not None
-        assert row["tokens"] == 120
-        assert row["costUsd"] == 0.5
-        assert row["title"] in {"First", "Second"}
-
-    missing = store.read_item_sessions(owner, "example", "no-such-task")
-    assert missing["sessions"] == []
+        assert set(row) == {"session", "firstAt", "lastAt"}
+    assert payload["truncated"] is False
+    assert store.read_item_sessions(owner, "example", "eng-1", limit=1)["truncated"] is True
+    assert store.read_item_sessions(owner, "example", "no-such-task")["sessions"] == []

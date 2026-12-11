@@ -370,6 +370,7 @@ def create_task_board_router(
         to: str | None = None,
         bucket: Literal["hour", "day"] = "hour",
         tz_offset_minutes: int = Query(default=0, ge=-1439, le=1439),
+        include_groups: Literal["0", "1"] = "0",
     ) -> JSONResponse:
         owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
         payload = await asyncio.to_thread(
@@ -380,6 +381,7 @@ def create_task_board_router(
             before=_query_time(to, "to"),
             bucket=bucket,
             tz_offset_minutes=tz_offset_minutes,
+            include_groups=include_groups == "1",
         )
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
@@ -577,19 +579,26 @@ def create_task_board_router(
     @router.get("/summary/groups")
     async def read_summary_groups(
         request: Request,
-        project: str = Query(min_length=1, max_length=72),
-        from_: str | None = Query(default=None, alias="from"),
-        to: str | None = None,
+        project: str = Query(max_length=72),
+        from_: str = Query(alias="from"),
+        to: str = Query(...),
         tz_offset_minutes: int = Query(default=0, ge=-1439, le=1439),
     ) -> JSONResponse:
-        """One project's series breakdown, read when the summary expands it."""
+        """One project's series breakdown, read when the summary expands it.
+
+        The window is required: an unbounded read would materialize every item.
+        An empty project key is the native board's unassigned bucket.
+        """
         owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        after = _query_time(from_, "from")
+        before = _query_time(to, "to")
+        assert after is not None and before is not None
         payload = await asyncio.to_thread(
             store.read_project_groups,
             owner,
             project,
-            after=_query_time(from_, "from"),
-            before=_query_time(to, "to"),
+            after=after,
+            before=before,
             tz_offset_minutes=tz_offset_minutes,
         )
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
@@ -698,15 +707,13 @@ def create_task_board_router(
             from_day = _query_day(from_, "from")
             to_day = _query_day(to, "to") if to is not None else None
             assert from_day is not None
+            if to_day is not None and to_day < from_day:
+                raise ReportError("bad_value", "to", "to must be on or after from")
             owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
 
             def read() -> dict[str, Any]:
-                rows = conversation_store.list_daily_costs(owner, from_day)
-                priced = [
-                    (day, float(cost))
-                    for day, cost in rows
-                    if (to_day is None or day <= to_day) and cost is not None
-                ]
+                rows = conversation_store.list_daily_costs(owner, from_day, to_day)
+                priced = [(day, float(cost)) for day, cost in rows if cost is not None]
                 return {
                     "cost_usd": sum(cost for _, cost in priced),
                     "priced_days": len(priced),

@@ -1390,10 +1390,10 @@ def test_task_board_history_search_downgrade_refuses_lossy_compacted_labels(
 
 
 _OUTCOME_REVISION = "a93c20261211"
-_OUTCOME_PARENT = "a86c20261208"
+_OUTCOME_PARENT = "a94d20261209"
 
 
-def _parse_group(*tasks: dict) -> object:
+def _parse_group(*tasks: dict, shadow: bool = False) -> object:
     from omnigent.server.task_board.models import (
         TaskBoardLimits,
         parse_report,
@@ -1405,6 +1405,8 @@ def _parse_group(*tasks: dict) -> object:
         "updated": "2026-11-06T06:30:00Z",
         "entries": list(tasks),
     }
+    if shadow:
+        body["omnigent.ai:shadow"] = True
     return parse_report(
         json.dumps(body).encode(), "application/jscalendar+json", TaskBoardLimits()
     )
@@ -1430,11 +1432,8 @@ def test_close_hour_outcomes_backfill_and_downgrade(db_uri: str) -> None:
     engine = get_or_create_engine(db_uri)
     now = datetime(2026, 11, 6, 7, tzinfo=UTC)
     stamp = "2026-11-06T06:30:00Z"
-    hour = 1793932800  # 2026-11-06T06:00:00Z, the hour of *stamp*
-    assert (
-        int(datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp() // 3600 * 3600)
-        == hour
-    )
+    # 2026-11-06T06:00:00Z: the hour bucket holding *stamp*.
+    hour = int(datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp() // 3600 * 3600)
 
     def task(uid: str, progress: str) -> dict:
         return {
@@ -1459,7 +1458,7 @@ def test_close_hour_outcomes_backfill_and_downgrade(db_uri: str) -> None:
     store.write(
         "owner",
         "shadow-src",
-        _parse_group(task("hidden", "completed"), **{"omnigent.ai:shadow": True}),
+        _parse_group(task("hidden", "completed"), shadow=True),
         now + timedelta(minutes=1),
     )
 
@@ -1512,27 +1511,38 @@ def test_close_hour_outcomes_backfill_and_downgrade(db_uri: str) -> None:
     assert row() == (3, 1, 1)
     reset()
     assert row() == (3, 0, 0)
-    with engine.begin() as connection:
-        with Operations.context(MigrationContext.configure(connection)):
-            outcomes.upgrade()
-    assert row() == (3, 1, 1)
-    assert shadow_row() == (1, 0, 0)
 
-    with engine.begin() as connection:
-        with Operations.context(MigrationContext.configure(connection)):
-            outcomes.downgrade()
+    # The real Alembic transition drops the columns and the upgrade backfills them
+    # again from the items, leaving a hidden source's row alone.
+    _alembic_command(db_uri, engine, "downgrade", _OUTCOME_PARENT)
+    with engine.connect() as connection:
         columns = {
             column["name"]
             for column in sa.inspect(connection).get_columns("task_board_close_hours")
         }
-        assert "done_n" not in columns and "failed_n" not in columns
+    assert "done_n" not in columns and "failed_n" not in columns
+    _alembic_command(db_uri, engine, "upgrade", _OUTCOME_REVISION)
+    assert row() == (3, 1, 1)
+    assert shadow_row() == (1, 0, 0)
+
+    # A retried upgrade (schema committed and counters dirtied, backfill interrupted)
+    # only redoes the backfill, writing absolute values instead of adding them twice.
+    reset()
+    assert row() == (3, 0, 0)
+    with engine.connect() as connection:
+        crdb_version = (
+            _crdb_server_version(engine) if engine.dialect.name == "cockroachdb" else None
+        )
+        if crdb_version is not None:
+            _prepare_crdb_schema_transaction(connection, crdb_version)
         with Operations.context(MigrationContext.configure(connection)):
             outcomes.upgrade()
+        connection.commit()
     assert row() == (3, 1, 1)
     assert shadow_row() == (1, 0, 0)
 
 
-def test_close_hour_outcomes_chains_on_the_join() -> None:
+def test_close_hour_outcomes_chains_on_the_files_head() -> None:
     script = ScriptDirectory.from_config(_build_alembic_config("sqlite://"))
     revision = script.get_revision(_OUTCOME_REVISION)
     assert revision is not None
