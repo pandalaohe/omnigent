@@ -787,6 +787,8 @@ async def test_native_wait_cannot_consume_a_hook_refusal(
                     expected_thread_id="thread_parent",
                     forwarder_state=state,
                 )
+            # The parent's wait snapshot releases the terminal status on the child lane.
+            await state.settle_child_lanes()
             assert inbox.qsize() == 1
             result = inbox.get_nowait()
             assert result["status"] == "failed"
@@ -839,6 +841,7 @@ async def test_native_wait_cannot_consume_a_hook_refusal(
                     expected_thread_id="thread_parent",
                     forwarder_state=state,
                 )
+            await state.settle_child_lanes()
             assert inbox.empty(), "the next normal native result is consumed without a new wake"
             assert len(server.wakes) == 1
             assert state.subagent_status_by_thread["thread_child"] == "idle"
