@@ -5036,6 +5036,52 @@ async def test_fast_capability_discovery_is_included_in_hello(
     assert hello.gateway_inference == {"codex-native": True}
 
 
+async def test_connected_host_forwards_results_using_its_connect_headers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    host = _make_host_process()
+    spool = tmp_path / "run" / "test-results.d"
+    spool.mkdir(parents=True)
+    path = spool / "ci--sample.json"
+    now = datetime.now(UTC)
+    path.write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "run": "sample",
+                "environment": {"id": "ci", "label": "Test server"},
+                "label": "Sample suite",
+                "conclusion": "passed",
+                "finished_at": now.isoformat(),
+                "expires_at": (now + timedelta(hours=1)).isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("omnigent.host.connect.data_dir", lambda: tmp_path)
+    monkeypatch.setattr("omnigent.host.test_results.POLL_INTERVAL_S", 0.01)
+    monkeypatch.setattr(host, "_build_connect_headers", lambda: {"X-Workspace": "example"})
+    requests: list[httpx.Request] = []
+
+    def post(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(200, json={"consumed": ["sample"]})
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(post))
+    monkeypatch.setattr("omnigent.host.connect.httpx.AsyncClient", lambda **_: client)
+    tunnel = _BlockingTunnel()
+    serve_task = asyncio.create_task(host._serve_frames(tunnel))  # type: ignore[arg-type]
+    try:
+        await poll_until_async(lambda: not path.exists(), timeout_s=5.0)
+    finally:
+        await _cancel(serve_task)
+
+    assert len(requests) == 1
+    assert requests[0].url.path == "/v1/hosts/host_test_connect/test-results"
+    assert requests[0].headers["X-Workspace"] == "example"
+    assert client.is_closed
+
+
 @pytest.mark.parametrize("serving", [True, False])
 async def test_hello_advertises_the_workspace_socket_only_while_it_runs(
     monkeypatch: pytest.MonkeyPatch, serving: bool

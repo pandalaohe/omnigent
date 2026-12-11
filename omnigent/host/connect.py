@@ -342,6 +342,7 @@ from omnigent.util.tunnel_limits import (
 from omnigent.version import VERSION
 
 if TYPE_CHECKING:
+    from omnigent.host.test_results import ResultSpool
     from omnigent.host.workspace_service import WorkspaceSocket
     from omnigent.workspace_fs import WorkspaceReader
 
@@ -1551,6 +1552,7 @@ class HostProcess:
         """
         self._identity = identity
         self._server_url = server_url.rstrip("/")
+        self._test_result_spool: ResultSpool | None = None
         # Configured commands are read from the config file this process was
         # started with; a host launched with an explicit --config must not
         # fall back to the default file.
@@ -7017,6 +7019,9 @@ class HostProcess:
             if SERVER_CAP_HARNESS_ADMISSION in self._server_capabilities
             else None
         )
+        test_results_task = asyncio.create_task(
+            self._test_results_loop(), name="host-test-results"
+        )
         claude_usage_task = (
             asyncio.create_task(self._claude_usage_loop(ws), name="host-claude-usage")
             if claude_usage_enabled()
@@ -7071,6 +7076,9 @@ class HostProcess:
                     self._start_frame_task(ws, raw)
         finally:
             self._startup_generation = None
+            test_results_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await test_results_task
             rate_limits_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await rate_limits_task
@@ -7197,6 +7205,27 @@ class HostProcess:
             except Exception:
                 _logger.debug("Harness admission probe unavailable", exc_info=True)
             await asyncio.sleep(HARNESS_ADMISSION_REFRESH_S)
+
+    async def _test_results_loop(self) -> None:
+        """Forward finished test results while this tunnel is connected."""
+        from omnigent.host.test_results import POLL_INTERVAL_S, ResultSpool
+
+        if self._test_result_spool is None:
+            self._test_result_spool = ResultSpool(data_dir())
+        spool = self._test_result_spool
+        spool.reconnect()
+        url = f"{self._server_url}/v1/hosts/{self._identity.host_id}/test-results"
+
+        async def build_headers() -> dict[str, str]:
+            return await self._run_host_subprocess_in_thread(self._build_connect_headers)
+
+        async with httpx.AsyncClient(timeout=5) as client:
+            while True:
+                await asyncio.sleep(POLL_INTERVAL_S)
+                try:
+                    await spool.forward(client, url, build_headers)
+                except Exception:
+                    _logger.debug("Test results spool unavailable", exc_info=True)
 
     async def _codex_rate_limits_loop(
         self,
