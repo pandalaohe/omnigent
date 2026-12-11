@@ -314,6 +314,7 @@
   "mcpAddTool": "Add",
   "mcpFieldNewSessions": "New sessions",
   "mcpOnForNewSessions": "On for new sessions",
+  "mcpDefaultForNewSessions": "Default for new sessions",
   "mcpStartNewSessionsWithService": "Start new sessions with this service",
   "mcpFieldTimeout": "Timeout",
   "mcpTimeoutSeconds": "seconds per call",

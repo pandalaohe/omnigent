@@ -555,7 +555,8 @@ describe("McpServiceForm", () => {
     );
 
     const toggle = await screen.findByRole("switch", {
-      name: "On for new sessions (Docs search)",
+      name: "Default for new sessions",
+      description: "Docs search",
     });
     expect(toggle).toBeChecked();
     fireEvent.click(toggle);

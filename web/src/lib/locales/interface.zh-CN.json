@@ -314,6 +314,7 @@
   "mcpAddTool": "添加",
   "mcpFieldNewSessions": "新会话默认",
   "mcpOnForNewSessions": "新会话默认开启",
+  "mcpDefaultForNewSessions": "新会话默认启用",
   "mcpStartNewSessionsWithService": "新建会话时默认启用此服务",
   "mcpFieldTimeout": "超时时间",
   "mcpTimeoutSeconds": "秒 / 次调用",

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import {
   AlertTriangleIcon,
   CheckCircle2Icon,
@@ -439,6 +439,7 @@ function ServiceConnection({
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const serviceTitleId = useId();
 
   const serverManaged = service.auth === "env" || service.auth === "api_key";
   const adminAvailable = adminService?.status === "available";
@@ -462,7 +463,9 @@ function ServiceConnection({
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-1.5">
-            <p className="text-sm font-medium">{service.title}</p>
+            <p id={serviceTitleId} className="text-sm font-medium">
+              {service.title}
+            </p>
             {canManage && source === "file" && (
               <span
                 title={interfaceText("mcpSourceFileTooltip")}
@@ -661,7 +664,8 @@ function ServiceConnection({
             <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-border/70 px-2 py-1 text-xs text-muted-foreground">
               <Switch
                 data-settings-row-action="toggleDefault"
-                aria-label={`${interfaceText("mcpOnForNewSessions")} (${service.title})`}
+                aria-label={interfaceText("mcpDefaultForNewSessions")}
+                aria-describedby={serviceTitleId}
                 checked={adminService.default}
                 disabled={busy}
                 onCheckedChange={(checked) =>
@@ -671,7 +675,7 @@ function ServiceConnection({
                   })
                 }
               />
-              <span>{interfaceText("mcpOnForNewSessions")}</span>
+              <span>{interfaceText("mcpDefaultForNewSessions")}</span>
             </label>
             <Button
               data-settings-row-action="edit"
