@@ -3365,7 +3365,11 @@ class SqlTaskBoardItemWorkLabel(OmnigentBase):
 
 
 class SqlTaskBoardCloseHour(OmnigentBase):
-    """Hourly closed and opened counts per owner and project key."""
+    """Hourly closed and opened counts per owner and project key.
+
+    ``closed_n`` is every close; ``done_n`` and ``failed_n`` split it by outcome, so
+    cancelled (dropped / split) closes are ``closed_n - done_n - failed_n``.
+    """
 
     __tablename__ = "task_board_close_hours"
     workspace_id: Mapped[int] = mapped_column(
@@ -3376,6 +3380,8 @@ class SqlTaskBoardCloseHour(OmnigentBase):
     hour_utc: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     closed_n: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     opened_n: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    done_n: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    failed_n: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     __table_args__ = (
         Index(
             "ix_task_board_close_hours_owner_hour",

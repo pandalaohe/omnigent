@@ -143,6 +143,7 @@ def create_task_board_router(
     auth_provider: AuthProvider | None,
     native_attention: bool = True,
     project_usage_store: UsageProjectRollupStore | None = None,
+    conversation_store: Any | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/me/tasks", route_class=_TaskBoardRoute)
 
@@ -367,6 +368,8 @@ def create_task_board_router(
         project: str | None = Query(default=None, max_length=72),
         from_: str | None = Query(default=None, alias="from"),
         to: str | None = None,
+        bucket: Literal["hour", "day"] = "hour",
+        tz_offset_minutes: int = Query(default=0, ge=-1439, le=1439),
     ) -> JSONResponse:
         owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
         payload = await asyncio.to_thread(
@@ -375,6 +378,8 @@ def create_task_board_router(
             project=project,
             after=_query_time(from_, "from"),
             before=_query_time(to, "to"),
+            bucket=bucket,
+            tz_offset_minutes=tz_offset_minutes,
         )
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
@@ -569,6 +574,37 @@ def create_task_board_router(
         summary = await asyncio.to_thread(store.read_project_summary, owner)
         return JSONResponse(summary, headers={"Cache-Control": "no-store"})
 
+    @router.get("/summary/groups")
+    async def read_summary_groups(
+        request: Request,
+        project: str = Query(min_length=1, max_length=72),
+        from_: str | None = Query(default=None, alias="from"),
+        to: str | None = None,
+        tz_offset_minutes: int = Query(default=0, ge=-1439, le=1439),
+    ) -> JSONResponse:
+        """One project's series breakdown, read when the summary expands it."""
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        payload = await asyncio.to_thread(
+            store.read_project_groups,
+            owner,
+            project,
+            after=_query_time(from_, "from"),
+            before=_query_time(to, "to"),
+            tz_offset_minutes=tz_offset_minutes,
+        )
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @router.get("/item/sessions")
+    async def read_item_sessions(
+        request: Request,
+        source: str = Query(min_length=1, max_length=64),
+        uid: str = Query(min_length=1, max_length=255),
+    ) -> JSONResponse:
+        """The sessions that worked one task, read when a summary task expands."""
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        payload = await asyncio.to_thread(store.read_item_sessions, owner, source, uid)
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
     @router.get("/sources/{source_id}/display")
     async def read_display(
         source_id: str,
@@ -649,6 +685,35 @@ def create_task_board_router(
         owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
         sources = await asyncio.to_thread(store.list_sources, owner, source=source)
         return JSONResponse({"sources": sources}, headers={"Cache-Control": "no-store"})
+
+    if conversation_store is not None:
+
+        @router.get("/account-spend")
+        async def read_account_spend(
+            request: Request,
+            from_: str = Query(alias="from"),
+            to: str | None = None,
+        ) -> JSONResponse:
+            """The caller's whole-account spend over the period's UTC days."""
+            from_day = _query_day(from_, "from")
+            to_day = _query_day(to, "to") if to is not None else None
+            assert from_day is not None
+            owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+
+            def read() -> dict[str, Any]:
+                rows = conversation_store.list_daily_costs(owner, from_day)
+                priced = [
+                    (day, float(cost))
+                    for day, cost in rows
+                    if (to_day is None or day <= to_day) and cost is not None
+                ]
+                return {
+                    "cost_usd": sum(cost for _, cost in priced),
+                    "priced_days": len(priced),
+                }
+
+            payload = await asyncio.to_thread(read)
+            return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
     if project_usage_store is not None:
 

@@ -1387,3 +1387,154 @@ def test_task_board_history_search_downgrade_refuses_lossy_compacted_labels(
             conn.execute(
                 sa.text("DELETE FROM task_board_sources WHERE owner_id = :owner"), {"owner": owner}
             )
+
+
+_OUTCOME_REVISION = "a93c20261211"
+_OUTCOME_PARENT = "a86c20261208"
+
+
+def _parse_group(*tasks: dict) -> object:
+    from omnigent.server.task_board.models import (
+        TaskBoardLimits,
+        parse_report,
+    )
+
+    body = {
+        "@type": "Group",
+        "uid": "outcome-feed",
+        "updated": "2026-11-06T06:30:00Z",
+        "entries": list(tasks),
+    }
+    return parse_report(
+        json.dumps(body).encode(), "application/jscalendar+json", TaskBoardLimits()
+    )
+
+
+def test_close_hour_outcomes_backfill_and_downgrade(db_uri: str) -> None:
+    """Outcome columns backfill from items, survive a downgrade round trip, skip shadows."""
+    from datetime import UTC, datetime, timedelta
+
+    import sqlalchemy as sa
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    from omnigent.db.migrations.versions import a93c20261211_close_hour_outcomes as outcomes
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.stores.task_board_store import TaskBoardStore
+
+    outcomes_module = importlib.import_module(
+        "omnigent.db.migrations.versions.a93c20261211_close_hour_outcomes"
+    )
+    assert outcomes_module is outcomes
+    store = TaskBoardStore(db_uri)
+    engine = get_or_create_engine(db_uri)
+    now = datetime(2026, 11, 6, 7, tzinfo=UTC)
+    stamp = "2026-11-06T06:30:00Z"
+    hour = 1793932800  # 2026-11-06T06:00:00Z, the hour of *stamp*
+    assert (
+        int(datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp() // 3600 * 3600)
+        == hour
+    )
+
+    def task(uid: str, progress: str) -> dict:
+        return {
+            "@type": "Task",
+            "uid": uid,
+            "updated": stamp,
+            "title": uid,
+            "progress": progress,
+            "progressUpdated": stamp,
+        }
+
+    store.write(
+        "owner",
+        "example",
+        _parse_group(
+            task("done", "completed"),
+            task("failed", "failed"),
+            task("dropped", "cancelled"),
+        ),
+        now,
+    )
+    store.write(
+        "owner",
+        "shadow-src",
+        _parse_group(task("hidden", "completed"), **{"omnigent.ai:shadow": True}),
+        now + timedelta(minutes=1),
+    )
+
+    def row() -> tuple[int, int, int]:
+        with engine.connect() as connection:
+            return tuple(
+                connection.execute(
+                    sa.text(
+                        "SELECT closed_n, done_n, failed_n FROM task_board_close_hours "
+                        "WHERE owner_id = 'owner' AND project_key = 'src:example' "
+                        "AND hour_utc = :hour"
+                    ),
+                    {"hour": hour},
+                ).one()
+            )
+
+    # A counter row for a hidden source must not gain outcomes from its items.
+    with engine.begin() as connection:
+        connection.execute(
+            sa.text(
+                "INSERT INTO task_board_close_hours (workspace_id, owner_id, project_key, "
+                "hour_utc, closed_n, opened_n, done_n, failed_n) "
+                "VALUES (0, 'owner', 'src:shadow-src', :hour, 1, 0, 0, 0)"
+            ),
+            {"hour": hour},
+        )
+
+    def reset() -> None:
+        with engine.begin() as connection:
+            connection.execute(
+                sa.text(
+                    "UPDATE task_board_close_hours SET done_n = 0, failed_n = 0 "
+                    "WHERE owner_id = 'owner'"
+                )
+            )
+
+    def shadow_row() -> tuple[int, int, int]:
+        with engine.connect() as connection:
+            return tuple(
+                connection.execute(
+                    sa.text(
+                        "SELECT closed_n, done_n, failed_n FROM task_board_close_hours "
+                        "WHERE owner_id = 'owner' AND project_key = 'src:shadow-src' "
+                        "AND hour_utc = :hour"
+                    ),
+                    {"hour": hour},
+                ).one()
+            )
+
+    assert row() == (3, 1, 1)
+    reset()
+    assert row() == (3, 0, 0)
+    with engine.begin() as connection:
+        with Operations.context(MigrationContext.configure(connection)):
+            outcomes.upgrade()
+    assert row() == (3, 1, 1)
+    assert shadow_row() == (1, 0, 0)
+
+    with engine.begin() as connection:
+        with Operations.context(MigrationContext.configure(connection)):
+            outcomes.downgrade()
+        columns = {
+            column["name"]
+            for column in sa.inspect(connection).get_columns("task_board_close_hours")
+        }
+        assert "done_n" not in columns and "failed_n" not in columns
+        with Operations.context(MigrationContext.configure(connection)):
+            outcomes.upgrade()
+    assert row() == (3, 1, 1)
+    assert shadow_row() == (1, 0, 0)
+
+
+def test_close_hour_outcomes_chains_on_the_join() -> None:
+    script = ScriptDirectory.from_config(_build_alembic_config("sqlite://"))
+    revision = script.get_revision(_OUTCOME_REVISION)
+    assert revision is not None
+    assert revision.down_revision == _OUTCOME_PARENT
+    assert set(script.get_heads()) == {_OUTCOME_REVISION}
