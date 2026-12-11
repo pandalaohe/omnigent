@@ -39,7 +39,6 @@ function classify(
   return classifyWorkspacePanelKind({
     pending: opts?.pending ?? false,
     previousKind: opts?.previousKind ?? null,
-    rightRailTab: fullSelection.rightRailTab,
     activeView,
     fileContentType: opts?.fileContentType,
     htmlPreview: opts?.htmlPreview,

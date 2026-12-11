@@ -12,6 +12,7 @@ export type WorkspaceScopeView =
   | "github"
   | "tasks"
   | "subagents"
+  | "archive"
   | "empty"
   | "content-search"
   | "files";
@@ -81,11 +82,13 @@ export function resolveWorkspaceActiveView(
             ? "tasks"
             : rightRailTab === "subagents" && availability.hasAgentTree
               ? "subagents"
-              : rightRailTab === null
-                ? "empty"
-                : rightRailTab === "content-search" && availability.showContentSearch
-                  ? "content-search"
-                  : "files";
+              : rightRailTab === "archive"
+                ? "archive"
+                : rightRailTab === null
+                  ? "empty"
+                  : rightRailTab === "content-search" && availability.showContentSearch
+                    ? "content-search"
+                    : "files";
   return {
     terminalKey,
     filePath: terminalKey === null ? selectedFilePath : null,

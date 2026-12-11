@@ -2,7 +2,6 @@
 // from the rail's active view.
 
 import { isImageFile, isModelFile, isPdfFile } from "@/shell/codeViewerHelpers";
-import type { RightRailTab } from "@/shell/railTabs";
 import type { WorkspaceActiveView } from "@/shell/workspaceActiveView";
 import { isVideoFile } from "@/lib/video";
 
@@ -89,7 +88,6 @@ export function classifyFilePanelKind(
 export interface ClassifyWorkspacePanelInput {
   pending: boolean;
   previousKind: PanelKind | null;
-  rightRailTab: RightRailTab | null;
   activeView: WorkspaceActiveView;
   fileContentType?: string | null;
   htmlPreview?: boolean;
@@ -102,7 +100,6 @@ export interface ClassifyWorkspacePanelInput {
 export function classifyWorkspacePanelKind({
   pending,
   previousKind,
-  rightRailTab,
   activeView,
   fileContentType,
   htmlPreview,
@@ -115,7 +112,6 @@ export function classifyWorkspacePanelKind({
       htmlPreview,
     });
   }
-  if (rightRailTab === "archive") return "archive";
   switch (activeView.scope) {
     case "sidechat":
       return "sidechat";
@@ -127,6 +123,8 @@ export function classifyWorkspacePanelKind({
       return "tasks";
     case "subagents":
       return "subagents";
+    case "archive":
+      return "archive";
     case "empty":
       return null;
     case "content-search":
