@@ -1488,6 +1488,7 @@ async def _observe_native_with_real_poller(
     status_file = config_dir / "sessions" / "123.json"
     status_file.parent.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config_dir))
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "bridges"
     )
