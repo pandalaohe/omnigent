@@ -220,11 +220,15 @@ def test_auto_generated_local_key_persists_with_0600_and_env_overrides(
 def test_auto_generated_local_key_fails_loud_on_malformed_or_symlink(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    import errno
+
     from omnigent.stores.credential_store.local_cipher import CREDENTIAL_LOCAL_KEY_FILENAME
 
     _clear_cipher_env(monkeypatch)
     key_file = tmp_path / CREDENTIAL_LOCAL_KEY_FILENAME
     key_file.write_text("not-valid-base64!!!\n", encoding="ascii")
+    if os.name == "posix":
+        key_file.chmod(0o600)
     with pytest.raises(ValueError, match="malformed"):
         build_secret_cipher(auto_generate_dir=tmp_path)
     # File must NOT be overwritten on error.
@@ -239,15 +243,41 @@ def test_auto_generated_local_key_fails_loud_on_malformed_or_symlink(
     with pytest.raises(ValueError, match="malformed"):
         build_secret_cipher(auto_generate_dir=tmp_path)
 
-    # Symlink target is refused.
+    # Unsafe permissions (0644), symlinks, and FIFOs are refused without hanging.
     if os.name == "posix":
+        perm_dir = tmp_path / "perm"
+        perm_dir.mkdir()
+        loose = perm_dir / CREDENTIAL_LOCAL_KEY_FILENAME
+        loose.write_text(_gen_key_b64() + "\n", encoding="ascii")
+        loose.chmod(0o644)
+        with pytest.raises(ValueError, match="unsafe permissions"):
+            build_secret_cipher(auto_generate_dir=perm_dir)
+
         sym_dir = tmp_path / "sym"
         sym_dir.mkdir()
         real_target = tmp_path / "real.key"
         real_target.write_text(_gen_key_b64() + "\n", encoding="ascii")
+        real_target.chmod(0o600)
         (sym_dir / CREDENTIAL_LOCAL_KEY_FILENAME).symlink_to(real_target)
         with pytest.raises(ValueError, match="symlink"):
             build_secret_cipher(auto_generate_dir=sym_dir)
+
+        fifo_dir = tmp_path / "fifo"
+        fifo_dir.mkdir()
+        os.mkfifo(fifo_dir / CREDENTIAL_LOCAL_KEY_FILENAME, 0o600)
+        with pytest.raises(ValueError, match="regular file"):
+            build_secret_cipher(auto_generate_dir=fifo_dir)
+
+    # Filesystem without hardlink support fails loud instead of non-atomic fallback.
+    nolink_dir = tmp_path / "nolink"
+
+    def _no_link(_src: object, _dst: object) -> None:
+        raise OSError(errno.ENOTSUP, "hardlinks unsupported")
+
+    monkeypatch.setattr(os, "link", _no_link)
+    with pytest.raises(RuntimeError, match=CREDENTIAL_LOCAL_KEY_ENV_VAR):
+        build_secret_cipher(auto_generate_dir=nolink_dir)
+    assert not (nolink_dir / CREDENTIAL_LOCAL_KEY_FILENAME).exists()
 
 
 def test_auto_generated_local_key_concurrent_startup_converges(

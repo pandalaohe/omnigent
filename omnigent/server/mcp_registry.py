@@ -179,18 +179,25 @@ def resolve_server_public_url(explicit: str | None = None) -> str | None:
     return None
 
 
+_PROXY_HEADERS = (
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-forwarded-for",
+    "x-real-ip",
+    "forwarded",
+)
+
+
 def _direct_loopback_origin(request: Any | None) -> str | None:
     """Return ``http://127.0.0.1:<port><base_path>`` / ``localhost`` when directly accessed.
 
-    Ignores requests carrying ``X-Forwarded-Host`` or ``X-Forwarded-Proto`` so
-    reverse-proxied traffic still resolves to the configured public/accounts URL.
+    Ignores requests carrying any reverse-proxy forwarding header so proxied
+    traffic still resolves to the configured public/accounts URL.
     """
     if request is None:
         return None
     headers = getattr(request, "headers", None)
-    if headers is not None and (
-        headers.get("x-forwarded-host") or headers.get("x-forwarded-proto")
-    ):
+    if headers is not None and any(headers.get(name) for name in _PROXY_HEADERS):
         return None
     url = getattr(request, "url", None)
     if url is None:
@@ -246,12 +253,11 @@ def resolve_oauth_callback_base(
 
 
 def _validate_oauth_state_secret(raw: str) -> str:
-    cleaned = raw.strip()
-    if len(cleaned) < 32:
-        raise ValueError("must be at least 32 characters")
-    if any(ch.isspace() for ch in cleaned) or not cleaned.isascii():
+    if not raw or any(ch.isspace() for ch in raw) or not raw.isascii():
         raise ValueError("must be single-line ASCII without whitespace")
-    return cleaned
+    if len(raw) < 32:
+        raise ValueError("must be at least 32 characters")
+    return raw
 
 
 def load_or_generate_mcp_oauth_state_secret(data_dir: str | os.PathLike[str]) -> str:
@@ -380,6 +386,7 @@ class OAuthConfig(BaseModel):
     scopes: list[str] = Field(default_factory=list)
     resource: str | None = None
     registration_url: str | None = None
+    redirect_uri: str | None = None
 
 
 class McpService(BaseModel):
@@ -458,6 +465,7 @@ def stored_record_to_service(record: StoredMcpService) -> McpService:
             scopes=list(record.oauth.scopes),
             resource=record.oauth.resource,
             registration_url=record.oauth.registration_url,
+            redirect_uri=record.oauth.redirect_uri,
         )
         if record.oauth is not None
         else None
@@ -491,6 +499,7 @@ def service_to_stored_record(service: McpService, *, default: bool) -> StoredMcp
             scopes=list(service.oauth.scopes),
             resource=service.oauth.resource,
             registration_url=service.oauth.registration_url,
+            redirect_uri=service.oauth.redirect_uri,
         )
         if service.oauth is not None
         else None
@@ -612,6 +621,7 @@ class McpRegistry:
                 "Set OMNIGENT_MCP_OAUTH_STATE_SECRET to at least 32 random characters"
             )
         self._revision = 0
+        self._store_fingerprint: tuple[tuple[str, bytes], ...] | None = None
         self._snapshot = CatalogSnapshot(
             revision=0,
             config=config,
@@ -757,8 +767,23 @@ class McpRegistry:
         if self.service_store is None:
             return
         with self._lock:
+            fp = self.service_store.revision_fingerprint()
             records = self.service_store.list()
             self._rebuild_catalog_locked(records)
+            self._store_fingerprint = fp
+
+    def sync_if_changed(self) -> bool:
+        """Reload from ``service_store`` if another process modified stored services or keys."""
+        if self.service_store is None:
+            return False
+        fp = self.service_store.revision_fingerprint()
+        with self._lock:
+            if fp == self._store_fingerprint:
+                return False
+            records = self.service_store.list()
+            self._rebuild_catalog_locked(records)
+            self._store_fingerprint = fp
+            return True
 
     def _is_permitted_service_env_name(
         self,
@@ -1213,6 +1238,7 @@ class McpRegistry:
         arguments: dict[str, Any] | None = None,
         with_app: bool = False,
     ) -> Any:
+        await asyncio.to_thread(self.sync_if_changed)
         snap = self._snapshot
         service = self.service(service_id, user_id, snap=snap)
         if tool is not None and tool not in service.tools:
@@ -1358,9 +1384,12 @@ def build_mcp_registry_from_env(
         else:
             cipher = build_secret_cipher()
 
-    env_state_secret = os.environ.get("OMNIGENT_MCP_OAUTH_STATE_SECRET", "").strip()
-    if env_state_secret:
-        state_secret = env_state_secret
+    raw_env_state = os.environ.get("OMNIGENT_MCP_OAUTH_STATE_SECRET")
+    if raw_env_state:
+        try:
+            state_secret = _validate_oauth_state_secret(raw_env_state)
+        except ValueError as exc:
+            raise ValueError(f"OMNIGENT_MCP_OAUTH_STATE_SECRET is invalid: {exc}") from exc
     elif always_enable and secret_dir is not None:
         state_secret = load_or_generate_mcp_oauth_state_secret(secret_dir)
     else:
@@ -1397,7 +1426,13 @@ class McpOAuthHooks:
         return {}
 
     def redirect_uri(self, request: Any | None = None) -> str:
-        base = resolve_oauth_callback_base(self.registry, request, allow_direct_https=True)
+        if self.service.oauth and self.service.oauth.redirect_uri:
+            return self.service.oauth.redirect_uri
+        from omnigent.server.auth import local_single_user_enabled
+
+        base = resolve_oauth_callback_base(
+            self.registry, request, allow_direct_https=local_single_user_enabled()
+        )
         if not base:
             raise ConnectionError(
                 "public_url is not configured for OAuth callbacks (set OMNIGENT_PUBLIC_URL)"

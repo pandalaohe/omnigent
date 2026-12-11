@@ -97,12 +97,14 @@ def _canonical_aad(context: SecretContext) -> bytes:
 
 
 def _read_regular_secret_file(path: Path, *, label: str) -> str:
-    """Read a regular non-symlink secret file safely (refusing symlinks and directories)."""
+    """Read a regular non-symlink, owner-only secret file without blocking on FIFOs."""
     if path.is_symlink():
         raise ValueError(f"{label} file at {path} must be a regular file, not a symlink")
     flags = os.O_RDONLY
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
     try:
         fd = os.open(path, flags)
     except OSError as exc:
@@ -115,6 +117,11 @@ def _read_regular_secret_file(path: Path, *, label: str) -> str:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"{label} file at {path} must be a regular file")
+        if os.name == "posix" and (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+            raise ValueError(
+                f"{label} file at {path} has unsafe permissions "
+                f"({oct(stat.S_IMODE(st.st_mode))}); restrict it to 0600"
+            )
         chunks: list[bytes] = []
         total = 0
         while True:
@@ -133,14 +140,13 @@ def _read_regular_secret_file(path: Path, *, label: str) -> str:
         raise ValueError(f"{label} file at {path} is not valid ASCII") from exc
 
 
-def _create_secret_file_exclusive(path: Path, payload: bytes) -> bool:
+def _create_secret_file_exclusive(path: Path, payload: bytes, *, env_hint: str) -> bool:
     """Atomically create *path* with mode ``0o600`` without overwriting an existing file.
 
     Uses write-to-sibling-temp + ``fsync`` + POSIX ``os.link`` so a concurrent
-    reader never observes an empty or partially written file. Falls back to
-    ``O_CREAT | O_EXCL`` on filesystems/platforms without hardlink support.
-    Returns ``True`` if this call created *path*, ``False`` if *path* already
-    existed (lost a concurrent startup race).
+    reader never observes an empty or partially written file. Refuses to publish
+    non-atomically when the filesystem does not support hardlinks, directing the
+    operator to supply the secret via *env_hint*.
     """
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp_path = path.parent / f".{path.name}.tmp.{os.getpid()}.{secrets.token_hex(8)}"
@@ -163,25 +169,12 @@ def _create_secret_file_exclusive(path: Path, payload: bytes) -> bool:
         except FileExistsError:
             return False
         except OSError as exc:
-            if exc.errno not in _LINK_UNSUPPORTED_ERRNOS:
-                raise
-            # Filesystems without hardlinks (e.g. certain Windows/FUSE mounts):
-            # fall back to O_CREAT | O_EXCL directly on the target path.
-            try:
-                direct_fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            except FileExistsError:
-                return False
-            try:
-                if hasattr(os, "fchmod"):
-                    os.fchmod(direct_fd, stat.S_IRUSR | stat.S_IWUSR)
-                view = memoryview(payload)
-                while view:
-                    written = os.write(direct_fd, view)
-                    view = view[written:]
-                os.fsync(direct_fd)
-            finally:
-                os.close(direct_fd)
-            return True
+            if exc.errno in _LINK_UNSUPPORTED_ERRNOS:
+                raise RuntimeError(
+                    f"Cannot atomically persist secret at {path} on a filesystem without "
+                    f"hardlink support; set {env_hint} in the environment instead."
+                ) from exc
+            raise
     finally:
         with contextlib.suppress(OSError):
             os.unlink(tmp_path)
@@ -209,7 +202,7 @@ def load_or_generate_secret_file(
 
     fresh = generator()
     parsed = validator(fresh)
-    created = _create_secret_file_exclusive(path, fresh.encode("ascii") + b"\n")
+    created = _create_secret_file_exclusive(path, fresh.encode("ascii") + b"\n", env_hint=env_hint)
     if created:
         _logger.info(
             "%s: generated persistent secret at %s (set %s to share across replicas)",

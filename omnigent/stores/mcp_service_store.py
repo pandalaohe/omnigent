@@ -46,10 +46,6 @@ from omnigent.stores.proactive_agent_settings_store import WORKSPACE_SETTINGS_US
 _logger = logging.getLogger(__name__)
 
 _KEY_PREFIX = "mcp_services.v1."
-# ASCII '.' (0x2E) is followed by '/' (0x2F), so this range matches every key
-# with prefix ``mcp_services.v1.`` across SQLite, Postgres, CockroachDB, and MySQL
-# without LIKE escaping differences.
-_KEY_UPPER_BOUND = "mcp_services.v1/"
 _LOCK_KEY = "mcp_services.__lock__"
 
 # Keep every serialized service row comfortably under the 16,383-byte DB value cap.
@@ -90,6 +86,7 @@ class StoredOAuthConfig(BaseModel):
     scopes: list[str] = Field(default_factory=list)
     resource: str | None = None
     registration_url: str | None = None
+    redirect_uri: str | None = None
 
 
 class StoredMcpService(BaseModel):
@@ -152,8 +149,7 @@ class McpServiceStore:
             .where(
                 SqlPreference.workspace_id == current_workspace_id(),
                 SqlPreference.user_id == WORKSPACE_SETTINGS_USER,
-                SqlPreference.key >= _KEY_PREFIX,
-                SqlPreference.key < _KEY_UPPER_BOUND,
+                SqlPreference.key.startswith(_KEY_PREFIX, autoescape=True),
             )
             .order_by(SqlPreference.key)
         )
@@ -165,6 +161,92 @@ class McpServiceStore:
             if parsed is not None:
                 services.append(parsed)
         return services
+
+    def revision_fingerprint(self) -> tuple[tuple[str, bytes], ...]:
+        """Return a coherent snapshot key of stored services and admin credentials."""
+        ws_id = current_workspace_id()
+        pref_stmt = (
+            select(SqlPreference.key, type_coerce(SqlPreference.value, LargeBinary))
+            .where(
+                SqlPreference.workspace_id == ws_id,
+                SqlPreference.user_id == WORKSPACE_SETTINGS_USER,
+                SqlPreference.key.startswith(_KEY_PREFIX, autoescape=True),
+            )
+            .order_by(SqlPreference.key)
+        )
+        conn_stmt = (
+            select(SqlConnection.provider, SqlConnection.updated_at, SqlConnection.metadata_json)
+            .where(
+                SqlConnection.workspace_id == ws_id,
+                SqlConnection.user_id == WORKSPACE_SETTINGS_USER,
+                SqlConnection.account_id == "",
+            )
+            .order_by(SqlConnection.provider)
+        )
+        with self._session("mcp_services_fingerprint") as session:
+            pref_rows = session.execute(pref_stmt).tuples().all()
+            conn_rows = session.execute(conn_stmt).tuples().all()
+        entries: list[tuple[str, bytes]] = [
+            (key, bytes(raw) if raw is not None else b"") for key, raw in pref_rows
+        ]
+        for provider, updated_at, meta_json in conn_rows:
+            if provider.startswith(("mcp-svc-key:", "mcp-svc-oauth:")):
+                entries.append(
+                    (
+                        f"conn:{provider}",
+                        f"{updated_at}:{meta_json or ''}".encode(),
+                    )
+                )
+        return tuple(entries)
+
+    def set_default(
+        self,
+        service_id: str,
+        is_default: bool,
+        *,
+        actor: str | None = None,
+        require_admin: bool = False,
+    ) -> StoredMcpService | None:
+        """Atomically update only ``default`` on an existing stored service row.
+
+        Reads the current row under the workspace MCP lock so concurrent edits are
+        preserved and concurrent deletes are never resurrected. Returns ``None``
+        when no Settings row exists for *service_id*.
+        """
+        workspace_id = current_workspace_id()
+        target_key = _service_key(service_id)
+        updated_holder: list[StoredMcpService | None] = [None]
+
+        def write(session: Session) -> None:
+            self._check_actor(session, actor=actor, require_admin=require_admin)
+            self._lock_workspace_mcp(session, workspace_id)
+            raw = session.scalar(
+                select(type_coerce(SqlPreference.value, LargeBinary)).where(
+                    SqlPreference.workspace_id == workspace_id,
+                    SqlPreference.user_id == WORKSPACE_SETTINGS_USER,
+                    SqlPreference.key == target_key,
+                )
+            )
+            existing = _decode_row(raw)
+            if existing is None:
+                updated_holder[0] = None
+                return
+            updated = existing.model_copy(update={"default": bool(is_default)})
+            serialized = updated.model_dump_json()
+            if len(serialized.encode("utf-8")) > MAX_STORED_SERVICE_BYTES:
+                raise ValueError(
+                    f"MCP service {service_id!r} exceeds the "
+                    f"{MAX_STORED_SERVICE_BYTES}-byte limit."
+                )
+            self._write_row(session, target_key, serialized)
+            updated_holder[0] = updated
+
+        run_write_transaction(
+            self._session_immediate,
+            "set_mcp_service_default",
+            write,
+        )
+        return updated_holder[0]
 
     def get(self, service_id: str) -> StoredMcpService | None:
         """Return one stored service by *service_id*, or ``None``."""
@@ -268,8 +350,7 @@ class McpServiceStore:
                         select(SqlPreference.key).where(
                             SqlPreference.workspace_id == workspace_id,
                             SqlPreference.user_id == WORKSPACE_SETTINGS_USER,
-                            SqlPreference.key >= _KEY_PREFIX,
-                            SqlPreference.key < _KEY_UPPER_BOUND,
+                            SqlPreference.key.startswith(_KEY_PREFIX, autoescape=True),
                         )
                     )
                     .scalars()

@@ -9,7 +9,7 @@ from bisect import bisect_right
 from typing import Any
 
 import jwt
-from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 from starlette.responses import RedirectResponse
 
@@ -17,6 +17,7 @@ from omnigent.db.account_authority import account_generation
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.mcp_registry import McpOAuthHooks, McpRegistry, McpUpstreamError
 from omnigent.server.routes._auth_helpers import require_user
+from omnigent.server.routes._origin import require_trusted_origin
 from omnigent.server.routes.connections_base import (
     _DEFAULT_RETURN_TO,
     _STATE_ALG,
@@ -43,12 +44,14 @@ def create_mcp_registry_router(
         return require_user(request, auth_provider) or RESERVED_USER_LOCAL
 
     def service(request: Request, service_id: str):
+        registry.sync_if_changed()
         try:
             return registry.service(service_id, user(request))
         except ConnectionError as exc:
             raise HTTPException(404, str(exc)) from exc
 
     def _oauth_hooks(service_id: str) -> McpOAuthHooks:
+        registry.sync_if_changed()
         entry = registry.snapshot().services.get(service_id)
         if (
             entry is None
@@ -67,6 +70,7 @@ def create_mcp_registry_router(
         after: str = Query(default="", max_length=64),
     ) -> dict[str, Any]:
         response.headers["Cache-Control"] = "no-store"
+        await asyncio.to_thread(registry.sync_if_changed)
         user_id = user(request)
         snap = registry.snapshot()
         # Capture one coherent snapshot across awaits so concurrent edits never cross revisions.
@@ -240,7 +244,10 @@ def create_mcp_registry_router(
             return redirect_with_status(provider, return_to, "error")
         return redirect_with_status(provider, return_to, "connected")
 
-    @router.post("/connections/mcp-{service_id}/disconnect")
+    @router.post(
+        "/connections/mcp-{service_id}/disconnect",
+        dependencies=[Depends(require_trusted_origin)],
+    )
     async def oauth_disconnect(request: Request, service_id: str) -> dict[str, bool]:
         hooks = _oauth_hooks(service_id)
         user_id = user(request)

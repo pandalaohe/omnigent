@@ -293,6 +293,7 @@ def create_mcp_registry_admin_router(
 
     @router.get("/mcp-registry/admin/services")
     async def list_admin_services(request: Request) -> dict[str, Any]:
+        await asyncio.to_thread(registry.sync_if_changed)
         await asyncio.to_thread(registry.refresh_env_tokens)
         snap = registry.snapshot()
         ids = sorted(snap.services)
@@ -306,6 +307,7 @@ def create_mcp_registry_admin_router(
 
     @router.get("/mcp-registry/admin/services/{service_id}")
     async def get_admin_service(service_id: str, request: Request) -> dict[str, Any]:
+        await asyncio.to_thread(registry.sync_if_changed)
         await asyncio.to_thread(registry.refresh_env_tokens)
         snap = registry.snapshot()
         entry = snap.services.get(service_id)
@@ -763,6 +765,17 @@ def create_mcp_registry_admin_router(
                     )
 
                 if not errors:
+                    preserved_redirect_uri = (
+                        existing_settings.oauth.redirect_uri
+                        if (
+                            existing_settings is not None
+                            and existing_settings.oauth is not None
+                            and not need_dcr
+                            and existing_settings.oauth.client_id == client_id
+                            and existing_settings.oauth.token_url == tok_url
+                        )
+                        else None
+                    )
                     stored_oauth = StoredOAuthConfig(
                         authorize_url=auth_url,
                         token_url=tok_url,
@@ -771,6 +784,7 @@ def create_mcp_registry_admin_router(
                         scopes=[s.strip() for s in oa.scopes if s.strip()],
                         resource=(oa.resource or "").strip() or None,
                         registration_url=reg_url,
+                        redirect_uri=preserved_redirect_uri,
                     )
 
         if errors:
@@ -795,7 +809,11 @@ def create_mcp_registry_admin_router(
             except ConnectionError as exc:
                 raise HTTPException(502, str(exc), headers=_NO_STORE) from None
             stored_oauth = stored_oauth.model_copy(
-                update={"client_id": registered.client_id, "client_secret_env": None}
+                update={
+                    "client_id": registered.client_id,
+                    "client_secret_env": None,
+                    "redirect_uri": redirect_uri,
+                }
             )
             if registered.client_secret:
                 new_oauth_secret = registered.client_secret
@@ -947,8 +965,16 @@ def create_mcp_registry_admin_router(
             raise HTTPException(
                 503, "MCP service storage is not enabled on this server", headers=_NO_STORE
             )
-        existing_settings = await asyncio.to_thread(registry.service_store.get, service_id)
-        if existing_settings is None:
+        actor_id = await _actor(request)
+        updated = await asyncio.to_thread(
+            lambda: registry.service_store.set_default(  # type: ignore[union-attr]
+                service_id,
+                bool(body.default),
+                actor=actor_id,
+                require_admin=_require_admin_in_store(),
+            )
+        )
+        if updated is None:
             if registry.file_service(service_id) is not None:
                 raise HTTPException(
                     409,
@@ -958,20 +984,6 @@ def create_mcp_registry_admin_router(
                 )
             raise HTTPException(404, f"MCP service {service_id!r} not found", headers=_NO_STORE)
 
-        record = existing_settings.model_copy(update={"default": bool(body.default)})
-        actor_id = await _actor(request)
-        cipher = registry.store._cipher if registry.store is not None else None
-        await asyncio.to_thread(
-            lambda: registry.service_store.upsert_with_credentials(  # type: ignore[union-attr]
-                record,
-                actor=actor_id,
-                require_admin=_require_admin_in_store(),
-                credential_ops=(),
-                cipher=cipher,
-                file_service_ids=registry.file_service_ids(),
-                max_services=MAX_MCP_REGISTRY_SERVICES,
-            )
-        )
         await asyncio.to_thread(registry.reload_from_store)
         snap = registry.snapshot()
         entry = snap.services[service_id]

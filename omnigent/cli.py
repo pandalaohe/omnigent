@@ -5118,10 +5118,17 @@ def server(
     db_uri = database_uri or cfg.get("database_uri", _default_db_uri())
     conv_db_uri = conversation_database_uri or cfg.get("conversation_database_uri", None)
     art_loc = artifact_location or cfg.get("artifact_location", _default_artifact_location())
+    raw_art_loc = str(art_loc)
+    _art_is_remote_uri = "://" in raw_art_loc or raw_art_loc.startswith("dbfs:")
 
     # Resolve relative artifact location against config file's directory
-    # (only when the value came from the config file, not CLI).
-    if config_path and artifact_location is None and not Path(art_loc).is_absolute():
+    # (only when the value came from the config file, not CLI, and not a remote URI).
+    if (
+        config_path
+        and artifact_location is None
+        and not _art_is_remote_uri
+        and not Path(art_loc).is_absolute()
+    ):
         art_loc = str(Path(config_path).parent / art_loc)
 
     # SQLite won't create the DB file's parent dir; do it before any store
@@ -5282,10 +5289,16 @@ def server(
 
     github_config = GitHubAppConfig.from_env()
     github_store = None
+    from omnigent.host.local_server import _local_data_dir
+
+    # Remote artifact URIs (e.g. dbfs:/..., s3://...) are not local filesystem paths;
+    # keep persisted server secrets in the local data directory instead.
+    _secret_dir = _local_data_dir() if _art_is_remote_uri else art_loc
+
     if github_config is not None:
         from omnigent.stores.credential_store import build_secret_cipher
 
-        cipher = build_secret_cipher(auto_generate_dir=art_loc)
+        cipher = build_secret_cipher(auto_generate_dir=_secret_dir)
         if cipher is None:
             logging.getLogger(__name__).error(
                 "GitHub App is configured but disabled: set OMNIGENT_CREDENTIAL_ENC_KEY "
@@ -5305,7 +5318,7 @@ def server(
     if databricks_config is not None:
         from omnigent.stores.credential_store import build_secret_cipher
 
-        dbx_cipher = build_secret_cipher(auto_generate_dir=art_loc)
+        dbx_cipher = build_secret_cipher(auto_generate_dir=_secret_dir)
         if dbx_cipher is None:
             logging.getLogger(__name__).error(
                 "Databricks Connect is configured but disabled: set the credential "
@@ -5318,7 +5331,7 @@ def server(
 
     from omnigent.server.mcp_registry import build_mcp_registry_from_env
 
-    mcp_registry = build_mcp_registry_from_env(db_uri, always_enable=True, secret_dir=art_loc)
+    mcp_registry = build_mcp_registry_from_env(db_uri, always_enable=True, secret_dir=_secret_dir)
 
     # Accounts mode ergonomics: when accounts mode is selected
     # (OMNIGENT_AUTH_ENABLED=1 without OIDC config, or an explicit

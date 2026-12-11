@@ -145,6 +145,8 @@ def resolve_session_mcp_selection(
 
     if registry is None or spec is None or named_subagent:
         return ResolvedSessionMcpSelection("default", {})
+    if hasattr(registry, "sync_if_changed"):
+        registry.sync_if_changed()
     authored = {server.name for server in spec.mcp_servers}
     defaults = []
     for service_id in registry.config.default_services:
@@ -165,7 +167,11 @@ async def select_default_mcp_for_agent(
     user_id: str | None,
 ) -> ResolvedSessionMcpSelection:
     """Load a stored bundle only when there are defaults that could apply."""
-    if registry is None or not registry.config.default_services or agent is None:
+    if registry is None or agent is None:
+        return ResolvedSessionMcpSelection("default", {})
+    if hasattr(registry, "sync_if_changed"):
+        await asyncio.to_thread(registry.sync_if_changed)
+    if not registry.config.default_services:
         return ResolvedSessionMcpSelection("default", {})
     if agent_cache is None:
         from omnigent.runtime import get_agent_cache

@@ -861,9 +861,17 @@ def test_build_mcp_registry_auto_generates_persistent_secrets_and_env_overrides(
     assert reg_env.state_secret == override_state
     assert state_file.read_text(encoding="ascii").strip() == reg1.state_secret
 
+    # Malformed explicit env overrides fail loud instead of falling back to disk.
+    for bad_env in ("short", "   ", "a" * 20 + " " + "b" * 20, "é" * 40):
+        monkeypatch.setenv("OMNIGENT_MCP_OAUTH_STATE_SECRET", bad_env)
+        with pytest.raises(ValueError, match="OMNIGENT_MCP_OAUTH_STATE_SECRET"):
+            build_mcp_registry_from_env(db_uri, always_enable=True, secret_dir=secret_dir)
+
     # Malformed OAuth state secret file fails loud without overwriting.
     monkeypatch.delenv("OMNIGENT_MCP_OAUTH_STATE_SECRET")
     state_file.write_text("too-short\n", encoding="ascii")
+    if os.name == "posix":
+        state_file.chmod(0o600)
     with pytest.raises(ValueError, match="malformed"):
         build_mcp_registry_from_env(db_uri, always_enable=True, secret_dir=secret_dir)
     assert state_file.read_text(encoding="ascii") == "too-short\n"
@@ -951,13 +959,30 @@ async def test_oauth_loopback_origin_works_even_when_accounts_base_url_is_set(
             == "http://127.0.0.1:18807/v1/connections/mcp-loopback_svc/callback"
         )
 
-    # Reverse-proxied request carrying X-Forwarded-Proto resolves to OMNIGENT_ACCOUNTS_BASE_URL.
-    fake_req = SimpleNamespace(
-        url=urlsplit("http://127.0.0.1:8000/v1/connections/mcp-loopback_svc/connect"),
-        headers={"x-forwarded-proto": "https"},
-        app=app,
-    )
-    assert resolve_oauth_callback_base(registry, fake_req) == "https://remote.example.test:18312"
+        # OAuth disconnect enforces trusted-origin CSRF even in local single-user mode.
+        bad_csrf = await client.post(
+            "/v1/connections/mcp-loopback_svc/disconnect",
+            headers={"Origin": "https://evil.example.test"},
+        )
+        assert bad_csrf.status_code == 403
+
+        ok_disc = await client.post("/v1/connections/mcp-loopback_svc/disconnect")
+        assert ok_disc.status_code == 200
+
+    # Reverse-proxied request carrying forwarding headers resolves to OMNIGENT_ACCOUNTS_BASE_URL.
+    for hdr in (
+        {"x-forwarded-proto": "https"},
+        {"x-forwarded-for": "203.0.113.10"},
+        {"forwarded": "for=203.0.113.10;proto=https"},
+    ):
+        fake_req = SimpleNamespace(
+            url=urlsplit("http://127.0.0.1:8000/v1/connections/mcp-loopback_svc/connect"),
+            headers=hdr,
+            app=app,
+        )
+        assert (
+            resolve_oauth_callback_base(registry, fake_req) == "https://remote.example.test:18312"
+        )
 
 
 @pytest.mark.asyncio
@@ -1078,3 +1103,47 @@ async def test_per_service_default_switch_live_and_session_opt_out(
         assert off_resp.json()["service"]["default"] is False
         assert registry.admin_key_secret("docs") == "tok-default-switch-secret"
         assert resolve_session_mcp_selection(registry, spec, "member").labels == {}
+
+        # Cross-process sync: a second registry sharing the same DB observes updates,
+        # removed tools (refused on execute), and deletes immediately.
+        peer_registry = McpRegistry(
+            file_cfg, store, service_store=svc_store, state_secret="z" * 40
+        )
+        peer_registry.reload_from_store()
+        assert resolve_session_mcp_selection(peer_registry, spec, "member").labels == {}
+        assert (
+            await client.patch(
+                "/v1/mcp-registry/admin/services/docs/default",
+                headers={"X-Test-User": "admin"},
+                json={"default": True},
+            )
+        ).status_code == 200
+        assert resolve_session_mcp_selection(peer_registry, spec, "member").labels == {
+            "omnigent.mcp_service.docs": "1"
+        }
+        assert (
+            await client.put(
+                "/v1/mcp-registry/admin/services/docs",
+                headers={"X-Test-User": "admin"},
+                json={
+                    "title": "Docs",
+                    "url": "https://docs.example.test/mcp",
+                    "auth": "api_key",
+                    "tools": ["other_tool"],
+                    "default": True,
+                },
+            )
+        ).status_code == 200
+        from omnigent.server.routes.connections_base import ConnectionError as McpConnError
+
+        with pytest.raises(McpConnError, match="not allowed"):
+            await peer_registry.execute("docs", "member", app.state, tool="search")
+        assert (
+            await client.delete(
+                "/v1/mcp-registry/admin/services/docs",
+                headers={"X-Test-User": "admin"},
+            )
+        ).status_code == 200
+        # Atomic set_default never resurrects a deleted service.
+        assert svc_store.set_default("docs", True) is None
+        assert resolve_session_mcp_selection(peer_registry, spec, "member").labels == {}
