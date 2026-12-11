@@ -794,8 +794,8 @@ def register_resource_routes(
         # The declared ``terminals:``, plus this host's shells for a user shell
         # it can actually run. Agent tools resolve the same host shells when
         # no terminals are declared, without changing the spec's own block.
-        terminals_map = user_shell_terminals(
-            agent_spec, host_shells=_host_interactive_shells_from_env()
+        terminals_map = await asyncio.to_thread(
+            user_shell_terminals, agent_spec, host_shells=_host_interactive_shells_from_env()
         )
         declared_terminal = terminals_map.get(terminal_name)
 

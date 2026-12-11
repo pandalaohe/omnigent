@@ -15,6 +15,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import psutil
@@ -74,14 +75,17 @@ def test_default_interactive_shell_honors_known_shell_on_path(
 def test_default_interactive_shell_falls_back_to_bash(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Unset / unknown / uninstalled ``$SHELL`` all fall back to bash."""
+    """A missing account shell or an unsupported or unavailable shell falls back."""
+    import pwd
+
     # Resolution is fully hermetic: neither PATH nor the standard shell dirs
     # yield anything, so only $SHELL's own absolute path could rescue a value.
     monkeypatch.setattr("shutil.which", lambda name: None)
     monkeypatch.setattr(_platform, "_resolve_interactive_shell", lambda name: None)
     monkeypatch.setattr(os.path, "isabs", lambda path: False)
-    # Unset $SHELL → bash.
+    # Unset $SHELL and no local account record → bash.
     monkeypatch.delenv("SHELL", raising=False)
+    monkeypatch.setattr(pwd, "getpwuid", Mock(side_effect=KeyError))
     assert _platform.default_interactive_shell() == "bash"
     # An unknown shell name is never honored, even if it resolved.
     monkeypatch.setenv("SHELL", "/opt/weird/nushell")
@@ -124,16 +128,25 @@ def test_default_interactive_shell_trusts_shell_absolute_path_off_path(
 
 
 @pytest.mark.posix_only
+@pytest.mark.parametrize("shell_from_env", [True, False], ids=["environment", "account"])
 def test_resolve_interactive_shell_uses_matching_absolute_login_shell(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    shell_from_env: bool,
 ) -> None:
     """A Nix-style login shell remains executable under a stripped PATH."""
+    import pwd
+
     fish = tmp_path / "profiles" / "default" / "bin" / "fish"
     fish.parent.mkdir(parents=True)
     fish.write_text("#!/bin/sh\n")
     fish.chmod(0o755)
-    monkeypatch.setenv("SHELL", str(fish))
+    if shell_from_env:
+        monkeypatch.setenv("SHELL", str(fish))
+        monkeypatch.setattr(pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_shell="/bin/zsh"))
+    else:
+        monkeypatch.delenv("SHELL", raising=False)
+        monkeypatch.setattr(pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_shell=str(fish)))
     monkeypatch.setattr("shutil.which", lambda _name: None)
     monkeypatch.setattr(_platform, "_INTERACTIVE_SHELL_DIRS", ())
 
@@ -186,16 +199,18 @@ def test_installed_interactive_shells_skips_uninstalled(
 
 
 @pytest.mark.posix_only
+@pytest.mark.parametrize("shell_from_env", [True, False], ids=["environment", "account"])
 def test_installed_interactive_shells_offers_shells_off_stripped_path(
     monkeypatch: pytest.MonkeyPatch,
+    shell_from_env: bool,
 ) -> None:
     """Shells in a standard dir are offered even when ``PATH`` omits it.
 
-    Regression for the frozen-PATH host daemon: with ``SHELL=/bin/zsh`` but a
-    ``PATH`` missing ``/bin``, ``shutil.which`` finds nothing, yet the standard
-    shell dirs still resolve zsh/bash — so the picker must offer both instead of
-    collapsing to a lone (phantom) ``bash``.
+    The zsh login shell stays first whether it comes from the environment
+    or the account record of a daemon started without ``SHELL``.
     """
+    import pwd
+
     monkeypatch.setattr("shutil.which", lambda name: None)  # nothing on PATH
 
     # Both live in /bin, off the stripped PATH.
@@ -204,7 +219,11 @@ def test_installed_interactive_shells_offers_shells_off_stripped_path(
 
     monkeypatch.setattr("os.path.isfile", in_bin)
     monkeypatch.setattr("os.access", lambda p, mode: True)
-    monkeypatch.setenv("SHELL", "/bin/zsh")
+    if shell_from_env:
+        monkeypatch.setenv("SHELL", "/bin/zsh")
+    else:
+        monkeypatch.delenv("SHELL", raising=False)
+        monkeypatch.setattr(pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_shell="/bin/zsh"))
     assert _platform.installed_interactive_shells() == ["zsh", "bash"]
 
 

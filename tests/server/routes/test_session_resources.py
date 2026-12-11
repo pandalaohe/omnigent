@@ -9,12 +9,14 @@ import dataclasses
 import json
 import logging
 import ntpath
+import os
 import re
 import threading
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
 from urllib.parse import quote
@@ -1777,8 +1779,20 @@ async def test_create_terminal_proxies_to_runner(
 async def test_create_terminal_uses_native_host_shell_inventory(
     client: httpx.AsyncClient,
     bash_only_native_host: None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A native host shell is allowed even when the baked spec differs."""
+    account_lookup_threads: list[int] = []
+    if os.name == "posix":
+        import pwd
+
+        def getpwuid(_uid: int) -> SimpleNamespace:
+            account_lookup_threads.append(threading.get_ident())
+            return SimpleNamespace(pw_shell="/bin/bash")
+
+        monkeypatch.delenv("SHELL", raising=False)
+        monkeypatch.setattr(pwd, "getpwuid", getpwuid)
+
     terminal_resource = {
         "id": "terminal_bash_s1",
         "object": "session.resource",
@@ -1804,6 +1818,7 @@ async def test_create_terminal_uses_native_host_shell_inventory(
     assert fake_runner.calls == [
         ("POST", "/v1/sessions/79b22ebd2309e48fdeb450c65611d51b/resources/terminals"),
     ]
+    assert threading.get_ident() not in account_lookup_threads
 
 
 @pytest.mark.asyncio

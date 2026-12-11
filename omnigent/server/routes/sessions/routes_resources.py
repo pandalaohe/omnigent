@@ -2638,7 +2638,10 @@ def register_resources_routes(
                     host_registry=host_registry,
                     runner_router=runner_router or get_server_runner_router(),
                 )
-            offered = list(user_shell_terminals(spec, host_shells=host_shells))
+            terminal_specs = await asyncio.to_thread(
+                user_shell_terminals, spec, host_shells=host_shells
+            )
+            offered = list(terminal_specs)
             if body.get("terminal") not in offered:
                 raise OmnigentError(
                     (
