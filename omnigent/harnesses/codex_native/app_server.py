@@ -135,6 +135,11 @@ from omnigent.harnesses.codex_native.timeouts import (
 from omnigent.inner import _liveness_exec, _proc
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task, subprocess_exited
 from omnigent.inner.codex_binary import CODEX_RUNTIME_BIN_ENV, snapshot_codex_binary
+from omnigent.inner.codex_config_sync import (
+    apply_codex_omnigent_zone,
+    codex_omnigent_zone_base_url,
+    read_codex_current_route_bytes,
+)
 from omnigent.inner.codex_executor import (
     _CODEX_ROUTER_HOOK_MODULE,
     CODEX_AGENT_PID_CONFIG_KEY,
@@ -1135,6 +1140,7 @@ def _inject_mcp_server_config(
     document.pop("mcp_servers", None)
     if servers:
         document["mcp_servers"] = servers
+    apply_codex_omnigent_zone(document)
     updated = tomlkit.dumps(document).rstrip()
     section = _codex_mcp_server_config_section(
         bridge_dir, python_executable, routed_spawns=routed_spawns
@@ -2413,10 +2419,18 @@ async def _wait_for_discovery_listener(
 def _codex_current_route_identity() -> str | None:
     """Separate account catalogs when the host's route content changes."""
     try:
-        content = (Path.home() / ".codex-route" / "current.toml").read_bytes()
+        content = read_codex_current_route_bytes()
     except OSError:
         return None
+    if content is None:
+        return None
     return hashlib.sha256(content).hexdigest()
+
+
+def _codex_zone_route_identity() -> str | None:
+    """Separate catalogs and probe homes when local route zoning changes."""
+    base_url = codex_omnigent_zone_base_url()
+    return f"zone:{base_url}" if base_url is not None else None
 
 
 def _codex_config_identity(source_home: Path) -> tuple[object, ...]:
@@ -2430,8 +2444,12 @@ def _codex_config_identity(source_home: Path) -> tuple[object, ...]:
         binary_identity(picker_config.get("model_catalog_json")),
         binary_identity(str(source_home / "auth.json")),
     )
-    route_identity = _codex_current_route_identity()
-    return (*identity, route_identity) if route_identity is not None else identity
+    extras = tuple(
+        part
+        for part in (_codex_current_route_identity(), _codex_zone_route_identity())
+        if part is not None
+    )
+    return (*identity, *extras)
 
 
 def _codex_picker_config(source_home: Path) -> dict[str, str]:
@@ -2483,9 +2501,12 @@ def _probe_codex_home(config_overrides: Sequence[str]) -> Path:
     # symlink or account-specific cached state under identical overrides.
     source_home = _codex_home_config_source_from_env()
     route_identity = _codex_current_route_identity()
-    key_parts = (str(source_home.resolve()), *config_overrides)
-    if route_identity is not None:
-        key_parts = (*key_parts, route_identity)
+    zone_identity = _codex_zone_route_identity()
+    key_parts = (
+        str(source_home.resolve()),
+        *config_overrides,
+        *(part for part in (route_identity, zone_identity) if part is not None),
+    )
     key = hashlib.sha256("\n".join(key_parts).encode("utf-8")).hexdigest()[:12]
     home = Path.home() / ".omnigent" / "cache" / "codex-model-probe" / key
     home.mkdir(mode=0o700, parents=True, exist_ok=True)

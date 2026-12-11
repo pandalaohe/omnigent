@@ -4,6 +4,8 @@ import ntpath
 import os
 import shutil
 import subprocess
+import sys
+import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -1751,6 +1753,56 @@ async def test_native_profile_version_floor(
         builder.assert_not_called()
     finally:
         await server.close()
+
+
+def test_file_profile_materialization_retains_omnigent_zone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.harnesses.codex_native.launch_args import materialize_codex_config_profile
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    route_dir = tmp_path / ".cxrouter"
+    route_dir.mkdir()
+    (route_dir / "routes.toml").write_text("port = 15731\n")
+    source_home = tmp_path / "source-home"
+    source_home.mkdir()
+    (source_home / "work.config.toml").write_text(
+        'openai_base_url = "http://127.0.0.1:15731/codex"\n'
+    )
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    (codex_home / "config.toml").write_text(
+        'openai_base_url = "http://127.0.0.1:15731/codex/omnigent"\n'
+    )
+    materialize_codex_config_profile(codex_home, source_home, "work", codex_version=(0, 166, 0))
+    assert tomllib.loads((codex_home / "config.toml").read_text())["openai_base_url"] == (
+        "http://127.0.0.1:15731/codex/omnigent"
+    )
+    journal = tomllib.loads((codex_home / ".omnigent-config-profile.toml").read_text())
+    assert journal["applied"]["openai_base_url"] == "http://127.0.0.1:15731/codex/omnigent"
+
+
+def test_inject_mcp_server_config_zones_symlinked_private_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    route_dir = tmp_path / ".cxrouter"
+    route_dir.mkdir()
+    (route_dir / "routes.toml").write_text("port = 15731\n")
+    source_config = tmp_path / "source-config.toml"
+    original_text = 'openai_base_url = "http://127.0.0.1:15731/codex"\n'
+    source_config.write_text(original_text)
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    (codex_home / "config.toml").symlink_to(source_config)
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    app_server._inject_mcp_server_config(codex_home, bridge_dir, sys.executable, mcp_servers={})
+    assert not (codex_home / "config.toml").is_symlink()
+    assert tomllib.loads((codex_home / "config.toml").read_text())["openai_base_url"] == (
+        "http://127.0.0.1:15731/codex/omnigent"
+    )
+    assert source_config.read_text() == original_text
 
 
 @pytest.mark.parametrize("source", ["launch", "config", "server"])

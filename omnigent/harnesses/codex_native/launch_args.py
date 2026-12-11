@@ -1158,6 +1158,9 @@ def compute_codex_profile_config(
             merged.pop("default_permissions", None)
     else:
         profile_instructions = _MISSING
+    from omnigent.inner.codex_config_sync import apply_codex_omnigent_zone
+
+    apply_codex_omnigent_zone(merged)
     rendered_config = copy.deepcopy(merged)
     effective_instructions = (
         profile_instructions if profile_instructions is not _MISSING else current_instructions
