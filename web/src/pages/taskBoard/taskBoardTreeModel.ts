@@ -45,7 +45,7 @@ export function taskScopeGroupId(task: BoardTask): string {
   return gid;
 }
 
-export type TreeRowClass = "stop" | "run" | "doing" | "stall" | "todo" | "shelf" | "done";
+export type TreeRowClass = "wait" | "stop" | "run" | "doing" | "stall" | "todo" | "shelf" | "done";
 
 export interface TreeTaskFilters {
   query?: string;
@@ -132,6 +132,7 @@ export function treeRowClass(
   if (!isOpenTask(task) || boardMark === "closed") return "done";
   const state = boardRouteState(task, now, sessionsById, boardMark);
   if (state === "shelved") return "shelf";
+  if (state === "waiting") return "wait";
   if (state === "stopped") return "stop";
   if (state === "running") return "run";
   if (state === "stalled") return "stall";
@@ -139,7 +140,7 @@ export function treeRowClass(
   return "todo";
 }
 
-/** Match the board's shared "now" rule: live, planned <= 12h, or active <= 24h; never shelved/done or waiting-note alone. */
+/** Match the board's shared "now" rule for waiting, live, planned and recent tasks. */
 export function isTreeTaskNow(
   task: BoardTask,
   now: number,
@@ -154,7 +155,7 @@ export function isTreeTaskNow(
   )
     return false;
   const state = routeState(task, sessionsById, now, boardMark);
-  if (state === "running" || routeLive(task, sessionsById, now)) return true;
+  if (state === "user" || state === "running" || routeLive(task, sessionsById, now)) return true;
   const planned = taskPlannedMoment(task, now);
   if (planned !== undefined && planned <= now + FUTURE_PLANNED_WINDOW_MS) return true;
   const updatedMs = task.updated ? Date.parse(task.updated) : NaN;
@@ -165,6 +166,7 @@ export function isTreeTaskNow(
 }
 
 const CLS_RANK: Record<TreeRowClass, number> = {
+  wait: -1,
   stop: 0,
   run: 1,
   doing: 2,

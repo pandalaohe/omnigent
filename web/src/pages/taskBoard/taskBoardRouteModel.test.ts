@@ -426,7 +426,7 @@ describe("route view on real-sized rows", () => {
     ];
     expect(single(orderStops(crowded, 5, true), "fail")).toBe(true);
   });
-  it("groups waiting-note-only cards as held/idle stations without synthetic user urgency", () => {
+  it("groups undated waiting-note-only cards as held/idle stations", () => {
     const waiting = { "omnigent.ai:waiting": { on: "user" } };
     const users = (count: number) =>
       Array.from({ length: count }, (_, index) => ({
@@ -462,9 +462,11 @@ describe("S16c task state order from S16a liveness", () => {
       runner_online: true,
     }) as BoardSession;
 
-  it("prioritizes inbox + stopped as running and never sets 'waiting' from omnigent.ai:waiting", () => {
+  it("prioritizes structured inbox liveness and active waiting notes above running", () => {
+    const inboxId = "0123456789abcdef0123456789abcdef";
     const byId = new Map<string, BoardSession>([
-      ["s-inbox", sess("s-inbox", "inbox", "waiting")],
+      [inboxId, sess(inboxId, "inbox", "waiting")],
+      ["s-running", sess("s-running", "running", "running")],
       ["s-stopped", sess("s-stopped", "stopped", "idle")],
       ["s-failed", sess("s-failed", "failed", "failed")],
       ["s-timer", sess("s-timer", "timer", "idle")],
@@ -476,14 +478,14 @@ describe("S16c task state order from S16a liveness", () => {
       "shelved",
     );
 
-    // One inbox-waiting + one stopped -> running (Doing).
-    const inboxAndStopped = baseTask("is", {
+    const inboxAndRunning = baseTask("ir", {
       "omnigent.ai:workedBy": [
-        { session: "s-inbox", from: "2026-12-10T10:00:00Z" },
-        { session: "s-stopped", from: "2026-12-10T09:00:00Z" },
+        { session: "s-running", from: "2026-12-10T09:00:00Z" },
+        { session: "01234567-89ab-cdef-0123-456789abcdef", from: "2026-12-10T10:00:00Z" },
       ],
     });
-    expect(boardRouteState(inboxAndStopped, sNow, byId)).toBe("running");
+    expect(routeState(inboxAndRunning, byId, sNow)).toBe("user");
+    expect(boardRouteState(inboxAndRunning, sNow, byId)).toBe("waiting");
 
     // Timer counts as moving -> running.
     expect(
@@ -496,11 +498,15 @@ describe("S16c task state order from S16a liveness", () => {
       ),
     ).toBe("running");
 
-    // Stopped / failed session -> stopped (even with recorded waiting note).
+    // An old note does not mask a stopped session, even if the task was updated recently.
     expect(
       boardRouteState(
         baseTask("st", {
-          "omnigent.ai:waiting": { on: "user", note: "Decide later" },
+          "omnigent.ai:waiting": {
+            on: "user",
+            since: "2026-12-08T12:00:00Z",
+            note: "Decide later",
+          },
           "omnigent.ai:workedBy": [{ session: "s-stopped", from: "2026-12-10T09:00:00Z" }],
         }),
         sNow,
@@ -529,9 +535,19 @@ describe("S16c task state order from S16a liveness", () => {
       ),
     ).toBe("scheduled");
 
-    // omnigent.ai:waiting alone NEVER sets waiting/user; falls back to idle/stalled/queued.
-    const noteOnly = baseTask("nw", { "omnigent.ai:waiting": { on: "user", note: "Old note" } });
-    expect(boardRouteState(noteOnly, sNow, byId)).toBe("idle");
+    const noteOnly = baseTask("nw", { "omnigent.ai:waiting": { on: "user", note: "Active note" } });
+    expect(routeState(noteOnly, undefined, sNow)).toBe("user");
+    expect(boardRouteState(noteOnly, sNow, byId)).toBe("waiting");
+    expect(
+      boardRouteState(
+        {
+          ...noteOnly,
+          "omnigent.ai:workedBy": inboxAndRunning["omnigent.ai:workedBy"]?.slice(0, 1),
+        },
+        sNow,
+        byId,
+      ),
+    ).toBe("waiting");
     const staleNoteOnly = baseTask("snw", {
       updated: new Date(sNow - 5 * DAY).toISOString(),
       "omnigent.ai:waiting": { on: "user", note: "Old note" },
@@ -546,7 +562,18 @@ describe("S16c task state order from S16a liveness", () => {
         sNow,
         byId,
       ),
-    ).toBe("queued");
+    ).toBe("waiting");
+
+    const legacy = { id: "s-running", status: "waiting", reply_state: "needs_reply" } as const;
+    expect(
+      routeState(
+        baseTask("legacy", {
+          "omnigent.ai:workedBy": [{ session: legacy.id, from: "2026-12-10T09:00:00Z" }],
+        }),
+        new Map([[legacy.id, legacy]]),
+        sNow,
+      ),
+    ).toBe("running");
 
     // Unended workedBy span or running source session whose session in sessionsById is archived/offline/stopped
     // must NOT promote the task to running.

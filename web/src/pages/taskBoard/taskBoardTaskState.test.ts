@@ -84,7 +84,7 @@ describe("task state: explicit lifecycle, activity from every linked session", (
       "shelved",
     ],
     [
-      "recorded waiting note never changes state or counts",
+      "an undated recorded waiting note leaves the task idle",
       open("wait", { "omnigent.ai:waiting": { on: "user" } }),
       "held",
       "idle",

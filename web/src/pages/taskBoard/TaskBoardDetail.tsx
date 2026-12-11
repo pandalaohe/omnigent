@@ -1,4 +1,10 @@
-import { routeState, sessionEffectiveLiveness, type RouteState } from "./taskBoardRouteModel";
+import {
+  hasActiveTaskWaitingNote,
+  normalizeOmnigentSessionId,
+  routeState,
+  sessionEffectiveLiveness,
+  type RouteState,
+} from "./taskBoardRouteModel";
 import { useMemo, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -76,37 +82,6 @@ import "./taskBoardDetail.css";
 
 export const taskTitle = (task: BoardTask) => activityTaskName(task);
 
-const LEGACY_SESSION_ID_PREFIXES = new Set([
-  "ag",
-  "conv",
-  "host",
-  "pol",
-  "file",
-  "cmt",
-  "msg",
-  "fc",
-  "fco",
-  "err",
-  "rs",
-  "cmp",
-  "nt",
-  "rse",
-  "sc",
-  "tc",
-  "rd",
-  "agy_conv",
-]);
-
-function normalizeOmnigentSessionId(raw: string): string | null {
-  const compact = raw.trim().replace(/-/g, "").toLowerCase();
-  if (/^[0-9a-f]{32}$/.test(compact)) return compact;
-  const sep = compact.lastIndexOf("_");
-  if (sep > 0 && /^[0-9a-f]{32}$/.test(compact.slice(sep + 1))) {
-    const prefix = compact.slice(0, sep);
-    if (LEGACY_SESSION_ID_PREFIXES.has(prefix)) return compact.slice(sep + 1);
-  }
-  return null;
-}
 export function BoardDate({
   value,
   observed,
@@ -332,12 +307,8 @@ export function TaskBoardDetail({
   const live = selected ?? linked.find((s) => s.status !== "archived");
   const asOf = resolvedSourceDisplay?.asOf ?? new Date(Date.now()).toISOString();
   const parsedAsOf = Date.parse(asOf);
-  const state = routeState(
-    current,
-    byId,
-    Number.isFinite(parsedAsOf) ? parsedAsOf : undefined,
-    boardMark,
-  );
+  const detailNow = Number.isFinite(parsedAsOf) ? parsedAsOf : Date.now();
+  const state = routeState(current, byId, detailNow, boardMark);
   const StateIcon = detailStateIcons[state];
   const stamp = (value: string) =>
     formatDate(Date.parse(value), {
@@ -651,21 +622,24 @@ export function TaskBoardDetail({
     isOpenTask(current) && current["omnigent.ai:waiting"]?.on === "user"
       ? current["omnigent.ai:waiting"]
       : undefined;
+  const canClearWaitingNote = current["omnigent.ai:source"] === "native";
+  const noteCounted = state === "user" && hasActiveTaskWaitingNote(current, detailNow);
   const liveNeed = isOpenTask(current)
     ? (live?.need ??
       (live?.questions?.length ? live.questions.map((q) => q.text).join("；") : undefined))
     : undefined;
+  const refreshWaitingNote = () =>
+    Promise.all(
+      ["item", "tasks", "overview", "tree"].map((key) =>
+        client.invalidateQueries({ queryKey: ["taskBoard", key] }),
+      ),
+    );
   const handleClearWaitingNote = async () => {
-    if (clearingWaitingNote || current["omnigent.ai:source"] !== "native" || !recordedWaiting)
-      return;
+    if (clearingWaitingNote || !canClearWaitingNote || !recordedWaiting) return;
     setClearingWaitingNote(true);
     try {
       await patchNativeTask(current.uid, { waiting: null });
-      await Promise.all([
-        client.invalidateQueries({ queryKey: ["taskBoard", "item"] }),
-        client.invalidateQueries({ queryKey: ["taskBoard", "tasks"] }),
-        client.invalidateQueries({ queryKey: ["taskBoard", "overview"] }),
-      ]);
+      await refreshWaitingNote();
       showToast(
         <span className="flex items-center gap-2">
           <span>{t("card.waitingClearedToast")}</span>
@@ -673,11 +647,8 @@ export function TaskBoardDetail({
             type="button"
             className="underline"
             onClick={() => {
-              void patchNativeTask(current.uid, { waiting: recordedWaiting }).then(() =>
-                Promise.all([
-                  client.invalidateQueries({ queryKey: ["taskBoard", "item"] }),
-                  client.invalidateQueries({ queryKey: ["taskBoard", "tasks"] }),
-                ]),
+              void patchNativeTask(current.uid, { waiting: recordedWaiting }).then(
+                refreshWaitingNote,
               );
             }}
           >
@@ -1014,16 +985,20 @@ export function TaskBoardDetail({
                     value={recordedWaiting.note || display?.need || ""}
                   />
                 )}
-                {!hasLiveOrStoppedSession && (
+                {(!hasLiveOrStoppedSession || canClearWaitingNote) && (
                   <div className="space-y-1.5 pt-1 text-xs">
-                    <p className="text-muted-foreground">{t("card.waitingNotCounted")}</p>
+                    {!hasLiveOrStoppedSession && !noteCounted && (
+                      <p className="text-muted-foreground">{t("card.waitingNotCounted")}</p>
+                    )}
                     <div className="flex flex-wrap items-center gap-2">
-                      <TaskBoardActions
-                        actions={taskActions(current["omnigent.ai:actions"]).slice(0, 1)}
-                        fallbackPrompt={recordedWaiting.note || taskTitle(current)}
-                        actionLabel={t("card.handleInNewSession")}
-                      />
-                      {current["omnigent.ai:source"] === "native" && (
+                      {!hasLiveOrStoppedSession && (
+                        <TaskBoardActions
+                          actions={taskActions(current["omnigent.ai:actions"]).slice(0, 1)}
+                          fallbackPrompt={recordedWaiting.note || taskTitle(current)}
+                          actionLabel={t("card.handleInNewSession")}
+                        />
+                      )}
+                      {canClearWaitingNote && (
                         <button
                           type="button"
                           className="underline text-muted-foreground hover:text-foreground"

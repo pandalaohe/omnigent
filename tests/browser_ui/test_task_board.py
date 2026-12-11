@@ -3048,7 +3048,7 @@ def test_task_board_s16c_stopped_and_inbox_reminder(
     detail = page.get_by_role("region", name="Details: Confirm deploy freeze note", exact=True)
     expect(detail.get_by_text("Recorded pending note")).to_be_visible()
     expect(detail.get_by_text("Check canary metrics first")).to_be_visible()
-    expect(detail.get_by_text("Not counted in any board numbers.")).to_be_visible()
+    expect(detail.locator(".tb-dc-header .tb-dc-pill")).to_have_text("Waiting on you")
     expect(detail.get_by_role("link", name="View transcript")).to_have_attribute(
         "href", "/c/sess-arch"
     )

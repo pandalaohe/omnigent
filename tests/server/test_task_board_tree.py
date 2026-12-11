@@ -125,7 +125,11 @@ async def test_tree_endpoint_reads_scope_counts_and_opened_project_now(
             **{
                 "omnigent.ai:key": "ALP-1",
                 "omnigent.ai:group": {"id": "CORE", "name": "Core Engine"},
-                "omnigent.ai:waiting": {"on": "user", "note": "Approve schema"},
+                "omnigent.ai:waiting": {
+                    "on": "user",
+                    "note": "Approve schema",
+                    "since": utc_text((NOW - timedelta(hours=3)).timestamp()),
+                },
             },
         ),
         _task(

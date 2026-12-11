@@ -43,7 +43,7 @@ describe("clipDisplayColumns", () => {
 });
 
 describe("isTreeTaskNow", () => {
-  it("matches live, 12h planned, and 24h active rules and excludes waiting-note-only and shelved", () => {
+  it("includes active waiting notes and excludes stale notes from the Now window", () => {
     const liveOld = makeTask("live", {
       updated: new Date(NOW - 5 * DAY).toISOString(),
       "omnigent.ai:workedBy": [{ session: "s1", from: new Date(NOW - 5 * DAY).toISOString() }],
@@ -51,6 +51,10 @@ describe("isTreeTaskNow", () => {
     const waitOld = makeTask("wait", {
       updated: new Date(NOW - 5 * DAY).toISOString(),
       "omnigent.ai:waiting": { on: "user", note: "Decide" },
+    });
+    const waitActive = makeTask("wait-active", {
+      updated: new Date(NOW - 5 * DAY).toISOString(),
+      "omnigent.ai:waiting": { on: "user", since: new Date(NOW - HOUR).toISOString() },
     });
     const plannedSoon = makeTask("plan", {
       progress: "needs-action",
@@ -68,6 +72,7 @@ describe("isTreeTaskNow", () => {
 
     expect(isTreeTaskNow(liveOld, NOW)).toBe(true);
     expect(isTreeTaskNow(waitOld, NOW)).toBe(false);
+    expect(isTreeTaskNow(waitActive, NOW)).toBe(true);
     expect(isTreeTaskNow(plannedSoon, NOW)).toBe(true);
     expect(isTreeTaskNow(plannedFar, NOW)).toBe(false);
     expect(isTreeTaskNow(recent, NOW)).toBe(true);

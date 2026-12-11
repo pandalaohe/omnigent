@@ -824,7 +824,7 @@ it("renders close-time checklist snapshot on closed native cards and percent fal
   ).toBeTruthy();
 });
 
-it("renders recorded waiting note with age, 'Not counted' prompt + Clear note when no live/stopped session, overlay session opens, and View transcript on archived sessions", () => {
+it("renders the recorded note, opens the stopped session, and links to archived transcripts", () => {
   const stoppedTask: BoardTask = {
     uid: "t-wait-stopped",
     title: "Stopped with note",
@@ -911,6 +911,7 @@ it("renders recorded waiting note with age, 'Not counted' prompt + Clear note wh
   expect(screen.getByText("Check deploy config")).toBeTruthy();
   expect(screen.getByText("Task has pending note")).toBeTruthy();
   expect(screen.queryByText(/Not counted in any board numbers/i)).toBeNull();
+  expect(screen.getByRole("button", { name: "Clear note" })).toBeEnabled();
   fireEvent.click(screen.getByRole("button", { name: /Open stopped session/i }));
   expect(onOpenSession).toHaveBeenCalledWith("session-stopped");
 
@@ -991,8 +992,8 @@ it("renders recorded waiting note with age, 'Not counted' prompt + Clear note wh
       </MemoryRouter>
     </QueryClientProvider>,
   );
-  expect(closedContainer.querySelector(".tb-dc-state")?.textContent).toContain("Completed");
-  expect(closedContainer.querySelector(".tb-card-state")?.textContent).toContain("Closed");
+  expect(closedContainer.querySelector(".tb-dc-header .tb-dc-pill")).toHaveTextContent("Completed");
+  expect(closedContainer.querySelector(".tb-card-state")).toHaveTextContent("Closed");
 
   cleanup();
   const { container: shelvedContainer } = render(
@@ -1010,8 +1011,8 @@ it("renders recorded waiting note with age, 'Not counted' prompt + Clear note wh
       </MemoryRouter>
     </QueryClientProvider>,
   );
-  expect(shelvedContainer.querySelector(".tb-dc-state")?.textContent).toContain("Shelved");
-  expect(shelvedContainer.querySelector(".tb-card-state")?.textContent).toContain("Shelved");
+  expect(shelvedContainer.querySelector(".tb-dc-header .tb-dc-pill")).toHaveTextContent("Shelved");
+  expect(shelvedContainer.querySelector(".tb-card-state")).toHaveTextContent("Shelved");
 
   // When a task has neither a live nor a stopped session, show Not counted notice + New session + Clear note.
   cleanup();
@@ -1045,3 +1046,42 @@ it("renders recorded waiting note with age, 'Not counted' prompt + Clear note wh
   expect(screen.getByRole("button", { name: /Handle in new session/i })).toBeTruthy();
   expect(screen.getByRole("button", { name: /Clear note/i })).toBeTruthy();
 });
+
+it.each(["running", "stopped"] as const)(
+  "clears a native waiting note while a linked session is %s",
+  async (liveness) => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async () => Response.json({}));
+    try {
+      const current: BoardTask = {
+        uid: "waiting-task",
+        title: "Review changes",
+        progress: "in-process",
+        "omnigent.ai:source": "native",
+        "omnigent.ai:waiting": { on: "user", since: "2026-11-12T03:00:00Z", note: "Confirm scope" },
+        "omnigent.ai:workedBy": [{ session: "linked-worker", from: "2026-11-12T02:00:00Z" }],
+      };
+      const linked: BoardSession = {
+        id: "linked-worker",
+        title: "Linked worker",
+        status: liveness === "running" ? "running" : "idle",
+        liveness,
+        updated_at: Date.now() / 1000,
+      };
+      mount(current, undefined, [linked], [current], true);
+      const note = screen.getByRole("note", { name: "Recorded pending note" });
+      expect(within(note).getByText("Confirm scope")).toBeVisible();
+      expect(within(note).queryByRole("button", { name: "Handle in new session" })).toBeNull();
+      fireEvent.click(within(note).getByRole("button", { name: "Clear note" }));
+      await waitFor(() =>
+        expect(fetchSpy).toHaveBeenCalledWith(
+          "/v1/me/tasks/native?uid=waiting-task",
+          expect.objectContaining({ method: "PATCH", body: JSON.stringify({ waiting: null }) }),
+        ),
+      );
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  },
+);

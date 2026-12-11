@@ -37,6 +37,46 @@ const TASK_MOVING_LIVENESS = new Set<SessionLivenessState>([
   "timer",
   "settling",
 ]);
+const STALE_WAITING_MS = DAY;
+
+const LEGACY_SESSION_ID_PREFIXES = new Set([
+  "ag",
+  "conv",
+  "host",
+  "pol",
+  "file",
+  "cmt",
+  "msg",
+  "fc",
+  "fco",
+  "err",
+  "rs",
+  "cmp",
+  "nt",
+  "rse",
+  "sc",
+  "tc",
+  "rd",
+  "agy_conv",
+]);
+
+export function normalizeOmnigentSessionId(raw: string): string | null {
+  const compact = raw.trim().replace(/-/g, "").toLowerCase();
+  if (/^[0-9a-f]{32}$/.test(compact)) return compact;
+  const sep = compact.lastIndexOf("_");
+  if (sep > 0 && /^[0-9a-f]{32}$/.test(compact.slice(sep + 1))) {
+    const prefix = compact.slice(0, sep);
+    if (LEGACY_SESSION_ID_PREFIXES.has(prefix)) return compact.slice(sep + 1);
+  }
+  return null;
+}
+
+function taskLinkedSession(id: string, sessionsById: ReadonlyMap<string, BoardSession>) {
+  const direct = sessionsById.get(id);
+  if (direct) return direct;
+  const canonical = normalizeOmnigentSessionId(id);
+  return canonical ? sessionsById.get(canonical) : undefined;
+}
 
 /** Resolve effective S16a session liveness from native/wire fields without breaking LivenessObservation. */
 export function sessionEffectiveLiveness(
@@ -95,19 +135,28 @@ export const routeLive = (
 ) => {
   if (sessionsById && sessionsById.size > 0) {
     for (const sid of taskLinkedSessionIds(task)) {
-      const sess = sessionsById.get(sid);
+      const sess = taskLinkedSession(sid, sessionsById);
       const live = sess && sessionEffectiveLiveness(sess, now);
       if (live && TASK_MOVING_LIVENESS.has(live)) return true;
     }
   }
   const hasUnknownOpenSpan = (task["omnigent.ai:workedBy"] ?? []).some(
-    (span) => !span.to && !(sessionsById && sessionsById.has(span.session)),
+    (span) => !span.to && !(sessionsById && taskLinkedSession(span.session, sessionsById)),
   );
   const hasUnknownRunningSource = (task["omnigent.ai:sourceDisplay"]?.sessions ?? []).some(
-    (session) => session.status === "running" && !(sessionsById && sessionsById.has(session.id)),
+    (session) =>
+      session.status === "running" &&
+      !(sessionsById && taskLinkedSession(session.id, sessionsById)),
   );
   return hasUnknownOpenSpan || hasUnknownRunningSource;
 };
+
+export function hasActiveTaskWaitingNote(task: BoardTask, now = Date.now()): boolean {
+  const waiting = task["omnigent.ai:waiting"];
+  if (waiting?.on !== "user") return false;
+  const since = Date.parse(waiting.since ?? task.updated ?? "");
+  return Number.isFinite(since) && now - since <= STALE_WAITING_MS;
+}
 
 export function routeState(
   task: BoardTask,
@@ -119,17 +168,22 @@ export function routeState(
   if (progress === "completed" || progress === "cancelled" || boardMark === "closed") return "done";
   if (progress === "failed") return "failed";
   if (task.keywords?.shelved || boardMark === "shelved") return "shelved";
+  if (hasActiveTaskWaitingNote(task, now)) return "user";
   if (sessionsById) {
     let anyMoving = false;
     let anyStopped = false;
     for (const sid of taskLinkedSessionIds(task)) {
-      const sess = sessionsById.get(sid);
-      const live = sess && sessionEffectiveLiveness(sess, now);
+      const sess = taskLinkedSession(sid, sessionsById);
+      if (!sess) continue;
+      const live = sessionEffectiveLiveness(sess, now);
       if (!live) continue;
-      if (TASK_MOVING_LIVENESS.has(live)) {
-        anyMoving = true;
-        break;
-      }
+      // Legacy status="waiting" describes a turn as well as user prompts.
+      if (
+        live === "inbox" &&
+        (sess.state === "inbox" || (sess.livenessState ?? sess.liveness) === "inbox")
+      )
+        return "user";
+      if (TASK_MOVING_LIVENESS.has(live)) anyMoving = true;
       if (live === "stopped" || live === "failed") anyStopped = true;
     }
     if (anyMoving) return "running";
@@ -151,7 +205,7 @@ export function routeState(
   return "queued";
 }
 export const routeAttention = (task: BoardTask) =>
-  ["running", "stopped", "failed"].includes(routeState(task));
+  ["user", "running", "stopped", "failed"].includes(routeState(task));
 export const routeQueued = (task: BoardTask) =>
   ["queued", "scheduled", "blocked"].includes(routeState(task));
 export function routeClosureMoment(task: BoardTask): number | undefined {
@@ -246,6 +300,7 @@ export function isTaskStalled(
 }
 
 export const routeStates = [
+  "waiting",
   "stopped",
   "failed",
   "running",
@@ -275,7 +330,7 @@ export function boardRouteState(
 ): (typeof routeStates)[number] {
   const state = routeState(task, sessionsById, now, boardMark);
   // In progress with nobody working is still in progress: idle (or stalled after 72h), never shelved.
-  if (state === "user") return "idle";
+  if (state === "user") return "waiting";
   if (state === "held")
     return now !== undefined && isTaskStalled(task, now, sessionsById) ? "stalled" : "idle";
   return state;
