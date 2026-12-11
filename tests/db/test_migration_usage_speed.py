@@ -38,17 +38,16 @@ def test_speed_migration_roundtrip(db_uri):
         script = ScriptDirectory.from_config(config)
         heads = script.get_heads()
         assert len(heads) == 1
-        head_down = script.get_revision(heads[0]).down_revision
-        sibling_heads = (
-            {
-                rev
-                for rev in head_down
-                if "a80c20261202"
-                not in {node.revision for node in script.iterate_revisions(rev, "base")}
-            }
-            if isinstance(head_down, tuple)
-            else set()
-        )
+        mergepoint = script.get_revision(heads[0])
+        while isinstance(mergepoint.down_revision, str):
+            mergepoint = script.get_revision(mergepoint.down_revision)
+        merge_parents = mergepoint.down_revision or ()
+        sibling_heads = {
+            rev
+            for rev in merge_parents
+            if "a80c20261202"
+            not in {node.revision for node in script.iterate_revisions(rev, "base")}
+        }
         lineage = {revision.revision for revision in script.iterate_revisions(heads[0], "base")}
         assert "a67c20261112" in lineage
         assert script.get_revision("a67c20261112").down_revision == "a65c20261112"
@@ -152,10 +151,12 @@ def test_speed_migration_roundtrip(db_uri):
                 sa.event.remove(engine, "before_cursor_execute", capture_ddl)
             assert ddl == []
             with engine.connect() as connection:
-                # The refusal carries no DDL. MySQL commits the join's own
-                # un-stamping, so the removed merges leave exactly the head's parents.
+                # The linear release head preflights before any stamp changes.
+                # When the join itself is the head, its parents remain stamped.
+                expected_stamps = (
+                    set(merge_parents) if heads[0] == mergepoint.revision else {heads[0]}
+                )
                 stamps = set(connection.execute(sa.select(version)).scalars())
-                parents = set(head_down) if isinstance(head_down, tuple) else {head_down}
-                assert stamps == parents
+                assert stamps == expected_stamps
     finally:
         _alembic_command(db_uri, migration_engine, "upgrade", "head")
