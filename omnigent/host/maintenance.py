@@ -1024,6 +1024,11 @@ class HostMaintenanceJanitor:
 
             return await _run_sync_stage(reap_orphaned_codex_homes)
 
+        async def _reap_skill_staging() -> object:
+            from omnigent.inner.codex_staging import reap_orphaned_skill_dirs
+
+            return await _run_sync_stage(reap_orphaned_skill_dirs)
+
         async def _retain_runner_logs() -> object:
             live_paths = (
                 tuple(live_runner_log_paths()) if live_runner_log_paths is not None else ()
@@ -1040,6 +1045,7 @@ class HostMaintenanceJanitor:
             ("terminal_orphans", _reap_terminals),
             ("native_bridge_orphans", _reap_native_bridge_dirs),
             ("codex_home_orphans", _reap_codex_homes),
+            ("skill_staging_orphans", _reap_skill_staging),
             ("runner_log_retention", _retain_runner_logs),
         ]
         stage_skip_reasons = {"native_bridge_orphans": {"runner_superseded"}}

@@ -3266,6 +3266,7 @@ async def test_runner_shutdown_closes_terminal_registry(
     terminal_sweeps: list[int] = []
     bridge_sweeps: list[int] = []
     codex_home_sweeps: list[int] = []
+    skill_dir_sweeps: list[int] = []
     registry_reconciles: list[int] = []
 
     watching = False
@@ -3356,6 +3357,10 @@ async def test_runner_shutdown_closes_terminal_registry(
         lambda: codex_home_sweeps.append(1) or 0,
     )
     monkeypatch.setattr(
+        "omnigent.inner.codex_staging.reap_orphaned_skill_dirs",
+        lambda: skill_dir_sweeps.append(1) or 0,
+    )
+    monkeypatch.setattr(
         "omnigent.harnesses.codex_native.process_registry.reconcile_codex_native_process_registry",
         lambda: registry_reconciles.append(1) or 0,
     )
@@ -3398,6 +3403,7 @@ async def test_runner_shutdown_closes_terminal_registry(
     assert terminal_sweeps == ([] if host_owns_global_cleanup else [1])
     assert bridge_sweeps == ([] if host_owns_global_cleanup else [1])
     assert codex_home_sweeps == ([] if host_owns_global_cleanup else [1])
+    assert skill_dir_sweeps == ([] if host_owns_global_cleanup else [1])
     assert registry_reconciles == ([] if host_owns_global_cleanup else [1])
     assert terminal_registries and terminal_registries[0].shutdown_called
     assert terminal_registries[0].conversation_link_base_url == "http://runner.test"
