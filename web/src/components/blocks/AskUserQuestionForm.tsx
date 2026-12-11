@@ -356,9 +356,14 @@ function QuestionForm({
     rootRef,
     Boolean(asyncTarget && !resolvedRef.current && (keyboardActive || hasUnsentAnswer)),
     focusedText,
-    asyncTarget ? currentIndex : null,
-    questionSectionRef,
-    questionActionsRef,
+    asyncTarget
+      ? {
+          step: currentIndex,
+          selection: activeQuestionKey === null ? undefined : selections[activeQuestionKey],
+          questionRef: questionSectionRef,
+          actionsRef: questionActionsRef,
+        }
+      : undefined,
   );
 
   useEffect(() => {

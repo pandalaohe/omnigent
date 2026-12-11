@@ -10,9 +10,12 @@ export function useQuestionCardScroll(
   rootRef: RefObject<HTMLDivElement | null>,
   held: boolean,
   field: HTMLTextAreaElement | null,
-  step: number | null,
-  questionRef: RefObject<HTMLFieldSetElement | null>,
-  actionsRef: RefObject<HTMLDivElement | null>,
+  navigation?: {
+    step: number;
+    selection: string | string[] | undefined;
+    questionRef: RefObject<HTMLFieldSetElement | null>;
+    actionsRef: RefObject<HTMLDivElement | null>;
+  },
 ) {
   const lock = useContext(ConversationScrollLockContext);
   const hold = lock?.holdQuestionCard;
@@ -22,12 +25,13 @@ export function useQuestionCardScroll(
     return hold?.(root);
   }, [held, hold, rootRef]);
 
-  const previousStep = useRef(step);
+  const { step, selection, questionRef, actionsRef } = navigation ?? {};
+  const previous = useRef({ step, selection });
   useLayoutEffect(() => {
-    const changed = step !== previousStep.current;
-    previousStep.current = step;
-    if (!changed || step === null) return;
-    const question = questionRef.current;
+    const changed = step !== previous.current.step || selection !== previous.current.selection;
+    previous.current = { step, selection };
+    if (!changed || step === undefined) return;
+    const question = questionRef?.current;
     const scroller = question?.closest("[role='log']")?.firstElementChild;
     if (!question || !(scroller instanceof HTMLElement) || !scroller.contains(question)) return;
     const scrollRect = scroller.getBoundingClientRect();
@@ -42,21 +46,25 @@ export function useQuestionCardScroll(
     if (height <= 0) return;
 
     let bounds = question.getBoundingClientRect();
-    if (bounds.height > height) {
-      // An oversized question can still show the selected row or the first answer.
-      bounds =
-        question.querySelector<HTMLElement>('[data-highlighted="true"]')?.getBoundingClientRect() ??
-        question.querySelector("label")?.getBoundingClientRect() ??
-        bounds;
+    const actionsBottom = actionsRef?.current?.getBoundingClientRect().bottom ?? bounds.bottom;
+    if (actionsBottom - bounds.top > height) {
+      // Preserve the active answer and navigation together when the entire fieldset cannot fit.
+      const row =
+        question.querySelector("input:checked")?.closest("label") ??
+        question.querySelector('[data-highlighted="true"]') ??
+        question.querySelector("label");
+      const rowBounds = row?.getBoundingClientRect();
+      if (rowBounds && (bounds.height > height || actionsBottom - rowBounds.top <= height)) {
+        bounds = rowBounds;
+      }
     }
-    const actionsBottom = actionsRef.current?.getBoundingClientRect().bottom ?? bounds.bottom;
     const end = actionsBottom - bounds.top <= height ? actionsBottom : bounds.bottom;
     const delta =
       bounds.top < top || end - bounds.top > height ? bounds.top - top : Math.max(0, end - bottom);
     if (Math.abs(delta) < 1) return;
     if (delta < 0 && !isQuestionCardScrollHeld(scroller)) lock?.stopScroll();
     scroller.scrollTop += delta;
-  }, [actionsRef, lock, questionRef, step]);
+  }, [actionsRef, lock, questionRef, selection, step]);
 
   useLayoutEffect(() => {
     const log = field?.closest<HTMLElement>("[role='log']");

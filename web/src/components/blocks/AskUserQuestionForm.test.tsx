@@ -924,20 +924,34 @@ describe("AskUserQuestionForm — keyboard", () => {
     expect(document.activeElement).toBe(card());
   });
 
-  it("keeps the visible options in place on Next and reveals clipped options on Back", () => {
-    renderKeyboardForm(questionsOf(TWO_QUESTIONS), { asyncTranscript: true });
+  it("keeps the visible options in place and reveals controls shifted by a preview or Back", () => {
+    const [first, second] = TWO_QUESTIONS;
+    renderKeyboardForm(
+      questionsOf([
+        first,
+        { ...second, options: [{ label: "C" }, { label: "D", preview: "Details" }] },
+      ]),
+      { asyncTranscript: true },
+    );
     const viewport = screen.getByTestId("scroll-viewport");
+    const back = screen.getByTestId("ask-user-question-prev");
     viewport.scrollTop = 1200;
     const bounds = vi
       .spyOn(HTMLElement.prototype, "getBoundingClientRect")
       .mockImplementation(function (this: HTMLElement) {
         if (this === viewport) return new DOMRect(0, 0, 390, 400);
+        const secondQuestion = progress().includes("2 of");
+        const preview = screen.queryByTestId("ask-user-question-previews");
         if (this instanceof HTMLFieldSetElement) {
-          const top = this.textContent?.includes("Second?") ? 1260 : 1600;
-          return new DOMRect(0, top - viewport.scrollTop, 390, 180);
+          const top = secondQuestion ? 1210 : 1600;
+          const height = secondQuestion ? (preview ? 330 : 260) : 180;
+          return new DOMRect(0, top - viewport.scrollTop, 390, height);
         }
-        if (this.contains(screen.getByTestId("ask-user-question-prev")) && !this.contains(card())) {
-          const top = progress().includes("2 of") ? 1450 : 1790;
+        if (this instanceof HTMLLabelElement && this.textContent === "D") {
+          return new DOMRect(0, 1280 - viewport.scrollTop, 390, 40);
+        }
+        if (this === back.parentElement) {
+          const top = secondQuestion ? (preview ? 1570 : 1500) : 1790;
           return new DOMRect(0, top - viewport.scrollTop, 390, 40);
         }
         return new DOMRect();
@@ -954,9 +968,14 @@ describe("AskUserQuestionForm — keyboard", () => {
       expect(document.activeElement).toBe(card());
       expect(viewport.scrollTop).toBe(1200);
 
-      fireEvent.click(screen.getByTestId("ask-user-question-prev"), { detail: 1 });
+      fireEvent.click(screen.getByRole("radio", { name: "D" }));
+      const afterPick = viewport.scrollTop;
+      expect(afterPick).toBeGreaterThan(1200);
+      expect(back.parentElement?.getBoundingClientRect().bottom).toBeLessThan(400);
+
+      fireEvent.click(back, { detail: 1 });
       expect(progress()).toContain("Question 1 of 2");
-      expect(viewport.scrollTop).toBeGreaterThan(1200);
+      expect(viewport.scrollTop).toBeGreaterThan(afterPick);
       expect(
         screen.getByTestId("ask-user-question-section").getBoundingClientRect().bottom,
       ).toBeLessThan(viewport.getBoundingClientRect().bottom);

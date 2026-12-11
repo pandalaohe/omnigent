@@ -7,7 +7,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 import pytest
-from playwright.sync_api import Page, Request, Route, expect
+from playwright.sync_api import Locator, Page, Request, Route, expect
 
 from tests.browser_ui.chat.session_contract import ChatSessionContract, list_payload, message_item
 
@@ -93,6 +93,12 @@ def test_long_context_keeps_question_controls_visible_after_each_step(
     output = Path(output_path)
     output.mkdir(parents=True, exist_ok=True)
 
+    def activate(control: Locator) -> None:
+        if width == 390:
+            control.tap()
+        else:
+            control.click()
+
     def check_step(index: int, image: str) -> None:
         expect(progress).to_have_text(f"Question {index} of 8:")
         for control in (option, next_button):
@@ -117,18 +123,18 @@ def test_long_context_keeps_question_controls_visible_after_each_step(
     )
     _expect_following(page)
     check_step(1, "1-initial")
-    option.click()
+    activate(option)
     check_step(1, "2-option-picked")
     # Exercise keyboard focus transfer as well as pointer navigation.
     card.get_by_role("radio", name="Choose an alternative").press("ArrowRight")
     check_step(2, "3-keyboard-next")
-    option.click()
-    next_button.click()
+    activate(option)
+    activate(next_button)
     check_step(3, "4-pointer-next")
     expect(back_button).to_be_in_viewport(ratio=1)
-    back_button.click()
+    activate(back_button)
     check_step(2, "5-back")
-    next_button.click()
+    activate(next_button)
     expect(field).to_be_in_viewport(ratio=1)
     field.fill("Use the notes from the latest review.")
     field.press("ControlOrMeta+Enter")
