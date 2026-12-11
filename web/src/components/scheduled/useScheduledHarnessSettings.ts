@@ -126,13 +126,15 @@ export function useScheduledHarnessSettings(
     capabilities.inference_models !== true &&
     !(sandboxAuthoritative && sandboxData.status === "unconfigured");
   const supportsModel = nativeModelSettings || sandboxDefaultModels || configured;
-  const catalog = sandbox ? (liveCatalog ?? cached?.models) : liveCatalog;
   const unsupported = sandbox && sandboxCatalogOffered && previewIsUnsupported(sandboxModels);
   const blockedReason = unsupported
     ? sandboxData?.error ||
       `No models are available for ${agent?.display_name ?? "this harness"} in this sandbox. Choose another harness.`
     : null;
-  const models = catalog?.filter((option) => !option.fusion) ?? EMPTY_MODELS;
+  const models =
+    liveCatalog?.filter((option) => !option.fusion) ??
+    (sandbox ? cached?.models : undefined) ??
+    EMPTY_MODELS;
   // Like New Chat, provider default catalogs own effort choices even for Claude/Pi.
   const effortHarness = sandboxDefaultModels ? "codex-native" : harness;
   const effortsForModel = (picked: string) =>
