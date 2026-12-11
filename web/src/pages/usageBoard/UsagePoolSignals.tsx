@@ -35,12 +35,14 @@ export function UsagePoolSignals({
   onHost: (accountId: string, hostId: string) => void;
 }) {
   const accountsById = new Map(accounts.map((account) => [account.id, account]));
-  const reports = accounts.flatMap((account) =>
-    account.hosts.flatMap((host) => {
-      const observedAt = host.observed_at ?? host.read_at;
-      return host.host_id && observedAt != null ? [{ account, host, observedAt }] : [];
-    }),
-  );
+  const reports = accounts
+    .filter((account) => account.state !== "disabled")
+    .flatMap((account) =>
+      account.hosts.flatMap((host) => {
+        const observedAt = host.observed_at ?? host.read_at;
+        return host.host_id && observedAt != null ? [{ account, host, observedAt }] : [];
+      }),
+    );
   return (
     <>
       <div className="usage-pool-signals">

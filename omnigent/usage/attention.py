@@ -8,6 +8,8 @@ from omnigent.usage.contract import UsageAccountView, UsageAttention, UsageAtten
 def usage_attention(accounts: Iterable[UsageAccountView]) -> list[UsageAttention]:
     items: list[UsageAttention] = []
     for account in accounts:
+        if account.state == "disabled":
+            continue
         refusal = (account.mark or {}).get("provider_refusal") or {}
         rejected = (
             account.quota_source_rejection is not None

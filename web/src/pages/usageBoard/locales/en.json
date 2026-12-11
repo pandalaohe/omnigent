@@ -551,6 +551,7 @@
   "poolArrangeDone": "Done arranging",
   "poolDrag": "Drag {{name}}",
   "poolDefaultGroup": "Accounts",
+  "poolDisabledGroup": "Disabled",
   "poolGroupAdd": "Add group",
   "poolGroupName": "Group name",
   "poolGroupSave": "Save group",

@@ -14,6 +14,7 @@ export interface RenderedBand {
   name: string;
   open: boolean;
   accounts: UsageAccountView[];
+  automatic?: boolean;
 }
 
 /** Accounts the user left switched on. */
@@ -29,10 +30,27 @@ export function onBoardAccounts(
 export function boardBands(
   board: UsageBoardPreferences,
   accounts: UsageAccountView[],
+  disabledOpen = false,
 ): RenderedBand[] {
-  const live = onBoardAccounts(board, accounts);
+  const visible = onBoardAccounts(board, accounts);
+  const live = visible.filter((account) => account.state !== "disabled");
+  const disabled = visible.filter((account) => account.state === "disabled");
+  const disabledBand: RenderedBand[] = disabled.length
+    ? [
+        {
+          id: "automatic:disabled",
+          name: t("poolDisabledGroup"),
+          open: disabledOpen,
+          accounts: disabled,
+          automatic: true,
+        },
+      ]
+    : [];
   if (board.bands.length === 0) {
-    return [{ id: IMPLICIT_BAND_ID, name: t("poolDefaultGroup"), open: true, accounts: live }];
+    return [
+      { id: IMPLICIT_BAND_ID, name: t("poolDefaultGroup"), open: true, accounts: live },
+      ...disabledBand,
+    ];
   }
   const byId = new Map(live.map((account) => [account.id, account]));
   const placed = new Set<string>();
@@ -50,7 +68,7 @@ export function boardBands(
   // showing, at the end of the last band, rather than vanishing.
   const leftover = live.filter((account) => !placed.has(account.id));
   if (leftover.length > 0) bands[bands.length - 1].accounts.push(...leftover);
-  return bands;
+  return [...bands, ...disabledBand];
 }
 
 /**
@@ -64,7 +82,9 @@ export function seedBands(
 ): UsageBoardBand[] {
   const placed = new Set<string>();
   for (const band of board.bands) for (const id of band.accounts) placed.add(id);
-  const unplaced = onBoardAccounts(board, accounts).filter((account) => !placed.has(account.id));
+  const unplaced = onBoardAccounts(board, accounts).filter(
+    (account) => account.state !== "disabled" && !placed.has(account.id),
+  );
   if (board.bands.length === 0) {
     return [
       {
@@ -133,7 +153,11 @@ export function moveTile(
   const seeded = seedBands({ ...board, bands }, accounts);
   const index = seeded.findIndex((band) => band.accounts.includes(accountId));
   if (index === -1) return seeded;
-  const visible = new Set(onBoardAccounts(board, accounts).map((account) => account.id));
+  const visible = new Set(
+    onBoardAccounts(board, accounts)
+      .filter((account) => account.state !== "disabled")
+      .map((account) => account.id),
+  );
   const band = seeded[index];
   const visibleMembers = band.accounts.filter((id) => visible.has(id));
   const neighbour = visibleMembers[visibleMembers.indexOf(accountId) + direction];
