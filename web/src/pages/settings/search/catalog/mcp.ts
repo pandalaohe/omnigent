@@ -7,7 +7,26 @@ export const MCP_SERVICES_ENTRY = settingsEntry({
   label: "Managed MCP services",
   description:
     "Connect once, then add these tools to any session. Your accounts are reused across sessions on local machines, remote hosts, and sandboxes in this workspace.",
-  keywords: ["mcp", "tools", "services", "connect", "token", "oauth", "accounts"],
+  keywords: [
+    "mcp",
+    "tools",
+    "services",
+    "connect",
+    "token",
+    "oauth",
+    "accounts",
+    "api key",
+    "add service",
+  ],
+  parts: {
+    add: "Add service",
+  },
+  presence: {
+    add: { states: ["admin"] },
+  },
+  overlays: {
+    add: { dialogActions: ["Cancel", "Add service", "Save changes"], captured: true },
+  },
   // The server's services: each card's own actions, by name; none of their data is searchable.
   regions: {
     services: {
@@ -19,8 +38,20 @@ export const MCP_SERVICES_ENTRY = settingsEntry({
         disconnect: "Disconnect",
         saveToken: "Save token",
         manageAccount: "Manage account in Sandbox Integrations",
+        manageHere: "Manage here",
+        toggleDefault: "Default for new sessions",
+        edit: "Edit",
+        remove: "Remove",
       },
       rowFields: { token: { before: "Token for " } },
+      rowOverlays: {
+        remove: {
+          rowActions: {
+            cancel: "Cancel",
+            remove: "Remove service",
+          },
+        },
+      },
     },
   },
 });

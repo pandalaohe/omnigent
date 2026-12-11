@@ -1,10 +1,29 @@
 import { useEffect, useState } from "react";
-import { PlugIcon } from "lucide-react";
+import {
+  AlertTriangleIcon,
+  CheckCircle2Icon,
+  FileTextIcon,
+  PlugIcon,
+  PlusIcon,
+  Settings2Icon,
+} from "lucide-react";
+import { McpServiceForm } from "@/components/McpServiceForm";
 import { SettingsPager } from "@/components/SettingsPager";
 import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
+import { useIsAdmin } from "@/hooks/useIsAdmin";
 import {
+  useAdminMcpServices,
+  useAllMemberMcpServices,
   useMcpRegistryCatalog,
   useMcpRegistryPage,
   useRegistrySignIn,
@@ -12,13 +31,36 @@ import {
 import { useSettingsPageCursor } from "@/hooks/useSettingsPageCursor";
 import { useViewerId } from "@/hooks/useViewerId";
 import { withBasePath } from "@/lib/basePath";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { isSingleUserMode } from "@/lib/capabilities";
 import { getOmnigentHostGeneration, getOmnigentServerIdentity } from "@/lib/host";
+import { interfaceText } from "@/lib/interfaceText";
 import { registryRequest, type RegistryService } from "@/lib/mcpRegistry";
+import {
+  deleteAdminMcpService,
+  setAdminMcpServiceDefault,
+  takeoverAdminMcpService,
+  testAdminMcpService,
+  type AdminMcpCapabilities,
+  type AdminMcpService,
+} from "@/lib/mcpRegistryAdmin";
 import { cn } from "@/lib/utils";
 import { MCP_SERVICES_ENTRY } from "@/pages/settings/search/catalog/mcp";
-import { SettingsDataRegion } from "@/pages/settings/search/settingsOwnership";
+import { settingsControlProps } from "@/pages/settings/search/settingsControl";
+import {
+  SettingsDataRegion,
+  settingsRowOverlayProps,
+} from "@/pages/settings/search/settingsOwnership";
 
 const MCP_PAGE_CURSOR_PARAM = "mcp_page_after";
+
+const DEFAULT_CAPABILITIES: AdminMcpCapabilities = {
+  cipher_configured: false,
+  cipher_backend: null,
+  oauth_state_secret_configured: false,
+  public_url_configured: false,
+  max_services: 40,
+};
 
 export function McpRegistryConnections() {
   const viewerId = useViewerId();
@@ -31,6 +73,10 @@ export function McpRegistryConnections() {
 }
 
 function McpRegistryConnectionsPage({ scope, enabled }: { scope: string; enabled: boolean }) {
+  const isAdmin = useIsAdmin();
+  const serverInfo = useServerInfo();
+  const canManage = isAdmin || isSingleUserMode(serverInfo);
+
   const [callback] = useState(() => {
     const params = new URLSearchParams(window.location.search);
     const outcomes = [...params].filter(
@@ -59,52 +105,223 @@ function McpRegistryConnectionsPage({ scope, enabled }: { scope: string; enabled
   const returnTo = window.location.pathname + (cursors.length ? `?${returnParams}` : "");
   const { data, error, isPending, isFetching, refetch } = useMcpRegistryPage(
     scope,
-    enabled,
+    enabled && !canManage,
     cursor,
   );
-  const services = data?.data ?? [];
-  const nextCursor = data?.next_cursor;
+  const adminMemberQuery = useAllMemberMcpServices(scope, enabled && canManage);
+  const adminQuery = useAdminMcpServices(scope, enabled && canManage);
+  const adminServices = adminQuery.data?.services ?? [];
+  const capabilities = adminQuery.data?.capabilities ?? DEFAULT_CAPABILITIES;
+
+  const [formState, setFormState] = useState<{
+    mode: "add" | "edit";
+    service: AdminMcpService | null;
+  } | null>(null);
+  const [removingService, setRemovingService] = useState<AdminMcpService | null>(null);
+  const [removeBusy, setRemoveBusy] = useState(false);
+  const [removeError, setRemoveError] = useState<string | null>(null);
+  const [banner, setBanner] = useState<string | null>(null);
+  const [adminError, setAdminError] = useState<string | null>(null);
+
+  const memberServices = canManage ? (adminMemberQuery.data ?? []) : (data?.data ?? []);
+  const memberById = new Map<string, RegistryService>(
+    memberServices.map((entry) => [entry.id, entry]),
+  );
+  const adminById = new Map<string, AdminMcpService>(
+    adminServices.map((entry) => [entry.id, entry]),
+  );
+  const usingAdminInventory = canManage && adminQuery.data !== undefined;
+  const displayedServices: RegistryService[] = usingAdminInventory
+    ? adminServices.map((admin) => {
+        const member = memberById.get(admin.id);
+        if (member) {
+          return {
+            ...member,
+            title: admin.title,
+            description: admin.description,
+            tools: admin.tools,
+            default: admin.default,
+            source: admin.source,
+            status: admin.status === "unavailable" ? "unavailable" : member.status,
+          };
+        }
+        const serverManaged = admin.auth === "env" || admin.auth === "api_key";
+        return {
+          id: admin.id,
+          title: admin.title,
+          description: admin.description,
+          auth: admin.auth,
+          source: admin.source,
+          connected: false,
+          status:
+            admin.status === "unavailable"
+              ? "unavailable"
+              : serverManaged
+                ? "configured"
+                : undefined,
+          tools: admin.tools,
+          default: admin.default,
+          connect_provider: null,
+        };
+      })
+    : memberServices;
+  const nextCursor = usingAdminInventory || canManage ? null : data?.next_cursor;
+  const memberLoadError = canManage
+    ? (adminMemberQuery.error?.message ?? null)
+    : (error?.message ?? null);
+  const adminLoadError =
+    canManage && adminQuery.error
+      ? adminQuery.error.message || interfaceText("mcpAdminLoadFailed")
+      : null;
+  const loadErrorMessages = Array.from(
+    new Set([memberLoadError, adminLoadError].filter((msg): msg is string => Boolean(msg))),
+  );
+  const loadingInitial = canManage
+    ? (adminMemberQuery.isPending || adminQuery.isPending) && !displayedServices.length
+    : isPending;
   useEffect(() => {
-    if (page > 0 && data?.data.length === 0 && !isFetching) {
+    if (page > 0 && !usingAdminInventory && !canManage && data?.data.length === 0 && !isFetching) {
       previous();
     }
-  }, [page, data, isFetching, previous]);
+  }, [page, usingAdminInventory, canManage, data, isFetching, previous]);
   const callbackFailed = callback.outcomes.some(([, status]) => status === "error");
+
+  async function refreshAll() {
+    await Promise.all([
+      canManage ? adminMemberQuery.refetch() : refetch(),
+      canManage ? adminQuery.refetch() : Promise.resolve(),
+    ]);
+  }
+
+  async function handleTakeover(serviceId: string) {
+    setAdminError(null);
+    setBanner(null);
+    try {
+      const res = await takeoverAdminMcpService(serviceId);
+      await refreshAll();
+      setBanner(interfaceText("mcpTakeoverDone", { title: res.service.title }));
+    } catch (e) {
+      setAdminError(e instanceof Error ? e.message : interfaceText("mcpSaveFailed"));
+    }
+  }
+
+  async function handleConfirmRemove() {
+    if (!removingService) return;
+    setRemoveBusy(true);
+    setRemoveError(null);
+    setAdminError(null);
+    setBanner(null);
+    try {
+      const target = removingService;
+      const res = await deleteAdminMcpService(target.id);
+      setRemovingService(null);
+      await refreshAll();
+      setBanner(
+        res.reverted_to_file
+          ? interfaceText("mcpRemovedReverted", { title: target.title })
+          : interfaceText("mcpRemovedDone", { title: target.title }),
+      );
+    } catch (e) {
+      setRemoveError(e instanceof Error ? e.message : interfaceText("mcpRemoveFailed"));
+    } finally {
+      setRemoveBusy(false);
+    }
+  }
+
   return (
     <div className="space-y-4">
-      <div>
-        <h3 className="text-sm font-medium">{MCP_SERVICES_ENTRY.label}</h3>
-        <p className="text-sm text-muted-foreground">{MCP_SERVICES_ENTRY.description}</p>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 flex-1">
+          <h3 className="text-sm font-medium">{MCP_SERVICES_ENTRY.label}</h3>
+          <p className="text-sm text-muted-foreground">{MCP_SERVICES_ENTRY.description}</p>
+        </div>
+        {canManage && (
+          <Button
+            {...settingsControlProps(MCP_SERVICES_ENTRY, "add")}
+            type="button"
+            size="sm"
+            onClick={() => {
+              setBanner(null);
+              setAdminError(null);
+              setFormState({ mode: "add", service: null });
+            }}
+          >
+            <PlusIcon className="size-4" />
+            {interfaceText("mcpAddService")}
+          </Button>
+        )}
       </div>
+
+      {canManage && adminQuery.data && !capabilities.cipher_configured && (
+        <div
+          role="status"
+          className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/5 px-3 py-2 text-xs text-amber-800 dark:text-amber-300"
+        >
+          <AlertTriangleIcon className="mt-0.5 size-4 shrink-0" />
+          <span>{interfaceText("mcpCipherRequiredHint")}</span>
+        </div>
+      )}
+
+      {banner && (
+        <div
+          role="status"
+          className="flex items-start gap-2 rounded-md border border-emerald-500/30 bg-emerald-500/5 px-3 py-2 text-sm text-emerald-800 dark:text-emerald-300"
+        >
+          <CheckCircle2Icon className="mt-0.5 size-4 shrink-0" />
+          <span>{banner}</span>
+        </div>
+      )}
+
+      {adminError && (
+        <p role="alert" className="text-sm text-destructive">
+          {adminError}
+        </p>
+      )}
+
       {callbackFailed && (
         <p role="alert" className="text-sm text-destructive">
           Account connection failed. Try connecting again.
         </p>
       )}
-      {error && (
+      {loadErrorMessages.length > 0 && (
         <p role="alert" className="text-sm text-destructive">
-          {error.message}{" "}
-          <Button type="button" variant="outline" size="sm" onClick={() => void refetch()}>
-            Retry
+          {loadErrorMessages.join(" · ")}{" "}
+          <Button type="button" variant="outline" size="sm" onClick={() => void refreshAll()}>
+            {interfaceText("mcpRetry")}
           </Button>
         </p>
       )}
       <SettingsDataRegion entry={MCP_SERVICES_ENTRY} region="services" className="space-y-4">
-        {services.map((service) => (
+        {displayedServices.map((service) => (
           <ServiceConnection
             key={service.id}
             service={service}
+            adminService={canManage ? (adminById.get(service.id) ?? null) : null}
+            hasMemberRecord={!canManage || memberById.has(service.id)}
+            canManage={canManage}
             returnTo={returnTo}
-            onChanged={async () => {
-              await refetch();
+            onChanged={refreshAll}
+            onEdit={(svc) => {
+              setBanner(null);
+              setAdminError(null);
+              setFormState({ mode: "edit", service: svc });
+            }}
+            onManageHere={(id) => void handleTakeover(id)}
+            onRemove={(svc) => {
+              setBanner(null);
+              setAdminError(null);
+              setRemoveError(null);
+              setRemovingService(svc);
             }}
           />
         ))}
       </SettingsDataRegion>
-      {isPending && <p className="text-sm text-muted-foreground">Loading MCP services…</p>}
-      {!isPending && page === 0 && !services.length && !error && (
+      {loadingInitial && <p className="text-sm text-muted-foreground">Loading MCP services…</p>}
+      {!loadingInitial && page === 0 && !displayedServices.length && !loadErrorMessages.length && (
         <p className="text-sm text-muted-foreground">
-          No managed services are available for your account.
+          {canManage
+            ? interfaceText("mcpEmptyAdmin")
+            : "No managed services are available for your account."}
         </p>
       )}
       <SettingsPager
@@ -115,24 +332,118 @@ function McpRegistryConnectionsPage({ scope, enabled }: { scope: string; enabled
         onPrevious={previous}
         onNext={() => next(nextCursor)}
       />
+
+      {formState && (
+        <McpServiceForm
+          key={`${formState.mode}:${formState.service?.id ?? "new"}`}
+          open
+          mode={formState.mode}
+          initial={formState.service}
+          capabilities={capabilities}
+          onClose={() => setFormState(null)}
+          onSaved={(saved, savedMode) => {
+            setFormState(null);
+            setBanner(
+              savedMode === "add"
+                ? interfaceText("mcpAddedBanner", { title: saved.title })
+                : interfaceText("mcpUpdatedBanner", { title: saved.title }),
+            );
+            void refreshAll();
+          }}
+        />
+      )}
+
+      <Dialog
+        open={removingService !== null}
+        onOpenChange={(isOpen) => {
+          if (!isOpen && !removeBusy) {
+            setRemovingService(null);
+            setRemoveError(null);
+          }
+        }}
+      >
+        <DialogContent
+          {...settingsRowOverlayProps(MCP_SERVICES_ENTRY, "services", "remove")}
+          className="sm:max-w-[440px]"
+        >
+          <DialogHeader>
+            <DialogTitle>
+              {interfaceText("mcpRemoveConfirmTitle", { title: removingService?.title ?? "" })}
+            </DialogTitle>
+            <DialogDescription>
+              {removingService?.overrides_file
+                ? interfaceText("mcpRemoveRevertBody")
+                : interfaceText("mcpRemoveConfirmBody")}
+            </DialogDescription>
+          </DialogHeader>
+          {removeError && (
+            <p
+              role="alert"
+              className="rounded-md border border-destructive/40 bg-destructive/5 px-3 py-2 text-xs text-destructive"
+            >
+              {removeError}
+            </p>
+          )}
+          <DialogFooter>
+            <Button
+              data-settings-row-action="cancel"
+              type="button"
+              variant="ghost"
+              disabled={removeBusy}
+              onClick={() => {
+                setRemovingService(null);
+                setRemoveError(null);
+              }}
+            >
+              {interfaceText("mcpCancel")}
+            </Button>
+            <Button
+              data-settings-row-action="remove"
+              type="button"
+              variant="destructive"
+              disabled={removeBusy}
+              onClick={() => void handleConfirmRemove()}
+            >
+              {interfaceText("mcpRemoveConfirmAction")}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
 
 function ServiceConnection({
   service,
+  adminService,
+  hasMemberRecord,
+  canManage,
   returnTo,
   onChanged,
+  onEdit,
+  onManageHere,
+  onRemove,
 }: {
   service: RegistryService;
+  adminService: AdminMcpService | null;
+  hasMemberRecord: boolean;
+  canManage: boolean;
   returnTo: string;
   onChanged: () => Promise<void>;
+  onEdit: (svc: AdminMcpService) => void;
+  onManageHere: (serviceId: string) => void;
+  onRemove: (svc: AdminMcpService) => void;
 }) {
   const [token, setToken] = useState("");
   const [editing, setEditing] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const serverManaged = service.auth === "env" || service.auth === "api_key";
+  const adminAvailable = adminService?.status === "available";
+  const source = adminService?.source ?? service.source;
+
   async function run(action: () => Promise<void>) {
     setBusy(true);
     setError(null);
@@ -145,26 +456,90 @@ function ServiceConnection({
       setBusy(false);
     }
   }
+
   return (
     <div className="space-y-2 rounded-md border border-border p-3">
-      <div className="flex items-center justify-between gap-2">
-        <div>
-          <p className="text-sm font-medium">{service.title}</p>
-          <p className="text-sm text-muted-foreground">{service.description}</p>
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <p className="text-sm font-medium">{service.title}</p>
+            {canManage && source === "file" && (
+              <span
+                title={interfaceText("mcpSourceFileTooltip")}
+                className="inline-flex items-center gap-1 rounded-full border border-border px-2 py-0.5 text-[11px] text-muted-foreground"
+              >
+                <FileTextIcon className="size-3" />
+                {interfaceText("mcpSourceFile")}
+              </span>
+            )}
+            {canManage && source === "settings" && (
+              <span
+                title={
+                  adminService?.overrides_file
+                    ? interfaceText("mcpSourceManagedOverrideTooltip")
+                    : interfaceText("mcpSourceManagedTooltip")
+                }
+                className="inline-flex items-center gap-1 rounded-full bg-blue-500/10 px-2 py-0.5 text-[11px] text-blue-700 dark:text-blue-400"
+              >
+                <Settings2Icon className="size-3" />
+                {interfaceText("mcpSourceManaged")}
+              </span>
+            )}
+            {canManage && source === "file" && service.default && (
+              <span className="inline-flex items-center rounded-full bg-secondary px-2 py-0.5 text-[11px] text-secondary-foreground">
+                {interfaceText("mcpOnForNewSessions")}
+              </span>
+            )}
+          </div>
+          {service.description && (
+            <p className="text-sm text-muted-foreground">{service.description}</p>
+          )}
         </div>
-        <span className="text-xs text-muted-foreground">
-          {service.auth === "env"
-            ? service.connected && service.status !== "unavailable"
-              ? "Configured by server"
-              : "Unavailable"
-            : service.connected
-              ? "Connected"
-              : "Not connected"}
-        </span>
+        {canManage && adminService ? (
+          <span
+            title={
+              adminService.status === "available"
+                ? interfaceText("mcpStatusWorkingTooltip", { count: service.tools.length })
+                : (adminService.status_reason ?? interfaceText("mcpStatusUnavailable"))
+            }
+            aria-label={
+              adminService.status === "available"
+                ? interfaceText("mcpStatusWorking")
+                : interfaceText("mcpStatusUnavailable")
+            }
+            className={cn(
+              "inline-flex shrink-0 items-center justify-center rounded-md p-1",
+              adminService.status === "available"
+                ? "text-emerald-600 dark:text-emerald-400"
+                : "text-amber-600 dark:text-amber-400",
+            )}
+          >
+            {adminService.status === "available" ? (
+              <CheckCircle2Icon className="size-4" />
+            ) : (
+              <AlertTriangleIcon className="size-4" />
+            )}
+          </span>
+        ) : (
+          <span className="shrink-0 text-xs text-muted-foreground">
+            {serverManaged
+              ? service.connected && service.status !== "unavailable"
+                ? "Configured by server"
+                : "Unavailable"
+              : service.connected
+                ? "Connected"
+                : "Not connected"}
+          </span>
+        )}
       </div>
-      <p className="text-xs text-muted-foreground">Available tools: {service.tools.join(", ")}</p>
+      <p className="text-xs text-muted-foreground">
+        {service.tools.length > 0
+          ? `Available tools: ${service.tools.join(", ")}`
+          : interfaceText("mcpNoToolsYet")}
+      </p>
       <div className="flex flex-wrap gap-2">
-        {service.auth === "bearer" &&
+        {hasMemberRecord &&
+          service.auth === "bearer" &&
           (service.connected ? (
             <Button
               data-settings-row-action="updateToken"
@@ -186,7 +561,7 @@ function ServiceConnection({
               Connect
             </Button>
           ))}
-        {service.auth === "oauth" && service.connect_provider !== null && (
+        {hasMemberRecord && service.auth === "oauth" && service.connect_provider !== null && (
           <Button asChild size="sm" variant="outline" disabled={busy}>
             <a
               data-settings-row-action={service.connected ? "reconnect" : "connect"}
@@ -203,7 +578,7 @@ function ServiceConnection({
             </a>
           </Button>
         )}
-        {(service.auth === "github" || service.auth === "databricks") && (
+        {hasMemberRecord && (service.auth === "github" || service.auth === "databricks") && (
           <p className="text-sm text-muted-foreground">
             Uses your shared {service.auth === "github" ? "GitHub" : "Databricks"} connection.{" "}
             <a
@@ -215,7 +590,8 @@ function ServiceConnection({
             </a>
           </p>
         )}
-        {service.connected && (
+        {((hasMemberRecord && service.connected) ||
+          (canManage && adminService && adminAvailable)) && (
           <Button
             data-settings-row-action="test"
             size="sm"
@@ -223,11 +599,25 @@ function ServiceConnection({
             disabled={busy}
             onClick={() =>
               void run(async () => {
-                const result = await registryRequest<{ tools: string[] }>(`/${service.id}/test`, {
-                  method: "POST",
-                });
+                const useAdminTest =
+                  canManage && adminService !== null && (!hasMemberRecord || !service.connected);
+                const result = useAdminTest
+                  ? await testAdminMcpService({
+                      id: adminService.id,
+                      url: adminService.url,
+                      auth: adminService.auth,
+                      header: adminService.header,
+                      header_format: adminService.header_format,
+                      token_env: adminService.token_env,
+                      timeout: adminService.timeout,
+                    })
+                  : await registryRequest<{ tools: string[] }>(`/${service.id}/test`, {
+                      method: "POST",
+                    });
                 setNotice(
-                  `Tool discovery succeeded. Tools: ${result.tools.join(", ") || "none"}. Individual calls may require additional permissions.`,
+                  interfaceText("mcpRowTestPassed", {
+                    tools: result.tools.join(", ") || interfaceText("mcpRowTestNoTools"),
+                  }),
                 );
               })
             }
@@ -235,23 +625,74 @@ function ServiceConnection({
             Test connection
           </Button>
         )}
-        {service.connected && (service.auth === "bearer" || service.auth === "oauth") && (
+        {hasMemberRecord &&
+          service.connected &&
+          (service.auth === "bearer" || service.auth === "oauth") && (
+            <Button
+              data-settings-row-action="disconnect"
+              size="sm"
+              variant="ghost"
+              disabled={busy}
+              onClick={() =>
+                void run(async () => {
+                  await registryRequest(`/${service.id}/connection`, { method: "DELETE" });
+                  setToken("");
+                  setEditing(false);
+                  await onChanged();
+                })
+              }
+            >
+              Disconnect
+            </Button>
+          )}
+        {canManage && adminService?.source === "file" && (
           <Button
-            data-settings-row-action="disconnect"
+            data-settings-row-action="manageHere"
             size="sm"
-            variant="ghost"
+            variant="outline"
             disabled={busy}
-            onClick={() =>
-              void run(async () => {
-                await registryRequest(`/${service.id}/connection`, { method: "DELETE" });
-                setToken("");
-                setEditing(false);
-                await onChanged();
-              })
-            }
+            onClick={() => onManageHere(adminService.id)}
           >
-            Disconnect
+            {interfaceText("mcpManageHere")}
           </Button>
+        )}
+        {canManage && adminService?.source === "settings" && (
+          <>
+            <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-border/70 px-2 py-1 text-xs text-muted-foreground">
+              <Switch
+                data-settings-row-action="toggleDefault"
+                aria-label={`${interfaceText("mcpOnForNewSessions")} (${service.title})`}
+                checked={adminService.default}
+                disabled={busy}
+                onCheckedChange={(checked) =>
+                  void run(async () => {
+                    await setAdminMcpServiceDefault(adminService.id, checked);
+                    await onChanged();
+                  })
+                }
+              />
+              <span>{interfaceText("mcpOnForNewSessions")}</span>
+            </label>
+            <Button
+              data-settings-row-action="edit"
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onClick={() => onEdit(adminService)}
+            >
+              {interfaceText("mcpEdit")}
+            </Button>
+            <Button
+              data-settings-row-action="remove"
+              size="sm"
+              variant="ghost"
+              className="text-destructive"
+              disabled={busy}
+              onClick={() => onRemove(adminService)}
+            >
+              {interfaceText("mcpRemove")}
+            </Button>
+          </>
         )}
       </div>
       {editing && (
@@ -336,7 +777,7 @@ export function McpRegistryPicker({
       onToggle(service.id, true);
       return;
     }
-    if (service.auth === "env") return;
+    if (service.auth === "env" || service.auth === "api_key") return;
     if (service.auth === "databricks" && !workspaceUrl) {
       setWorkspaceService(service.id);
       return;
@@ -367,7 +808,7 @@ export function McpRegistryPicker({
       )}
       <ul className="min-h-0 overflow-y-auto py-1 empty:hidden">
         {services.map((service) => {
-          const configuredByServer = service.auth === "env";
+          const configuredByServer = service.auth === "env" || service.auth === "api_key";
           const unavailable =
             service.status === "unavailable" || (configuredByServer && !service.connected);
           const selected = attached.includes(service.id);

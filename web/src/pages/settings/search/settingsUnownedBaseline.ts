@@ -608,6 +608,26 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
+  "src/components/McpServiceForm.tsx › McpServiceForm › Button": {
+    count: 11,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/McpServiceForm.tsx › McpServiceForm › Input": {
+    count: 14,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/McpServiceForm.tsx › McpServiceForm › Switch": {
+    count: 2,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/McpServiceForm.tsx › McpServiceForm › button": {
+    count: 2,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/McpServiceForm.tsx › McpServiceForm › input": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
   "src/components/ParentSessionsSettings.tsx › ParentSessionsSettings › Button": {
     count: 1,
     reason: FORK_CONTROL_REASON,

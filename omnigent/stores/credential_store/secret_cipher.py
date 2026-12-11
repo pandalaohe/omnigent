@@ -35,7 +35,7 @@ SecretContext = Mapping[str, str]
 CREDENTIAL_KMS_KEY_ENV_VAR = "OMNIGENT_CREDENTIAL_KMS_KEY_ID"
 
 #: Optional explicit backend selector for the credential store's cipher
-#: (``kms`` | ``vault``). Set it to pick a backend per server; its key env var is
+#: (``kms`` | ``local`` | ``vault``). Set it to pick a backend per server; its key env var is
 #: then required. Unset ⇒ the single configured backend is auto-detected, and
 #: configuring more than one without this selector is an error.
 CREDENTIAL_CIPHER_ENV_VAR = "OMNIGENT_CREDENTIAL_CIPHER"
@@ -85,25 +85,31 @@ def build_kms_secret_cipher() -> KmsSecretCipher | None:
     return KmsSecretCipher(key_id) if key_id else None
 
 
-def build_secret_cipher() -> SecretCipher | None:
+def build_secret_cipher(
+    *, auto_generate_dir: str | os.PathLike[str] | None = None
+) -> SecretCipher | None:
     """Construct the credential store's cipher from deployment config, or ``None``.
 
     The backend is configurable per server. Set ``OMNIGENT_CREDENTIAL_CIPHER`` to
-    choose one explicitly (``kms`` or ``vault``); its key env var
-    (``OMNIGENT_CREDENTIAL_KMS_KEY_ID`` / ``OMNIGENT_CREDENTIAL_VAULT_KEY``) is then
-    required, and a mismatch raises rather than silently disabling the store. When
-    the selector is unset, the single configured backend is auto-detected as a
-    zero-config convenience; configuring more than one without a selector is an
-    error (no silent precedence), and configuring none disables the store
-    (``None`` — the caller decides how to surface that). Adding a backend is a new
-    registry entry, not a new branch. See ``designs/CREDENTIAL_STORE.md``.
+    choose one explicitly (``kms``, ``local``, or ``vault``); its key env var
+    (``OMNIGENT_CREDENTIAL_KMS_KEY_ID`` / ``OMNIGENT_CREDENTIAL_LOCAL_KEY`` /
+    ``OMNIGENT_CREDENTIAL_VAULT_KEY``) is then required, and a mismatch raises
+    rather than silently disabling the store (for ``local``, *auto_generate_dir*
+    may supply the key file when the env var is unset). When the selector is
+    unset, the single env-configured backend is auto-detected; configuring more
+    than one without a selector is an error (no silent precedence). When none is
+    configured in the environment and *auto_generate_dir* is given, a persistent
+    ``0o600`` local master key is loaded or generated there once so single-node
+    deployments work out of the box without external KMS/Vault setup.
     """
     # hvac / boto3 stay optional: each builder only reads env and constructs, so
     # importing and calling them here pulls no SDK and makes no network call.
+    from omnigent.stores.credential_store.local_cipher import build_local_secret_cipher
     from omnigent.stores.credential_store.vault_cipher import build_vault_secret_cipher
 
     builders: dict[str, Callable[[], SecretCipher | None]] = {
         "kms": build_kms_secret_cipher,
+        "local": build_local_secret_cipher,
         "vault": build_vault_secret_cipher,
     }
 
@@ -115,7 +121,11 @@ def build_secret_cipher() -> SecretCipher | None:
                 f"{CREDENTIAL_CIPHER_ENV_VAR}={selected!r} is not a known credential "
                 f"backend; expected one of {sorted(builders)}."
             )
-        cipher = builder()
+        cipher = (
+            build_local_secret_cipher(auto_generate_dir=auto_generate_dir)
+            if selected == "local"
+            else builder()
+        )
         if cipher is None:
             raise ValueError(
                 f"{CREDENTIAL_CIPHER_ENV_VAR}={selected!r} but its key is unset — "
@@ -123,14 +133,18 @@ def build_secret_cipher() -> SecretCipher | None:
             )
         return cipher
 
-    # No explicit selector: use the single configured backend, or None if none.
+    # No explicit selector: env-configured backends always take precedence.
     configured = {name: c for name, build in builders.items() if (c := build()) is not None}
     if len(configured) > 1:
         raise ValueError(
             f"multiple credential backends are configured ({sorted(configured)}); "
             f"set {CREDENTIAL_CIPHER_ENV_VAR} to choose one."
         )
-    return next(iter(configured.values()), None)
+    if configured:
+        return next(iter(configured.values()))
+    if auto_generate_dir is not None:
+        return build_local_secret_cipher(auto_generate_dir=auto_generate_dir)
+    return None
 
 
 def _kms_context(context: SecretContext) -> dict[str, str]:

@@ -4760,9 +4760,14 @@ def create_app(
                 },
             }
         )
+        headers: dict[str, str] = {}
+        if waited > 0:
+            headers["X-Omnigent-Approval-Wait-Seconds"] = str(waited)
+        if "/mcp-registry/admin" in request.url.path:
+            headers["Cache-Control"] = "no-store"
         return JSONResponse(
             status_code=exc.http_status,
-            headers={"X-Omnigent-Approval-Wait-Seconds": str(waited)} if waited > 0 else None,
+            headers=headers or None,
             content={"error": error},
         )
 
@@ -4789,6 +4794,20 @@ def create_app(
             error_impact=ErrorImpact.BENIGN.value,
             error_phase=ErrorPhase.REQUEST.value,
         )
+        if "/mcp-registry/admin" in request.url.path:
+            safe_errors = [
+                {
+                    "loc": err.get("loc"),
+                    "msg": err.get("msg"),
+                    "type": err.get("type"),
+                }
+                for err in exc.errors()
+            ]
+            return JSONResponse(
+                status_code=422,
+                content={"detail": safe_errors},
+                headers={"Cache-Control": "no-store"},
+            )
         return await request_validation_exception_handler(request, exc)
 
     @app.exception_handler(ConversationNotFoundError)
@@ -8383,12 +8402,30 @@ def create_app(
 
     if mcp_registry is not None:
         from omnigent.server.routes.mcp_registry import create_mcp_registry_router
+        from omnigent.server.routes.mcp_registry_admin import create_mcp_registry_admin_router
 
         app.include_router(
             create_mcp_registry_router(mcp_registry, auth_provider),
             prefix="/v1",
             tags=["mcp_registry"],
         )
+        app.include_router(
+            create_mcp_registry_admin_router(
+                mcp_registry,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+                conversation_store=conversation_store,
+            ),
+            prefix="/v1",
+            tags=["mcp_registry_admin"],
+        )
+
+        @app.middleware("http")
+        async def _mcp_admin_no_store_middleware(request: Request, call_next: Any) -> Response:
+            response = await call_next(request)
+            if "/mcp-registry/admin" in request.url.path:
+                response.headers["Cache-Control"] = "no-store"
+            return response
 
     # Per-user connection routes (/v1/connections/{provider}/*): connect /
     # callback / status / disconnect. One registry entry per provider; each is

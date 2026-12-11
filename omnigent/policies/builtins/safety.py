@@ -389,6 +389,93 @@ def ask_on_add_policy(event: PolicyEvent) -> PolicyResponse:
     }
 
 
+def ask_on_mcp_service_sensitive_write(event: PolicyEvent) -> PolicyResponse:
+    """ASK for user approval before deleting an MCP service or writing/clearing a secret.
+
+    Non-secret MCP service updates (e.g. ``auth=none`` or ``auth=env``, editing
+    title/tools/timeout without touching a secret) are allowed without an extra
+    approval prompt (they still enforce deployment admin authz on the server).
+    Secret values are NEVER included in the approval reason.
+    """
+    if event.get("type") != "tool_call":
+        return _ALLOW
+    data = event.get("data")
+    name = event.get("target") or (data.get("name") if isinstance(data, dict) else None)
+    if name not in {"sys_mcp_service_upsert", "sys_mcp_service_delete"}:
+        return _ALLOW
+    args = data.get("arguments") if isinstance(data, dict) else None
+    if not isinstance(args, dict):
+        return {
+            "result": "DENY",
+            "reason": f"Invalid {name} call: arguments must be an object",
+        }
+    service_id = args.get("service_id")
+    if not isinstance(service_id, str) or not service_id.strip():
+        return {
+            "result": "DENY",
+            "reason": f"Invalid {name} call: service_id must be a non-empty string",
+        }
+    service_id = service_id.strip()
+    if name == "sys_mcp_service_delete":
+        return {
+            "result": "ASK",
+            "reason": f"Agent wants to remove MCP service {service_id!r}. Approve?",
+        }
+    actions: list[str] = []
+    if "secret" in args:
+        return {
+            "result": "DENY",
+            "reason": (
+                "Raw secrets cannot be passed to sys_mcp_service_upsert; "
+                "ask the user to enter the secret directly in Settings -> MCP."
+            ),
+        }
+    if "clear_secret" in args and not isinstance(args["clear_secret"], bool):
+        return {
+            "result": "DENY",
+            "reason": "Invalid sys_mcp_service_upsert call: clear_secret must be a boolean",
+        }
+    if args.get("clear_secret") is True:
+        actions.append("clear saved API key/token")
+    oauth = args.get("oauth")
+    if isinstance(oauth, dict):
+        if "client_secret" in oauth:
+            return {
+                "result": "DENY",
+                "reason": (
+                    "Raw OAuth client secrets cannot be passed to sys_mcp_service_upsert; "
+                    "ask the user to enter the secret directly in Settings -> MCP."
+                ),
+            }
+        if "clear_client_secret" in oauth and not isinstance(oauth["clear_client_secret"], bool):
+            return {
+                "result": "DENY",
+                "reason": (
+                    "Invalid sys_mcp_service_upsert call: "
+                    "oauth.clear_client_secret must be a boolean"
+                ),
+            }
+        if oauth.get("clear_client_secret") is True:
+            actions.append("clear saved OAuth client secret")
+        if "dynamic_registration" in oauth and not isinstance(oauth["dynamic_registration"], bool):
+            return {
+                "result": "DENY",
+                "reason": (
+                    "Invalid sys_mcp_service_upsert call: "
+                    "oauth.dynamic_registration must be a boolean"
+                ),
+            }
+        if oauth.get("dynamic_registration") is True:
+            actions.append("register OAuth client dynamically")
+    if not actions:
+        return _ALLOW
+    summary = ", ".join(actions)
+    return {
+        "result": "ASK",
+        "reason": f"Agent wants to {summary} for MCP service {service_id!r}. Approve?",
+    }
+
+
 def ask_on_instruction_layer_update(event: PolicyEvent) -> PolicyResponse:
     """Ask before changing instructions delivered to future sessions."""
     if event.get("type") != "tool_call" or event.get("target") != "sys_instruction_layer_update":

@@ -1,0 +1,579 @@
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { McpRegistryConnections, McpRegistryPicker } from "./McpRegistry";
+import { McpServiceForm } from "./McpServiceForm";
+import { registryRequest } from "@/lib/mcpRegistry";
+import {
+  deleteAdminMcpService,
+  discoverAdminMcpOAuth,
+  listAdminMcpEnvNames,
+  listAdminMcpServices,
+  McpAdminFieldError,
+  saveAdminMcpService,
+  setAdminMcpServiceDefault,
+  takeoverAdminMcpService,
+  testAdminMcpService,
+  type AdminMcpCapabilities,
+  type AdminMcpService,
+} from "@/lib/mcpRegistryAdmin";
+import type * as McpRegistryAdminModule from "@/lib/mcpRegistryAdmin";
+
+vi.mock("@/lib/mcpRegistry", () => ({
+  registryRequest: vi.fn(),
+  authorizeRegistryService: vi.fn(),
+}));
+
+vi.mock("@/lib/mcpRegistryAdmin", async (importOriginal) => {
+  const actual = await importOriginal<typeof McpRegistryAdminModule>();
+  return {
+    ...actual,
+    listAdminMcpServices: vi.fn(),
+    listAdminMcpEnvNames: vi.fn(),
+    discoverAdminMcpOAuth: vi.fn(),
+    testAdminMcpService: vi.fn(),
+    saveAdminMcpService: vi.fn(),
+    setAdminMcpServiceDefault: vi.fn(),
+    takeoverAdminMcpService: vi.fn(),
+    deleteAdminMcpService: vi.fn(),
+  };
+});
+
+const mocks = vi.hoisted(() => ({
+  isAdmin: true,
+  viewer: "admin",
+}));
+
+vi.mock("@/hooks/useIsAdmin", () => ({ useIsAdmin: () => mocks.isAdmin }));
+vi.mock("@/hooks/useViewerId", () => ({ useViewerId: () => mocks.viewer }));
+
+const CAPS_FULL: AdminMcpCapabilities = {
+  cipher_configured: true,
+  cipher_backend: "local",
+  oauth_state_secret_configured: true,
+  public_url_configured: true,
+  max_services: 40,
+};
+
+const CAPS_NO_CIPHER: AdminMcpCapabilities = {
+  cipher_configured: false,
+  cipher_backend: null,
+  oauth_state_secret_configured: false,
+  public_url_configured: false,
+  max_services: 40,
+};
+
+const FILE_SERVICE: AdminMcpService = {
+  id: "trilium",
+  title: "Trilium notes",
+  description: "Search notes",
+  url: "http://trilium.lan:8080/mcp",
+  auth: "env",
+  header: "Authorization",
+  header_format: "bearer",
+  token_env: "OMNIGENT_MCP_TRILIUM_TOKEN",
+  secret_set: false,
+  oauth: null,
+  tools: ["search_notes"],
+  default: true,
+  timeout: 60,
+  allow_http: true,
+  apps_enabled: false,
+  source: "file",
+  overrides_file: false,
+  editable: false,
+  status: "available",
+  status_reason: null,
+};
+
+const MANAGED_API_KEY: AdminMcpService = {
+  id: "docs",
+  title: "Docs search",
+  description: "Team docs",
+  url: "http://docs.lan:8811/mcp",
+  auth: "api_key",
+  header: "X-API-Key",
+  header_format: "raw",
+  token_env: null,
+  secret_set: true,
+  oauth: null,
+  tools: ["search_docs"],
+  default: true,
+  timeout: 45,
+  allow_http: true,
+  apps_enabled: false,
+  source: "settings",
+  overrides_file: false,
+  editable: true,
+  status: "available",
+  status_reason: null,
+};
+
+const OAUTH_ENV_SERVICE: AdminMcpService = {
+  id: "linear",
+  title: "Linear",
+  description: "Issue tracker",
+  url: "https://mcp.example.test/linear",
+  auth: "oauth",
+  header: "Authorization",
+  header_format: "bearer",
+  token_env: null,
+  secret_set: false,
+  oauth: {
+    authorize_url: "https://auth.example.test/authorize",
+    token_url: "https://auth.example.test/token",
+    client_id: "linear-client",
+    client_secret_env: "OMNIGENT_MCP_LINEAR_SECRET",
+    client_secret_set: true,
+    client_secret_stored: false,
+    scopes: ["read"],
+    resource: null,
+    registration_url: null,
+  },
+  tools: ["list_issues"],
+  default: false,
+  timeout: 60,
+  allow_http: false,
+  apps_enabled: false,
+  source: "settings",
+  overrides_file: true,
+  editable: true,
+  status: "available",
+  status_reason: null,
+};
+
+function renderConnections() {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={client}>
+      <McpRegistryConnections />
+    </QueryClientProvider>,
+  );
+}
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  mocks.isAdmin = true;
+  mocks.viewer = "admin";
+});
+
+describe("MCP admin management UI", () => {
+  it("shows Add service, transitions file row to Managed here after takeover, and shows restricted services", async () => {
+    let adminRows: AdminMcpService[] = [
+      FILE_SERVICE,
+      MANAGED_API_KEY,
+      {
+        ...MANAGED_API_KEY,
+        id: "restricted",
+        title: "Restricted team service",
+      },
+    ];
+    // Per-user catalog omits `restricted` (e.g. allowed_users), yet admin view still displays it.
+    vi.mocked(registryRequest).mockImplementation(async () => ({
+      data: adminRows
+        .filter((r) => r.id !== "restricted")
+        .map((r) => ({
+          id: r.id,
+          title: r.title,
+          description: r.description,
+          auth: r.auth,
+          source: r.source,
+          connected: true,
+          status: "configured",
+          tools: r.tools,
+          default: r.default,
+          connect_provider: null,
+        })),
+      next_cursor: null,
+    }));
+    vi.mocked(listAdminMcpServices).mockImplementation(async () => ({
+      services: adminRows,
+      capabilities: CAPS_FULL,
+    }));
+    vi.mocked(takeoverAdminMcpService).mockImplementation(async (id) => {
+      const taken: AdminMcpService = {
+        ...FILE_SERVICE,
+        id,
+        source: "settings",
+        overrides_file: true,
+        editable: true,
+      };
+      adminRows = adminRows.map((r) => (r.id === id ? taken : r));
+      return { service: taken, capabilities: CAPS_FULL };
+    });
+
+    renderConnections();
+    expect(await screen.findByRole("button", { name: "Add service" })).toBeVisible();
+    expect(await screen.findByText("Server file")).toBeVisible();
+    expect(screen.getByText("Restricted team service")).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Manage here" }));
+    await waitFor(() => expect(takeoverAdminMcpService).toHaveBeenCalledWith("trilium"));
+    expect(await screen.findByText("“Trilium notes” is now managed in Settings.")).toBeVisible();
+    expect(screen.queryByText("Server file")).toBeNull();
+    expect(screen.getAllByText("Managed here")).toHaveLength(3);
+  });
+
+  it("hides admin controls for non-admin members", async () => {
+    mocks.isAdmin = false;
+    vi.mocked(registryRequest).mockResolvedValue({
+      data: [
+        {
+          id: "docs",
+          title: "Docs search",
+          description: "Team docs",
+          auth: "api_key",
+          connected: true,
+          status: "configured",
+          tools: ["search_docs"],
+          connect_provider: null,
+        },
+      ],
+      next_cursor: null,
+    });
+    renderConnections();
+    expect(await screen.findByText("Docs search")).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Add service" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Remove" })).toBeNull();
+    expect(listAdminMcpServices).not.toHaveBeenCalled();
+  });
+
+  it("surfaces remove errors inside the open confirmation dialog and removes the card on retry", async () => {
+    let adminRows: AdminMcpService[] = [MANAGED_API_KEY];
+    vi.mocked(registryRequest).mockImplementation(async () => ({
+      data: adminRows.map((r) => ({
+        id: r.id,
+        title: r.title,
+        description: r.description,
+        auth: r.auth,
+        source: r.source,
+        connected: true,
+        status: "configured",
+        tools: r.tools,
+        connect_provider: null,
+      })),
+      next_cursor: null,
+    }));
+    vi.mocked(listAdminMcpServices).mockImplementation(async () => ({
+      services: adminRows,
+      capabilities: CAPS_FULL,
+    }));
+    vi.mocked(deleteAdminMcpService)
+      .mockRejectedValueOnce(new Error("Temporary store lock"))
+      .mockImplementationOnce(async () => {
+        adminRows = [];
+        return { deleted: true, reverted_to_file: false };
+      });
+
+    renderConnections();
+    fireEvent.click(await screen.findByRole("button", { name: "Remove" }));
+    const dialog = await screen.findByRole("dialog");
+    expect(within(dialog).getByText("Remove “Docs search”?")).toBeVisible();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove service" }));
+    expect(await within(dialog).findByText("Temporary store lock")).toBeVisible();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Remove service" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(
+      await screen.findByText(
+        "Removed “Docs search”. Running sessions lose its tools at their next call.",
+      ),
+    ).toBeVisible();
+    expect(screen.queryByText("Docs search")).toBeNull();
+  });
+
+  it("treats api_key services as server-configured in McpRegistryPicker", async () => {
+    vi.mocked(registryRequest).mockResolvedValueOnce({
+      data: [
+        {
+          id: "docs",
+          title: "Docs search",
+          description: "Team docs",
+          auth: "api_key",
+          connected: true,
+          status: "configured",
+          tools: ["search_docs"],
+          connect_provider: null,
+        },
+      ],
+    });
+    const toggle = vi.fn();
+    render(<McpRegistryPicker attached={[]} onToggle={toggle} busy={false} />);
+    expect(await screen.findByText("Configured by server")).toBeVisible();
+    fireEvent.click(screen.getByRole("switch", { name: "Docs search" }));
+    expect(toggle).toHaveBeenCalledWith("docs", true);
+  });
+});
+
+describe("McpServiceForm", () => {
+  it("disables API key and OAuth when no server cipher is configured", () => {
+    render(
+      <McpServiceForm
+        open
+        mode="add"
+        capabilities={CAPS_NO_CIPHER}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "API key / token" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "OAuth" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "None" })).not.toBeDisabled();
+    expect(screen.getByRole("button", { name: "Server env" })).not.toBeDisabled();
+  });
+
+  it("shows Saved + Replace/Clear on edit without showing the secret value", () => {
+    render(
+      <McpServiceForm
+        open
+        mode="edit"
+        initial={MANAGED_API_KEY}
+        capabilities={CAPS_FULL}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Saved")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Replace" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Clear" })).toBeVisible();
+
+    fireEvent.click(screen.getByRole("button", { name: "Replace" }));
+    expect(screen.getByPlaceholderText("Enter API key or token")).toBeVisible();
+  });
+
+  it("distinguishes env-backed OAuth client secret and clears client_secret_env on replace", async () => {
+    vi.mocked(saveAdminMcpService).mockResolvedValue({
+      service: {
+        ...OAUTH_ENV_SERVICE,
+        oauth: {
+          ...OAUTH_ENV_SERVICE.oauth!,
+          client_secret_env: null,
+          client_secret_stored: true,
+        },
+      },
+      capabilities: CAPS_FULL,
+    });
+    render(
+      <McpServiceForm
+        open
+        mode="edit"
+        initial={OAUTH_ENV_SERVICE}
+        capabilities={CAPS_FULL}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+    expect(screen.getByText("Server env: OMNIGENT_MCP_LINEAR_SECRET")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Replace" }));
+    fireEvent.change(screen.getByLabelText("Client secret"), {
+      target: { value: "new-typed-secret" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+
+    await waitFor(() => expect(saveAdminMcpService).toHaveBeenCalledTimes(1));
+    const [, payload] = vi.mocked(saveAdminMcpService).mock.calls[0];
+    expect(payload.oauth?.client_secret).toBe("new-typed-secret");
+    expect(payload.oauth?.client_secret_env).toBeNull();
+  });
+
+  it("filters env names with aria-activedescendant, renders Header/Format for env, preserves unticked tools on re-test, and validates timeout strictly", async () => {
+    vi.mocked(listAdminMcpEnvNames).mockResolvedValue({
+      names: ["OMNIGENT_MCP_DOCS_TOKEN", "OMNIGENT_MCP_TRIPO_TOKEN"],
+    });
+    vi.mocked(testAdminMcpService).mockResolvedValue({ tools: ["search_docs", "get_page"] });
+    vi.mocked(saveAdminMcpService).mockRejectedValueOnce(
+      new McpAdminFieldError(
+        "Use an http:// or https:// URL.",
+        { url: "Use an http:// or https:// URL." },
+        422,
+      ),
+    );
+
+    render(
+      <McpServiceForm
+        open
+        mode="add"
+        capabilities={CAPS_FULL}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Docs Search" } });
+    expect(screen.getByLabelText("ID")).toHaveValue("docs_search");
+
+    fireEvent.click(screen.getByRole("button", { name: "Server env" }));
+    // Header + Format controls render for Server env too.
+    expect(screen.getByLabelText("Header")).toBeVisible();
+    expect(screen.getByRole("button", { name: "Raw" })).toBeVisible();
+
+    const combo = await screen.findByRole("combobox");
+    fireEvent.focus(combo);
+    fireEvent.change(combo, { target: { value: "docs" } });
+    const opt = await screen.findByRole("option", { name: /OMNIGENT_MCP_DOCS_TOKEN/ });
+    expect(opt).toBeVisible();
+    expect(combo).toHaveAttribute("aria-activedescendant", opt.id);
+    expect(screen.queryByRole("option", { name: /OMNIGENT_MCP_TRIPO_TOKEN/ })).toBeNull();
+    fireEvent.click(opt);
+
+    fireEvent.change(screen.getByLabelText("URL"), {
+      target: { value: "https://docs.example.test/mcp" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    const searchCheckbox = await screen.findByRole("checkbox", { name: "search_docs" });
+    const pageCheckbox = screen.getByRole("checkbox", { name: "get_page" });
+    expect(searchCheckbox).toBeChecked();
+    expect(pageCheckbox).toBeChecked();
+
+    // Untick all tools, then re-test: unticked exclusions MUST remain unticked.
+    fireEvent.click(searchCheckbox);
+    fireEvent.click(pageCheckbox);
+    expect(searchCheckbox).not.toBeChecked();
+    expect(pageCheckbox).not.toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    await waitFor(() => expect(testAdminMcpService).toHaveBeenCalledTimes(2));
+    expect(screen.getByRole("checkbox", { name: "search_docs" })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: "get_page" })).not.toBeChecked();
+
+    // Non-integer timeout is rejected inline before calling save.
+    fireEvent.change(screen.getByLabelText("Timeout"), { target: { value: "30.5" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add service" }));
+    expect(
+      await screen.findByText("Enter a whole number between 1 and 300 seconds."),
+    ).toBeVisible();
+    expect(saveAdminMcpService).not.toHaveBeenCalled();
+
+    // Fix timeout and test server 422 field error display.
+    fireEvent.change(screen.getByLabelText("Timeout"), { target: { value: "60" } });
+    fireEvent.change(screen.getByLabelText("URL"), { target: { value: "ftp://bad" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add service" }));
+    expect(await screen.findByText("Use an http:// or https:// URL.")).toBeVisible();
+  });
+
+  it("discovers OAuth metadata and enables dynamic client registration", async () => {
+    vi.mocked(discoverAdminMcpOAuth).mockResolvedValue({
+      authorize_url: "https://auth.example.test/authorize",
+      token_url: "https://auth.example.test/token",
+      registration_url: "https://auth.example.test/register",
+      scopes_supported: ["mcp:read"],
+      resource: "https://mcp.example.test",
+      supports_dynamic_registration: true,
+    });
+
+    render(
+      <McpServiceForm
+        open
+        mode="add"
+        capabilities={CAPS_FULL}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText("URL"), {
+      target: { value: "https://mcp.example.test/mcp" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "OAuth" }));
+    fireEvent.click(screen.getByRole("button", { name: "Discover OAuth" }));
+
+    await waitFor(() =>
+      expect(screen.getByLabelText("Authorize URL")).toHaveValue(
+        "https://auth.example.test/authorize",
+      ),
+    );
+    expect(screen.getByLabelText("Token URL")).toHaveValue("https://auth.example.test/token");
+    expect(screen.getByRole("switch", { name: "Dynamic client" })).toBeChecked();
+
+    // Rediscovering an endpoint without DCR turns Dynamic client off and shows Client ID again.
+    vi.mocked(discoverAdminMcpOAuth).mockResolvedValueOnce({
+      authorize_url: "https://auth2.example.test/authorize",
+      token_url: "https://auth2.example.test/token",
+      registration_url: null,
+      scopes_supported: [],
+      resource: null,
+      supports_dynamic_registration: false,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Discover OAuth" }));
+    expect(await screen.findByLabelText("Client ID")).toBeVisible();
+  });
+
+  it("discards stale test responses after secret edits and disables Test while Clear is pending", async () => {
+    let resolveFirst!: (val: { tools: string[] }) => void;
+    vi.mocked(testAdminMcpService).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveFirst = resolve;
+        }),
+    );
+
+    render(
+      <McpServiceForm
+        open
+        mode="edit"
+        initial={MANAGED_API_KEY}
+        capabilities={CAPS_FULL}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
+    // Mutating the key while the first test is in flight invalidates the stale response.
+    fireEvent.click(screen.getByRole("button", { name: "Replace" }));
+    fireEvent.change(screen.getByPlaceholderText("Enter API key or token"), {
+      target: { value: "new-secret" },
+    });
+    resolveFirst({ tools: ["stale_tool_should_not_appear"] });
+    await Promise.resolve();
+    expect(screen.queryByText("stale_tool_should_not_appear")).toBeNull();
+
+    // Clearing the saved key disables Test connection until Save or Keep saved.
+    const cancelButtons = screen.getAllByRole("button", { name: "Cancel" });
+    fireEvent.click(cancelButtons[0]);
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect(screen.getByRole("button", { name: "Test connection" })).toBeDisabled();
+  });
+
+  it("toggles per-service default for new sessions inline on Settings-managed rows", async () => {
+    vi.mocked(registryRequest).mockResolvedValue({ data: [] });
+    vi.mocked(listAdminMcpServices).mockResolvedValue({
+      services: [FILE_SERVICE, MANAGED_API_KEY],
+      capabilities: CAPS_FULL,
+    });
+    vi.mocked(setAdminMcpServiceDefault).mockResolvedValueOnce({
+      service: { ...MANAGED_API_KEY, default: false },
+      capabilities: CAPS_FULL,
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <McpRegistryConnections />
+      </QueryClientProvider>,
+    );
+
+    const toggle = await screen.findByRole("switch", {
+      name: "On for new sessions (Docs search)",
+    });
+    expect(toggle).toBeChecked();
+    fireEvent.click(toggle);
+    await waitFor(() => expect(setAdminMcpServiceDefault).toHaveBeenCalledWith("docs", false));
+  });
+
+  it("shows generic HTTPS/loopback callback help line in the OAuth section", () => {
+    render(
+      <McpServiceForm
+        open
+        mode="add"
+        initial={null}
+        capabilities={CAPS_FULL}
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "OAuth" }));
+    expect(screen.getByText(/http:\/\/127\.0\.0\.1:<port>/i)).toBeVisible();
+  });
+});

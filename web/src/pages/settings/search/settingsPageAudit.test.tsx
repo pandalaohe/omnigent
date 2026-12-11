@@ -265,6 +265,51 @@ const ROUTES: readonly SettingsRoute[] = [
     },
   },
   {
+    url: "/v1/mcp-registry/admin/services",
+    body: {
+      services: [
+        {
+          id: "tracker",
+          title: "Tracker",
+          description: "Issue tracker",
+          url: "https://tracker.example.test/mcp",
+          auth: "oauth",
+          header: "Authorization",
+          header_format: "bearer",
+          token_env: null,
+          secret_set: false,
+          oauth: {
+            authorize_url: "https://auth.example.test/authorize",
+            token_url: "https://auth.example.test/token",
+            client_id: "demo",
+            client_secret_env: null,
+            client_secret_set: false,
+            scopes: [],
+            resource: null,
+            registration_url: null,
+          },
+          tools: ["search_issues"],
+          default: false,
+          timeout: 60,
+          allow_http: false,
+          apps_enabled: false,
+          source: "file",
+          overrides_file: false,
+          editable: false,
+          status: "available",
+          status_reason: null,
+        },
+      ],
+      capabilities: {
+        cipher_configured: true,
+        cipher_backend: "local",
+        oauth_state_secret_configured: true,
+        public_url_configured: true,
+        max_services: 40,
+      },
+    },
+  },
+  {
     url: "/v1/policies",
     body: {
       object: "list",
@@ -515,6 +560,58 @@ function service(id: string, title: string, auth: string, connected: boolean) {
     connect_provider: `mcp-${id}`,
   };
 }
+
+/** A managed MCP service as the admin endpoint lists it. */
+function adminService(
+  id: string,
+  title: string,
+  auth: string,
+  source: "file" | "settings" = "file",
+) {
+  return {
+    id,
+    title,
+    description: `${title} service`,
+    url: `https://${id}.example.test/mcp`,
+    auth,
+    header: "Authorization",
+    header_format: "bearer",
+    token_env: null,
+    secret_set: auth === "api_key",
+    oauth:
+      auth === "oauth"
+        ? {
+            authorize_url: "https://auth.example.test/authorize",
+            token_url: "https://auth.example.test/token",
+            client_id: "demo",
+            client_secret_env: null,
+            client_secret_set: false,
+            client_secret_stored: false,
+            scopes: [],
+            resource: null,
+            registration_url: null,
+          }
+        : null,
+    tools: ["search"],
+    default: false,
+    timeout: 60,
+    allow_http: false,
+    apps_enabled: false,
+    source,
+    overrides_file: false,
+    editable: source === "settings",
+    status: "available",
+    status_reason: null,
+  };
+}
+
+const ADMIN_MCP_CAPABILITIES = {
+  cipher_configured: true,
+  cipher_backend: "local",
+  oauth_state_secret_configured: true,
+  public_url_configured: true,
+  max_services: 40,
+};
 
 /** A button in one catalog row, by the row's entry id and the button's name. */
 function rowButton(entryId: string, name: string): HTMLElement {
@@ -810,7 +907,19 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     hides: {},
     states: {},
   }),
-  { section: "mcp", scenario: "web", ready: ["Tracker"] },
+  {
+    section: "mcp",
+    scenario: "web",
+    ready: ["Tracker"],
+    states: { "mcp-services": ["admin"] },
+  },
+  {
+    section: "mcp",
+    scenario: "web › member",
+    setup: () => setOmnigentHostConfig({ serverIdentity: "member-audit" }),
+    routes: [{ url: "/v1/me", body: { user_id: "bob", is_admin: false } }],
+    ready: ["Tracker"],
+  },
   {
     section: "mcp",
     scenario: "web › services not connected",
@@ -825,8 +934,19 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
           next_cursor: null,
         },
       },
+      {
+        url: "/v1/mcp-registry/admin/services",
+        body: {
+          services: [
+            adminService("tracker", "Tracker", "oauth", "file"),
+            adminService("notes", "Notes", "bearer", "file"),
+          ],
+          capabilities: ADMIN_MCP_CAPABILITIES,
+        },
+      },
     ],
     ready: ["Tracker", "Notes"],
+    states: { "mcp-services": ["admin"] },
   },
   {
     section: "mcp",
@@ -840,18 +960,40 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
             service("notes", "Notes", "bearer", true),
             service("repos", "Repos", "github", true),
             service("weather", "Weather", "none", true),
+            service("docs", "Docs", "api_key", true),
           ],
           next_cursor: null,
         },
       },
+      {
+        url: "/v1/mcp-registry/admin/services",
+        body: {
+          services: [
+            adminService("tracker", "Tracker", "oauth", "file"),
+            adminService("notes", "Notes", "bearer", "file"),
+            adminService("repos", "Repos", "github", "file"),
+            adminService("weather", "Weather", "none", "file"),
+            adminService("docs", "Docs", "api_key", "settings"),
+          ],
+          capabilities: ADMIN_MCP_CAPABILITIES,
+        },
+      },
     ],
-    ready: ["Notes", "Uses your shared GitHub connection."],
+    ready: ["Notes", "Uses your shared GitHub connection.", "Docs"],
+    states: { "mcp-services": ["admin"] },
     inlineActions: [
       {
         name: "Notes' token form",
         open: () => userEvent.click(serviceCard("Notes", "Update token")),
         witness: { label: "Token for Notes" },
         close: () => userEvent.click(serviceCard("Notes", "Update token")),
+      },
+    ],
+    actions: [
+      {
+        name: "remove service dialog",
+        open: () => userEvent.click(serviceCard("Docs", "Remove")),
+        witness: "Remove “Docs”?",
       },
     ],
   },

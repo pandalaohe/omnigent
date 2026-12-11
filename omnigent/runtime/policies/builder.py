@@ -143,6 +143,14 @@ _REQUIRED_APPROVAL_SPECS: tuple[FunctionPolicySpec, ...] = (
             arguments=None,
         ),
     ),
+    FunctionPolicySpec(
+        name="__ask_on_mcp_service_sensitive_write",
+        on=None,
+        function=FunctionRef(
+            path="omnigent.policies.builtins.safety.ask_on_mcp_service_sensitive_write",
+            arguments=None,
+        ),
+    ),
 )
 
 _INSTRUCTION_UPDATE_APPROVAL_SPEC = FunctionPolicySpec(
@@ -599,6 +607,8 @@ def any_policies_apply(
             "sys_standing_pass",
             "sys_host_restart",
             "sys_terminal_request_access",
+            "sys_mcp_service_upsert",
+            "sys_mcp_service_delete",
         }
         or tool_name in SCHEDULED_TASK_APPROVAL_TOOLS
     ):

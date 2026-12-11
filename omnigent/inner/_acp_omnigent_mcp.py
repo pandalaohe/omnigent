@@ -190,7 +190,9 @@ _AGY_TOOL_PRIORITY_TIERS: tuple[_CatalogTier, ...] = (
     # re-inflate a surviving description: the budget is already saturated by
     # required prose (667b9d901b), and any byte a new tool adds comes out of a
     # survivor rather than out of an optional tool.
-    _CatalogTier(("sys_keep_warm_*", "sys_schedule", "sys_digest"), optional=True),
+    _CatalogTier(
+        ("sys_keep_warm_*", "sys_mcp_service_*", "sys_schedule", "sys_digest"), optional=True
+    ),
 )
 _REGISTRY_MCP_TIER_INDEX = next(
     index for index, tier in enumerate(_AGY_TOOL_PRIORITY_TIERS) if "*__*" in tier.patterns

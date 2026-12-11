@@ -222,6 +222,13 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "memory_list",
         "memory_write",
         "memory_delete",
+        # Server-wide MCP service admin tools are auto-registered (schema-only;
+        # runner-dispatched to ``/v1/mcp-registry/admin/*``).
+        "sys_mcp_service_list",
+        "sys_mcp_service_get",
+        "sys_mcp_service_test",
+        "sys_mcp_service_upsert",
+        "sys_mcp_service_delete",
     }
     | ADVANCED_BROWSER_TOOL_NAMES
     # The space tools register unless ``tool_groups.spaces: false``; the runner

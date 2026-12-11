@@ -5908,14 +5908,24 @@ async def _hold_native_ask_gate_impl(
         turn rather than continuing with a DENY.
     """
     tool_name = data.get("name")
-    tool_input = data.get("arguments")
+    raw_tool_input = data.get("arguments")
+    preview_tool_input = (
+        _redact_mcp_service_preview_arguments(tool_name, raw_tool_input)
+        if isinstance(tool_name, str) and isinstance(raw_tool_input, dict)
+        else raw_tool_input
+    )
+    preview_data = (
+        {**data, "arguments": preview_tool_input}
+        if preview_tool_input is not raw_tool_input
+        else data
+    )
     params = ElicitationRequestParams(
         mode="form",
         message=result.reason or "Approval required",
         requestedSchema={},
         phase=phase.value,
         policy_name=result.deciding_policy or "unknown",
-        content_preview=json.dumps(data)[:1024],
+        content_preview=json.dumps(preview_data)[:1024],
     )
     # Per-policy ``ask_timeout`` override wins over the spec-level default.
     timeout_s = float(resolve_ask_timeout(engine, result))
@@ -5935,7 +5945,7 @@ async def _hold_native_ask_gate_impl(
         elicitation_id=elicitation_id,
         conversation_store=conversation_store,
         tool_name=tool_name if isinstance(tool_name, str) else None,
-        tool_input=tool_input if isinstance(tool_input, dict) else None,
+        tool_input=preview_tool_input if isinstance(preview_tool_input, dict) else None,
     )
     # Explicit user decline → raise so callers can abort the turn rather
     # than feeding a DENY message to the LLM and letting it continue.
@@ -17232,6 +17242,17 @@ async def _evaluate_independent_tool_call_policy(
             )
         return deny_body
 
+    preview_args_payload = (
+        _redact_mcp_service_preview_arguments(tool_name, args_payload)
+        if isinstance(args_payload, dict)
+        else args_payload
+    )
+    preview_arguments_str = (
+        json.dumps(preview_args_payload)
+        if preview_args_payload is not args_payload
+        else arguments_str
+    )
+
     if blocking:
         params = ElicitationRequestParams(
             mode="form",
@@ -17240,7 +17261,7 @@ async def _evaluate_independent_tool_call_policy(
             url=None,
             phase=Phase.TOOL_CALL.value,
             policy_name=result.deciding_policy or "unknown",
-            content_preview=arguments_str[:4096],
+            content_preview=preview_arguments_str[:4096],
         )
         approval = await _publish_and_wait_for_harness_elicitation(
             None,
@@ -17249,7 +17270,7 @@ async def _evaluate_independent_tool_call_policy(
             timeout_s=float(resolve_ask_timeout(engine, result)),
             conversation_store=conversation_store,
             tool_name=tool_name,
-            tool_input=args_payload if isinstance(args_payload, dict) else None,
+            tool_input=preview_args_payload if isinstance(preview_args_payload, dict) else None,
         )
         if approval is None or approval.action != "accept":
             reason = (approval.content or {}).get("reason") if approval is not None else None
@@ -17276,10 +17297,10 @@ async def _evaluate_independent_tool_call_policy(
         elicitation_id = await _register_policy_elicitation(
             session_id=session_id,
             result=result,
-            arguments_preview=arguments_str,
+            arguments_preview=preview_arguments_str,
             conversation_store=conversation_store,
             tool_name=tool_name,
-            tool_input=args_payload if isinstance(args_payload, dict) else None,
+            tool_input=preview_args_payload if isinstance(preview_args_payload, dict) else None,
             ask_timeout_s=float(resolve_ask_timeout(engine, result)),
         )
     except OmnigentError as exc:
@@ -21620,6 +21641,19 @@ async def _child_session_summaries_from_conversations(
     return await asyncio.to_thread(_build_summaries)
 
 
+def _redact_mcp_service_preview_arguments(tool_name: str, arguments: Any) -> Any:
+    """Redact secret fields from public approval previews while preserving execution args."""
+    if not tool_name.startswith("sys_mcp_service_") or not isinstance(arguments, dict):
+        return arguments
+    redacted = dict(arguments)
+    if redacted.get("secret"):
+        redacted["secret"] = "[redacted]"
+    oauth = redacted.get("oauth")
+    if isinstance(oauth, dict) and oauth.get("client_secret"):
+        redacted["oauth"] = {**oauth, "client_secret": "[redacted]"}
+    return redacted
+
+
 async def _handle_mcp_tools_call(
     rpc_id: int | str | None,
     session_id: str,
@@ -22054,13 +22088,14 @@ async def _run_mcp_tools_call(
                 # Older Pi bridges call the native evaluate route to await consent.
                 legacy_pi_wait = (time.monotonic() + ask_timeout_s, asyncio.Event())
             try:
+                preview_args = _redact_mcp_service_preview_arguments(namespaced_name, arguments)
                 elicitation_id = await _register_policy_elicitation(
                     session_id,
                     call_result,
-                    json.dumps(arguments)[:1024],
+                    json.dumps(preview_args)[:1024],
                     conversation_store,
                     tool_name=namespaced_name,
-                    tool_input=arguments,
+                    tool_input=preview_args,
                     ask_timeout_s=ask_timeout_s,
                     pending_writes=_PendingPolicyAskWrites(
                         state_updates=call_result.state_updates,

@@ -75,6 +75,8 @@ USER_ONLY_TOOLS = frozenset(
         "sys_scheduled_task_create",
         "sys_scheduled_task_update",
         "sys_scheduled_task_delete",
+        "sys_mcp_service_upsert",
+        "sys_mcp_service_delete",
     }
 )
 
