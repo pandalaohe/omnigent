@@ -9566,36 +9566,79 @@ describe("chatStore — delivered-but-unacked send", () => {
     expect(useChatStore.getState().restoredSendDraft).toMatchObject({ stableId, delivered: true });
   });
 
-  it("keeps a received native input queued past the recovery deadline", async () => {
+  it.each(["accepted", "lost"] as const)(
+    "keeps a received native input queued past the recovery deadline (%s POST reply)",
+    async (reply) => {
+      vi.useFakeTimers();
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
+      const { stableId, accept, drop, sent } = await holdNativeSend();
+      handleSessionEvent({
+        type: "session_input_sending",
+        pendingId: "runner_pending",
+        sinceMs: null,
+        stableId,
+        received: true,
+      });
+      if (reply === "accepted") accept("runner_pending");
+      else drop();
+      await sent;
+      await vi.advanceTimersByTimeAsync(300_000);
+      expect(errorCards()).toEqual([]);
+      expect(useChatStore.getState().pendingUserMessages).toMatchObject([
+        { stableId, received: true },
+      ]);
+    },
+  );
+
+  it("links a runner-accepted snapshot to a later pending-ID-only receipt", async () => {
     vi.useFakeTimers();
     onTestFinished(() => {
       vi.useRealTimers();
     });
-    const { stableId, accept, sent } = await holdNativeSend();
-    handleSessionEvent({
-      type: "session_input_sending",
-      pendingId: "runner_pending",
-      sinceMs: null,
-      stableId,
-      received: true,
+    const hidden = vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    onTestFinished(() => {
+      hidden.mockRestore();
     });
-    accept("runner_pending");
-    await sent;
-    await vi.advanceTimersByTimeAsync(300_000);
-    expect(errorCards()).toEqual([]);
-    expect(useChatStore.getState().pendingUserMessages).toMatchObject([
-      { stableId, received: true },
+    const { stableId, drop, sent } = await holdNativeSend();
+    hidden.mockReturnValue(true);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.advanceTimersByTimeAsync(360_000);
+    seedPendingInputs("conv_existing", [
+      {
+        stable_id: stableId,
+        pending_id: "runner_pending",
+        received: true,
+        content: [{ type: "input_text", text: "ship it" }],
+      },
     ]);
+    hidden.mockReturnValue(false);
+    document.dispatchEvent(new Event("visibilitychange"));
+    await vi.waitFor(() =>
+      expect(useChatStore.getState().pendingUserMessages).toMatchObject([
+        { stableId, pendingId: "runner_pending", received: true },
+      ]),
+    );
+    drop();
+    await sent;
+    handleSessionEvent({
+      type: "session_input_consumed",
+      itemId: "runner_mirror",
+      itemType: "message",
+      clearedPendingId: "runner_pending",
+      data: { role: "user", content: [{ type: "input_text", text: "ship it" }] },
+    });
+    expect(errorCards()).toEqual([]);
+    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
   });
 
-  it("never expires a native send settled by a legacy shell receipt", async () => {
+  it("does not consume an unanswered send for an independent same-text legacy shell echo", async () => {
     vi.useFakeTimers();
     onTestFinished(() => {
       vi.useRealTimers();
     });
-    const { accept, sent } = await holdNativeSend("!ls");
-    accept("runner_pending");
-    await sent;
+    const { stableId, drop, sent } = await holdNativeSend("!ls");
     handleSessionEvent({
       type: "terminal_command",
       itemId: "legacy_shell",
@@ -9605,9 +9648,33 @@ describe("chatStore — delivered-but-unacked send", () => {
       stdout: null,
       stderr: null,
     });
+    drop();
+    await sent;
+    expect(pendingNativeIds()).toEqual([stableId]);
     await vi.advanceTimersByTimeAsync(300_000);
-    expect(errorCards()).toEqual([]);
+    expect(errorCards()).toMatchObject([{ unansweredSend: { stableId } }]);
     expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+  });
+
+  it("retracts a restored draft when a late POST links an already observed pending-ID receipt", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const { stableId, accept, sent } = await holdNativeSend();
+    await vi.advanceTimersByTimeAsync(300_000);
+    requestNativeSendDraft("conv_existing", stableId);
+    expect(takeFailedSendDraft("conv_existing", false)?.stableId).toBe(stableId);
+    handleSessionEvent({
+      type: "session_input_consumed",
+      itemId: "runner_mirror",
+      itemType: "message",
+      clearedPendingId: "runner_pending",
+      data: { role: "user", content: [{ type: "input_text", text: "ship it" }] },
+    });
+    accept("runner_pending");
+    await sent;
+    expect(useChatStore.getState().restoredSendDraft).toMatchObject({ stableId, delivered: true });
   });
 
   it("waits for a successful readback if the first visibility-return snapshot fails", async () => {
@@ -31565,7 +31632,7 @@ describe("a send cut off by a reload", () => {
     expect(takeFailedSendDraft(id, false)).toBeNull();
   });
 
-  it("uses a completed exact-item receipt to recover a timed send without a duplicate bubble", async () => {
+  it("keeps recovery when an exact-ID history item has no native delivery proof", async () => {
     const id = "conv_reload";
     const stableId = "stable_reload_delivered";
     const started = Date.now() - 60_000;
@@ -31579,9 +31646,9 @@ describe("a send cut off by a reload", () => {
       deliveryDeadline: started + 300_000,
     });
     await useChatStore.getState().switchTo(id);
-    expect(useChatStore.getState().pendingUserMessages).toEqual([]);
-    expect(useChatStore.getState().blocks.map((block) => block.type)).toEqual(["user_message"]);
-    expect(peekUnsentSend(id)).toBeNull();
+    expect(useChatStore.getState().pendingUserMessages).toMatchObject([{ stableId }]);
+    expect(useChatStore.getState().blocks).toEqual([]);
+    expect(peekUnsentSend(id)?.stableId).toBe(stableId);
   });
 
   it("retains both refused sends on a snapshot and keeps either draft while the composer is occupied", async () => {
