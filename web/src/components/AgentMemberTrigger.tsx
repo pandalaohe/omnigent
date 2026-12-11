@@ -10,6 +10,7 @@ import {
 } from "@/components/composer/HarnessPicker";
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
 import { Input } from "@/components/ui/input";
+import { defaultLevelLabel } from "@/components/ui/level-meter";
 import { useHostModelOptions, type Host } from "@/hooks/useHosts";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import {
@@ -18,6 +19,7 @@ import {
   type RegistryHarnessOption,
 } from "@/hooks/useAgentRegistry";
 import { CLAUDE_NATIVE_MODELS } from "@/lib/claudeNativeModels";
+import { findNativeModelOption } from "@/lib/codexNativeModels";
 import { normalizeEffortLabel } from "@/lib/composerModelLabel";
 import { effortLevelsFor, reconcileEffortOnModelChange } from "@/lib/modelEffortOptions";
 import { sessionDefaultModeOptions } from "@/lib/sessionDefaultModes";
@@ -140,16 +142,18 @@ export function AgentMemberTrigger({
   const effortLabel =
     effort !== null && effortLevels !== null ? normalizeEffortLabel(effort) : undefined;
   const inheritedEffort =
-    (model === null
-      ? rows.find((option) => option.isDefault)
-      : rows.find((option) => option.id === model)
-    )?.defaultReasoningEffort ?? null;
+    (model === null ? rows.find((option) => option.isDefault) : findNativeModelOption(rows, model))
+      ?.defaultReasoningEffort ?? null;
+  const defaultEffortLabel = defaultLevelLabel(
+    inheritedEffort ? normalizeEffortLabel(inheritedEffort) : undefined,
+  );
   const currentEffort = effort ?? inheritedEffort;
   const effortLevel = effortLevels?.length
     ? {
         level: effortLevels.findIndex((level) => level === currentEffort) + 1,
         total: effortLevels.length,
-        title: `Effort: ${effortLabel ?? "Default"}`,
+        inherited: effort === null,
+        title: `Effort: ${effortLabel ?? defaultEffortLabel}`,
       }
     : undefined;
   const memberHost = hosts?.find((host) => host.host_id === hostId);
@@ -383,7 +387,7 @@ export function AgentMemberTrigger({
           choices: [
             {
               key: DEFAULT_ROW_KEY,
-              label: "Default",
+              label: defaultEffortLabel,
               checked: effort === null,
               onSelect: () => selectEffort(null),
               testId: "agent-member-effort-default",
@@ -506,7 +510,7 @@ export function AgentMemberTrigger({
           {effortLevels !== null && (
             <HarnessPickerConfigRow
               label="Effort"
-              value={effort === null ? "Default" : normalizeEffortLabel(effort)}
+              value={effortLabel ?? defaultEffortLabel}
               testId="agent-member-effort"
               configTestId="agent-member-effort-menu"
               {...submenuProps("effort")}

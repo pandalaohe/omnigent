@@ -1,6 +1,8 @@
+import { CircleDot } from "lucide-react";
 import { useRef } from "react";
 
 import { DropdownMenuItem } from "@/components/ui/dropdown-menu";
+import { interfaceText } from "@/lib/interfaceText";
 import { cn } from "@/lib/utils";
 
 export interface LevelMeterProps<T extends string> {
@@ -27,15 +29,21 @@ function LevelBlock({ filled, inherited }: { filled: boolean; inherited: boolean
   );
 }
 
+export function defaultLevelLabel(level?: string): string {
+  return level ? interfaceText("effortDefaultWithLevel", { level }) : interfaceText("effortDefault");
+}
+
 /** Compact, non-interactive amount indicator for a model chip. */
 export function LevelGlyph({
   level,
   total,
   title,
+  inherited,
 }: {
   level: number;
   total: number;
   title?: string;
+  inherited?: boolean;
 }) {
   return (
     <span
@@ -45,12 +53,18 @@ export function LevelGlyph({
       title={title}
       className="inline-flex items-end gap-0.5"
     >
-      {Array.from({ length: total }, (_, index) => (
+      {inherited && level === 0 ? (
+        <CircleDot aria-hidden="true" className="size-3 text-muted-foreground" />
+      ) : Array.from({ length: total }, (_, index) => (
         <span
           key={index}
           className={cn(
             "h-2 w-1 rounded-xs",
-            index < level ? "bg-companion" : "bg-muted-foreground/20",
+            index < level
+              ? inherited
+                ? "bg-companion/45"
+                : "bg-companion"
+              : "bg-muted-foreground/20",
           )}
         />
       ))}
@@ -63,7 +77,7 @@ export function LevelMeter<T extends string>({
   options,
   value,
   inherited,
-  unsetLabel = "Default",
+  unsetLabel,
   onChange,
   disabled,
   stretch,
@@ -125,7 +139,10 @@ export function LevelMeter<T extends string>({
         ))}
       </div>
       <span className="text-ui" aria-live="polite">
-        {selected < 0 ? unsetLabel : options[selected].label}
+        {value === null && shown < 0 && (
+          <CircleDot aria-hidden="true" className="mr-1 inline size-3 text-muted-foreground" />
+        )}
+        {selected < 0 ? (unsetLabel ?? defaultLevelLabel(options[shown]?.label)) : options[selected].label}
       </span>
       {value !== null && (
         <button
@@ -152,7 +169,7 @@ export function MenuLevelRow<T extends string>({
   options,
   value,
   inherited,
-  unsetLabel = "Default",
+  unsetLabel,
   onChange,
   onUnset,
   disabled,
@@ -219,7 +236,10 @@ export function MenuLevelRow<T extends string>({
           ))}
         </div>
         <span className="text-ui">
-          {label}: {selected < 0 ? unsetLabel : options[selected].label}
+          {value === null && shown < 0 && (
+            <CircleDot aria-hidden="true" className="mr-1 inline size-3 text-muted-foreground" />
+          )}
+          {label}: {selected < 0 ? (unsetLabel ?? defaultLevelLabel(options[shown]?.label)) : options[selected].label}
         </span>
         {value !== null && onUnset && (
           <button

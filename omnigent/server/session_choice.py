@@ -2005,7 +2005,9 @@ class Choice:
     notes: tuple[dict[str, str], ...] = ()
     permission_tier: str | None = None
     permission_tier_source: PermissionTierSource | None = None
-    effort_source: Literal["explicit", "link", "project_host"] | None = None
+    effort_source: (
+        Literal["explicit", "link", "project_host", "master", "master_native"] | None
+    ) = None
     model_was_omitted: bool = field(default=False, compare=False)
     preset: str | None = field(default=None, compare=False)
 

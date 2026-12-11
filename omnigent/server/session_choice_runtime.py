@@ -1676,21 +1676,26 @@ class CreateChoice:
     drain_lock: DrainLock | None = None
     committed_drain: bool = False
     permission_tier_source: PermissionTierSource = "host_default"
-    inherit_project_effort: bool = False
+    inherit_default_effort: bool = False
     choice_source: Literal["session_choice", "explicit_agent"] = "session_choice"
 
-    async def project_effort(
-        self, app: Any, project_config: dict, host: str, harness: str | None, model: str | None
+    async def default_effort(
+        self, app: Any, project_config: dict | None, harness: str | None, model: str | None
     ) -> str | None:
-        if not self.inherit_project_effort or harness is None:
+        if not self.inherit_default_effort or harness is None:
             return None
+        from omnigent.calling_defaults import load_master
+
         link = self.choice.link
         assert link is not None
-        effort = await asyncio.to_thread(
-            _project_choice_effort,
+        prefs_store = getattr(app.state, "user_preferences_store", None)
+        master = await load_master(self.owner, prefs_store)
+        effort, source = await asyncio.to_thread(
+            _choice_default_effort,
             app,
             project_config,
-            host,
+            master,
+            self.host,
             harness,
             model,
             self.owner,
@@ -1700,7 +1705,7 @@ class CreateChoice:
             self.choice = replace(
                 self.choice,
                 link=link.model_copy(update={"effort": effort}),
-                effort_source="project_host",
+                effort_source=source,
             )
         return effort
 
@@ -1923,15 +1928,16 @@ def _explicit_named_link(
     )
 
 
-def _project_choice_effort(
+def _choice_default_effort(
     app: Any,
-    project_config: dict,
+    project_config: dict | None,
+    master: dict,
     host: str,
     harness: str,
     model: str | None,
     owner: str,
     choice: Choice,
-) -> str | None:
+) -> tuple[str | None, Literal["project_host", "master", "master_native"] | None]:
     from omnigent.calling_defaults import (
         check_offered,
         default_agent_for_host_or_legacy,
@@ -1941,8 +1947,6 @@ def _project_choice_effort(
 
     link = choice.link
     assert link is not None
-    if default_agent_for_host_or_legacy(project_config, host) != link.agent_id:
-        return None
     probe = Conversation(
         id="", created_at=0, updated_at=0, root_conversation_id="", agent_id=link.agent_id
     )
@@ -1951,36 +1955,18 @@ def _project_choice_effort(
     agent_harness = _resolve_harness_impl(
         probe, agent_store=agent_store, agent_cache=agent_cache, preserve_acp_namespace=True
     )
-    if agent_harness != harness:
-        return None
+    if (
+        agent_harness != harness
+        or default_agent_for_host_or_legacy(project_config, host) != link.agent_id
+    ):
+        project_config = None
     prefs_store = getattr(app.state, "user_preferences_store", None)
     controls_doc = None
     if prefs_store is not None and hasattr(prefs_store, "read_agent_controls"):
         raw_controls, unreadable = prefs_store.read_agent_controls(owner)
         if not unreadable:
             controls_doc = raw_controls
-    defaults = resolve_calling(
-        explicit={"agent_id": link.agent_id},
-        explicit_fields={"agent_id"},
-        project_config=project_config,
-        master={},
-        host_id=host,
-        agent_harness=lambda _: harness,
-        agent_controls=controls_doc,
-    )
-    if defaults.effort is None:
-        return None
     groups = read_provider_groups(prefs_store, owner)
-    if link.model is not None and not choice.model_was_omitted and defaults.model is not None:
-        from omnigent.agent_controls import effective_controls
-
-        mapped_default = effective_controls(
-            harness, controls_doc, provider_groups=groups
-        ).map_model(defaults.model)
-        if canonical_model(link.model, groups) != canonical_model(mapped_default, groups):
-            return None
-    elif link.model is not None and not choice.model_was_omitted:
-        return None
 
     catalogs = getattr(app.state, "host_model_catalog_cache_store", None)
     catalog = (
@@ -2011,17 +1997,40 @@ def _project_choice_effort(
     )
     if model_resolution is not None:
         model = model_resolution.model
-    if check_offered(
-        harness=harness,
-        model=model,
-        effort=defaults.effort,
-        catalog=catalog,
-        sources={"model": "explicit", "effort": "project_host"},
-        host_id=host,
-        row_id=model_resolution.row_id if model_resolution is not None else None,
-    ):
-        return None
-    return defaults.effort
+    for config in (project_config, None) if project_config is not None else (None,):
+        defaults = resolve_calling(
+            explicit={"agent_id": link.agent_id},
+            explicit_fields={"agent_id"},
+            project_config=config,
+            master=master if config is None else {},
+            host_id=host,
+            agent_harness=lambda _: harness,
+            agent_controls=controls_doc,
+        )
+        source = defaults.sources["effort"]
+        if defaults.effort is None or source not in ("project_host", "master", "master_native"):
+            continue
+        if source == "project_host" and link.model is not None and not choice.model_was_omitted:
+            from omnigent.agent_controls import effective_controls
+
+            if defaults.model is None:
+                continue
+            mapped_default = effective_controls(
+                harness, controls_doc, provider_groups=groups
+            ).map_model(defaults.model)
+            if canonical_model(link.model, groups) != canonical_model(mapped_default, groups):
+                continue
+        if not check_offered(
+            harness=harness,
+            model=model,
+            effort=defaults.effort,
+            catalog=catalog,
+            sources={"model": "explicit", "effort": source},
+            host_id=host,
+            row_id=model_resolution.row_id if model_resolution is not None else None,
+        ):
+            return defaults.effort, source
+    return None, None
 
 
 @asynccontextmanager
@@ -2033,7 +2042,11 @@ async def admit_create(
     *,
     project: Any = _UNSET,
 ) -> AsyncIterator[CreateChoice | _AdmitBodyOverride | None]:
-    from omnigent.calling_defaults import default_agent_for_host_or_legacy
+    from omnigent.calling_defaults import (
+        default_agent_for_host_or_legacy,
+        load_master,
+        resolve_calling,
+    )
     from omnigent.runner.routing import routing_host_id
     from omnigent.server.auth import LEVEL_READ
     from omnigent.server.routes._auth_helpers import require_access
@@ -2374,9 +2387,27 @@ async def admit_create(
                             settings, link, pool, product, request, host=host, work_type=work.id
                         )
                 else:
+                    configured_model = None
+                    if "model_override" not in body.model_fields_set:
+                        explicit = {"agent_id": body.agent_id}
+                        if catalog_harness is not None:
+                            explicit["harness_override"] = catalog_harness
+                        configured_model = resolve_calling(
+                            explicit=explicit,
+                            explicit_fields=set(explicit),
+                            project_config=project.config if project else None,
+                            master=await load_master(
+                                owner, getattr(app.state, "user_preferences_store", None)
+                            ),
+                            host_id=host,
+                            agent_harness=request.harnesses.get,
+                        ).model
+                    seed = saved_link if saved_link is not None else Link(agent=body.agent_id)
+                    if configured_model is not None:
+                        seed = seed.model_copy(update={"model": configured_model})
                     probe_link = resolved_link(
                         settings,
-                        saved_link if saved_link is not None else Link(agent=body.agent_id),
+                        seed,
                         request,
                     )
                     failure = _paused_skip(settings, probe_link, request, running)
@@ -2393,7 +2424,7 @@ async def admit_create(
                             request,
                         )
                         failure = _paused_skip(settings, probe_link, request, running)
-                    if failure is None:
+                    if failure is None and configured_model is None:
                         _named_chain_link(settings, host, work.id, body.agent_id)
                     link = probe_link
                     model_was_omitted = True
@@ -2537,6 +2568,8 @@ async def admit_create(
                     raise HTTPException(400, "reasoning_effort must be non-empty")
             link = link.model_copy(update={"effort": effort})
             effort_source = "explicit"
+        elif "reasoning_effort" in body.model_fields_set:
+            link = link.model_copy(update={"effort": None})
         elif link.effort is not None:
             effort_source = "link"
         product = request.products.get(link.agent_id)
@@ -2572,9 +2605,13 @@ async def admit_create(
         )
         update_fields: dict[str, Any] = {
             "agent_id": link.agent_id,
-            "model_override": link.model,
-            "reasoning_effort": link.effort,
         }
+        # A named pick with a gap leaves that field to the create resolver.
+        # A routed pick keeps its model and the compatibility rules for effort.
+        if not named or link.model is not None:
+            update_fields["model_override"] = link.model
+        if not named or link.effort is not None:
+            update_fields["reasoning_effort"] = link.effort
         if tier_source == "link":
             update_fields["permission_tier"] = selected_permission_tier
         updated = body.model_copy(update=update_fields)
@@ -2595,8 +2632,8 @@ async def admit_create(
             ),
             plan.lock if not named else None,
             permission_tier_source=tier_source,
-            inherit_project_effort=(
-                body.parent_session_id is not None
+            inherit_default_effort=(
+                not named
                 and link.effort is None
                 and "reasoning_effort" not in body.model_fields_set
             ),

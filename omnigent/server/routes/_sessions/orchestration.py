@@ -19258,14 +19258,16 @@ async def _create_session_from_existing_agent_impl(
         # model / effort from the runner's own member resolution; filling them
         # here would pin a model the worker's spec deliberately left unset.
         apply_calling_defaults=body.sub_agent_name is None,
-        apply_project_calling_defaults=(created_by_session_id is None or independent_j1_default),
+        apply_project_calling_defaults=(
+            created_by_session_id is None
+            or independent_j1_default
+            or effective_choice_source == "explicit_agent"
+        ),
         apply_project_placement_defaults=created_by_session_id is None,
         parent_project=parent_project,
         calling_project=(
             source_project
-            if independent_j1_default
-            and source_project is not None
-            and source_project.archived_at is None
+            if independent_j1_default or effective_choice_source == "explicit_agent"
             else None
         ),
         parent_host_id=parent_host_id,
@@ -19963,6 +19965,7 @@ async def _create_session_from_existing_agent_impl(
         and _parent_for_routing.agent_id == agent.id
         and runner_bound_for_parent
     )
+    block_project = None
     if not is_runner_subagent:
         effective_project_id = project_id or child_project_id
         if effective_project_id is not None and project_store is not None:
@@ -20004,21 +20007,16 @@ async def _create_session_from_existing_agent_impl(
                         else block_host_id
                     ),
                 )
-                if (
-                    choice_admission is not None
-                    and block_host_id is not None
-                    and reasoning_effort is None
-                ):
-                    launch_model = model_override or (
-                        selection_spec.executor.model if selection_spec is not None else None
-                    )
-                    reasoning_effort = await choice_admission.project_effort(
-                        request.app,
-                        block_project.config,
-                        block_host_id,
-                        selected_harness,
-                        launch_model,
-                    )
+        if choice_admission is not None and reasoning_effort is None:
+            launch_model = model_override or (
+                selection_spec.executor.model if selection_spec is not None else None
+            )
+            reasoning_effort = await choice_admission.default_effort(
+                request.app,
+                block_project.config if block_project is not None else None,
+                selected_harness,
+                launch_model,
+            )
     if approval_spec is not None:
         from omnigent.factory.agent_rules import require_spec_keeps_approval
 
@@ -20888,6 +20886,18 @@ async def _create_session_from_existing_agent_impl(
                         initial_labels[label_key] = label_val
     resolved_permission_tier_source: Literal["explicit", "link", "host_default"] | None = None
     if choice_admission is not None:
+        choice_link = choice_admission.choice.link
+        if (
+            choice_link is not None
+            and choice_link.effort is None
+            and project_resolution.effort_source is not None
+            and reasoning_effort is not None
+        ):
+            choice_admission.choice = replace(
+                choice_admission.choice,
+                link=choice_link.model_copy(update={"effort": reasoning_effort}),
+                effort_source=project_resolution.effort_source,
+            )
         if (
             choice_admission.permission_tier_source == "explicit"
             or explicit_permission_application is not None

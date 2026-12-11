@@ -1,4 +1,6 @@
 {
+  "effortDefault": "Default",
+  "effortDefaultWithLevel": "Default ({{level}})",
   "shortcutsGeneral": "General",
   "shortcutsInChats": "In chats",
   "shortcutsNavigation": "Navigation",

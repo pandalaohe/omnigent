@@ -1,4 +1,6 @@
 {
+  "effortDefault": "默认",
+  "effortDefaultWithLevel": "默认（{{level}}）",
   "shortcutsGeneral": "常规",
   "shortcutsInChats": "聊天",
   "shortcutsNavigation": "导航",
