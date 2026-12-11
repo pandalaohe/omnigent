@@ -1,9 +1,10 @@
 """Field-level account/card overrides and recorded valuation fallback."""
 
+from collections.abc import Callable
 from decimal import Decimal
 from fractions import Fraction
 
-from omnigent.llms.context_window import fetch_model_pricing
+from omnigent.llms.context_window import ModelPricing, fetch_model_pricing
 from omnigent.llms.price_source import selected_price, selected_source
 from omnigent.usage.contract import AnalysisRowView
 from omnigent.usage.pricing import PricingBaseline, PurchasedCard
@@ -24,6 +25,10 @@ PRICE_FIELDS = (
 )
 
 
+def builtin_model_price(model: str) -> ModelPricing | None:
+    return fetch_model_pricing(model, cached_only=True)
+
+
 def current_model_prices(models: set[str]) -> dict:
     """Current editor hints; never relabel or replace recorded valuations."""
     result = {}
@@ -31,7 +36,7 @@ def current_model_prices(models: set[str]) -> dict:
         sources = {}
         for name, price in (
             ("imported", selected_price(model)),
-            ("builtin", fetch_model_pricing(model, cached_only=True)),
+            ("builtin", builtin_model_price(model)),
         ):
             sources[name] = (
                 {
@@ -73,6 +78,7 @@ def row_value(
     card: PurchasedCard | None = None,
     card_models: set[str] | None = None,
     recorded: AnalysisRowView | None = None,
+    builtin_price: Callable[[str], ModelPricing | None] = builtin_model_price,
 ) -> Value:
     """Resolve one actual row without changing its recorded valuation."""
     metadata = {"unit": "money", "currency": "USD", "cohort_id": "row", "as_of": row.hour}
@@ -161,7 +167,7 @@ def row_value(
                 return value.model_copy(update={"state": "partial", "high": None})
             return value
     imported = selected_price(row.model)
-    builtin = fetch_model_pricing(row.model, cached_only=True)
+    builtin = builtin_price(row.model)
     import_source = selected_source()
     if imported is not None and imported.price_ref is not None:
         version = imported.price_ref.removeprefix("import:")
