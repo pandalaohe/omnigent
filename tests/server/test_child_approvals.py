@@ -3839,20 +3839,28 @@ async def test_stalled_mirror_still_arms_deadline_and_backstop_restores_card_whi
 
     mirror_entered = threading.Event()
     mirror_release = threading.Event()
+    mirror_finished = threading.Event()
     write_entered = threading.Event()
     write_release = threading.Event()
+    write_finished = threading.Event()
     real_mirror = session_helpers._publish_elicitation_request_to_ancestors
     real_update = tree.store.update_detached_card
 
     def stalled_mirror(store, session_id, event):
         if event.get("params", {}).get("triage", {}).get("state") == "offered":
             mirror_entered.set()
-            assert mirror_release.wait(5)
+            try:
+                assert mirror_release.wait(10)
+            finally:
+                mirror_finished.set()
         return real_mirror(store, session_id, event)
 
     def stalled_update(elicitation_id, **kwargs):
         write_entered.set()
-        assert write_release.wait(5)
+        try:
+            assert write_release.wait(10)
+        finally:
+            write_finished.set()
         return real_update(elicitation_id, **kwargs)
 
     monkeypatch.setattr(
@@ -3871,39 +3879,32 @@ async def test_stalled_mirror_still_arms_deadline_and_backstop_restores_card_whi
         runner_router=None,
     )
     key = (tree.child_id, "elicit_stalled_mirror")
+    task: asyncio.Task[None] | None = None
     try:
         # Card is hidden and deadline is armed immediately even while mirroring is blocked.
-        for _ in range(100):
-            if key in approvals._deadlines and mirror_entered.is_set():
-                break
-            await asyncio.sleep(0)
+        await poll_until_async(mirror_entered.is_set, timeout_s=3)
         assert key in approvals._deadlines
-        assert mirror_entered.is_set()
         task = approvals._deadlines[key]
         await offer_clock.advance(approvals.OFFER_TIMEOUT_S - 60.0, task=task, step=60.0)
+        assert pending_elicitations.display_count(tree.child_id, 1) == 0
         await offer_clock.advance(60.0, step=60.0)
+
         # User gets the card back even while detached storage write and mirroring stall.
-        for _ in range(100):
-            entry = pending_elicitations.lookup(
-                "elicit_stalled_mirror", conversation_id=tree.child_id
-            )
-            if (
-                entry is not None
-                and entry[1]["params"]["triage"]["state"] == "unanswered"
-                and pending_elicitations.display_count(tree.child_id, 1) == 1
-                and not approvals.card_lock(tree.child_id, "elicit_stalled_mirror").locked()
-            ):
-                break
-            await asyncio.sleep(0)
+        await poll_until_async(write_entered.is_set, timeout_s=3)
         entry = pending_elicitations.lookup("elicit_stalled_mirror", conversation_id=tree.child_id)
         assert entry is not None and entry[1]["params"]["triage"]["state"] == "unanswered"
         assert pending_elicitations.display_count(tree.child_id, 1) == 1
         assert not approvals.card_lock(tree.child_id, "elicit_stalled_mirror").locked()
+        assert not mirror_finished.is_set()
+        assert not write_finished.is_set()
     finally:
         mirror_release.set()
         write_release.set()
-        task = approvals._deadlines.get(key)
+        if task is None:
+            task = approvals._deadlines.get(key)
         if task is not None:
+            if not write_entered.is_set():
+                task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
 

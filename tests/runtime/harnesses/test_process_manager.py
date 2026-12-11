@@ -679,7 +679,14 @@ async def test_release_reaps_term_resistant_process_when_graceful_wait_is_cancel
 
 
 @pytest.mark.parametrize("cancel_stage", ["force_wait", "client_close"])
-@pytest.mark.parametrize("operation", ["release", "policy_replacement"])
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "release",
+        "policy_replacement",
+        pytest.param("socket_replacement", marks=pytest.mark.posix_only),
+    ],
+)
 async def test_teardown_cancellation_reaps_process_and_releases_state(
     monkeypatch: pytest.MonkeyPatch,
     cancel_stage: str,
@@ -749,6 +756,8 @@ async def test_teardown_cancellation_reaps_process_and_releases_state(
     )
     manager = HarnessProcessManager()
     manager._started = True
+    if operation == "socket_replacement":
+        endpoint.socket_path = manager._instance_dir / "missing.sock"
     entry = process_manager_module._SubprocessEntry(
         process,
         client,
@@ -796,8 +805,13 @@ async def test_teardown_cancellation_reaps_process_and_releases_state(
     assert not manager.has_active_turn("conv_a")
     assert not (await manager._get_spawn_lock("conv_a")).locked()
     spawn.assert_not_awaited()
-    if operation == "policy_replacement":
-        assert notifications == [("conv_a", "harness_respawn_policy_change", "resp_retired")]
+    if operation != "release":
+        reason = (
+            "harness_respawn_socket_missing"
+            if operation == "socket_replacement"
+            else "harness_respawn_policy_change"
+        )
+        assert notifications == [("conv_a", reason, "resp_retired")]
         replacement = _SubprocessEntry(
             process=Mock(returncode=None),
             client=object(),  # type: ignore[arg-type]
@@ -2757,23 +2771,29 @@ async def test_agent_switch_does_not_overwrite_process_that_survived_teardown(
     monkeypatch.setattr(manager, "_close_entry", _failed_close)
     monkeypatch.setattr(manager, "_spawn_entry", _unexpected_spawn)
 
-    with pytest.raises(RuntimeError, match="survived agent-switch teardown"):
+    with pytest.raises(RuntimeError, match=r"survived teardown \(harness_respawn_agent_switch\)$"):
         await manager.get_client("conv_switch", "openai-agents")
     assert manager._entries["conv_switch"] is entry
     assert spawned is False
 
 
 @pytest.mark.parametrize(
-    "reason",
+    ("reason", "error_pattern"),
     [
-        pytest.param("socket-missing", marks=pytest.mark.posix_only),
-        "ACP-config",
+        pytest.param(
+            "socket-missing",
+            "survived socket-missing teardown$",
+            marks=pytest.mark.posix_only,
+        ),
+        ("ACP-config", r"survived teardown \(harness_respawn_agent_switch\)$"),
     ],
+    ids=["socket-missing", "ACP-config"],
 )
 async def test_respawn_preserves_surviving_entry_after_failed_close(
     short_tmp_parent: Path,
     monkeypatch: pytest.MonkeyPatch,
     reason: str,
+    error_pattern: str,
 ) -> None:
     class Process:
         returncode = None
@@ -2797,6 +2817,8 @@ async def test_respawn_preserves_surviving_entry_after_failed_close(
     )
     manager._entries["conv_retry"] = entry
     manager.mark_in_flight("conv_retry", "resp_original")
+    notify = AsyncMock()
+    manager.set_respawn_hook(notify)
 
     async def failed_close(_entry):
         assert _entry is entry
@@ -2807,7 +2829,7 @@ async def test_respawn_preserves_surviving_entry_after_failed_close(
 
     monkeypatch.setattr(manager, "_close_entry", failed_close)
     monkeypatch.setattr(manager, "_spawn_entry", unexpected_spawn)
-    with pytest.raises(RuntimeError, match=f"survived {reason} teardown"):
+    with pytest.raises(RuntimeError, match=error_pattern):
         await manager.get_client(
             "conv_retry",
             harness,
@@ -2815,6 +2837,7 @@ async def test_respawn_preserves_surviving_entry_after_failed_close(
         )
     assert manager._entries["conv_retry"] is entry
     assert manager.has_active_turn("conv_retry")
+    notify.assert_not_awaited()
 
 
 async def test_failed_retention_close_keeps_activity_token_retryable(

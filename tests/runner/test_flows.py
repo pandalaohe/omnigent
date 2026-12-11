@@ -261,16 +261,24 @@ async def test_send_step_to_own_child_holds_its_wake_until_the_flow_ends(
 
     child = "conv_child"
     server.sessions[child] = {"id": child, "parent_session_id": _SESSION, "labels": {}}
-    async with _client(server) as client:
+
+    async def handle_request(request: httpx.Request) -> httpx.Response:
+        response = await server(request)
+        if (
+            request.method == "POST"
+            and request.url.path == f"/v1/sessions/{child}/events"
+            and server.child_messages == [child]
+        ):
+            # Report the child start before the next tick can try to steer it.
+            assert runner_app.mark_subagent_work_started(child) is not None
+            # Stand in for the runner's delivered-result hook.
+            assert flows.hold_child_wake(_SESSION, child) is True
+        return response
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle_request), base_url="http://server"
+    ) as client:
         await _start(client, {"steps": _send_step(child), "every_s": 0.05, "times": 3})
-        for _ in range(100):
-            if server.child_messages:
-                break
-            await asyncio.sleep(0.01)
-        # The child's turn starts; later ticks steer it through the same work entry.
-        assert runner_app.mark_subagent_work_started(child) is not None
-        # Stands in for the runner's delivered-result hook (runner-app test covers it).
-        assert flows.hold_child_wake(_SESSION, child) is True
         await asyncio.wait_for(server.woken.wait(), timeout=2)
     summary = server.wake_summary()
     assert (summary["reason"], summary["ticks"]) == ("count_done", 3)
