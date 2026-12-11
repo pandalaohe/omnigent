@@ -72,6 +72,34 @@ def stop_env(app, db_uri):
     )
 
 
+def _count_calls(monkeypatch, target):
+    import importlib
+
+    module_name, _, name = target.rpartition(".")
+    module = importlib.import_module(module_name)
+    calls = [0]
+    original = getattr(module, name)
+
+    def counted(*args, **kwargs):
+        calls[0] += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(module, name, counted)
+    return calls
+
+
+def _count_pool_reads(env, monkeypatch):
+    reads = [0]
+    original = env.service.pool_readings
+
+    def counted(*args, **kwargs):
+        reads[0] += 1
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(env.service, "pool_readings", counted)
+    return reads
+
+
 def test_live_refusal_release_and_unknown_fail_open(stop_env):
     env = stop_env
     assert stopped_line(env.app, env.conv).state == "stop"
@@ -180,6 +208,71 @@ async def test_loop_repeats_one_note_and_honors_release_during_round(stop_env, m
 
 
 @pytest.mark.asyncio
+async def test_recovery_after_the_scan_is_rechecked_before_the_cut(stop_env, monkeypatch):
+    env = stop_env
+    post = AsyncMock(return_value={"queued": False})
+    monkeypatch.setattr(env.app.state, "quota_stop_post_event", post)
+    original = env.store.list_conversations
+
+    def recover(**kwargs):
+        page = original(**kwargs)
+        env.service.report_account(
+            RESERVED_USER_LOCAL,
+            "account-a",
+            usage_report(
+                account_product="codex",
+                observed_at=env.now + 1,
+                windows=[
+                    {
+                        "id": "weekly",
+                        "kind": "weekly",
+                        "percent_used": 50,
+                        "window_minutes": 10080,
+                        "resets_at": env.now + 86400,
+                    }
+                ],
+            ),
+            now=env.now + 1,
+        )
+        return page
+
+    monkeypatch.setattr(env.store, "list_conversations", recover)
+    await enforce_stop_lines(env.app)
+    assert post.await_count == 0
+    assert env.store.list_items(env.conv.id).data == []
+
+
+@pytest.mark.asyncio
+async def test_settings_changed_during_the_round_resolve_products_again(stop_env, monkeypatch):
+    env = stop_env
+    post = AsyncMock(return_value={"queued": False})
+    monkeypatch.setattr(env.app.state, "quota_stop_post_event", post)
+    original = env.store.list_conversations
+
+    def edit(**kwargs):
+        page = original(**kwargs)
+        value = {
+            **env.value,
+            "limits": {
+                "account-a": {
+                    "reserve": {**env.value["limits"]["account-a"]["reserve"], "stopPct": 4}
+                }
+            },
+        }
+        env.prefs.replace_session_choice(
+            RESERVED_USER_LOCAL, value, env.prefs.session_choice(RESERVED_USER_LOCAL)["revision"]
+        )
+        return page
+
+    monkeypatch.setattr(env.store, "list_conversations", edit)
+    products = _count_calls(monkeypatch, "omnigent.server.session_choice_runtime.session_products")
+    await enforce_stop_lines(env.app)
+    # The cut maps the session with products of the settings it reads, not the scan's.
+    assert products == [2]
+    assert post.await_count == 1
+
+
+@pytest.mark.asyncio
 async def test_unreachable_stop_retries_next_round(stop_env, monkeypatch):
     env = stop_env
     other = env.store.create_conversation(harness_override="codex-native", runner_id="e" * 32)
@@ -195,7 +288,10 @@ async def test_unreachable_stop_retries_next_round(stop_env, monkeypatch):
 
     post = AsyncMock(side_effect=send)
     monkeypatch.setattr(env.app.state, "quota_stop_post_event", post)
+    products = _count_calls(monkeypatch, "omnigent.server.session_choice_runtime.session_products")
     await enforce_stop_lines(env.app)
+    # Session products resolve once per owner round, however many sessions it stops.
+    assert products == [1]
     assert env.store.list_items(env.conv.id).data == []
     assert len(env.store.list_items(other.id).data) == 1
     await enforce_stop_lines(env.app)
@@ -223,8 +319,10 @@ async def test_lines_route_running_counts_and_no_listing_by_default(stop_env, cl
     assert body["schema"] == 1
     assert body["tiles"]["account-a"]["state"] == "stop"
     assert "running" not in body["tiles"]["account-a"]
+    reads = _count_pool_reads(env, monkeypatch)
     running = await client.get("/v1/me/usage/lines?running=1")
     assert running.json()["tiles"]["account-a"]["running"] == [env.conv.id]
+    assert reads == [1]
 
 
 @pytest.mark.asyncio

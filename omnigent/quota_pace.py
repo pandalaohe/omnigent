@@ -246,7 +246,11 @@ def quota_line(
             parts.append(f"{product}: exhausted ({quota.deciding_window})")
         else:
             window = next((w for w in quota.windows if w.label == quota.deciding_window), None)
-            left = f", resets in {window.time_left_s / 3600:.1f}h" if window else ""
+            left = (
+                f", {window.remaining_pct:.0f}% left, resets in {window.time_left_s / 3600:.1f}h"
+                if window
+                else ""
+            )
             detail = f"{quota.pace_pct:g}% pace ({quota.deciding_window}{left})"
             parts.append(f"{product}: {quota.state} {detail}")
     parts.extend(

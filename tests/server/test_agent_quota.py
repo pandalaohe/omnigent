@@ -679,6 +679,50 @@ def test_push_value_and_percent_windows_stay_out_of_agents(service):
     assert overview.agents["codex"]["reason"] == "no_report"
 
 
+@pytest.mark.parametrize(
+    ("window", "state", "window_state"),
+    [
+        # Amount-only card at its limit: empty until the reset whatever its length.
+        (
+            {"id": "card", "used_value": 50, "limit_value": 50, "resets_at": NOW + 3600},
+            "exhausted",
+            "exhausted",
+        ),
+        # Named periods without window_minutes take their nominal length.
+        (
+            {"id": "7d", "kind": "weekly", "percent_used": 20, "resets_at": NOW + 86400},
+            "ok",
+            "ok",
+        ),
+        (
+            {
+                "id": "month",
+                "kind": "monthly",
+                "used_value": 10,
+                "limit_value": 40,
+                "resets_at": NOW + 86400,
+            },
+            "ok",
+            "ok",
+        ),
+        # A partial window of unknown length still has no pace.
+        (
+            {"id": "card", "used_value": 10, "limit_value": 40, "resets_at": NOW + 3600},
+            "unknown",
+            "unknown",
+        ),
+    ],
+)
+def test_windows_without_length_or_percent_still_decide_state(
+    service, window, state, window_state
+):
+    service.report_account(OWNER, "gw", usage_report(windows=[window]), now=NOW)
+
+    tile = account(service.overview(OWNER, now=NOW), "gw")
+    assert (tile.state, tile.windows[0].state) == (state, window_state)
+    assert tile.windows[0].window_minutes is None
+
+
 def test_linked_account_replaces_native_tile_and_projects_to_routing(service):
     service.report(OWNER, None, "codex", snapshot(), now=NOW)
     service.report_account(OWNER, "gw", usage_report(account_product="codex"), now=NOW)

@@ -351,6 +351,24 @@ def _window_reading_fresh(reading: dict[str, Any], now: float) -> bool:
     return not reading.get("withdrawn") and _fresh(reading, now)
 
 
+# Nominal lengths for named periods a source reports without window_minutes.
+_KIND_MINUTES = {"daily": 1440, "weekly": 10080, "weekly_model": 10080, "monthly": 43200}
+
+
+def _quota_window_inputs(window: UsageWindow, now: float) -> tuple[float | None, float]:
+    """Used percent and length for pace, filled from amounts and the period kind."""
+    used = window.percent_used
+    if used is None and window.used_value is not None and window.limit_value:
+        used = max(0.0, min(100.0, window.used_value / window.limit_value * 100))
+    minutes = window.window_minutes or _KIND_MINUTES.get(window.kind)
+    if minutes:
+        return used, float(minutes) * 60
+    # An empty window is exhausted until its reset whatever its length.
+    if used is not None and used >= 100 and window.resets_at is not None:
+        return used, max(1.0, float(window.resets_at) - now)
+    return used, 0.0
+
+
 def _fresh_routing_snapshot(snapshot: dict[str, Any], now: float) -> dict[str, Any] | None:
     if not snapshot.get("per_window_timing"):
         return snapshot if _fresh(snapshot, now) else None
@@ -2943,16 +2961,6 @@ class AgentQuotaService:
         from omnigent.harness_plugins import native_agents
 
         missing = AgentQuota("unknown", None, None, (), reason="no_report")
-        if include_marks and self.usage_enabled and self.hours_store is not None:
-            try:
-                projected = self.activity(
-                    owner, range_key="h24", now=now, record_evidence=record_evidence
-                )
-                marks = {item["account"]: item["error_mark"] for item in projected["accounts"]}
-                for account in accounts:
-                    account.mark = marks.get(account.id)
-            except Exception:
-                _logger.warning("Could not read usage error marks", exc_info=True)
         if record_evidence and self.event_store is not None:
             self.event_store.record_quota_tiers(owner, accounts, tiers, now)
         if display_source_rejections:
@@ -2978,7 +2986,7 @@ class AgentQuotaService:
                     else None
                 )
                 account.freshness = "old" if account.read_at is not None else "none"
-        return UsageOverview(
+        result = UsageOverview(
             generated_at=now,
             tiers=asdict(tiers),
             accounts=accounts,
@@ -2986,6 +2994,22 @@ class AgentQuotaService:
                 agent.key: asdict(quotas.get(agent.key, missing)) for agent in native_agents()
             },
         )
+        if include_marks and self.usage_enabled and self.hours_store is not None:
+            # The marks fold reads the display view; reuse this one when it is that view.
+            try:
+                projected = self.activity(
+                    owner,
+                    range_key="h24",
+                    now=now,
+                    record_evidence=record_evidence,
+                    overview=result if display_source_rejections else None,
+                )
+                marks = {item["account"]: item["error_mark"] for item in projected["accounts"]}
+                for account in accounts:
+                    account.mark = marks.get(account.id)
+            except Exception:
+                _logger.warning("Could not read usage error marks", exc_info=True)
+        return result
 
     def _activity_meters(self, owner: str) -> dict[tuple[str, str], set[str | None]]:
         from omnigent.runtime.instruction_layers import quota_product_for_harness
@@ -3037,12 +3061,14 @@ class AgentQuotaService:
         board_accounts: set[str] | None = None,
         now: float | None = None,
         record_evidence: bool = True,
+        overview: UsageOverview | None = None,
     ) -> dict[str, Any]:
         now = time.time() if now is None else now
         zone = ZoneInfo(tz)
-        overview = self.overview(
-            owner, now=now, include_marks=False, record_evidence=record_evidence
-        )
+        if overview is None:
+            overview = self.overview(
+                owner, now=now, include_marks=False, record_evidence=record_evidence
+            )
         fees = None
         if (
             account is not None
@@ -3735,7 +3761,13 @@ class AgentQuotaService:
         return issues
 
     def tile_lines(
-        self, owner: str, *, now: float | None = None, settings=None, choice_state=None
+        self,
+        owner: str,
+        *,
+        now: float | None = None,
+        settings=None,
+        choice_state=None,
+        readings: dict[str, UsageAccountView] | None = None,
     ) -> dict:
         from dataclasses import asdict
 
@@ -3746,7 +3778,8 @@ class AgentQuotaService:
         now = time.time() if now is None else now
         if settings is None:
             settings = read_collab_settings(self.preferences, owner).session_choice
-        readings = self.pool_readings(QuotaContext(owner, None), now=now)
+        if readings is None:
+            readings = self.pool_readings(QuotaContext(owner, None), now=now)
         if choice_state is not None:
             readings = choice_state.quota_readings(owner, readings, now)
         floors = self.preferences.choice_floor_off(owner) if self.preferences else {}
@@ -3783,9 +3816,11 @@ class AgentQuotaService:
         now = time.time() if now is None else now
         groups = read_provider_groups(self.preferences, context.owner_id)
         result: dict[str, UsageAccountView] = {}
+        # Selection reads no error marks; skip the 24-hour activity fold behind them.
         for tile in self.overview(
             context.owner_id,
             now=now,
+            include_marks=False,
             display_source_rejections=False,
             record_evidence=record_evidence,
         ).accounts:
@@ -4164,8 +4199,7 @@ class AgentQuotaService:
         quota_windows = [
             Window(
                 window.id,
-                window.percent_used,
-                float(window.window_minutes or 0) * 60,
+                *_quota_window_inputs(window, now),
                 window.resets_at,
                 readings.get(window.id, {}).get("captured_at") or now,
             )

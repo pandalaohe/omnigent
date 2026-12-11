@@ -21,11 +21,18 @@ def usage_models(
     host_id: str | None = None,
     **range_options: Any,
 ) -> dict[str, Any]:
-    overview = service.overview(owner, include_marks=False)
+    overview = service.overview(owner, include_marks=False, now=range_options.pop("now", None))
     account = next((view for view in overview.accounts if view.id == account_id), None)
     if account is None:
         raise LookupError("Usage account not found")
-    activity = service.activity(owner, account=account_id, include_models=True, **range_options)
+    activity = service.activity(
+        owner,
+        account=account_id,
+        include_models=True,
+        now=overview.generated_at,
+        overview=overview,
+        **range_options,
+    )
     amount = next((item for item in activity["accounts"] if item["account"] == account_id), {})
     used = {item["model"]: item for item in amount.get("models", [])}
     rows: dict[str, dict[str, Any]] = {}
