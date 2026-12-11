@@ -156,7 +156,7 @@ export function TaskBoardHistoryChart({
             <i style={{ background: project === "other" ? "var(--fg3)" : projectColor(project) }}>
               {project === "other" ? "…" : projectLabel(project).slice(0, 1)}
             </i>
-            {project === "other" ? t("hq.chart.other") : projectLabel(project)}
+            <span>{project === "other" ? t("hq.chart.other") : projectLabel(project)}</span>
           </button>
         ))}
         <small className="hint">{t("hq.chart.hint")}</small>
