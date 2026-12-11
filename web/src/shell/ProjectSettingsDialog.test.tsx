@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
 
 import type * as AgentLabelsModule from "@/lib/agentLabels";
+import type * as CallingDefaultsModule from "@/lib/callingDefaults";
 import { ProjectSettingsDialog } from "./ProjectSettingsDialog";
 import { readCallingDefaults } from "@/lib/callingDefaults";
 import { writeAlwaysUseWorktree } from "@/lib/worktreeDefaultPreferences";
@@ -45,7 +46,7 @@ vi.mock("@/lib/projectsApi", () => ({
   updateProjectConfig: vi.fn(),
 }));
 vi.mock("@/lib/callingDefaults", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/callingDefaults")>();
+  const actual = await importOriginal<typeof CallingDefaultsModule>();
   return {
     ...actual,
     saveCallingDefaults: (

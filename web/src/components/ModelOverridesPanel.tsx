@@ -96,8 +96,8 @@ function ReplacementPicker({
   });
   const models = known.flatMap((catalog) => catalog.models);
   const options = row.replacement_ids.map((id) => {
-    const model = models.find((candidate) => candidate.id === id || candidate.model === id);
-    return { key: id, label: model ? nativeModelLabel(model) : id };
+    const match = models.find((candidate) => candidate.id === id || candidate.model === id);
+    return { key: id, label: match ? nativeModelLabel(match) : id };
   });
   if (!options.length)
     return (
@@ -151,7 +151,9 @@ export function ModelOverridesPanel({
     | null
   >(null);
   const [feedback, setFeedback] = useState("");
-  const [results, setResults] = useState<{ name: string; status: string; reason?: string }[]>([]);
+  const [results, setResults] = useState<
+    { projectId: string; name: string; status: string; reason?: string }[]
+  >([]);
   const [error, setError] = useState("");
   const refresh = useMutation({ mutationFn: () => refreshCallingDefaultCatalogs(client) });
   const updateList = async () => {
@@ -235,8 +237,8 @@ export function ModelOverridesPanel({
               {feedback}
             </p>
           )}
-          {results.map((result, index) => (
-            <p key={index} className="text-xs text-muted-foreground">
+          {results.map((result) => (
+            <p key={result.projectId} className="text-xs text-muted-foreground">
               {result.name} · {result.status}
               {result.reason ? " · " + result.reason : ""}
             </p>
@@ -312,12 +314,14 @@ export function ModelOverridesPanel({
                         }),
                       );
                       setResults(
-                        result.results.map((result) => ({
+                        result.results.map((projectResult) => ({
+                          projectId: projectResult.project_id,
                           name:
-                            review.rows.find((row) => row.target.project_id === result.project_id)
-                              ?.name ?? result.project_id,
-                          status: result.status,
-                          reason: result.reason,
+                            review.rows.find(
+                              (row) => row.target.project_id === projectResult.project_id,
+                            )?.name ?? projectResult.project_id,
+                          status: projectResult.status,
+                          reason: projectResult.reason,
                         })),
                       );
                       setReview(null);

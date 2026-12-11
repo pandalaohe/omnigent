@@ -51,6 +51,7 @@ export async function listModelOverrides(): Promise<ModelOverrideRow[]> {
   const rows: ModelOverrideRow[] = [];
   let after: string | null = null;
   do {
+    // oxlint-disable-next-line no-await-in-loop -- Each response supplies the next cursor.
     const page: ModelOverridePage = await request<ModelOverridePage>(
       after ? `${endpoint}?after=${encodeURIComponent(after)}` : endpoint,
     );

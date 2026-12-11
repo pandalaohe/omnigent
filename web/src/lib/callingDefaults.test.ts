@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type * as IdentityModule from "./identity";
 
 const { queuePatchMock } = vi.hoisted(() => ({ queuePatchMock: vi.fn() }));
 const { accountFetch, accountFence } = vi.hoisted(() => ({
@@ -7,7 +8,7 @@ const { accountFetch, accountFence } = vi.hoisted(() => ({
 }));
 vi.mock("./userPreferencesSync", () => ({ queueUserPreferencePatch: queuePatchMock }));
 vi.mock("./identity", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("./identity")>()),
+  ...(await importOriginal<typeof IdentityModule>()),
   authenticatedFetch: accountFetch,
   captureIdentityFence: () => accountFence,
 }));

@@ -14,6 +14,7 @@ import type { CustomAgent } from "@/lib/customAgentsApi";
 import type { HarnessCapability } from "@/lib/agentLabels";
 import type * as AgentLabels from "@/lib/agentLabels";
 import type * as AgentControlsApi from "@/lib/agentControlsApi";
+import type * as CallingDefaultsModule from "@/lib/callingDefaults";
 import type * as CustomAgentsApi from "@/lib/customAgentsApi";
 import { Link, useLocation } from "@/lib/routing";
 import App from "@/App";
@@ -22,7 +23,7 @@ import { InstalledAgentPreferences } from "@/pages/settings/AgentDetailPreferenc
 import { setProjectHostAgent } from "@/lib/projectHostAgents";
 
 vi.mock("@/lib/callingDefaults", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("@/lib/callingDefaults")>();
+  const actual = await importOriginal<typeof CallingDefaultsModule>();
   return {
     ...actual,
     saveCallingDefaults: (

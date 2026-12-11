@@ -1670,7 +1670,7 @@ export function ContextUsageSettings() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [registryReady, registry.items, preferences, sessionAddedGroups]);
 
-  const { groups, columns, rowById, entries } = useMemo(() => {
+  const { groups, columns, rowById } = useMemo(() => {
     const listed = usageContextRows(preferences).filter((entry) => {
       if (!registryReady) return true;
       const item = registryItemFor(registry.items, entry);
@@ -1683,7 +1683,6 @@ export function ContextUsageSettings() {
     const grouped = contextGroups(listed, registry.items);
     const rows = [ALL_ROW, ...grouped.flatMap((group) => [group.agent, ...group.models])];
     return {
-      entries: listed,
       groups: grouped,
       columns: hostColumns(hosts, preferences, liveHostId),
       rowById: new Map(rows.map((row) => [row.id, row])),

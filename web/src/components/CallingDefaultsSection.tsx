@@ -511,20 +511,21 @@ export function CallingDefaultsSection() {
             <details className="space-y-2 rounded-lg border p-3 text-sm">
               <summary className="cursor-pointer">{interfaceText("overrideLegacyDrafts")}</summary>
               <p className="text-muted-foreground">{interfaceText("overrideLegacyDraftsHelp")}</p>
-              {earlierDrafts.map((draft, index) => {
+              {earlierDrafts.map((draft) => {
                 if (!draft || typeof draft !== "object") return null;
                 return (
-                  <div key={index} className="space-y-1">
+                  <div key={JSON.stringify(draft)} className="space-y-1">
                     {Object.entries(draft).flatMap(([hostId, rows]) => {
                       if (!rows || typeof rows !== "object") return [];
-                      return Object.entries(rows).map(([harness, fields]) => {
-                        if (!fields || typeof fields !== "object") return null;
+                      return Object.entries(rows).map(([harness, values]) => {
+                        if (!values || typeof values !== "object") return null;
                         return (
                           <p key={`${hostId}/${harness}`} className="break-all">
-                            {hosts?.find((host) => host.host_id === hostId)?.name ?? hostId} ·{" "}
-                            {harness}
+                            {hosts?.find((candidate) => candidate.host_id === hostId)?.name ??
+                              hostId}{" "}
+                            · {harness}
                             {" · "}
-                            {Object.entries(fields)
+                            {Object.entries(values)
                               .filter(
                                 ([, value]) =>
                                   typeof value === "string" || typeof value === "boolean",
