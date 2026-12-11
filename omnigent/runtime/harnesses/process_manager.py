@@ -1383,6 +1383,22 @@ class HarnessProcessManager:
         # identity-match the turn it is about to cancel.
         replaced_response_id: str | None = None
 
+        async def retire_for_respawn(entry: _SubprocessEntry, reason: str) -> bool:
+            nonlocal respawn_reason, replaced_response_id
+            response_id = self._in_flight_response_ids.get(conversation_id)
+            closed = False
+            try:
+                closed = await self._close_entry(entry)
+                return closed
+            finally:
+                # Teardown can confirm exit and then re-raise cancellation.
+                # Keep a surviving process and its response registered for retry.
+                if closed or entry.exit_confirmed:
+                    self._entries.pop(conversation_id, None)
+                    self._in_flight_response_ids.pop(conversation_id, None)
+                    respawn_reason = reason
+                    replaced_response_id = response_id
+
         async def notify_replaced_turn() -> None:
             # Notify only the displaced response after releasing the spawn lock;
             # recovery may re-enter get_client to deliver its interrupt.
@@ -1436,7 +1452,6 @@ class HarnessProcessManager:
                 and not entry.endpoint.socket_path.exists()
             ):
                 refuse_when_shutting_down()
-                replaced_response_id = self._in_flight_response_ids.get(conversation_id)
                 _logger.warning(
                     "harness %s for conversation %s lost its socket; respawning",
                     entry.harness,
@@ -1448,18 +1463,18 @@ class HarnessProcessManager:
                             "harness": entry.harness,
                             "pid": entry.process.pid,
                             "socket_path": str(entry.endpoint.socket_path),
-                            "tracked_response_id": replaced_response_id,
+                            "tracked_response_id": self._in_flight_response_ids.get(
+                                conversation_id
+                            ),
                         },
                     },
                 )
-                if not await self._close_entry(entry):
+                if not await retire_for_respawn(entry, "harness_respawn_socket_missing"):
                     raise RuntimeError(
                         f"harness for conversation {conversation_id!r} "
                         "survived socket-missing teardown"
                     )
-                self._in_flight_response_ids.pop(conversation_id, None)
                 entry = None
-                respawn_reason = "harness_respawn_socket_missing"
             if entry is not None and entry.process.returncode is not None:
                 if harness != "any":
                     refuse_when_shutting_down()
@@ -1554,14 +1569,11 @@ class HarnessProcessManager:
                     respawn_reason = "harness_respawn_model_switch"
             if entry is not None and respawn_reason is not None:
                 refuse_when_shutting_down()
-                replaced_response_id = self._in_flight_response_ids.get(conversation_id)
-                if not await self._close_entry(entry):
+                if not await retire_for_respawn(entry, respawn_reason):
                     raise RuntimeError(
                         f"harness for conversation {conversation_id!r} "
                         f"survived teardown ({respawn_reason})"
                     )
-                self._entries.pop(conversation_id, None)
-                self._in_flight_response_ids.pop(conversation_id, None)
                 entry = None
             if entry is None:
                 if harness == "any":
