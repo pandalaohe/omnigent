@@ -404,7 +404,7 @@ it("sums the period counters, usage and account spend in the History summary", a
   const summary = await screen.findByRole("region", { name: "Summary" });
   // KPI strip: the period's task split, all-time progress, period time, attributed and account cost.
   const kpis = summary.querySelector(".hq-kpis") as HTMLElement;
-  await within(kpis).findByText("2 projects · 2 series");
+  await within(kpis).findByText(/2 Projects · 2 series/);
   expect(within(kpis).getByText("6")).toBeTruthy();
   expect(within(kpis).getByText("71%")).toBeTruthy();
   expect(within(kpis).getByText("2h")).toBeTruthy();
@@ -505,7 +505,7 @@ it("opens the former Log view as History on the Query tab without querying tasks
   fireEvent.click(subTabs[1]);
   const summary = await screen.findByRole("region", { name: "Summary" });
   await within(summary.querySelector(".hq-kpis") as HTMLElement).findByText(
-    "1 projects · 1 series",
+    /1 Projects · 1 series/,
   );
   expect(summary.querySelectorAll(".s-project")).toHaveLength(1);
   expect(summary.textContent).toContain("—");
@@ -649,7 +649,7 @@ it("queries history through the real page and opens an archived task", async () 
       "Per-project cost and running time are partial because usage reached the server row limit.",
     ),
   ).toBeTruthy();
-  expect(within(summaryRegion).getByText("1 projects · 1 series")).toBeTruthy();
+  expect(within(summaryRegion).getByText(/1 Projects · 1 series/)).toBeTruthy();
   const countsCalls = mocks.tasks.mock.calls
     .map(([path]) => new URL(path, "https://example.test"))
     .filter((url) => url.pathname === "/v1/me/tasks/counts");

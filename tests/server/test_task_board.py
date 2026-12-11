@@ -1723,10 +1723,12 @@ def _closed_task(uid, *, progress="completed", closed=STAMP, group=("g1", "Group
 
 def test_close_counts_split_outcomes_and_reopen_moves(store):
     """Close-hour counters keep done / failed / cancelled and follow reopen + re-close."""
-    done = store.native_create("owner", "user:owner", {"title": "A", "project": "p1"})
-    dropped = store.native_create("owner", "user:owner", {"title": "B", "project": "p1"})
-    other = store.native_create("owner", "user:owner", {"title": "C", "project": "p2"})
-    store.native_create("owner", "user:owner", {"title": "D", "project": "p1"})
+    # Native task projects are project ids, which are uuid hex keys.
+    p1, p2 = "1" * 32, "2" * 32
+    done = store.native_create("owner", "user:owner", {"title": "A", "project": p1})
+    dropped = store.native_create("owner", "user:owner", {"title": "B", "project": p1})
+    other = store.native_create("owner", "user:owner", {"title": "C", "project": p2})
+    store.native_create("owner", "user:owner", {"title": "D", "project": p1})
     store.native_close("owner", "user:owner", done["uid"], "done")
     store.native_close("owner", "user:owner", dropped["uid"], "cancelled")
     store.native_close("owner", "user:owner", other["uid"], "done")
@@ -1741,8 +1743,8 @@ def test_close_counts_split_outcomes_and_reopen_moves(store):
     assert counts["opened"] == 4
     # The distinct-series count costs an item read, so it stays opt-in and bounded.
     assert counts["groups"] is None
-    # Native closes use the live clock, so the window follows it too; their tasks
-    # carry no series, which is one distinct (empty) key.
+    # Native closes use the live clock, so the window follows it too; tasks without a
+    # series fall in their project's default series, so the two projects count twice.
     live = datetime.now(UTC)
     bounded = store.read_counts(
         "owner",
@@ -1750,17 +1752,17 @@ def test_close_counts_split_outcomes_and_reopen_moves(store):
         before=utc_text((live + timedelta(minutes=5)).timestamp()),
         include_groups=True,
     )
-    assert bounded["groups"] == 1
+    assert bounded["groups"] == 2
     assert {
         row["project"]: (row["closed"], row["done"], row["cancelled"])
         for row in counts["projects"]
-    } == {"p1": (2, 1, 1), "p2": (1, 1, 0)}
+    } == {p1: (2, 1, 1), p2: (1, 1, 0)}
 
     store.native_reopen("owner", "user:owner", done["uid"])
-    reopened = store.read_counts("owner", project="p1")
+    reopened = store.read_counts("owner", project=p1)
     assert (reopened["closed"], reopened["done"], reopened["cancelled"]) == (1, 0, 1)
     store.native_close("owner", "user:owner", done["uid"], "done")
-    again = store.read_counts("owner", project="p1")
+    again = store.read_counts("owner", project=p1)
     assert (again["closed"], again["done"], again["cancelled"]) == (2, 1, 1)
 
     # Day bucket at a whole-hour local offset: one row per project for the local day.
@@ -1779,12 +1781,12 @@ def test_close_counts_split_outcomes_and_reopen_moves(store):
         (row["day"], row["project"]): (row["closed"], row["done"], row["cancelled"])
         for row in daily["days"]
     } == {
-        (day, "p1"): (2, 1, 1),
-        (day, "p2"): (1, 1, 0),
+        (day, p1): (2, 1, 1),
+        (day, p2): (1, 1, 0),
     }
     # The same closes fall on the previous local day at UTC+0 only if they crossed its day
     # boundary; at offset 0 the row's day is the UTC day of the close.
-    utc_daily = store.read_counts("owner", project="p1", bucket="day", tz_offset_minutes=0)
+    utc_daily = store.read_counts("owner", project=p1, bucket="day", tz_offset_minutes=0)
     assert sum(row["closed"] for row in utc_daily["days"]) == 2
 
     # A window outside the closes returns no day rows.

@@ -206,7 +206,8 @@ function SummaryKpi({
           <i style={{ width: `${Math.max(0, Math.min(100, track))}%` }} />
         </div>
       )}
-      {children ?? (note ? <small>{note}</small> : null)}
+      {children}
+      {note ? <small className="hq-kpi-note">{note}</small> : null}
     </div>
   );
 }

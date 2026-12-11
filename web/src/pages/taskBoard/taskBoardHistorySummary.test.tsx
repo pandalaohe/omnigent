@@ -212,7 +212,7 @@ it("orders project rows by the chosen sort and filters by cost", async () => {
   const order = () =>
     [...view.container.querySelectorAll(".s-project")].map((row) => row.textContent ?? "");
   expect(order()[0]).toContain("tracker");
-  fireEvent.click(screen.getByRole("radio", { name: "Highest cost" }));
+  fireEvent.click(screen.getByRole("radio", { name: "Costliest" }));
   await waitFor(() => expect(order()[0]).toContain("quiet"));
   fireEvent.click(screen.getByRole("radio", { name: "≥ $10" }));
   await waitFor(() => expect(order()).toHaveLength(2));
@@ -222,8 +222,10 @@ it("expands a project into series, tasks and sessions", async () => {
   mockServer();
   const view = renderHistory();
   const summary = await openSummary();
+  // Counts arrive after the region, so the first project row appears a tick later.
+  await waitFor(() => expect(summary.querySelector(".s-project")).toBeTruthy());
   const project = summary.querySelector(".s-project") as HTMLElement;
-  fireEvent.click(within(project).getByRole("button", { name: /tracker/ }));
+  fireEvent.click(project.querySelector(".s-row") as HTMLElement);
   const series = await within(project).findByRole("button", { name: /Series One/ });
   fireEvent.click(series);
   expect(await within(project).findByRole("button", { name: /Ship the summary/ })).toBeTruthy();
@@ -252,6 +254,7 @@ it("opens the query sub-tab with the project filter from a project row", async (
   mockServer();
   renderHistory();
   const summary = await openSummary();
+  await waitFor(() => expect(summary.querySelector(".s-project")).toBeTruthy());
   const project = summary.querySelector(".s-project") as HTMLElement;
   fireEvent.click(within(project).getByRole("button", { name: "Query this project's tasks" }));
   const mode = await screen.findByRole("radiogroup", { name: "History view" });
@@ -272,10 +275,33 @@ it("filters with a legend chip and adds a custom range chip on drag", async () =
   mockServer();
   renderHistory();
   const summary = await openSummary();
-  const legend = summary.querySelector(".hc-h")!;
-  fireEvent.click(within(legend as HTMLElement).getByRole("button", { name: /tracker/ }));
-  await waitFor(() => expect(screen.getByText(/1 projects/)).toBeTruthy());
-  const chart = summary.querySelector(".hc svg")!;
+  const legendOf = () => summary.querySelector(".hc-h") as HTMLElement;
+  await waitFor(() => expect(legendOf().querySelectorAll("button").length).toBeGreaterThan(0));
+  let settled = legendOf().innerHTML;
+  // The chart re-renders as the year read lands, so click once its markup settles.
+  await waitFor(() => {
+    const markup = legendOf().innerHTML;
+    if (markup !== settled) {
+      settled = markup;
+      throw new Error("legend still rendering");
+    }
+  });
+  fireEvent.click(within(legendOf()).getByRole("button", { name: /tracker/ }));
+  // The legend chip is the project filter: only the picked project keeps a row.
+  await waitFor(() => expect(summary.querySelectorAll(".s-project")).toHaveLength(1));
+  const chart = summary.querySelector(".hc svg") as SVGElement;
+  // jsdom reports a zero-size box; give the chart its drawn width so a drag maps days.
+  vi.spyOn(chart, "getBoundingClientRect").mockReturnValue({
+    x: 0,
+    y: 0,
+    left: 0,
+    top: 0,
+    right: 800,
+    bottom: 200,
+    width: 800,
+    height: 200,
+    toJSON: () => ({}),
+  } as DOMRect);
   fireEvent.pointerDown(chart, { clientX: 100 });
   fireEvent.pointerMove(chart, { clientX: 400 });
   fireEvent.pointerUp(chart, { clientX: 400 });
