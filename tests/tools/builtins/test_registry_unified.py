@@ -188,6 +188,11 @@ def test_builtin_names_size_matches_registry() -> None:
                 "sys_task",
                 "sys_attention",
                 "sys_digest",
+                "sys_mcp_service_list",
+                "sys_mcp_service_get",
+                "sys_mcp_service_test",
+                "sys_mcp_service_upsert",
+                "sys_mcp_service_delete",
             }
             | ADVANCED_BROWSER_TOOL_NAMES
         )
