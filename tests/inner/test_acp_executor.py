@@ -4798,15 +4798,20 @@ def test_ordered_prompt_blocks_preserve_text_image_text_order() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("command", ["example-agent", "agy acp --stdio"])
 async def test_windows_acp_spawn_hides_window_and_keeps_process_group(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, command: str
 ) -> None:
     import subprocess
     from types import SimpleNamespace
 
     from omnigent.inner import acp_executor
 
-    executor = AcpExecutor(AcpAgentConfig(command="example-agent"), cwd=str(tmp_path))
+    executor = AcpExecutor(AcpAgentConfig(command=command), cwd=str(tmp_path))
+    resolved = [r"C:\Program Files\agent\agent.exe", *command.split()[1:]]
+    monkeypatch.setattr(
+        acp_executor, "resolve_windows_command_argv", lambda *_args, **_kwargs: (resolved, {})
+    )
     no_window = 0x08000000
     new_group = 0x00000200
     monkeypatch.setattr(subprocess, "CREATE_NO_WINDOW", no_window, raising=False)
@@ -4826,9 +4831,22 @@ async def test_windows_acp_spawn_hides_window_and_keeps_process_group(
     monkeypatch.setattr(executor, "_read_stdout", AsyncMock())
     monkeypatch.setattr(executor, "_read_stderr", AsyncMock())
 
-    await executor._start_process()
+    try:
+        await executor._start_process()
+    finally:
+        executor._cleanup_agy_runtime_temp_dir()
 
     spawn.assert_awaited_once()
+    expected = resolved
+    if command.startswith("agy "):
+        expected = [
+            sys.executable,
+            "-I",
+            "-m",
+            "omnigent.terminals.windows_desktop_launcher",
+            *resolved,
+        ]
+    assert list(spawn.await_args.args) == expected
     kwargs = spawn.await_args.kwargs
     assert kwargs["creationflags"] == no_window | new_group
     assert all(kwargs[name] == asyncio.subprocess.PIPE for name in ("stdin", "stdout", "stderr"))
