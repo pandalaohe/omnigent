@@ -126,7 +126,7 @@ async def test_supported_shells_lease_the_file_environment_and_retire_failures(
             environment.isolated_shell.assert_not_awaited()
         else:
             environment.isolated_shell.assert_awaited_once_with(
-                command="example", timeout=7, launcher="/supported/bwrap"
+                command="example", timeout=7, launcher="/supported/bwrap", env_overrides=None
             )
         environment.shell.assert_not_awaited()
         assert len(environments) == 1
@@ -144,6 +144,33 @@ async def test_supported_shells_lease_the_file_environment_and_retire_failures(
         await registry.cleanup_session("shell-request")
     for environment in environments:
         environment.close.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+async def test_a_pi_isolated_shell_receives_its_session_identity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    environments = _fake_environments(monkeypatch, tmp_path)
+    registry = SessionResourceRegistry()
+    try:
+        result = await _execute_os_env_tool(
+            "sys_os_shell",
+            {"command": "example", "timeout": 7},
+            agent_spec=_spec(tmp_path),
+            conversation_id="conv_pi",
+            resource_registry=registry,
+            effective_harness="pi",
+        )
+        assert json.loads(result) == {"stdout": "isolated", "exit_code": 0}
+        environments[0].isolated_shell.assert_awaited_once_with(
+            command="example",
+            timeout=7,
+            launcher="/supported/bwrap",
+            env_overrides={"PI_SESSION_ID": "conv_pi"},
+        )
+        environments[0].shell.assert_not_awaited()
+    finally:
+        await registry.cleanup_session("conv_pi")
 
 
 @pytest.mark.asyncio

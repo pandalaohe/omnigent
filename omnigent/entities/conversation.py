@@ -391,6 +391,11 @@ class StartupInputOptions(BaseModel):
     receipt_deadline: SkipJsonSchema[float | None] = Field(default=None, exclude=True)
     #: What sent the input without anyone typing it, e.g. ``"ticket_update"``.
     automatic: str | None = None
+    # Server-stamped notice provenance the event route accepted, restored on replay:
+    # the server's own notice, its transcript marker, and its runner notice marker.
+    runtime_notice: SkipJsonSchema[bool] = Field(default=False, exclude_if=lambda value: not value)
+    notice_item: SkipJsonSchema[bool] = Field(default=False, exclude_if=lambda value: not value)
+    notice_turn: SkipJsonSchema[bool] = Field(default=False, exclude_if=lambda value: not value)
 
 
 # Longest message phase or origin label kept, e.g. Codex ``"partial_answer"``.

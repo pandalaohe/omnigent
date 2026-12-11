@@ -15288,20 +15288,20 @@ async def _execute_os_env_tool(
                     _path, "modified", conversation_id, lambda: _read_os_env_text(os_env, _path)
                 )
         elif tool_name == SysOsShellTool.name():
+            shell_env = {"PI_SESSION_ID": conversation_id} if effective_harness == "pi" else None
             if isolated_shell:
                 assert tool_lease is not None and tool_lease.shell_launcher is not None
                 result = await os_env.isolated_shell(
                     command=cast("str", args.get("command", "")),
                     timeout=cast("int | None", args.get("timeout")),
                     launcher=tool_lease.shell_launcher,
+                    env_overrides=shell_env,
                 )
             else:
                 result = await os_env.shell(
                     command=cast("str", args.get("command", "")),
                     timeout=cast("int | None", args.get("timeout")),
-                    env_overrides=(
-                        {"PI_SESSION_ID": conversation_id} if effective_harness == "pi" else None
-                    ),
+                    env_overrides=shell_env,
                 )
         else:
             return f"Error: {tool_name} not implemented"
