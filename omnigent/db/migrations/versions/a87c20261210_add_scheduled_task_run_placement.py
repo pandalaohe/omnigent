@@ -1,7 +1,7 @@
 """Add nullable run_placement column to scheduled_tasks.
 
 Revision ID: a87c20261210
-Revises: a86c20261208
+Revises: a82c20261204
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ from omnigent.db.migrations.versions.a82c20261207_drop_legacy_session_todos_colu
 )
 
 revision: str = "a87c20261210"
-down_revision: str | None = "a86c20261208"
+down_revision: str | None = "a82c20261204"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
