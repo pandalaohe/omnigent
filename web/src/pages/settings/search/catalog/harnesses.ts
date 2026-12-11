@@ -313,7 +313,7 @@ export const HARNESS_DETAIL_ENTRIES = settingsEntryFamily({
         ...fixDialogPresence("fixAction"),
       },
       regions: MACHINE_SETUP_REGIONS,
-      overlays: { fixAction: FIX_DIALOG_OVERLAY, connectModels: { captured: true } },
+      overlays: { fixAction: FIX_DIALOG_OVERLAY, connectModels: { captured: true as const } },
     };
     if (!hasInventory) return settingsEntry(page);
     return settingsEntry({

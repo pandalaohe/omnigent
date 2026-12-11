@@ -141,7 +141,7 @@ export const MOBILE_KEY_ROW_FAMILY = settingsEntryFamily({
   build: (row) => {
     const label = row === "top" ? "Top row" : "Bottom row";
     const lower = label.toLowerCase();
-    return settingsEntry({
+    const entry = {
       id: `mobile-key-bar.${row}`,
       section: "shortcuts",
       label,
@@ -152,9 +152,14 @@ export const MOBILE_KEY_ROW_FAMILY = settingsEntryFamily({
         pin: `Pin one more ${lower} key`,
         add: "Add key",
         drag: `Drag to change how many ${lower} keys are pinned`,
-        ...(row === "bottom" ? { enabled: "Show bottom terminal key row" } : {}),
       },
-    });
+    } as const;
+    return row === "bottom"
+      ? settingsEntry({
+          ...entry,
+          parts: { ...entry.parts, enabled: "Show bottom terminal key row" },
+        })
+      : settingsEntry(entry);
   },
 });
 export const SHORTCUTS_SETTINGS = [

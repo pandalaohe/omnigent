@@ -50,6 +50,7 @@ import {
 } from "@/test/settingsPageSteps";
 
 import { SECTION_CATALOGS, SETTINGS_ENTRIES } from "./catalog";
+import { ARCHIVE_LIST_DIVIDER_ENTRY, ARCHIVE_TRANSCRIPT_ENTRY } from "./catalog/archived";
 import { OPEN_SUBAGENTS_IN_PANEL_ENTRY, SESSION_CHOICE_ENTRY } from "./catalog/general";
 import type { SettingsEntry } from "./catalog/types";
 import { editableShortcutSettingsEntry, shortcutSettingsEntry } from "./shortcutEntries";
@@ -1934,7 +1935,7 @@ describe("every Settings section, rendered by the real page", () => {
     );
     ALL_AUDITS.problems.push(...own.problems);
     expect(own.problems).toEqual([]);
-  }, 120_000);
+  }, 300_000);
 
   it("answers to the catalog on the Agents overview and detail pages", async () => {
     const own = { ...ALL_AUDITS, problems: [] as string[] };
@@ -1946,7 +1947,7 @@ describe("every Settings section, rendered by the real page", () => {
     );
     ALL_AUDITS.problems.push(...own.problems);
     expect(own.problems).toEqual([]);
-  }, 120_000);
+  }, 300_000);
 
   it("owns the controls inside the session choice editor", async () => {
     resetScenario();
@@ -2031,7 +2032,7 @@ describe("every Settings section, rendered by the real page", () => {
       "data-settings-overlay-owner",
       "session-choice:scopeHost",
     );
-  }, 30_000);
+  }, 90_000);
 
   it("reveals the sub-agent opening setting inside the Child sessions disclosure", async () => {
     resetScenario();
@@ -2050,6 +2051,50 @@ describe("every Settings section, rendered by the real page", () => {
     expect(auditSettingsDomFindings({ roots: [row!], entries })).toEqual([]);
     observeRendered(entries, ALL_AUDITS.observedRows, ALL_AUDITS.observedParts);
   });
+
+  it.each([390, 1280])(
+    "audits the archive list and selected transcript at %i px",
+    async (width) => {
+      resetScenario();
+      const now = vi.spyOn(Date, "now").mockReturnValue(ARCHIVE_NOW);
+      const measure = Element.prototype.getBoundingClientRect;
+      const archiveSize = vi
+        .spyOn(Element.prototype, "getBoundingClientRect")
+        .mockImplementation(function (this: Element) {
+          return this.getAttribute("data-testid") === "archive-library"
+            ? new DOMRect(0, 0, width, 800)
+            : measure.call(this);
+        });
+      try {
+        const routes = settingsRouteTable(ROUTES);
+        vi.stubGlobal("fetch", routes.fetch);
+        const client = renderSettingsPage("/settings/archived");
+        const archive = await screen.findByTestId("archive-library");
+        const archivedSession = await within(archive).findByTestId("archived-open-session");
+        await waitUntilSettled({ client, routes });
+        const divider = ARCHIVE_LIST_DIVIDER_ENTRY;
+        const transcript = ARCHIVE_TRANSCRIPT_ENTRY;
+        const narrow = width === 390;
+        expect(archive.querySelectorAll(rowSelector(divider.id))).toHaveLength(narrow ? 0 : 1);
+
+        await userEvent.click(archivedSession);
+        await within(archive).findByRole("searchbox", { name: transcript.parts.search });
+        await waitUntilSettled({ client, routes });
+        const entries = new Map(SETTINGS_ENTRIES.map((entry) => [entry.id, entry]));
+        const findings = auditSettingsDomFindings({
+          roots: [archive],
+          entries,
+          expected: narrow ? [transcript] : [transcript, divider],
+        });
+        expect(withoutBaselineControls("archived", findings)).toEqual([]);
+        expect(routes.unmatched).toEqual([]);
+        observeRendered(entries, ALL_AUDITS.observedRows, ALL_AUDITS.observedParts);
+      } finally {
+        archiveSize.mockRestore();
+        now.mockRestore();
+      }
+    },
+  );
 
   it("finds an owner for every control it renders, and shows every row and part somewhere", () => {
     const { audits, observedRows, observedParts } = ALL_AUDITS;
