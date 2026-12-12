@@ -475,7 +475,7 @@ def stopped_line(app, conv):
 def stop_line_text(tile, line):
     return (
         f"Stopped: {tile} {line.window} has {line.remaining_pct}% left, at or below "
-        f"the stop line {line.stop_line_pct}%. Release it in Settings → Session choice, "
+        f"the stop line {line.stop_line_pct}%. Release it in Settings → Session routing, "
         f"or wait until {line.clears_at}."
     )
 

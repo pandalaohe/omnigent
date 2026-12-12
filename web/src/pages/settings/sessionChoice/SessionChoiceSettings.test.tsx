@@ -181,7 +181,7 @@ it("saves the switch and spending while retaining the table and revision", async
 
 it("shows a host without a strategy and keeps an unsaved change after a conflict", async () => {
   mocks.request.mockRejectedValue(
-    new Error("Session choice changed. Read it again before saving."),
+    new Error("Session routing changed. Read it again before saving."),
   );
   mount();
   fireEvent.change(await screen.findByRole("combobox", { name: "Host" }), {

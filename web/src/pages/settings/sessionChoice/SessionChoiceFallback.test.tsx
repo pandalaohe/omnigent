@@ -86,7 +86,7 @@ it("follows the reordered draft row on each runtime poll and saves against the d
       writes.push(write);
       if (write.expected_revision !== saved.revision) {
         return Response.json(
-          { detail: "Session choice changed. Read it again before saving." },
+          { detail: "Session routing changed. Read it again before saving." },
           { status: 409 },
         );
       }
@@ -161,7 +161,7 @@ it("follows the reordered draft row on each runtime poll and saves against the d
   expect(writes[1]).toMatchObject({ expected_revision: "rev-b" });
   expect(writes[1].settings.hosts["host-a"].work[0][1].links[1]).not.toHaveProperty("fallbackMode");
   expect(screen.getByRole("alert")).toHaveTextContent(
-    "Session choice changed. Read it again before saving.",
+    "Session routing changed. Read it again before saving.",
   );
   client.clear();
 });
