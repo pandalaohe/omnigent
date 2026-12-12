@@ -74,6 +74,7 @@ def test_project_settings_save_footer_layout(
     browser_contract.json(
         f"{project_api}/collaboration", {"repositories": [], "bindings": [], "problems": []}
     )
+    browser_contract.json("/v1/calling-defaults/sync", {"rows": []}, method="POST")
 
     def save_config(request):
         project["config"] = request.post_data_json["config"]
@@ -82,10 +83,9 @@ def test_project_settings_save_footer_layout(
     browser_contract.json(project_api, save_config, method="PATCH")
     page.set_viewport_size({"width": width, "height": height})
     page.goto(appearance_url)
+    if width == 390:
+        page.get_by_role("button", name="Open sidebar", exact=True).click()
     actions = page.get_by_role("button", name="Project actions for Example", exact=True)
-    sidebar = page.get_by_role("button", name="Open sidebar")
-    if not actions.is_visible() and sidebar.is_visible():
-        sidebar.click()
     actions.click()
     page.get_by_test_id("project-settings").click()
 
@@ -98,7 +98,7 @@ def test_project_settings_save_footer_layout(
     defaults.click()
     dialog.get_by_role("button", name="Save project", exact=True).click()
     footer = dialog.locator('[data-slot="dialog-footer"]')
-    saved = footer.get_by_role("status")
+    saved = footer.get_by_role("status").filter(has_text=re.compile(r"^Saved$"))
     expect(saved).to_have_text("Saved")
     expect(defaults).to_have_attribute("aria-selected", "true")
     assert project["config"] == {"use_worktree": True}
