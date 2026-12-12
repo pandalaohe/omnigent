@@ -16,6 +16,7 @@ from omnigent.inner.codex_executor import _populate_codex_home_config
 _ABC_SHA256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
 _SOURCE = 'model = "host"\n[auto_review]\nextra_policy = "abc"\n'
 _PRIVATE = 'model = "session" # retain private selection\n'
+_CONTEXT_LIMITS = "model_context_window = 1000000\nmodel_auto_compact_token_limit = 500000\n"
 
 
 @pytest.mark.parametrize("profile", [False, True])
@@ -517,6 +518,7 @@ async def test_signer_startup_conflict_keeps_existing_initialization(
     content = (
         _SOURCE.replace('"abc"', f'"{source_policy}"') if source_policy is not None else _PRIVATE
     )
+    content = _CONTEXT_LIMITS + content
     source_config.write_text(content)
     monkeypatch.setattr(codex_executor, "_codex_home_config_source_from_env", lambda: source)
     monkeypatch.setattr(codex_executor, "codex_home_staging_root", lambda: tmp_path)
@@ -548,6 +550,8 @@ async def test_signer_startup_conflict_keeps_existing_initialization(
         assert not signer.closed
         assert session._codex_home_dir is not None
         data = tomllib.loads((session._codex_home_dir / "config.toml").read_text())
+        assert data["model_context_window"] == 1000000
+        assert data["model_auto_compact_token_limit"] == 500000
         assert "auto_review" not in data
         assert data["model_providers"]["fixture"]["base_url"] == "https://example.test/v1"
     finally:
@@ -886,7 +890,7 @@ async def test_native_startup_keeps_current_route_and_source_stance(
 
     source, target = homes
     original = (
-        'model = "host"\napproval_policy = "on-request"\n'
+        _CONTEXT_LIMITS + 'model = "host"\napproval_policy = "on-request"\n'
         'approvals_reviewer = "auto_review"\nsandbox_mode = "workspace-write"\n'
     )
     (source / "config.toml").write_text(original)
@@ -894,6 +898,7 @@ async def test_native_startup_keeps_current_route_and_source_stance(
     monkeypatch.setenv("CODEX_HOME", str(source))
     monkeypatch.setattr(app_server, "_codex_cli_version", AsyncMock(return_value=version))
     monkeypatch.setattr(app_server.CodexNativeAppServer, "_populate_context_catalog", AsyncMock())
+    monkeypatch.setattr(app_server._proc, "native_server_pid", lambda pid, _command: pid)
     _disable_codex_startup_rpc(monkeypatch)
     startup_client = SimpleNamespace(
         request=AsyncMock(return_value={"result": {"config": {"model_provider": provider}}}),
@@ -916,13 +921,16 @@ async def test_native_startup_keeps_current_route_and_source_stance(
         assert data["approval_policy"] == "on-request"
         assert data["approvals_reviewer"] == "auto_review"
         assert data["sandbox_mode"] == "workspace-write"
+        assert data["model_context_window"] == 1000000
+        assert data["model_auto_compact_token_limit"] == 500000
         assert (source / "config.toml").read_text() == original
     finally:
         await server.close()
 
 
+@pytest.mark.parametrize("include_credentials", [True, False], ids=["full", "isolated"])
 def test_windows_lstat_fstat_ctime_divergence_syncs_and_still_detects_concurrent_change(
-    homes: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch
+    homes: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch, include_credentials: bool
 ) -> None:
     """Windows lstat/fstat ctime mismatch must not fail sync, while real changes still fail."""
     from types import SimpleNamespace
@@ -930,6 +938,7 @@ def test_windows_lstat_fstat_ctime_divergence_syncs_and_still_detects_concurrent
     source, target = homes
     source_path = source / "config.toml"
     target_path = target / "config.toml"
+    source_path.write_text(_CONTEXT_LIMITS + _SOURCE)
     monkeypatch.setattr(codex_config_sync, "IS_WINDOWS", True)
 
     real_fstat = os.fstat
@@ -948,14 +957,17 @@ def test_windows_lstat_fstat_ctime_divergence_syncs_and_still_detects_concurrent
     monkeypatch.setattr(codex_config_sync.os, "fstat", _divergent_fstat)
     assert (
         codex_config_sync.sync_codex_config(
-            source_path, target_path, minimal_config=False, include_credentials=True
+            source_path, target_path, minimal_config=False, include_credentials=include_credentials
         )
         == "created"
     )
-    assert tomllib.loads(target_path.read_text())["auto_review"]["extra_policy"] == "abc"
+    config = tomllib.loads(target_path.read_text())
+    assert config["auto_review"]["extra_policy"] == "abc"
+    assert config["model_context_window"] == 1000000
+    assert config["model_auto_compact_token_limit"] == 500000
     assert (
         codex_config_sync.sync_codex_config(
-            source_path, target_path, minimal_config=False, include_credentials=True
+            source_path, target_path, minimal_config=False, include_credentials=include_credentials
         )
         == "unchanged"
     )

@@ -100,7 +100,11 @@ def test_brokered_home_contains_only_generated_gateway_config(tmp_path: Path) ->
     source.mkdir()
     (source / "auth.json").write_text("host-auth-secret")
     (source / "hooks.json").write_text("host-hook-secret")
-    (source / "config.toml").write_text('model_provider="host-provider"\n')
+    (source / "config.toml").write_text(
+        'model_provider="host-provider"\n'
+        "model_context_window = 800000\n"
+        "model_auto_compact_token_limit = 375000\n"
+    )
     target = tmp_path / "session-home"
     target.mkdir()
     _populate_codex_home_config(target, source, minimal_config=True, include_credentials=False)
@@ -113,8 +117,11 @@ def test_brokered_home_contains_only_generated_gateway_config(tmp_path: Path) ->
     materialize_codex_provider_config(target, overrides)
     assert sorted(path.name for path in target.iterdir()) == [".collab-generations", "config.toml"]
     config = (target / "config.toml").read_text()
+    data = tomllib.loads(config)
+    assert data["model_context_window"] == 800000
+    assert data["model_auto_compact_token_limit"] == 375000
     assert (
-        tomllib.loads(config)["model_providers"]["omnigent_databricks"]["auth"]["args"][-1]
+        data["model_providers"]["omnigent_databricks"]["auth"]["args"][-1]
         == BROKERED_CODEX_AUTH_COMMAND
     )
     assert "host-auth-secret" not in config
@@ -4220,6 +4227,11 @@ class TestCodexExecutor(unittest.TestCase):
                 return fake_proc
 
             with tempfile.TemporaryDirectory() as workspace:
+                source = Path(workspace) / "user-codex-home"
+                source.mkdir()
+                (source / "config.toml").write_text(
+                    "model_context_window = 1000000\nmodel_auto_compact_token_limit = 500000\n"
+                )
                 session = _CodexAppServerSession(
                     codex_path="/bin/echo",
                     cwd=workspace,
@@ -4228,14 +4240,23 @@ class TestCodexExecutor(unittest.TestCase):
                 )
                 session._request = AsyncMock(return_value={"result": {}})
 
-                with patch(
-                    "omnigent.inner.codex_executor._create_subprocess_exec",
-                    new=_fake_create_subprocess_exec,
+                with (
+                    patch(
+                        "omnigent.inner.codex_executor._create_subprocess_exec",
+                        new=_fake_create_subprocess_exec,
+                    ),
+                    patch(
+                        "omnigent.inner.codex_executor._codex_home_config_source_from_env",
+                        return_value=source,
+                    ),
                 ):
                     await session.start()
                     assert recorded_env is not None
                     self.assertIn("CODEX_HOME", recorded_env)
                     codex_home = Path(recorded_env["CODEX_HOME"])
+                    config = tomllib.loads((codex_home / "config.toml").read_text())
+                    self.assertEqual(config["model_context_window"], 1000000)
+                    self.assertEqual(config["model_auto_compact_token_limit"], 500000)
                     marker = codex_home.with_name(codex_home.name + ".owner")
                     self.assertTrue(codex_home.is_dir())
                     self.assertEqual(

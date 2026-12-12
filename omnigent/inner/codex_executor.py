@@ -141,6 +141,7 @@ from ._subprocess_lifecycle import (
 from .async_utils import run_sync_on_thread
 from .codex_config_sync import (
     apply_codex_omnigent_zone,
+    copy_codex_context_limits,
     drop_usage_metrics_exporter,
     normalize_codex_catalog_paths,
     read_codex_current_route_bytes,
@@ -1628,8 +1629,8 @@ def _populate_codex_home_config(
     :param source_dir: The primary ``CODEX_HOME`` directory
         (typically ``$CODEX_HOME`` or ``~/.codex``). Missing files are
         skipped.
-    :param minimal_config: Copy only auth and provider-routing config when
-        ``True``. ``None`` preserves the environment-controlled behavior.
+    :param minimal_config: Copy only auth, provider-routing config and context
+        limits when ``True``. ``None`` preserves the environment-controlled behavior.
     :param refresh_minimal_config: Replace an existing minimal config from
         the source, as required by the persistent model probe.
     :param inject_hooks: Skip the ``hooks.json`` symlink because the caller
@@ -1860,6 +1861,7 @@ def _populate_codex_home_config(
             for key in ("openai_base_url", "model_provider", "model_providers", "profiles"):
                 if key in source_config:
                     minimal_document[key] = source_config[key]
+            copy_codex_context_limits(minimal_document, source_config)
             drop_usage_metrics_exporter(minimal_document)
             apply_codex_omnigent_zone(minimal_document)
             write_config(dest_path, tomlkit.dumps(minimal_document))

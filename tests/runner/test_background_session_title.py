@@ -915,6 +915,8 @@ async def test_codex_native_title_uses_ephemeral_tool_free_exec(
     (source_home / "config.toml").write_text(
         'model_provider = "custom"\n'
         'unrelated_top_level = "drop"\n'
+        "model_context_window = 1000000\n"
+        "model_auto_compact_token_limit = 500000\n"
         "\n"
         "[model_providers.custom]\n"
         'name = "Custom Provider"\n'
@@ -987,7 +989,10 @@ async def test_codex_native_title_uses_ephemeral_tool_free_exec(
     assert "[features]" not in config_text
     assert "sk-sentinel-do-not-use" in config_text
     assert "omnigent_provider" in config_text
-    for provider in tomllib.loads(config_text)["model_providers"].values():
+    config = tomllib.loads(config_text)
+    assert config["model_context_window"] == 1000000
+    assert config["model_auto_compact_token_limit"] == 500000
+    for provider in config["model_providers"].values():
         assert provider["request_max_retries"] == 7
         assert provider["stream_max_retries"] == 7
     assert captured["codex_home_mode"] == 0o700

@@ -10,7 +10,7 @@ import re
 import stat
 import tempfile
 import tomllib
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
@@ -27,6 +27,7 @@ from omnigent.util.codex_home_lock import ConfigChanged, config_writer, had_conf
 _logger = logging.getLogger(__name__)
 _LEAF = "auto_review.extra_policy"
 _STANCE_KEYS = ("approval_policy", "sandbox_mode", "approvals_reviewer", "default_permissions")
+_CONTEXT_LIMIT_KEYS = ("model_context_window", "model_auto_compact_token_limit")
 _BUILTIN_PERMISSION_PROFILES = frozenset({":read-only", ":workspace", ":danger-full-access"})
 SyncResult = Literal["created", "unchanged", "updated", "conflict"]
 
@@ -273,6 +274,14 @@ def _has_permission_profile(document: MutableMapping, name: object) -> bool:
     return isinstance(profiles, MutableMapping) and isinstance(profiles.get(name), MutableMapping)
 
 
+def copy_codex_context_limits(document: MutableMapping, source: Mapping) -> None:
+    """Supply the user's top-level numeric limits as defaults."""
+    for key in _CONTEXT_LIMIT_KEYS:
+        value = source.get(key)
+        if isinstance(value, int) and not isinstance(value, bool):
+            document.setdefault(key, value)
+
+
 @config_writer("target", busy="conflict")
 def sync_codex_config(
     source: Path,
@@ -287,8 +296,8 @@ def sync_codex_config(
 
     Permission defaults mirror the source, including removal of absent keys.
     ``auto_review.extra_policy`` additionally requires a digest pin. Minimal
-    probes/titles skip refresh; signer-backed user sessions receive these
-    settings independently of host provider credentials.
+    probes/titles skip refresh. Newly generated signer-backed homes also
+    inherit the user's context limits independently of host credentials.
     Locked gateways keep permission profiles available in their private config.
     Policy conflicts skip that leaf while permission defaults still refresh.
     Unsafe files and concurrent changes skip publication without blocking startup.
@@ -310,6 +319,9 @@ def sync_codex_config(
         else:
             text = target_snapshot[1].decode("utf-8") if target_snapshot else ""
         document = tomlkit.parse(text)
+        # The bundled catalog can seed config.toml before a fresh launch gets here.
+        if not update_only and not include_credentials:
+            copy_codex_context_limits(document, source_data)
         drop_usage_metrics_exporter(document)
         profile_journal = target.parent / ".omnigent-config-profile.toml"
         has_profile_journal = profile_journal.exists() or profile_journal.is_symlink()

@@ -533,6 +533,8 @@ def test_probe_codex_home_bridges_provider_tables_and_credential(
     source.mkdir()
     (source / "config.toml").write_text(
         'model_provider = "Databricks"\n'
+        "model_context_window = 1000000\n"
+        "model_auto_compact_token_limit = 500000\n"
         "\n"
         "[model_providers.Databricks]\n"
         'base_url = "https://ws.example/serving-endpoints"\n'
@@ -551,6 +553,8 @@ def test_probe_codex_home_bridges_provider_tables_and_credential(
     assert config["model_providers"] == {
         "Databricks": {"base_url": "https://ws.example/serving-endpoints"}
     }
+    assert config["model_context_window"] == 1000000
+    assert config["model_auto_compact_token_limit"] == 500000
     # The credential the account's catalog is gated on, in either spelling.
     assert (home / ".credentials.json").samefile(source / ".credentials.json")
     # Minimal: no MCPs to boot and no hooks to fire during a probe.
@@ -562,6 +566,8 @@ def test_probe_codex_home_bridges_provider_tables_and_credential(
     source_config = source / "config.toml"
     source_config.write_text(
         picker_config + 'model_provider = "Databricks"\n'
+        "model_context_window = 900000\n"
+        "model_auto_compact_token_limit = 450000\n"
         'openai_base_url = "https://fallback.example/v1"\n'
         '\n[model_providers.Databricks]\nbase_url = "https://two.example"\n'
         '\n[profiles.work]\nmodel_provider = "Databricks"\n'
@@ -571,6 +577,8 @@ def test_probe_codex_home_bridges_provider_tables_and_credential(
         assert codex_native_app_server._probe_codex_home(['model_provider="Databricks"']) == home
         config = tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))
         assert config["model_provider"] == "Databricks"
+        assert config["model_context_window"] == 900000
+        assert config["model_auto_compact_token_limit"] == 450000
         assert config["model_providers"] == {"Databricks": {"base_url": "https://two.example"}}
         assert config["openai_base_url"] == "https://fallback.example/v1"
         assert config["profiles"] == {"work": {"model_provider": "Databricks"}}
@@ -714,6 +722,34 @@ def test_probe_codex_home_defers_when_config_changes_during_publication(
         assert target.read_text() == external_config
     codex_native_app_server._probe_codex_home(())
     assert "https://two.example" in target.read_text()
+
+
+def test_probe_refresh_preserves_edit_after_lock_acquisition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.harnesses.codex_native import app_server
+    from omnigent.util.codex_home_lock import ConfigChanged
+
+    source = tmp_path / ".codex"
+    source.mkdir()
+    source_config = source / "config.toml"
+    source_config.write_text('openai_base_url = "https://example.test"\n')
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    config_path = app_server._probe_codex_home(()) / "config.toml"
+    source_config.write_text("model_context_window = 900000\n")
+    external_edit = 'model = "external"\n'
+    refresh = app_server._refresh_probe_codex_home
+
+    def edit_before_refresh(home: Path, source_home: Path, route: str | None) -> None:
+        config_path.write_text(external_edit)
+        refresh(home, source_home, route)
+
+    monkeypatch.setattr(app_server, "_refresh_probe_codex_home", edit_before_refresh)
+    with pytest.raises(ConfigChanged):
+        app_server._probe_codex_home(())
+
+    assert config_path.read_text() == external_edit
 
 
 async def test_codex_launch_catalog_defers_when_probe_home_is_busy(
