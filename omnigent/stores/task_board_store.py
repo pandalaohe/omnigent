@@ -12,10 +12,22 @@ import uuid
 from collections.abc import Callable
 from contextlib import AbstractContextManager, suppress
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, TypeVar
 
-from sqlalchemy import and_, case, delete, func, or_, select, tuple_, union_all
+from sqlalchemy import (
+    Numeric,
+    and_,
+    case,
+    cast,
+    delete,
+    distinct,
+    func,
+    or_,
+    select,
+    tuple_,
+    union_all,
+)
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -390,6 +402,26 @@ def _hour_bucket(timestamp: float) -> int:
     return math.floor(timestamp / 3600.0) * 3600
 
 
+_COUNT_BUCKETS = ("hour", "day")
+
+
+def _close_split(closed_n: int, done_n: int, failed_n: int) -> tuple[int, int, int]:
+    """Clamp a counter row's outcome split to its closed total, done before failed."""
+    closed = max(0, int(closed_n))
+    done = max(0, min(int(done_n), closed))
+    failed = max(0, min(int(failed_n), closed - done))
+    return closed, done, failed
+
+
+def _local_day_index(timestamp: float, offset_minutes: int) -> int:
+    """The local day (epoch day number) holding *timestamp* at *offset_minutes*."""
+    return math.floor((timestamp + offset_minutes * 60) / 86400.0)
+
+
+def _local_day_text(day_index: int) -> str:
+    return (datetime(1970, 1, 1, tzinfo=UTC) + timedelta(days=day_index)).date().isoformat()
+
+
 def _created_timestamp(body: dict[str, Any], fallback: float) -> float:
     raw = body.get("created")
     if isinstance(raw, str) and raw:
@@ -414,6 +446,7 @@ class _ItemCounterState:
     opened_hour: int
     closed_hour: int | None
     done: bool
+    failed: bool
     done_at: float | None
 
 
@@ -424,6 +457,7 @@ def _counter_state(row: SqlTaskBoardItem | None, *, visible: bool) -> _ItemCount
     opened_hour = _hour_bucket(_created_timestamp(row.body, row.source_updated))
     closed_hour = None if is_open or row.closed_key is None else _hour_bucket(row.closed_key)
     done = row.progress == "completed"
+    failed = row.progress == "failed"
     return _ItemCounterState(
         project_key=row.project_key,
         group_id=row.group_id,
@@ -431,6 +465,7 @@ def _counter_state(row: SqlTaskBoardItem | None, *, visible: bool) -> _ItemCount
         opened_hour=opened_hour,
         closed_hour=closed_hour,
         done=done,
+        failed=failed,
         done_at=row.closed_key if done else None,
     )
 
@@ -470,6 +505,15 @@ class _ProjectDelta:
                 self.removed_done = state.done_at
 
 
+def _bump_closed(bucket: list[int], state: _ItemCounterState, sign: int) -> None:
+    """Move one closed item's slots of ``[closed, opened, done, failed]`` by *sign*."""
+    bucket[0] += sign
+    if state.done:
+        bucket[2] += sign
+    elif state.failed:
+        bucket[3] += sign
+
+
 def _record_counter_delta(
     scope_deltas: dict[tuple[str, str], int],
     hour_deltas: dict[tuple[str, int], list[int]],
@@ -484,23 +528,25 @@ def _record_counter_delta(
     if after is not None:
         project_deltas.setdefault(after.project_key, _ProjectDelta()).count(after, 1)
     if before is not None:
-        o_bucket = hour_deltas.setdefault((before.project_key, before.opened_hour), [0, 0])
+        o_bucket = hour_deltas.setdefault((before.project_key, before.opened_hour), [0, 0, 0, 0])
         o_bucket[1] -= 1
         if before.is_open:
             s_key = (before.project_key, before.group_id)
             scope_deltas[s_key] = scope_deltas.get(s_key, 0) - 1
         elif before.closed_hour is not None:
-            c_bucket = hour_deltas.setdefault((before.project_key, before.closed_hour), [0, 0])
-            c_bucket[0] -= 1
+            c_bucket = hour_deltas.setdefault(
+                (before.project_key, before.closed_hour), [0, 0, 0, 0]
+            )
+            _bump_closed(c_bucket, before, -1)
     if after is not None:
-        o_bucket = hour_deltas.setdefault((after.project_key, after.opened_hour), [0, 0])
+        o_bucket = hour_deltas.setdefault((after.project_key, after.opened_hour), [0, 0, 0, 0])
         o_bucket[1] += 1
         if after.is_open:
             s_key = (after.project_key, after.group_id)
             scope_deltas[s_key] = scope_deltas.get(s_key, 0) + 1
         elif after.closed_hour is not None:
-            c_bucket = hour_deltas.setdefault((after.project_key, after.closed_hour), [0, 0])
-            c_bucket[0] += 1
+            c_bucket = hour_deltas.setdefault((after.project_key, after.closed_hour), [0, 0, 0, 0])
+            _bump_closed(c_bucket, after, 1)
 
 
 def _open_scope(row: SqlTaskBoardItem | None) -> tuple[str, str] | None:
@@ -735,12 +781,19 @@ def _apply_counter_deltas(
         else:
             row.open_n = new_open
 
-    for (project_key, hour_utc), (closed_delta, opened_delta) in hour_deltas.items():
-        if not closed_delta and not opened_delta:
+    for (project_key, hour_utc), (
+        closed_delta,
+        opened_delta,
+        done_delta,
+        failed_delta,
+    ) in hour_deltas.items():
+        if not (closed_delta or opened_delta or done_delta or failed_delta):
             continue
         row = session.get(SqlTaskBoardCloseHour, (ws, owner, project_key, hour_utc))
         new_closed = max(0, (row.closed_n if row is not None else 0) + closed_delta)
         new_opened = max(0, (row.opened_n if row is not None else 0) + opened_delta)
+        new_done = max(0, (row.done_n if row is not None else 0) + done_delta)
+        new_failed = max(0, (row.failed_n if row is not None else 0) + failed_delta)
         if new_closed == 0 and new_opened == 0:
             if row is not None:
                 session.delete(row)
@@ -753,11 +806,15 @@ def _apply_counter_deltas(
                     hour_utc=hour_utc,
                     closed_n=new_closed,
                     opened_n=new_opened,
+                    done_n=new_done,
+                    failed_n=new_failed,
                 )
             )
         else:
             row.closed_n = new_closed
             row.opened_n = new_opened
+            row.done_n = new_done
+            row.failed_n = new_failed
 
     for project_key, delta in project_deltas.items():
         _apply_project_delta(session, ws, owner, project_key, delta, leaving_source)
@@ -4040,7 +4097,28 @@ class TaskBoardStore:
         project: str | None = None,
         after: str | None = None,
         before: str | None = None,
+        bucket: str = "hour",
+        tz_offset_minutes: int = 0,
+        include_groups: bool = False,
     ) -> dict[str, Any]:
+        """Close and open counts per hour, or per local day when *bucket* is ``day``.
+
+        Day rows are whole local days at *tz_offset_minutes* (the browser offset at
+        the range start, ``-new Date(from).getTimezoneOffset()``): a row exists only
+        for a day with a counter hour in the window, and the day holding *before* is
+        included whole. Counter hours are floored to the hour, so a close within the
+        first hour straddling local midnight falls in the earlier day; a range that
+        crosses a daylight-saving change is bucketed at its start offset, so up to
+        one hour of a transition day can land in its neighbour.
+
+        ``include_groups`` adds the number of distinct series closed in the window.
+        It reads the items (one bounded statement over the window's closes), so it
+        stays opt-in and needs both bounds.
+        """
+        if bucket not in _COUNT_BUCKETS:
+            raise ReportError("bad_value", "bucket", "bucket must be hour or day")
+        if not -1439 <= tz_offset_minutes <= 1439:
+            raise ReportError("bad_value", "tz_offset_minutes", "Offset out of range")
         from_hour: int | None = None
         to_hour: int | None = None
         after_ts = utc_timestamp(after) if after is not None else None
@@ -4051,57 +4129,334 @@ class TaskBoardStore:
             from_hour = _hour_bucket(after_ts)
         if before_ts is not None:
             to_hour = math.ceil(before_ts / 3600.0) * 3600
+        day_from = _local_day_index(after_ts, tz_offset_minutes) if after_ts is not None else None
+        # Whole days through the day holding *before*: a boundary computed at one offset
+        # but landing an hour into the previous day (a DST-crossing range end) must not
+        # drop that day.
+        day_to = (
+            math.ceil((before_ts + tz_offset_minutes * 60) / 86400.0)
+            if before_ts is not None
+            else None
+        )
 
         def read(session: Session) -> dict[str, Any]:
-            statement = select(
-                SqlTaskBoardCloseHour.hour_utc,
-                SqlTaskBoardCloseHour.project_key,
-                SqlTaskBoardCloseHour.closed_n,
-                SqlTaskBoardCloseHour.opened_n,
-            ).where(*self._scope(SqlTaskBoardCloseHour, owner))
-            if project is not None:
-                statement = statement.where(SqlTaskBoardCloseHour.project_key == project)
-            if from_hour is not None:
-                statement = statement.where(SqlTaskBoardCloseHour.hour_utc >= from_hour)
-            if to_hour is not None:
-                statement = statement.where(SqlTaskBoardCloseHour.hour_utc < to_hour)
-            rows = session.execute(
-                statement.order_by(
-                    SqlTaskBoardCloseHour.hour_utc,
-                    SqlTaskBoardCloseHour.project_key,
-                )
-            ).all()
-            total_closed = 0
-            total_opened = 0
+            days: list[dict[str, Any]] = []
             hours: list[dict[str, Any]] = []
             by_project: dict[str, list[int]] = {}
-            for hour_utc, project_key, closed_n, opened_n in rows:
-                c = int(closed_n)
-                o = int(opened_n)
-                total_closed += c
-                total_opened += o
-                hours.append(
-                    {
-                        "hour": utc_text(float(hour_utc)),
-                        "project": project_key,
-                        "closed": c,
-                        "opened": o,
-                    }
+            latest: dict[str, int] = {}
+            total = [0, 0, 0, 0]  # closed, opened, done, failed
+
+            def account(project_key: str, values: list[int]) -> None:
+                for index, value in enumerate(values):
+                    total[index] += value
+                bucket_totals = by_project.setdefault(project_key, [0, 0, 0, 0])
+                for index, value in enumerate(values):
+                    bucket_totals[index] += value
+
+            if bucket == "hour":
+                statement = select(
+                    SqlTaskBoardCloseHour.hour_utc,
+                    SqlTaskBoardCloseHour.project_key,
+                    SqlTaskBoardCloseHour.closed_n,
+                    SqlTaskBoardCloseHour.opened_n,
+                    SqlTaskBoardCloseHour.done_n,
+                    SqlTaskBoardCloseHour.failed_n,
+                ).where(*self._scope(SqlTaskBoardCloseHour, owner))
+                if project is not None:
+                    statement = statement.where(SqlTaskBoardCloseHour.project_key == project)
+                if from_hour is not None:
+                    statement = statement.where(SqlTaskBoardCloseHour.hour_utc >= from_hour)
+                if to_hour is not None:
+                    statement = statement.where(SqlTaskBoardCloseHour.hour_utc < to_hour)
+                rows = session.execute(
+                    statement.order_by(
+                        SqlTaskBoardCloseHour.hour_utc,
+                        SqlTaskBoardCloseHour.project_key,
+                    )
+                ).all()
+                for hour_utc, project_key, closed_n, opened_n, done_n, failed_n in rows:
+                    closed, done, failed = _close_split(closed_n, done_n, failed_n)
+                    opened = int(opened_n)
+                    account(str(project_key), [closed, opened, done, failed])
+                    if hour_utc > latest.get(str(project_key), -1):
+                        latest[str(project_key)] = int(hour_utc)
+                    hours.append(
+                        {
+                            "hour": utc_text(float(hour_utc)),
+                            "project": str(project_key),
+                            "closed": closed,
+                            "opened": opened,
+                        }
+                    )
+            else:
+                # Whole local days: widen by an hour so the day buckets at the edges
+                # are complete, then keep only the requested day numbers.
+                offset_seconds = tz_offset_minutes * 60
+                # Decimal, not float division: CockroachDB rejects int / float, and a
+                # float boundary could floor a whole day one number down.
+                day_expr = func.floor(
+                    cast(SqlTaskBoardCloseHour.hour_utc + offset_seconds, Numeric(20, 4))
+                    / cast(86400, Numeric(20, 4))
                 )
-                bucket = by_project.setdefault(project_key, [0, 0])
-                bucket[0] += c
-                bucket[1] += o
-            return {
-                "closed": total_closed,
-                "opened": total_opened,
-                "hours": hours,
+                statement = select(
+                    day_expr.label("day_index"),
+                    SqlTaskBoardCloseHour.project_key,
+                    func.sum(SqlTaskBoardCloseHour.closed_n),
+                    func.sum(SqlTaskBoardCloseHour.opened_n),
+                    func.sum(SqlTaskBoardCloseHour.done_n),
+                    func.sum(SqlTaskBoardCloseHour.failed_n),
+                    func.max(SqlTaskBoardCloseHour.hour_utc),
+                ).where(*self._scope(SqlTaskBoardCloseHour, owner))
+                if project is not None:
+                    statement = statement.where(SqlTaskBoardCloseHour.project_key == project)
+                if from_hour is not None:
+                    statement = statement.where(SqlTaskBoardCloseHour.hour_utc >= from_hour - 3600)
+                if to_hour is not None:
+                    statement = statement.where(SqlTaskBoardCloseHour.hour_utc < to_hour)
+                rows = session.execute(
+                    statement.group_by(day_expr, SqlTaskBoardCloseHour.project_key).order_by(
+                        day_expr,
+                        SqlTaskBoardCloseHour.project_key,
+                    )
+                ).all()
+                for (
+                    day_index,
+                    project_key,
+                    closed_n,
+                    opened_n,
+                    done_n,
+                    failed_n,
+                    last_hour,
+                ) in rows:
+                    day_index = int(day_index)
+                    if day_from is not None and day_index < day_from:
+                        continue
+                    if day_to is not None and day_index >= day_to:
+                        continue
+                    closed, done, failed = _close_split(closed_n, done_n, failed_n)
+                    opened = int(opened_n or 0)
+                    account(str(project_key), [closed, opened, done, failed])
+                    if last_hour is not None and int(last_hour) > latest.get(str(project_key), -1):
+                        latest[str(project_key)] = int(last_hour)
+                    days.append(
+                        {
+                            "day": _local_day_text(day_index),
+                            "project": str(project_key),
+                            "closed": closed,
+                            "opened": opened,
+                            "done": done,
+                            "failed": failed,
+                            "cancelled": closed - done - failed,
+                        }
+                    )
+
+            group_counts: dict[str, int] = {}
+            visible = (
+                tuple(guard_sources(session, owner, None))
+                if include_groups and after_ts is not None and before_ts is not None
+                else ()
+            )
+            if visible:
+                group_statement = (
+                    select(
+                        SqlTaskBoardItem.project_key,
+                        func.count(distinct(SqlTaskBoardItem.group_id)),
+                    )
+                    .where(
+                        *self._scope(SqlTaskBoardItem, owner),
+                        SqlTaskBoardItem.source_id.in_(visible),
+                        SqlTaskBoardItem.gone_at.is_(None),
+                        ~SqlTaskBoardItem.progress.in_(OPEN_PROGRESS),
+                        SqlTaskBoardItem.closed_key.is_not(None),
+                    )
+                    .group_by(SqlTaskBoardItem.project_key)
+                )
+                if project is not None:
+                    group_statement = group_statement.where(
+                        SqlTaskBoardItem.project_key == project
+                    )
+                if after_ts is not None:
+                    group_statement = group_statement.where(
+                        SqlTaskBoardItem.closed_key >= after_ts
+                    )
+                if before_ts is not None:
+                    group_statement = group_statement.where(
+                        SqlTaskBoardItem.closed_key < before_ts
+                    )
+                for project_key, count in session.execute(group_statement).all():
+                    group_counts[str(project_key)] = int(count)
+
+            closed_total, opened_total, done_total, failed_total = total
+            payload: dict[str, Any] = {
+                "closed": closed_total,
+                "opened": opened_total,
+                "done": done_total,
+                "failed": failed_total,
+                "cancelled": closed_total - done_total - failed_total,
                 "projects": [
-                    {"project": proj, "closed": totals[0], "opened": totals[1]}
+                    {
+                        "project": proj,
+                        "closed": totals[0],
+                        "opened": totals[1],
+                        "done": totals[2],
+                        "failed": totals[3],
+                        "cancelled": totals[0] - totals[2] - totals[3],
+                        "groups": group_counts.get(proj, 0),
+                        "latest": (utc_text(float(latest[proj])) if proj in latest else None),
+                    }
                     for proj, totals in sorted(by_project.items())
+                ],
+                "groups": sum(group_counts.values()) if visible else None,
+            }
+            if bucket == "hour":
+                payload["hours"] = hours
+            else:
+                payload["days"] = days
+            return payload
+
+        return self._read("read_task_counts", read)
+
+    def read_project_groups(
+        self,
+        owner: str,
+        project: str,
+        *,
+        after: str | None = None,
+        before: str | None = None,
+        tz_offset_minutes: int = 0,
+    ) -> dict[str, Any]:
+        """One project's closed tasks grouped by series, with per-day outcome counts.
+
+        Reads that project's items in the window, on demand (the summary page
+        expands one project at a time). Day rows are local days, as for
+        :meth:`read_counts`.
+        """
+        if not -1439 <= tz_offset_minutes <= 1439:
+            raise ReportError("bad_value", "tz_offset_minutes", "Offset out of range")
+        after_ts = utc_timestamp(after) if after is not None else None
+        before_ts = utc_timestamp(before) if before is not None else None
+        if after_ts is not None and before_ts is not None and before_ts < after_ts:
+            raise ReportError("bad_value", "to", "to must be on or after from")
+
+        def read(session: Session) -> dict[str, Any]:
+            visible = tuple(
+                source_id for source_id, source in guard_sources(session, owner, None).items()
+            )
+            if not visible:
+                return {"project": project, "groups": []}
+            statement = select(
+                SqlTaskBoardItem.group_id,
+                SqlTaskBoardItem.body,
+                SqlTaskBoardItem.progress,
+                SqlTaskBoardItem.closed_key,
+            ).where(
+                *self._scope(SqlTaskBoardItem, owner),
+                SqlTaskBoardItem.source_id.in_(visible),
+                SqlTaskBoardItem.project_key == project,
+                SqlTaskBoardItem.gone_at.is_(None),
+                ~SqlTaskBoardItem.progress.in_(OPEN_PROGRESS),
+                SqlTaskBoardItem.closed_key.is_not(None),
+            )
+            if after_ts is not None:
+                statement = statement.where(SqlTaskBoardItem.closed_key >= after_ts)
+            if before_ts is not None:
+                statement = statement.where(SqlTaskBoardItem.closed_key < before_ts)
+            labels: dict[str, str | None] = {}
+            totals: dict[str, list[int]] = {}  # closed, done, failed
+            latest: dict[str, float] = {}
+            series_days: dict[str, dict[str, list[int]]] = {}
+            for group_id, body, progress, closed_key in session.execute(statement).all():
+                group_id = str(group_id or "")
+                closed_at = float(closed_key)
+                day_text = _local_day_text(_local_day_index(closed_at, tz_offset_minutes))
+                if group_id not in totals:
+                    totals[group_id] = [0, 0, 0]
+                    labels[group_id] = _group_label(body)
+                    series_days[group_id] = {}
+                totals[group_id][0] += 1
+                day_bucket = series_days[group_id].setdefault(day_text, [0, 0, 0])
+                day_bucket[0] += 1
+                if progress == "completed":
+                    totals[group_id][1] += 1
+                    day_bucket[1] += 1
+                elif progress == "failed":
+                    totals[group_id][2] += 1
+                    day_bucket[2] += 1
+                if group_id not in latest or closed_at > latest[group_id]:
+                    latest[group_id] = closed_at
+            return {
+                "project": project,
+                "groups": [
+                    {
+                        "group": group_id,
+                        "label": labels[group_id],
+                        "closed": totals[group_id][0],
+                        "done": totals[group_id][1],
+                        "failed": totals[group_id][2],
+                        "cancelled": totals[group_id][0]
+                        - totals[group_id][1]
+                        - totals[group_id][2],
+                        "latest": (utc_text(latest[group_id]) if group_id in latest else None),
+                        "days": [
+                            {
+                                "day": day_text,
+                                "closed": counts[0],
+                                "done": counts[1],
+                                "failed": counts[2],
+                                "cancelled": counts[0] - counts[1] - counts[2],
+                            }
+                            for day_text, counts in sorted(series_days[group_id].items())
+                        ],
+                    }
+                    for group_id in sorted(totals)
                 ],
             }
 
-        return self._read("read_task_counts", read)
+        return self._read("read_task_project_groups", read)
+
+    def read_item_sessions(
+        self, owner: str, source: str, uid: str, *, limit: int = 200
+    ) -> dict[str, Any]:
+        """The sessions that worked one task: their spans only.
+
+        Session metadata is deliberately not read here: the task's spans come from a
+        report and authorize nothing, so titles/hosts/tokens stay behind the session
+        routes' own access checks. The client joins its authorized session list.
+        """
+        if limit < 1 or limit > 500:
+            raise ReportError("bad_value", "limit", "Limit out of range")
+
+        def read(session: Session) -> dict[str, Any]:
+            rows = session.execute(
+                select(
+                    SqlTaskBoardSessionTask.session_id,
+                    SqlTaskBoardSessionTask.first_at,
+                    SqlTaskBoardSessionTask.last_at,
+                )
+                .where(
+                    *self._scope(SqlTaskBoardSessionTask, owner),
+                    SqlTaskBoardSessionTask.source_id == source,
+                    SqlTaskBoardSessionTask.uid == uid,
+                )
+                .order_by(SqlTaskBoardSessionTask.last_at.desc())
+                .limit(limit + 1)
+            ).all()
+            page = rows[:limit]
+            return {
+                "source": source,
+                "uid": uid,
+                "sessions": [
+                    {
+                        "session": session_id,
+                        "firstAt": utc_text(float(first_at)),
+                        "lastAt": utc_text(float(last_at)),
+                    }
+                    for session_id, first_at, last_at in page
+                ],
+                "truncated": len(rows) > limit,
+            }
+
+        return self._read("read_task_item_sessions", read)
 
     def read_scope_counts(
         self,

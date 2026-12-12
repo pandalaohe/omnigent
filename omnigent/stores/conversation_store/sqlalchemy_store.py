@@ -5323,22 +5323,26 @@ class SqlAlchemyConversationStore(ConversationStore):
             ).scalar_one()
             return float(total or 0.0)
 
-    def list_daily_costs(self, user_id: str, since_day_utc: str) -> list[tuple[str, float]]:
+    def list_daily_costs(
+        self, user_id: str, since_day_utc: str, through_day_utc: str | None = None
+    ) -> list[tuple[str, float]]:
         """
-        List a user's per-day LLM spend for all days ``>= since_day_utc``.
+        List a user's per-day LLM spend for all days in the requested window.
 
         Filters to daily rows only (``LENGTH(day_utc) = 10``) to exclude
         period rollup rows (week/month/quarter/year) stored in the same table.
         """
+        statement = (
+            select(SqlUserDailyCost.day_utc, SqlUserDailyCost.cost_usd)
+            .where(SqlUserDailyCost.workspace_id == current_workspace_id())
+            .where(SqlUserDailyCost.user_id == user_id)
+            .where(SqlUserDailyCost.day_utc >= since_day_utc)
+            .where(func.length(SqlUserDailyCost.day_utc) == 10)
+        )
+        if through_day_utc is not None:
+            statement = statement.where(SqlUserDailyCost.day_utc <= through_day_utc)
         with self._session("list_daily_costs") as session:
-            rows = session.execute(
-                select(SqlUserDailyCost.day_utc, SqlUserDailyCost.cost_usd)
-                .where(SqlUserDailyCost.workspace_id == current_workspace_id())
-                .where(SqlUserDailyCost.user_id == user_id)
-                .where(SqlUserDailyCost.day_utc >= since_day_utc)
-                .where(func.length(SqlUserDailyCost.day_utc) == 10)
-                .order_by(SqlUserDailyCost.day_utc.asc())
-            ).all()
+            rows = session.execute(statement.order_by(SqlUserDailyCost.day_utc.asc())).all()
             return [(row.day_utc, float(row.cost_usd)) for row in rows]
 
     def get_daily_cost_state(self, user_id: str, day_utc: str) -> dict[str, float]:

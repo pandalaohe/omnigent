@@ -1704,3 +1704,248 @@ def test_literal_lookup_stays_within_sqlite_bind_limit_with_many_staging_sources
 
     items, _ = store.list_items("owner", ItemQuery(source="main"))
     assert len(items[0]["omnigent.ai:unresolved"]) == 500
+
+
+# ------------------------------------------------------------ history summary
+
+
+def _closed_task(uid, *, progress="completed", closed=STAMP, group=("g1", "Group One")):
+    return task(
+        uid,
+        progress=progress,
+        progressUpdated=closed,
+        **{
+            "omnigent.ai:key": uid.upper(),
+            "omnigent.ai:group": {"id": group[0], "name": group[1]},
+        },
+    )
+
+
+def test_close_counts_split_outcomes_and_reopen_moves(store):
+    """Close-hour counters keep done / failed / cancelled and follow reopen + re-close."""
+    # Native task projects are project ids, which are uuid hex keys.
+    p1, p2 = "1" * 32, "2" * 32
+    done = store.native_create("owner", "user:owner", {"title": "A", "project": p1})
+    dropped = store.native_create("owner", "user:owner", {"title": "B", "project": p1})
+    other = store.native_create("owner", "user:owner", {"title": "C", "project": p2})
+    store.native_create("owner", "user:owner", {"title": "D", "project": p1})
+    store.native_close("owner", "user:owner", done["uid"], "done")
+    store.native_close("owner", "user:owner", dropped["uid"], "cancelled")
+    store.native_close("owner", "user:owner", other["uid"], "done")
+
+    counts = store.read_counts("owner")
+    assert (counts["closed"], counts["done"], counts["failed"], counts["cancelled"]) == (
+        3,
+        2,
+        0,
+        1,
+    )
+    assert counts["opened"] == 4
+    # The distinct-series count costs an item read, so it stays opt-in and bounded.
+    assert counts["groups"] is None
+    # Native closes use the live clock, so the window follows it too; tasks without a
+    # series fall in their project's default series, so the two projects count twice.
+    live = datetime.now(UTC)
+    bounded = store.read_counts(
+        "owner",
+        after=utc_text((live - timedelta(minutes=5)).timestamp()),
+        before=utc_text((live + timedelta(minutes=5)).timestamp()),
+        include_groups=True,
+    )
+    assert bounded["groups"] == 2
+    assert {
+        row["project"]: (row["closed"], row["done"], row["cancelled"])
+        for row in counts["projects"]
+    } == {p1: (2, 1, 1), p2: (1, 1, 0)}
+
+    store.native_reopen("owner", "user:owner", done["uid"])
+    reopened = store.read_counts("owner", project=p1)
+    assert (reopened["closed"], reopened["done"], reopened["cancelled"]) == (1, 0, 1)
+    store.native_close("owner", "user:owner", done["uid"], "done")
+    again = store.read_counts("owner", project=p1)
+    assert (again["closed"], again["done"], again["cancelled"]) == (2, 1, 1)
+
+    # Day bucket at a whole-hour local offset: one row per project for the local day.
+    local_now = datetime.now(UTC) + timedelta(hours=8)
+    day = local_now.date().isoformat()
+    midnight = local_now.replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(hours=8)
+    window = {
+        "after": utc_text(midnight.timestamp()),
+        "before": utc_text((midnight + timedelta(days=1)).timestamp()),
+    }
+    daily = store.read_counts(
+        "owner", bucket="day", tz_offset_minutes=480, include_groups=True, **window
+    )
+    assert "hours" not in daily and "days" in daily
+    assert {
+        (row["day"], row["project"]): (row["closed"], row["done"], row["cancelled"])
+        for row in daily["days"]
+    } == {
+        (day, p1): (2, 1, 1),
+        (day, p2): (1, 1, 0),
+    }
+    # The same closes fall on the previous local day at UTC+0 only if they crossed its day
+    # boundary; at offset 0 the row's day is the UTC day of the close.
+    utc_daily = store.read_counts("owner", project=p1, bucket="day", tz_offset_minutes=0)
+    assert sum(row["closed"] for row in utc_daily["days"]) == 2
+
+    # A window outside the closes returns no day rows.
+    past = midnight - timedelta(days=3)
+    assert (
+        store.read_counts(
+            "owner",
+            bucket="day",
+            tz_offset_minutes=480,
+            after=utc_text(past.timestamp()),
+            before=utc_text((past + timedelta(days=1)).timestamp()),
+        )["days"]
+        == []
+    )
+    with pytest.raises(ReportError):
+        store.read_counts("owner", bucket="week")
+    with pytest.raises(ReportError):
+        store.read_counts("owner", bucket="day", tz_offset_minutes=1440)
+
+
+def test_close_counts_failed_split_from_reports(store):
+    """A reported failed close lands in failed_n, not cancelled."""
+    store.write(
+        "owner",
+        "example",
+        parse(group(_closed_task("f1", progress="failed"), _closed_task("d1"))),
+        NOW,
+    )
+    counts = store.read_counts("owner", project="src:example")
+    assert (counts["closed"], counts["done"], counts["failed"], counts["cancelled"]) == (
+        2,
+        1,
+        1,
+        0,
+    )
+    day = store.read_counts("owner", project="src:example", bucket="day")["days"]
+    assert [(row["day"], row["done"], row["failed"]) for row in day] == [("2026-11-06", 1, 1)]
+
+
+def test_project_groups_reads_one_project_in_bounded_statements(db_uri, store):
+    """The expanded project's payload does not grow its statement count with task count."""
+    owner = "owner"
+    base = datetime(2026, 11, 6, 6, 0, tzinfo=UTC).timestamp()
+
+    def write(count: int, source: str) -> None:
+        tasks = [
+            _closed_task(
+                f"{source}-{index}",
+                progress=(
+                    "completed" if index % 3 == 0 else "failed" if index % 3 == 1 else "cancelled"
+                ),
+                closed=utc_text(base + index),
+                group=(f"g{index % 4}", f"Group {index % 4}"),
+            )
+            for index in range(count)
+        ]
+        for offset in range(0, count, 500):
+            store.write(owner, source, parse(group(*tasks[offset : offset + 500])), NOW)
+
+    write(10, "small")
+    write(400, "large")
+    engine = get_or_create_engine(db_uri)
+    statements: list[str] = []
+
+    def record(_conn, _cursor, statement, _parameters, _context, _many):
+        statements.append(statement)
+
+    event.listen(engine, "before_cursor_execute", record)
+    try:
+        statements.clear()
+        small = store.read_project_groups(owner, "src:small")
+        small_count = len(statements)
+        statements.clear()
+        large = store.read_project_groups(owner, "src:large")
+        large_count = len(statements)
+        large_statements = list(statements)
+    finally:
+        event.remove(engine, "before_cursor_execute", record)
+
+    assert small_count == large_count
+    assert sum("FROM task_board_items" in statement for statement in large_statements) == 1
+    assert large["project"] == "src:large"
+    assert len(large["groups"]) == 4
+    assert sum(row["closed"] for row in large["groups"]) == 400
+    assert sum(row["done"] + row["failed"] + row["cancelled"] for row in large["groups"]) == 400
+    for row in large["groups"]:
+        assert row["label"] == f"Group {row['group'][-1:]}"
+        assert sum(day["closed"] for day in row["days"]) == row["closed"]
+        assert row["latest"] is not None
+    assert sum(row["closed"] for row in small["groups"]) == 10
+
+
+async def test_summary_routes_serve_the_expanded_reads(board_client, store):
+    owner = "owner@example.com"
+    store.write(owner, "example", parse(group(_closed_task("s1"))), NOW)
+    response = await board_client.get(
+        "/v1/me/tasks/counts",
+        params={
+            "bucket": "day",
+            "tz_offset_minutes": 480,
+            "include_groups": "1",
+            "from": utc_text((NOW - timedelta(days=1)).timestamp()),
+            "to": utc_text((NOW + timedelta(days=1)).timestamp()),
+        },
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["days"][0]["project"] == "src:example"
+    assert payload["groups"] == 1
+    without = (await board_client.get("/v1/me/tasks/counts", params={"bucket": "day"})).json()
+    assert without["groups"] is None
+    assert (await board_client.get("/v1/me/tasks/counts?bucket=week")).status_code == 422
+    assert (
+        await board_client.get("/v1/me/tasks/counts?tz_offset_minutes=1440")
+    ).status_code == 422
+    bounds = {
+        "from": utc_text((NOW - timedelta(days=1)).timestamp()),
+        "to": utc_text((NOW + timedelta(days=1)).timestamp()),
+    }
+    groups = await board_client.get(
+        "/v1/me/tasks/summary/groups", params={"project": "src:example", **bounds}
+    )
+    assert groups.status_code == 200
+    assert [row["group"] for row in groups.json()["groups"]] == ["g1"]
+    # An unbounded expansion would scan every item, so both bounds are required.
+    assert (
+        await board_client.get("/v1/me/tasks/summary/groups", params={"project": "src:example"})
+    ).status_code == 422
+
+
+def test_item_sessions_reads_only_the_task_spans(store):
+    """Task spills stay spans; session metadata is read behind the session routes."""
+    import uuid as uuid_module
+
+    owner = "owner"
+    first_session, second_session = uuid_module.uuid4().hex, uuid_module.uuid4().hex
+    store.write(
+        owner,
+        "example",
+        parse(
+            group(
+                task(
+                    "eng-1",
+                    **{
+                        "omnigent.ai:workedBy": [
+                            {"session": first_session, "from": STAMP, "to": STAMP},
+                            {"session": second_session, "from": STAMP, "to": STAMP},
+                        ]
+                    },
+                )
+            )
+        ),
+        NOW,
+    )
+    payload = store.read_item_sessions(owner, "example", "eng-1")
+    assert {row["session"] for row in payload["sessions"]} == {first_session, second_session}
+    for row in payload["sessions"]:
+        assert row["firstAt"] == STAMP
+        assert set(row) == {"session", "firstAt", "lastAt"}
+    assert payload["truncated"] is False
+    assert store.read_item_sessions(owner, "example", "eng-1", limit=1)["truncated"] is True
+    assert store.read_item_sessions(owner, "example", "no-such-task")["sessions"] == []

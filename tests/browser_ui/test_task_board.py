@@ -449,20 +449,38 @@ def test_task_board_display_switch_and_source_list(
         },
     )
     browser_contract.json("/v1/me/tasks/project-usage", {"projects": []})
+    browser_contract.json("/v1/me/tasks/account-spend", {"cost_usd": 0, "priced_days": 0})
     browser_contract.json(
         "/v1/me/tasks/counts",
         {
             "closed": 2,
             "opened": 5,
-            "hours": [
+            "done": 2,
+            "failed": 0,
+            "cancelled": 0,
+            "groups": 1,
+            "days": [
                 {
-                    "hour": "2026-11-06T06:00:00Z",
+                    "day": "2026-11-06",
                     "project": "src:example",
                     "closed": 2,
                     "opened": 0,
+                    "done": 2,
+                    "failed": 0,
+                    "cancelled": 0,
                 }
             ],
-            "projects": [],
+            "projects": [
+                {
+                    "project": "src:example",
+                    "closed": 2,
+                    "opened": 0,
+                    "done": 2,
+                    "failed": 0,
+                    "cancelled": 0,
+                    "groups": 1,
+                }
+            ],
         },
     )
     browser_contract.json("/v1/me/tasks/search/options", {"hosts": ["alpha"], "agents": ["codex"]})
@@ -708,7 +726,10 @@ def test_task_board_display_switch_and_source_list(
     assert history_searches and history_searches[0]["state"] == ["cancelled"]
     close_panel.click()
     history.get_by_role("radio", name="Summary", exact=True).click()
-    expect(history.get_by_role("button", name=source_name, exact=True)).to_be_visible()
+    expect(history.locator(".s-project").first).to_contain_text(source_name)
+    expect(
+        history.get_by_role("button", name="Query this project's tasks", exact=True)
+    ).to_be_visible()
     assert page.locator("main").last.evaluate(
         "element => element.scrollWidth <= element.clientWidth"
     )
@@ -772,6 +793,20 @@ def test_task_board_display_switch_and_source_list(
         )
         browser_contract.json("/v1/me/tasks/history", {"entries": []})
         browser_contract.json("/v1/me/tasks/summary", {"projects": []})
+        browser_contract.json(
+            "/v1/me/tasks/counts",
+            {
+                "closed": 0,
+                "opened": 0,
+                "done": 0,
+                "failed": 0,
+                "cancelled": 0,
+                "groups": 0,
+                "days": [],
+                "projects": [],
+            },
+        )
+        browser_contract.json("/v1/me/tasks/account-spend", {"cost_usd": 0, "priced_days": 0})
         board_settings.update(theme="dark", defaultView="log")
         for route in ("/task-board", "/frame/task-board"):
             page.goto(appearance_url + route)
@@ -1212,7 +1247,35 @@ def test_task_board_history_summary_and_query_fit(
     )
     projects = [f"src:{source}" for source in source_ids]
     closed_at = (datetime.now(UTC) - timedelta(hours=2)).isoformat()
-    browser_contract.json("/v1/me/tasks", {"entries": [], "updated": observed})
+
+    def board_tasks(request: Request) -> dict:
+        query = parse_qs(urlparse(request.url).query)
+        if query.get("group") and query.get("state") == ["closed"]:
+            return {
+                "entries": [
+                    {
+                        "uid": "done-0",
+                        "title": "Closed check 0 with a long title that wraps on a phone",
+                        "omnigent.ai:source": source_ids[0],
+                        "omnigent.ai:project": projects[0],
+                        "omnigent.ai:key": "26KEY-000",
+                        "progress": "completed",
+                        "progressUpdated": closed_at,
+                        "omnigent.ai:workedBy": [
+                            {
+                                "session": "sess-worker",
+                                "from": closed_at,
+                                "to": closed_at,
+                                "agent": "codex",
+                            }
+                        ],
+                    }
+                ],
+                "updated": observed,
+            }
+        return {"entries": [], "updated": observed}
+
+    browser_contract.json("/v1/me/tasks", board_tasks)
     browser_contract.json(
         "/v1/me/tasks/summary",
         {
@@ -1230,16 +1293,82 @@ def test_task_board_history_summary_and_query_fit(
         },
     )
     browser_contract.json("/v1/me/tasks/project-usage", {"projects": []})
+    browser_contract.json("/v1/me/tasks/account-spend", {"cost_usd": 7.5, "priced_days": 1})
+    closed_day = closed_at[:10]
     browser_contract.json(
         "/v1/me/tasks/counts",
         {
             "closed": 10,
             "opened": 10,
-            "hours": [
-                {"hour": closed_at[:13] + ":00:00Z", "project": project, "closed": 1, "opened": 1}
+            "done": 8,
+            "failed": 1,
+            "cancelled": 1,
+            "groups": 10,
+            "days": [
+                {
+                    "day": closed_day,
+                    "project": project,
+                    "closed": 1,
+                    "opened": 1,
+                    "done": 1,
+                    "failed": 0,
+                    "cancelled": 0,
+                }
                 for project in projects
             ],
-            "projects": [],
+            "projects": [
+                {
+                    "project": project,
+                    "closed": 1,
+                    "opened": 1,
+                    "done": 1,
+                    "failed": 0,
+                    "cancelled": 0,
+                    "groups": 1,
+                }
+                for project in projects
+            ],
+        },
+    )
+    browser_contract.json(
+        "/v1/me/tasks/summary/groups",
+        {
+            "project": projects[0],
+            "groups": [
+                {
+                    "group": "g1",
+                    "label": "First series",
+                    "closed": 1,
+                    "done": 1,
+                    "failed": 0,
+                    "cancelled": 0,
+                    "latest": closed_at,
+                    "days": [
+                        {
+                            "day": closed_day,
+                            "closed": 1,
+                            "done": 1,
+                            "failed": 0,
+                            "cancelled": 0,
+                        }
+                    ],
+                }
+            ],
+        },
+    )
+    browser_contract.json(
+        "/v1/me/tasks/item/sessions",
+        {
+            "source": source_ids[0],
+            "uid": "done-0",
+            "sessions": [
+                {
+                    "session": "sess-worker",
+                    "firstAt": closed_at,
+                    "lastAt": closed_at,
+                }
+            ],
+            "truncated": False,
         },
     )
     browser_contract.json(
@@ -1286,9 +1415,38 @@ def test_task_board_history_summary_and_query_fit(
         assert box and box["x"] >= 0 and box["x"] + box["width"] <= width + 1, (selector, box)
     page.screenshot(path=str(output / f"history-query-{width}-{theme}.png"), full_page=True)
     history.get_by_role("radio", name="Summary", exact=True).click()
-    expect(history.locator(".hq-summary-table tbody tr")).to_have_count(len(source_ids))
+    expect(history.locator(".s-project")).to_have_count(len(source_ids))
+    expect(history.locator(".hc svg")).to_be_visible()
+    for selector in (".s-range", ".hq-kpis", ".hc", ".s-filters", ".s-project .s-row"):
+        box = page.locator(selector).first.bounding_box()
+        assert box and box["x"] >= 0 and box["x"] + box["width"] <= width + 1, (selector, box)
     assert page.locator("main").last.evaluate(fits)
     page.screenshot(path=str(output / f"history-summary-{width}-{theme}.png"), full_page=True)
+    # Expand project → series → task → sessions, all read lazily for the expanded project.
+    first_project = history.locator(".s-project").first
+    first_project.locator(".s-row").click()
+    expect(first_project.locator(".s-series-row")).to_have_count(1)
+    first_project.locator(".s-series-row").click()
+    expect(first_project.locator(".s-task-row")).to_have_count(1)
+    first_project.locator(".s-task-row").click()
+    session = first_project.locator(".s-session")
+    expect(session).to_have_count(1)
+    # Spans plus a link to the session; host, agent and price come from the board's
+    # authorized session list, and a missing row shows a dash instead of fake data.
+    expect(session.locator(".s-span")).to_contain_text(" to ")
+    expect(session.locator("a")).to_have_count(1)
+    expect(session.locator(".s-host")).to_contain_text("—")
+    assert page.locator("main").last.evaluate(fits)
+    page.screenshot(
+        path=str(output / f"history-summary-expanded-{width}-{theme}.png"), full_page=True
+    )
+    # The trailing query button hands off to the Query sub-tab with this project filtered.
+    history.locator(".s-project").first.get_by_role(
+        "button", name="Query this project's tasks", exact=True
+    ).click()
+    expect(history.get_by_role("radio", name="Query", exact=True)).to_have_attribute(
+        "aria-checked", "true"
+    )
     assert not errors
 
 

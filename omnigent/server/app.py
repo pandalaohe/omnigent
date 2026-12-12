@@ -3934,6 +3934,7 @@ def create_app(
                 auth_provider=auth_provider,
                 native_attention=native_enabled,
                 project_usage_store=usage_project_rollup_store,
+                conversation_store=conversation_store,
             ),
             prefix="/v1",
         )

@@ -3,6 +3,7 @@
 import json
 import re
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
@@ -737,7 +738,42 @@ def test_task_board_status_and_detail_layout(
             ]
         },
     )
-    browser_contract.json("/v1/me/tasks/counts", {"hours": [], "projects": []})
+    browser_contract.json("/v1/me/tasks/account-spend", {"cost_usd": 0, "priced_days": 0})
+    today = datetime.now(UTC).date()
+    browser_contract.json(
+        "/v1/me/tasks/counts",
+        {
+            "closed": 12,
+            "opened": 0,
+            "done": 11,
+            "failed": 0,
+            "cancelled": 1,
+            "groups": 3,
+            "days": [
+                {
+                    "day": (today - timedelta(days=offset)).isoformat(),
+                    "project": f"src:{long_project}",
+                    "closed": 1,
+                    "opened": 0,
+                    "done": 1,
+                    "failed": 0,
+                    "cancelled": 0,
+                }
+                for offset in range(12)
+            ],
+            "projects": [
+                {
+                    "project": f"src:{long_project}",
+                    "closed": 12,
+                    "opened": 0,
+                    "done": 11,
+                    "failed": 0,
+                    "cancelled": 1,
+                    "groups": 3,
+                }
+            ],
+        },
+    )
     browser_contract.json(
         "/v1/me/tasks/project-usage",
         {
@@ -790,9 +826,17 @@ def test_task_board_status_and_detail_layout(
     assert_layout(history, f"task-board-history-query-{width}", Path(output_path))
     history.screenshot(path=str(Path(output_path) / f"task-board-history-query-{width}.png"))
     history.get_by_role("radio", name="Summary", exact=True).click()
-    expect(history.locator(".hq-summary-table")).to_be_visible()
-    assert_layout(history, f"task-board-history-summary-{width}", Path(output_path))
-    history.screenshot(path=str(Path(output_path) / f"task-board-history-summary-{width}.png"))
+    summary = history.locator(".hq-summary")
+    expect(summary.locator(".s-project")).to_have_count(1)
+    expect(summary.locator(".hc svg")).to_be_visible()
+    expect(summary.locator(".hq-kpis .hq-kpi")).to_have_count(5)
+    # Every KPI, filter and row control sits inside the viewport; the layout contract
+    # also refuses clipped or overlapping text inside the summary.
+    for selector in (".s-range", ".hq-kpis", ".hc", ".s-filters", ".s-project .s-row"):
+        box = summary.locator(selector).first.bounding_box()
+        assert box and box["x"] >= 0 and box["x"] + box["width"] <= width + 1, (selector, box)
+    assert_layout(summary, f"task-board-history-summary-{width}", Path(output_path))
+    summary.screenshot(path=str(Path(output_path) / f"task-board-history-summary-{width}.png"))
 
 
 @pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
