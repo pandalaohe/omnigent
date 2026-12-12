@@ -4966,7 +4966,8 @@ class HostProcess:
                 launch = await asyncio.to_thread(resolve_native_codex_launch, model=None)
                 rows = await asyncio.to_thread(fresh_codex_launch_catalog, launch=launch)
             else:
-                rows = await codex_launch_catalog(refresh=refresh, preview=True)
+                # The server records a successful forced refresh as a fresh snapshot.
+                rows = await codex_launch_catalog(refresh=refresh, preview=refresh != "force")
         except Exception:
             _logger.warning("Codex model catalog unavailable", exc_info=True)
             return None
@@ -4975,7 +4976,9 @@ class HostProcess:
         routable = [row["id"] for row in rows if isinstance(row.get("id"), str) and row["id"]]
         return ModelOptionsResult(models=rows, routable_models=routable)
 
-    async def _probed_claude_model_options(self) -> ModelOptionsResult | None:
+    async def _probed_claude_model_options(
+        self, *, force: bool = False
+    ) -> ModelOptionsResult | None:
         """
         Store-backed harness-truth Claude listing, or ``None`` on failure.
 
@@ -4989,6 +4992,7 @@ class HostProcess:
         from omnigent.harnesses.claude_native.main import (
             PRELAUNCH_LIVE_DISCOVERY_MAX_AGE_S,
             claude_launch_catalog,
+            claude_reprobed_launch_catalog,
             resolve_native_claude_config,
             reusing_live_claude_discovery,
         )
@@ -5000,7 +5004,8 @@ class HostProcess:
 
         try:
             config = await asyncio.to_thread(_resolve_prelaunch_config)
-            rows = await claude_launch_catalog(config)
+            catalog = claude_reprobed_launch_catalog if force else claude_launch_catalog
+            rows = await catalog(config)
         except Exception:
             _logger.warning("Claude model catalog unavailable", exc_info=True)
             return None
@@ -5297,7 +5302,7 @@ class HostProcess:
                 status="failed",
                 error=f"model options are unsupported for harness {frame.harness!r}",
             )
-        probed = await self._probed_claude_model_options()
+        probed = await self._probed_claude_model_options(force=frame.refresh == "force")
         if probed is not None:
             return HostModelOptionsResultFrame(
                 request_id=frame.request_id,

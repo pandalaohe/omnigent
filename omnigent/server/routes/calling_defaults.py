@@ -4,8 +4,8 @@ Three surfaces, all scoped to the caller's own hosts:
 
 * ``POST /sync`` — ask each online owned host for the model catalogs of
   the harnesses it reports as configured, and cache the answers.
-* ``GET /catalogs`` — read cached catalogs, refreshing expired agy rows in
-  the background and fetching missing ACP delivery metadata.
+* ``GET /catalogs`` — read cached catalogs, refreshing expired rows on scoped
+  reads and fetching missing ACP delivery metadata.
 * ``GET /resolve`` — resolve the agent / harness / model / effort one
   create would use, and report any default-sourced value the cached
   catalog does not offer. Pure read: it never syncs.
@@ -230,19 +230,22 @@ def _catalog_row(
     host_registry: HostRegistry,
     *,
     legacy_agy_expiry: bool = True,
+    refresh_interval: int | None = None,
 ) -> CallingDefaultsCatalogRow:
     """Expose offline, probe-failure and age-based staleness."""
     offline = host_registry.get(record["host_id"]) is None
+    fetched_at = record["fetched_at"]
     return CallingDefaultsCatalogRow(
         host_id=record["host_id"],
         harness=record["harness"],
         models=record["models"],
         permission_options=record.get("permission_options", []),
         injects_prompt=record.get("injects_prompt"),
-        fetched_at=record["fetched_at"],
+        fetched_at=fetched_at,
         stale=bool(record["error"])
         or offline
-        or (legacy_agy_expiry and catalog_age_expired(record, now=now_epoch())),
+        or (legacy_agy_expiry and catalog_age_expired(record, now=now_epoch()))
+        or (refresh_interval is not None and now_epoch() - (fetched_at or 0) >= refresh_interval),
         error=record["error"],
     )
 
@@ -284,6 +287,9 @@ def create_calling_defaults_router(
             user_preferences_store, host_store, catalog_store, auth_provider
         )
     )
+    refresh_interval = catalog_refresh_interval(
+        os.environ.get("OMNIGENT_MODEL_CATALOG_REFRESH_SECONDS")
+    )
     router.include_router(
         create_model_overrides_router(
             project_store,
@@ -293,7 +299,7 @@ def create_calling_defaults_router(
             agent_store,
             agent_cache,
             auth_provider,
-            catalog_refresh_interval(os.environ.get("OMNIGENT_MODEL_CATALOG_REFRESH_SECONDS")),
+            refresh_interval,
         )
     )
     agy_refreshes: dict[tuple[int, str], asyncio.Task[None]] = {}
@@ -386,8 +392,8 @@ def create_calling_defaults_router(
                         syncs.append(asyncio.shield(task))
                     continue
                 syncs.append(
-                    await_acp_catalog(host.host_id, conn, harness, manual=True)
-                    if canonicalize_harness(harness) == "acp" or is_acp_harness(harness)
+                    await_catalog_refresh(host.host_id, conn, harness, manual=True)
+                    if harness == "acp" or is_acp_harness(harness)
                     else _sync_pair(
                         host_registry=host_registry,
                         host_conn=conn,
@@ -401,9 +407,19 @@ def create_calling_defaults_router(
         if syncs:
             await asyncio.gather(*syncs)
 
+        scoped_host = None
+        if body.host_id is not None and harness_filter is not None:
+            scoped_host = await asyncio.to_thread(host_store.get_host, body.host_id)
+            if scoped_host is None or scoped_host.user_id != owner:
+                raise OmnigentError("Host not found", code=ErrorCode.NOT_FOUND)
         records = await asyncio.to_thread(catalog_store.list, [host.host_id for host in hosts])
         return CallingDefaultsCatalogsResponse(
-            rows=[_catalog_row(record, host_registry) for record in records]
+            rows=[
+                scoped_catalog_row(scoped_host, record)
+                if scoped_host is not None and record["harness"] == harness_filter
+                else _catalog_row(record, host_registry)
+                for record in records
+            ]
         )
 
     @router.get("/calling-defaults/catalogs")
@@ -415,8 +431,8 @@ def create_calling_defaults_router(
     ) -> CallingDefaultsCatalogsResponse:
         """Return the caller's own cached catalogs, stale rows included.
 
-        Only an explicit AG harness filter waits briefly for an AG refresh.
-        Other reads use cached AG rows while the refresh runs in the background.
+        A host and harness filter can refresh missing or expired rows in the
+        background. Only an explicit AG harness filter waits briefly for a probe.
         First-use ACP metadata sync remains exclusive to unfiltered reads.
 
         :param request: The incoming request, used to identify the caller.
@@ -473,6 +489,16 @@ def create_calling_defaults_router(
                 if done:
                     records = await asyncio.to_thread(catalog_store.list, host_ids)
         if host_id is not None or harness is not None:
+            if (
+                host_id is not None
+                and wanted is not None
+                and wanted not in {_AGY_HARNESS, "acp"}
+                and not is_acp_harness(wanted)
+            ):
+                host = hosts[0]
+                record = next((row for row in records if row["harness"] == wanted), None)
+                row = read_scoped_host_catalog(host, wanted, record)
+                return CallingDefaultsCatalogsResponse(rows=[row] if row is not None else [])
             return CallingDefaultsCatalogsResponse(
                 rows=[
                     read_catalog_row(record)
@@ -489,7 +515,7 @@ def create_calling_defaults_router(
         }
         await asyncio.gather(
             *(
-                await_acp_catalog(host.host_id, conn, harness)
+                await_catalog_refresh(host.host_id, conn, harness)
                 for host in hosts
                 if (conn := host_registry.get(host.host_id)) is not None
                 for harness, _ready in (host.configured_harnesses or {}).items()
@@ -776,21 +802,21 @@ def create_calling_defaults_router(
             notes=list(resolution.notes),
         )
 
-    # Share one probe per workspace, host and ACP agent across readers and manual sync.
-    acp_refreshes: dict[tuple[int, str, str], asyncio.Task[None]] = {}
-    acp_attempts: TTLCache[tuple[int, str, str], bool] = TTLCache(maxsize=4096, ttl=60)
-    acp_sync_limit = asyncio.Semaphore(_SYNC_CONCURRENCY)
+    # Coalesce readers and cool down failed age-triggered probes.
+    catalog_refreshes: dict[tuple[int, str, str], asyncio.Task[None]] = {}
+    catalog_attempts: TTLCache[tuple[int, str, str], bool] = TTLCache(maxsize=4096, ttl=60)
+    catalog_sync_limit = asyncio.Semaphore(_SYNC_CONCURRENCY)
 
     def acp_catalog_expired(record: dict[str, Any]) -> bool:
         return record["harness"] != _AGY_HARNESS and catalog_age_expired(record, now=now_epoch())
 
-    def start_acp_catalog_refresh(
+    def start_catalog_refresh(
         host_id: str, conn: HostConnection, harness: str, *, manual: bool = False
     ) -> asyncio.Task[None] | None:
         key = (current_workspace_id(), host_id, harness)
-        if task := acp_refreshes.get(key):
+        if task := catalog_refreshes.get(key):
             return task
-        if not manual and key in acp_attempts:
+        if not manual and key in catalog_attempts:
             return None
 
         async def refresh() -> None:
@@ -799,17 +825,17 @@ def create_calling_defaults_router(
                     host_registry=host_registry,
                     host_conn=conn,
                     catalog_store=catalog_store,
-                    semaphore=acp_sync_limit,
+                    semaphore=catalog_sync_limit,
                     host_id=host_id,
                     harness=harness,
                     refresh="force",
                 )
             finally:
-                acp_attempts[key] = True
-                acp_refreshes.pop(key, None)
+                catalog_attempts[key] = True
+                catalog_refreshes.pop(key, None)
 
-        task = asyncio.create_task(refresh(), name=f"acp-catalog-{host_id}")
-        acp_refreshes[key] = task
+        task = asyncio.create_task(refresh(), name=f"catalog-refresh:{host_id}:{harness}")
+        catalog_refreshes[key] = task
         return task
 
     def read_catalog_row(record: dict[str, Any]) -> CallingDefaultsCatalogRow:
@@ -820,13 +846,32 @@ def create_calling_defaults_router(
                 readiness = conn.hello.configured_harnesses
                 value = readiness.get(row.harness) if readiness else None
                 if value is None or value is True:
-                    start_acp_catalog_refresh(row.host_id, conn, row.harness)
+                    start_catalog_refresh(row.host_id, conn, row.harness)
         return row
 
-    async def await_acp_catalog(
+    def read_scoped_host_catalog(
+        host: Host, harness: str, record: dict[str, Any] | None
+    ) -> CallingDefaultsCatalogRow | None:
+        row = scoped_catalog_row(host, record) if record is not None else None
+        if (row is None or row.stale) and _harness_configured(host, harness):
+            conn = host_registry.get(host.host_id)
+            if conn is not None and harness in _catalog_harnesses(conn.hello.configured_harnesses):
+                with contextlib.suppress(HTTPException):
+                    _require_harness_setup_support(conn, "pre-launch model listing")
+                    start_catalog_refresh(host.host_id, conn, harness)
+        return row
+
+    def scoped_catalog_row(host: Host, record: dict[str, Any]) -> CallingDefaultsCatalogRow:
+        row = _catalog_row(record, host_registry, refresh_interval=refresh_interval)
+        if not _harness_configured(host, row.harness):
+            row.stale = True
+            row.error = row.error or "harness is not configured on this host"
+        return row
+
+    async def await_catalog_refresh(
         host_id: str, conn: HostConnection, harness: str, *, manual: bool = False
     ) -> None:
-        if task := start_acp_catalog_refresh(host_id, conn, harness, manual=manual):
+        if task := start_catalog_refresh(host_id, conn, harness, manual=manual):
             await asyncio.shield(task)
 
     return router

@@ -424,7 +424,7 @@ async def test_catalogs_filter_reads_one_cached_row_without_probing(
     stores.host_store.update_harness_readiness(HOST_B, {"acp:neutral": True})
     _register_host(app, HOST_A)
     _register_host(app, HOST_B)
-    stores.cache.upsert(HOST_A, "codex", [{"id": "row-1", "model": "relay/model-x"}], 5)
+    stores.cache.upsert(HOST_A, "codex", [{"id": "row-1", "model": "relay/model-x"}], now_epoch())
     stores.cache.upsert(HOST_A, "claude-native", [{"id": "other-harness"}], 5)
     proxy = AsyncMock(return_value={"status": "ok", "models": [], "injects_prompt": False})
     monkeypatch.setattr("omnigent.server.routes.calling_defaults._proxy_model_options", proxy)
@@ -456,6 +456,108 @@ async def test_catalogs_filter_reads_one_cached_row_without_probing(
 @pytest.mark.parametrize(("setting", "expected"), [(None, 3600), ("120", 900), ("7200", 7200)])
 def test_host_catalog_refresh_interval(setting, expected):
     assert calling_defaults_routes.catalog_refresh_interval(setting) == expected
+
+
+@pytest.mark.parametrize(
+    ("recent_error", "probe_succeeds"), [(False, True), (False, False), (True, True)]
+)
+async def test_scoped_codex_catalog_refreshes_in_the_background(
+    app, client, stores, monkeypatch, recent_error, probe_succeeds
+):
+    harness = "codex-native"
+    stores.host_store.upsert_on_connect(HOST_A, "box-a", "local")
+    stores.host_store.update_harness_readiness(HOST_A, {harness: True})
+    _register_host(app, HOST_A)
+    connection = app.state.host_registry.get(HOST_A)
+    previous_time = now_epoch() - (1 if recent_error else 86_400)
+    previous_models = [{"id": "previous"}]
+    stores.cache.upsert(HOST_A, harness, previous_models, previous_time)
+    if recent_error:
+        stores.cache.mark_error(HOST_A, harness, "previous sync failed")
+    started, finish = asyncio.Event(), asyncio.Event()
+    new_models = [{"id": "new-model"}]
+
+    async def probe(**kwargs):
+        assert kwargs["harness"] == harness
+        assert kwargs["refresh"] == "force"
+        started.set()
+        await finish.wait()
+        if probe_succeeds:
+            return {"status": "ok", "models": new_models}
+        return {"status": "failed", "error": "probe refused"}
+
+    proxy = AsyncMock(side_effect=probe)
+    monkeypatch.setattr(calling_defaults_routes, "_proxy_model_options", proxy)
+    params = {"host_id": HOST_A, "harness": harness}
+    try:
+        response = await client.get("/v1/calling-defaults/catalogs", params=params)
+        assert response.status_code == 200, response.text
+        row = response.json()["rows"][0]
+        assert (row["models"], row["fetched_at"], row["stale"]) == (
+            previous_models,
+            previous_time,
+            True,
+        )
+        await asyncio.wait_for(started.wait(), timeout=5)
+        probe_task = connection.model_catalog_refreshes[harness]
+
+        response = await client.get("/v1/calling-defaults/catalogs", params=params)
+        assert response.json()["rows"] == [row]
+        finish.set()
+        await asyncio.wait_for(asyncio.shield(probe_task), timeout=5)
+
+        refreshed = await client.get("/v1/calling-defaults/catalogs", params=params)
+        row = refreshed.json()["rows"][0]
+        assert row["stale"] is not probe_succeeds
+        if probe_succeeds:
+            assert row["models"] == new_models
+            assert row["fetched_at"] > previous_time
+            assert row["error"] is None
+        else:
+            assert row["models"] == previous_models
+            assert row["fetched_at"] == previous_time
+            assert row["error"] == "probe refused"
+        proxy.assert_awaited_once()
+    finally:
+        finish.set()
+
+
+@pytest.mark.parametrize("initially_configured", [False, True])
+async def test_scoped_manual_sync_keeps_an_unconfigured_codex_catalog_stale(
+    app, client, stores, monkeypatch, initially_configured
+):
+    harness = "codex-native"
+    stores.host_store.upsert_on_connect(HOST_A, "box-a", "local")
+    stores.host_store.update_harness_readiness(HOST_A, {harness: initially_configured})
+    _register_host(app, HOST_A)
+    models = [{"id": "previous"}]
+    fetched_at = now_epoch() - 86_400
+    stores.cache.upsert(HOST_A, harness, models, fetched_at)
+    new_models = [{"id": "new-model"}]
+
+    async def probe(**_kwargs):
+        stores.host_store.update_harness_readiness(HOST_A, {harness: False})
+        return {"status": "ok", "models": new_models}
+
+    proxy = AsyncMock(side_effect=probe)
+    monkeypatch.setattr(calling_defaults_routes, "_proxy_model_options", proxy)
+
+    response = await client.post(
+        "/v1/calling-defaults/sync", json={"host_id": HOST_A, "harness": harness}
+    )
+
+    assert response.status_code == 200, response.text
+    row = response.json()["rows"][0]
+    assert row["stale"] is True
+    assert row["error"] == "harness is not configured on this host"
+    if initially_configured:
+        assert row["models"] == new_models
+        assert row["fetched_at"] > fetched_at
+        proxy.assert_awaited_once()
+    else:
+        assert row["models"] == models
+        assert row["fetched_at"] == fetched_at
+        proxy.assert_not_awaited()
 
 
 @pytest.mark.parametrize("harness", ["codex", "acp:neutral"])

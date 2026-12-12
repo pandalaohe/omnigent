@@ -6608,7 +6608,7 @@ def _host_catalog_server(
             return httpx.Response(
                 200, json={"agent_id": agent_id, "harness": harnesses.get(agent_id), "sources": {}}
             )
-        if request.url.path == "/v1/calling-defaults/catalogs":
+        if request.url.path in {"/v1/calling-defaults/catalogs", "/v1/calling-defaults/sync"}:
             rows = [
                 {
                     "host_id": "host-b",
@@ -6718,7 +6718,8 @@ async def test_sys_list_models_requires_agent_spec() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("harness", ["codex-native", "antigravity-native"])
-async def test_sys_list_models_lists_host_catalog_for_agent(harness: str) -> None:
+@pytest.mark.parametrize("refresh", [False, True])
+async def test_sys_list_models_lists_host_catalog_for_agent(harness: str, refresh: bool) -> None:
     """
     ``host`` + ``agent_id`` return that host's cached rows for the agent's harness.
 
@@ -6729,13 +6730,16 @@ async def test_sys_list_models_lists_host_catalog_for_agent(harness: str) -> Non
     from omnigent.runner.tool_dispatch import execute_tool
 
     requests: list[httpx.Request] = []
+    arguments: dict[str, object] = {"host": "Alpha", "agent_id": "ag_known"}
+    if refresh:
+        arguments["refresh"] = True
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(_host_catalog_server(requests, harness=harness)),
         base_url="http://server",
     ) as server_client:
         output = await execute_tool(
             tool_name="sys_list_models",
-            arguments=json.dumps({"host": "Alpha", "agent_id": "ag_known"}),
+            arguments=json.dumps(arguments),
             agent_spec=None,
             conversation_id="conv_list_host_catalog",
             server_client=server_client,
@@ -6777,9 +6781,16 @@ async def test_sys_list_models_lists_host_catalog_for_agent(harness: str) -> Non
     }
     resolve = next(r for r in requests if r.url.path == "/v1/calling-defaults/resolve")
     assert dict(resolve.url.params) == {"host_id": "host-a", "agent_id": "ag_known"}
-    # Keep a refresh scoped to this host and harness.
-    catalogs = next(r for r in requests if r.url.path == "/v1/calling-defaults/catalogs")
-    assert dict(catalogs.url.params) == {"host_id": "host-a", "harness": harness}
+    filters = {"host_id": "host-a", "harness": harness}
+    catalog_request = requests[-1]
+    if refresh:
+        assert catalog_request.method == "POST"
+        assert catalog_request.url.path == "/v1/calling-defaults/sync"
+        assert json.loads(catalog_request.content) == filters
+    else:
+        assert catalog_request.method == "GET"
+        assert catalog_request.url.path == "/v1/calling-defaults/catalogs"
+        assert dict(catalog_request.url.params) == filters
 
 
 @pytest.mark.asyncio
@@ -6790,6 +6801,13 @@ async def test_sys_list_models_lists_host_catalog_for_agent(harness: str) -> Non
         ({"host": "alpha", "agent_id": "ag_missing"}, True, None, "agent_not_resolved"),
         ({"host": "alpha", "agent_id": "ag_uncached"}, True, None, "catalog_not_cached"),
         ({"host": "alpha"}, True, None, "invalid_arguments"),
+        ({"refresh": True}, True, None, "invalid_arguments"),
+        (
+            {"host": "alpha", "agent_id": "ag_known", "refresh": "true"},
+            True,
+            None,
+            "invalid_arguments",
+        ),
         ({"host": "alpha", "agent_id": "ag_known"}, False, None, "server_unavailable"),
         ({"host": "alpha", "agent_id": "ag_known"}, True, "hosts-502", "catalog_lookup_failed"),
         ({"host": "alpha", "agent_id": "ag_known"}, True, "hosts-html", "catalog_lookup_failed"),

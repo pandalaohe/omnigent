@@ -31238,7 +31238,7 @@
     },
     "/v1/calling-defaults/catalogs": {
       "get": {
-        "description": "Return the caller's own cached catalogs, stale rows included.\n\nOnly an explicit AG harness filter waits briefly for an AG refresh.\nOther reads use cached AG rows while the refresh runs in the background.\nFirst-use ACP metadata sync remains exclusive to unfiltered reads.\n\n**Returns:** `{\"rows\": [...]}` for the caller's hosts.\n\n**Raises**\n\n- `OmnigentError` \u2014 401 unauthenticated, 404 for an unowned `host_id` filter.",
+        "description": "Return the caller's own cached catalogs, stale rows included.\n\nA host and harness filter can refresh missing or expired rows in the\nbackground. Only an explicit AG harness filter waits briefly for a probe.\nFirst-use ACP metadata sync remains exclusive to unfiltered reads.\n\n**Returns:** `{\"rows\": [...]}` for the caller's hosts.\n\n**Raises**\n\n- `OmnigentError` \u2014 401 unauthenticated, 404 for an unowned `host_id` filter.",
         "operationId": "list_calling_default_catalogs_v1_calling_defaults_catalogs_get",
         "parameters": [
           {
