@@ -515,11 +515,11 @@ def test_status_hooks_fstat_reparse_candidate_cap_and_recursion_error(
     assert read_status_hooks(tmp_path, now=now) == []
     monkeypatch.setattr(telemetry_mod.os, "fstat", real_fstat)
 
-    # (d) Reparse point (Windows FILE_ATTRIBUTE_REPARSE_POINT = 0x0400) via lstat -> skipped.
+    # (d) Reparse point (Windows FILE_ATTRIBUTE_REPARSE_POINT = 0x0400) -> skipped.
     real_lstat = os.lstat
+    real_lstat_rel = telemetry_mod._lstat_rel
 
-    def fake_lstat(path: Any) -> Any:
-        st = real_lstat(path)
+    def _as_reparse(path: Any, st: Any) -> Any:
         if Path(path).name == "02_good.json":
             return SimpleNamespace(
                 st_mode=st.st_mode,
@@ -528,7 +528,14 @@ def test_status_hooks_fstat_reparse_candidate_cap_and_recursion_error(
             )
         return st
 
+    def fake_lstat(path: Any) -> Any:
+        return _as_reparse(path, real_lstat(path))
+
+    def fake_lstat_rel(name: str, *, dir_fd: int) -> Any:
+        return _as_reparse(name, real_lstat_rel(name, dir_fd=dir_fd))
+
     monkeypatch.setattr(telemetry_mod.os, "lstat", fake_lstat)
+    monkeypatch.setattr(telemetry_mod, "_lstat_rel", fake_lstat_rel)
     assert read_status_hooks(tmp_path, now=now) == []
 
 
