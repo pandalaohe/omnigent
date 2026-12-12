@@ -405,10 +405,11 @@ const EDITING_LIMIT_SCOPE = { states: ["editing a limit scope"] } as const;
 export const SESSION_CHOICE_ENTRY = settingsEntry({
   id: "session-choice",
   section: "general",
-  label: "Session choice",
-  description: "Choose agents, permission tiers and running limits for new sessions.",
+  label: "Session routing",
+  description: "Choose agents, permission tiers and running limits for the sessions agents open.",
+  keywords: ["session choice"],
   parts: {
-    open: "Session choice",
+    open: "Session routing",
     linkPermission: "Link permission tier",
     addGroup: "Add group cap",
     addMember: "+ Add member",

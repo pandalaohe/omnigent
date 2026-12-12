@@ -161,7 +161,7 @@
   "connectServerOnlyHint": "本机无需密钥，可直接通过回环地址（loopback）本地推送；API 密钥与跨机推送仅限服务器部署。",
   "connectApiKeyLink": "前往设置管理 API 密钥",
   "connectIssuesLink": "查看来源问题",
-  "quotaSessionChoiceLink": "在会话选择中配置智能体权重与并发限制",
+  "quotaSessionChoiceLink": "在会话路由中配置智能体权重与并发限制",
   "settingsSidebarShow": "在侧栏显示模型用量",
   "settingsSidebarHint": "仅控制侧栏入口显示；关闭后仍可通过链接直接打开模型用量。",
   "settingsOpenModule": "打开模型用量设置",

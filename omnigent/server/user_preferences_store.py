@@ -3952,7 +3952,7 @@ class SqlAlchemyUserPreferencesStore:
             previous = collab.get("sessionChoice")
             if choice_revision(previous) != expected_revision:
                 raise ChoiceRevisionConflict(
-                    "Session choice changed. Read it again before saving."
+                    "Session routing changed. Read it again before saving."
                 )
             previous_version = (
                 previous.get("schemaVersion", 1) if isinstance(previous, dict) else 1
@@ -3962,7 +3962,7 @@ class SqlAlchemyUserPreferencesStore:
                 or (previous_version != 1 and incoming.schema_version == 1)
             ):
                 raise ChoiceRevisionConflict(
-                    "Session choice version conflict. Reload a compatible settings editor."
+                    "Session routing version conflict. Reload a compatible settings editor."
                 )
             stored = None
             if previous is not None:
