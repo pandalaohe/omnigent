@@ -427,8 +427,8 @@ async def test_checkin_omits_server_status_entries_for_non_admin_parent(
     """Non-admin parents never receive server-side status entries in check-ins."""
     from datetime import UTC, datetime
 
+    from omnigent.server.auth import LEVEL_OWNER
     from omnigent.server.system_status import SystemStatusHub
-    from omnigent.stores.permission_store import LEVEL_OWNER
     from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 
     permissions = SqlAlchemyPermissionStore(db_uri)
@@ -512,8 +512,8 @@ async def test_post_idle_checkin_rechecks_fresh_owner_admin_before_attaching_ser
     """When owner changes/demotes mid-await, _post_idle_checkin omits server entries."""
     from datetime import UTC, datetime
 
+    from omnigent.server.auth import LEVEL_OWNER
     from omnigent.server.system_status import SystemStatusHub
-    from omnigent.stores.permission_store import LEVEL_OWNER
     from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 
     pending_elicitations.reset_for_tests()
