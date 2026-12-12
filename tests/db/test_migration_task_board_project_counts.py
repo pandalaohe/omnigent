@@ -14,7 +14,6 @@ from alembic.script import ScriptDirectory
 from omnigent.db.cockroachdb import _crdb_server_version, _prepare_crdb_schema_transaction
 from omnigent.db.db_models import (
     OmnigentBase,
-    SqlTaskBoardCloseHour,
     SqlTaskBoardItem,
     SqlTaskBoardSource,
 )
@@ -129,25 +128,18 @@ def test_project_counts_backfill_upgrade_downgrade(db_uri: str) -> None:
                 ],
             )
             conn.execute(
-                sa.insert(SqlTaskBoardCloseHour.__table__),
-                [
-                    {
-                        "workspace_id": 0,
-                        "owner_id": _OWNER,
-                        "project_key": _PROJECT,
-                        "hour_utc": _HOUR_0,
-                        "closed_n": 1,
-                        "opened_n": 0,
-                    },
-                    {
-                        "workspace_id": 0,
-                        "owner_id": _OWNER,
-                        "project_key": _PROJECT,
-                        "hour_utc": _HOUR_1,
-                        "closed_n": 3,
-                        "opened_n": 5,
-                    },
-                ],
+                sa.text(
+                    "INSERT INTO task_board_close_hours (workspace_id, owner_id, project_key, "
+                    "hour_utc, closed_n, opened_n) VALUES "
+                    "(0, :owner, :project_key, :hour0, 1, 0), "
+                    "(0, :owner, :project_key, :hour1, 3, 5)"
+                ),
+                {
+                    "owner": _OWNER,
+                    "project_key": _PROJECT,
+                    "hour0": _HOUR_0,
+                    "hour1": _HOUR_1,
+                },
             )
             conn.execute(
                 sa.text(

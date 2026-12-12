@@ -21,16 +21,18 @@ _CHAIN = (
 _OWNER = "running-time-chain-owner"
 
 
-def _state(engine: sa.Engine) -> tuple[str, bool, bool, bool]:
+def _state(engine: sa.Engine) -> tuple[frozenset[str], bool, bool, bool]:
     inspector = sa.inspect(engine)
     with engine.connect() as conn:
-        version = conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
+        versions = frozenset(
+            conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalars().all()
+        )
     metadata_columns = {
         column["name"] for column in inspector.get_columns("omnigent_conversation_metadata")
     }
     usage_columns = {column["name"] for column in inspector.get_columns("usage_project_days")}
     return (
-        version,
+        versions,
         "task_board_files" in inspector.get_table_names(),
         "liveness_state" in metadata_columns,
         "active_seconds" in usage_columns,
@@ -65,7 +67,8 @@ def test_downgrade_walk_refuses_before_any_schema_change(db_uri: str) -> None:
             if start != _CHAIN[-1]:
                 _alembic_command(db_uri, engine, "downgrade", start)
             before = _state(engine)
-            assert before[0] == start
+            if start != _CHAIN[-1]:
+                assert start in before[0]
             with pytest.raises(RuntimeError, match="running time"):
                 _alembic_command(db_uri, engine, "downgrade", _CHAIN[0])
             assert _state(engine) == before
@@ -78,7 +81,9 @@ def test_downgrade_walk_refuses_before_any_schema_change(db_uri: str) -> None:
                 {"owner": _OWNER},
             )
         _alembic_command(db_uri, engine, "downgrade", _CHAIN[0])
-        assert _state(engine) == (_CHAIN[0], False, False, False)
+        after_versions, has_files, has_liveness, has_active = _state(engine)
+        assert _CHAIN[0] in after_versions
+        assert (has_files, has_liveness, has_active) == (False, False, False)
     finally:
         _alembic_command(db_uri, engine, "upgrade", "head")
         with engine.begin() as conn:

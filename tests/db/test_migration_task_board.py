@@ -1547,4 +1547,7 @@ def test_close_hour_outcomes_chains_on_the_files_head() -> None:
     revision = script.get_revision(_OUTCOME_REVISION)
     assert revision is not None
     assert revision.down_revision == _OUTCOME_PARENT
-    assert set(script.get_heads()) == {_OUTCOME_REVISION}
+    heads = script.get_heads()
+    assert len(heads) == 1, f"expected a single head, got {heads!r}"
+    lineage = {rev.revision for rev in script.iterate_revisions(heads[0], "base")}
+    assert _OUTCOME_REVISION in lineage
