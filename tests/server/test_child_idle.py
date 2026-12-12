@@ -530,7 +530,7 @@ async def test_post_idle_checkin_rechecks_fresh_owner_admin_before_attaching_ser
     )
     store.set_session_live_status(parent.id, "idle")
     store.set_session_live_status(child.id, "idle")
-    now = 100000
+    now = int(time.time())
     prefs = SqlAlchemyUserPreferencesStore(db_uri)
     prefs.patch_namespace(
         "user-one",
