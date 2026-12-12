@@ -4298,7 +4298,11 @@ def register_core_routes(
                             conv, request, suppress_recovery_turn=True
                         )
                         try:
-                            await _rc.post("/v1/sessions", json=init_body, timeout=10.0)
+                            await _rc.post(
+                                "/v1/sessions",
+                                json=await with_session_instructions(init_body, conv),
+                                timeout=10.0,
+                            )
                         except (httpx.HTTPError, ConnectionError):
                             _logger.warning(
                                 "Failed to notify runner about session %s",
@@ -5443,6 +5447,9 @@ def register_core_routes(
                         if created_conversation is not None:
                             notify_body = await _session_init_notify_body(
                                 created_conversation, request
+                            )
+                            notify_body = await with_session_instructions(
+                                notify_body, created_conversation
                             )
                     except Exception:
                         _logger.warning(
