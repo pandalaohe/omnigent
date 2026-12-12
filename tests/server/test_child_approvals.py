@@ -4844,8 +4844,13 @@ async def test_sdk_notice_persistence_survives_transient_store_failure_and_retri
     ) as relay_client:
         await orchestration._relay_runner_stream_once(tree.root_id, relay_client, tree.store)
 
+    # The store can publish the item before the retry coroutine clears its notice.
     await poll_until_async(
-        lambda: tree.store.get_item(tree.root_id, retry_id) is not None, timeout_s=2.0
+        lambda: (
+            tree.store.get_item(tree.root_id, retry_id) is not None
+            and approvals.get_sdk_offer_notice_text(tree.root_id, retry_id) is None
+        ),
+        timeout_s=2.0,
     )
     assert retry_attempts == 7
     assert (tree.root_id, retry_id) not in approvals._sdk_offer_texts
