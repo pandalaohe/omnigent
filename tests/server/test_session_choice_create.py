@@ -1093,7 +1093,8 @@ async def test_catalog_miss_does_not_exclude_configured_model(
     connection = SimpleNamespace(
         hello=SimpleNamespace(
             configured_harnesses={harness: True}, capabilities=[CAP_CACHED_MODEL_OPTIONS]
-        )
+        ),
+        model_catalog_refreshes={},
     )
     monkeypatch.setattr(env.app.state.host_registry, "get", lambda host: connection)
     monkeypatch.setattr(

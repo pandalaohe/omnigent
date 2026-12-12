@@ -148,9 +148,11 @@ async def test_overview_stopped_count_matches_the_paginated_session_list(client,
     assert sessions["stopped"] == 2
     assert sessions["failed"] == 1
     [task] = overview.json()["now"]["items"]
-    assert task["state"] == "running"
+    assert task["state"] == "waiting"
     assert task["waitingNote"] == "Recorded decision"
-    assert overview.json()["waiting"]["decide"] == []
+    [decision] = overview.json()["waiting"]["decide"]
+    assert decision["uid"] == task["uid"]
+    assert decision["waitingNote"] == "Recorded decision"
     first = await client.get("/v1/me/sessions", params={"liveness": "stopped", "limit": 1})
     assert first.status_code == 200, first.text
     payload = first.json()
