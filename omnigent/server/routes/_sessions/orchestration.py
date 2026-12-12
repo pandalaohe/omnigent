@@ -15289,17 +15289,24 @@ async def _relay_runner_stream(
 
 
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by per-app ConversationStore
-_relay_auto_rotation_app_states: weakref.WeakKeyDictionary[Any, Any] = weakref.WeakKeyDictionary()
+_relay_auto_rotation_app_states: weakref.WeakKeyDictionary[
+    ConversationStore, weakref.ReferenceType[State]
+] = weakref.WeakKeyDictionary()
+
+
+def _get_relay_auto_rotation_app_state(conversation_store: ConversationStore) -> State | None:
+    """Resolve a relay's fallback state for the lifetime of the app that owns it."""
+    try:
+        state_ref = _relay_auto_rotation_app_states.get(conversation_store)
+    except TypeError:
+        return None
+    return state_ref() if state_ref is not None else None
 
 
 def _resolve_attention_hub(conversation_store: Any, explicit_hub: Any | None = None) -> Any | None:
     if explicit_hub is not None:
         return explicit_hub
-    try:
-        app_state = _relay_auto_rotation_app_states.get(conversation_store)
-    except TypeError:
-        return None
-    return getattr(app_state, "attention_hub", None) if app_state is not None else None
+    return getattr(_get_relay_auto_rotation_app_state(conversation_store), "attention_hub", None)
 
 
 async def _finalize_ride_along_safe(
@@ -15347,13 +15354,16 @@ async def _finalize_ride_along_safe(
         )
 
 
-def configure_relay_auto_rotation(conversation_store: Any, app_state: Any) -> None:
+def configure_relay_auto_rotation(
+    conversation_store: ConversationStore, app_state: State | None
+) -> None:
     """Bind or clear the server app state used by stream relays for auto-rotation."""
     try:
         if app_state is None:
             _relay_auto_rotation_app_states.pop(conversation_store, None)
         else:
-            _relay_auto_rotation_app_states[conversation_store] = app_state
+            # App state holds the store, so a strong value would keep the weak key alive.
+            _relay_auto_rotation_app_states[conversation_store] = weakref.ref(app_state)
     except TypeError:
         pass
 
@@ -16060,14 +16070,11 @@ async def _relay_runner_stream_once(
                             )
                         ) or turn_last_item_id
                         if conv_item.type == "compaction":
-                            try:
-                                _compaction_state = (
-                                    auto_rotation_app_state
-                                    if auto_rotation_app_state is not None
-                                    else _relay_auto_rotation_app_states.get(conversation_store)
-                                )
-                            except TypeError:
-                                _compaction_state = auto_rotation_app_state
+                            _compaction_state = (
+                                auto_rotation_app_state
+                                if auto_rotation_app_state is not None
+                                else _get_relay_auto_rotation_app_state(conversation_store)
+                            )
                             if (
                                 _compaction_state is not None
                                 and getattr(_compaction_state, "attention_hub", None) is not None
@@ -16500,16 +16507,10 @@ async def _relay_runner_stream_once(
                         )
                         _context_payload: dict[str, Any] = {}
                         if evt_type == "response.completed":
-                            try:
-                                _fallback_app_state = _relay_auto_rotation_app_states.get(
-                                    conversation_store
-                                )
-                            except TypeError:
-                                _fallback_app_state = None
                             _rotation_app_state = (
                                 auto_rotation_app_state
                                 if auto_rotation_app_state is not None
-                                else _fallback_app_state
+                                else _get_relay_auto_rotation_app_state(conversation_store)
                             )
                             if (
                                 _resp_usage.get("context_tokens") is not None
