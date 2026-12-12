@@ -1609,14 +1609,26 @@ async def test_create_terminal_launches_host_shell_for_agent_without_terminals(
     workspace, so neither the agent's sandbox nor a client-sent body spec can
     reshape it. The agent's own declarations stay empty, so no tool appears.
     """
-    from omnigent.inner.datamodel import AgentDef
     from omnigent.runner.identity import RUNNER_INTERACTIVE_SHELLS_ENV_VAR
+
+    account_lookup_threads: list[int] = []
+    if os.name == "posix":
+        import pwd
+
+        def getpwuid(_uid: int) -> SimpleNamespace:
+            account_lookup_threads.append(threading.get_ident())
+            return SimpleNamespace(pw_shell="/bin/zsh")
+
+        monkeypatch.delenv("SHELL", raising=False)
+        monkeypatch.setattr(pwd, "getpwuid", getpwuid)
 
     monkeypatch.setenv(RUNNER_INTERACTIVE_SHELLS_ENV_VAR, '["zsh", "bash"]')
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    agent = AgentDef(
+    agent = AgentSpec(
+        spec_version=1,
         name="codex-sdk",
+        executor=ExecutorSpec(),
         os_env=OSEnvSpec(
             type="caller_process",
             cwd=str(workspace),
@@ -1627,7 +1639,7 @@ async def test_create_terminal_launches_host_shell_for_agent_without_terminals(
     async def _session_handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"id": "conv_test", "agent_id": "agent_sdk"})
 
-    async def _resolver(agent_id: str, session_id: str) -> AgentDef:
+    async def _resolver(agent_id: str, session_id: str) -> AgentSpec:
         return agent
 
     server_client = httpx.AsyncClient(
@@ -1668,6 +1680,7 @@ async def test_create_terminal_launches_host_shell_for_agent_without_terminals(
     assert launch.os_env.cwd == str(workspace)
     assert launch.os_env.sandbox is not None
     assert launch.os_env.sandbox.type == "none"
+    assert threading.get_ident() not in account_lookup_threads
 
 
 @pytest.mark.asyncio
@@ -1681,14 +1694,15 @@ async def test_create_terminal_default_shell_inherits_agent_os_env_without_host(
     ``os_env`` of its own and so inherits the agent's sandbox — the hostless
     behaviour this change leaves alone.
     """
-    from omnigent.inner.datamodel import AgentDef
     from omnigent.runner.identity import RUNNER_INTERACTIVE_SHELLS_ENV_VAR
 
     monkeypatch.delenv(RUNNER_INTERACTIVE_SHELLS_ENV_VAR, raising=False)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
-    agent = AgentDef(
+    agent = AgentSpec(
+        spec_version=1,
         name="plain",
+        executor=ExecutorSpec(),
         os_env=OSEnvSpec(
             type="caller_process",
             cwd=str(workspace),
@@ -1699,7 +1713,7 @@ async def test_create_terminal_default_shell_inherits_agent_os_env_without_host(
     async def _session_handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"id": "conv_test", "agent_id": "agent_plain"})
 
-    async def _resolver(agent_id: str, session_id: str) -> AgentDef:
+    async def _resolver(agent_id: str, session_id: str) -> AgentSpec:
         return agent
 
     server_client = httpx.AsyncClient(
