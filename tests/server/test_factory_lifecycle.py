@@ -285,6 +285,39 @@ def test_a_factory_project_needs_the_flag_and_the_opt_in(db_uri: str) -> None:
         assert lookup.call_count == 2
 
 
+def test_visible_projects_checks_lead_opt_in_in_bulk(db_uri: str) -> None:
+    allowed_owner = "pilot@example.test"
+    blocked_owner = "blocked@example.test"
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user(allowed_owner)
+    permissions.ensure_user(blocked_owner)
+    projects = SqlAlchemyProjectStore(db_uri)
+    settings = SqlAlchemyFactorySettingsStore(db_uri)
+    runtime = FactoryRuntime(
+        db_uri,
+        enabled_for=lambda owner: owner == allowed_owner,
+        access_provider=DefaultProjectAccessProvider(),
+        project_store=projects,
+    )
+    try:
+        enabled = [
+            projects.create(uuid.uuid4().hex, name, allowed_owner) for name in ("A", "B", "C")
+        ]
+        off = projects.create(uuid.uuid4().hex, "Off", allowed_owner)
+        blocked = projects.create(uuid.uuid4().hex, "Blocked", blocked_owner)
+        for project in [*enabled, blocked]:
+            settings.update(project.id, actor_user_id=project.user_id, changes={"enabled": True})
+
+        with recorded_statements(db_uri) as queries:
+            visible = runtime.visible_projects(
+                allowed_owner, [project.id for project in [*enabled, off, blocked]]
+            )
+        assert set(visible) == {project.id for project in enabled}
+        assert sum("FROM project_identities" in sql for sql in queries) == 1
+    finally:
+        runtime.close()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("residual_shares", "external_provider"),

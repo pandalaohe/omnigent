@@ -975,8 +975,20 @@ class FactoryRuntime:
         projects: dict[str, Project] = {}
         wanted = dict.fromkeys(parsed for value in project_ids if (parsed := parse_id(value)))
         for chunk in batched(wanted, MAX_LEVELS_BATCH):
-            projects.update(self._project_store.get_for_access(chunk))
-        return {key: project for key, project in projects.items() if self.project_active(project)}
+            candidates = {
+                key: project
+                for key, project in self._project_store.get_for_access(chunk).items()
+                if self._enabled_for(project.user_id)
+                and factory_settings(project.config).get("enabled") is True
+            }
+            if candidates:
+                turned_on = self.settings.projects_turned_on(
+                    {key: project.config for key, project in candidates.items()}
+                )
+                projects.update(
+                    (key, project) for key, project in candidates.items() if key in turned_on
+                )
+        return projects
 
     def _session_projects(
         self, user_id: str | None, sessions: Sequence[Conversation]

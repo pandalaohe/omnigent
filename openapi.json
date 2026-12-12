@@ -24801,6 +24801,170 @@
         "title": "TerminalShellState",
         "type": "object"
       },
+      "TestEnvironmentView": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "queued": {
+            "format": "int64",
+            "title": "Queued",
+            "type": "integer"
+          },
+          "reported_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reported At"
+          },
+          "running": {
+            "format": "int64",
+            "title": "Running",
+            "type": "integer"
+          },
+          "runs": {
+            "items": {
+              "$ref": "#/components/schemas/TestRunView"
+            },
+            "title": "Runs",
+            "type": "array"
+          },
+          "state": {
+            "enum": [
+              "live",
+              "stale"
+            ],
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "state",
+          "reported_at",
+          "running",
+          "queued",
+          "runs"
+        ],
+        "title": "TestEnvironmentView",
+        "type": "object"
+      },
+      "TestRunLink": {
+        "properties": {
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "url": {
+            "title": "Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "label",
+          "url"
+        ],
+        "title": "TestRunLink",
+        "type": "object"
+      },
+      "TestRunView": {
+        "properties": {
+          "id": {
+            "title": "Id",
+            "type": "string"
+          },
+          "label": {
+            "title": "Label",
+            "type": "string"
+          },
+          "link": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TestRunLink"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "rank": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Rank"
+          },
+          "session": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Session"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
+          },
+          "status": {
+            "enum": [
+              "running",
+              "queued"
+            ],
+            "title": "Status",
+            "type": "string"
+          },
+          "task": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Task"
+          }
+        },
+        "required": [
+          "id",
+          "label",
+          "status",
+          "rank",
+          "started_at",
+          "task",
+          "session",
+          "link"
+        ],
+        "title": "TestRunView",
+        "type": "object"
+      },
       "TokenRates": {
         "additionalProperties": false,
         "properties": {
@@ -60142,6 +60306,32 @@
           }
         },
         "summary": "Update Telemetry"
+      }
+    },
+    "/v1/test-environments": {
+      "get": {
+        "description": "List current test environments, queue counts and visible session links.",
+        "operationId": "get_test_environments_v1_test_environments_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": {
+                    "items": {
+                      "$ref": "#/components/schemas/TestEnvironmentView"
+                    },
+                    "type": "array"
+                  },
+                  "title": "Response Get Test Environments V1 Test Environments Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Get Test Environments"
       }
     },
     "/v1/usage": {
