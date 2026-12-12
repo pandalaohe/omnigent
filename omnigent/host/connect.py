@@ -7176,22 +7176,26 @@ class HostProcess:
         self,
         ws: websockets.asyncio.client.ClientConnection,
     ) -> None:
-        """Relay configured launcher admission reports; silent while none is configured."""
+        """Relay configured launcher admission and the local Codex relay route."""
         from omnigent.config import load_effective_config
+        from omnigent.host.cxrouter_live_route import LiveRoute, read_live_route
         from omnigent.host.harness_admission import probe_harness_admission
 
-        def probe() -> dict[str, HarnessAdmission]:
-            return probe_harness_admission(load_effective_config(ignore_invalid_user_config=True))
+        def probe() -> tuple[dict[str, HarnessAdmission], LiveRoute | None]:
+            return (
+                probe_harness_admission(load_effective_config(ignore_invalid_user_config=True)),
+                read_live_route(),
+            )
 
         reported = False
         while True:
             try:
-                reports = await asyncio.to_thread(probe)
+                reports, live_route = await asyncio.to_thread(probe)
                 # An empty frame clears what this tunnel reported before.
-                if reports or reported:
-                    frame = HostHarnessAdmissionFrame(reports)
+                if reports or live_route is not None or reported:
+                    frame = HostHarnessAdmissionFrame(reports, live_route)
                     await self._send_text(ws, self._encode_frame(frame))
-                    reported = bool(reports)
+                    reported = bool(reports) or live_route is not None
             except asyncio.CancelledError:
                 raise
             except Exception:

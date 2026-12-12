@@ -35,6 +35,7 @@ it("renders a chunked choice record in a designed card and ignores broken labels
     tier: 2,
     model: "model-a",
     meter: "plan",
+    poolLabel: "live-plan",
     reason: "First eligible tier",
     skipped: [{ link: { agent: "b" }, why: "busy", running: ["session-b"] }],
   };
@@ -56,6 +57,7 @@ it("renders a chunked choice record in a designed card and ignores broken labels
   expect(screen.getByText("First eligible tier")).toBeInTheDocument();
   expect(screen.getByText("Running: session-b")).toBeInTheDocument();
   expect(screen.getByText("model-a")).toBeInTheDocument();
+  expect(screen.getByText("live-plan")).toBeInTheDocument();
 });
 
 it("shows the live queued marker on a held choice", () => {

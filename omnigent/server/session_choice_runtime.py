@@ -17,6 +17,7 @@ from fastapi import HTTPException
 
 from omnigent.entities import Conversation
 from omnigent.harness_aliases import canonicalize_harness
+from omnigent.host.cxrouter_live_route import LIVE_ROUTE_STALE_SECONDS, LiveRoute
 from omnigent.models.model_reference import canonical_model, canonical_pool, canonical_pool_values
 from omnigent.quota_pace import QuotaTiers
 from omnigent.runtime.instruction_layers import agent_key_for_harness
@@ -603,8 +604,55 @@ async def enforce_stop_lines(app):
                 _logger.exception("Quota stop round failed for owner %s", owner)
 
 
-def choice_labels(choice: Choice, pool_route: str) -> dict[str, str]:
-    return _payload_labels({**choice.payload(), "poolRoute": pool_route})
+def codex_relay_route(app: Any, owner: str, host: str) -> LiveRoute | None:
+    from omnigent.host.frames import HARNESS_ADMISSION_MAX_AGE_S
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+
+    registry = getattr(app.state, "host_registry", None)
+    connection = registry.get(host) if registry is not None else None
+    sample = getattr(connection, "codex_relay_route", None)
+    if connection is None or sample is None or (connection.owner or RESERVED_USER_LOCAL) != owner:
+        return None
+    received_at, route = sample
+    if (
+        time.monotonic() - received_at >= HARNESS_ADMISSION_MAX_AGE_S
+        or time.time() - route.at > LIVE_ROUTE_STALE_SECONDS
+    ):
+        return None
+    return route
+
+
+def relay_pool_label(
+    settings: SessionChoice, choice: Choice, request: ChoiceRequest, live: LiveRoute | None
+) -> str | None:
+    if live is None or choice.link is None or choice.pool is None:
+        return None
+    if request.products.get(choice.link.agent_id) != "codex":
+        return None
+    pools = settings.codex_route_pools
+    configured_pool = pools.get("cxrouter")
+    if configured_pool is None or choice.pool != canonical_pool(
+        configured_pool, request.provider_groups
+    ):
+        return None
+    prefix, separator, _ = (choice.link.model or "").partition("/")
+    if separator and prefix != "cxrouter":
+        return None
+    live_pool = pools.get(live.route)
+    if live_pool is None:
+        return None
+    label = canonical_pool(live_pool, request.provider_groups)
+    return label if label != choice.pool else None
+
+
+def choice_labels(
+    choice: Choice, pool_route: str, pool_label: str | None = None
+) -> dict[str, str]:
+    payload = {**choice.payload(), "poolRoute": pool_route}
+    # Display only: the relay's live route, never the selector's pool.
+    if pool_label is not None:
+        payload["poolLabel"] = pool_label
+    return _payload_labels(payload)
 
 
 def _payload_labels(payload: dict[str, Any]) -> dict[str, str]:
@@ -640,9 +688,9 @@ async def record_quota_exhaustion(
     if "approval review failed" in lowered or "model: codex-auto-review" in lowered:
         return
 
-    from omnigent.runner.launch_failure import provider_billing_refusal
+    from omnigent.runner.launch_failure import capacity_refusal, provider_billing_refusal
     from omnigent.server.auth import RESERVED_USER_LOCAL
-    from omnigent.server.session_choice import ProviderRefusal
+    from omnigent.server.session_choice import POOL_COOLDOWN_SECONDS, ProviderRefusal
     from omnigent.server.session_collab import collab_owner_for
 
     now = time.time()
@@ -650,7 +698,15 @@ async def record_quota_exhaustion(
     record = choice_record(session)
     pool = record.get("pool") if record else None
     reason = provider_billing_refusal(message)
-    if (until is None and reason is None) or not isinstance(pool, str) or not pool:
+    capacity = (
+        reason is None
+        and until is None
+        and session.parent_conversation_id is not None
+        and capacity_refusal(message)
+    )
+    if not capacity and until is None and reason is None:
+        return
+    if not isinstance(pool, str) or not pool:
         return
     conversations = getattr(app.state, "conversation_store", None)
     admission_locks = getattr(app.state, "child_cap_locks", None)
@@ -669,6 +725,11 @@ async def record_quota_exhaustion(
         if identity in state.quota_rejections:
             return
         if any(receipt == identity for receipt, _ in state.pending_drain_closures.get(owner, ())):
+            return
+        if capacity:
+            key = (owner, pool)
+            state.cooldowns[key] = max(state.cooldowns.get(key, 0), now + POOL_COOLDOWN_SECONDS)
+            state.quota_rejections.add(identity)
             return
         if reason is None:
             assert until is not None
@@ -1678,6 +1739,7 @@ class CreateChoice:
     permission_tier_source: PermissionTierSource = "host_default"
     inherit_project_effort: bool = False
     choice_source: Literal["session_choice", "explicit_agent"] = "session_choice"
+    pool_label: str | None = None
 
     async def project_effort(
         self, app: Any, project_config: dict, host: str, harness: str | None, model: str | None
@@ -1733,7 +1795,7 @@ class CreateChoice:
             if self.choice.outcome == "hold" or host_load_held
             else f"admitted@{self.host}@{self.choice.pool}@{now}"
         )
-        return {**choice_labels(self.choice, self.pool_route), SLOT_LABEL: marker}
+        return {**choice_labels(self.choice, self.pool_route, self.pool_label), SLOT_LABEL: marker}
 
 
 def _first_named_chain_link(
@@ -2601,6 +2663,9 @@ async def admit_create(
                 and "reasoning_effort" not in body.model_fields_set
             ),
             choice_source="explicit_agent" if named else "session_choice",
+            pool_label=relay_pool_label(
+                settings, choice, request, codex_relay_route(app, owner, host)
+            ),
         )
 
 

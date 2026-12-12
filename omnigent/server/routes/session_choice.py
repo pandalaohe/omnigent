@@ -31,6 +31,7 @@ from omnigent.server.session_choice import (
     choice_revision,
     floor_off_active,
     parse_session_choice,
+    peek_state_for,
     revalidate_drain_locks,
     state_for,
     tile_line,
@@ -507,8 +508,22 @@ def create_session_choice_router(
             result = await asyncio.to_thread(
                 preferences().session_choice, owner, include_runtime=True
             )
+            # A pool a failure cooled is this owner's live state, not part of
+            # the saved document: it clears itself when the selector prunes it.
+            state = peek_state_for(request.app)
+            now = time.time()
+            cooldowns = (
+                {
+                    pool: until
+                    for (user, pool), until in state.cooldowns.items()
+                    if user == owner and until > now
+                }
+                if state is not None
+                else {}
+            )
             return {
                 **result,
+                "cooldowns": cooldowns,
                 "capabilities": {
                     "documentVersions": [1, 2],
                     "limitRules": True,

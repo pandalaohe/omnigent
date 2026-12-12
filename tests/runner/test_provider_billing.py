@@ -3,7 +3,7 @@
 import pytest
 
 from omnigent.harnesses.codex_native.forwarder import _classify_codex_error, _error_payload_message
-from omnigent.runner.launch_failure import classify_native_turn_error
+from omnigent.runner.launch_failure import capacity_refusal, classify_native_turn_error
 
 
 @pytest.mark.parametrize(
@@ -50,3 +50,33 @@ def test_structured_billing_meaning_survives_forwarding_to_the_server():
 def test_billing_refusal_is_not_reauth(message):
     assert classify_native_turn_error("codex_reauth_required", message) == "budget_exhausted"
     assert _classify_codex_error({"codexErrorInfo": {"httpStatusCode": 403}}, message) == "generic"
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        '{"error":{"message":"server_busy"}}',
+        "Selected model is at capacity. Please retry later.",
+        "sub-agent turn failed: inner executor error: ACP subprocess closed stdout; "
+        "AG ACP stderr: agrouter: no AG account ready (account=none)",
+        "HTTP 429 Too Many Requests",
+        "status 529",
+    ],
+    ids=["relay-server-busy", "codex-capacity", "ag-no-account", "rate-limit", "overloaded"],
+)
+def test_capacity_refusal_matches_pool_busy_answers(message):
+    assert capacity_refusal(message)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Individual quota reached. Resets in 20m",
+        "HTTP 403 balance billing is disabled for this key",
+        "API Error: 500 server error mid-response",
+        "Error: sub-agent turn failed: runner turn-context desync.",
+        "request timed out",
+    ],
+)
+def test_capacity_refusal_ignores_turn_and_billing_failures(message):
+    assert not capacity_refusal(message)

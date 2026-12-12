@@ -45,6 +45,9 @@ if TYPE_CHECKING:
 CHOICE_LABEL = "omnigent.session_choice"
 SLOT_LABEL = "omnigent.startup.session_choice"
 PAUSED_REASON = "Paused (maxRunning is 0)"
+# A pool a pick skipped or that answered busy is retried after this long; the
+# selector prunes expired cooldowns on every pass.
+POOL_COOLDOWN_SECONDS = 600
 CounterKey = tuple[str, str, str, int, int]
 
 _QUOTA_RESET = re.compile(
@@ -2243,7 +2246,7 @@ def _filter_link(
     ):
         return Skipped(link, "same_family")
     if pool in {canonical_pool(value, request.provider_groups) for value in request.exclude}:
-        return Skipped(link, "excluded", now + 600)
+        return Skipped(link, "excluded", now + POOL_COOLDOWN_SECONDS)
     if needs_route_model(settings, link, product, request.provider_groups):
         if (request.link_exclusions or {}).get(link.agent_id, 0) <= now:
             paused = _paused_skip(settings, link, request, running)
@@ -2893,7 +2896,7 @@ class ChoiceState:
             self.exhausted = {key: until for key, until in self.exhausted.items() if until > now}
             for pool in request.exclude:
                 self.cooldowns[(request.owner, canonical_pool(pool, request.provider_groups))] = (
-                    now + 600
+                    now + POOL_COOLDOWN_SECONDS
                 )
         cooldowns = {
             pool: until

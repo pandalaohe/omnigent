@@ -30,6 +30,7 @@ from omnigent.llms.errors import (
 __all__ = [
     "TERMINAL_CLOSED_OUTSIDE_OMNIGENT",
     "FailureDiagnosis",
+    "capacity_refusal",
     "classify_native_turn_error",
     "classify_terminal_failure",
     "describe_failure_code",
@@ -362,6 +363,26 @@ def provider_billing_refusal(message: str) -> str | None:
     ):
         return "plan_exhausted"
     return None
+
+
+_CAPACITY_ERROR_FRAGMENTS = (
+    "server_busy",
+    "server busy",
+    "at capacity",
+    "overloaded",
+    "currently experiencing high demand, which may cause temporary errors",
+    "agrouter: no ag account ready",
+)
+_CAPACITY_ERROR_STATUSES = frozenset({"429", "529"})
+
+
+def capacity_refusal(message: str) -> bool:
+    """Return whether a provider answer reports its pool is out of capacity now."""
+    lowered = message.lower()
+    if any(fragment in lowered for fragment in _CAPACITY_ERROR_FRAGMENTS):
+        return True
+    status = _NATIVE_ERROR_HTTP_STATUS.search(message)
+    return status is not None and status.group(1) in _CAPACITY_ERROR_STATUSES
 
 
 # Claude Code's retry row can cut that message to the pane width, e.g.

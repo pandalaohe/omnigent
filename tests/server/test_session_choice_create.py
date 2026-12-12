@@ -1534,6 +1534,139 @@ async def test_assistant_fallback_is_not_a_provider_quota_rejection(quota_runner
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("event_type", "message"),
+    [
+        (
+            "error",
+            "Error: sub-agent turn failed: inner executor error: ACP subprocess closed "
+            "stdout; AG ACP stderr: agrouter: no AG account ready (account=none)",
+        ),
+        ("status", '{"error":{"message":"server_busy"}}'),
+        ("status", "Selected model is at capacity. Please retry later."),
+    ],
+    ids=["ag-acp-result", "relay-busy", "codex-capacity"],
+)
+async def test_capacity_failure_cools_pool_until_next_pick(
+    quota_runner, choice_settings_client, monkeypatch, event_type, message
+):
+    from omnigent.server.session_choice import POOL_COOLDOWN_SECONDS, state_for
+
+    env = quota_runner
+    owner = RESERVED_USER_LOCAL
+    clock = [time.time()]
+    monkeypatch.setattr("omnigent.server.session_choice_runtime.time.time", lambda: clock[0])
+    first = (await create(env)).json()
+    assert first["session_choice"]["pool"] == "pool-0"
+
+    data = (
+        {"status": "failed", "output": message, "response_id": "busy-turn"}
+        if event_type == "status"
+        else {
+            "item_type": "error",
+            "item_data": {
+                "message": message,
+                "source": "execution",
+                "code": "subagent_result",
+            },
+            "response_id": "busy-turn",
+            "source_id": "busy-error",
+        }
+    )
+    response = await env.client.post(
+        f"/v1/sessions/{first['id']}/events",
+        json={
+            "type": "external_session_status"
+            if event_type == "status"
+            else "external_conversation_item",
+            "data": data,
+        },
+    )
+    assert response.status_code == 202, response.text
+    state = state_for(env.app)
+    until = clock[0] + POOL_COOLDOWN_SECONDS
+    assert state.cooldowns[(owner, "pool-0")] == until
+    # The cooldown is readable, and it is not the saved document.
+    read = await choice_settings_client.get(CHOICE_URL)
+    assert read.status_code == 200, read.text
+    assert read.json()["cooldowns"] == {"pool-0": until}
+
+    env.store.set_session_live_status(first["id"], "idle")
+    second = await create(env)
+    assert second.status_code == 201, second.text
+    choice = second.json()["session_choice"]
+    assert choice["pool"] == "pool-1"
+    assert choice["skipped"][0]["why"] == "cooldown"
+    assert choice["skipped"][0]["until"] == until
+
+    clock[0] = until + 1
+    assert (await choice_settings_client.get(CHOICE_URL)).json()["cooldowns"] == {}
+    env.store.set_session_live_status(second.json()["id"], "idle")
+    third = await create(env)
+    assert third.status_code == 201, third.text
+    assert third.json()["session_choice"]["pool"] == "pool-0"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("model", "host_owner", "age", "expected_label"),
+    [
+        ("test-model", RESERVED_USER_LOCAL, 0, "pool-1"),
+        ("cxrouter/test-model", RESERVED_USER_LOCAL, 0, "pool-1"),
+        ("krill/test-model", RESERVED_USER_LOCAL, 0, None),
+        ("test-model", "another-owner", 0, None),
+        ("test-model", RESERVED_USER_LOCAL, 151, None),
+    ],
+)
+async def test_pool_label_follows_the_relay_live_route(
+    choice_env, monkeypatch, model, host_owner, age, expected_label
+):
+    from omnigent.host.cxrouter_live_route import LiveRoute
+
+    env = choice_env
+    owner = RESERVED_USER_LOCAL
+    link = env.settings["hosts"][HOST]["work"][0][0]["links"][0]
+    link["model"] = model
+    env.settings["codexRoutePools"] = {
+        "cxrouter": "pool-0",
+        "krill": "pool-0",
+        "official": "pool-1",
+    }
+    saved = env.prefs.replace_session_choice(
+        owner, env.settings, env.prefs.session_choice(owner)["revision"]
+    )
+    assert saved is not None
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.helpers._resolve_harness_impl",
+        lambda *args, **kwargs: "codex-native",
+    )
+    monkeypatch.setattr(
+        env.app.state,
+        "host_registry",
+        SimpleNamespace(
+            get=lambda host: (
+                SimpleNamespace(
+                    hello=SimpleNamespace(configured_harnesses=None),
+                    owner=host_owner,
+                    codex_relay_route=(
+                        time.monotonic() - age,
+                        LiveRoute("official", ("official", "krill"), time.time()),
+                    ),
+                )
+                if host == HOST
+                else None
+            ),
+        ),
+    )
+    created = await create(env)
+    assert created.status_code == 201, created.text
+    choice = created.json()["session_choice"]
+    # Selection and limits keep the document's pool; only the label follows the relay.
+    assert choice["pool"] == "pool-0"
+    assert choice.get("poolLabel") == expected_label
+
+
+@pytest.mark.asyncio
 async def test_shared_editor_cannot_exhaust_owners_pool(auth_app, auth_client):
     from omnigent.db.db_models import workspace_scope
     from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, resolve_auth_header
