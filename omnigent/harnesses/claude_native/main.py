@@ -1618,7 +1618,7 @@ async def claude_model_catalog(
 
 
 def _claude_catalog_efforts(
-    rows: list[dict[str, object]], claude_config: ClaudeNativeUcodeConfig | None
+    rows: list[dict[str, object]], claude_config: Any
 ) -> list[dict[str, object]]:
     """Add default effort metadata without caching the user's effort settings."""
     from omnigent.host.harness_startup import env_wrapper_chdir, env_wrapper_environment
