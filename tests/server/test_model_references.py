@@ -1484,7 +1484,8 @@ async def test_session_choice_maps_before_provider_alias_and_refuses_missing_tar
         hello=SimpleNamespace(
             configured_harnesses={"codex": True},
             capabilities=[CAP_CACHED_MODEL_OPTIONS],
-        )
+        ),
+        model_catalog_refreshes={},
     )
     monkeypatch.setattr(
         env.app.state.host_registry, "get", lambda host: conn if host == HOST else None
@@ -1640,7 +1641,8 @@ async def test_non_acp_single_bundle_create_maps_and_refuses_missing_while_joint
         hello=SimpleNamespace(
             configured_harnesses={"codex": True, "acp:ag-acp": True},
             capabilities=[CAP_CACHED_MODEL_OPTIONS],
-        )
+        ),
+        model_catalog_refreshes={},
     )
     monkeypatch.setattr(
         env.app.state.host_registry, "get", lambda host: conn if host == HOST else None
@@ -2025,7 +2027,8 @@ async def test_empty_model_map_create_paths_match_base_byte_for_byte(references_
         hello=SimpleNamespace(
             configured_harnesses={"codex": True, "acp:ag-acp": True},
             capabilities=[CAP_CACHED_MODEL_OPTIONS],
-        )
+        ),
+        model_catalog_refreshes={},
     )
     monkeypatch.setattr(
         env.app.state.host_registry, "get", lambda host: conn if host == HOST else None
@@ -2223,7 +2226,8 @@ async def test_managed_session_choice_uses_managed_provider_catalog(
         hello=SimpleNamespace(
             configured_harnesses={"codex": True},
             capabilities=[CAP_CACHED_MODEL_OPTIONS],
-        )
+        ),
+        model_catalog_refreshes={},
     )
     monkeypatch.setattr(
         env.app.state.host_registry, "get", lambda host: conn if host == HOST else None
@@ -2698,7 +2702,8 @@ async def test_session_choice_required_model_maps_and_carries_provenance_onto_ta
         hello=SimpleNamespace(
             configured_harnesses={"codex": True},
             capabilities=[CAP_CACHED_MODEL_OPTIONS],
-        )
+        ),
+        model_catalog_refreshes={},
     )
     monkeypatch.setattr(
         env.app.state.host_registry, "get", lambda host: conn if host == HOST else None
