@@ -8,6 +8,7 @@ interface ChoiceRecord {
   permissionTierSource?: string;
   tier?: number | null;
   pool?: string | null;
+  poolLabel?: string | null;
   meter?: string | null;
   work_type: string;
   reason: string;
@@ -46,7 +47,7 @@ export function sessionChoiceRecord(
     const strings = (value: unknown) =>
       Array.isArray(value) && value.every((item) => typeof item === "string");
     if (
-      ["model", "effort", "meter", "pool"].some(
+      ["model", "effort", "meter", "pool", "poolLabel"].some(
         (field) => record[field] != null && typeof record[field] !== "string",
       ) ||
       ["flags", "warnings"].some((field) => record[field] != null && !strings(record[field])) ||
@@ -130,6 +131,12 @@ export function SessionChoiceCard({
                   ? ` (${record.permissionTierSource.replaceAll("_", " ")})`
                   : ""}
               </dd>
+            </>
+          )}
+          {(record.poolLabel ?? record.pool) && (
+            <>
+              <dt className="text-muted-foreground">Pool</dt>
+              <dd>{record.poolLabel ?? record.pool}</dd>
             </>
           )}
           <dt className="text-muted-foreground">Meter</dt>

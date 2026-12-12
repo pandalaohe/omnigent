@@ -24,6 +24,7 @@ import importlib.util
 import json
 import math
 import re
+import time
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass, field, fields, replace
 from enum import Enum
@@ -43,6 +44,7 @@ from omnigent.harness_availability import (
     HarnessAvailability,
     is_harness_availability,
 )
+from omnigent.host.cxrouter_live_route import LiveRoute, parse_live_route
 from omnigent.host.harness_startup import HarnessStartup
 from omnigent.host.host_telemetry import (
     STATUS_HOOK_MAX_FILES,
@@ -599,6 +601,7 @@ class HostHarnessAdmissionFrame:
     """Latest admission per harness; a harness left out has no current report."""
 
     admission: dict[str, HarnessAdmission]
+    codex_relay_route: LiveRoute | None = None
 
 
 @dataclass
@@ -3925,7 +3928,7 @@ def _decode_known_host_frame(
         case HostFrameKind.HARNESS_READINESS:
             return _decode_harness_readiness(msg)
         case HostFrameKind.HARNESS_ADMISSION:
-            return _decode_harness_admission(msg.get("admission"))
+            return _decode_harness_admission(msg.get("admission"), msg.get("codex_relay_route"))
         case HostFrameKind.CODEX_RATE_LIMITS:
             return HostCodexRateLimitsFrame(
                 codex_rate_limits=validate_codex_rate_limits_snapshot(msg.get("codex_rate_limits"))
@@ -4325,7 +4328,7 @@ def _optional_codex_rate_limits_snapshot(msg: _JsonObject) -> _JsonObject | None
         return None
 
 
-def _decode_harness_admission(raw: object) -> HostHarnessAdmissionFrame:
+def _decode_harness_admission(raw: object, live_route: object) -> HostHarnessAdmissionFrame:
     if not isinstance(raw, dict) or len(raw) > ADMISSION_MAX_HARNESSES:
         raise ValueError("invalid harness admission frame")
     admission: dict[str, HarnessAdmission] = {}
@@ -4333,7 +4336,7 @@ def _decode_harness_admission(raw: object) -> HostHarnessAdmissionFrame:
         if not isinstance(harness, str) or not harness:
             raise ValueError("invalid harness admission frame")
         admission[harness] = HarnessAdmission.from_payload(report)
-    return HostHarnessAdmissionFrame(admission)
+    return HostHarnessAdmissionFrame(admission, parse_live_route(live_route, now=time.time()))
 
 
 def _decode_harness_readiness(msg: _JsonObject) -> HostHarnessReadinessFrame:

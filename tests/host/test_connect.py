@@ -2774,12 +2774,15 @@ async def test_periodic_readiness_refresh_reports_native_cli_loss(
 async def test_live_host_relays_launcher_admission_and_clears_it_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A report goes out each refresh; when the command stops answering, one empty frame."""
+    """Refresh launcher and relay reports, then send one empty frame when both clear."""
     from omnigent.host import harness_admission
+    from omnigent.host.cxrouter_live_route import LiveRoute
     from omnigent.host.frames import HarnessAdmission
 
     full = {"ag-acp": HarnessAdmission(default=False, models={"gemini-": False})}
+    live = LiveRoute("official", ("official", "krill"), time.time())
     reports = [full, {}, {}]
+    routes = iter((live, live))
     probed = asyncio.Event()
 
     def _probe(_cfg: object) -> dict[str, HarnessAdmission]:
@@ -2788,6 +2791,9 @@ async def test_live_host_relays_launcher_admission_and_clears_it_once(
         return reports.pop(0) if len(reports) > 1 else reports[0]
 
     monkeypatch.setattr(harness_admission, "probe_harness_admission", _probe)
+    monkeypatch.setattr(
+        "omnigent.host.cxrouter_live_route.read_live_route", lambda: next(routes, None)
+    )
     monkeypatch.setattr("omnigent.config.load_effective_config", lambda **_kwargs: {})
     monkeypatch.setattr("omnigent.host.connect.HARNESS_ADMISSION_REFRESH_S", 0)
     host = _make_host_process()
@@ -2801,7 +2807,8 @@ async def test_live_host_relays_launcher_admission_and_clears_it_once(
         await _cancel(task)
 
     assert [decode_host_frame(sent) for sent in ws.sent] == [
-        HostHarnessAdmissionFrame(full),
+        HostHarnessAdmissionFrame(full, live),
+        HostHarnessAdmissionFrame({}, live),
         HostHarnessAdmissionFrame({}),
     ]
     _cleanup_host(host)

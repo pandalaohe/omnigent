@@ -4660,6 +4660,7 @@ def register_events_routes(
                         actor=user_id,
                         from_runner=_has_bound_runner_authority(request, conv),
                         response_id=body.data.get("response_id"),
+                        error_item_id=item_id if body.data.get("source_id") else None,
                     )
             return {
                 "queued": False,

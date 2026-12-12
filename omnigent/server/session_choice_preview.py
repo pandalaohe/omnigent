@@ -37,9 +37,11 @@ from omnigent.server.session_choice import (
 )
 from omnigent.server.session_choice_runtime import (
     authorize_agents,
+    codex_relay_route,
     context_request,
     inputs,
     limit_receipt,
+    relay_pool_label,
 )
 from omnigent.server.user_preferences_store import SessionChoiceSnapshot
 
@@ -665,6 +667,7 @@ async def scoped_choice_diagnostics(
             "policyActive": False,
             "available": False,
             "reason": "target_host_required",
+            "poolAdmission": [],
             "targetHost": None,
             "project": (
                 {
@@ -772,6 +775,12 @@ async def scoped_choice_diagnostics(
         )
         choice = plan.choice
         selection = dict(choice.payload())
+        # Display only: the relay's live route, never the selector's pool.
+        pool_label = relay_pool_label(
+            settings, choice, choice_request, codex_relay_route(app, owner, host_id)
+        )
+        if pool_label is not None:
+            selection["poolLabel"] = pool_label
         if choice.link is not None:
             selected_receipt = await asyncio.to_thread(
                 limit_receipt,
@@ -866,6 +875,7 @@ async def scoped_choice_diagnostics(
         "pausedAgents": paused_agents,
         "exclusions": exclusions,
         "cooldowns": cooldowns,
+        "poolAdmission": state.pool_admission.payload(owner, now, host=host_id) if state else [],
         "floors": floors_view,
         "runtime": stored.get("runtime"),
         "capabilities": capabilities,

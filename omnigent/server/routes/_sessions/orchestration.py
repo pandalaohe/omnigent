@@ -20923,7 +20923,9 @@ async def _create_session_from_existing_agent_impl(
             permission_tier_source=resolved_permission_tier_source,
         )
         initial_labels.update(
-            choice_admission.labels(time.time(), host_load_held=host_load_hold is not None)
+            choice_admission.labels(
+                time.time(), harness=create_harness, host_load_held=host_load_hold is not None
+            )
         )
     elif resolved_permission_tier is not None:
         resolved_permission_tier_source = (

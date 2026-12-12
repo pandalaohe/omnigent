@@ -35,7 +35,11 @@ from omnigent.models.model_reference import (
     canonical_pool_values,
 )
 from omnigent.quota_pace import AgentQuota, QuotaTiers, Window, agent_quota
-from omnigent.server.session_choice_external import ExternalAdmission, ExternalAdmissionState
+from omnigent.server.session_choice_external import (
+    ExternalAdmission,
+    ExternalAdmissionState,
+    PoolAdmissionState,
+)
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
@@ -45,6 +49,9 @@ if TYPE_CHECKING:
 CHOICE_LABEL = "omnigent.session_choice"
 SLOT_LABEL = "omnigent.startup.session_choice"
 PAUSED_REASON = "Paused (maxRunning is 0)"
+# A pool a pick skipped or that answered busy is retried after this long; the
+# selector prunes expired cooldowns on every pass.
+POOL_COOLDOWN_SECONDS = 600
 CounterKey = tuple[str, str, str, int, int]
 
 _QUOTA_RESET = re.compile(
@@ -1291,6 +1298,7 @@ class ChoiceRequest:
         default_factory=dict
     )
     calling_models: Mapping[str, ModelResolution] = field(default_factory=dict)
+    pool_admission_blocks: Mapping[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -2246,6 +2254,8 @@ def _filter_link(
         return Skipped(link, "model_unavailable")
     if _launcher_refuses(settings, link, request):
         return Skipped(link, "launcher_not_ready")
+    if (valid_until := request.pool_admission_blocks.get(pool, 0)) > now:
+        return Skipped(link, "pool_unavailable", valid_until)
     caller_level = _ability(settings, request.caller_product, request.caller_model, request)
     level = _ability(settings, product, link.model, request)
     if caller_level is not None and level is not None and level < caller_level:
@@ -2256,7 +2266,7 @@ def _filter_link(
     ):
         return Skipped(link, "same_family")
     if pool in {canonical_pool(value, request.provider_groups) for value in request.exclude}:
-        return Skipped(link, "excluded", now + 600)
+        return Skipped(link, "excluded", now + POOL_COOLDOWN_SECONDS)
     if needs_route_model(settings, link, product, request.provider_groups):
         if (request.link_exclusions or {}).get(link.agent_id, 0) <= now:
             paused = _paused_skip(settings, link, request, running)
@@ -2302,6 +2312,7 @@ def link_closed(
     )
     return (
         _launcher_refuses(settings, link, request)
+        or request.pool_admission_blocks.get(pool, 0) > now
         or (request.link_exclusions or {}).get(link.agent_id, 0) > now
         or _paused_skip(settings, link, request) is not None
         or _pool_cooldown(pool, request, cooldowns) > now
@@ -2726,6 +2737,7 @@ class ChoiceState:
     def __init__(self) -> None:
         self.counters: dict[CounterKey, float] = {}
         self.cooldowns: dict[tuple[str, str], float] = {}
+        self.capacity_rejections: set[tuple[str, str]] = set()
         self.exhausted: dict[tuple[str, str], float] = {}
         self.quota_rejections: set[tuple[str, str]] = set()
         self.pending_drain_closures: dict[
@@ -2736,6 +2748,7 @@ class ChoiceState:
         self.provider_recoveries: dict[tuple[str, str, str], float] = {}
         self.tiers: dict[tuple[str, str, str, int], tuple[Row, ...]] = {}
         self.external_admission = ExternalAdmissionState()
+        self.pool_admission = PoolAdmissionState()
 
     def quota_readings(
         self,
@@ -2906,7 +2919,7 @@ class ChoiceState:
             self.exhausted = {key: until for key, until in self.exhausted.items() if until > now}
             for pool in request.exclude:
                 self.cooldowns[(request.owner, canonical_pool(pool, request.provider_groups))] = (
-                    now + 600
+                    now + POOL_COOLDOWN_SECONDS
                 )
         cooldowns = {
             pool: until

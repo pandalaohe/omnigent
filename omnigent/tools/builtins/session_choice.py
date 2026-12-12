@@ -67,7 +67,8 @@ class SysSessionChoiceReadTool(_ChoiceTool):
         "Read your session choice document and revision: work types, per-host tiers, "
         "preset fallback chains (including optional per-link permissionTier), "
         "explicit single-scope and multi-member Agent/Host/Model limit rules, legacy pool limits, "
-        "ability order, supported document capabilities, and active drain locks. "
+        "ability order, supported document capabilities, active drain locks, pool cooldowns, "
+        "and fresh pool admission observations. "
         "Pass target_host, project, or profile for scoped target diagnostics."
     )
     properties = {

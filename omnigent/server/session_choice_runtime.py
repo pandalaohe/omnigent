@@ -7,7 +7,7 @@ import hashlib
 import json
 import logging
 import time
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC
@@ -17,6 +17,7 @@ from fastapi import HTTPException
 
 from omnigent.entities import Conversation
 from omnigent.harness_aliases import canonicalize_harness
+from omnigent.host.cxrouter_live_route import LIVE_ROUTE_STALE_SECONDS, LiveRoute
 from omnigent.models.model_reference import (
     ModelResolution,
     canonical_model,
@@ -78,6 +79,7 @@ from omnigent.server.session_choice_external import (
     route_states,
 )
 from omnigent.server.user_preferences_store import SessionChoiceSnapshot
+from omnigent.usage.contract import PoolAdmissionObservation
 from omnigent.util.reasoning_effort import efforts_for_harness, validate_effort
 
 CHOICE_PROTOCOL_HEADER = "x-omnigent-session-choice"
@@ -608,8 +610,55 @@ async def enforce_stop_lines(app):
                 _logger.exception("Quota stop round failed for owner %s", owner)
 
 
-def choice_labels(choice: Choice, pool_route: str) -> dict[str, str]:
-    return _payload_labels({**choice.payload(), "poolRoute": pool_route})
+def codex_relay_route(app: Any, owner: str, host: str) -> LiveRoute | None:
+    from omnigent.host.frames import HARNESS_ADMISSION_MAX_AGE_S
+    from omnigent.server.auth import RESERVED_USER_LOCAL
+
+    registry = getattr(app.state, "host_registry", None)
+    connection = registry.get(host) if registry is not None else None
+    sample = getattr(connection, "codex_relay_route", None)
+    if connection is None or sample is None or (connection.owner or RESERVED_USER_LOCAL) != owner:
+        return None
+    received_at, route = sample
+    if (
+        time.monotonic() - received_at >= HARNESS_ADMISSION_MAX_AGE_S
+        or time.time() - route.at > LIVE_ROUTE_STALE_SECONDS
+    ):
+        return None
+    return route
+
+
+def relay_pool_label(
+    settings: SessionChoice, choice: Choice, request: ChoiceRequest, live: LiveRoute | None
+) -> str | None:
+    if live is None or choice.link is None or choice.pool is None:
+        return None
+    if request.products.get(choice.link.agent_id) != "codex":
+        return None
+    pools = settings.codex_route_pools
+    configured_pool = pools.get("cxrouter")
+    if configured_pool is None or choice.pool != canonical_pool(
+        configured_pool, request.provider_groups
+    ):
+        return None
+    prefix, separator, _ = (choice.link.model or "").partition("/")
+    if not separator or prefix != "cxrouter":
+        return None
+    live_pool = pools.get(live.route)
+    if live_pool is None:
+        return None
+    label = canonical_pool(live_pool, request.provider_groups)
+    return label if label != choice.pool else None
+
+
+def choice_labels(
+    choice: Choice, pool_route: str, pool_label: str | None = None
+) -> dict[str, str]:
+    payload = {**choice.payload(), "poolRoute": pool_route}
+    # Display only: the relay's live route, never the selector's pool.
+    if pool_label is not None:
+        payload["poolLabel"] = pool_label
+    return _payload_labels(payload)
 
 
 def _payload_labels(payload: dict[str, Any]) -> dict[str, str]:
@@ -638,6 +687,7 @@ async def record_quota_exhaustion(
     from_runner: bool,
     response_id: str | None,
     input_generation: int | None = None,
+    error_item_id: str | None = None,
 ) -> None:
     """Record a provider error for the session's server-selected owner and pool."""
     # Codex can attach a separate approval request's failure to the model turn.
@@ -645,9 +695,9 @@ async def record_quota_exhaustion(
     if "approval review failed" in lowered or "model: codex-auto-review" in lowered:
         return
 
-    from omnigent.runner.launch_failure import provider_billing_refusal
+    from omnigent.runner.launch_failure import capacity_refusal, provider_billing_refusal
     from omnigent.server.auth import RESERVED_USER_LOCAL
-    from omnigent.server.session_choice import ProviderRefusal
+    from omnigent.server.session_choice import POOL_COOLDOWN_SECONDS, ProviderRefusal
     from omnigent.server.session_collab import collab_owner_for
 
     now = time.time()
@@ -655,7 +705,15 @@ async def record_quota_exhaustion(
     record = choice_record(session)
     pool = record.get("pool") if record else None
     reason = provider_billing_refusal(message)
-    if (until is None and reason is None) or not isinstance(pool, str) or not pool:
+    capacity = (
+        reason is None
+        and until is None
+        and session.parent_conversation_id is not None
+        and capacity_refusal(message)
+    )
+    if not capacity and until is None and reason is None:
+        return
+    if not isinstance(pool, str) or not pool:
         return
     conversations = getattr(app.state, "conversation_store", None)
     admission_locks = getattr(app.state, "child_cap_locks", None)
@@ -667,9 +725,23 @@ async def record_quota_exhaustion(
     if not from_runner and (actor or RESERVED_USER_LOCAL) != owner:
         return
     state = state_for(app)
-    # Older forwarders omit turn ids; deduplicate their exact rejection instead.
-    identity = (session.id, response_id or hashlib.sha256(message.encode()).hexdigest())
     async with admission_locks.hold(f"owner:{owner}"):
+        if capacity:
+            # A tracked ACP result has an item id but no response id. Its next
+            # dispatch may fail with identical text and must get a fresh cooldown.
+            identity = (
+                session.id,
+                response_id or error_item_id or hashlib.sha256(message.encode()).hexdigest(),
+            )
+            if identity not in state.capacity_rejections:
+                key = (owner, pool)
+                state.cooldowns[key] = max(
+                    state.cooldowns.get(key, 0), now + POOL_COOLDOWN_SECONDS
+                )
+                state.capacity_rejections.add(identity)
+            return
+        # Older forwarders omit turn ids; deduplicate their exact quota rejection.
+        identity = (session.id, response_id or hashlib.sha256(message.encode()).hexdigest())
         await _flush_drain_closures(app, owner)
         if identity in state.quota_rejections:
             return
@@ -1069,6 +1141,9 @@ async def context_request(
     options["prune_exclusions"] = prune_exclusions
     # A managed sandbox or an inherited binding does not launch through this host.
     options["check_launcher_admission"] = not managed and inherited_snapshot is None
+    state = peek_state_for(app)
+    if state is not None and options["check_launcher_admission"]:
+        options["pool_admission"] = state.pool_admission.active(owner, time.time(), host=host)
     if settings.schema_version == 2 or options.get("resolve_legacy_models"):
         options["master"] = await load_master(owner, app.state.user_preferences_store)
 
@@ -1241,6 +1316,7 @@ def _context_request(
     prune_exclusions: bool = True,
     check_launcher_admission: bool = True,
     resolve_legacy_models: bool = False,
+    pool_admission: Iterable[PoolAdmissionObservation] = (),
 ) -> ChoiceRequest:
     from omnigent.harness_availability import harness_launch_availability
     from omnigent.host.frames import HARNESS_ADMISSION_MAX_AGE_S, HarnessAdmission
@@ -1308,6 +1384,13 @@ def _context_request(
             else:
                 unavailable.add(agent_id)
     groups = read_provider_groups(getattr(app.state, "user_preferences_store", None), owner)
+    pool_admission_blocks: dict[str, float] = {}
+    for observation in pool_admission:
+        if observation.admission == "unavailable":
+            pool = canonical_pool(observation.pool, groups)
+            pool_admission_blocks[pool] = max(
+                pool_admission_blocks.get(pool, 0), observation.valid_until.timestamp()
+            )
     prefs_store = getattr(app.state, "user_preferences_store", None)
     controls_doc: Mapping[str, Any] | None = None
     if load_controls and prefs_store is not None and hasattr(prefs_store, "read_agent_controls"):
@@ -1488,6 +1571,7 @@ def _context_request(
         managed_models=managed_models,
         routing_host_unready=frozenset(routing_host_unready),
         launcher_admission=launcher_admission,
+        pool_admission_blocks=pool_admission_blocks,
     )
     return replace(
         request,
@@ -1721,6 +1805,7 @@ class CreateChoice:
     permission_tier_source: PermissionTierSource = "host_default"
     inherit_default_effort: bool = False
     choice_source: Literal["session_choice", "explicit_agent"] = "session_choice"
+    pool_label: str | None = None
 
     async def default_effort(
         self, app: Any, project_config: dict | None, harness: str | None, model: str | None
@@ -1775,13 +1860,20 @@ class CreateChoice:
                 )
         await self.stack.aclose()
 
-    def labels(self, now: float, *, host_load_held: bool = False) -> dict[str, str]:
+    def labels(
+        self, now: float, *, harness: str | None, host_load_held: bool = False
+    ) -> dict[str, str]:
         marker = (
             f"queued@{self.host}@{self.choice.pool}"
             if self.choice.outcome == "hold" or host_load_held
             else f"admitted@{self.host}@{self.choice.pool}@{now}"
         )
-        return {**choice_labels(self.choice, self.pool_route), SLOT_LABEL: marker}
+        label = (
+            self.pool_label
+            if agent_key_for_harness(canonicalize_harness(harness) or harness) == "codex"
+            else None
+        )
+        return {**choice_labels(self.choice, self.pool_route, label), SLOT_LABEL: marker}
 
 
 def _first_named_chain_link(
@@ -2726,6 +2818,11 @@ async def admit_create(
                 and "reasoning_effort" not in body.model_fields_set
             ),
             choice_source="explicit_agent" if named else "session_choice",
+            pool_label=(
+                relay_pool_label(settings, choice, request, codex_relay_route(app, owner, host))
+                if body.host_type != "managed" and inherited_snapshot is None
+                else None
+            ),
         )
 
 

@@ -41582,6 +41582,102 @@
                             ],
                             "title": "Polling Seconds"
                           },
+                          "pool_admission": {
+                            "anyOf": [
+                              {
+                                "additionalProperties": false,
+                                "properties": {
+                                  "observations": {
+                                    "items": {
+                                      "additionalProperties": false,
+                                      "properties": {
+                                        "admission": {
+                                          "enum": [
+                                            "unavailable",
+                                            "ready"
+                                          ],
+                                          "title": "Admission",
+                                          "type": "string"
+                                        },
+                                        "host": {
+                                          "maxLength": 128,
+                                          "minLength": 1,
+                                          "title": "Host",
+                                          "type": "string"
+                                        },
+                                        "observedAt": {
+                                          "format": "date-time",
+                                          "title": "Observedat",
+                                          "type": "string"
+                                        },
+                                        "pool": {
+                                          "enum": [
+                                            "gemini",
+                                            "claude-gpt",
+                                            "gemini-hds",
+                                            "claude-gpt-hds"
+                                          ],
+                                          "title": "Pool",
+                                          "type": "string"
+                                        },
+                                        "reason": {
+                                          "const": "agrouter-exhausted",
+                                          "title": "Reason",
+                                          "type": "string"
+                                        },
+                                        "retryAt": {
+                                          "anyOf": [
+                                            {
+                                              "format": "date-time",
+                                              "type": "string"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ],
+                                          "title": "Retryat"
+                                        },
+                                        "validUntil": {
+                                          "format": "date-time",
+                                          "title": "Validuntil",
+                                          "type": "string"
+                                        }
+                                      },
+                                      "required": [
+                                        "host",
+                                        "pool",
+                                        "admission",
+                                        "reason",
+                                        "observedAt",
+                                        "validUntil",
+                                        "retryAt"
+                                      ],
+                                      "title": "PoolAdmissionObservation",
+                                      "type": "object"
+                                    },
+                                    "maxItems": 128,
+                                    "minItems": 1,
+                                    "title": "Observations",
+                                    "type": "array"
+                                  },
+                                  "schemaVersion": {
+                                    "const": 1,
+                                    "title": "Schemaversion",
+                                    "type": "integer"
+                                  }
+                                },
+                                "required": [
+                                  "schemaVersion",
+                                  "observations"
+                                ],
+                                "title": "PoolAdmissionReport",
+                                "type": "object"
+                              },
+                              {
+                                "type": "null"
+                              }
+                            ]
+                          },
                           "pool_relation": {
                             "anyOf": [
                               {
@@ -43378,6 +43474,102 @@
                           }
                         ],
                         "title": "Polling Seconds"
+                      },
+                      "pool_admission": {
+                        "anyOf": [
+                          {
+                            "additionalProperties": false,
+                            "properties": {
+                              "observations": {
+                                "items": {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "admission": {
+                                      "enum": [
+                                        "unavailable",
+                                        "ready"
+                                      ],
+                                      "title": "Admission",
+                                      "type": "string"
+                                    },
+                                    "host": {
+                                      "maxLength": 128,
+                                      "minLength": 1,
+                                      "title": "Host",
+                                      "type": "string"
+                                    },
+                                    "observedAt": {
+                                      "format": "date-time",
+                                      "title": "Observedat",
+                                      "type": "string"
+                                    },
+                                    "pool": {
+                                      "enum": [
+                                        "gemini",
+                                        "claude-gpt",
+                                        "gemini-hds",
+                                        "claude-gpt-hds"
+                                      ],
+                                      "title": "Pool",
+                                      "type": "string"
+                                    },
+                                    "reason": {
+                                      "const": "agrouter-exhausted",
+                                      "title": "Reason",
+                                      "type": "string"
+                                    },
+                                    "retryAt": {
+                                      "anyOf": [
+                                        {
+                                          "format": "date-time",
+                                          "type": "string"
+                                        },
+                                        {
+                                          "type": "null"
+                                        }
+                                      ],
+                                      "title": "Retryat"
+                                    },
+                                    "validUntil": {
+                                      "format": "date-time",
+                                      "title": "Validuntil",
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "host",
+                                    "pool",
+                                    "admission",
+                                    "reason",
+                                    "observedAt",
+                                    "validUntil",
+                                    "retryAt"
+                                  ],
+                                  "title": "PoolAdmissionObservation",
+                                  "type": "object"
+                                },
+                                "maxItems": 128,
+                                "minItems": 1,
+                                "title": "Observations",
+                                "type": "array"
+                              },
+                              "schemaVersion": {
+                                "const": 1,
+                                "title": "Schemaversion",
+                                "type": "integer"
+                              }
+                            },
+                            "required": [
+                              "schemaVersion",
+                              "observations"
+                            ],
+                            "title": "PoolAdmissionReport",
+                            "type": "object"
+                          },
+                          {
+                            "type": "null"
+                          }
+                        ]
                       },
                       "pool_relation": {
                         "anyOf": [
