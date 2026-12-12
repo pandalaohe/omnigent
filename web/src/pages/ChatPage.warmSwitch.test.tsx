@@ -686,7 +686,7 @@ describe("ChatPage warm switch", () => {
       for (const frame of pending) {
         expect(frame.transcript).toContain("beta transcript");
         expect(frame.railState).toBe(to ? "open" : "closed");
-        // MOD-rpb012 keeps the device-local rail width (320px seeded by conv_a).
+        // Keeps the device-local rail width (320px seeded by conv_a).
         expect(frame.railWidth).toBe("320px");
       }
       expect(panelMaskSnapshot().masked).toBe(to);
@@ -729,7 +729,7 @@ describe("ChatPage warm switch", () => {
       frames.length = 0;
 
       fireEvent.click(screen.getByRole("link", { name: "open beta" }));
-      // MOD-rpb012 keeps device-local width across sessions (320px seeded by conv_a).
+      // Keeps device-local width across sessions (320px seeded by conv_a).
       const expectedWidth = "320px";
       expect(headerSnapshot()).toMatchObject({
         urlConvId: "conv_a",
@@ -769,7 +769,7 @@ describe("ChatPage warm switch", () => {
     frames.length = 0;
 
     fireEvent.click(screen.getByRole("link", { name: "open beta" }));
-    // MOD-rpb012 keeps the device-local width (320px seeded from conv_a) across switches.
+    // Keeps the device-local width (320px seeded from conv_a) across switches.
     expect(headerSnapshot()).toMatchObject({ railWidth: "320px", railResizeDisabled: "true" });
     fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
     expect(headerSnapshot()).toMatchObject({ railWidth: "320px", railResizeDisabled: "true" });

@@ -145,7 +145,7 @@ def test_a_workbook_opens_a_tab_per_sheet_and_parquet_as_a_table(
     page.set_viewport_size({"width": 1500, "height": 900})
     page.goto(f"{base_url}/c/{session_id}?file=src/sales.xlsx")
     viewer = page.locator('[data-testid="file-viewer"]:visible')
-    # Fork MOD-office-preview opens .xlsx in visual OfficeViewer first with a Table toggle.
+    # Visual OfficeViewer opens .xlsx first with a Table view toggle.
     expect(viewer.get_by_test_id("office-viewer-surface")).to_be_visible(timeout=30_000)
     viewer.get_by_role("button", name="Switch to table view").click()
     expect(viewer.get_by_role("tab")).to_have_text(["Sales", "Notes", "Empty"], timeout=30_000)

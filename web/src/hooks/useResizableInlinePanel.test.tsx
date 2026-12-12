@@ -166,7 +166,7 @@ describe("useResizableInlinePanel no-kind / legacy fallback", () => {
     rerender({ sessionId: to });
 
     expect(readSessionWorkspaceState(from).widthPx).toBe(320);
-    // MOD-rpb012 seeds the device-global preference once from `from` (320) and leaves `to`'s legacy state untouched.
+    // Seeds the device-global preference once from `from` (320) and leaves `to`'s legacy state untouched.
     expect(readPanelSizePreference("inlinePanelWidthPx")).toBe(340);
     expect(readSessionWorkspaceState(to).widthPx).toBe(420);
   });
@@ -549,7 +549,7 @@ describe("useResizableInlinePanel drag overlay and #15249 guard", () => {
       await waitFor(() => expect(result.current.panelWidth).toBe(800));
       if (pending) rerender({ sessionId: to, persistEnabled: false });
       rerender({ sessionId: to, persistEnabled: true });
-      // MOD-rpb012 keeps the device-global width (320 seeded from `from`) rather than switching to `to`'s legacy 420.
+      // Keeps the device-global width (320 seeded from `from`) rather than switching to `to`'s legacy 420.
       expect(result.current.panelWidth).toBe(320);
       act(() => {
         window.dispatchEvent(new MouseEvent("mousemove", { clientX: 1300 }));

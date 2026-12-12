@@ -182,10 +182,11 @@ def test_load_server_config_ignores_the_retired_startup_admission_block(
     """A leftover ``startup_admission:`` block stays inert beside the settings still read."""
     _pin_data_dir(monkeypatch, tmp_path)
     (tmp_path / "config.yaml").write_text(
-        "admins: [a@x.com]\nstartup_admission:\n  mode: startup_only\n  startup_limit: 2\n"
+        "admins: [admin@example.com]\n"
+        "startup_admission:\n  mode: startup_only\n  startup_limit: 2\n"
     )
     cfg = load_server_config()
-    assert cfg["admins"] == ["a@x.com"]
+    assert cfg["admins"] == ["admin@example.com"]
     assert cfg["startup_admission"] == {"mode": "startup_only", "startup_limit": 2}
     assert not hasattr(server_config_module, "startup_admission_policy")
 

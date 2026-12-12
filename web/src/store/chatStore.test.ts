@@ -24884,8 +24884,8 @@ describe("chatStore — startStreamPump reconnect loop", () => {
       submission: { pending_id: "pending_shell" },
       clears: true,
     },
-    // Fork MOD-shell-input-settlement intentionally settles legacy (`submission: undefined`) and
-    // outside-window shell records on reconnect, while direct-terminal records (`submission: {}`) stay unclaimed.
+    // Settles legacy (`submission: undefined`) and outside-window shell records on reconnect,
+    // while direct-terminal records (`submission: {}`) stay unclaimed.
     { path: "legacy history", gapLength: 5, submission: undefined, clears: true },
     { path: "direct terminal history", gapLength: 100, submission: {}, clears: false },
     {

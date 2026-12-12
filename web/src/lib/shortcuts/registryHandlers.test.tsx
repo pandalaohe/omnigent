@@ -495,7 +495,7 @@ interface ChordPress {
 const CHORD_PRESSES: ChordPress[] = appBindings.flatMap(({ id }) =>
   environmentsOf(id).flatMap((environment) =>
     activeShortcutChords(id, environment)
-      // MOD-s11 replaces fixed 1..9 workspace tab defaults with configurable slots 1..4.
+      // Configurable workspace tab slots 1..4 replace fixed 1..9 defaults.
       .filter((_, chordIndex) => !(id === "workspace.tab" && chordIndex >= 4))
       .map((chord, chordIndex) => ({
         id,
