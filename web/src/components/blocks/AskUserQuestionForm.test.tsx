@@ -136,7 +136,13 @@ function renderKeyboardForm(
     composer = true,
     before,
     onAbort,
-  }: { composer?: boolean; before?: ReactNode; onAbort?: () => void } = {},
+    asyncTranscript = false,
+  }: {
+    composer?: boolean;
+    before?: ReactNode;
+    onAbort?: () => void;
+    asyncTranscript?: boolean;
+  } = {},
 ) {
   const onSubmit = vi.fn();
   const onReject = vi.fn();
@@ -144,19 +150,25 @@ function renderKeyboardForm(
   render(
     <QueryClientProvider client={client}>
       <FileViewerContext.Provider value={FILE_VIEWER}>
-        <div>
-          {composer && (
-            <div data-composer-card>
-              <textarea data-testid="composer" defaultValue="draft" />
-            </div>
-          )}
-          {before}
-          <AskUserQuestionForm
-            questions={questions}
-            onSubmit={onSubmit}
-            onReject={onReject}
-            onAbort={onAbort}
-          />
+        <div role={asyncTranscript ? "log" : undefined}>
+          <div data-testid={asyncTranscript ? "scroll-viewport" : undefined}>
+            {composer && (
+              <div data-composer-card>
+                <textarea data-testid="composer" defaultValue="draft" />
+              </div>
+            )}
+            {before}
+            <AskUserQuestionForm
+              questions={questions}
+              onSubmit={onSubmit}
+              onReject={onReject}
+              onAbort={onAbort}
+              asyncTarget={
+                asyncTranscript ? { sessionId: "session-1", cardId: "card-1" } : undefined
+              }
+              context={asyncTranscript ? "Long shared context. ".repeat(100) : undefined}
+            />
+          </div>
         </div>
         <HotkeyHost />
       </FileViewerContext.Provider>
@@ -910,6 +922,82 @@ describe("AskUserQuestionForm — keyboard", () => {
 
     expect(progress()).toContain("Question 2 of 2");
     expect(document.activeElement).toBe(card());
+  });
+
+  it("keeps the visible options in place and reveals controls shifted by a preview or Back", () => {
+    const [first, second] = TWO_QUESTIONS;
+    renderKeyboardForm(
+      questionsOf([
+        first,
+        {
+          ...second,
+          multiSelect: true,
+          options: [{ label: "C" }, { label: "D", preview: "Details" }],
+        },
+      ]),
+      { asyncTranscript: true },
+    );
+    const viewport = screen.getByTestId("scroll-viewport");
+    const back = screen.getByTestId("ask-user-question-prev");
+    viewport.scrollTop = 1200;
+    const bounds = vi
+      .spyOn(HTMLElement.prototype, "getBoundingClientRect")
+      .mockImplementation(function (this: HTMLElement) {
+        if (this === viewport) return new DOMRect(0, 0, 390, 400);
+        const secondQuestion = progress().includes("2 of");
+        const preview = screen.queryByTestId("ask-user-question-previews");
+        if (this instanceof HTMLFieldSetElement) {
+          const top = secondQuestion ? 1210 : 1600;
+          const height = secondQuestion ? (preview ? 330 : 260) : 180;
+          return new DOMRect(0, top - viewport.scrollTop, 390, height);
+        }
+        if (this instanceof HTMLLabelElement && this.textContent === "D") {
+          return new DOMRect(0, 1280 - viewport.scrollTop, 390, 40);
+        }
+        if (this instanceof HTMLLabelElement && this.textContent === "C") {
+          return new DOMRect(0, 1250 - viewport.scrollTop, 390, 24);
+        }
+        if (this === back.parentElement) {
+          const top = secondQuestion ? (preview ? 1600 : 1500) : 1790;
+          return new DOMRect(0, top - viewport.scrollTop, 390, 40);
+        }
+        return new DOMRect();
+      });
+    const nativeFocus = card().focus.bind(card());
+    const focus = vi.spyOn(card(), "focus").mockImplementation((options) => {
+      // A scrolling focus on the oversized root brings the shared context back into view.
+      if (!options?.preventScroll) viewport.scrollTop = 0;
+      nativeFocus(options);
+    });
+    try {
+      fireEvent.click(screen.getByTestId("ask-user-question-next"), { detail: 0 });
+      expect(progress()).toContain("Question 2 of 2");
+      expect(document.activeElement).toBe(card());
+      expect(viewport.scrollTop).toBe(1200);
+
+      viewport.scrollTop = 1240;
+      // The legend is clipped, but the choice without a preview and the navigation already fit.
+      fireEvent.click(screen.getByRole("checkbox", { name: "C" }));
+      expect.soft(viewport.scrollTop).toBe(1240);
+
+      viewport.scrollTop = 1240;
+      const previewOption = screen.getByRole("checkbox", { name: "D" });
+      fireEvent.click(previewOption);
+      const afterPick = viewport.scrollTop;
+      expect.soft(afterPick).toBeGreaterThan(1240);
+      expect.soft(back.parentElement?.getBoundingClientRect().bottom).toBeLessThan(400);
+      expect(previewOption.closest("label")?.getBoundingClientRect().top).toBeGreaterThanOrEqual(8);
+
+      fireEvent.click(back, { detail: 1 });
+      expect(progress()).toContain("Question 1 of 2");
+      expect(viewport.scrollTop).toBeGreaterThan(afterPick);
+      expect(
+        screen.getByTestId("ask-user-question-section").getBoundingClientRect().bottom,
+      ).toBeLessThan(viewport.getBoundingClientRect().bottom);
+    } finally {
+      focus.mockRestore();
+      bounds.mockRestore();
+    }
   });
 
   it("moves focus to the card root for a focused Prev button", () => {

@@ -321,6 +321,8 @@ function QuestionForm({
   const pendingCaretRef = useRef<{ key: string; offset: number } | null>(null);
 
   const rootRef = useRef<HTMLDivElement>(null);
+  const questionSectionRef = useRef<HTMLFieldSetElement>(null);
+  const questionActionsRef = useRef<HTMLDivElement>(null);
   const [rootElement, setRootElement] = useState<HTMLDivElement | null>(null);
   const bindRoot = useCallback((el: HTMLDivElement | null) => {
     rootRef.current = el;
@@ -354,6 +356,14 @@ function QuestionForm({
     rootRef,
     Boolean(asyncTarget && !resolvedRef.current && (keyboardActive || hasUnsentAnswer)),
     focusedText,
+    asyncTarget
+      ? {
+          step: currentIndex,
+          selection: activeQuestionKey === null ? undefined : selections[activeQuestionKey],
+          questionRef: questionSectionRef,
+          actionsRef: questionActionsRef,
+        }
+      : undefined,
   );
 
   useEffect(() => {
@@ -857,7 +867,7 @@ function QuestionForm({
     if (!question) return;
     // The fieldset is keyed by question, so the focused control unmounts with
     // it: move focus to the root, then seed the new question's highlight.
-    if (focusRoot) rootRef.current?.focus();
+    if (focusRoot) rootRef.current?.focus({ preventScroll: true });
     if (asyncTarget) clearQuestionCardInputTarget(asyncTarget.sessionId, asyncTarget.cardId);
     setCurrentIndex(index);
     const key = questionKey(question);
@@ -1167,8 +1177,9 @@ function QuestionForm({
 
       <fieldset
         key={currentKey}
+        ref={questionSectionRef}
         disabled={submitting}
-        className="flex flex-col gap-2 mb-2"
+        className="flex flex-col gap-2 mb-2 scroll-mt-[var(--chat-header-fade-end,0px)]"
         data-testid="ask-user-question-section"
         onKeyDown={(event) => {
           if (!event.key.startsWith("Arrow")) return;
@@ -1202,6 +1213,7 @@ function QuestionForm({
                       type="checkbox"
                       id={inputId}
                       name={groupName}
+                      value={opt.label}
                       checked={checked}
                       onChange={() => handleMultiToggle(currentKey, opt.label)}
                       onFocus={() => setHighlight(index)}
@@ -1226,6 +1238,7 @@ function QuestionForm({
                     type="radio"
                     id={inputId}
                     name={groupName}
+                    value={opt.label}
                     checked={checked}
                     onChange={() => handleSingleSelect(currentKey, opt.label)}
                     onFocus={() => setHighlight(index)}
@@ -1436,7 +1449,7 @@ function QuestionForm({
       {/* Keyboard-activated buttons (click detail 0) keep focus continuity;
           a mouse click leaves focus alone (touch devices would raise the
           keyboard). */}
-      <div className="flex flex-wrap items-center gap-2">
+      <div ref={questionActionsRef} className="flex flex-wrap items-center gap-2">
         <TooltipProvider>
           <Tooltip>
             <TooltipTrigger asChild>
