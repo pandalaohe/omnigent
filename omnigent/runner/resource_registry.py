@@ -43,6 +43,11 @@ from omnigent.entities.session_resources import (
     terminal_resource_view,
 )
 from omnigent.inner.async_utils import run_sync_cleanup
+from omnigent.inner.codex_staging import (
+    CLAUDE_SKILL_BUNDLE_PREFIX,
+    CODEX_SKILLS_PREFIX,
+    SkillStagingDirectory,
+)
 from omnigent.inner.sandbox import contained_realpath, containment_prefix, resolve_sandbox
 from omnigent.inner.terminal_lifecycle import lifecycle_log_attributes
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
@@ -684,8 +689,8 @@ class SessionResourceRegistry:
         self._primary_env_specs: dict[str, OSEnvSpec | None] = {}
         self._client_surfaces: dict[str, str] = {}
         self._tool_envs: dict[str, ToolEnvironmentLease] = {}
-        self._codex_skills_dirs: dict[str, tempfile.TemporaryDirectory[str]] = {}
-        self._claude_skill_bundle_dirs: dict[str, list[tempfile.TemporaryDirectory[str]]] = {}
+        self._codex_skills_dirs: dict[str, SkillStagingDirectory] = {}
+        self._claude_skill_bundle_dirs: dict[str, list[SkillStagingDirectory]] = {}
         self._terminal_roles: dict[tuple[str, str], _TerminalRoleRegistration] = {}
         self._terminal_lifecycles: dict[tuple[str, str], TerminalLifecycle] = {}
         self._is_alive_cache: TTLCache[str, TerminalInstance] = TTLCache(
@@ -1426,13 +1431,9 @@ class SessionResourceRegistry:
 
     def _codex_skills_dir_locked(self, session_id: str) -> Path:
         """Allocate the session's skills directory while holding ``_lock``."""
-        from omnigent.inner.codex_staging import CODEX_SKILLS_PREFIX
-
         directory = self._codex_skills_dirs.get(session_id)
         if directory is None:
-            directory = tempfile.TemporaryDirectory(
-                prefix=CODEX_SKILLS_PREFIX, dir=Path(tempfile.gettempdir()).resolve()
-            )
+            directory = SkillStagingDirectory(CODEX_SKILLS_PREFIX)
             self._codex_skills_dirs[session_id] = directory
         return Path(directory.name)
 
@@ -1441,7 +1442,7 @@ class SessionResourceRegistry:
         with self._lock:
             directories = self._claude_skill_bundle_dirs.get(session_id)
             if not directories:
-                directories = [tempfile.TemporaryDirectory(prefix="omnigent-skill-bundle-")]
+                directories = [SkillStagingDirectory(CLAUDE_SKILL_BUNDLE_PREFIX)]
                 self._claude_skill_bundle_dirs[session_id] = directories
             return Path(directories[-1].name)
 
