@@ -4837,17 +4837,19 @@ async def test_create_can_continue_a_session_the_owner_picked(
             f"/v1/scheduled-tasks/{body['id']}", json=extra, headers=headers
         )
         assert refused.status_code == 403, refused.text
+        # The save receipt's model preview is not part of the stored task.
         assert (
             await auth_client.get(f"/v1/scheduled-tasks/{body['id']}", headers=_headers())
-        ).json() == body
+        ).json() == {key: value for key, value in body.items() if key != "model_for_run"}
     # The task runs the session's own agent rather than taking a copy.
     assert body["agent_id"] == builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME)
 
-    # Registered inherited modes remain valid when an automation continues a session.
+    # A mode that asks for approval cannot wake a session that skips it; the skipping
+    # modes an automation selects itself stay valid.
     bypassing = _owned_session(
         db_uri, labels={"omnigent.claude_native.permission_mode": "bypassPermissions"}
     )
-    for permission_mode, status in ((None, 200), ("auto", 200), ("bypassPermissions", 200)):
+    for permission_mode, status in ((None, 200), ("auto", 400), ("bypassPermissions", 200)):
         picked = await auth_client.post(
             "/v1/scheduled-tasks",
             json=_create_body(
@@ -4856,6 +4858,8 @@ async def test_create_can_continue_a_session_the_owner_picked(
             headers=_headers(),
         )
         assert picked.status_code == status, (permission_mode, picked.text)
+        if status == 400:
+            assert "which skips approval" in picked.json()["error"]["message"]
 
 
 async def test_only_a_task_without_a_session_inherits_its_agents_mode(
@@ -6549,7 +6553,7 @@ async def test_a_patch_that_picks_a_session_takes_no_agent_copy(
     assert patched.status_code == 200, patched.text
     assert (patched.json()["agent_id"], patched.json()["session_id"]) == (codex, session_id)
 
-    # Picking a session preserves its registered launch mode alongside task overrides.
+    # Picking a session that skips approval checks the requested mode, else the stored one.
     full_access = _owned_session(
         db_uri,
         agent_id=codex,
@@ -6558,7 +6562,8 @@ async def test_a_patch_that_picks_a_session_takes_no_agent_copy(
     for update, status in (
         ({"permission_mode": "full-access"}, 200),
         ({}, 200),
-        ({"permission_mode": "approve-for-me"}, 200),
+        ({"permission_mode": "approve-for-me"}, 400),
+        # Without a mode, the task wakes the session in its own mode.
         ({"permission_mode": None}, 200),
     ):
         picked = await auth_client.patch(
@@ -6567,14 +6572,18 @@ async def test_a_patch_that_picks_a_session_takes_no_agent_copy(
             headers=_headers(),
         )
         assert picked.status_code == status, (update, picked.text)
+        if status == 400:
+            assert "which skips approval" in picked.json()["error"]["message"]
     # Changing only the mode is checked against the session the task continues.
-    for permission_mode, status in (("approve-for-me", 200), (None, 200), ("bypass", 200)):
+    for permission_mode, status in (("approve-for-me", 400), (None, 200), ("bypass", 200)):
         changed = await auth_client.patch(
             f"/v1/scheduled-tasks/{created['id']}",
             json={"permission_mode": permission_mode},
             headers=_headers(),
         )
         assert changed.status_code == status, (permission_mode, changed.text)
+        if status == 400:
+            assert "which skips approval" in changed.json()["error"]["message"]
     assert copies == []
 
 
