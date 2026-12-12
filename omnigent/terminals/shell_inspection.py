@@ -479,6 +479,12 @@ async def read_pane_shell(
     path = trusted_search_path()
     ps = shutil.which("ps", path=path)
     if ps is None:
+        # A host started with no PATH (a minimal launchd environment) still reads the
+        # system's own process table: the fixed system directories hold ``ps`` and add
+        # no relative entry, so the search stays trusted.
+        path = os.pathsep.join(filter(None, (path, os.defpath)))
+        ps = shutil.which("ps", path=path)
+    if ps is None:
         return UNKNOWN
 
     async def read() -> ShellInspection:
