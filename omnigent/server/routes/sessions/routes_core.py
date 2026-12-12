@@ -4947,6 +4947,7 @@ def register_core_routes(
                 parent_session_id=parsed_metadata.parent_session_id,
                 warnings=calling_warnings,
                 apply_model_map=parsed_metadata.host_type != "managed",
+                host_from_parent=parsed_metadata.host_id is None and parent_conv is not None,
             )
             bundle_calling_permission = resolution.permission
             mapped_notes = [
