@@ -207,10 +207,13 @@ from omnigent.stores.conversation_store import (
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SCHEDULED_TASK_PLACEMENT_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
     SUCCEEDED_BY_LABEL_KEY,
+    ConversationArchiveClosingError,
     ConversationNotFoundError,
+    ConversationSubtreeCancelError,
     muted_labels,
 )
 from omnigent.stores.scheduled_task_store import ARCHIVED_TARGET_CODE, ArchivedTarget
@@ -1159,24 +1162,25 @@ async def _run_fire_for_task(
     # Default-public access is optional decoration on top of the owner
     # grant, so a failure here must not cancel an otherwise-ready run — the
     # session simply stays private.
-    try:
-        await _grant_default_public(deps, effective, conv.id)
-    except Exception:
-        _logger.exception(
-            "scheduled fire: default-public grant failed for task %s (session %s); "
-            "continuing with a private session",
-            task.id,
-            conv.id,
+    if conv.labels.get(SCHEDULED_TASK_PLACEMENT_LABEL_KEY) != "under_lead":
+        try:
+            await _grant_default_public(deps, effective, conv.id)
+        except Exception:
+            _logger.exception(
+                "scheduled fire: default-public grant failed for task %s (session %s); "
+                "continuing with a private session",
+                task.id,
+                conv.id,
+            )
+        # Before dispatch, so recipients can follow the run from its first turn.
+        start_fire_stage("session_sharing", session_id=conv.id)
+        await share_new_run_session(
+            effective,
+            conv,
+            permission_store=deps.permission_store,
+            app_state=deps.app_state,
+            host_registry=deps.host_registry,
         )
-    # Before dispatch, so recipients can follow the run from its first turn.
-    start_fire_stage("session_sharing", session_id=conv.id)
-    await share_new_run_session(
-        effective,
-        conv,
-        permission_store=deps.permission_store,
-        app_state=deps.app_state,
-        host_registry=deps.host_registry,
-    )
 
     await recorder.check()
     try:
@@ -2743,16 +2747,16 @@ async def _create_session_resources(
                 if updated is not None:
                     conv = updated
         else:
+            project_id = await _fire_project_id(deps, task)
             conv = await asyncio.to_thread(
-                deps.conversation_store.create_conversation,
-                agent_id=task.agent_id,
-                title=_scheduled_session_title(task),
-                host_id=task.host_id,
+                _insert_run_session,
+                deps,
+                task,
+                project_id=project_id,
+                labels=labels,
                 workspace=workspace,
                 git_branch=worktree.branch if worktree else None,
-                terminal_launch_args=launch_args,
-                labels=labels,
-                project_id=await _fire_project_id(deps, task),
+                launch_args=launch_args,
             )
         reasoning_effort = task.reasoning_effort
         if reasoning_effort is None:
@@ -2794,6 +2798,89 @@ async def _create_session_resources(
                 reason="scheduled-create-rollback",
             )
         raise
+
+
+def _insert_run_session(
+    deps: FireDeps,
+    task: ScheduledTask,
+    *,
+    project_id: str | None,
+    labels: dict[str, str],
+    workspace: str | None,
+    git_branch: str | None,
+    launch_args: list[str] | None,
+) -> Conversation:
+    from omnigent.server.scheduled.lead_session import lead_is_eligible, resolve_lead_session
+
+    store = deps.conversation_store
+    title = _scheduled_session_title(task)
+
+    def create(title: str, labels: dict[str, str], parent_id: str | None = None) -> Conversation:
+        return store.create_conversation(
+            title=title,
+            labels=labels,
+            agent_id=task.agent_id,
+            host_id=task.host_id,
+            workspace=workspace,
+            git_branch=git_branch,
+            terminal_launch_args=launch_args,
+            project_id=project_id,
+            parent_conversation_id=parent_id,
+            kind="sub_agent" if parent_id is not None else "default",
+        )
+
+    if task.run_placement == "under_lead" and task.execution_target == "connected_host":
+        reason = "no_project"
+        if project_id is not None:
+            reason = "shared"
+            if not _run_would_be_shared(deps, task):
+                reason = "no_lead"
+                owner = task.user_id or RESERVED_USER_LOCAL
+                permission_store = deps.permission_store
+                candidate = resolve_lead_session(
+                    store,
+                    permission_store,
+                    owner=owner,
+                    project_id=project_id,
+                    prefer_host=task.host_id,
+                )
+                lead = store.get_conversation(candidate.id) if candidate is not None else None
+                if lead is not None and lead_is_eligible(
+                    lead, permission_store, owner=owner, project_id=project_id
+                ):
+                    run_id = labels[SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY]
+                    try:
+                        return create(
+                            f"{title} · {run_id}",
+                            {**labels, SCHEDULED_TASK_PLACEMENT_LABEL_KEY: "under_lead"},
+                            lead.id,
+                        )
+                    except (
+                        ConversationArchiveClosingError,
+                        ConversationNotFoundError,
+                        ConversationSubtreeCancelError,
+                    ):
+                        pass  # The lead changed while the child insert acquired its locks.
+        labels = {**labels, SCHEDULED_TASK_PLACEMENT_LABEL_KEY: f"separate:{reason}"}
+    return create(title, labels)
+
+
+def _run_would_be_shared(deps: FireDeps, task: ScheduledTask) -> bool:
+    from omnigent.server.sharing_settings import new_session_starts_public
+
+    permissions = deps.permission_store
+    if permissions is None:
+        return False
+    if deps.app_state is not None and new_session_starts_public(
+        deps.app_state,
+        managed=is_managed_run_session(task, task.host_id, deps.host_registry),
+        workspace=task.workspace,
+    ):
+        return True
+    if not permissions.supports_scheduled_task_grants:
+        return False
+    grants, _ = permissions.list_for_scheduled_task(task.id, limit=1)
+    return bool(grants)
 
 
 async def _copy_source_session_for_run(

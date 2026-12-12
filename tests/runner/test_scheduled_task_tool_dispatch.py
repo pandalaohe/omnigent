@@ -112,6 +112,39 @@ class _RecordingClient:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("capable", [False, True])
+async def test_run_placement_is_forwarded_only_to_capable_servers(capable) -> None:
+    client = _RecordingClient(info=_Resp(body={"scheduled_task_run_placement": capable}))
+    for action in ("create", "update"):
+        client.calls.clear()
+        result = await execute_tool(
+            tool_name=f"sys_scheduled_task_{action}",
+            arguments=json.dumps(
+                {
+                    **_REVIEW_FIELDS,
+                    "scheduled_task_id": _TASK_ID,
+                    "name": "Nightly",
+                    "prompt": "Summarize the latest changes.",
+                    "rrule": "FREQ=HOURLY",
+                    "agent_id": "ag_1",
+                    "run_placement": "under_lead",
+                }
+            ),
+            server_client=client,
+            conversation_id="conv_source",
+        )
+        if capable:
+            method, _, payload = client.calls[-1]
+            assert method == ("POST" if action == "create" else "PATCH")
+            assert payload is not None and payload["run_placement"] == "under_lead"
+            if action == "create":
+                assert payload["source_session_id"] == "conv_source"
+        else:
+            assert "does not support run_placement" in json.loads(result)["error"]
+            assert [method for method, _, _ in client.calls] == ["GET"]
+
+
+@pytest.mark.asyncio
 async def test_create_posts_payload() -> None:
     client = _RecordingClient(_Resp(body={"id": "t1", "name": "nightly"}))
     out = await execute_tool(
@@ -221,7 +254,8 @@ async def test_create_forwards_cost_cap() -> None:
         server_client=client,
         conversation_id="conv_caller",
     )
-    _, _, body = client.calls[0]
+    method, _, body = client.calls[-1]
+    assert method == "POST" and body is not None
     assert body["max_cost_usd"] == 2.5
     assert body["speed"] == "ultrafast"
 

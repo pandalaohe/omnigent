@@ -4386,9 +4386,11 @@ async def test_create_ignores_a_foreign_source_session(
     assert resp.json()["project_id"] is None
 
 
-@pytest.mark.parametrize("session_mode", ["new", "continue"])
+@pytest.mark.parametrize(
+    ("session_mode", "placement"), [("new", "under_lead"), ("continue", "separate")]
+)
 async def test_legacy_runner_project_hint_never_copies_history(
-    auth_client: httpx.AsyncClient, db_uri: str, session_mode: str
+    auth_client: httpx.AsyncClient, db_uri: str, session_mode: str, placement: str
 ) -> None:
     _make_user(db_uri)
     project_id = _seed_project(db_uri, uuid4().hex, "alice@example.com")
@@ -4403,7 +4405,9 @@ async def test_legacy_runner_project_hint_never_copies_history(
     SqlAlchemyConversationStore(db_uri).set_runner_id(source_id, token_bound_runner_id(token))
     response = await auth_client.post(
         "/v1/scheduled-tasks",
-        json=_create_body(source_session_id=source_id, session_mode=session_mode),
+        json=_create_body(
+            source_session_id=source_id, session_mode=session_mode, run_placement=placement
+        ),
         headers={
             **_headers(),
             ORCHESTRATION_SOURCE_HEADER: source_id,
@@ -4415,6 +4419,7 @@ async def test_legacy_runner_project_hint_never_copies_history(
     assert response.json()["project_id"] == project_id
     assert response.json()["source_session_id"] is None
     assert response.json()["session_mode"] == session_mode
+    assert response.json()["run_placement"] == placement
 
 
 async def test_patch_sets_and_clears_the_project(
@@ -10458,7 +10463,7 @@ async def test_uncertain_loop_activation_is_reported_and_can_be_stopped(
     assert tasks.get(timer_id) is None
 
 
-async def test_run_placement_surfaces_separate_and_rejects_under_lead_in_s1(
+async def test_run_placement_defaults_to_separate_and_accepts_eligible_under_lead(
     auth_client: httpx.AsyncClient, db_uri: str
 ) -> None:
     _make_user(db_uri)
@@ -10489,33 +10494,41 @@ async def test_run_placement_surfaces_separate_and_rejects_under_lead_in_s1(
 
     rejected_create = await auth_client.post(
         "/v1/scheduled-tasks",
-        json=_create_body(project_id=uuid.uuid4().hex, run_placement="under_lead"),
+        json=_create_body(project_id=None, run_placement="under_lead"),
         headers=_headers(),
     )
     assert rejected_create.status_code == 400, rejected_create.text
-    assert "not supported" in rejected_create.text.lower()
+    assert "incompatible with project_id" in rejected_create.text
+
+    lead = await auth_client.post(
+        "/v1/scheduled-tasks",
+        json=_create_body(project_id=project_id, run_placement="under_lead"),
+        headers=_headers(),
+    )
+    assert lead.status_code == 200, lead.text
+    assert lead.json()["run_placement"] == "under_lead"
 
     rejected_patch = await auth_client.patch(
         f"/v1/scheduled-tasks/{task_id}",
-        json={"project_id": uuid.uuid4().hex, "run_placement": "under_lead"},
+        json={"project_id": None, "run_placement": "under_lead"},
         headers=_headers(),
     )
     assert rejected_patch.status_code == 400, rejected_patch.text
-    assert "not supported" in rejected_patch.text.lower()
+    assert "incompatible with project_id" in rejected_patch.text
 
     ok_patch = await auth_client.patch(
         f"/v1/scheduled-tasks/{task_id}",
-        json={"run_placement": "separate"},
+        json={"run_placement": "under_lead"},
         headers=_headers(),
     )
-    assert ok_patch.status_code == 200 and ok_patch.json()["run_placement"] == "separate"
+    assert ok_patch.status_code == 200 and ok_patch.json()["run_placement"] == "under_lead"
 
     null_patch = await auth_client.patch(
         f"/v1/scheduled-tasks/{task_id}",
         json={"run_placement": None},
         headers=_headers(),
     )
-    assert null_patch.status_code == 200 and null_patch.json()["run_placement"] == "separate"
+    assert null_patch.status_code == 200 and null_patch.json()["run_placement"] == "under_lead"
 
     # A null-only PATCH on a stored under_lead task whose project was cleared is a no-op.
     cleared_id = uuid.uuid4().hex

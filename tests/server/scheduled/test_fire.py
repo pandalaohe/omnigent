@@ -81,6 +81,7 @@ from omnigent.stores.conversation_store import (
     FORK_SOURCE_LABEL_KEY,
     MUTED_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
+    SCHEDULED_TASK_PLACEMENT_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_SOURCE_LABEL_KEY,
     SessionActivity,
@@ -89,6 +90,7 @@ from omnigent.stores.conversation_store import (
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.scheduled_task_store import ArchivedTarget
 from tests.server.helpers import build_agent_bundle
 
@@ -3560,6 +3562,83 @@ async def _fire_once(deps: FireDeps) -> list[Any]:
     await build_on_fire(deps, launch_dispatch=_launch)(0, "task_1")
     await _drain()
     return launched
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["full_cap", "separate", "shared", "no_lead", "lead_archived"])
+async def test_scheduled_run_placement(case, db_uri, monkeypatch):
+    projects = SqlAlchemyProjectStore(db_uri)
+    project = projects.create(uuid.uuid4().hex, "Ops", None)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    host_id = uuid.uuid4().hex
+    lead = conversations.create_conversation(
+        project_id=project.id,
+        host_id=host_id,
+        workspace="/opt/work/omnigent/fork/test",
+        labels={"omnigent.child_cap": "2"},
+    )
+    if case != "no_lead":
+        for title in ("First", "Second"):
+            conversations.create_conversation(
+                title=title, parent_conversation_id=lead.id, kind="sub_agent"
+            )
+    if case == "lead_archived":
+        insert = conversations.create_conversation
+
+        def archive_then_insert(**kwargs):
+            if kwargs["parent_conversation_id"] is not None:
+                conversations.update_conversation(lead.id, archived=True)
+            return insert(**kwargs)
+
+        monkeypatch.setattr(conversations, "create_conversation", archive_then_insert)
+    permissions = FakePermissionStore(
+        task_grantees=["reader@example.com"] if case == "shared" else []
+    )
+    # The listing's owner filter uses the real grants in the conversation store.
+    real_permissions = SqlAlchemyPermissionStore(db_uri)
+    real_permissions.ensure_user(RESERVED_USER_LOCAL)
+    real_permissions.grant(RESERVED_USER_LOCAL, lead.id, LEVEL_OWNER)
+    permissions.grant(RESERVED_USER_LOCAL, lead.id, LEVEL_OWNER)
+    agent_id = generate_agent_id()
+    tasks = FakeScheduledTaskStore(
+        rows={
+            "task_1": _task(
+                agent_id=agent_id,
+                project_id=project.id,
+                host_id=host_id,
+                model_override="saved-model",
+                run_placement="separate" if case == "separate" else "under_lead",
+            )
+        }
+    )
+    deps = _deps(
+        tasks,
+        project_store=projects,
+        conversation_store=conversations,
+        permission_store=permissions,
+        agent_store=FakeAgentStore({agent_id: _FakeAgent(agent_id)}),
+        single_user_owner=None,
+    )
+    [run] = await _fire_once(deps)
+    assert run.agent_id == agent_id and run.model_override == "saved-model"
+    assert run.host_id == host_id and run.project_id == project.id
+    top_level_ids = {session.id for session in conversations.list_conversations().data}
+    if case == "full_cap":
+        assert run.parent_conversation_id == lead.id and run.kind == "sub_agent"
+        assert run.id not in top_level_ids
+        assert run.labels[SCHEDULED_TASK_PLACEMENT_LABEL_KEY] == "under_lead"
+        [second] = await _fire_once(deps)
+        assert second.parent_conversation_id == lead.id and second.title != run.title
+        assert conversations.count_counted_children(lead.id) == 2
+    else:
+        assert run.parent_conversation_id is None and run.id in top_level_ids
+        expected = {
+            "separate": None,
+            "shared": "separate:shared",
+            "lead_archived": "separate:no_lead",
+            "no_lead": "separate:no_lead",
+        }
+        assert run.labels.get(SCHEDULED_TASK_PLACEMENT_LABEL_KEY) == expected[case]
 
 
 @pytest.mark.asyncio
