@@ -147,6 +147,7 @@ from omnigent.inner.codex_executor import (
     _apply_codex_current_route,
     _clean_codex_env,
     _codex_cli_version,
+    _codex_endpoint_owns_catalog,
     _codex_home_config_source_from_env,
     _databricks_codex_auth_command,
     _databricks_codex_base_url,
@@ -2587,12 +2588,6 @@ def mark_launch_default(rows: list[_JsonObject], pinned_model: str | None) -> li
     return marked
 
 
-#: Codex config keys that route model traffic to a configured endpoint. With
-#: either present, ``model/list`` should answer that endpoint's catalog, so an
-#: answer equal to the CLI's packaged list means the endpoint was unreadable.
-_ENDPOINT_CATALOG_CONFIG_KEYS: tuple[str, ...] = ("openai_base_url", "model_providers")
-
-
 class CodexPackagedCatalogOnly(RuntimeError):
     """Codex listed only its packaged models although the home routes an endpoint.
 
@@ -2603,18 +2598,17 @@ class CodexPackagedCatalogOnly(RuntimeError):
     """
 
 
-def codex_home_routes_model_catalog(codex_home: Path) -> bool:
-    """
-    Whether *codex_home* sends model traffic to a configured endpoint.
+def codex_home_routes_model_catalog(
+    codex_home: Path, *, config_overrides: Sequence[str] = ()
+) -> bool:
+    """Whether the selected provider in this home uses a configured endpoint."""
+    from omnigent.onboarding.codex_auth_readiness import load_codex_config
 
-    :param codex_home: The probe's ``CODEX_HOME``.
-    :returns: ``True`` when the config names an endpoint or provider table.
-    """
-    try:
-        document = tomlkit.parse((codex_home / "config.toml").read_text(encoding="utf-8"))
-    except (OSError, ValueError, tomlkit.exceptions.TOMLKitError):
-        return False
-    return any(key in document for key in _ENDPOINT_CATALOG_CONFIG_KEYS)
+    return _codex_endpoint_owns_catalog(
+        load_codex_config(codex_home / "config.toml") or {},
+        config_overrides=config_overrides,
+        include_custom=True,
+    )
 
 
 def _catalog_model_slugs(rows: Iterable[Mapping[str, object]]) -> frozenset[str]:
@@ -2629,7 +2623,12 @@ def _catalog_model_slugs(rows: Iterable[Mapping[str, object]]) -> frozenset[str]
 
 
 async def codex_catalog_is_packaged(
-    rows: Iterable[Mapping[str, object]], *, codex_home: Path, codex_path: str | None = None
+    rows: Iterable[Mapping[str, object]],
+    *,
+    codex_home: Path,
+    codex_path: str | None = None,
+    config_overrides: Sequence[str] = (),
+    live_client: CodexAppServerClient | None = None,
 ) -> bool:
     """
     Whether *rows* are exactly the models packaged in the Codex CLI.
@@ -2646,10 +2645,23 @@ async def codex_catalog_is_packaged(
     :param codex_path: Optional Codex executable override.
     :returns: ``True`` when every id matches and the home routes an endpoint.
     """
-    if not codex_home_routes_model_catalog(codex_home):
-        return False
     served = _catalog_model_slugs(rows)
     if not served or any("/" in slug for slug in served):
+        return False
+    effective_config = None
+    if live_client is not None:
+        try:
+            # The running app-server also sees its launch overrides and
+            # selected config-file profile, which may be absent on disk.
+            async with asyncio.timeout(_PROVIDER_PROBE_READ_TIMEOUT_SECONDS):
+                effective_config = await _read_codex_catalog_config(live_client)
+        except (TimeoutError, CodexAppServerResponseError):
+            pass
+    if effective_config is None:
+        routed = codex_home_routes_model_catalog(codex_home, config_overrides=config_overrides)
+    else:
+        routed = _codex_endpoint_owns_catalog(effective_config, include_custom=True)
+    if not routed:
         return False
     try:
         packaged = await discover_codex_model_options(codex_path=codex_path)
@@ -2714,7 +2726,12 @@ async def probe_codex_model_options(
         rows = await list_codex_model_options(client)
         if pinned_model is None:
             pinned_model = await _read_codex_probe_default(client)
-    if await codex_catalog_is_packaged(rows, codex_home=codex_home, codex_path=resolved_codex):
+    if await codex_catalog_is_packaged(
+        rows,
+        codex_home=codex_home,
+        codex_path=resolved_codex,
+        config_overrides=config_overrides,
+    ):
         raise CodexPackagedCatalogOnly(
             "Codex listed only its packaged models; the configured endpoint's catalog "
             "was unreadable"
@@ -2834,8 +2851,8 @@ def _codex_may_inherit_provider(
     )
 
 
-async def _read_codex_probe_default(client: CodexAppServerClient) -> str | None:
-    """Read Codex's effective explicit default; older servers defer to catalog shaping."""
+async def _read_codex_catalog_config(client: CodexAppServerClient) -> _JsonObject | None:
+    """Read Codex's effective settings, including app-server launch overrides."""
     try:
         try:
             response = await client.request("config/read", {"includeLayers": False})
@@ -2852,7 +2869,13 @@ async def _read_codex_probe_default(client: CodexAppServerClient) -> str | None:
         return None
     result = response.get("result")
     config = result.get("config") if isinstance(result, dict) else None
-    model = config.get("model") if isinstance(config, dict) else None
+    return config if isinstance(config, dict) else None
+
+
+async def _read_codex_probe_default(client: CodexAppServerClient) -> str | None:
+    """Read Codex's effective explicit default for catalog shaping."""
+    config = await _read_codex_catalog_config(client)
+    model = config.get("model") if config is not None else None
     return model if isinstance(model, str) and model else None
 
 
@@ -2875,13 +2898,18 @@ def codex_catalog_fingerprint(launch: NativeCodexLaunch, *, codex_path: str | No
         one the caller's probe would launch.
     :returns: A stable fingerprint string.
     """
+    return _codex_catalog_fingerprint(launch, codex_path=codex_path, version="isolated-picker-v7")
+
+
+def _codex_catalog_fingerprint(
+    launch: NativeCodexLaunch, *, codex_path: str | None, version: str
+) -> str:
     from omnigent.models.model_catalog_store import binary_identity, fingerprint_of
 
     profile_host = _read_databrickscfg_host(launch.profile) if launch.profile is not None else None
     return fingerprint_of(
         "codex-native",
-        # Older probes could cache built-in models after losing the endpoint.
-        "isolated-picker-v6",
+        version,
         _codex_config_identity(_codex_home_config_source_from_env()),
         (launch.profile, (profile_host or "").rstrip("/")) if launch.profile is not None else None,
         launch.model,
@@ -2891,17 +2919,43 @@ def codex_catalog_fingerprint(launch: NativeCodexLaunch, *, codex_path: str | No
     )
 
 
-def fresh_codex_launch_catalog(
-    *, codex_path: str | None = None, launch: NativeCodexLaunch
+def stored_codex_launch_catalog(
+    launch: NativeCodexLaunch, *, codex_path: str | None = None, fresh_only: bool = False
 ) -> list[_JsonObject] | None:
-    """Return a fresh persisted catalog for one launch shape, without probing."""
+    """Read the stored launch catalog, retaining verified routed rows from v6."""
+    from omnigent.models import model_catalog_store
+
+    fingerprint, rows = _stored_codex_catalog(launch, codex_path=codex_path)
+    if fresh_only and model_catalog_store.catalog_is_stale("codex-native", fingerprint):
+        return None
+    return rows
+
+
+def _stored_codex_catalog(
+    launch: NativeCodexLaunch, *, codex_path: str | None
+) -> tuple[str, list[_JsonObject] | None]:
     from omnigent.models import model_catalog_store
 
     fingerprint = codex_catalog_fingerprint(launch, codex_path=codex_path)
     rows = model_catalog_store.read_catalog("codex-native", fingerprint)
-    if rows is None or model_catalog_store.catalog_is_stale("codex-native", fingerprint):
-        return None
-    return rows
+    if rows is not None:
+        return fingerprint, rows
+    # An id the packaged list cannot contain proves the old rows safe
+    # without starting a CLI during a cache read.
+    legacy = _codex_catalog_fingerprint(
+        launch, codex_path=codex_path, version="isolated-picker-v6"
+    )
+    rows = model_catalog_store.read_catalog("codex-native", legacy)
+    if rows and any("/" in slug for slug in _catalog_model_slugs(rows)):
+        return legacy, rows
+    return fingerprint, None
+
+
+def fresh_codex_launch_catalog(
+    *, codex_path: str | None = None, launch: NativeCodexLaunch
+) -> list[_JsonObject] | None:
+    """Return a fresh persisted catalog for one launch shape, without probing."""
+    return stored_codex_launch_catalog(launch, codex_path=codex_path, fresh_only=True)
 
 
 async def _codex_launch_catalog(
@@ -2956,16 +3010,20 @@ async def _codex_launch_catalog(
     # [], advancing the timestamp so stale reads stop re-probing. Only a
     # refresh of a previously useful NONEMPTY answer treats empty as a
     # failed re-probe, leaving the stored rows serving.
-    allow_empty = not model_catalog_store.read_catalog("codex-native", fingerprint)
+    stored = stored_codex_launch_catalog(launch, codex_path=codex_path)
+    allow_empty = not stored
     read = model_catalog_store.reprobe_catalog if reprobe else model_catalog_store.ensure_catalog
     pending = read("codex-native", fingerprint, lambda: _probe(allow_empty=allow_empty))
-    if not preview:
-        return await pending
     try:
-        return await asyncio.wait_for(pending, timeout=_PICKER_CATALOG_WAIT_SECONDS)
+        rows = (
+            await asyncio.wait_for(pending, timeout=_PICKER_CATALOG_WAIT_SECONDS)
+            if preview
+            else await pending
+        )
     except TimeoutError:
         # Store probes are shielded and keep refreshing the exact launch shape.
-        return model_catalog_store.read_catalog("codex-native", fingerprint)
+        return stored_codex_launch_catalog(launch, codex_path=codex_path)
+    return stored if rows is None and not reprobe else rows
 
 
 async def codex_launch_catalog(
@@ -2996,9 +3054,8 @@ async def codex_launch_catalog(
         from omnigent.models.model_catalog_store import catalog_age_s
 
         shape = launch or await asyncio.to_thread(resolve_native_codex_launch, model=None)
-        age = catalog_age_s(
-            "codex-native", codex_catalog_fingerprint(shape, codex_path=codex_path)
-        )
+        fingerprint, _ = _stored_codex_catalog(shape, codex_path=codex_path)
+        age = catalog_age_s("codex-native", fingerprint)
         launch = shape
         refresh = "force" if age is None or age > 300 else None
     return await _codex_launch_catalog(
@@ -3043,9 +3100,8 @@ async def codex_launch_catalog_is_stale(
             launch = await asyncio.to_thread(resolve_native_codex_launch, model=None)
     except Exception:  # noqa: BLE001 — a broken provider config means no catalog
         return False
-    return model_catalog_store.catalog_is_stale(
-        "codex-native", codex_catalog_fingerprint(launch, codex_path=codex_path)
-    )
+    fingerprint, rows = _stored_codex_catalog(launch, codex_path=codex_path)
+    return rows is not None and model_catalog_store.catalog_is_stale("codex-native", fingerprint)
 
 
 @dataclass(frozen=True)

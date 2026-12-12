@@ -2724,12 +2724,17 @@ def _codex_endpoint_owns_catalog(
     profile: str | None = None,
     source_home: Path | None = None,
     codex_version: tuple[int, int, int] | None = None,
+    include_custom: bool = False,
 ) -> bool:
     """An overridden OpenAI endpoint supplies its own live model catalog."""
-    from omnigent.onboarding.codex_auth_readiness import effective_codex_model_provider
+    from omnigent.onboarding.codex_auth_readiness import (
+        effective_codex_model_provider,
+        effective_custom_provider_table,
+    )
 
     effective = dict(document)
     overrides = {}
+    provider_overrides: dict[str, object] = {}
     for override in config_overrides:
         key, _, value = override.partition("=")
         if key.strip() in {"model_provider", "openai_base_url", "profile"}:
@@ -2737,6 +2742,11 @@ def _codex_endpoint_owns_catalog(
                 overrides.update(tomllib.loads(override))
             except ValueError:
                 overrides[key.strip()] = value.strip()
+        elif include_custom and key.lstrip().startswith(_CODEX_PROVIDER_CONFIG_PREFIX):
+            try:
+                provider_overrides.update(tomllib.loads(override)["model_providers"])
+            except (KeyError, ValueError):
+                continue
     selected_profile = profile or overrides.get("profile") or effective.get("profile")
     if isinstance(selected_profile, str) and selected_profile:
         profiles = effective.get("profiles")
@@ -2753,12 +2763,19 @@ def _codex_endpoint_owns_catalog(
         effective.pop("profile", None)
     effective.update(overrides)
     effective.pop("profile", None)
-    base_url = effective.get("openai_base_url")
-    return (
-        isinstance(base_url, str)
-        and bool(base_url.strip())
-        and effective_codex_model_provider(effective) in (None, "openai")
-    )
+    if provider_overrides:
+        providers = effective.get("model_providers")
+        effective["model_providers"] = {
+            **(providers if isinstance(providers, dict) else {}),
+            **provider_overrides,
+        }
+    if effective_codex_model_provider(effective) in (None, "openai"):
+        base_url = effective.get("openai_base_url")
+    elif include_custom and (custom := effective_custom_provider_table(effective)) is not None:
+        base_url = custom[1].get("base_url")
+    else:
+        return False
+    return isinstance(base_url, str) and bool(base_url.strip())
 
 
 def write_codex_model_catalog(

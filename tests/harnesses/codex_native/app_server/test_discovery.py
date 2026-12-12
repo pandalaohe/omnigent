@@ -478,6 +478,11 @@ async def test_probe_codex_model_options_probes_every_launch_shape(
     monkeypatch.setattr(codex_native_app_server, "_wait_for_discovery_listener", _fake_wait)
     monkeypatch.setattr(codex_native_app_server, "CodexAppServerClient", _FakeClient)
 
+    monkeypatch.setattr(
+        codex_native_app_server,
+        "discover_codex_model_options",
+        AsyncMock(return_value=[{"id": "packaged-model"}]),
+    )
     read = {
         "probe": codex_native_app_server.probe_codex_model_options,
         "catalog": codex_native_app_server.codex_launch_catalog,
@@ -2047,8 +2052,15 @@ class _CatalogProbeFixture:
 
         monkeypatch.setattr(codex_native_app_server, "discover_codex_model_options", _discover)
 
-    async def probe(self) -> list[dict]:
-        return await self.app_server.probe_codex_model_options(codex_path="/test/codex")
+    async def probe(self, *, overrides: list[str] | None = None) -> list[dict]:
+        launch = (
+            self.app_server.NativeCodexLaunch(overrides, None, None)
+            if overrides is not None
+            else None
+        )
+        return await self.app_server.probe_codex_model_options(
+            codex_path="/test/codex", launch=launch
+        )
 
 
 def _write_probe_home(home: Path, config: str) -> Path:
@@ -2057,9 +2069,11 @@ def _write_probe_home(home: Path, config: str) -> Path:
     return home
 
 
+@pytest.mark.parametrize("route_in_override", [False, True], ids=["config", "override"])
 async def test_probe_rejects_the_packaged_catalog_under_a_routed_home(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    route_in_override: bool,
 ) -> None:
     """An endpoint-routed home that answers only packaged models is a failed read.
 
@@ -2069,13 +2083,17 @@ async def test_probe_rejects_the_packaged_catalog_under_a_routed_home(
     """
     from omnigent.harnesses.codex_native import app_server as codex_native_app_server
 
-    home = _write_probe_home(
-        tmp_path / "probe-home", 'openai_base_url = "http://127.0.0.1:1/v1"\n'
-    )
+    config = "" if route_in_override else 'openai_base_url = "http://127.0.0.1:1/v1"\n'
+    home = _write_probe_home(tmp_path / "probe-home", config)
     fixture = _CatalogProbeFixture(monkeypatch, home, _PACKAGED_ROWS)
+    overrides = (
+        ['model_provider="custom"', 'model_providers.custom={base_url="http://127.0.0.1:1/v1"}']
+        if route_in_override
+        else None
+    )
 
     with pytest.raises(codex_native_app_server.CodexPackagedCatalogOnly):
-        await fixture.probe()
+        await fixture.probe(overrides=overrides)
     assert fixture.discovery_calls == 1
 
 
@@ -2084,7 +2102,10 @@ async def test_probe_accepts_the_packaged_catalog_without_a_routed_home(
     tmp_path: Path,
 ) -> None:
     """A CLI with no configured endpoint serves exactly this list: keep it."""
-    home = _write_probe_home(tmp_path / "probe-home", 'model = "gpt-6.2-sol"\n')
+    home = _write_probe_home(
+        tmp_path / "probe-home",
+        'model = "gpt-6.2-sol"\n[model_providers.unused]\nbase_url = "http://127.0.0.1:1/v1"\n',
+    )
     fixture = _CatalogProbeFixture(monkeypatch, home, _PACKAGED_ROWS)
 
     rows = await fixture.probe()
@@ -2139,13 +2160,13 @@ async def test_probe_keeps_packaged_rows_when_the_comparison_is_unavailable(
     "home_config",
     [
         'openai_base_url = "http://127.0.0.1:1/v1"',
-        '[model_providers.custom]\nbase_url = "http://127.0.0.1:1/v1"',
+        'model_provider = "custom"\n[model_providers.custom]\nbase_url = "http://127.0.0.1:1/v1"',
         (
-            '[model_providers.custom]\nbase_url = "http://127.0.0.1:1/v1"\n'
-            'model_catalog_json = "x.json"'
+            'profile = "routed"\n[profiles.routed]\nmodel_provider = "custom"\n'
+            '[model_providers.custom]\nbase_url = "http://127.0.0.1:1/v1"'
         ),
     ],
-    ids=["base-url", "provider-table", "provider-table-with-catalog"],
+    ids=["base-url", "selected-provider", "profile-provider"],
 )
 def test_codex_home_routes_model_catalog_reads_the_config(
     tmp_path: Path,

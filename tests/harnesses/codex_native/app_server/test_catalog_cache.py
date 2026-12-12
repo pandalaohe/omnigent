@@ -9,6 +9,7 @@ import os
 import sys
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -656,3 +657,44 @@ async def test_codex_launch_catalog_reports_no_catalog_for_a_cold_packaged_only_
 
     assert await codex_native_app_server.codex_launch_catalog(launch=_catalog_launch) is None
     assert model_catalog_store.read_catalog("codex-native", fingerprint) is None
+
+
+@pytest.mark.parametrize("stale", [False, True], ids=["fresh", "stale"])
+@pytest.mark.parametrize("model", ["gpt-5.5", "router/gpt-5.5"], ids=["packaged", "routed"])
+async def test_legacy_catalog_only_serves_known_routed_rows(
+    _catalog_launch: NativeCodexLaunch,
+    monkeypatch: pytest.MonkeyPatch,
+    stale: bool,
+    model: str,
+) -> None:
+    from omnigent.harnesses.codex_native import app_server as codex
+    from omnigent.models import model_catalog_store
+
+    legacy = codex._codex_catalog_fingerprint(
+        _catalog_launch, codex_path=None, version="isolated-picker-v6"
+    )
+    rows = [{"id": model, "model": model}]
+    model_catalog_store.write_catalog("codex-native", legacy, rows)
+    if stale:
+        old = model_catalog_store.catalog_path("codex-native", legacy)
+        timestamp = old.stat().st_mtime - model_catalog_store.CATALOG_STALE_AFTER_S - 1
+        os.utime(old, (timestamp, timestamp))
+    monkeypatch.setattr(
+        codex,
+        "probe_codex_model_options",
+        AsyncMock(side_effect=codex.CodexPackagedCatalogOnly("packaged only")),
+    )
+
+    routed = "/" in model
+    assert codex.fresh_codex_launch_catalog(launch=_catalog_launch) == (
+        rows if routed and not stale else None
+    )
+    assert await codex.codex_launch_catalog(launch=_catalog_launch) == (rows if routed else None)
+    models = await codex.codex_launch_models(launch=_catalog_launch)
+    assert models == (codex.CodexLaunchModels(rows=rows, stale=stale) if routed else None)
+    assert (
+        model_catalog_store.read_catalog(
+            "codex-native", codex.codex_catalog_fingerprint(_catalog_launch)
+        )
+        is None
+    )

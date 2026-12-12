@@ -1324,6 +1324,7 @@ def build_native_controls(
     ) -> list[_JsonObject]:
         from omnigent.harnesses.codex_native.app_server import (
             client_for_transport,
+            codex_catalog_is_packaged,
             list_codex_model_options,
             mark_launch_default,
         )
@@ -1337,6 +1338,7 @@ def build_native_controls(
         )
         if state is None:
             raise _CodexNativeModelOptionsNotReady("Codex-native model options are not ready yet.")
+        codex_home = Path(state.codex_home)
 
         codex_client = client_for_transport(
             state.socket_path,
@@ -1362,12 +1364,27 @@ def build_native_controls(
                         ) from None
                     return await _codex_native_model_options(conv_id, retry_unreachable=False)
             rows = await list_codex_model_options(codex_client)
+            try:
+                # Leave time for the runner response within the server's
+                # five-second model-options request budget.
+                async with asyncio.timeout(2):
+                    packaged_only = await codex_catalog_is_packaged(
+                        rows, codex_home=codex_home, live_client=codex_client
+                    )
+            except TimeoutError as exc:
+                raise _CodexNativeModelOptionsNotReady(
+                    "Codex model catalog could not be verified yet."
+                ) from exc
+            if packaged_only:
+                # A resumed session may use a different provider from the
+                # host's current default, so its launch catalog is ambiguous.
+                raise _CodexNativeModelOptionsNotReady("Codex model catalog is unavailable.")
         finally:
             with contextlib.suppress(Exception):
                 await codex_client.close()
         active_model = await asyncio.to_thread(
             read_codex_home_config_model,
-            Path(state.codex_home),
+            codex_home,
         )
         marked = mark_launch_default(rows, active_model)
         # Write the live account rows back to the shared catalog store so the
@@ -1375,7 +1392,7 @@ def build_native_controls(
         # session — keeping the SHAPE's stored default (a session's own pin
         # must not become the host-wide default).
         asyncio.get_running_loop().create_task(
-            _write_back_codex_catalog(conv_id, [dict(row) for row in rows], Path(state.codex_home))
+            _write_back_codex_catalog(conv_id, [dict(row) for row in rows], codex_home)
         )
         return marked
 
@@ -1388,6 +1405,7 @@ def build_native_controls(
                 codex_catalog_fingerprint,
                 mark_launch_default,
                 resolve_native_codex_launch,
+                stored_codex_launch_catalog,
             )
             from omnigent.inner.codex_executor import _CODEX_HOME_ROUTE_RECORD
             from omnigent.models import model_catalog_store
@@ -1405,7 +1423,7 @@ def build_native_controls(
                 route_identity = "none"
             if route_identity != (_codex_current_route_identity() or "none"):
                 return
-            stored = model_catalog_store.read_catalog("codex-native", fingerprint)
+            stored = stored_codex_launch_catalog(launch)
             stored_default = next(
                 (row.get("id") for row in stored or [] if row.get("isDefault") is True),
                 None,
