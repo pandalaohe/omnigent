@@ -593,7 +593,7 @@ export const TASK_BOARD_ATTENTION_ENTRY = settingsEntry({
     digestReason: "Digest category",
     digestUnseenOnly: "Only changes since last run",
     digestSkipEmpty: "Skip when empty",
-    previewEditingDigest: "Preview draft digest",
+    previewEditingDigest: "Preview",
     cancelDigest: "Cancel",
     saveDigest: "Save",
   },
