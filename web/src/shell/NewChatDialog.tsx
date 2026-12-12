@@ -124,6 +124,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { defaultLevelLabel } from "@/components/ui/level-meter";
 import { Spinner } from "@/components/ui/spinner";
 import { ComposerAgentIcon } from "@/components/composer/ComposerAgentIcon";
 import { showToast } from "@/components/ui/toast";
@@ -1490,7 +1491,7 @@ export function AgentHarnessPicker({
   /** Model / effort values joined inside the harness trigger. */
   triggerDetails?: readonly { label: string; value: string }[];
   /** Effort rung shown beside the trigger text, including on narrow screens. */
-  triggerEffortLevel?: { level: number; total: number; title?: string };
+  triggerEffortLevel?: { level: number; total: number; title?: string; inherited?: boolean };
   /** Explicit status for the selected model catalog. `unknown` means there is
    * no known catalog because lookup is disabled or still loading; omit it for
    * consumers without catalog state. */
@@ -5893,7 +5894,9 @@ function NewChatLandingContent({
           choices: [
             {
               key: "__default__",
-              label: "Default",
+              label: defaultLevelLabel(
+                pickerInheritedEffort ? normalizeEffortLabel(pickerInheritedEffort) : undefined,
+              ),
               checked: !routingOn && pickedEffort === "",
               disabled: routingOn,
               onSelect: () => selectPickerEffort(EFFORT_SELECT_NONE),
@@ -5917,12 +5920,13 @@ function NewChatLandingContent({
           level:
             pickerEffortOptions.findIndex((option) => option.value === currentPickerEffort) + 1,
           total: pickerEffortOptions.length,
+          inherited: pickedEffort === "",
           title: `${effortHeader}: ${
             pickedEffort
               ? normalizeEffortLabel(pickedEffort)
-              : pickerInheritedEffort
-                ? `Default (${normalizeEffortLabel(pickerInheritedEffort)})`
-                : "Default"
+              : defaultLevelLabel(
+                  pickerInheritedEffort ? normalizeEffortLabel(pickerInheritedEffort) : undefined,
+                )
           }`,
         }
       : undefined;

@@ -1290,6 +1290,7 @@ class ChoiceRequest:
     launcher_admission: Mapping[str, tuple[HarnessAdmission, str | None]] = field(
         default_factory=dict
     )
+    calling_models: Mapping[str, ModelResolution] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1896,6 +1897,10 @@ def resolved_link(settings: SessionChoice, link: Link, request: ChoiceRequest) -
         settings, link, request.products.get(link.agent_id), request.provider_groups
     ):
         link = link.model_copy(update={"model": request.default_models.get(link.agent_id)})
+    elif link.model is None and (default := request.calling_models.get(link.agent_id)) is not None:
+        link = link.model_copy(update={"model": default.model})
+        object.__setattr__(link, "_model_resolution", default)
+        return link
     if link.model is not None:
         from omnigent.server.model_resolution import resolve_catalog_model
 
@@ -2005,7 +2010,9 @@ class Choice:
     notes: tuple[dict[str, str], ...] = ()
     permission_tier: str | None = None
     permission_tier_source: PermissionTierSource | None = None
-    effort_source: Literal["explicit", "link", "project_host"] | None = None
+    effort_source: (
+        Literal["explicit", "link", "project_host", "master", "master_native"] | None
+    ) = None
     model_was_omitted: bool = field(default=False, compare=False)
     preset: str | None = field(default=None, compare=False)
 
@@ -2229,6 +2236,12 @@ def _filter_link(
         link._model_resolution is not None
         and link._model_resolution.target is not None
         and link._model_resolution.outcome in {"missing", "unverified"}
+    ):
+        return Skipped(link, "model_unavailable")
+    if (
+        link._model_resolution is not None
+        and link._model_resolution is request.calling_models.get(link.agent_id)
+        and link._model_resolution.outcome == "missing"
     ):
         return Skipped(link, "model_unavailable")
     if _launcher_refuses(settings, link, request):

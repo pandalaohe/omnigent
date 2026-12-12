@@ -211,6 +211,7 @@ def resolve_calling(
     permission_options: Callable[[str | None, str], Sequence[Mapping[str, str]]] | None = None,
     model_resolver: Callable[[str | None, str, str], ModelResolution] | None = None,
     agent_controls: Mapping[str, Any] | None = None,
+    apply_project_modes: bool = True,
 ) -> CallingResolution:
     """Resolve agent / harness / model / effort for one create.
 
@@ -292,6 +293,7 @@ def resolve_calling(
                 and agent_id == default_agent_id
                 and default_harness is not None
                 and _canonical_harness(candidate_harness) == default_harness
+                and (apply_project_modes or field in {"model", "effort"})
             ):
                 entry = _project_harness_entry(
                     project_config, host_id, candidate_harness

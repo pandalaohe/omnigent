@@ -12,7 +12,7 @@ import asyncio
 import logging
 from collections.abc import Collection
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from fastapi import HTTPException
 from pydantic import ValidationError
@@ -200,6 +200,7 @@ class ProjectCreateResolution:
     project_id: str | None = None
     speed: str | None = None
     permission: str | None = None
+    effort_source: Literal["project_host", "master", "master_native"] | None = None
     entry: str | None = None
     checkout: str | None = None
     worktree_entry: str | None = None
@@ -249,6 +250,7 @@ async def resolve_create_calling(
     warnings: list[str] | None = None,
     apply_model_map: bool = True,
     routing_requested: bool = False,
+    apply_project_modes: bool = True,
 ) -> CallingResolution:
     """Resolve one create's agent / model / effort from a request's stores.
 
@@ -291,6 +293,7 @@ async def resolve_create_calling(
         warnings=warnings,
         apply_model_map=apply_model_map,
         routing_requested=routing_requested,
+        apply_project_modes=apply_project_modes,
     )
 
 
@@ -313,6 +316,7 @@ async def resolve_create_calling_stores(
     warnings: list[str] | None = None,
     apply_model_map: bool = True,
     routing_requested: bool = False,
+    apply_project_modes: bool = True,
 ) -> CallingResolution:
     """Resolve one create's agent / model / effort through the shared chain.
 
@@ -419,6 +423,7 @@ async def resolve_create_calling_stores(
         agent_harness=agent_harness,
         model_resolver=model_context.resolve if not routing_requested or pinned_model else None,
         agent_controls=controls_doc,
+        apply_project_modes=apply_project_modes,
         permission_options=lambda host_id, harness: next(
             (
                 row.get("permission_options", [])
@@ -508,6 +513,7 @@ async def resolve_project_session_create(
     request: Request | None = None,
     apply_calling_defaults: bool = False,
     apply_project_calling_defaults: bool = True,
+    apply_project_modes: bool = True,
     apply_project_placement_defaults: bool | None = None,
     parent_project: Project | None = None,
     calling_project: Project | None = None,
@@ -686,6 +692,7 @@ async def resolve_project_session_create(
         identity_id = None
 
     speed = permission = None
+    effort_source = None
     if apply_calling_defaults:
         resolved_calling_project = (
             project
@@ -717,6 +724,7 @@ async def resolve_project_session_create(
             warnings=warnings,
             apply_model_map=apply_model_map,
             routing_requested=routing_requested,
+            apply_project_modes=apply_project_modes,
         )
         if (
             "agent_id" not in fields_set
@@ -734,6 +742,9 @@ async def resolve_project_session_create(
                 and resolution.effort is not None
             ):
                 updates["reasoning_effort"] = resolution.effort
+                source = resolution.sources["effort"]
+                if source in ("project_host", "master", "master_native"):
+                    effort_source = source
             if resolution.notes and "labels" in body.__class__.model_fields:
                 from omnigent.server.model_resolution import resolution_labels
 
@@ -815,6 +826,7 @@ async def resolve_project_session_create(
         body=resolved,
         speed=speed,
         permission=permission,
+        effort_source=effort_source,
         project_id=project_id,
         entry=entry,
         checkout=checkout,

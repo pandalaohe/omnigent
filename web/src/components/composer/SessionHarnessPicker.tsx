@@ -11,6 +11,7 @@ import { DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdow
 import { SMART_ROUTING_LABEL } from "@/lib/agentLabels";
 import type { NativeModelOption, Session } from "@/lib/types";
 import { Input } from "@/components/ui/input";
+import { defaultLevelLabel } from "@/components/ui/level-meter";
 import { useSessionModelLabel } from "@/hooks/useSessionModelLabel";
 import { findNativeModelOption } from "@/lib/codexNativeModels";
 import { modelConfigurationSourceRows } from "@/lib/modelConfigurationSource";
@@ -513,6 +514,8 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
         ],
       }
     : undefined;
+  const effortHeader =
+    modelPickerKind === "pi" || sessionHarness === "pi" ? "Thinking level" : "Effort";
   const buildEffortSection = (
     levels: readonly string[],
     current: string | null,
@@ -521,15 +524,13 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
     model: string | null | undefined,
     onUnset?: () => void,
   ): ComposerConfigSection => {
-    const header =
-      modelPickerKind === "pi" || sessionHarness === "pi" ? "Thinking level" : "Effort";
     const inherited = model
       ? (findNativeModelOption(codexModelOptions, model)?.defaultReasoningEffort ?? null)
       : (codexModelOptions.find((option) => option.isDefault)?.defaultReasoningEffort ?? null);
     return {
       testId: "composer-agent-efforts",
-      header,
-      level: { label: header, inherited, onUnset },
+      header: effortHeader,
+      level: { label: effortHeader, inherited, onUnset },
       choices: levels.map((effort) => ({
         key: effort,
         label: formatStatusEffortLabel(effort) ?? effort,
@@ -577,7 +578,8 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
       ? {
           level: availableEfforts.findIndex((level) => level === currentEffort) + 1,
           total: availableEfforts.length,
-          title: `${modelPickerKind === "pi" ? "Thinking level" : "Effort"}: ${effortLabel ?? "Default"}`,
+          inherited: (piEffort ?? selectedEffort) === null,
+          title: `${effortHeader}: ${effortLabel ?? defaultLevelLabel(formatStatusEffortLabel(currentEffort) ?? undefined)}`,
         }
       : undefined;
   const fusionSections: readonly ComposerConfigSection[] | undefined =

@@ -1617,6 +1617,61 @@ async def claude_model_catalog(
     return out
 
 
+def _claude_catalog_efforts(
+    rows: list[dict[str, object]], claude_config: ClaudeNativeUcodeConfig | None
+) -> list[dict[str, object]]:
+    """Add default effort metadata without caching the user's effort settings."""
+    from omnigent.host.harness_startup import env_wrapper_chdir, env_wrapper_environment
+    from omnigent.models.model_fallbacks import CLAUDE_CODE_DEFAULT_EFFORT_BY_MODEL
+    from omnigent.onboarding.ambient import claude_user_settings_path
+    from omnigent.util.reasoning_effort import CLAUDE_EFFORTS
+
+    command, args, env = _claude_model_probe_invocation(claude_config, stream_input=True)
+    cwd = Path.home()
+    if Path(command).name == "env":
+        wrapper = env_wrapper_environment(command, args, env)
+        if wrapper is None:
+            return rows
+        chdir = env_wrapper_chdir(command, args, env)
+        if chdir is not None:
+            cwd /= chdir
+        if not wrapper.inherit:
+            env.clear()
+        for name in wrapper.unset:
+            env.pop(name, None)
+        env.update(wrapper.variables)
+    try:
+        saved = json.loads(claude_user_settings_path(cwd=cwd, env=env).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        saved = {}
+    if not isinstance(saved, dict):
+        saved = {}
+    per_model = saved.get("modelSettings")
+    result = []
+    for row in rows:
+        model = str(row.get("model") or row["id"]).removesuffix("[1m]")
+        model_family = re.sub(r"-\d{8}$", "", model)
+        overrides = (
+            per_model.get(model, per_model.get(model_family))
+            if isinstance(per_model, dict)
+            else None
+        )
+        effort = next(
+            (
+                level
+                for level in (
+                    overrides.get("effortLevel") if isinstance(overrides, dict) else None,
+                    saved.get("effortLevel"),
+                    CLAUDE_CODE_DEFAULT_EFFORT_BY_MODEL.get(model_family),
+                )
+                if isinstance(level, str) and level in CLAUDE_EFFORTS
+            ),
+            None,
+        )
+        result.append({**row, "defaultReasoningEffort": effort} if effort is not None else row)
+    return result
+
+
 def stored_claude_catalog_rows(
     claude_config: ClaudeNativeUcodeConfig | None,
 ) -> list[dict[str, Any]] | None:
@@ -1679,9 +1734,10 @@ async def claude_launch_catalog(
     from omnigent.models import model_catalog_store
 
     fingerprint = claude_catalog_fingerprint(claude_config)
-    return await model_catalog_store.ensure_catalog(
+    rows = await model_catalog_store.ensure_catalog(
         "claude-native", fingerprint, lambda: claude_model_catalog(claude_config)
     )
+    return await asyncio.to_thread(_claude_catalog_efforts, rows, claude_config) if rows else rows
 
 
 async def claude_reprobed_launch_catalog(
@@ -1700,9 +1756,10 @@ async def claude_reprobed_launch_catalog(
     from omnigent.models import model_catalog_store
 
     fingerprint = claude_catalog_fingerprint(claude_config)
-    return await model_catalog_store.reprobe_catalog(
+    rows = await model_catalog_store.reprobe_catalog(
         "claude-native", fingerprint, lambda: claude_model_catalog(claude_config)
     )
+    return await asyncio.to_thread(_claude_catalog_efforts, rows, claude_config) if rows else rows
 
 
 def claude_launch_catalog_is_stale(claude_config: ClaudeNativeUcodeConfig | None) -> bool:

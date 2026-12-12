@@ -18961,20 +18961,35 @@ async def _create_session_from_existing_agent(
             conversation_store, agent_store, runner_router, body, request, **kwargs
         )
     if not getattr(body, "require_work_type", False):
-        caller_id = body.parent_session_id or kwargs.get("created_by_session_id")
-        caller = (
-            await asyncio.to_thread(conversation_store.get_conversation, caller_id)
-            if caller_id
-            else None
+        user_id = kwargs.get("user_id")
+        project_ctx = await _resolve_create_project_context(
+            conversation_store=conversation_store,
+            body=body,
+            request=request,
+            user_id=user_id,
+            project_store=kwargs.get("project_store")
+            or getattr(request.app.state, "project_store", None),
+            created_by_project_id=kwargs.get("created_by_project_id"),
         )
-        async with admit_create(request.app, body, caller, kwargs.get("user_id")) as selection:
+        caller = project_ctx.parent_conv
+        source_id = kwargs.get("created_by_session_id")
+        if caller is None and body.parent_session_id is None and source_id is not None:
+            caller = await asyncio.to_thread(conversation_store.get_conversation, source_id)
+        async with admit_create(
+            request.app,
+            project_ctx.body,
+            caller,
+            user_id,
+            calling_project=project_ctx.effective_project,
+        ) as selection:
             return await _create_session_from_existing_agent_impl(
                 conversation_store,
                 agent_store,
                 runner_router,
-                selection.body if selection else body,
+                selection.body if selection else project_ctx.body,
                 request,
                 choice_admission=selection if isinstance(selection, CreateChoice) else None,
+                pre_resolved_context=project_ctx,
                 **kwargs,
             )
 
@@ -19211,6 +19226,11 @@ async def _create_session_from_existing_agent_impl(
         )
         body = project_ctx.body
     request_fields_set = project_ctx.request_fields_set
+    effort_cleared = (
+        "reasoning_effort" in request_fields_set
+        and body.reasoning_effort is None
+        and (choice_admission is None or not choice_admission.inherit_default_effort)
+    )
     explicit_project_label = "omni_project" in (body.labels or {})
     parent_conv = project_ctx.parent_conv
     parent_project = project_ctx.parent_project
@@ -19258,14 +19278,17 @@ async def _create_session_from_existing_agent_impl(
         # model / effort from the runner's own member resolution; filling them
         # here would pin a model the worker's spec deliberately left unset.
         apply_calling_defaults=body.sub_agent_name is None,
-        apply_project_calling_defaults=(created_by_session_id is None or independent_j1_default),
+        apply_project_calling_defaults=(
+            created_by_session_id is None
+            or independent_j1_default
+            or effective_choice_source == "explicit_agent"
+        ),
+        apply_project_modes=created_by_session_id is None or independent_j1_default,
         apply_project_placement_defaults=created_by_session_id is None,
         parent_project=parent_project,
         calling_project=(
             source_project
-            if independent_j1_default
-            and source_project is not None
-            and source_project.archived_at is None
+            if independent_j1_default or effective_choice_source == "explicit_agent"
             else None
         ),
         parent_host_id=parent_host_id,
@@ -19963,6 +19986,7 @@ async def _create_session_from_existing_agent_impl(
         and _parent_for_routing.agent_id == agent.id
         and runner_bound_for_parent
     )
+    block_project = None
     if not is_runner_subagent:
         effective_project_id = project_id or child_project_id
         if effective_project_id is not None and project_store is not None:
@@ -20004,21 +20028,16 @@ async def _create_session_from_existing_agent_impl(
                         else block_host_id
                     ),
                 )
-                if (
-                    choice_admission is not None
-                    and block_host_id is not None
-                    and reasoning_effort is None
-                ):
-                    launch_model = model_override or (
-                        selection_spec.executor.model if selection_spec is not None else None
-                    )
-                    reasoning_effort = await choice_admission.project_effort(
-                        request.app,
-                        block_project.config,
-                        block_host_id,
-                        selected_harness,
-                        launch_model,
-                    )
+        if choice_admission is not None and reasoning_effort is None:
+            launch_model = model_override or (
+                selection_spec.executor.model if selection_spec is not None else None
+            )
+            reasoning_effort = await choice_admission.default_effort(
+                request.app,
+                block_project.config if block_project is not None else None,
+                selected_harness,
+                launch_model,
+            )
     if approval_spec is not None:
         from omnigent.factory.agent_rules import require_spec_keeps_approval
 
@@ -20618,7 +20637,7 @@ async def _create_session_from_existing_agent_impl(
             else validated_launch_args,
         )
 
-    if reasoning_effort is None:
+    if reasoning_effort is None and not effort_cleared:
         effort_spec: AgentSpec | None = sub_spec if sub_spec is not None else own_spec
         spec_effort = effort_spec.executor.reasoning_effort if effort_spec is not None else None
         if spec_effort is not None:
@@ -20888,6 +20907,18 @@ async def _create_session_from_existing_agent_impl(
                         initial_labels[label_key] = label_val
     resolved_permission_tier_source: Literal["explicit", "link", "host_default"] | None = None
     if choice_admission is not None:
+        choice_link = choice_admission.choice.link
+        if (
+            choice_link is not None
+            and choice_link.effort is None
+            and project_resolution.effort_source is not None
+            and reasoning_effort is not None
+        ):
+            choice_admission.choice = replace(
+                choice_admission.choice,
+                link=choice_link.model_copy(update={"effort": reasoning_effort}),
+                effort_source=project_resolution.effort_source,
+            )
         if (
             choice_admission.permission_tier_source == "explicit"
             or explicit_permission_application is not None
