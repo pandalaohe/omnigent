@@ -2369,6 +2369,7 @@ async def test_claude_native_model_options_refresh_the_bridge_vocabulary(
 @pytest.mark.asyncio
 async def test_claude_native_model_options_serves_probe_rows_after_pending(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """A slow probe answers 503-pending, then the probed rows, then the cache.
 
@@ -2384,6 +2385,7 @@ async def test_claude_native_model_options_serves_probe_rows_after_pending(
     monkeypatch.setattr(
         "omnigent.harnesses.claude_native.main.claude_launch_catalog", REAL_CLAUDE_LAUNCH_CATALOG
     )
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
 
     conv_id = "9c527915981fe729dd9a19a6dfcbca49"
     claude_spec = _harness_spec("claude-native")
@@ -2462,13 +2464,15 @@ async def test_claude_native_model_options_serves_probe_rows_after_pending(
         cached = await client.get(f"/v1/sessions/{conv_id}/claude-model-options")
 
     assert resolved.status_code == 200
-    # The harness's probed rows are the catalog — no configured or static
-    # rows are merged in — plus the config's launch pin appended as the
-    # marked default: a Default launch on this shape passes it as --model,
-    # so it is the row a Default launch truly runs.
+    # The probed rows carry default effort metadata and the configured launch
+    # pin is appended as the marked default.
     assert resolved.json() == {
         "models": [
-            {"id": "sonnet[1m]", "model": "claude-sonnet-5[1m]"},
+            {
+                "id": "sonnet[1m]",
+                "model": "claude-sonnet-5[1m]",
+                "defaultReasoningEffort": "high",
+            },
             {
                 "id": "system.ai.claude-opus-4-10",
                 "model": "system.ai.claude-opus-4-10",
