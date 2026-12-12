@@ -16,6 +16,8 @@ export interface UnsentSend {
   /** Native message POST started. A reload still needs its delivery verdict. */
   awaitingDelivery?: true;
   deliveryDeadline?: number;
+  nativeSendStartedAtMs?: number;
+  nativePendingId?: string;
   deliveryRefused?: true;
   /** The sender (`getCurrentUserId`), so another account in this tab can't recover it. */
   authorId: string;
@@ -30,6 +32,7 @@ export interface RestoredSend {
   sentReplyDraft?: StoredReplyDraft;
   viewingDismissed?: boolean;
   nativeDelivery?: "unconfirmed" | "refused";
+  nativePendingId?: string;
   /** The sender, as on {@link UnsentSend}. */
   authorId: string;
 }
@@ -59,12 +62,20 @@ function parseViewingFields(
 function parseSend(entry: unknown): UnsentSend | null {
   const draft = readComposerDraft(entry);
   if (!draft?.text || typeof entry !== "object" || entry === null) return null;
-  const { stableId, authorId, awaitingDelivery, deliveryDeadline, deliveryRefused } = entry as {
+  const {
+    stableId,
+    authorId,
+    awaitingDelivery,
+    deliveryDeadline,
+    deliveryRefused,
+    nativeSendStartedAtMs,
+  } = entry as {
     stableId?: unknown;
     authorId?: unknown;
     awaitingDelivery?: unknown;
     deliveryDeadline?: unknown;
     deliveryRefused?: unknown;
+    nativeSendStartedAtMs?: unknown;
   };
   // A record with no sender can't be matched to the viewer.
   if (typeof stableId !== "string" || typeof authorId !== "string") return null;
@@ -73,11 +84,15 @@ function parseSend(entry: unknown): UnsentSend | null {
     stableId,
     authorId,
     ...parseViewingFields(entry),
+    ...parseNativePendingId(entry),
     ...(awaitingDelivery === true ? { awaitingDelivery: true } : {}),
     ...(typeof deliveryDeadline === "number" && Number.isFinite(deliveryDeadline)
       ? { deliveryDeadline }
       : {}),
     ...(deliveryRefused === true ? { deliveryRefused: true } : {}),
+    ...(typeof nativeSendStartedAtMs === "number" && Number.isFinite(nativeSendStartedAtMs)
+      ? { nativeSendStartedAtMs }
+      : {}),
   };
 }
 
@@ -95,8 +110,15 @@ function parseRestored(entry: unknown): RestoredSend | null {
     stableId,
     authorId,
     ...parseViewingFields(entry),
+    ...parseNativePendingId(entry),
     ...(nativeDelivery === "unconfirmed" || nativeDelivery === "refused" ? { nativeDelivery } : {}),
   };
+}
+
+function parseNativePendingId(entry: object): Pick<UnsentSend, "nativePendingId"> {
+  return "nativePendingId" in entry && typeof entry.nativePendingId === "string"
+    ? { nativePendingId: entry.nativePendingId }
+    : {};
 }
 
 function parseQueue(entry: unknown): UnsentSend[] | null {

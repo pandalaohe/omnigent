@@ -36,6 +36,7 @@ import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { askUserQuestionPayloadOf } from "@/lib/askUserQuestion";
 import chatText from "@/lib/locales/chat.json";
+import { useSessionHostOnline } from "@/hooks/RunnerHealthProvider";
 import { userColor, userColorTint, userInitials } from "@/lib/userBadge";
 import {
   Message,
@@ -346,7 +347,7 @@ export function buildPendingBubbles(
     const author = p.author ?? selfAuthor;
     // An input the agent accepted is no longer sending, though a turn may still queue it;
     // every device shows that from the server's flag, not this client's send-time status.
-    const sendingSinceMs = p.received ? undefined : p.sendingSinceMs;
+    const sendingSinceMs = p.received ? undefined : (p.nativeSendStartedAtMs ?? p.sendingSinceMs);
     return {
       kind: "user",
       // No server item id yet; tempId keeps React keys stable until promotion.
@@ -1282,7 +1283,8 @@ function useMessageActionVisibility(persistentOnMobile = false, persistentOnDesk
 // How a composer reply quote is serialized into the sent text (see serializeReplyDraft).
 const REPLY_QUOTE_PARAGRAPH = /(^|\n\n)> /;
 
-function PendingSendIndicator({ sinceMs }: { sinceMs?: number }) {
+function PendingSendIndicator({ sinceMs, sessionId }: { sinceMs?: number; sessionId?: string }) {
+  const hostOnline = useSessionHostOnline(sessionId);
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     if (sinceMs === undefined) return;
@@ -1302,7 +1304,10 @@ function PendingSendIndicator({ sinceMs }: { sinceMs?: number }) {
       <Loader2Icon size={12} className="animate-spin" aria-hidden />
       {sinceMs === undefined
         ? chatText.stillSending
-        : chatText.sending.replace("{elapsed}", elapsed)}
+        : (hostOnline === false ? chatText.sendingWaitingForHost : chatText.sending).replace(
+            "{elapsed}",
+            elapsed,
+          )}
     </div>
   );
 }
@@ -1696,7 +1701,10 @@ function UserBubble({
           <UndeliveredMessageNotice sessionId={sessionId} text={text} content={bubble.content} />
         )}
         {bubble.pending && (bubble.stillSending || bubble.sendingSinceMs !== undefined) && (
-          <PendingSendIndicator sinceMs={bubble.sendingSinceMs} />
+          <PendingSendIndicator
+            sinceMs={bubble.sendingSinceMs}
+            sessionId={sessionId ?? undefined}
+          />
         )}
         {visibilityToggle}
         <div className="flex max-w-full items-center justify-end gap-3 pt-1 mobile-app:py-0">

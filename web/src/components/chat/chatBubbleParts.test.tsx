@@ -18,6 +18,7 @@ import { PEER_SESSION_MESSAGES_STORAGE_KEY } from "@/lib/peerSessionMessagePrefe
 import { formatLocalReviewComments } from "@/lib/localReviewComments";
 import type { Comment } from "@/hooks/useComments";
 import { childSessionsQueryKey } from "@/hooks/useChildSessions";
+import * as runnerHealth from "@/hooks/RunnerHealthProvider";
 import { basenamedRouting, RoutingProvider } from "@/lib/routing";
 import { useChatStore, type ChatState } from "@/store/chatStore";
 import { trackPlanStop, usePlanStops } from "@/store/planStops";
@@ -136,6 +137,36 @@ it.each(["en-US", "zh-CN", "zh-TW"])(
     }
   },
 );
+
+it("names the host reconnect wait in the pending row and resumes the same timer", () => {
+  const hostOnline = vi.spyOn(runnerHealth, "useSessionHostOnline").mockReturnValue(false);
+  vi.useFakeTimers();
+  try {
+    const bubble: Extract<Bubble, { kind: "user" }> = {
+      kind: "user",
+      itemId: "pending_host",
+      pending: true,
+      sendingSinceMs: Date.now() - 60_000,
+      content: [{ type: "input_text", text: "waiting" }],
+    };
+    const client = new QueryClient();
+    const view = () => (
+      <QueryClientProvider client={client}>
+        <BubbleView bubble={bubble} isLastAssistant={false} sessionId="conv_retry" />
+      </QueryClientProvider>
+    );
+    const { rerender } = render(view());
+    expect(screen.getByTestId("message-still-sending")).toHaveTextContent(
+      "Waiting for the host to reconnect",
+    );
+    hostOnline.mockReturnValue(true);
+    act(() => vi.advanceTimersByTime(1_000));
+    rerender(view());
+    expect(screen.getByTestId("message-still-sending")).toHaveTextContent("Sending 01:01");
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 describe("Mermaid diagram width", () => {
   it("uses the full chat column for a Mermaid fence", () => {
