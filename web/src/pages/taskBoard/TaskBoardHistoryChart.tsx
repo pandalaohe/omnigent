@@ -255,7 +255,9 @@ export function TaskBoardHistoryChart({
                 height={ih}
               >
                 <title>
-                  {key}: {activityNumber(total)} {t("hq.col.tasks")}
+                  {key}
+                  {": "}
+                  {activityNumber(total)} {t("hq.col.tasks")}
                 </title>
               </rect>
             </g>
@@ -323,7 +325,9 @@ export function TaskBoardHistoryChart({
           style={{ left: Math.min(hover.x + 12, Math.max(8, width - 240)), top: hover.y + 14 }}
         >
           <b>
-            {keys[hover.at]} · {activityNumber(totals[hover.at])} {t("hq.col.tasks")}
+            {keys[hover.at]}
+            {" · "}
+            {activityNumber(totals[hover.at])} {t("hq.col.tasks")}
           </b>
           {[...byDay[hover.at]]
             .filter(([project]) => visible(project))

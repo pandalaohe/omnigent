@@ -14,6 +14,27 @@ import { useBoardReadScope } from "./taskBoardRead";
 
 export type ReplyState = "needs_reply" | "done_for_review" | "background_running" | "unknown";
 
+export type SessionLivenessState =
+  | "archived"
+  | "inbox"
+  | "parent_wait"
+  | "running"
+  | "children"
+  | "failed"
+  | "background"
+  | "timer"
+  | "settling"
+  | "stopped"
+  | "offline";
+
+export interface SessionLivenessBackground {
+  processes?: number;
+  shells?: number;
+  agents?: number;
+  unknown?: boolean;
+  details_unavailable?: boolean;
+}
+
 interface SessionPlacement {
   id: string;
   host_id?: string | null;
@@ -94,6 +115,7 @@ export interface BoardSession extends SessionPlacement {
   runner_online?: boolean | null;
   hostObservation?: HostObservation;
   liveness?: BoardLiveness | null;
+  livenessState?: SessionLivenessState | null;
   state?: string | null;
   idle_since?: number | null;
   next_wake_at?: number | null;
@@ -813,7 +835,12 @@ export function useBoardSessions() {
               reply_state: frame.replyState,
             };
       return observation && observation.hostId === currentHosts.get(session.id)
-        ? { ...current, hostObservation: observation }
+        ? {
+            ...current,
+            hostObservation: observation,
+            livenessState:
+              typeof current.liveness === "string" ? current.liveness : current.livenessState,
+          }
         : current;
     });
   }, [currentHosts, frameStates, observations, query.data]);
@@ -897,12 +924,17 @@ export function useBoardPromptSessions(sessions: BoardSession[]) {
   return { sessions: merged, loading, failed };
 }
 
+export function boardSessionDetailKey(id: string, viewerScope: string) {
+  return ["taskBoard", "session", id, viewerScope] as const;
+}
+
 export function useBoardSessionDetails(ids: string[], visibleIds = ids) {
   const cadence = useBoardCadence();
+  const viewerScope = useBoardReadScope();
   const visible = new Set(visibleIds);
   return useQueries({
     queries: [...new Set(ids)].map((id) => ({
-      queryKey: ["taskBoard", "session", id],
+      queryKey: boardSessionDetailKey(id, viewerScope),
       enabled: visible.has(id),
       notifyOnChangeProps: ["data", "error", "status"],
       queryFn: () =>

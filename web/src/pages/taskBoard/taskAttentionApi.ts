@@ -6,10 +6,18 @@ import { ApiError, apiErrorFromResponse, postEvent } from "@/lib/sessionsApi";
 import type { BoardEvent } from "./taskBoardActivityData";
 import { isOpenTask, type BoardTask } from "./taskBoardData";
 import { useBoardCadence } from "./taskBoardPreferences";
+import { useBoardReadScope } from "./taskBoardRead";
 import { t } from "./taskBoardText";
 
 export type AttentionFilter =
-  "starred" | "watched" | "stalled" | "overdue" | "waiting_on_me" | "closed_unticked" | "stuck";
+  | "starred"
+  | "watched"
+  | "stalled"
+  | "overdue"
+  | "waiting_on_me"
+  | "closed_unticked"
+  | "stuck"
+  | "marked";
 
 export type CloseGateMode = "off" | "remind" | "block";
 export type DigestReason =
@@ -45,6 +53,9 @@ export interface AttentionRowData {
   pinned_note: string | null;
   pinned_actor: string | null;
   checklist: ChecklistLine[];
+  board_mark?: "shelved" | "closed" | null;
+  board_mark_source_updated?: number | null;
+  board_mark_active?: boolean;
   updated_at: number | null;
 }
 
@@ -284,11 +295,13 @@ export interface NativeTaskCreateInput {
   description?: string;
   progress?: "needs-action" | "in-process";
   keywords?: Record<string, boolean>;
+  shelved?: boolean;
   project?: string | null;
   key?: string | null;
   series?: string | null;
   group?: { id: string; name?: string } | null;
   owner?: string;
+  waiting?: { on: string; note?: string; since?: string } | null;
 }
 
 export interface NativeSeriesRenameResult {
@@ -441,9 +454,10 @@ export function useAttentionList(
 ) {
   const info = useServerInfo();
   const cadence = useBoardCadence();
+  const viewerScope = useBoardReadScope();
   const enabled = enabledOverride ?? taskBoardNativeAttentionAvailable(info);
   const query = useInfiniteQuery({
-    queryKey: ["taskBoard", "attention", filter ?? "all", project ?? ""],
+    queryKey: ["taskBoard", "attention", viewerScope, filter ?? "all", project ?? ""],
     initialPageParam: undefined as string | undefined,
     queryFn: async ({ pageParam }) => {
       const params = new URLSearchParams();
@@ -483,9 +497,10 @@ export function useAttentionList(
 export function useAttentionItem(ref: string | null, enabledOverride?: boolean) {
   const info = useServerInfo();
   const cadence = useBoardCadence();
+  const viewerScope = useBoardReadScope();
   const enabled = Boolean(ref) && (enabledOverride ?? taskBoardNativeAttentionAvailable(info));
   return useQuery({
-    queryKey: ["taskBoard", "attentionItem", ref],
+    queryKey: ["taskBoard", "attentionItem", viewerScope, ref],
     queryFn: () =>
       attentionRequest<AttentionItemDetail>(
         `/v1/me/tasks/attention/item?${new URLSearchParams({ ref: ref! })}`,
@@ -499,9 +514,10 @@ export function useAttentionItem(ref: string | null, enabledOverride?: boolean) 
 
 export function useAttentionSettings(projectId?: string, enabledOverride?: boolean) {
   const info = useServerInfo();
+  const viewerScope = useBoardReadScope();
   const enabled = enabledOverride ?? taskBoardNativeAttentionAvailable(info);
   return useQuery({
-    queryKey: ["taskBoard", "attentionSettings", projectId ?? ""],
+    queryKey: ["taskBoard", "attentionSettings", viewerScope, projectId ?? ""],
     queryFn: () => {
       const params = new URLSearchParams();
       if (projectId) params.set("project", projectId);
@@ -566,11 +582,13 @@ export function useUnifiedSchedule(
 ) {
   const info = useServerInfo();
   const cadence = useBoardCadence();
+  const viewerScope = useBoardReadScope();
   const enabled = enabledOverride ?? attentionHubAvailable(info);
   return useQuery({
     queryKey: [
       "taskBoard",
       "schedule",
+      viewerScope,
       target ?? "all",
       includeHistory ? "history" : "upcoming",
       includeInactive ? "all-rem" : "active-rem",
@@ -655,6 +673,7 @@ export async function patchAttentionItem(
     snooze_until: number | null;
     snooze_on_activity: boolean;
     pinned_note: string | null;
+    board_mark: "shelved" | "closed" | null;
   }>,
 ): Promise<AttentionRowData> {
   return attentionRequest<AttentionRowData>(

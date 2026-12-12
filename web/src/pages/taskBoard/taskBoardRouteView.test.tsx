@@ -9,8 +9,10 @@ import { taskScopeGroupId } from "./taskBoardTreeModel";
 import { SidePanel, useBoardSidePanel } from "./SidePanel";
 import { useBoardPreferences, BOARD_PREFERENCES_KEY } from "./taskBoardPreferences";
 import { taskIdentity, type BoardTask } from "./taskBoardData";
+import type { BoardSession } from "./taskBoardNative";
 import { DAY, HOUR } from "./taskBoardRouteData";
 
+const EMPTY_SESSIONS: BoardSession[] = [];
 const NOW = Date.parse("2026-12-09T12:00:00Z");
 const NOW_ISO = new Date(NOW).toISOString();
 
@@ -59,10 +61,12 @@ function Harness({
   onSelect = vi.fn(),
   onExpandTimeline = vi.fn(),
   onOpenHistory = vi.fn(),
+  sessions = EMPTY_SESSIONS,
 }: {
   onSelect?: (task: BoardTask) => void;
   onExpandTimeline?: (projectKey: string | null) => void;
   onOpenHistory?: (projectKey: string, groupId: string) => void;
+  sessions?: BoardSession[];
 }) {
   const filters = useBoardFilters();
   const [preferences, updatePreferences] = useBoardPreferences();
@@ -72,7 +76,7 @@ function Harness({
     <>
       <TaskBoardRoutes
         boardControls={boardControls}
-        sessions={[]}
+        sessions={sessions}
         onSelect={onSelect}
         onExpandTimeline={onExpandTimeline}
         onOpenHistory={onOpenHistory}
@@ -102,7 +106,9 @@ describe("TaskBoardRoutes S7 project -> series tree", () => {
     const alphaTasks: BoardTask[] = [
       makeTask("wait-1", {
         "omnigent.ai:key": "ALP-W1",
-        "omnigent.ai:waiting": { on: "user", note: "Approve cutover" },
+        "omnigent.ai:workedBy": [
+          { session: "s-stopped", from: new Date(NOW - 2 * HOUR).toISOString() },
+        ],
       }),
       ...Array.from({ length: 5 }, (_, i) =>
         makeTask(`doing-${i}`, {
@@ -150,7 +156,8 @@ describe("TaskBoardRoutes S7 project -> series tree", () => {
               activeOpen: openProj === "proj-alpha" ? alphaTasks.length : null,
               shelved: openProj === "proj-alpha" ? 0 : null,
               now: openProj === "proj-alpha" ? 10 : null,
-              wait: openProj === "proj-alpha" ? 1 : null,
+              wait: openProj === "proj-alpha" ? 0 : null,
+              stopped: openProj === "proj-alpha" ? 1 : null,
               run: openProj === "proj-alpha" ? 0 : null,
               nowComputed: openProj === "proj-alpha",
               series: [
@@ -161,7 +168,8 @@ describe("TaskBoardRoutes S7 project -> series tree", () => {
                   activeOpen: openProj === "proj-alpha" ? alphaTasks.length : null,
                   shelved: openProj === "proj-alpha" ? 0 : null,
                   now: openProj === "proj-alpha" ? 10 : null,
-                  wait: openProj === "proj-alpha" ? 1 : null,
+                  wait: openProj === "proj-alpha" ? 0 : null,
+                  stopped: openProj === "proj-alpha" ? 1 : null,
                   run: openProj === "proj-alpha" ? 0 : null,
                 },
               ],
@@ -203,7 +211,17 @@ describe("TaskBoardRoutes S7 project -> series tree", () => {
       throw new Error(`Unexpected fetch: ${raw}`);
     });
 
-    renderTree();
+    renderTree({
+      sessions: [
+        {
+          id: "s-stopped",
+          status: "idle",
+          liveness: "stopped",
+          host_online: true,
+          runner_online: true,
+        } as BoardSession,
+      ],
+    });
 
     const nav = await screen.findByRole("navigation", { name: "Projects and series" });
     // Legacy view tabs (By group / By host / By project / By time) are removed.
@@ -218,7 +236,7 @@ describe("TaskBoardRoutes S7 project -> series tree", () => {
 
     // Right pane caps doing at 4 (+1 more) and future at 3 (+1 more) and shows "Other 1".
     const pane = screen.getByRole("region", { name: "Alpha Project" });
-    expect(await within(pane).findByText("Waiting on me")).toBeTruthy();
+    expect(await within(pane).findByText("Stopped sessions")).toBeTruthy();
     expect(within(pane).getByText("Other 1")).toBeTruthy();
     expect(within(pane).getAllByText("1 more")).toHaveLength(2);
     expect(within(pane).queryByText("Task doing-4")).toBeNull();
@@ -611,7 +629,17 @@ describe("TaskBoardRoutes S7 project -> series tree", () => {
       throw new Error(`Unexpected fetch: ${raw}`);
     });
 
-    renderTree();
+    renderTree({
+      sessions: [
+        {
+          id: "s-stopped",
+          status: "idle",
+          liveness: "stopped",
+          host_online: true,
+          runner_online: true,
+        } as BoardSession,
+      ],
+    });
     expect(await screen.findByText("In-progress Epic")).toBeTruthy();
     // In-progress parent exposes expand button for its up-next child loaded in the same scope.
     const expandBtn = screen.getByRole("button", { name: "Expand child tasks" });

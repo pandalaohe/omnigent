@@ -4075,10 +4075,13 @@ class SqlTaskBoardAttention(OmnigentBase):
     pinned_note: Mapped[str | None] = mapped_column(Text)
     pinned_actor: Mapped[str | None] = mapped_column(String(256))
     checklist: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list, nullable=False)
+    board_mark: Mapped[str | None] = mapped_column(String(16))
+    board_mark_source_updated: Mapped[float | None] = mapped_column(Double)
     updated_at: Mapped[float] = mapped_column(Double, nullable=False)
     __table_args__ = (
         Index("ix_task_board_attention_star", "workspace_id", "owner_id", "star"),
         Index("ix_task_board_attention_watch", "workspace_id", "owner_id", "watch"),
+        Index("ix_task_board_attention_mark", "workspace_id", "owner_id", "board_mark"),
     )
 
 

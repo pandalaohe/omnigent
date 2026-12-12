@@ -2,6 +2,7 @@ import remarkGfm from "remark-gfm";
 import remarkParse from "remark-parse";
 import { unified } from "unified";
 import { isOpenTask, taskIdentity, taskProgress, type BoardTask } from "./taskBoardData";
+import type { BoardSession } from "./taskBoardNative";
 import { routeClosureMoment, routeState, type RouteState } from "./taskBoardRouteModel";
 
 /** Task summaries read by the relation lookup; a card may open one the board has not loaded. */
@@ -99,8 +100,10 @@ const REVERSE: Record<string, RelationKind> = {
 /** Open work first: waiting on you, running, in progress, blocked, not started, shelved. */
 const RANK: Partial<Record<RouteState, number>> = {
   user: 0,
+  stopped: 0,
   failed: 1,
   running: 1,
+  scheduled: 2,
   held: 2,
   blocked: 3,
   ready: 3,
@@ -113,6 +116,7 @@ const identity = (ref: TaskRef) => JSON.stringify([ref.source, ref.uid]);
 function classify(
   entry: Omit<CardRelation, "group" | "rank">,
   state?: { progress: string; closed?: string },
+  sessionsById?: ReadonlyMap<string, BoardSession>,
 ) {
   const { task } = entry;
   if (!entry.ref) return { ...entry, group: "gone" as const, rank: 9 };
@@ -121,7 +125,7 @@ function classify(
     return {
       ...entry,
       group: open ? ("open" as const) : ("closed" as const),
-      rank: open ? (RANK[routeState(task)] ?? 4) : 9,
+      rank: open ? (RANK[routeState(task, sessionsById)] ?? 4) : 9,
       closed: open ? undefined : routeClosureMoment(task),
     };
   }
@@ -147,7 +151,11 @@ function compare(a: CardRelation, b: CardRelation) {
 }
 
 /** Every relation of a task with what is known about the other end. */
-function relationEntries(item: BoardTask, known: Map<string, BoardTask>): CardRelation[] {
+function relationEntries(
+  item: BoardTask,
+  known: Map<string, BoardTask>,
+  sessionsById?: ReadonlyMap<string, BoardSession>,
+): CardRelation[] {
   const source = item["omnigent.ai:source"];
   const targets = item["omnigent.ai:relatedTargets"] ?? {};
   const states = item["omnigent.ai:relationStates"] ?? {};
@@ -167,6 +175,7 @@ function relationEntries(item: BoardTask, known: Map<string, BoardTask>): CardRe
         classify(
           { key, kind, side: SIDE[kind], ref, task: ref && known.get(identity(ref)) },
           states[key],
+          sessionsById,
         ),
       );
     }
@@ -187,6 +196,7 @@ function relationEntries(item: BoardTask, known: Map<string, BoardTask>): CardRe
       classify(
         { key: ref.uid, kind, side: SIDE[kind], ref, task: known.get(identity(ref)) },
         states[ref.uid],
+        sessionsById,
       ),
     );
   }
@@ -204,7 +214,13 @@ function relationEntries(item: BoardTask, known: Map<string, BoardTask>): CardRe
       for (const [name, enabled] of Object.entries(relation)) {
         const kind = REVERSE[name];
         if (enabled && kind)
-          add(classify({ key: other.uid, kind, side: SIDE[kind], ref, task: other }));
+          add(
+            classify(
+              { key: other.uid, kind, side: SIDE[kind], ref, task: other },
+              undefined,
+              sessionsById,
+            ),
+          );
       }
     }
   }
@@ -248,13 +264,14 @@ export function cardRelations(
   item: BoardTask,
   board: BoardTask[],
   summaries: BoardTask[] = [],
+  sessionsById?: ReadonlyMap<string, BoardSession>,
 ): { up: RelationSideView; down: RelationSideView } {
   const known = new Map(board.map((task) => [taskIdentity(task), task]));
   const looked = new Map(summaries.map((task) => [taskIdentity(task), task]));
-  const all = relationEntries(item, known);
+  const all = relationEntries(item, known, sessionsById);
   const rerank = (entry: CardRelation) => {
     const task = entry.ref && !entry.task ? looked.get(identity(entry.ref)) : undefined;
-    return task ? classify({ ...entry, task }) : entry;
+    return task ? classify({ ...entry, task }, undefined, sessionsById) : entry;
   };
   return {
     up: sideView(

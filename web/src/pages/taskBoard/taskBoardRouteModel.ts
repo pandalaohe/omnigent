@@ -8,7 +8,7 @@ import {
   type TaskSource,
 } from "./taskBoardData";
 import type { TaskDisplay } from "./taskBoardDisplay";
-import type { BoardSession } from "./taskBoardNative";
+import type { BoardSession, SessionLivenessState } from "./taskBoardNative";
 import type { BoardFilters } from "./BoardFilterBar";
 import type { BoardTaskState } from "./boardTags";
 import type { RoutePins } from "./taskBoardRouteView";
@@ -26,30 +26,188 @@ import type { SourceCache } from "./taskBoardSnapshotData";
 import { boardColors } from "./taskBoardVisual";
 
 /** Shelved is a lifecycle state set only by an explicit marker, never by a session ending. */
-export type RouteState = NonNullable<TaskDisplay["state"]> | "shelved";
+export type RouteState = NonNullable<TaskDisplay["state"]> | "shelved" | "stopped" | "scheduled";
+
+const TASK_MOVING_LIVENESS = new Set<SessionLivenessState>([
+  "inbox",
+  "parent_wait",
+  "running",
+  "children",
+  "background",
+  "timer",
+  "settling",
+]);
+const STALE_WAITING_MS = DAY;
+
+const LEGACY_SESSION_ID_PREFIXES = new Set([
+  "ag",
+  "conv",
+  "host",
+  "pol",
+  "file",
+  "cmt",
+  "msg",
+  "fc",
+  "fco",
+  "err",
+  "rs",
+  "cmp",
+  "nt",
+  "rse",
+  "sc",
+  "tc",
+  "rd",
+  "agy_conv",
+]);
+
+export function normalizeOmnigentSessionId(raw: string): string | null {
+  const compact = raw.trim().replace(/-/g, "").toLowerCase();
+  if (/^[0-9a-f]{32}$/.test(compact)) return compact;
+  const sep = compact.lastIndexOf("_");
+  if (sep > 0 && /^[0-9a-f]{32}$/.test(compact.slice(sep + 1))) {
+    const prefix = compact.slice(0, sep);
+    if (LEGACY_SESSION_ID_PREFIXES.has(prefix)) return compact.slice(sep + 1);
+  }
+  return null;
+}
+
+function taskLinkedSession(id: string, sessionsById: ReadonlyMap<string, BoardSession>) {
+  const direct = sessionsById.get(id);
+  if (direct) return direct;
+  const canonical = normalizeOmnigentSessionId(id);
+  return canonical ? sessionsById.get(canonical) : undefined;
+}
+
+/** Resolve effective S16a session liveness from native/wire fields without breaking LivenessObservation. */
+export function sessionEffectiveLiveness(
+  session: BoardSession,
+  nowMs?: number,
+): SessionLivenessState | undefined {
+  if (session.archived || session.status === "archived") return "archived";
+  if (session.host_online === false || session.runner_online === false) return "offline";
+  const explicit =
+    session.livenessState ?? (typeof session.liveness === "string" ? session.liveness : undefined);
+  if (explicit) return explicit;
+  const nowSec = (nowMs ?? Date.now()) / 1000;
+  if (session.state) {
+    if (
+      session.state === "inbox" ||
+      session.state === "parent_wait" ||
+      session.state === "running" ||
+      session.state === "children" ||
+      session.state === "failed" ||
+      session.state === "background"
+    )
+      return session.state;
+    if (session.state === "idle") {
+      if (session.next_wake_at != null && session.next_wake_at <= nowSec + 86_400) return "timer";
+      if (session.idle_since != null && session.idle_since > nowSec - 120) return "settling";
+      return "stopped";
+    }
+  }
+  if (session.status === "running") return "running";
+  if (session.status === "waiting") return "inbox";
+  if (session.status === "failed") return "failed";
+  return undefined;
+}
+
+export function taskLinkedSessionIds(task: BoardTask): string[] {
+  const seen = new Set<string>();
+  const owner = task["omnigent.ai:owner"];
+  if (owner?.startsWith("session:")) {
+    const sid = owner.slice("session:".length);
+    if (sid) seen.add(sid);
+  }
+  for (const span of task["omnigent.ai:workedBy"] ?? []) {
+    if (span.session) seen.add(span.session);
+  }
+  for (const sess of task["omnigent.ai:sourceDisplay"]?.sessions ?? []) {
+    if (sess.id) seen.add(sess.id);
+  }
+  return [...seen];
+}
+
 /** A card runs only while a session works on it: a running source session or an open work span. */
-export const routeLive = (task: BoardTask) =>
-  !!task["omnigent.ai:sourceDisplay"]?.sessions?.some((session) => session.status === "running") ||
-  !!task["omnigent.ai:workedBy"]?.some((span) => !span.to);
-export function routeState(task: BoardTask): RouteState {
+export const routeLive = (
+  task: BoardTask,
+  sessionsById?: ReadonlyMap<string, BoardSession>,
+  now?: number,
+) => {
+  if (sessionsById && sessionsById.size > 0) {
+    for (const sid of taskLinkedSessionIds(task)) {
+      const sess = taskLinkedSession(sid, sessionsById);
+      const live = sess && sessionEffectiveLiveness(sess, now);
+      if (live && TASK_MOVING_LIVENESS.has(live)) return true;
+    }
+  }
+  const hasUnknownOpenSpan = (task["omnigent.ai:workedBy"] ?? []).some(
+    (span) => !span.to && !(sessionsById && taskLinkedSession(span.session, sessionsById)),
+  );
+  const hasUnknownRunningSource = (task["omnigent.ai:sourceDisplay"]?.sessions ?? []).some(
+    (session) =>
+      session.status === "running" &&
+      !(sessionsById && taskLinkedSession(session.id, sessionsById)),
+  );
+  return hasUnknownOpenSpan || hasUnknownRunningSource;
+};
+
+export function hasActiveTaskWaitingNote(task: BoardTask, now = Date.now()): boolean {
+  const waiting = task["omnigent.ai:waiting"];
+  if (waiting?.on !== "user") return false;
+  const since = Date.parse(waiting.since ?? task.updated ?? "");
+  return Number.isFinite(since) && now - since <= STALE_WAITING_MS;
+}
+
+export function routeState(
+  task: BoardTask,
+  sessionsById?: ReadonlyMap<string, BoardSession>,
+  now?: number,
+  boardMark?: "shelved" | "closed" | null,
+): RouteState {
   const progress = taskProgress(task);
-  if (progress === "completed" || progress === "cancelled") return "done";
+  if (progress === "completed" || progress === "cancelled" || boardMark === "closed") return "done";
   if (progress === "failed") return "failed";
-  if (task.keywords?.shelved) return "shelved";
-  if (task["omnigent.ai:waiting"])
-    return task["omnigent.ai:waiting"].on === "user" ? "user" : "blocked";
+  if (task.keywords?.shelved || boardMark === "shelved") return "shelved";
+  if (hasActiveTaskWaitingNote(task, now)) return "user";
+  if (sessionsById) {
+    let anyMoving = false;
+    let anyStopped = false;
+    for (const sid of taskLinkedSessionIds(task)) {
+      const sess = taskLinkedSession(sid, sessionsById);
+      if (!sess) continue;
+      const live = sessionEffectiveLiveness(sess, now);
+      if (!live) continue;
+      // Legacy status="waiting" describes a turn as well as user prompts.
+      if (
+        live === "inbox" &&
+        (sess.state === "inbox" || (sess.livenessState ?? sess.liveness) === "inbox")
+      )
+        return "user";
+      if (TASK_MOVING_LIVENESS.has(live)) anyMoving = true;
+      if (live === "stopped" || live === "failed") anyStopped = true;
+    }
+    if (anyMoving) return "running";
+    if (anyStopped) return "stopped";
+  }
+  if (routeLive(task, sessionsById, now)) return "running";
+  if (now !== undefined && isTaskScheduled(task, now)) return "scheduled";
+  if (task["omnigent.ai:waiting"] && task["omnigent.ai:waiting"].on !== "user") return "blocked";
   const supplied = task["omnigent.ai:sourceDisplay"]?.state;
-  // A source may call a card running; without live work behind it the card is open and idle.
-  // Live work behind the card decides running versus idle, whatever the source last said.
-  if (supplied === "running" || (supplied === "held" && progress === "in-process"))
-    return routeLive(task) ? "running" : "held";
+  // A source may call a card running or waiting-on-user; without live work behind it the card is open and idle.
+  if (
+    supplied === "running" ||
+    supplied === "user" ||
+    (supplied === "held" && progress === "in-process")
+  )
+    return routeLive(task, sessionsById) ? "running" : "held";
   if (supplied) return supplied;
-  if (progress === "in-process") return routeLive(task) ? "running" : "held";
+  if (progress === "in-process") return routeLive(task, sessionsById) ? "running" : "held";
   return "queued";
 }
 export const routeAttention = (task: BoardTask) =>
-  ["running", "user", "failed"].includes(routeState(task));
-export const routeQueued = (task: BoardTask) => ["queued", "blocked"].includes(routeState(task));
+  ["user", "running", "stopped", "failed"].includes(routeState(task));
+export const routeQueued = (task: BoardTask) =>
+  ["queued", "scheduled", "blocked"].includes(routeState(task));
 export function routeClosureMoment(task: BoardTask): number | undefined {
   const timestamp =
     task.progressUpdated ??
@@ -58,9 +216,13 @@ export function routeClosureMoment(task: BoardTask): number | undefined {
   const moment = Date.parse(timestamp ?? "");
   return Number.isFinite(moment) ? moment : undefined;
 }
-export function routeMoment(task: BoardTask, now: number): number | undefined {
+export function routeMoment(
+  task: BoardTask,
+  now: number,
+  sessionsById?: ReadonlyMap<string, BoardSession>,
+): number | undefined {
   if (!isOpenTask(task)) return routeClosureMoment(task);
-  if (["running", "user"].includes(routeState(task))) return now;
+  if (["running", "user"].includes(routeState(task, sessionsById, now))) return now;
   return routeActivityMoment(task);
 }
 
@@ -127,16 +289,22 @@ export function isTaskScheduled(task: BoardTask, now: number): boolean {
 }
 
 /** In-progress with no live session and no activity for more than 72 hours. */
-export function isTaskStalled(task: BoardTask, now: number): boolean {
-  if (routeState(task) !== "held") return false;
+export function isTaskStalled(
+  task: BoardTask,
+  now: number,
+  sessionsById?: ReadonlyMap<string, BoardSession>,
+): boolean {
+  if (routeState(task, sessionsById, now) !== "held") return false;
   const activity = routeActivityMoment(task);
   return activity !== undefined && now - activity > STALLED_THRESHOLD_MS;
 }
 
 export const routeStates = [
   "waiting",
+  "stopped",
   "failed",
   "running",
+  "scheduled",
   "idle",
   "stalled",
   "blocked",
@@ -154,11 +322,17 @@ export const routeWindows = [
 ] as const;
 export const unassignedRouteValue = "-";
 
-export function boardRouteState(task: BoardTask, now?: number): (typeof routeStates)[number] {
-  const state = routeState(task);
+export function boardRouteState(
+  task: BoardTask,
+  now?: number,
+  sessionsById?: ReadonlyMap<string, BoardSession>,
+  boardMark?: "shelved" | "closed" | null,
+): (typeof routeStates)[number] {
+  const state = routeState(task, sessionsById, now, boardMark);
   // In progress with nobody working is still in progress: idle (or stalled after 72h), never shelved.
   if (state === "user") return "waiting";
-  if (state === "held") return now !== undefined && isTaskStalled(task, now) ? "stalled" : "idle";
+  if (state === "held")
+    return now !== undefined && isTaskStalled(task, now, sessionsById) ? "stalled" : "idle";
   return state;
 }
 
@@ -189,6 +363,7 @@ export interface RouteEntry {
   provenance?: string;
   activityAt?: number;
   at?: number;
+  sessions?: ReadonlyMap<string, BoardSession>;
 }
 
 export function routeEntries(
@@ -259,6 +434,7 @@ export function routeEntries(
         provenance: (parent && sessions.get(parent)?.title) || parents.get(taskIdentity(task)),
         activityAt,
         at: closed ? routeClosureMoment(task) : activityAt,
+        ...(sessions.size > 0 ? { sessions } : {}),
       };
     }),
   );
@@ -277,7 +453,7 @@ export function matchesRouteFilters(
     (!filters.group || entry.group.id === filters.group) &&
     (!filters.host || (entry.host || unassignedRouteValue) === filters.host) &&
     (!filters.agent || entry.agent === filters.agent) &&
-    (!filters.state || boardRouteState(entry.task, now) === filters.state) &&
+    (!filters.state || boardRouteState(entry.task, now, entry.sessions) === filters.state) &&
     (!window || (entry.at !== undefined && entry.at >= now - window.duration && entry.at <= now))
   );
 }
@@ -354,15 +530,17 @@ export function routeLanes(
     }
     lane.entries.push(entry);
   }
-  const rank = ({ task }: RouteEntry) => routeStates.indexOf(boardRouteState(task, now));
+  const rank = ({ task, sessions }: RouteEntry) =>
+    routeStates.indexOf(boardRouteState(task, now, sessions));
   const starRank = ({ task }: RouteEntry) => {
     if (!starByRef) return 1;
     const star = starByRef.get(`${task["omnigent.ai:source"]}/${task.uid}`) ?? 0;
     return star === 1 ? 0 : star === -1 ? 2 : 1;
   };
   const orderTime = (entry: RouteEntry) =>
-    (boardRouteState(entry.task) === "done" ? entry.at : (entry.activityAt ?? entry.at)) ??
-    -Infinity;
+    (boardRouteState(entry.task, now, entry.sessions) === "done"
+      ? entry.at
+      : (entry.activityAt ?? entry.at)) ?? -Infinity;
   const firstRank = (lane: RouteLane) => Math.min(...lane.entries.map(rank));
   for (const lane of lanes.values())
     lane.entries.sort(
@@ -1159,9 +1337,11 @@ export function placeMapLabels(
       : (node.tasks.length === 1
           ? {
               running: 1,
+              stopped: 2,
               user: 2,
               failed: 3,
               ready: 4,
+              scheduled: 4,
               held: 5,
               done: 5,
               queued: 6,

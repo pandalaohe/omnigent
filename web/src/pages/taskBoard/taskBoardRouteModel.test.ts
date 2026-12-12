@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { taskIdentity, type BoardTask } from "./taskBoardData";
 import { DAY, HOUR, MIN_SPAN, initialWindow } from "./taskBoardRouteData";
 import {
+  boardRouteState,
   clampMapWindow,
   mapDensity,
   mapOverview,
@@ -15,6 +16,7 @@ import {
   stepMapWindow,
   type MapLane,
 } from "./taskBoardRouteModel";
+import type { BoardSession, SessionLivenessState } from "./taskBoardNative";
 import type { SourceCache } from "./taskBoardSnapshotData";
 
 const now = Date.parse("2026-11-06T12:00:00Z");
@@ -174,7 +176,15 @@ describe("order folding and viewport", () => {
     const tasks = Array.from({ length: 25 }, (_, i) =>
       task(
         String(i),
-        i === 10 ? "running" : i === 11 ? "user" : i === 12 ? "failed" : i > 19 ? "queued" : "done",
+        i === 10
+          ? "running"
+          : i === 11
+            ? "running"
+            : i === 12
+              ? "failed"
+              : i > 19
+                ? "queued"
+                : "done",
       ),
     );
     const folded = orderStops(tasks, 8);
@@ -391,117 +401,245 @@ describe("route view on real-sized rows", () => {
     expect(shown({ "omnigent.ai:workedBy": [{ session: "s1", from: "2026-11-06" }] })).toBe(
       "running",
     );
-    expect(routeState(task("waiting", "user"))).toBe("user");
+    expect(routeState(task("waiting", "user"))).toBe("held");
     expect(routeState(task("broken", "failed"))).toBe("failed");
   });
-  it("never folds a card that needs the user into a capsule", () => {
-    const live = { "omnigent.ai:workedBy": [{ session: "s1", from: "2026-11-06" }] },
-      waiting = { "omnigent.ai:waiting": { on: "user" } };
+  it("keeps urgent running/failed cards out of capsules when room allows", () => {
+    const live = { "omnigent.ai:workedBy": [{ session: "s1", from: "2026-11-06" }] };
+    const failed = { progress: "failed" as const };
     const row = [
       open("held0"),
       open("running1", live),
       open("held2"),
-      open("user3", waiting),
+      open("fail3", failed),
       open("held4"),
       open("held5"),
       open("held6"),
     ];
     const single = (stops: ReturnType<typeof orderStops>, uid: string) =>
       stops.some((stop) => stop.tasks.length === 1 && stop.tasks[0].uid === uid);
-    expect(single(orderStops(row, 3), "user3")).toBe(true);
+    expect(single(orderStops(row, 5), "fail3")).toBe(true);
     const crowded = [
-      ...Array.from({ length: 4 }, (_, index) => open(`run${index}`, live)),
-      open("user", waiting),
+      ...Array.from({ length: 2 }, (_, index) => open(`run${index}`, live)),
+      open("fail", failed),
       open("held"),
     ];
-    expect(single(orderStops(crowded, 5, true), "user")).toBe(true);
-    const busy = [
-      ...Array.from({ length: 12 }, (_, index) => open(`run${index}`, live)),
-      open("user-a", waiting),
-      open("user-b", waiting),
-    ].map((item) => ({ ...item, "omnigent.ai:group": { id: "alpha" } }));
-    const group = mapGroups(busy, [{ id: "example", name: "Example", source: null }], {}, now)[0];
-    const scene = mapScene(
-      [{ ...group, top: 0, height: 136, nodes: [] }],
-      "time",
-      initialWindow(now),
-      700,
-      now,
-      "station",
-      [],
-      new Map(),
-      {},
-      () => "",
-    );
-    for (const uid of ["user-a", "user-b"])
-      expect(scene.nodes.some((node) => node.tasks.length === 1 && node.tasks[0].uid === uid)).toBe(
-        true,
-      );
-    expect(scene.nodes.some((node) => node.tasks.length > 1)).toBe(true);
+    expect(single(orderStops(crowded, 5, true), "fail")).toBe(true);
   });
-  it("wraps crowded waiting-on-you stations onto more rows, all on the map and apart", () => {
+  it("groups undated waiting-note-only cards as held/idle stations", () => {
     const waiting = { "omnigent.ai:waiting": { on: "user" } };
     const users = (count: number) =>
       Array.from({ length: count }, (_, index) => ({
         ...open(`user-${index}`, waiting),
         "omnigent.ai:group": { id: "alpha" },
       }));
-    const below = { ...open("below"), "omnigent.ai:group": { id: "beta" } };
-    const cases: [number, "order" | "time", number, boolean][] = [
-      [6, "time", 390, false],
-      [14, "time", 700, false],
-      [9, "time", 700, true],
-      [40, "order", 700, false],
-      [12, "order", 700, true],
-    ];
-    for (const [count, mode, width, collapsed] of cases) {
-      const groups = mapGroups(
-          [...users(count), below],
-          [{ id: "example", name: "Example", source: null }],
-          {},
-          now,
-        ),
-        alpha = groups.find((group) => group.tasks.some((item) => item.uid === "user-0"))!,
-        beta = groups.find((group) => group !== alpha)!;
-      const lanes: MapLane[] = [
-        { ...alpha, top: 0, height: 80, nodes: [], collapsed },
-        { ...beta, top: 80, height: 80, nodes: [] },
-      ];
-      const scene = mapScene(
-        lanes,
-        mode,
-        { from: now - DAY, to: now + DAY },
-        width,
-        now,
-        "station",
-        [],
-        new Map(),
-        {},
-        () => "",
-      );
-      const shown = scene.nodes.filter((node) => node.lane === alpha.id);
-      const label = `${count} ${mode} ${width}${collapsed ? " collapsed" : ""}`;
-      expect(
-        shown.filter((node) => node.tasks.length === 1),
-        label,
-      ).toHaveLength(count);
-      for (const node of shown) {
-        expect(node.x, label).toBeGreaterThanOrEqual(width <= 620 ? 14 : 208);
-        expect(node.x, label).toBeLessThanOrEqual(width - 14);
-        expect(node.y, label).toBeGreaterThan(lanes[0].top);
-        expect(node.y, label).toBeLessThan(lanes[0].top + lanes[0].height);
-        for (const other of shown)
-          if (other !== node)
-            expect(Math.hypot(node.x - other.x, node.y - other.y), label).toBeGreaterThanOrEqual(
-              36,
-            );
-      }
-      expect(lanes[1].top, label).toBe(lanes[0].top + lanes[0].height);
-    }
+    const groups = mapGroups(users(6), [{ id: "example", name: "Example", source: null }], {}, now);
+    expect(groups[0].tasks.every((item) => routeState(item) === "held")).toBe(true);
   });
   it("folds urgent cards that do not fit instead of overlapping them", () => {
     const tasks = Array.from({ length: 20 }, (_, index) => task(`run-${index}`, "running"));
     expect(orderStops(tasks, 6).length).toBeLessThanOrEqual(6);
     expect(orderStops(tasks, 6, true).length).toBeLessThanOrEqual(6);
+  });
+});
+
+describe("S16c task state order from S16a liveness", () => {
+  const sNow = Date.parse("2026-12-10T12:00:00Z");
+  const baseTask = (uid: string, extra: Partial<BoardTask> = {}): BoardTask => ({
+    uid,
+    title: uid,
+    progress: "in-process",
+    updated: new Date(sNow - 2 * HOUR).toISOString(),
+    "omnigent.ai:source": "native",
+    ...extra,
+  });
+  const sess = (id: string, liveness: SessionLivenessState, status = "idle"): BoardSession =>
+    ({
+      id,
+      status,
+      liveness,
+      host_online: true,
+      runner_online: true,
+    }) as BoardSession;
+
+  it("prioritizes structured inbox liveness and active waiting notes above running", () => {
+    const inboxId = "0123456789abcdef0123456789abcdef";
+    const byId = new Map<string, BoardSession>([
+      [inboxId, sess(inboxId, "inbox", "waiting")],
+      ["s-running", sess("s-running", "running", "running")],
+      ["s-stopped", sess("s-stopped", "stopped", "idle")],
+      ["s-failed", sess("s-failed", "failed", "failed")],
+      ["s-timer", sess("s-timer", "timer", "idle")],
+    ]);
+
+    // Done / shelved first.
+    expect(boardRouteState(baseTask("d", { progress: "completed" }), sNow, byId)).toBe("done");
+    expect(boardRouteState(baseTask("sh", { keywords: { shelved: true } }), sNow, byId)).toBe(
+      "shelved",
+    );
+
+    const inboxAndRunning = baseTask("ir", {
+      "omnigent.ai:workedBy": [
+        { session: "s-running", from: "2026-12-10T09:00:00Z" },
+        { session: "01234567-89ab-cdef-0123-456789abcdef", from: "2026-12-10T10:00:00Z" },
+      ],
+    });
+    expect(routeState(inboxAndRunning, byId, sNow)).toBe("user");
+    expect(boardRouteState(inboxAndRunning, sNow, byId)).toBe("waiting");
+
+    // Timer counts as moving -> running.
+    expect(
+      boardRouteState(
+        baseTask("tm", {
+          "omnigent.ai:workedBy": [{ session: "s-timer", from: "2026-12-10T09:00:00Z" }],
+        }),
+        sNow,
+        byId,
+      ),
+    ).toBe("running");
+
+    // An old note does not mask a stopped session, even if the task was updated recently.
+    expect(
+      boardRouteState(
+        baseTask("st", {
+          "omnigent.ai:waiting": {
+            on: "user",
+            since: "2026-12-08T12:00:00Z",
+            note: "Decide later",
+          },
+          "omnigent.ai:workedBy": [{ session: "s-stopped", from: "2026-12-10T09:00:00Z" }],
+        }),
+        sNow,
+        byId,
+      ),
+    ).toBe("stopped");
+    expect(
+      boardRouteState(
+        baseTask("sf", {
+          "omnigent.ai:workedBy": [{ session: "s-failed", from: "2026-12-10T09:00:00Z" }],
+        }),
+        sNow,
+        byId,
+      ),
+    ).toBe("stopped");
+
+    // Future planned time -> scheduled.
+    expect(
+      boardRouteState(
+        baseTask("sch", {
+          progress: "needs-action",
+          start: new Date(sNow + 4 * HOUR).toISOString(),
+        }),
+        sNow,
+        byId,
+      ),
+    ).toBe("scheduled");
+
+    const noteOnly = baseTask("nw", { "omnigent.ai:waiting": { on: "user", note: "Active note" } });
+    expect(routeState(noteOnly, undefined, sNow)).toBe("user");
+    expect(boardRouteState(noteOnly, sNow, byId)).toBe("waiting");
+    expect(
+      boardRouteState(
+        {
+          ...noteOnly,
+          "omnigent.ai:workedBy": inboxAndRunning["omnigent.ai:workedBy"]?.slice(0, 1),
+        },
+        sNow,
+        byId,
+      ),
+    ).toBe("waiting");
+    const staleNoteOnly = baseTask("snw", {
+      updated: new Date(sNow - 5 * DAY).toISOString(),
+      "omnigent.ai:waiting": { on: "user", note: "Old note" },
+    });
+    expect(boardRouteState(staleNoteOnly, sNow, byId)).toBe("stalled");
+    expect(
+      boardRouteState(
+        baseTask("td", {
+          progress: "needs-action",
+          "omnigent.ai:waiting": { on: "user", note: "Todo" },
+        }),
+        sNow,
+        byId,
+      ),
+    ).toBe("waiting");
+
+    const legacy = { id: "s-running", status: "waiting", reply_state: "needs_reply" } as const;
+    expect(
+      routeState(
+        baseTask("legacy", {
+          "omnigent.ai:workedBy": [{ session: legacy.id, from: "2026-12-10T09:00:00Z" }],
+        }),
+        new Map([[legacy.id, legacy]]),
+        sNow,
+      ),
+    ).toBe("running");
+
+    // Unended workedBy span or running source session whose session in sessionsById is archived/offline/stopped
+    // must NOT promote the task to running.
+    const withDead = new Map<string, BoardSession>([
+      ...byId,
+      [
+        "s-arch",
+        {
+          id: "s-arch",
+          title: "Archived",
+          status: "archived",
+          archived: true,
+        } as BoardSession,
+      ],
+      [
+        "s-off",
+        {
+          id: "s-off",
+          title: "Offline",
+          status: "idle",
+          host_online: false,
+        } as BoardSession,
+      ],
+    ]);
+    expect(
+      routeState(
+        baseTask("arch-span", {
+          "omnigent.ai:workedBy": [{ session: "s-arch", from: "2026-12-10T09:00:00Z" }],
+          "omnigent.ai:sourceDisplay": {
+            version: 1,
+            sessions: [
+              {
+                id: "s-arch",
+                task: { source: "native", uid: "arch-span" },
+                role: "root",
+                agentId: "codex",
+                label: "Codex",
+                title: "Archived",
+                status: "running",
+                createdAt: "2026-12-10T09:00:00Z",
+                lastActivityAt: "2026-12-10T09:30:00Z",
+              },
+            ],
+          },
+        }),
+        withDead,
+        sNow,
+      ),
+    ).toBe("held");
+    expect(
+      routeState(
+        baseTask("off-span", {
+          "omnigent.ai:workedBy": [{ session: "s-off", from: "2026-12-10T09:00:00Z" }],
+        }),
+        withDead,
+        sNow,
+      ),
+    ).toBe("held");
+    expect(
+      routeState(
+        baseTask("stop-span", {
+          "omnigent.ai:workedBy": [{ session: "s-stopped", from: "2026-12-10T09:00:00Z" }],
+        }),
+        withDead,
+        sNow,
+      ),
+    ).toBe("stopped");
   });
 });

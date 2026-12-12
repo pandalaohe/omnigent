@@ -26,6 +26,8 @@ const fetcher = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/identity", async (importOriginal) => ({
   ...(await importOriginal<typeof IdentityModule>()),
   authenticatedFetch: fetcher,
+  getCurrentUserId: () => "viewer",
+  subscribeIdentity: () => () => {},
 }));
 const clients: QueryClient[] = [];
 afterEach(() => {
@@ -453,16 +455,14 @@ it("reorders a newly waiting child from refreshed detail without fetching childr
       updated_at: now / 1000 - 10 - index,
     })),
   ];
-  const { container, client } = mount([], list);
+  const details = [...list];
+  const { container, client } = mount([], list, { details });
   await waitFor(() => expect(fetcher).toHaveBeenCalledTimes(9));
   await waitFor(() => expect(client.isFetching()).toBe(0));
-  await act(async () =>
-    client.setQueryData(["taskBoard", "session", "two"], {
-      ...list[2],
-      status: "waiting",
-      need: "Approve the next step",
-    }),
-  );
+  details[2] = { ...list[2], status: "waiting", need: "Approve the next step" };
+  await act(async () => {
+    await client.refetchQueries({ queryKey: ["taskBoard", "session", "two"], type: "active" });
+  });
   await waitFor(() =>
     expect(container.querySelector(".tb-session-line.child")?.getAttribute("data-session-id")).toBe(
       "two",

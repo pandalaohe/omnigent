@@ -644,17 +644,12 @@ def test_task_board_display_switch_and_source_list(
         "href", "/c/parent"
     )
     side.get_by_role("button", name="Close details panel", exact=True).click()
-    page.get_by_role("button", name="2 Waiting on me", exact=True).click()
+    page.get_by_role("button", name="1 Waiting on me", exact=True).click()
     waiting = page.get_by_role("region", name="Waiting on me", exact=True)
-    expect(waiting.get_by_text("Approve the retry budget")).to_be_visible()
+    expect(waiting.get_by_text("Approve the retry budget")).to_have_count(0)
     expect(waiting.get_by_role("link", name=re.compile("Go to request"))).to_have_attribute(
         "href", re.compile(r"^/c/child\?elicitation=")
     )
-    waiting.get_by_role("button", name=re.compile("Approve the retry budget")).click()
-    waiting_detail = side.get_by_role("region", name="Details: Retry failed uploads", exact=True)
-    expect(waiting_detail).to_be_visible()
-    side.get_by_role("button", name="Back in details", exact=True).click()
-    expect(waiting).to_be_visible()
     side.get_by_role("button", name="Close details panel", exact=True).click()
     page.get_by_role("navigation", name="Board views").get_by_role(
         "radio", name="Tasks", exact=True
@@ -672,10 +667,17 @@ def test_task_board_display_switch_and_source_list(
     detail = panel.get_by_role("region", name="Details: Retry failed uploads", exact=True)
     expect(detail.get_by_text("Check a slow connection")).to_be_visible()
     expect(detail.locator('a[href="https://tracker.example.com/retry"]')).to_be_visible()
-    linked_session = detail.get_by_role("link", name="Transfer reliability", exact=True)
+    linked_session = detail.get_by_role("button", name="Transfer reliability", exact=True)
     expect(linked_session).to_be_visible()
-    expect(linked_session).to_have_attribute("href", "/c/parent")
-    expect(linked_session).to_have_js_property("target", "")
+    linked_session.click()
+    session_overlay = panel.get_by_role(
+        "region", name="Session details: Transfer reliability", exact=True
+    )
+    expect(session_overlay.get_by_role("link", name="Open session")).to_have_attribute(
+        "href", "/c/parent"
+    )
+    panel.get_by_role("button", name="Back in details", exact=True).click()
+    expect(detail).to_be_visible()
     tiles = detail.locator(".tb-dc-tiles")
     expect(tiles).to_be_hidden()
     detail.get_by_text("More details", exact=True).click()
@@ -784,8 +786,14 @@ def test_task_board_display_switch_and_source_list(
     )
     detail_query = urlencode({"detail": json.dumps(["example", "retry"], separators=(",", ":"))})
     page.goto(f"{appearance_url}/frame/task-board?{detail_query}")
-    expect(linked_session).to_have_attribute("href", "/c/parent")
-    expect(linked_session).to_have_attribute("target", "_blank")
+    expect(linked_session).to_be_visible()
+    linked_session.click()
+    frame_overlay = panel.get_by_role(
+        "region", name="Session details: Transfer reliability", exact=True
+    )
+    frame_open = frame_overlay.get_by_role("link", name="Open session")
+    expect(frame_open).to_have_attribute("href", "/c/parent")
+    expect(frame_open).to_have_attribute("target", "_blank")
     if width == 390:
         browser_contract.json(
             "/v1/me/tasks",
@@ -1467,7 +1475,29 @@ def test_task_board_attention_ui_layout(
         {
             "single_user": True,
             "accounts_enabled": False,
+            "login_url": None,
+            "needs_setup": False,
+            "databricks_features": False,
+            "managed_sandboxes_enabled": False,
+            "sandbox_provider": None,
+            "sandbox_providers": [],
+            "sandbox_provider_capabilities": {},
+            "enabled_connections": [],
+            "sharing_mode": "off",
+            "public_sharing_enabled": False,
+            "server_version": "browser-contract",
+            "smart_routing_enabled": False,
+            "smart_routing_sources": {"external": False, "oss": False},
             "features": {},
+            "harness_install_enabled": False,
+            "installable_harnesses": [],
+            "dictation_available": False,
+            "branding": {
+                "app_name": None,
+                "heading": None,
+                "logos": {"main": None, "loading": None, "favicon": None},
+                "powered_by": True,
+            },
             "task_board_enabled": True,
             "task_board_native_attention_enabled": True,
             "attention_hub_enabled": True,
@@ -1988,6 +2018,7 @@ def test_task_board_attention_ui_layout(
     )
     errors: list[str] = []
     page.on("pageerror", lambda error: errors.append(str(error)))
+    page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
     page.set_viewport_size({"width": width, "height": height})
     page.goto(appearance_url + "/frame/task-board")
 
@@ -2481,6 +2512,7 @@ def test_task_board_tree_accordion_caps_and_470_done(
 
     errors: list[str] = []
     page.on("pageerror", lambda error: errors.append(str(error)))
+    page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
     page.set_viewport_size({"width": width, "height": height})
     page.goto(appearance_url + "/task-board")
 
@@ -2784,3 +2816,438 @@ def test_task_board_ws_session_delta_network_log(
     assert unchanged_details == [], (
         f"Unexpected detail refetch for unchanged sessions during discovery: {unchanged_details}"
     )
+
+
+@pytest.mark.parametrize(("width", "height"), [(1440, 900), (390, 844)])
+def test_task_board_s16c_stopped_and_inbox_reminder(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    width: int,
+    height: int,
+    request: pytest.FixtureRequest,
+) -> None:
+    """S16c: Stopped tree/card flows, Stalled actions, and Inbox user reminder receipts."""
+    now = datetime(2026, 12, 10, 12, 0, tzinfo=UTC)
+    now_sec = int(now.timestamp())
+    now_iso = now.isoformat().replace("+00:00", "Z")
+    stale_iso = (now - timedelta(days=5)).isoformat().replace("+00:00", "Z")
+    page.clock.set_fixed_time(now)
+
+    browser_contract.json(
+        "/v1/info",
+        {
+            "single_user": True,
+            "accounts_enabled": False,
+            "login_url": None,
+            "needs_setup": False,
+            "databricks_features": False,
+            "managed_sandboxes_enabled": False,
+            "sandbox_provider": None,
+            "sandbox_providers": [],
+            "sandbox_provider_capabilities": {},
+            "enabled_connections": [],
+            "sharing_mode": "off",
+            "public_sharing_enabled": False,
+            "server_version": "browser-contract",
+            "smart_routing_enabled": False,
+            "smart_routing_sources": {"external": False, "oss": False},
+            "features": {},
+            "harness_install_enabled": False,
+            "installable_harnesses": [],
+            "dictation_available": False,
+            "branding": {
+                "app_name": None,
+                "heading": None,
+                "logos": {"main": None, "loading": None, "favicon": None},
+                "powered_by": True,
+            },
+            "task_board_enabled": True,
+            "task_board_native_attention_enabled": True,
+            "attention_hub_enabled": True,
+        },
+    )
+    preferences = {
+        "user_id": "local",
+        "is_admin": True,
+        "preferences": {
+            "version": 1,
+            "settings": {
+                "session_navigation": {"showTaskBoard": True},
+                "task_board": {"defaultView": "routes", "refresh": 0},
+            },
+        },
+    }
+    browser_contract.json("/v1/me", preferences)
+    browser_contract.json("/v1/me/preferences", preferences)
+    browser_contract.json(
+        "/v1/agents/with-sessions", {"agent_ids": [], "template_by_agent_id": {}}
+    )
+    browser_contract.json(
+        "/v1/me/preferences/keep_warm/convert", {"layers": {}, "already": True}, method="POST"
+    )
+    browser_contract.json(
+        "/v1/system/settings",
+        {"health_check": {"project_id": None, "host_id": None, "prompt": None}},
+    )
+    browser_contract.json(
+        "/v1/system/status",
+        {
+            "hosts": [{"host_id": "ws-a", "name": "ws-a.example.test", "state": "online"}],
+            "findings": [],
+            "level": "ok",
+        },
+    )
+    browser_contract.json("/v1/me/usage", {"accounts": []})
+    browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
+    browser_contract.json("/v1/me/tasks/follows", {"follows": [], "notices": []})
+    browser_contract.json("/v1/me/tasks/attention", {"items": []})
+    browser_contract.json("/v1/me/tasks/history", {"entries": []})
+    browser_contract.json("/v1/me/tasks/closed-counts", {"days": []})
+    browser_contract.json(
+        "/v1/me/attention/settings",
+        {
+            "personal": {
+                "timezone": "UTC",
+                "auto_watch": {"created": True, "dispatched": True, "replied": True},
+                "window_minutes": 30,
+                "wake_cap_hour": 2,
+                "wake_cap_day": 20,
+                "quiet_hours": {"enabled": False, "start": "22:00", "end": "08:00"},
+                "digests": [],
+            },
+            "project": {"coordinator_session_id": None, "close_gate": "off"},
+        },
+    )
+
+    sessions = [
+        {
+            "id": "sess-stopped",
+            "object": "conversation",
+            "title": "Stopped upload worker",
+            "status": "idle",
+            "state": "idle",
+            "liveness": "stopped",
+            "idle_since": now_sec - 600,
+            "host_id": "ws-a",
+            "host_online": True,
+            "runner_online": True,
+            "project_id": "proj-1",
+            "labels": {},
+            "created_at": now_sec - 600,
+            "updated_at": now_sec - 600,
+        },
+        {
+            "id": "sess-arch",
+            "object": "conversation",
+            "title": "Archived setup worker",
+            "status": "archived",
+            "archived": True,
+            "host_id": "ws-a",
+            "project_id": "proj-1",
+            "labels": {},
+            "created_at": now_sec - 3600,
+            "updated_at": now_sec - 3600,
+        },
+    ]
+    browser_contract.json(
+        "/v1/sessions",
+        {"data": sessions, "has_more": False, "last_id": None, "first_id": None},
+    )
+    browser_contract.json("/v1/sessions/sess-stopped", {**sessions[0], "pending_elicitations": []})
+    browser_contract.json("/v1/sessions/sess-arch", {**sessions[1], "pending_elicitations": []})
+
+    task_stopped = {
+        "uid": "stopped-1",
+        "title": "Verify stopped retry upload",
+        "progress": "in-process",
+        "updated": now_iso,
+        "omnigent.ai:source": "native",
+        "omnigent.ai:project": "proj-1",
+        "omnigent.ai:key": "S16-1",
+        "omnigent.ai:group": {"id": "ser-1", "name": "Stopped checks"},
+        "omnigent.ai:workedBy": [
+            {"session": "sess-stopped", "from": stale_iso, "to": now_iso},
+            {"session": "sess-arch", "from": stale_iso, "to": stale_iso},
+        ],
+    }
+    task_note = {
+        "uid": "note-1",
+        "title": "Confirm deploy freeze note",
+        "progress": "in-process",
+        "updated": now_iso,
+        "omnigent.ai:source": "native",
+        "omnigent.ai:project": "proj-1",
+        "omnigent.ai:key": "S16-2",
+        "omnigent.ai:group": {"id": "ser-1", "name": "Stopped checks"},
+        "omnigent.ai:waiting": {
+            "on": "user",
+            "note": "Check canary metrics first",
+            "since": now_iso,
+        },
+        "omnigent.ai:workedBy": [{"session": "sess-arch", "from": stale_iso, "to": stale_iso}],
+    }
+    task_stalled = {
+        "uid": "stall-1",
+        "title": "Reported idle cleanup",
+        "progress": "in-process",
+        "updated": stale_iso,
+        "omnigent.ai:source": "tracker",
+        "omnigent.ai:project": "proj-1",
+        "omnigent.ai:key": "TRK-7",
+        "omnigent.ai:group": {"id": "ser-1", "name": "Stopped checks"},
+    }
+    tasks_list = [task_stopped, task_note, task_stalled]
+
+    browser_contract.json(
+        "/v1/me/tasks/sources",
+        {
+            "sources": [
+                {"id": "native", "name": "Omnigent", "source": None, "counts": {"open": 2}},
+                {"id": "tracker", "name": "Tracker", "source": None, "counts": {"open": 1}},
+            ]
+        },
+    )
+    browser_contract.json(
+        "/v1/me/tasks/tree",
+        {
+            "asOf": now_iso,
+            "openProject": "proj-1",
+            "openGroup": None,
+            "projects": [
+                {
+                    "key": "proj-1",
+                    "name": "Example Project",
+                    "open": 3,
+                    "activeOpen": 3,
+                    "shelved": 0,
+                    "now": 1,
+                    "stopped": 1,
+                    "wait": 0,
+                    "run": 0,
+                    "nowComputed": True,
+                    "series": [
+                        {
+                            "id": "ser-1",
+                            "name": "Stopped checks",
+                            "open": 3,
+                            "activeOpen": 3,
+                            "shelved": 0,
+                            "now": 1,
+                            "stopped": 1,
+                            "wait": 0,
+                            "run": 0,
+                        }
+                    ],
+                }
+            ],
+            "seriesDone": None,
+        },
+    )
+    browser_contract.json("/v1/me/tasks", {"entries": tasks_list, "updated": now_iso})
+    browser_contract.json("/v1/me/tasks/item", task_note)
+    browser_contract.json("/v1/me/tasks/by-session", {"session": "sess-stopped", "entries": []})
+
+    native_patches: list[dict[str, object]] = []
+
+    def patch_native(req: Request) -> dict[str, object]:
+        body = req.post_data_json or {}
+        native_patches.append(body)
+        return {**task_note, "omnigent.ai:waiting": None}
+
+    attention_patches: list[dict[str, object]] = []
+
+    def patch_attention(req: Request) -> dict[str, object]:
+        body = req.post_data_json or {}
+        attention_patches.append(body)
+        return {
+            "ref": "tracker/stall-1",
+            "star": 0,
+            "watch": False,
+            "checklist": [],
+            "events": [],
+            "board_mark": body.get("board_mark"),
+            "board_mark_active": bool(body.get("board_mark")),
+            "updated_at": now_sec,
+        }
+
+    def get_attention(req: Request) -> dict[str, object]:
+        ref = parse_qs(urlparse(req.url).query).get("ref", ["native/note-1"])[0]
+        return {
+            "ref": ref,
+            "star": 0,
+            "watch": False,
+            "checklist": [],
+            "events": [],
+            "board_mark": None,
+            "board_mark_active": False,
+            "updated_at": now_sec,
+        }
+
+    browser_contract.json("/v1/me/tasks/native", patch_native, method="PATCH")
+    browser_contract.json("/v1/me/tasks/attention/item", get_attention, method="GET")
+    browser_contract.json("/v1/me/tasks/attention/item", patch_attention, method="PATCH")
+    browser_contract.json(
+        "/v1/me/tasks/overview",
+        {
+            "asOf": now_iso,
+            "project": None,
+            "tiles": {
+                "done24": 0,
+                "done24Projects": 0,
+                "now": 2,
+                "otherOpen": 1,
+                "shelved": 0,
+                "stalled": 1,
+                "waitingTasks": 0,
+                "stoppedSessions": 1,
+                "runningTasks": 0,
+            },
+            "waiting": {
+                "decide": [],
+                "stalled": [
+                    {
+                        "source": "tracker",
+                        "uid": "stall-1",
+                        "projectKey": "proj-1",
+                        "groupId": "ser-1",
+                        "key": "TRK-7",
+                        "title": "Reported idle cleanup",
+                        "progress": "in-process",
+                        "state": "stalled",
+                        "scheduled": False,
+                        "plannedAt": None,
+                        "at": stale_iso,
+                        "liveSessions": [],
+                        "workedSessions": [],
+                    }
+                ],
+            },
+            "stopped": {"total": 1, "items": []},
+            "now": {"total": 1, "items": []},
+            "timeline": {
+                "pastFrom": now_iso,
+                "now": now_iso,
+                "futureTo": now_iso,
+                "done24Total": 0,
+                "started24Total": 0,
+                "done6h": [],
+                "done2h": [],
+                "started6h": [],
+                "started3h": [],
+                "earlier": {"count": 0, "items": []},
+                "future12h": {"count": 0, "items": []},
+                "later": {"count": 0, "items": []},
+                "unplannedTodo": {"count": 0, "items": []},
+                "sourcesWithoutPlanned": [],
+            },
+            "projects": [],
+        },
+    )
+
+    receipt_posts: list[dict[str, object]] = []
+
+    def post_receipt(req: Request) -> dict[str, object]:
+        body = req.post_data_json or {}
+        receipt_posts.append(body)
+        return {
+            "receipt": {
+                "event_id": "rcpt-u1",
+                "reminder_id": "rem-u1",
+                "delivery_id": "del-u1",
+                "status": body.get("status", "seen"),
+                "time": now_sec,
+            }
+        }
+
+    browser_contract.json(
+        "/v1/me/schedule",
+        {
+            "target": "user",
+            "reminders": [],
+            "deliveries": [],
+            "items": [],
+            "unconfirmed_deliveries": [
+                {
+                    "event_id": "miss-u1",
+                    "reminder_id": "rem-u1",
+                    "delivery_id": "del-u1",
+                    "ref": "native/note-1",
+                    "status": "unconfirmed",
+                    "time": now_sec - 120,
+                    "target": "user",
+                    "text": "Confirm deploy freeze window",
+                }
+            ],
+            "excluded_sources": [],
+            "notes": "",
+            "window_minutes": 30,
+        },
+    )
+    browser_contract.json("/v1/me/schedule/reminders/receipt", post_receipt, method="POST")
+
+    output = Path(request.config.getoption("--output"))
+    output.mkdir(parents=True, exist_ok=True)
+    errors: list[str] = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
+    page.set_viewport_size({"width": width, "height": height})
+
+    # 1. Tasks tree with Stopped sessions pane + paused count.
+    page.goto(appearance_url + "/frame/task-board#tab=routes")
+    tasks_region = page.get_by_role("region", name="Tasks", exact=True)
+    expect(
+        tasks_region.get_by_role("heading", name="Stopped sessions", exact=True)
+    ).to_be_visible()
+    expect(tasks_region.get_by_text("Verify stopped retry upload")).to_be_visible()
+    assert_layout(tasks_region, f"s16c-tasks-stopped-{width}", output)
+    page.screenshot(path=str(output / f"s16c-tasks-stopped-{width}.png"), full_page=True)
+
+    # 2. Task card: Recorded pending note + Clear note + archived View transcript.
+    tasks_region.get_by_role("button", name=re.compile("Confirm deploy freeze note")).click()
+    detail = page.get_by_role("region", name="Details: Confirm deploy freeze note", exact=True)
+    expect(detail.get_by_text("Recorded pending note")).to_be_visible()
+    expect(detail.get_by_text("Check canary metrics first")).to_be_visible()
+    expect(detail.locator(".tb-dc-header .tb-dc-pill")).to_have_text("Waiting on you")
+    expect(detail.get_by_role("link", name="View transcript")).to_have_attribute(
+        "href", "/c/sess-arch"
+    )
+    assert_layout(detail, f"s16c-card-pending-note-{width}", output)
+    page.screenshot(path=str(output / f"s16c-card-pending-note-{width}.png"), full_page=True)
+    with page.expect_response(
+        lambda res: "/v1/me/tasks/native" in res.url and res.request.method == "PATCH"
+    ):
+        detail.get_by_role("button", name="Clear note", exact=True).click()
+    assert native_patches == [{"waiting": None}]
+    page.get_by_role("button", name="Close details panel", exact=True).click()
+
+    # 3. Overview stalled drawer: Shelve reported task via board_mark.
+    page.get_by_role("navigation", name="Board views").get_by_role(
+        "radio", name="Overview", exact=True
+    ).click()
+    page.get_by_role("button", name=re.compile("Stalled")).first.click()
+    stalled_drawer = page.locator("section.tb-ov-wait-panel")
+    expect(stalled_drawer.get_by_text("Reported idle cleanup")).to_be_visible()
+    assert_layout(stalled_drawer, f"s16c-stalled-drawer-{width}", output)
+    page.screenshot(path=str(output / f"s16c-stalled-drawer-{width}.png"), full_page=True)
+    with page.expect_response(
+        lambda res: "/v1/me/tasks/attention/item" in res.url and res.request.method == "PATCH"
+    ):
+        stalled_drawer.get_by_role("button", name="Shelve", exact=True).click()
+    assert attention_patches == [{"board_mark": "shelved"}]
+
+    # 4. Inbox: Reminder confirmation card with Confirm receipt.
+    page.goto(appearance_url + "/inbox")
+    reminder_card = page.get_by_test_id("inbox-reminder-item")
+    expect(reminder_card).to_be_visible()
+    if width >= 640:
+        expect(reminder_card.get_by_text("Reminder confirmation", exact=True)).to_be_visible()
+    expect(reminder_card.get_by_text("Confirm deploy freeze window")).to_be_visible()
+    assert_layout(page.locator("main"), f"s16c-inbox-reminder-{width}", output)
+    page.screenshot(path=str(output / f"s16c-inbox-reminder-{width}.png"), full_page=True)
+    with page.expect_response(
+        lambda res: "/v1/me/schedule/reminders/receipt" in res.url and res.request.method == "POST"
+    ):
+        page.get_by_role("button", name="Confirm", exact=True).click()
+    assert receipt_posts == [{"delivery_id": "del-u1", "reminder_id": "rem-u1", "status": "seen"}]
+    assert not errors

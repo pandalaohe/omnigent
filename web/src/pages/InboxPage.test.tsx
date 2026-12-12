@@ -29,6 +29,7 @@ import {
   expectSetting,
   registeredPaletteCommands,
 } from "@/test/paletteCommands";
+import type * as IdentityModule from "@/lib/identity";
 import type { ComponentProps } from "react";
 import type { Conversation } from "@/hooks/useConversations";
 import * as conversationsHook from "@/hooks/useConversations";
@@ -167,6 +168,29 @@ vi.mock("@/lib/proactiveInbox", async (importActual) => ({
   ...(await importActual<typeof proactiveInboxApi>()),
   listSuggestions: vi.fn(),
 }));
+vi.mock("@/lib/identity", async (importActual) => {
+  const actual = await importActual<typeof IdentityModule>();
+  return {
+    ...actual,
+    getCurrentUserId: () => viewerState.id,
+    resolveIdentity: async () => viewerState.id,
+    subscribeIdentity: (listener: () => void) => {
+      viewerState.listeners.add(listener);
+      return () => viewerState.listeners.delete(listener);
+    },
+  };
+});
+
+const viewerState = vi.hoisted(() => ({
+  id: "local" as string | null,
+  listeners: new Set<() => void>(),
+}));
+
+function setInboxTestViewer(next: string | null) {
+  viewerState.id = next;
+  for (const listener of viewerState.listeners) listener();
+}
+
 // Real exports (ApiError, codes) so failure handling sees genuine error types.
 vi.mock("@/lib/sessionsApi", async (importActual) => ({
   ...(await importActual<typeof sessionsApi>()),
@@ -234,8 +258,12 @@ function commentInboxStub(overrides: Partial<CommentInbox> = {}): CommentInbox {
 function renderPage(
   queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
   taskDetailsEnabled = false,
-  features: Record<string, boolean> = {},
+  featuresOrAttentionHub: Record<string, boolean> | boolean = {},
+  attentionHubEnabled = typeof featuresOrAttentionHub === "boolean"
+    ? featuresOrAttentionHub
+    : false,
 ) {
+  const features = typeof featuresOrAttentionHub === "boolean" ? {} : featuresOrAttentionHub;
   // Fresh client per render so cached queries never leak between tests. A
   // fresh element per render too: React skips an identical element object.
   const tree = () => (
@@ -243,6 +271,7 @@ function renderPage(
       <CapabilitiesProvider
         info={{
           ...FALLBACK_SERVER_INFO,
+          attention_hub_enabled: attentionHubEnabled,
           features: { automations_v2: taskDetailsEnabled, ...features },
         }}
       >
@@ -299,6 +328,8 @@ function proactiveInboxStub(overrides: Record<string, unknown> = {}) {
 }
 
 beforeEach(() => {
+  viewerState.id = "local";
+  viewerState.listeners.clear();
   advisor.available = true;
   advisor.settings = { enabled: true, agent_id: "agent_advisor" };
   advisor.failed = false;
@@ -2425,6 +2456,184 @@ describe("agent suggestions", () => {
 
     selectTab("Awaiting response");
     expect(screen.queryByTestId("inbox-suggestion")).toBeNull();
+  });
+
+  it("renders unconfirmed user reminders as 'Reminder confirmation' with Confirm, Snooze, and Done receipts", async () => {
+    window.localStorage.setItem("omnigent:inbox-filter", "all");
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.startsWith("/v1/me/schedule/reminders/receipt") && init?.method === "POST") {
+        const parsed = JSON.parse(String(init.body ?? "{}")) as { status?: string };
+        return Response.json({
+          receipt: {
+            event_id: "ev-1",
+            reminder_id: "rem-u1",
+            delivery_id: "del-u1",
+            status: parsed.status ?? "seen",
+            time: 1700000100,
+          },
+        });
+      }
+      if (url.startsWith("/v1/me/schedule")) {
+        const activeViewer = viewerState.id;
+        return Response.json({
+          deliveries: [],
+          items: [],
+          unconfirmed_deliveries:
+            activeViewer === "bob@example.test"
+              ? [
+                  {
+                    event_id: "miss-bob",
+                    reminder_id: "rem-bob",
+                    delivery_id: "del-bob",
+                    ref: "native/task-bob",
+                    status: "unconfirmed",
+                    time: 1700000090,
+                    target: "user",
+                    text: "Bob isolated reminder",
+                  },
+                ]
+              : [
+                  {
+                    event_id: "miss-1",
+                    reminder_id: "rem-u1",
+                    delivery_id: "del-u1",
+                    ref: "native/task-rem-1",
+                    status: "unconfirmed",
+                    time: 1700000050,
+                    target: "user",
+                    text: "Confirm deploy freeze window",
+                  },
+                  {
+                    event_id: "miss-2",
+                    reminder_id: "rem-u2",
+                    delivery_id: "del-u2",
+                    ref: "native/task-rem-2",
+                    status: "unconfirmed",
+                    time: 1700000060,
+                    target: "user",
+                    text: "Rotate staging secrets",
+                  },
+                  {
+                    event_id: "miss-3",
+                    reminder_id: "rem-u3",
+                    delivery_id: "del-u3",
+                    ref: "native/task-rem-3",
+                    status: "unconfirmed",
+                    time: 1700000070,
+                    target: "user",
+                    text: "Close finished epic",
+                  },
+                ],
+          excluded_sources: [],
+          notes: "",
+          window_minutes: 30,
+        });
+      }
+      if (url.startsWith("/v1/server/info")) {
+        return Response.json({ features: { attention_hub: true } });
+      }
+      return Response.json({});
+    });
+    vi.stubGlobal("fetch", mockFetch);
+
+    try {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      // Failed / pending identity probe (viewer=null even with identityReady=true) must neither
+      // read /v1/me/schedule nor render any cached null-viewer schedule payload.
+      setInboxTestViewer(null);
+      qc.setQueryData(
+        [
+          "taskBoard",
+          "schedule",
+          JSON.stringify(["mount:0", "/", null]),
+          "user",
+          "upcoming",
+          "active-rem",
+        ],
+        {
+          unconfirmed_deliveries: [
+            {
+              event_id: "leak-null",
+              reminder_id: "rem-null",
+              delivery_id: "del-null",
+              ref: "native/leak-null",
+              status: "unconfirmed",
+              time: 1700000000,
+              target: "user",
+              text: "Null viewer cached leak",
+            },
+          ],
+        },
+      );
+      renderPage(qc, false, true);
+      expect(screen.queryByText(/Null viewer cached leak/)).toBeNull();
+      expect(mockFetch.mock.calls.some(([req]) => String(req).startsWith("/v1/me/schedule"))).toBe(
+        false,
+      );
+
+      // Resolving viewer to Alice fetches and renders only Alice's reminders.
+      act(() => setInboxTestViewer("alice@example.test"));
+      expect(await screen.findByText(/Confirm deploy freeze window/)).toBeInTheDocument();
+      expect(screen.queryByText(/Null viewer cached leak/)).toBeNull();
+      expect(screen.getAllByText("Reminder confirmation")).toHaveLength(3);
+
+      fireEvent.click(screen.getAllByRole("button", { name: "Confirm" })[0]);
+      await waitFor(() =>
+        expect(mockFetch).toHaveBeenCalledWith(
+          "/v1/me/schedule/reminders/receipt",
+          expect.objectContaining({
+            method: "POST",
+            body: JSON.stringify({
+              delivery_id: "del-u1",
+              reminder_id: "rem-u1",
+              status: "seen",
+            }),
+          }),
+        ),
+      );
+      await waitFor(() => expect(screen.queryByText(/Confirm deploy freeze window/)).toBeNull());
+
+      fireEvent.click(screen.getAllByRole("button", { name: "Snooze" })[0]);
+      await waitFor(() =>
+        expect(mockFetch).toHaveBeenCalledWith(
+          "/v1/me/schedule/reminders/receipt",
+          expect.objectContaining({
+            method: "POST",
+            body: JSON.stringify({
+              delivery_id: "del-u2",
+              reminder_id: "rem-u2",
+              status: "snoozed",
+              snooze_minutes: 30,
+            }),
+          }),
+        ),
+      );
+      await waitFor(() => expect(screen.queryByText(/Rotate staging secrets/)).toBeNull());
+
+      fireEvent.click(screen.getAllByRole("button", { name: "Done" })[0]);
+      await waitFor(() =>
+        expect(mockFetch).toHaveBeenCalledWith(
+          "/v1/me/schedule/reminders/receipt",
+          expect.objectContaining({
+            method: "POST",
+            body: JSON.stringify({
+              delivery_id: "del-u3",
+              reminder_id: "rem-u3",
+              status: "done",
+            }),
+          }),
+        ),
+      );
+      await waitFor(() => expect(screen.queryByText(/Close finished epic/)).toBeNull());
+
+      // Switching viewer to Bob on the same QueryClient isolates cache and renders Bob's reminders.
+      act(() => setInboxTestViewer("bob@example.test"));
+      expect(await screen.findByText(/Bob isolated reminder/)).toBeInTheDocument();
+      expect(screen.queryByText(/Confirm deploy freeze window/)).toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

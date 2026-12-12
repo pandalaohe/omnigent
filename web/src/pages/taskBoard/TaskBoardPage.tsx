@@ -18,7 +18,7 @@ import {
   SettingsIcon,
   SquareIcon,
 } from "lucide-react";
-import { attentionHubAvailable, taskBoardNativeAttentionAvailable } from "@/lib/capabilities";
+import { taskBoardNativeAttentionAvailable } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { Button } from "@/components/ui/button";
 import { showToast } from "@/components/ui/toast";
@@ -75,12 +75,7 @@ import {
 import { SidePanel, useBoardSidePanel } from "./SidePanel";
 import { isLookupSummary } from "./taskBoardCardData";
 import { BoardLegend } from "./boardTags";
-import {
-  useAttentionList,
-  useUnifiedSchedule,
-  type AttentionRowRecord,
-  type ReminderReceiptRecord,
-} from "./taskAttentionApi";
+import { taskRef, useAttentionList, type AttentionRowRecord } from "./taskAttentionApi";
 import {
   formatTimelineHash,
   mergeOverviewWithSessions,
@@ -124,7 +119,6 @@ const EMPTY_SESSIONS: BoardSession[] = [];
 const EMPTY_TASKS: BoardTask[] = [];
 const EMPTY_SOURCES: TaskSource[] = [];
 const EMPTY_SCHEDULES: BoardSchedule[] = [];
-const EMPTY_REMINDERS: ReminderReceiptRecord[] = [];
 
 const BOARD_VIEW_ICONS: Record<BoardView, typeof LayoutDashboardIcon> = {
   overview: LayoutDashboardIcon,
@@ -297,7 +291,11 @@ function TaskBoardContent({
   useBoardKeyboard({ Escape: sidePanel.closeTop }, sidePanel.top?.kind === "sheet");
   const boardControls = { ...boardFilters, sidePanel, preferences, updatePreferences };
   const [sidePanelContextTasks, setSidePanelContextTasks] = useState<BoardTask[]>([]);
-  const [treeScopeTasks, setTreeScopeTasks] = useState<BoardTask[]>([]);
+  const [treeScope, setTreeScope] = useState({ tasks: EMPTY_TASKS, ready: false });
+  const treeScopeTasks = treeScope.tasks;
+  const updateTreeScope = useCallback((tasks: BoardTask[], ready: boolean) => {
+    setTreeScope({ tasks, ready });
+  }, []);
   const panel =
     sidePanel.item === "attention:waiting"
       ? "waiting"
@@ -444,21 +442,23 @@ function TaskBoardContent({
     undefined,
     nativeAttentionOn && (!isOverviewSurface || panel !== null),
   );
+  const markedAttentionList = useAttentionList(
+    "marked",
+    undefined,
+    nativeAttentionOn && (!isOverviewSurface || panel !== null),
+  );
   const attentionItems = nativeAttentionOn
     ? (attentionList.data?.items ?? EMPTY_ATTENTION_ITEMS)
     : EMPTY_ATTENTION_ITEMS;
-  const hubEnabled = attentionHubAvailable(info);
-  const hubSchedule = useUnifiedSchedule(
-    undefined,
-    hubEnabled && (!isOverviewSurface || panel !== null),
-  );
-  const unconfirmedReminders = hubEnabled
-    ? (hubSchedule.data?.unconfirmed_deliveries ?? EMPTY_REMINDERS)
-    : EMPTY_REMINDERS;
-  const attentionByRef = useMemo(
-    () => new Map<string, AttentionRowRecord>(attentionItems.map((row) => [row.ref, row])),
-    [attentionItems],
-  );
+  const attentionByRef = useMemo(() => {
+    const map = new Map<string, AttentionRowRecord>(attentionItems.map((row) => [row.ref, row]));
+    if (nativeAttentionOn) {
+      for (const row of markedAttentionList.data?.items ?? EMPTY_ATTENTION_ITEMS) {
+        map.set(row.ref, row);
+      }
+    }
+    return map;
+  }, [attentionItems, markedAttentionList.data?.items, nativeAttentionOn]);
 
   const mergedOverview = useMemo(() => {
     const raw = overviewQuery.data;
@@ -504,7 +504,6 @@ function TaskBoardContent({
         now,
         preferences.replyTier,
         attentionItems,
-        unconfirmedReminders,
       ),
       nextAttentionDeadline: nextAttentionDeadlineMs(
         activeBoardTasks,
@@ -519,7 +518,6 @@ function TaskBoardContent({
     silentIds,
     preferences.replyTier,
     attentionItems,
-    unconfirmedReminders,
     attentionClockTick,
   ]);
   useEffect(() => {
@@ -970,7 +968,7 @@ function TaskBoardContent({
               else setSidePanelContextTasks([task]);
             }}
             onSelectTaskRef={openTaskRefInPanel}
-            onScopeTasksChange={setTreeScopeTasks}
+            onScopeTasksChange={updateTreeScope}
             onExpandTimeline={openTimelinePage}
             onOpenHistory={handleOpenHistory}
           />
@@ -1046,6 +1044,7 @@ function TaskBoardContent({
             <TaskBoardOverviewWaitDrawer
               merged={mergedOverview}
               filterKind={overviewWaitKind}
+              nativeAttentionOn={nativeAttentionOn}
               onClose={sidePanel.close}
               onSelectTask={({ source, uid }) =>
                 sidePanel.openNested(JSON.stringify([source, uid]))
@@ -1088,8 +1087,14 @@ function TaskBoardContent({
               task={linkedTask}
               sourceCache={tasksQuery.data?.sourceCaches?.[linkedTask["omnigent.ai:source"]]}
               tasks={sidePanelTasks.length ? sidePanelTasks : [linkedTask]}
+              relationContextReady={!isTreeSurface || treeScope.ready}
               sessions={prompts.sessions}
               followSeries={cardFollowAction}
+              boardMark={(() => {
+                const row = attentionByRef.get(taskRef(linkedTask));
+                return row && row.board_mark_active !== false ? (row.board_mark ?? null) : null;
+              })()}
+              onOpenSession={(sessionId) => sidePanel.openNested(sessionPanelId(sessionId))}
               onSelect={(task) => {
                 // A related task the board has not loaded joins the panel's context to open.
                 if (isLookupSummary(task))

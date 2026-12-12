@@ -491,7 +491,8 @@ function ProjectGroups({
               <span className="s-name">
                 <b>{group.label ?? group.group}</b>
                 <small>
-                  {projectLabel(project)} ·{" "}
+                  {projectLabel(project)}
+                  {" · "}
                   {group.latest
                     ? formatDate(Date.parse(group.latest), {
                         month: "2-digit",
@@ -617,7 +618,10 @@ function SeriesTasks({
                 {activityTaskKey(task) ? <code>{activityTaskKey(task)}</code> : null}
                 {activityTaskName(task)}
                 <small>
-                  · {t(`hq.outcome.${outcomeOf(task)}`)} · {taskEndMoment(task)}
+                  {"· "}
+                  {t(`hq.outcome.${outcomeOf(task)}`)}
+                  {" · "}
+                  {taskEndMoment(task)}
                 </small>
               </span>
               <span className="s-agents">
@@ -992,7 +996,8 @@ function HistorySummary({
             title={t("hq.customRangeHint")}
             onClick={() => resetPeriod(period)}
           >
-            {t("hq.customRange")} {formatDate(from, { month: "2-digit", day: "2-digit" })} –{" "}
+            {t("hq.customRange")} {formatDate(from, { month: "2-digit", day: "2-digit" })}
+            {" – "}
             {formatDate(to - 1, { month: "2-digit", day: "2-digit" })} <XIcon size={12} />
           </button>
         )}
@@ -1177,7 +1182,9 @@ function HistorySummary({
                         Math.max(1, Math.round((now - (row.firstAt ?? now)) / DAY_MS)),
                       ),
                     })}{" "}
-                    · {t("hq.groupsCount", { count: activityNumber(row.groups) })} ·{" "}
+                    {"· "}
+                    {t("hq.groupsCount", { count: activityNumber(row.groups) })}
+                    {" · "}
                     {row.firstDay
                       ? `${row.firstDay.slice(5)} ${t("g6.to")} ${row.lastDay?.slice(5)}`
                       : "—"}
@@ -1537,7 +1544,7 @@ function HistoryQuery({
                 ? t("hq.loading")
                 : t(result.data?.more ? "hq.pageMore" : "hq.pageLast", {
                     page: page + 1,
-                    count: page * 20 + (result.data?.entries.length ?? 0),
+                    count: page * 20 + (result.data?.entries?.length ?? 0),
                   })}
             </span>
             <span className="hq-pager">

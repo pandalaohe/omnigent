@@ -55,7 +55,12 @@ import { taskTitle } from "./TaskBoardDetail";
 import { TaskScheduleList } from "./TaskScheduleList";
 import { isOpenTask, taskIdentity, type BoardTask } from "./taskBoardData";
 import { sessionObservation, type DisplaySession } from "./taskBoardDisplay";
-import { sessionHostId, useBoardSessionDetails, type BoardSession } from "./taskBoardNative";
+import {
+  boardSessionDetailKey,
+  sessionHostId,
+  useBoardSessionDetails,
+  type BoardSession,
+} from "./taskBoardNative";
 import { activityAgentName, activityTaskKey, boardDuration } from "./taskBoardPresentation";
 import {
   boardSessionRows,
@@ -1069,6 +1074,7 @@ export function TaskBoardSessions({
   );
   const archivedRows = archive.data?.pages.flatMap((entry) => entry.data) ?? EMPTY_SESSIONS;
   const client = useQueryClient();
+  const viewerScope = useBoardReadScope();
   const hosts =
     client.getQueryData<SystemStatusView>(["taskBoard", "system"])?.hosts ?? EMPTY_HOSTS;
   const { data: projects } = useProjects({
@@ -1086,7 +1092,9 @@ export function TaskBoardSessions({
   );
 
   const hydrated = sessions.map((session) => {
-    const detail = client.getQueryData<BoardSession>(["taskBoard", "session", session.id]);
+    const detail = client.getQueryData<BoardSession>(
+      boardSessionDetailKey(session.id, viewerScope),
+    );
     return mergeBoardSessionDetail(session, detail);
   });
 

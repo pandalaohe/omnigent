@@ -14,6 +14,7 @@ export interface TreeSeriesNode {
   now: number | null;
   wait: number | null;
   run: number | null;
+  stopped?: number | null;
 }
 
 export interface TreeProjectNode {
@@ -25,6 +26,7 @@ export interface TreeProjectNode {
   now: number | null;
   wait: number | null;
   run: number | null;
+  stopped?: number | null;
   nowComputed: boolean;
   series: TreeSeriesNode[];
 }
@@ -78,8 +80,9 @@ export function useTaskBoardTree(project: string | null, group: string | null, e
 /** Read open tasks for the selected project or series (bounded to at most 2 indexed pages). */
 export function useScopeOpenTasks(project: string | null, group: string | null, enabled = true) {
   const cadence = useBoardCadence();
+  const viewerScope = useBoardReadScope();
   return useQuery({
-    queryKey: ["taskBoard", "scopeOpen", project, group],
+    queryKey: ["taskBoard", "tasks", "scopeOpen", viewerScope, project, group],
     enabled: enabled && project !== null,
     queryFn: async (): Promise<{ tasks: BoardTask[]; truncated: boolean }> => {
       const tasks: BoardTask[] = [];

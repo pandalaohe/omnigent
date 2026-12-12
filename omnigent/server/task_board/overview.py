@@ -18,17 +18,20 @@ from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import (
     SqlProject,
+    SqlTaskBoardAttention,
     SqlTaskBoardItem,
     SqlTaskBoardScopeCount,
     SqlTaskBoardSource,
     current_workspace_id,
 )
 from omnigent.server.task_board.models import (
+    BOARD_MARK_VALUES,
     NATIVE_SOURCE,
     OPEN_PROGRESS,
     utc_text,
     utc_timestamp,
 )
+from omnigent.server.task_board.references import ItemRef, parse_ref
 from omnigent.session_liveness import MOVING_LIVENESS, SessionLiveness
 from omnigent.stores.task_board_snapshots import is_counter_visible, is_shadow, source_pin
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
@@ -42,6 +45,31 @@ DAY_SECONDS = 24.0 * HOUR_SECONDS
 FUTURE_WINDOW_SECONDS = 12.0 * HOUR_SECONDS
 STALLED_THRESHOLD_SECONDS = 72.0 * HOUR_SECONDS
 STALE_WAITING_SECONDS = 24.0 * HOUR_SECONDS
+
+
+def active_board_marks(
+    session: Session, scope_fn: Any, owner: str
+) -> dict[tuple[str, str], tuple[str, float | None]]:
+    """Return active reported-task board marks keyed by ``(source_id, uid)`` via mark index."""
+    marks: dict[tuple[str, str], tuple[str, float | None]] = {}
+    stmt = select(
+        SqlTaskBoardAttention.ref,
+        SqlTaskBoardAttention.board_mark,
+        SqlTaskBoardAttention.board_mark_source_updated,
+    ).where(
+        *scope_fn(SqlTaskBoardAttention, owner),
+        SqlTaskBoardAttention.board_mark.in_(BOARD_MARK_VALUES),
+    )
+    for ref, mark, source_updated in session.execute(stmt):
+        parsed = parse_ref(str(ref))
+        if (
+            isinstance(parsed, ItemRef)
+            and parsed.source_id != NATIVE_SOURCE
+            and mark in BOARD_MARK_VALUES
+        ):
+            marks[(parsed.source_id, parsed.uid)] = (str(mark), source_updated)
+    return marks
+
 
 _INDEX_OVERLAP_SECONDS = 60.0
 _INDEX_REBUILD_SECONDS = 3600.0
@@ -180,6 +208,7 @@ class _OpenItemSummary:
     non_native_live_sessions: tuple[str, ...]
     unended_native_spans: tuple[tuple[str, float | None], ...]
     worked_session_ids: tuple[str, ...]
+    linked_session_ids: tuple[str, ...]
     last_activity_ts: float | None
     started_ts: float | None
     updated_ts: float | None
@@ -196,6 +225,12 @@ class _OpenItemSummary:
 
     def has_any_planned(self) -> bool:
         return self.start_ts is not None or self.due_ts is not None
+
+    def active_waiting_at(self, now: float) -> float | None:
+        if self.waiting_on != "user":
+            return None
+        since = self.waiting_since_ts if self.waiting_since_ts is not None else self.updated_ts
+        return since if since is not None and now - since <= STALE_WAITING_SECONDS else None
 
 
 def _summarize_open_row(row: SqlTaskBoardItem) -> _OpenItemSummary:
@@ -241,6 +276,10 @@ def _summarize_open_row(row: SqlTaskBoardItem) -> _OpenItemSummary:
             elif not span.get("to"):
                 has_non_native_live = True
 
+    linked_sessions = set(worked_sessions)
+    task_owner = body.get("omnigent.ai:owner")
+    if isinstance(task_owner, str) and task_owner.startswith("session:"):
+        linked_sessions.add(task_owner.removeprefix("session:"))
     display = body.get("omnigent.ai:sourceDisplay")
     if isinstance(display, Mapping):
         sessions = display.get("sessions")
@@ -248,9 +287,11 @@ def _summarize_open_row(row: SqlTaskBoardItem) -> _OpenItemSummary:
             for sess in sessions:
                 if not isinstance(sess, Mapping):
                     continue
+                sid = sess.get("id")
+                if isinstance(sid, str) and sid:
+                    linked_sessions.add(sid)
                 if sess.get("status") == "running":
                     has_non_native_live = True
-                    sid = sess.get("id")
                     if isinstance(sid, str) and sid and sid not in non_native_live:
                         non_native_live.append(sid)
 
@@ -280,6 +321,7 @@ def _summarize_open_row(row: SqlTaskBoardItem) -> _OpenItemSummary:
         non_native_live_sessions=tuple(non_native_live),
         unended_native_spans=tuple(unended_native),
         worked_session_ids=tuple(worked_sessions),
+        linked_session_ids=tuple(sorted(linked_sessions)),
         last_activity_ts=last_activity_ts,
         started_ts=started_ts,
         updated_ts=updated_ts,
@@ -732,7 +774,7 @@ def _linked_liveness(
     ids = {
         norm
         for item in items
-        for sid in item.worked_session_ids
+        for sid in item.linked_session_ids
         if (norm := _normalize_session_id(sid)) is not None
     }
     return store.get_many(owner, ids, online_hosts, now=now)
@@ -748,22 +790,23 @@ def _classify(
 ) -> str:
     if item.shelved:
         return "shelved"
+    if item.active_waiting_at(now) is not None:
+        return "waiting"
     if linked_liveness is not None:
         states = {
             linked_liveness.get(_normalize_session_id(sid) or "")
-            for sid in item.worked_session_ids
+            for sid in item.linked_session_ids
         }
-        if "inbox" in states or MOVING_LIVENESS.intersection(states):
+        if "inbox" in states:
+            return "waiting"
+        if MOVING_LIVENESS.intersection(states):
             return "running"
         if states.intersection(("stopped", "failed")):
             return "stopped"
         if item.future_planned_at(now) is not None:
             return "scheduled"
-    else:
-        if item.waiting_on == "user":
-            return "waiting"
-        if has_live_span:
-            return "running"
+    elif has_live_span:
+        return "running"
     if item.progress == "in-process":
         if activity_ts is not None and (now - activity_ts) > STALLED_THRESHOLD_SECONDS:
             return "stalled"
@@ -942,6 +985,15 @@ def _build_overview_with_state(
         if native_session_ids:
             archived_sessions = session_lookup(session, owner, native_session_ids)
 
+    active_marks = (
+        active_board_marks(session, scope_fn, owner)
+        if (
+            any(item.source_id != NATIVE_SOURCE for item in open_items)
+            or any(item.source_id != NATIVE_SOURCE for item in planned_window_items.values())
+        )
+        else {}
+    )
+
     # Read past-24h closed detail items via ix_task_board_items_closed_key / project_closed.
     closed_items: list[tuple[SqlTaskBoardItem, float]] = []
     closed_scopes: dict[tuple[str, str], str | None] = {}
@@ -1053,7 +1105,7 @@ def _build_overview_with_state(
         done24_projects = len(done24_proj_set)
 
     # Classify open items into lightweight candidates; materialize payloads after slicing.
-    waiting_decide: list[tuple[float, _OpenItemSummary, str, tuple[str, ...], bool]] = []
+    waiting_decide: list[tuple[float, _OpenItemSummary, tuple[str, ...], str]] = []
     waiting_stalled: list[tuple[float, _OpenItemSummary, str, tuple[str, ...], bool]] = []
     now_entries: list[tuple[int, float, _OpenItemSummary, str, tuple[str, ...]]] = []
     started_recent: list[tuple[float, _OpenItemSummary, str, tuple[str, ...]]] = []
@@ -1078,18 +1130,30 @@ def _build_overview_with_state(
     state_rank = {"waiting": 0, "running": 1, "doing": 2, "todo": 3, "stalled": 4}
 
     for item in open_items:
+        mark = (
+            active_marks.get((item.source_id, item.uid))
+            if item.source_id != NATIVE_SOURCE
+            else None
+        )
+        mark_active = mark is not None and (mark[1] is None or item.changed_at <= mark[1] + 1e-6)
+        if mark_active and mark is not None and mark[0] == "closed":
+            continue
         if item.source_id != NATIVE_SOURCE:
             sources_with_open.add(item.source_id)
             if item.has_any_planned():
                 sources_with_planned.add(item.source_id)
 
         has_live, live_ids, activity_ts = _resolve_live_activity(item, archived_sessions)
-        state = _classify(
-            item,
-            has_live_span=has_live,
-            activity_ts=activity_ts,
-            now=as_of,
-            linked_liveness=linked_liveness,
+        state = (
+            "shelved"
+            if mark_active and mark is not None and mark[0] == "shelved"
+            else _classify(
+                item,
+                has_live_span=has_live,
+                activity_ts=activity_ts,
+                now=as_of,
+                linked_liveness=linked_liveness,
+            )
         )
         proj_bucket = _proj(item.project_key)
 
@@ -1110,13 +1174,10 @@ def _build_overview_with_state(
         if state == "waiting":
             waiting_tasks_count += 1
             proj_bucket["wait"] += 1
-            wait_at = item.waiting_since_ts or item.updated_ts or item.changed_at
-            stale = (
-                not has_live
-                and bool(item.worked_session_ids)
-                and (as_of - wait_at) > STALE_WAITING_SECONDS
-            )
-            waiting_decide.append((wait_at, item, state, live_ids, stale))
+            note_at = item.active_waiting_at(as_of)
+            wait_at = note_at if note_at is not None else item.updated_ts or item.changed_at
+            note = item.waiting_note if note_at is not None else None
+            waiting_decide.append((wait_at, item, live_ids, note or item.title))
         elif state == "running":
             running_tasks_count += 1
             proj_bucket["run"] += 1
@@ -1167,6 +1228,9 @@ def _build_overview_with_state(
     # Merge indexed planned_key window rows (deduplicated; guarantees index-backed future nodes).
     for item_key, item in planned_window_items.items():
         if item_key in future_12h_map:
+            continue
+        mark = active_marks.get(item_key) if item.source_id != NATIVE_SOURCE else None
+        if mark is not None and (mark[1] is None or item.changed_at <= mark[1] + 1e-6):
             continue
         has_live, live_ids, activity_ts = _resolve_live_activity(item, archived_sessions)
         state = _classify(
@@ -1304,16 +1368,16 @@ def _build_overview_with_state(
             "decide": [
                 _item_payload(
                     item,
-                    state=state,
+                    state="waiting",
                     live_sessions=live_ids,
                     now=as_of,
                     extra={
-                        "waitingNote": item.waiting_note or item.title,
+                        "waitingNote": note,
                         "at": utc_text(wait_at),
-                        "stale": stale,
+                        "stale": False,
                     },
                 )
-                for wait_at, item, state, live_ids, stale in waiting_decide[:_WAITING_ITEM_CAP]
+                for wait_at, item, live_ids, note in waiting_decide[:_WAITING_ITEM_CAP]
             ],
             "stalled": [
                 _item_payload(

@@ -6,15 +6,16 @@ import time
 from collections.abc import Collection
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, select, tuple_
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import (
     SqlTaskBoardItem,
     SqlTaskBoardScopeCount,
+    SqlTaskBoardSessionTask,
     SqlTaskBoardSource,
 )
-from omnigent.server.task_board.models import OPEN_PROGRESS, utc_text
+from omnigent.server.task_board.models import NATIVE_SOURCE, OPEN_PROGRESS, utc_text
 from omnigent.server.task_board.overview import (
     DAY_SECONDS,
     FUTURE_WINDOW_SECONDS,
@@ -26,6 +27,7 @@ from omnigent.server.task_board.overview import (
     _resolve_live_activity,
     _resolve_project_names,
     _summarize_open_row,
+    active_board_marks,
 )
 from omnigent.stores.task_board_snapshots import is_counter_visible, is_shadow
 
@@ -47,16 +49,18 @@ def _load_opened_project_rows(
     *,
     proj_open_total: int,
     as_of: float,
-) -> tuple[list[SqlTaskBoardItem], bool]:
+    liveness_store: SessionLivenessStore | None = None,
+    online_hosts: Collection[str] = (),
+) -> tuple[list[SqlTaskBoardItem], bool, bool]:
     """Load open items for the single opened project via indexed queries.
 
-    Returns ``(rows, exact)`` where ``exact=True`` means every open row in ``project``
-    was loaded via ``ix_task_board_items_project_closed``, and ``exact=False`` means
-    the high-volume fallback queried only the ``changed_at >= now-24h`` and
-    ``planned_key <= now+12h`` index ranges.
+    Returns ``(rows, exact, stopped_partial)`` where ``exact=True`` means every open row in
+    ``project`` was loaded via ``ix_task_board_items_project_closed``, ``exact=False`` means the
+    high-volume fallback queried indexed ranges, and ``stopped_partial=True`` means the
+    stopped-session scan hit its per-project or batch cap.
     """
     if proj_open_total <= 0 or not visible_ids:
-        return [], True
+        return [], True, False
 
     if proj_open_total <= _DIRECT_PROJECT_OPEN_CAP:
         rows = list(
@@ -70,7 +74,7 @@ def _load_opened_project_rows(
                 )
             )
         )
-        return [row for row in rows if row.progress in OPEN_PROGRESS], True
+        return [row for row in rows if row.progress in OPEN_PROGRESS], True, False
 
     past_from = as_of - DAY_SECONDS
     future_to = as_of + FUTURE_WINDOW_SECONDS
@@ -106,7 +110,63 @@ def _load_opened_project_rows(
         if row.progress in OPEN_PROGRESS:
             seen[(row.source_id, row.uid)] = row
 
-    return list(seen.values()), False
+    stopped_partial = False
+    if liveness_store is not None:
+        stopped_seen_keys: set[tuple[str, str]] = set()
+        stopped_cursor: tuple[float, str] | None = None
+        batch_limit = 500
+        max_batches = 20
+        for batch_idx in range(max_batches):
+            page = liveness_store.stopped_ids(
+                owner,
+                online_hosts,
+                now=as_of,
+                limit=batch_limit,
+                cursor=stopped_cursor,
+            )
+            if not page:
+                break
+            batch_sids = [sid for sid, _ in page]
+            for row in session.scalars(
+                select(SqlTaskBoardItem)
+                .where(
+                    *scope_fn(SqlTaskBoardItem, owner),
+                    SqlTaskBoardItem.project_key == project,
+                    SqlTaskBoardItem.closed_key.is_(None),
+                    SqlTaskBoardItem.gone_at.is_(None),
+                    SqlTaskBoardItem.source_id.in_(visible_ids),
+                    SqlTaskBoardItem.progress.in_(OPEN_PROGRESS),
+                    select(SqlTaskBoardSessionTask.uid)
+                    .where(
+                        SqlTaskBoardSessionTask.workspace_id == SqlTaskBoardItem.workspace_id,
+                        SqlTaskBoardSessionTask.owner_id == SqlTaskBoardItem.owner_id,
+                        SqlTaskBoardSessionTask.source_id == SqlTaskBoardItem.source_id,
+                        SqlTaskBoardSessionTask.uid == SqlTaskBoardItem.uid,
+                        SqlTaskBoardSessionTask.session_id.in_(batch_sids),
+                    )
+                    .exists(),
+                )
+                .limit(_DIRECT_PROJECT_OPEN_CAP + 1)
+            ):
+                key = (row.source_id, row.uid)
+                if key in stopped_seen_keys:
+                    continue
+                if len(stopped_seen_keys) >= _DIRECT_PROJECT_OPEN_CAP:
+                    stopped_partial = True
+                    break
+                stopped_seen_keys.add(key)
+                seen[key] = row
+            if stopped_partial:
+                break
+            if len(page) < batch_limit:
+                break
+            if batch_idx + 1 >= max_batches:
+                stopped_partial = True
+                break
+            last_sid, last_at = page[-1]
+            stopped_cursor = (last_at, last_sid)
+
+    return list(seen.values()), False, stopped_partial
 
 
 def read_task_board_tree(
@@ -157,6 +217,35 @@ def read_task_board_tree(
         }
         visible_ids = sorted(visible_sources)
         source_names = {src_id: src.name for src_id, src in visible_sources.items() if src.name}
+        active_marks = active_board_marks(session, store._scope, owner)
+        if active_marks and visible_ids:
+            mark_pairs = sorted(active_marks)
+            for offset in range(0, len(mark_pairs), 200):
+                chunk = mark_pairs[offset : offset + 200]
+                for row in session.scalars(
+                    select(SqlTaskBoardItem).where(
+                        *store._scope(SqlTaskBoardItem, owner),
+                        tuple_(SqlTaskBoardItem.source_id, SqlTaskBoardItem.uid).in_(chunk),
+                        SqlTaskBoardItem.closed_key.is_(None),
+                        SqlTaskBoardItem.gone_at.is_(None),
+                        SqlTaskBoardItem.source_id.in_(visible_ids),
+                    )
+                ):
+                    if row.progress not in OPEN_PROGRESS:
+                        continue
+                    mark = active_marks.get((row.source_id, row.uid))
+                    if mark is None or (mark[1] is not None and row.changed_at > mark[1] + 1e-6):
+                        continue
+                    if mark[0] == "closed":
+                        pk_counts = proj_groups.get(row.project_key or "")
+                        gid = row.group_id or ""
+                        if pk_counts and gid in pk_counts:
+                            if pk_counts[gid] <= 1:
+                                del pk_counts[gid]
+                            else:
+                                pk_counts[gid] -= 1
+                            if not pk_counts:
+                                del proj_groups[row.project_key or ""]
 
         # 3. Resolve UUID project names only for projects present in the tree.
         project_keys = list(proj_groups.keys())
@@ -195,10 +284,11 @@ def read_task_board_tree(
             "stopped": 0,
         }
         opened_exact = True
+        opened_stopped_partial = False
 
         if project is not None and visible_ids:
             proj_open_total = sum(proj_groups.get(project, {}).values())
-            opened_rows, opened_exact = _load_opened_project_rows(
+            opened_rows, opened_exact, opened_stopped_partial = _load_opened_project_rows(
                 session,
                 store._scope,
                 owner,
@@ -206,6 +296,8 @@ def read_task_board_tree(
                 visible_ids,
                 proj_open_total=proj_open_total,
                 as_of=as_of,
+                liveness_store=liveness_store,
+                online_hosts=online_hosts,
             )
             summaries = []
             for row in opened_rows:
@@ -231,17 +323,31 @@ def read_task_board_tree(
                 liveness_store, owner, summaries, online_hosts, as_of
             )
             for item in summaries:
+                mark = (
+                    active_marks.get((item.source_id, item.uid))
+                    if item.source_id != NATIVE_SOURCE
+                    else None
+                )
+                mark_active = mark is not None and (
+                    mark[1] is None or item.changed_at <= mark[1] + 1e-6
+                )
+                if mark_active and mark is not None and mark[0] == "closed":
+                    continue
                 bucket = opened_series_stats.setdefault(
                     item.group_id,
                     {"activeOpen": 0, "shelved": 0, "now": 0, "wait": 0, "run": 0, "stopped": 0},
                 )
                 has_live, _live_ids, activity_ts = _resolve_live_activity(item, archived_sessions)
-                state = _classify(
-                    item,
-                    has_live_span=has_live,
-                    activity_ts=activity_ts,
-                    now=as_of,
-                    linked_liveness=linked_liveness,
+                state = (
+                    "shelved"
+                    if mark_active and mark is not None and mark[0] == "shelved"
+                    else _classify(
+                        item,
+                        has_live_span=has_live,
+                        activity_ts=activity_ts,
+                        now=as_of,
+                        linked_liveness=linked_liveness,
+                    )
                 )
                 if state == "shelved":
                     bucket["shelved"] += 1
@@ -361,7 +467,7 @@ def read_task_board_tree(
             if is_opened:
                 series_out.sort(
                     key=lambda s: (
-                        -((s["wait"] or 0) * 100 + (s["now"] or 0)),
+                        -(((s.get("stopped") or 0) or (s["wait"] or 0)) * 100 + (s["now"] or 0)),
                         -(s["activeOpen"] or 0),
                         (s["name"] or s["id"]).lower(),
                         s["id"],
@@ -390,7 +496,10 @@ def read_task_board_tree(
                         "wait": opened_totals["wait"],
                         "run": opened_totals["run"],
                         **(
-                            {"stopped": opened_totals["stopped"]}
+                            {
+                                "stopped": opened_totals["stopped"],
+                                **({"stoppedPartial": True} if opened_stopped_partial else {}),
+                            }
                             if liveness_store is not None
                             else {}
                         ),

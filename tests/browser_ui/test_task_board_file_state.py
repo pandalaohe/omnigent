@@ -155,6 +155,7 @@ def test_task_file_checked_on_click_shows_removed_file_git_version(
                     "activeOpen": 1,
                     "shelved": 0,
                     "now": 1,
+                    "stopped": 0,
                     "wait": 0,
                     "run": 0,
                     "nowComputed": True,
@@ -166,6 +167,7 @@ def test_task_file_checked_on_click_shows_removed_file_git_version(
                             "activeOpen": 1,
                             "shelved": 0,
                             "now": 1,
+                            "stopped": 0,
                             "wait": 0,
                             "run": 0,
                         }

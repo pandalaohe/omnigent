@@ -73,6 +73,7 @@ function actionId(
 export function inboxCardActions(entry: InboxEntry, context: InboxCardContext): InboxCardAction[] {
   switch (entry.kind) {
     case "suggestion":
+    case "reminder":
       return [];
     case "automation": {
       const { item } = entry;

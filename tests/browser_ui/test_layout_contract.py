@@ -687,7 +687,7 @@ def test_task_board_status_and_detail_layout(
         browser_contract.json(f"/v1/sessions/{row['id']}", row)
     page.reload()
     tabs.get_by_role("radio", name="Sessions", exact=True).click()
-    waiting = page.get_by_role("button", name="2 Waiting on me", exact=True)
+    waiting = page.get_by_role("button", name="1 Waiting on me", exact=True)
     waiting.click()
     panel = page.get_by_role("region", name="Waiting on me", exact=True)
     reply_name = re.compile("Recovery 0.*Waiting for your reply")

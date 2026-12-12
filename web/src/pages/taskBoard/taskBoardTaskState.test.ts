@@ -64,14 +64,14 @@ describe("task state: explicit lifecycle, activity from every linked session", (
       "running",
     ],
     [
-      "the source reports running while the task waits on the user",
+      "the source reports running while the task carries a waiting note",
       open("reported-wait", {
         "omnigent.ai:sourceDisplay": { version: 1, state: "held" },
         "omnigent.ai:workedBy": [{ session: "s1", from }],
         "omnigent.ai:waiting": { on: "user" },
       }),
-      "user",
-      "waiting",
+      "running",
+      "running",
     ],
     ["explicitly shelved", open("shelf", { keywords: { shelved: true } }), "shelved", "shelved"],
     [
@@ -84,10 +84,10 @@ describe("task state: explicit lifecycle, activity from every linked session", (
       "shelved",
     ],
     [
-      "waiting on the user",
+      "an undated recorded waiting note leaves the task idle",
       open("wait", { "omnigent.ai:waiting": { on: "user" } }),
-      "user",
-      "waiting",
+      "held",
+      "idle",
     ],
     ["not started", open("todo", { progress: "needs-action" }), "queued", "queued"],
     [

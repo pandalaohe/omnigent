@@ -14,10 +14,10 @@ from fastapi import FastAPI
 from sqlalchemy import event
 from sqlalchemy.orm import Session
 
-from omnigent.db.db_models import SqlTaskBoardItem, workspace_scope
+from omnigent.db.db_models import SqlConversationMetadata, SqlTaskBoardItem, workspace_scope
 from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.server.auth import UnifiedAuthProvider
+from omnigent.server.auth import RESERVED_USER_LOCAL, UnifiedAuthProvider
 from omnigent.server.routes import task_board as task_board_routes
 from omnigent.server.routes.task_board import create_task_board_router
 from omnigent.server.task_board import overview
@@ -27,7 +27,9 @@ from omnigent.server.task_board.overview import (
     _OpenItemSummary,
     read_task_board_overview,
 )
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from omnigent.stores.session_liveness_store import SessionLivenessStore
 from omnigent.stores.task_board_store import TaskBoardStore
 
 NOW = datetime(2026, 12, 9, 12, 0, 0, tzinfo=UTC)
@@ -148,7 +150,7 @@ async def test_overview_endpoint_now_rule_stalled_waiting_timeline_and_projects(
                 ],
             },
         ),
-        # 2. Waiting on user, stale (> 24h, ended span) -> now (wait), waiting.decide(stale=True)
+        # 2. An old waiting note stays out of the waiting counts.
         _task(
             "wait-stale",
             updated=NOW - timedelta(hours=36),
@@ -342,21 +344,19 @@ async def test_overview_endpoint_now_rule_stalled_waiting_timeline_and_projects(
     data = read_task_board_overview(store, OWNER, now=NOW.timestamp(), now_limit=3)
     assert data["tiles"]["done24"] == 3
     assert data["tiles"]["done24Projects"] == 2
-    # Now set: run-1, wait-stale, planned-3h, due-6h, changed-4h, span-active-10h?
+    # Now set: run-1, planned-3h, due-6h, changed-4h, span-active-10h.
     # Note: span-active-10h has lastActivity = NOW - 10h (within 24h!) -> counts as now!
     # Total non-shelved open = 11 (10 in alpha + 1 in beta); shelved = 1.
     assert data["tiles"]["shelved"] == 1
     assert data["tiles"]["stalled"] == 1
-    assert data["tiles"]["waitingTasks"] == 1
+    assert data["tiles"]["waitingTasks"] == 0
     assert data["tiles"]["runningTasks"] == 1
-    assert data["tiles"]["now"] == 6
-    assert data["tiles"]["otherOpen"] == 5
-    assert data["now"]["total"] == 6
+    assert data["tiles"]["now"] == 5
+    assert data["tiles"]["otherOpen"] == 6
+    assert data["now"]["total"] == 5
     assert len(data["now"]["items"]) == 3  # capped at now_limit
 
-    assert [item["uid"] for item in data["waiting"]["decide"]] == ["wait-stale"]
-    assert data["waiting"]["decide"][0]["stale"] is True
-    assert data["waiting"]["decide"][0]["waitingNote"] == "Approve rollout window"
+    assert data["waiting"]["decide"] == []
 
     assert [item["uid"] for item in data["waiting"]["stalled"]] == ["stalled-1"]
 
@@ -414,6 +414,75 @@ async def test_overview_endpoint_now_rule_stalled_waiting_timeline_and_projects(
     scoped_body = scoped.json()
     assert scoped_body["project"] == proj_beta.id
     assert [p["key"] for p in scoped_body["projects"]] == [proj_beta.id]
+
+
+def test_overview_waiting_takes_precedence_over_running(
+    store: TaskBoardStore, db_uri: str
+) -> None:
+    owner = RESERVED_USER_LOCAL
+    running_id, inbox_id = "a" * 32, "b" * 32
+    with store._writes("seed_overview_liveness") as db:
+        for session_id, state in ((running_id, "running"), (inbox_id, "inbox")):
+            db.add(
+                SqlConversationMetadata(
+                    id=session_id, liveness_owner_id=owner, liveness_state=state
+                )
+            )
+    running = [{"session": running_id, "from": utc_text(NOW.timestamp())}]
+    old_note = {
+        "on": "user",
+        "note": "Old request",
+        "since": utc_text((NOW - timedelta(days=2)).timestamp()),
+    }
+    store.write(
+        owner,
+        "waiting-feed",
+        _parse(
+            _group(
+                _task(
+                    "inbox",
+                    **{
+                        "omnigent.ai:owner": f"session:{inbox_id}",
+                        "omnigent.ai:workedBy": running,
+                        "omnigent.ai:waiting": old_note,
+                    },
+                ),
+                _task(
+                    "active-note",
+                    **{
+                        "omnigent.ai:workedBy": running,
+                        "omnigent.ai:waiting": {"on": "user", "note": "Approve change"},
+                    },
+                ),
+                _task(
+                    "stale-note",
+                    **{"omnigent.ai:workedBy": running, "omnigent.ai:waiting": old_note},
+                ),
+                _task("title-only", title="Waiting on you", **{"omnigent.ai:workedBy": running}),
+            )
+        ),
+        NOW,
+    )
+
+    data = read_task_board_overview(
+        store,
+        owner,
+        now=NOW.timestamp(),
+        liveness_store=SessionLivenessStore(SqlAlchemyConversationStore(db_uri)),
+    )
+    assert data["tiles"]["waitingTasks"] == 2
+    assert data["tiles"]["runningTasks"] == 2
+    assert [item["state"] for item in data["now"]["items"]] == [
+        "waiting",
+        "waiting",
+        "running",
+        "running",
+    ]
+    assert {item["uid"]: item["waitingNote"] for item in data["waiting"]["decide"]} == {
+        "inbox": "Task inbox",
+        "active-note": "Approve change",
+    }
+    assert data["projects"][0]["wait"] == 2
 
 
 def test_series_overview_does_not_load_unrelated_series(
@@ -876,7 +945,9 @@ async def test_overview_http_auth_owner_workspace_and_project_cost(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Enforce auth, owner/workspace isolation, and HTTP project-scoped cost."""
-    monkeypatch.setattr(task_board_routes, "time", SimpleNamespace(time=lambda: NOW.timestamp()))
+    fixed_clock = SimpleNamespace(time=lambda: NOW.timestamp())
+    monkeypatch.setattr(overview, "time", fixed_clock)
+    monkeypatch.setattr(task_board_routes, "time", fixed_clock)
     owner_a = "alice@example.test"
     owner_b = "bob@example.test"
     proj_a = project_store.create(
@@ -937,7 +1008,7 @@ async def test_overview_http_auth_owner_workspace_and_project_cost(
                 headers={"X-Forwarded-Email": owner_a},
             )
             assert resp_a.status_code == 200
-            assert len(http_sql) <= 6, f"HTTP project overview ran {len(http_sql)} SELECTs"
+            assert len(http_sql) <= 7, f"HTTP project overview ran {len(http_sql)} SELECTs"
         finally:
             event.remove(engine, "before_cursor_execute", _rec_http)
         body_a = resp_a.json()

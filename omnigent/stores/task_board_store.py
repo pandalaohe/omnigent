@@ -27,6 +27,7 @@ from sqlalchemy import (
     select,
     tuple_,
     union_all,
+    update,
 )
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -395,6 +396,7 @@ _NATIVE_FIELDS = {
     "omnigent.ai:key",
     "omnigent.ai:group",
     "omnigent.ai:owner",
+    "omnigent.ai:waiting",
 }
 
 
@@ -1560,6 +1562,7 @@ class TaskBoardStore:
         work_labels: set[tuple[str, str]] = set()
         item_label_updates: dict[str, tuple[set[tuple[str, str]], bool]] = {}
         file_items: dict[str, SqlTaskBoardItem] = {}
+        changed_reported_uids: set[str] = set()
         outcome = WriteOutcome()
         for task in report.tasks:
             uid = task["uid"]
@@ -1618,6 +1621,7 @@ class TaskBoardStore:
                 )
                 outcome.applied += 1
                 file_items[uid] = item
+                changed_reported_uids.add(uid)
             elif incoming_version == stored_version and body == item.body:
                 outcome.unchanged += 1
             else:
@@ -1626,6 +1630,7 @@ class TaskBoardStore:
                 item.gone_at, item.changed_at = None, timestamp
                 outcome.returned += 1
                 file_items[uid] = item
+                changed_reported_uids.add(uid)
             item.planned_key = (
                 planned_timestamp(item.body)
                 if (item.progress in OPEN_PROGRESS and item.gone_at is None)
@@ -1669,6 +1674,7 @@ class TaskBoardStore:
                 history_ids.add(identity)
                 outcome.history_added += 1
                 item.changed_at = timestamp
+                changed_reported_uids.add(uid)
         if session_updates:
             self._sync_report_session_tasks(
                 session, owner, source_id, session_updates, preexisting_uids
@@ -1729,6 +1735,20 @@ class TaskBoardStore:
             _apply_counter_deltas(session, owner, scope_deltas, hour_deltas, project_deltas)
             if file_items:
                 sync_item_files(session, owner, file_items.values())
+        if changed_reported_uids and source_id != NATIVE_SOURCE:
+            mark_refs = [f"{source_id}/{uid}" for uid in sorted(changed_reported_uids)]
+            for offset in range(0, len(mark_refs), 500):
+                chunk = mark_refs[offset : offset + 500]
+                session.execute(
+                    update(SqlTaskBoardAttention)
+                    .where(
+                        *self._scope(SqlTaskBoardAttention, owner),
+                        SqlTaskBoardAttention.ref.in_(chunk),
+                        SqlTaskBoardAttention.board_mark.is_not(None),
+                    )
+                    .values(board_mark=None, board_mark_source_updated=None)
+                )
+        if visible:
             reconcile_follows_after_write(
                 session,
                 owner,
@@ -1828,6 +1848,7 @@ class TaskBoardStore:
         progress: set[str] | None = None,
         closed_after: float | None = None,
         changed_after: float | None = None,
+        _changed_at: dict[str, float] | None = None,
     ) -> tuple[list[dict[str, Any]], list[str]]:
         """Read the available published sources in one consistent transaction."""
 
@@ -1882,6 +1903,9 @@ class TaskBoardStore:
                             )
                         )
                     )
+            if _changed_at is not None:
+                for row in rows:
+                    _changed_at[f"{row.source_id}/{row.uid}"] = float(row.changed_at)
             return self._entries(session, owner, rows, history=False), sorted(partial)
 
         return self._read("read_committed_tasks", read)
@@ -2388,9 +2412,19 @@ class TaskBoardStore:
             ("owner", "omnigent.ai:owner"),
             ("project", "omnigent.ai:project"),
             ("key", "omnigent.ai:key"),
+            ("waiting", "omnigent.ai:waiting"),
         ):
             if alias in changes:
                 changes[key] = changes.pop(alias)
+        shelved_provided = "shelved" in changes
+        shelved_flag = changes.pop("shelved", None)
+        if shelved_provided:
+            if shelved_flag is not None and type(shelved_flag) is not bool:
+                raise ReportError("bad_type", "shelved", "Expected a boolean or null")
+            if "keywords" in changes:
+                raise ReportError(
+                    "bad_value", "shelved", "Specify either shelved or keywords, not both"
+                )
         if "\x00" in actor:
             raise ReportError("bad_value", "actor", "Session identifier cannot contain NUL bytes")
         if changes.keys() - _NATIVE_FIELDS:
@@ -2576,6 +2610,16 @@ class TaskBoardStore:
                     body.pop(key, None)
                 else:
                     body[key] = value
+            if shelved_provided:
+                keywords_map = dict(body.get("keywords") or {})
+                if shelved_flag:
+                    keywords_map["shelved"] = True
+                else:
+                    keywords_map.pop("shelved", None)
+                if keywords_map:
+                    body["keywords"] = keywords_map
+                else:
+                    body.pop("keywords", None)
             if not isinstance(body.get("title"), str) or not body["title"].strip():
                 raise ReportError("bad_value", "title", "Task title is required")
             close_checklist: list[dict[str, Any]] | None = None
@@ -2975,6 +3019,25 @@ class TaskBoardStore:
             if query.state != "all":
                 is_open = SqlTaskBoardItem.progress.in_(OPEN_PROGRESS)
                 statement = statement.where(is_open if query.state == "open" else ~is_open)
+            if query.order == "scope" and query.state == "open":
+                closed_mark = aliased(SqlTaskBoardAttention)
+                # SqlTaskBoardAttention stores item refs as "<source_id>/<uid>" (never native).
+                statement = statement.where(
+                    ~select(closed_mark.ref)
+                    .where(
+                        *self._scope(closed_mark, owner),
+                        closed_mark.board_mark == "closed",
+                        SqlTaskBoardItem.source_id != NATIVE_SOURCE,
+                        closed_mark.ref
+                        == SqlTaskBoardItem.source_id.concat("/").concat(SqlTaskBoardItem.uid),
+                        or_(
+                            closed_mark.board_mark_source_updated.is_(None),
+                            SqlTaskBoardItem.changed_at
+                            <= closed_mark.board_mark_source_updated + 1e-6,
+                        ),
+                    )
+                    .exists()
+                )
             if query.order == "closed":
                 statement = statement.where(
                     ~SqlTaskBoardItem.progress.in_(OPEN_PROGRESS),

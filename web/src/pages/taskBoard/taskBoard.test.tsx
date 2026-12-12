@@ -14,7 +14,7 @@ import { BOARD_PREFERENCES_KEY } from "./taskBoardPreferences";
 import { ROUTE_VIEW_KEY } from "./taskBoardRouteView";
 import { taskProgress, type BoardTask, type TaskSource } from "./taskBoardData";
 import * as boardAttentionData from "./boardAttentionData";
-import type { BoardSession } from "./taskBoardNative";
+import { boardSessionDetailKey, type BoardSession } from "./taskBoardNative";
 import { usageBoardData } from "@/pages/usageBoard/usageBoardFixtures";
 import type { UsageOverview } from "@/pages/usageBoard/usageBoardData";
 
@@ -938,23 +938,17 @@ it("joins task waits with native prompts and opens real session links", async ()
   mocks.prompts.child = [{ elicitation_id: "retry", params: { message: "Approve retries?" } }];
   report(fixture.tasks, fixture.sources);
   renderBoard();
-  await screen.findByRole("button", { name: /2 Waiting on me/ });
-  fireEvent.click(screen.getByRole("button", { name: /2 Waiting on me/ }));
+  await screen.findByRole("button", { name: /1 Waiting on me/ });
+  fireEvent.click(screen.getByRole("button", { name: /1 Waiting on me/ }));
   const waiting = screen.getByRole("region", { name: "Waiting on me" });
-  expect(within(waiting).getByRole("button", { name: /Choose the retry budget/ })).toBeTruthy();
   expect(
     within(waiting)
       .getByRole("link", { name: /Check retry behaviour/ })
       .getAttribute("href"),
   ).toBe("/c/child?elicitation=retry");
-  const trigger = within(waiting).getByRole("button", { name: /Choose the retry budget/ });
-  expect(trigger).toHaveAttribute("aria-expanded", "false");
-  const panelId = trigger.getAttribute("aria-controls")!;
+  fireEvent.click(screen.getByRole("radio", { name: "Tasks" }));
+  const trigger = await screen.findByRole("button", { name: /Choose the retry budget/ });
   fireEvent.click(trigger);
-  expect(waiting).not.toBeInTheDocument();
-  expect(document.getElementById(panelId)).toBe(
-    screen.getByRole("complementary", { name: "Selected item details" }),
-  );
   const detail = await screen.findByRole("region", { name: "Details: Choose the retry budget" });
   expect(within(detail).getByText("Approve a limit of three retries.")).toBeTruthy();
   expect(within(detail).getByText("Depends on")).toBeTruthy();
@@ -968,8 +962,6 @@ it("joins task waits with native prompts and opens real session links", async ()
   expect(
     await screen.findByRole("region", { name: "Details: Choose the retry budget" }),
   ).toBeVisible();
-  fireEvent.click(screen.getByRole("button", { name: "Back in details" }));
-  expect(await screen.findByRole("region", { name: "Waiting on me" })).toBeVisible();
 });
 
 it("uses socket liveness for file links and prefers live sessions over unknown ones", async () => {
@@ -1001,9 +993,8 @@ it("uses socket liveness for file links and prefers live sessions over unknown o
     },
   ]);
   renderBoard();
-  fireEvent.click(await screen.findByRole("button", { name: "1 Waiting on me" }));
-  const waiting = within(screen.getByRole("region", { name: "Waiting on me" }));
-  fireEvent.click(waiting.getByRole("button", { name: /^Review the changes/ }));
+  fireEvent.click(await screen.findByRole("radio", { name: "Tasks" }));
+  fireEvent.click(await screen.findByRole("button", { name: /Review files/ }));
   const detail = within(await screen.findByRole("region", { name: "Details: Review files" }));
   const emit = (type: string, items: BoardSession[]) =>
     act(() => sockets.at(-1)?.onmessage?.({ data: JSON.stringify({ type, items }) }));
@@ -1044,12 +1035,8 @@ it("uses socket liveness for file links and prefers live sessions over unknown o
   await waitFor(() =>
     expect(detail.queryByRole("link", { name: "Open file in panel" })).toBeNull(),
   );
-  fireEvent.click(screen.getByRole("button", { name: "Back in details" }));
-  expect(
-    within(screen.getByRole("region", { name: "Waiting on me" })).queryByRole("link", {
-      name: /^Open session: .* runner$/,
-    }),
-  ).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Close details panel" }));
+  expect(screen.getByRole("button", { name: "0 Waiting on me" })).toBeTruthy();
 });
 it("counts user-visible cards once and updates after a parent passes an approval", async () => {
   enableBoard();
@@ -1338,7 +1325,12 @@ it("holds both views on the running frame after an equal-timestamp list read and
   });
   expect(treeRow).toHaveAccessibleDescription("Waiting for your reply");
   const client = clients.at(-1)!;
-  act(() => client.setQueryData(["taskBoard", "session", idle.id], idle));
+  act(() =>
+    client.setQueryData(
+      boardSessionDetailKey(idle.id, JSON.stringify([mocks.server, "/", mocks.viewer])),
+      idle,
+    ),
+  );
   const fetch = mocks.fetch.getMockImplementation()!;
   const heldRead = holdListResponse();
   const readStarted = vi.fn(() => heldRead.promise);

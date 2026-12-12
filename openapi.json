@@ -2116,6 +2116,21 @@
       "AttentionPatch": {
         "additionalProperties": false,
         "properties": {
+          "board_mark": {
+            "anyOf": [
+              {
+                "enum": [
+                  "shelved",
+                  "closed"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Board Mark"
+          },
           "expected_by": {
             "anyOf": [
               {
@@ -9839,6 +9854,17 @@
             ],
             "title": "Series"
           },
+          "shelved": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Shelved"
+          },
           "start": {
             "anyOf": [
               {
@@ -9872,6 +9898,18 @@
               }
             ],
             "title": "Title"
+          },
+          "waiting": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Waiting"
           }
         },
         "title": "NativeFields",
@@ -10094,6 +10132,17 @@
             ],
             "title": "Series"
           },
+          "shelved": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Shelved"
+          },
           "start": {
             "anyOf": [
               {
@@ -10127,6 +10176,18 @@
               }
             ],
             "title": "Title"
+          },
+          "waiting": {
+            "anyOf": [
+              {
+                "additionalProperties": true,
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Waiting"
           }
         },
         "title": "NativePatch",
@@ -37225,7 +37286,8 @@
                     "overdue",
                     "waiting_on_me",
                     "closed_unticked",
-                    "stuck"
+                    "stuck",
+                    "marked"
                   ],
                   "type": "string"
                 },

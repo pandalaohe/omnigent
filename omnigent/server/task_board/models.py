@@ -37,6 +37,7 @@ from omnigent.util.uuid import normalize_uuid
 SOURCE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 NATIVE_SOURCE = "native"
 OPEN_PROGRESS = frozenset({"needs-action", "in-process"})
+BOARD_MARK_VALUES = ("shelved", "closed")
 Progress = Literal["needs-action", "in-process", "completed", "failed", "cancelled"]
 # Strict by default for reported group names; flip to False for temporary legacy tolerance.
 STRICT_REPORT_GROUP_NAME_WIDTH = True

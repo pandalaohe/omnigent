@@ -25,7 +25,8 @@ import { useTaskLookup } from "./TaskBoardCardBlocks";
 const detailRows = vi.hoisted(() => ({ rows: [] as BoardSession[] }));
 vi.mock("./taskBoardNative", async (importOriginal) => ({
   ...(await importOriginal<typeof TaskBoardNative>()),
-  useBoardSessionDetails: () => detailRows.rows.map((data) => ({ data })),
+  useBoardSessionDetails: (ids: string[]) =>
+    detailRows.rows.filter((data) => ids.includes(data.id)).map((data) => ({ data })),
 }));
 afterEach(() => {
   cleanup();
@@ -822,3 +823,265 @@ it("renders close-time checklist snapshot on closed native cards and percent fal
     ),
   ).toBeTruthy();
 });
+
+it("renders the recorded note, opens the stopped session, and links to archived transcripts", () => {
+  const stoppedTask: BoardTask = {
+    uid: "t-wait-stopped",
+    title: "Stopped with note",
+    progress: "in-process",
+    "omnigent.ai:source": "native",
+    "omnigent.ai:waiting": {
+      on: "user",
+      note: "Check deploy config",
+      since: "2026-11-12T01:00:00Z",
+    },
+    "omnigent.ai:workedBy": [{ session: "session-stopped", from: "2026-11-12T00:00:00Z" }],
+  };
+  const stoppedSession: BoardSession = {
+    id: "session-stopped",
+    title: "Stopped worker",
+    status: "idle",
+    liveness: "stopped",
+    idle_since: Date.parse("2026-11-12T03:00:00Z") / 1000,
+    updated_at: Date.parse("2026-11-12T03:00:00Z") / 1000,
+    host_online: true,
+    runner_online: true,
+  } as BoardSession;
+  const archivedSession: BoardSession = {
+    id: "session-arch",
+    title: "Archived worker",
+    status: "archived",
+    archived: true,
+    archived_at: Date.parse("2026-11-11T04:00:00Z") / 1000,
+    updated_at: Date.parse("2026-11-11T04:00:00Z") / 1000,
+  } as BoardSession;
+  const stoppedDisplay: DisplaySession = {
+    id: "session-stopped",
+    task: { source: "native", uid: "t-wait-stopped" },
+    role: "root",
+    agentId: "codex",
+    label: "Codex",
+    title: "Stopped worker",
+    status: "idle",
+    createdAt: "2026-11-12T00:00:00Z",
+    lastActivityAt: "2026-11-12T03:00:00Z",
+  };
+  const archivedDisplay: DisplaySession = {
+    id: "session-arch",
+    task: { source: "native", uid: "t-wait-stopped" },
+    role: "root",
+    agentId: "codex",
+    label: "Codex",
+    title: "Archived worker",
+    status: "archived",
+    createdAt: "2026-11-11T00:00:00Z",
+    lastActivityAt: "2026-11-11T04:00:00Z",
+    archivedAt: "2026-11-11T04:00:00Z",
+  };
+  const onOpenSession = vi.fn();
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter>
+        <TaskBoardDetail
+          inSidePanel
+          task={{
+            ...stoppedTask,
+            "omnigent.ai:workedBy": [
+              { session: "session-stopped", from: "2026-11-12T00:00:00Z" },
+              { session: "session-arch", from: "2026-11-11T00:00:00Z", to: "2026-11-11T04:00:00Z" },
+            ],
+            "omnigent.ai:sourceDisplay": {
+              version: 1,
+              sessions: [stoppedDisplay, archivedDisplay],
+            },
+          }}
+          tasks={[stoppedTask]}
+          sessions={[stoppedSession, archivedSession]}
+          onSelect={() => {}}
+          onClose={() => {}}
+          onOpenSession={onOpenSession}
+        />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+
+  // Recorded pending note block + View stopped session opens overlay session card.
+  expect(screen.getByText("Recorded pending note")).toBeTruthy();
+  expect(screen.getByText("Check deploy config")).toBeTruthy();
+  expect(screen.getByText("Task has pending note")).toBeTruthy();
+  expect(screen.queryByText(/Not counted in any board numbers/i)).toBeNull();
+  expect(screen.getByRole("button", { name: "Clear note" })).toBeEnabled();
+  fireEvent.click(screen.getByRole("button", { name: /Open stopped session/i }));
+  expect(onOpenSession).toHaveBeenCalledWith("session-stopped");
+
+  // Linked archived session offers View transcript link.
+  expect(screen.getByRole("link", { name: /View transcript/i })).toHaveAttribute(
+    "href",
+    expect.stringContaining("session-arch"),
+  );
+
+  // An unlisted older (>72h) archived session (32-hex, dashed UUID, and legacy conv_ prefix)
+  // requests its canonical 32-hex ID via useBoardSessionDetails and renders View transcript.
+  cleanup();
+  const oldHexId = "0123456789abcdef0123456789abcdef";
+  const dashedId = "01234567-89ab-cdef-0123-456789abcdef";
+  const prefixedHex = "fedcba9876543210fedcba9876543210";
+  const prefixedId = `conv_${prefixedHex}`;
+  detailRows.rows = [
+    {
+      ...archivedSession,
+      id: oldHexId,
+      title: "Older archived detail",
+    },
+    {
+      ...archivedSession,
+      id: prefixedHex,
+      title: "Legacy prefixed archived detail",
+    },
+  ];
+  render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter>
+        <TaskBoardDetail
+          inSidePanel
+          task={{
+            ...stoppedTask,
+            "omnigent.ai:waiting": undefined,
+            "omnigent.ai:workedBy": [
+              {
+                session: dashedId,
+                from: "2026-11-01T00:00:00Z",
+                to: "2026-11-01T02:00:00Z",
+              },
+              {
+                session: prefixedId,
+                from: "2026-11-01T03:00:00Z",
+                to: "2026-11-01T04:00:00Z",
+              },
+            ],
+            "omnigent.ai:sourceDisplay": undefined,
+          }}
+          tasks={[stoppedTask]}
+          sessions={[]}
+          onSelect={() => {}}
+          onClose={() => {}}
+        />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  const transcriptLinks = screen.getAllByRole("link", { name: /View transcript/i });
+  expect(transcriptLinks.some((el) => el.getAttribute("href")?.includes(oldHexId))).toBe(true);
+  expect(transcriptLinks.some((el) => el.getAttribute("href")?.includes(prefixedHex))).toBe(true);
+  detailRows.rows = [];
+
+  // boardMark="closed" or "shelved" aligns header state, lifecycle, and state block.
+  cleanup();
+  const { container: closedContainer } = render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter>
+        <TaskBoardDetail
+          inSidePanel
+          task={stoppedTask}
+          tasks={[stoppedTask]}
+          sessions={[]}
+          boardMark="closed"
+          onSelect={() => {}}
+          onClose={() => {}}
+        />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  expect(closedContainer.querySelector(".tb-dc-header .tb-dc-pill")).toHaveTextContent("Completed");
+  expect(closedContainer.querySelector(".tb-card-state")).toHaveTextContent("Closed");
+
+  cleanup();
+  const { container: shelvedContainer } = render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter>
+        <TaskBoardDetail
+          inSidePanel
+          task={stoppedTask}
+          tasks={[stoppedTask]}
+          sessions={[]}
+          boardMark="shelved"
+          onSelect={() => {}}
+          onClose={() => {}}
+        />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  expect(shelvedContainer.querySelector(".tb-dc-header .tb-dc-pill")).toHaveTextContent("Shelved");
+  expect(shelvedContainer.querySelector(".tb-card-state")).toHaveTextContent("Shelved");
+
+  // When a task has neither a live nor a stopped session, show Not counted notice + New session + Clear note.
+  cleanup();
+  const loneWaiting: BoardTask = {
+    uid: "t-lone-wait",
+    title: "Unbacked note",
+    progress: "in-process",
+    "omnigent.ai:source": "native",
+    "omnigent.ai:waiting": {
+      on: "user",
+      note: "Decide alone",
+      since: "2026-11-10T01:00:00Z",
+    },
+  };
+  render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter>
+        <TaskBoardDetail
+          inSidePanel
+          task={loneWaiting}
+          tasks={[loneWaiting]}
+          sessions={[]}
+          onSelect={() => {}}
+          onClose={() => {}}
+        />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+  expect(screen.getByText("Recorded pending note")).toBeTruthy();
+  expect(screen.getByText(/Not counted in any board numbers/i)).toBeTruthy();
+  expect(screen.getByRole("button", { name: /Handle in new session/i })).toBeTruthy();
+  expect(screen.getByRole("button", { name: /Clear note/i })).toBeTruthy();
+});
+
+it.each(["running", "stopped"] as const)(
+  "clears a native waiting note while a linked session is %s",
+  async (liveness) => {
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async () => Response.json({}));
+    try {
+      const current: BoardTask = {
+        uid: "waiting-task",
+        title: "Review changes",
+        progress: "in-process",
+        "omnigent.ai:source": "native",
+        "omnigent.ai:waiting": { on: "user", since: "2026-11-12T03:00:00Z", note: "Confirm scope" },
+        "omnigent.ai:workedBy": [{ session: "linked-worker", from: "2026-11-12T02:00:00Z" }],
+      };
+      const linked: BoardSession = {
+        id: "linked-worker",
+        title: "Linked worker",
+        status: liveness === "running" ? "running" : "idle",
+        liveness,
+        updated_at: Date.now() / 1000,
+      };
+      mount(current, undefined, [linked], [current], true);
+      const note = screen.getByRole("note", { name: "Recorded pending note" });
+      expect(within(note).getByText("Confirm scope")).toBeVisible();
+      expect(within(note).queryByRole("button", { name: "Handle in new session" })).toBeNull();
+      fireEvent.click(within(note).getByRole("button", { name: "Clear note" }));
+      await waitFor(() =>
+        expect(fetchSpy).toHaveBeenCalledWith(
+          "/v1/me/tasks/native?uid=waiting-task",
+          expect.objectContaining({ method: "PATCH", body: JSON.stringify({ waiting: null }) }),
+        ),
+      );
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  },
+);

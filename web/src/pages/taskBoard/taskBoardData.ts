@@ -31,6 +31,7 @@ export interface BoardTask {
   "omnigent.ai:key"?: string;
   "omnigent.ai:group"?: { id: string; name?: string; description?: string };
   "omnigent.ai:next"?: string;
+  "omnigent.ai:owner"?: string;
   "omnigent.ai:actions"?: unknown;
   "omnigent.ai:sourceState"?: string;
   "omnigent.ai:resolution"?: string;

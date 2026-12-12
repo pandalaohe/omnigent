@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { BoardSession } from "./taskBoardNative";
 import type { BoardTask } from "./taskBoardData";
 import { DAY, HOUR } from "./taskBoardRouteData";
 import {
@@ -42,7 +43,7 @@ describe("clipDisplayColumns", () => {
 });
 
 describe("isTreeTaskNow", () => {
-  it("matches live, waiting, 12h planned, and 24h active rules and excludes shelved", () => {
+  it("includes active waiting notes and excludes stale notes from the Now window", () => {
     const liveOld = makeTask("live", {
       updated: new Date(NOW - 5 * DAY).toISOString(),
       "omnigent.ai:workedBy": [{ session: "s1", from: new Date(NOW - 5 * DAY).toISOString() }],
@@ -50,6 +51,10 @@ describe("isTreeTaskNow", () => {
     const waitOld = makeTask("wait", {
       updated: new Date(NOW - 5 * DAY).toISOString(),
       "omnigent.ai:waiting": { on: "user", note: "Decide" },
+    });
+    const waitActive = makeTask("wait-active", {
+      updated: new Date(NOW - 5 * DAY).toISOString(),
+      "omnigent.ai:waiting": { on: "user", since: new Date(NOW - HOUR).toISOString() },
     });
     const plannedSoon = makeTask("plan", {
       progress: "needs-action",
@@ -66,7 +71,8 @@ describe("isTreeTaskNow", () => {
     const shelved = makeTask("shelved", { keywords: { shelved: true } });
 
     expect(isTreeTaskNow(liveOld, NOW)).toBe(true);
-    expect(isTreeTaskNow(waitOld, NOW)).toBe(true);
+    expect(isTreeTaskNow(waitOld, NOW)).toBe(false);
+    expect(isTreeTaskNow(waitActive, NOW)).toBe(true);
     expect(isTreeTaskNow(plannedSoon, NOW)).toBe(true);
     expect(isTreeTaskNow(plannedFar, NOW)).toBe(false);
     expect(isTreeTaskNow(recent, NOW)).toBe(true);
@@ -76,10 +82,24 @@ describe("isTreeTaskNow", () => {
 });
 
 describe("buildProjectRightPane", () => {
-  it("caps doing at 4 and future at 3, counts rest, and separates quiet series and shelved", () => {
+  it("groups stopped-session tasks separately, caps doing at 4 and future at 3, and separates quiet series and shelved", () => {
+    const sessionsById = new Map<string, BoardSession>([
+      [
+        "s-stopped",
+        {
+          id: "s-stopped",
+          status: "idle",
+          liveness: "stopped",
+          host_online: true,
+          runner_online: true,
+        } as BoardSession,
+      ],
+    ]);
     const tasks: BoardTask[] = [
-      makeTask("w1", {
-        "omnigent.ai:waiting": { on: "user", note: "Need approval" },
+      makeTask("stop1", {
+        "omnigent.ai:workedBy": [
+          { session: "s-stopped", from: new Date(NOW - HOUR).toISOString() },
+        ],
         "omnigent.ai:group": { id: "A", name: "Alpha" },
       }),
       ...Array.from({ length: 6 }, (_, i) =>
@@ -112,8 +132,8 @@ describe("buildProjectRightPane", () => {
       }),
     ];
 
-    const pane = buildProjectRightPane(tasks, new Map(), NOW);
-    expect(pane.waiting.map((t) => t.uid)).toEqual(["w1"]);
+    const pane = buildProjectRightPane(tasks, new Map(), NOW, sessionsById);
+    expect(pane.stopped.map((t) => t.uid)).toEqual(["stop1"]);
     expect(pane.activeSeries).toHaveLength(1);
     const alpha = pane.activeSeries[0];
     expect(alpha.id).toBe("A");
@@ -239,5 +259,30 @@ describe("buildHierarchyRows & filters & partitionTreeSeries", () => {
     expect(result.active.map((s) => s.id)).toEqual(["A"]);
     expect(result.rest.map((s) => s.id)).toEqual(["B"]);
     expect(result.shelvedOnly.map((s) => s.id)).toEqual(["C"]);
+  });
+
+  it("places active board_mark='shelved' rows in shelved and omits active 'closed' rows from panes", () => {
+    const active = makeTask("t-act", { "omnigent.ai:group": { id: "S1", name: "S1" } });
+    const markedShelved = makeTask("t-sh", { "omnigent.ai:group": { id: "S1", name: "S1" } });
+    const markedClosed = makeTask("t-cl", { "omnigent.ai:group": { id: "S1", name: "S1" } });
+    const marks = new Map([
+      ["feed/t-sh", { board_mark: "shelved" as const, board_mark_active: true }],
+      ["feed/t-cl", { board_mark: "closed" as const, board_mark_active: true }],
+    ]);
+    const proj = buildProjectRightPane(
+      [active, markedShelved, markedClosed],
+      new Map([["S1", "S1"]]),
+      NOW,
+      new Map(),
+      marks,
+    );
+    expect(proj.doingCount).toBe(1);
+    expect(proj.shelved.map((t) => t.uid)).toEqual(["t-sh"]);
+    expect(proj.activeSeries[0]?.allDoing.map((t) => t.uid)).toEqual(["t-act"]);
+
+    const ser = buildSeriesRightPane([active, markedShelved, markedClosed], NOW, new Map(), marks);
+    expect(ser.doingCount).toBe(1);
+    expect(ser.shelved.map((t) => t.uid)).toEqual(["t-sh"]);
+    expect(ser.doingNow.map((t) => t.uid)).toEqual(["t-act"]);
   });
 });

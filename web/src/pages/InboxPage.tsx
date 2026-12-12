@@ -45,14 +45,22 @@
 import type { AutomationFailure } from "@/lib/scheduledTasksApi";
 import { describeRunFailure } from "@/lib/scheduleText";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { isFeatureEnabled } from "@/lib/capabilities";
+import { attentionHubAvailable, isFeatureEnabled } from "@/lib/capabilities";
+import { useViewerId } from "@/hooks/useViewerId";
+import {
+  recordReminderReceipt,
+  useUnifiedSchedule,
+  type ReminderReceiptRecord,
+} from "@/pages/taskBoard/taskAttentionApi";
 import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { useQueries, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangleIcon,
   ArrowRightIcon,
   ArrowUpIcon,
+  BellRingIcon,
   CheckIcon,
+  ClockIcon,
   CircleAlertIcon,
   CircleCheckIcon,
   HandIcon,
@@ -234,6 +242,7 @@ const PREVIEW_MAX_CHARS = 280;
 
 /** One inbox card, tagged by kind, with the epoch-seconds time it sorts and groups by. */
 export type InboxEntry =
+  | { kind: "reminder"; key: string; at: number; item: ReminderReceiptRecord }
   | { kind: "approval"; key: string; at: number; item: InboxItem }
   | { kind: "comment"; key: string; at: number; item: CommentInboxItem }
   | { kind: "unread"; key: string; at: number; item: UnreadInboxItem }
@@ -270,6 +279,12 @@ export function InboxPage() {
   const navigate = useNavigate();
   const serverInfo = useServerInfo();
   const taskDetailsEnabled = isFeatureEnabled(serverInfo, "automations_v2");
+  const hubEnabled = attentionHubAvailable(serverInfo);
+  const viewerId = useViewerId();
+  const remindersAllowed = hubEnabled && identityReady && viewerId !== null;
+  const scheduleQuery = useUnifiedSchedule("user", remindersAllowed);
+  const [resolvedReminderKeys, setResolvedReminderKeys] = useState<Record<string, boolean>>({});
+  const [busyReminderKey, setBusyReminderKey] = useState<string | null>(null);
   const [storedFilter, setFilter] = useState<InboxFilter>(readInboxFilter);
   const {
     available: advisorAvailable,
@@ -338,9 +353,18 @@ export function InboxPage() {
   useMutedProjects();
   const unreadItems = collectUnreadInboxItems(allRows, isConversationUnseen);
   const showApprovals = filter === "all" || filter === "awaiting";
+  const showReminders = filter === "all" || filter === "awaiting";
   // Unread sessions, file comments, and automation results.
   const showUnread = filter === "all" || filter === "unread";
   const showSuggestions = filter !== "awaiting";
+
+  const reminderItems = (
+    remindersAllowed ? (scheduleQuery.data?.unconfirmed_deliveries ?? []) : []
+  ).filter((entry) => {
+    if (entry.target && entry.target !== "user") return false;
+    const key = entry.delivery_id ?? entry.event_id;
+    return Boolean(key) && !resolvedReminderKeys[key];
+  });
 
   // Latest-output preview per unread session. `updated_at` in the key
   // refetches after a new turn; a failed fetch just leaves the row bare.
@@ -388,6 +412,7 @@ export function InboxPage() {
     );
   }, [settledReplyKey, queryClient]);
 
+  const visibleReminders = showReminders ? reminderItems : [];
   const visibleApprovals = showApprovals ? items : [];
   const visibleComments = showUnread ? commentInbox.items : [];
   const visibleUnread = showUnread ? unreadItems : [];
@@ -407,18 +432,22 @@ export function InboxPage() {
         : listedSuggestions
       : [];
   const visibleCount =
+    visibleReminders.length +
     visibleApprovals.length +
     visibleComments.length +
     visibleUnread.length +
     visibleAutomations.length +
     visibleSuggestions.length;
   const totalCount =
+    reminderItems.length +
     items.length +
     commentInbox.items.length +
     unreadItems.length +
     automationInbox.items.length +
     proactiveInbox.items.length;
   const summary = [
+    reminderItems.length > 0 &&
+      (reminderItems.length === 1 ? "1 reminder" : `${reminderItems.length} reminders`),
     items.length > 0 && (items.length === 1 ? "1 approval" : `${items.length} approvals`),
     commentInbox.items.length > 0 &&
       (commentInbox.items.length === 1 ? "1 comment" : `${commentInbox.items.length} comments`),
@@ -531,6 +560,12 @@ export function InboxPage() {
   };
 
   const groups = groupInboxEntries<InboxEntry>([
+    ...visibleReminders.map((item) => ({
+      kind: "reminder" as const,
+      key: `reminder:${item.delivery_id ?? item.event_id}`,
+      at: item.time,
+      item,
+    })),
     ...visibleSuggestions.map((item) => ({
       kind: "suggestion" as const,
       key: `suggestion:${item.id}`,
@@ -562,7 +597,10 @@ export function InboxPage() {
       item,
     })),
   ]);
-  const defaultExpandedKey = items[0] && `approval:${items[0].elicitation.elicitationId}`;
+  const defaultExpandedKey =
+    (items[0] && `approval:${items[0].elicitation.elicitationId}`) ??
+    (visibleReminders[0] &&
+      `reminder:${visibleReminders[0].delivery_id ?? visibleReminders[0].event_id}`);
 
   const snapshotVersionKey = snapshotQueries.map((q) => q.dataUpdatedAt ?? 0).join(",");
   const isFirstRender = useRef(true);
@@ -831,6 +869,80 @@ export function InboxPage() {
                 {action.label}
               </Button>
             ))}
+          </InboxActions>
+        </InboxCard>
+      );
+    }
+    if (entry.kind === "reminder") {
+      const { item } = entry;
+      const receiptKey = item.delivery_id ?? item.event_id;
+      const busy = busyReminderKey === receiptKey;
+      const sendReceipt = async (status: "seen" | "snoozed" | "done") => {
+        if (busy) return;
+        setBusyReminderKey(receiptKey);
+        try {
+          await recordReminderReceipt({
+            ...(item.delivery_id ? { delivery_id: item.delivery_id } : {}),
+            ...(item.reminder_id ? { reminder_id: item.reminder_id } : {}),
+            status,
+            ...(status === "snoozed" ? { snooze_minutes: 30 } : {}),
+          });
+          setResolvedReminderKeys((prev) => ({ ...prev, [receiptKey]: true }));
+          void queryClient.invalidateQueries({ queryKey: ["taskBoard", "schedule"] });
+        } catch (error) {
+          showToast(error instanceof Error ? error.message : "Could not record reminder receipt.");
+        } finally {
+          setBusyReminderKey(null);
+        }
+      };
+      const reminderTitle = item.text || item.ref || "Reminder confirmation";
+      return (
+        <InboxCard
+          key={entry.key}
+          testId="inbox-reminder-item"
+          tile={<KindTile icon={BellRingIcon} tone="yellow" />}
+          kindLabel="Reminder confirmation"
+          title={reminderTitle}
+          preview={item.ref ? `Task ${item.ref}` : undefined}
+          at={entry.at}
+          unread
+          expanded={expanded}
+          onToggle={onToggle}
+        >
+          <p className="text-ui font-medium">{reminderTitle}</p>
+          {item.ref && (
+            <p className="mt-1 text-xs text-muted-foreground">{`Linked item: ${item.ref}`}</p>
+          )}
+          <InboxActions>
+            <Button
+              size="xs"
+              className={PRIMARY_ACTION}
+              disabled={busy}
+              onClick={() => void sendReceipt("seen")}
+              componentId="inbox.reminder.confirm"
+            >
+              <CheckIcon className="size-3.5" /> Confirm
+            </Button>
+            <Button
+              variant="outline"
+              size="xs"
+              className={OUTLINE_ACTION}
+              disabled={busy}
+              onClick={() => void sendReceipt("snoozed")}
+              componentId="inbox.reminder.snooze"
+            >
+              <ClockIcon className="size-3.5" /> Snooze
+            </Button>
+            <Button
+              variant="outline"
+              size="xs"
+              className={OUTLINE_ACTION}
+              disabled={busy}
+              onClick={() => void sendReceipt("done")}
+              componentId="inbox.reminder.done"
+            >
+              <CircleCheckIcon className="size-3.5" /> Done
+            </Button>
           </InboxActions>
         </InboxCard>
       );

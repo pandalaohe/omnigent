@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   ActivityIcon,
@@ -14,6 +22,7 @@ import {
   FolderTreeIcon,
   HandIcon,
   PackageCheckIcon,
+  PauseCircleIcon,
   SearchIcon,
   StarIcon,
   XIcon,
@@ -51,6 +60,7 @@ import {
   DONE_PAGE,
   DONE_RECENT_WINDOW_MS,
   DONE_TOP,
+  activeTaskBoardMark,
   buildHierarchyRows,
   buildProjectRightPane,
   buildSeriesRightPane,
@@ -99,11 +109,17 @@ const EMPTY_PROJECTS: TreeProjectNode[] = [];
 const EMPTY_FOLLOWS: TaskBoardFollow[] = [];
 const EMPTY_FILTERS: BoardFilters = {};
 
+const TreeAttentionContext = createContext<ReadonlyMap<string, AttentionRowRecord> | undefined>(
+  undefined,
+);
+
 const stateIcons: Record<RouteState, typeof ActivityIcon> = {
   done: CircleCheckIcon,
   ready: PackageCheckIcon,
   running: ActivityIcon,
   user: HandIcon,
+  stopped: PauseCircleIcon,
+  scheduled: CalendarClockIcon,
   failed: CircleXIcon,
   blocked: BanIcon,
   queued: ClockIcon,
@@ -232,9 +248,11 @@ function TaskTreeRow({
     set.add(id);
     return set;
   }, [ancestors, id]);
+  const attentionByRef = useContext(TreeAttentionContext);
+  const boardMark = activeTaskBoardMark(task, attentionByRef);
   const isExpanded = expandedIds.has(id);
-  const state = routeState(task);
-  const cls = treeRowClass(task, now);
+  const state = routeState(task, sessionsById, now, boardMark);
+  const cls = treeRowClass(task, now, sessionsById, boardMark);
   const Icon = stateIcons[state];
   const rawKey = task["omnigent.ai:key"]?.trim() || "";
   const clippedKey = rawKey ? clipDisplayColumns(rawKey, 20) : "";
@@ -585,7 +603,7 @@ export interface TaskBoardRoutesProps {
   attentionByRef?: Map<string, AttentionRowRecord>;
   onSelect: (task: BoardTask, contextTasks?: BoardTask[]) => void;
   onSelectTaskRef?: (target: TimelineTarget) => void;
-  onScopeTasksChange?: (tasks: BoardTask[]) => void;
+  onScopeTasksChange?: (tasks: BoardTask[], ready: boolean) => void;
   onExpandTimeline?: (projectKey: string | null, seriesId?: string | null) => void;
   onOpenHistory?: (projectKey: string, groupId: string) => void;
 }
@@ -777,6 +795,11 @@ export function TaskBoardRoutes({
       ),
     [seriesDoneInitialQuery.data?.entries, hiddenSet],
   );
+  const scopeTasksReady = parentFilterId
+    ? !parentFamilyQuery.isPending
+    : activeProject === null
+      ? !treeQuery.isPending
+      : !scopeOpenQuery.isPending && (activeGroup === null || !seriesDoneInitialQuery.isPending);
 
   // Report currently loaded tasks upward so SidePanel and waiting badge stay populated with 0 extra calls.
   useEffect(() => {
@@ -786,17 +809,18 @@ export function TaskBoardRoutes({
         ...(parentFamilyQuery.data.parent ? [parentFamilyQuery.data.parent] : []),
         ...parentFamilyQuery.data.children,
       ];
-      onScopeTasksChange(fam);
+      onScopeTasksChange(fam, scopeTasksReady);
       return;
     }
     const merged = [...rawScopeOpenTasks, ...rawSeriesDoneInitial];
-    onScopeTasksChange(merged);
+    onScopeTasksChange(merged, scopeTasksReady);
   }, [
     onScopeTasksChange,
     parentFilterId,
     parentFamilyQuery.data,
     rawScopeOpenTasks,
     rawSeriesDoneInitial,
+    scopeTasksReady,
   ]);
 
   const sessionsById = useMemo(
@@ -863,10 +887,18 @@ export function TaskBoardRoutes({
 
   const filteredOpenTasks = useMemo(
     () =>
-      rawScopeOpenTasks.filter((task) =>
-        matchesTreeFilters(task, activeFilters, filterOptions.childrenByParentId, sessionsById),
+      rawScopeOpenTasks.filter(
+        (task) =>
+          activeTaskBoardMark(task, attentionByRef) !== "closed" &&
+          matchesTreeFilters(task, activeFilters, filterOptions.childrenByParentId, sessionsById),
       ),
-    [rawScopeOpenTasks, activeFilters, filterOptions.childrenByParentId, sessionsById],
+    [
+      rawScopeOpenTasks,
+      attentionByRef,
+      activeFilters,
+      filterOptions.childrenByParentId,
+      sessionsById,
+    ],
   );
 
   const scopeChildrenByParentId = useMemo(
@@ -884,13 +916,24 @@ export function TaskBoardRoutes({
 
   const projectPane = useMemo(
     () =>
-      activeGroup === null ? buildProjectRightPane(filteredOpenTasks, seriesNamesMap, now) : null,
-    [activeGroup, filteredOpenTasks, seriesNamesMap, now],
+      activeGroup === null
+        ? buildProjectRightPane(
+            filteredOpenTasks,
+            seriesNamesMap,
+            now,
+            sessionsById,
+            attentionByRef,
+          )
+        : null,
+    [activeGroup, filteredOpenTasks, seriesNamesMap, now, sessionsById, attentionByRef],
   );
 
   const seriesPane = useMemo(
-    () => (activeGroup !== null ? buildSeriesRightPane(filteredOpenTasks, now) : null),
-    [activeGroup, filteredOpenTasks, now],
+    () =>
+      activeGroup !== null
+        ? buildSeriesRightPane(filteredOpenTasks, now, sessionsById, attentionByRef)
+        : null,
+    [activeGroup, filteredOpenTasks, now, sessionsById, attentionByRef],
   );
 
   const seriesDoneSplit = useMemo(() => {
@@ -1164,10 +1207,10 @@ export function TaskBoardRoutes({
         >
           <span className="tb-tree-node-name">{label}</span>
           <span className="tb-tree-node-counts">
-            {(ser.wait ?? 0) > 0 && (
-              <span className="tb-tree-cnt tone-wait">
-                <HandIcon className="size-3" aria-hidden="true" />
-                {formatNumber(ser.wait!)}
+            {(ser.stopped ?? 0) > 0 && (
+              <span className="tb-tree-cnt tone-stall" title={t("tree.stoppedTitle")}>
+                <PauseCircleIcon className="size-3" aria-hidden="true" />
+                {formatNumber(ser.stopped!)}
               </span>
             )}
             {(ser.run ?? 0) > 0 && (
@@ -1357,653 +1400,597 @@ export function TaskBoardRoutes({
   };
 
   return (
-    <section
-      className={`tb-tree ${density === "compact" ? "compact" : ""}`}
-      aria-label={t("view.routes")}
-    >
-      <div className="tb-tree-bar">
-        <div className="tb-tree-search">
-          <SearchIcon className="size-3.5 tb-tree-search-icon" aria-hidden="true" />
-          {hasActiveFilterChips && (
-            <div className="tb-tree-chips">
-              {filters.host && (
-                <span className="tb-tree-chip">
-                  <span>{filters.host}</span>
-                  <button
-                    type="button"
-                    aria-label={t("tree.removeFilter", { label: t("filter.host") })}
-                    onClick={() => onFilterChange?.({ ...filters, host: undefined })}
-                  >
-                    <XIcon className="size-3" aria-hidden="true" />
-                  </button>
-                </span>
-              )}
-              {filters.agent && (
-                <span className="tb-tree-chip">
-                  <span>{filters.agent}</span>
-                  <button
-                    type="button"
-                    aria-label={t("tree.removeFilter", { label: t("filter.agent") })}
-                    onClick={() => onFilterChange?.({ ...filters, agent: undefined })}
-                  >
-                    <XIcon className="size-3" aria-hidden="true" />
-                  </button>
-                </span>
-              )}
-              {filters.parent && (
-                <span className="tb-tree-chip">
-                  <span>{t("filter.parent")}</span>
-                  <button
-                    type="button"
-                    aria-label={t("tree.removeFilter", { label: t("filter.parent") })}
-                    onClick={() => onFilterChange?.({ ...filters, parent: undefined })}
-                  >
-                    <XIcon className="size-3" aria-hidden="true" />
-                  </button>
-                </span>
-              )}
-              {watchingOnly && (
-                <span className="tb-tree-chip">
-                  <span>{t("tree.watchingFilter", { count: watchedRefs.size })}</span>
-                  <button
-                    type="button"
-                    aria-label={t("tree.removeFilter", {
-                      label: t("tree.watchingFilter", { count: watchedRefs.size }),
-                    })}
-                    onClick={() => setWatchingOnly(false)}
-                  >
-                    <XIcon className="size-3" aria-hidden="true" />
-                  </button>
-                </span>
-              )}
-            </div>
-          )}
-          <input
-            type="search"
-            value={searchText}
-            placeholder={t("tree.searchPlaceholder")}
-            aria-label={t("tree.searchLabel")}
-            onChange={(event) => setSearchText(event.target.value)}
-          />
+    <TreeAttentionContext.Provider value={attentionByRef}>
+      <section
+        className={`tb-tree ${density === "compact" ? "compact" : ""}`}
+        aria-label={t("view.routes")}
+      >
+        <div className="tb-tree-bar">
+          <div className="tb-tree-search">
+            <SearchIcon className="size-3.5 tb-tree-search-icon" aria-hidden="true" />
+            {hasActiveFilterChips && (
+              <div className="tb-tree-chips">
+                {filters.host && (
+                  <span className="tb-tree-chip">
+                    <span>{filters.host}</span>
+                    <button
+                      type="button"
+                      aria-label={t("tree.removeFilter", { label: t("filter.host") })}
+                      onClick={() => onFilterChange?.({ ...filters, host: undefined })}
+                    >
+                      <XIcon className="size-3" aria-hidden="true" />
+                    </button>
+                  </span>
+                )}
+                {filters.agent && (
+                  <span className="tb-tree-chip">
+                    <span>{filters.agent}</span>
+                    <button
+                      type="button"
+                      aria-label={t("tree.removeFilter", { label: t("filter.agent") })}
+                      onClick={() => onFilterChange?.({ ...filters, agent: undefined })}
+                    >
+                      <XIcon className="size-3" aria-hidden="true" />
+                    </button>
+                  </span>
+                )}
+                {filters.parent && (
+                  <span className="tb-tree-chip">
+                    <span>{t("filter.parent")}</span>
+                    <button
+                      type="button"
+                      aria-label={t("tree.removeFilter", { label: t("filter.parent") })}
+                      onClick={() => onFilterChange?.({ ...filters, parent: undefined })}
+                    >
+                      <XIcon className="size-3" aria-hidden="true" />
+                    </button>
+                  </span>
+                )}
+                {watchingOnly && (
+                  <span className="tb-tree-chip">
+                    <span>{t("tree.watchingFilter", { count: watchedRefs.size })}</span>
+                    <button
+                      type="button"
+                      aria-label={t("tree.removeFilter", {
+                        label: t("tree.watchingFilter", { count: watchedRefs.size }),
+                      })}
+                      onClick={() => setWatchingOnly(false)}
+                    >
+                      <XIcon className="size-3" aria-hidden="true" />
+                    </button>
+                  </span>
+                )}
+              </div>
+            )}
+            <input
+              type="search"
+              value={searchText}
+              placeholder={t("tree.searchPlaceholder")}
+              aria-label={t("tree.searchLabel")}
+              onChange={(event) => setSearchText(event.target.value)}
+            />
+          </div>
+
+          <div className="tb-tree-controls">
+            <label className="tb-tree-select">
+              <span>{t("filter.parent")}</span>
+              <select
+                aria-label={t("filter.parent")}
+                value={filters.parent ?? ""}
+                onChange={(event) =>
+                  onFilterChange?.({ ...filters, parent: event.target.value || undefined })
+                }
+              >
+                <option value="">{t("filter.all")}</option>
+                {filterOptions.parents.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="tb-tree-select">
+              <span>{t("filter.host")}</span>
+              <select
+                aria-label={t("filter.host")}
+                value={filters.host ?? ""}
+                onChange={(event) =>
+                  onFilterChange?.({ ...filters, host: event.target.value || undefined })
+                }
+              >
+                <option value="">{t("filter.all")}</option>
+                {filterOptions.hosts.map((host) => (
+                  <option key={host} value={host}>
+                    {host}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="tb-tree-select">
+              <span>{t("filter.agent")}</span>
+              <select
+                aria-label={t("filter.agent")}
+                value={filters.agent ?? ""}
+                onChange={(event) =>
+                  onFilterChange?.({ ...filters, agent: event.target.value || undefined })
+                }
+              >
+                <option value="">{t("filter.all")}</option>
+                {filterOptions.agents.map((agent) => (
+                  <option key={agent} value={agent}>
+                    {agent}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            {nativeAttentionOn && (
+              <button
+                type="button"
+                className={`tb-ov-btn ${watchingOnly ? "active" : ""}`}
+                aria-pressed={watchingOnly}
+                onClick={() => setWatchingOnly((v) => !v)}
+              >
+                {t("tree.watchingFilter", { count: watchedRefs.size })}
+              </button>
+            )}
+
+            <Segmented
+              label={t("tree.densityLabel")}
+              value={density}
+              onChange={(value) => setDensity(value)}
+              options={[
+                { value: "final", label: t("tree.densityComfortable") },
+                { value: "compact", label: t("tree.densityCompact") },
+              ]}
+            />
+          </div>
         </div>
 
-        <div className="tb-tree-controls">
-          <label className="tb-tree-select">
-            <span>{t("filter.parent")}</span>
-            <select
-              aria-label={t("filter.parent")}
-              value={filters.parent ?? ""}
-              onChange={(event) =>
-                onFilterChange?.({ ...filters, parent: event.target.value || undefined })
-              }
-            >
-              <option value="">{t("filter.all")}</option>
-              {filterOptions.parents.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.label}
-                </option>
-              ))}
-            </select>
-          </label>
+        {nativeAttentionOn && (
+          <div className="tb-tree-create-row">
+            <TaskNativeCreate
+              sessions={sessions}
+              defaultProjectId={nativeDefaultProjectId}
+              onCreated={() => {
+                void treeQuery.refetch();
+                void scopeOpenQuery.refetch();
+              }}
+            />
+          </div>
+        )}
 
-          <label className="tb-tree-select">
-            <span>{t("filter.host")}</span>
-            <select
-              aria-label={t("filter.host")}
-              value={filters.host ?? ""}
-              onChange={(event) =>
-                onFilterChange?.({ ...filters, host: event.target.value || undefined })
-              }
-            >
-              <option value="">{t("filter.all")}</option>
-              {filterOptions.hosts.map((host) => (
-                <option key={host} value={host}>
-                  {host}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          <label className="tb-tree-select">
-            <span>{t("filter.agent")}</span>
-            <select
-              aria-label={t("filter.agent")}
-              value={filters.agent ?? ""}
-              onChange={(event) =>
-                onFilterChange?.({ ...filters, agent: event.target.value || undefined })
-              }
-            >
-              <option value="">{t("filter.all")}</option>
-              {filterOptions.agents.map((agent) => (
-                <option key={agent} value={agent}>
-                  {agent}
-                </option>
-              ))}
-            </select>
-          </label>
-
-          {nativeAttentionOn && (
-            <button
-              type="button"
-              className={`tb-ov-btn ${watchingOnly ? "active" : ""}`}
-              aria-pressed={watchingOnly}
-              onClick={() => setWatchingOnly((v) => !v)}
-            >
-              {t("tree.watchingFilter", { count: watchedRefs.size })}
-            </button>
-          )}
-
-          <Segmented
-            label={t("tree.densityLabel")}
-            value={density}
-            onChange={(value) => setDensity(value)}
-            options={[
-              { value: "final", label: t("tree.densityComfortable") },
-              { value: "compact", label: t("tree.densityCompact") },
-            ]}
-          />
-        </div>
-      </div>
-
-      {nativeAttentionOn && (
-        <div className="tb-tree-create-row">
-          <TaskNativeCreate
-            sessions={sessions}
-            defaultProjectId={nativeDefaultProjectId}
-            onCreated={() => {
-              void treeQuery.refetch();
-              void scopeOpenQuery.refetch();
-            }}
-          />
-        </div>
-      )}
-
-      {treeQuery.isError && !treeQuery.data ? (
-        <div role="alert" className="tb-read-error">
-          <span>{t("tree.loadFailed")}</span>
-          <Button size="sm" variant="ghost" onClick={() => void treeQuery.refetch()}>
-            {t("board.retry")}
-          </Button>
-        </div>
-      ) : treeQuery.isPending && !treeQuery.data ? (
-        <Spinner aria-label={t("board.loading")} className="mx-auto my-12 size-5" />
-      ) : projects.length === 0 && follows.length === 0 && displayedNotices.length === 0 ? (
-        <section className="tb-empty">
-          <h2>{t("board.empty")}</h2>
-          <p>{t("sources.empty")}</p>
-          <Link {...boardExitProps()} to="/settings/general#task-board-settings">
-            {t("sources.openSettings")}
-          </Link>
-        </section>
-      ) : (
-        <div
-          ref={container}
-          className="tb-tree-layout"
-          style={{ "--tb-tree-width": `${resize.width}px` } as React.CSSProperties}
-        >
-          <nav
-            className={`tb-tree-nav ${mobileTreeOpen ? "mopen" : ""}`}
-            aria-label={t("tree.navLabel")}
+        {treeQuery.isError && !treeQuery.data ? (
+          <div role="alert" className="tb-read-error">
+            <span>{t("tree.loadFailed")}</span>
+            <Button size="sm" variant="ghost" onClick={() => void treeQuery.refetch()}>
+              {t("board.retry")}
+            </Button>
+          </div>
+        ) : treeQuery.isPending && !treeQuery.data ? (
+          <Spinner aria-label={t("board.loading")} className="mx-auto my-12 size-5" />
+        ) : projects.length === 0 && follows.length === 0 && displayedNotices.length === 0 ? (
+          <section className="tb-empty">
+            <h2>{t("board.empty")}</h2>
+            <p>{t("sources.empty")}</p>
+            <Link {...boardExitProps()} to="/settings/general#task-board-settings">
+              {t("sources.openSettings")}
+            </Link>
+          </section>
+        ) : (
+          <div
+            ref={container}
+            className="tb-tree-layout"
+            style={{ "--tb-tree-width": `${resize.width}px` } as React.CSSProperties}
           >
-            <div className="tb-tree-resize">
-              <PaneResizeHandle resize={resize} grip />
-            </div>
-            <div className="tb-tree-follows-slot" data-tree-follows-slot="true">
-              <section className="tb-tree-follows" aria-label={t("tree.followsHeading")}>
-                <div className="tb-tree-sec-head">
-                  <StarIcon className="size-3.5" aria-hidden="true" />
-                  <span>{t("tree.followsHeading")}</span>
-                </div>
-                {follows.length > 0 ? (
-                  follows.map((follow) => {
-                    const projNode = projects.find((p) => p.key === follow.project_key);
-                    const serNode =
-                      follow.scope_kind === "series"
-                        ? projNode?.series.find((s) => s.id === (follow.group_id ?? ""))
-                        : undefined;
-                    const fullName =
-                      follow.scope_kind === "project"
-                        ? displayProjectName(
-                            projNode ?? (follow.label ? { name: follow.label } : undefined),
-                            follow.project_key,
-                          )
-                        : displaySeriesName(follow.group_id ?? "", serNode?.name ?? follow.label);
-                    const label =
-                      follow.scope_kind === "series" ? clipDisplayColumns(fullName, 20) : fullName;
-                    const isCurrent =
-                      !parentFilterId &&
-                      activeProject === follow.project_key &&
-                      (follow.scope_kind === "project"
-                        ? activeGroup === null
-                        : activeGroup === (follow.group_id ?? ""));
-                    const waitCount =
-                      follow.scope_kind === "project"
-                        ? (projNode?.wait ?? 0)
-                        : (serNode?.wait ?? 0);
-                    const mainCount =
-                      follow.scope_kind === "project"
-                        ? projNode?.nowComputed && projNode.now !== null
-                          ? projNode.now
-                          : (projNode?.open ?? 0)
-                        : projNode?.nowComputed &&
-                            serNode?.now !== null &&
-                            serNode?.now !== undefined
-                          ? serNode.now
-                          : (serNode?.open ?? 0);
+            <nav
+              className={`tb-tree-nav ${mobileTreeOpen ? "mopen" : ""}`}
+              aria-label={t("tree.navLabel")}
+            >
+              <div className="tb-tree-resize">
+                <PaneResizeHandle resize={resize} grip />
+              </div>
+              <div className="tb-tree-follows-slot" data-tree-follows-slot="true">
+                <section className="tb-tree-follows" aria-label={t("tree.followsHeading")}>
+                  <div className="tb-tree-sec-head">
+                    <StarIcon className="size-3.5" aria-hidden="true" />
+                    <span>{t("tree.followsHeading")}</span>
+                  </div>
+                  {follows.length > 0 ? (
+                    follows.map((follow) => {
+                      const projNode = projects.find((p) => p.key === follow.project_key);
+                      const serNode =
+                        follow.scope_kind === "series"
+                          ? projNode?.series.find((s) => s.id === (follow.group_id ?? ""))
+                          : undefined;
+                      const fullName =
+                        follow.scope_kind === "project"
+                          ? displayProjectName(
+                              projNode ?? (follow.label ? { name: follow.label } : undefined),
+                              follow.project_key,
+                            )
+                          : displaySeriesName(follow.group_id ?? "", serNode?.name ?? follow.label);
+                      const label =
+                        follow.scope_kind === "series"
+                          ? clipDisplayColumns(fullName, 20)
+                          : fullName;
+                      const isCurrent =
+                        !parentFilterId &&
+                        activeProject === follow.project_key &&
+                        (follow.scope_kind === "project"
+                          ? activeGroup === null
+                          : activeGroup === (follow.group_id ?? ""));
+                      const waitCount =
+                        follow.scope_kind === "project"
+                          ? (projNode?.wait ?? 0)
+                          : (serNode?.wait ?? 0);
+                      const mainCount =
+                        follow.scope_kind === "project"
+                          ? projNode?.nowComputed && projNode.now !== null
+                            ? projNode.now
+                            : (projNode?.open ?? 0)
+                          : projNode?.nowComputed &&
+                              serNode?.now !== null &&
+                              serNode?.now !== undefined
+                            ? serNode.now
+                            : (serNode?.open ?? 0);
+                      return (
+                        <div
+                          key={`${follow.scope_kind}:${follow.scope_id}`}
+                          className="tb-tree-node-row"
+                        >
+                          <button
+                            type="button"
+                            className={`tb-tree-node tb-tree-follow-node ${isCurrent ? "current" : ""}`}
+                            aria-current={isCurrent ? "page" : undefined}
+                            title={
+                              follow.keep_until_new
+                                ? `${fullName} · ${t("tree.followKeptHint")}`
+                                : fullName
+                            }
+                            style={
+                              { "--pc": projectColor(follow.project_key) } as React.CSSProperties
+                            }
+                            onClick={() =>
+                              follow.scope_kind === "project"
+                                ? selectProject(follow.project_key)
+                                : selectSeries(follow.project_key, follow.group_id ?? "")
+                            }
+                          >
+                            <span className="tb-tree-proj-dot" aria-hidden="true" />
+                            <span className="tb-tree-node-name">{label}</span>
+                            <span className="tb-tree-node-counts">
+                              {waitCount > 0 && (
+                                <span className="tb-tree-cnt tone-wait">
+                                  <HandIcon className="size-3" aria-hidden="true" />
+                                  {formatNumber(waitCount)}
+                                </span>
+                              )}
+                              <span className="tb-tree-cnt-muted">{formatNumber(mainCount)}</span>
+                            </span>
+                          </button>
+                          {renderStarButton(follow.scope_kind, follow.scope_id, fullName)}
+                        </div>
+                      );
+                    })
+                  ) : (
+                    <p className="tb-tree-follows-empty">{t("tree.followsEmpty")}</p>
+                  )}
+                  {displayedNotices.map((notice) => {
+                    const rawName =
+                      notice.scope_kind === "project"
+                        ? notice.label || displayProjectName(undefined, notice.project_key)
+                        : displaySeriesName(notice.group_id ?? "", notice.label);
+                    const displayName =
+                      notice.scope_kind === "series" ? clipDisplayColumns(rawName, 20) : rawName;
                     return (
-                      <div
-                        key={`${follow.scope_kind}:${follow.scope_id}`}
-                        className="tb-tree-node-row"
-                      >
+                      <FollowNoticeRow
+                        key={`${notice.id}@${notice.time}`}
+                        notice={notice}
+                        displayName={displayName}
+                        undoDisabled={
+                          pendingFollowKey === `${notice.scope_kind}:${notice.scope_id}`
+                        }
+                        dismissDisabled={dismissingNoticeId === notice.id}
+                        onUndo={(n) => void handleUndoNotice(n)}
+                        onDismiss={(n) => void handleDismissNotice(n)}
+                        onMounted={handleAckMountedNotice}
+                      />
+                    );
+                  })}
+                </section>
+              </div>
+              <button
+                type="button"
+                className="tb-tree-mobile-toggle"
+                aria-expanded={mobileTreeOpen}
+                onClick={() => setMobileTreeOpen((open) => !open)}
+              >
+                <FolderTreeIcon className="size-4" aria-hidden="true" />
+                <span className="tb-tree-mobile-label">
+                  {t("tree.mobileSwitcher", { label: mobileCurrentLabel })}
+                </span>
+                <ChevronRightIcon
+                  className={`size-4 tb-tree-chev ${mobileTreeOpen ? "rot" : ""}`}
+                  aria-hidden="true"
+                />
+              </button>
+
+              <div className="tb-tree-projects">
+                <div className="tb-tree-sec-head">
+                  <FolderTreeIcon className="size-3.5" aria-hidden="true" />
+                  <span>{t("tree.projectsHeading")}</span>
+                  <span className="tb-tree-sec-hint">{t("tree.projectsHint")}</span>
+                </div>
+
+                {projects.length === 0 && <p className="tb-tree-empty">{t("tree.empty")}</p>}
+
+                {projects.map((proj) => {
+                  const isOpen = activeProject === proj.key;
+                  const isProjSelected = isOpen && activeGroup === null && !parentFilterId;
+                  const name = displayProjectName(proj, proj.key);
+                  const partitioned = isOpen
+                    ? partitionTreeSeries(proj.series, proj.nowComputed)
+                    : null;
+
+                  return (
+                    <div key={proj.key} className={`tb-tree-proj ${isOpen ? "open" : ""}`}>
+                      <div className="tb-tree-node-row">
                         <button
                           type="button"
-                          className={`tb-tree-node tb-tree-follow-node ${isCurrent ? "current" : ""}`}
-                          aria-current={isCurrent ? "page" : undefined}
-                          title={
-                            follow.keep_until_new
-                              ? `${fullName} · ${t("tree.followKeptHint")}`
-                              : fullName
-                          }
-                          style={
-                            { "--pc": projectColor(follow.project_key) } as React.CSSProperties
-                          }
-                          onClick={() =>
-                            follow.scope_kind === "project"
-                              ? selectProject(follow.project_key)
-                              : selectSeries(follow.project_key, follow.group_id ?? "")
-                          }
+                          className={`tb-tree-node tb-tree-proj-node ${isProjSelected ? "current" : ""}`}
+                          aria-expanded={isOpen}
+                          aria-current={isProjSelected ? "page" : undefined}
+                          style={{ "--pc": projectColor(proj.key) } as React.CSSProperties}
+                          onClick={() => selectProject(proj.key)}
                         >
+                          <ChevronRightIcon
+                            className={`size-3.5 tb-tree-chev ${isOpen ? "rot" : ""}`}
+                            aria-hidden="true"
+                          />
                           <span className="tb-tree-proj-dot" aria-hidden="true" />
-                          <span className="tb-tree-node-name">{label}</span>
+                          <span className="tb-tree-node-name" title={name}>
+                            {name}
+                          </span>
                           <span className="tb-tree-node-counts">
-                            {waitCount > 0 && (
-                              <span className="tb-tree-cnt tone-wait">
-                                <HandIcon className="size-3" aria-hidden="true" />
-                                {formatNumber(waitCount)}
+                            {(proj.stopped ?? 0) > 0 && (
+                              <span
+                                className="tb-tree-cnt tone-stall"
+                                title={t("tree.stoppedTitle")}
+                              >
+                                <PauseCircleIcon className="size-3" aria-hidden="true" />
+                                {formatNumber(proj.stopped!)}
                               </span>
                             )}
-                            <span className="tb-tree-cnt-muted">{formatNumber(mainCount)}</span>
+                            {(proj.run ?? 0) > 0 && (
+                              <span className="tb-tree-cnt tone-run">
+                                <ActivityIcon className="size-3" aria-hidden="true" />
+                                {formatNumber(proj.run!)}
+                              </span>
+                            )}
+                            <span className="tb-tree-cnt-muted">
+                              {formatNumber(
+                                proj.nowComputed && proj.now !== null ? proj.now : proj.open,
+                              )}
+                            </span>
                           </span>
                         </button>
-                        {renderStarButton(follow.scope_kind, follow.scope_id, fullName)}
+                        {renderStarButton("project", makeFollowScopeId("project", proj.key), name)}
                       </div>
-                    );
-                  })
-                ) : (
-                  <p className="tb-tree-follows-empty">{t("tree.followsEmpty")}</p>
-                )}
-                {displayedNotices.map((notice) => {
-                  const rawName =
-                    notice.scope_kind === "project"
-                      ? notice.label || displayProjectName(undefined, notice.project_key)
-                      : displaySeriesName(notice.group_id ?? "", notice.label);
-                  const displayName =
-                    notice.scope_kind === "series" ? clipDisplayColumns(rawName, 20) : rawName;
-                  return (
-                    <FollowNoticeRow
-                      key={`${notice.id}@${notice.time}`}
-                      notice={notice}
-                      displayName={displayName}
-                      undoDisabled={pendingFollowKey === `${notice.scope_kind}:${notice.scope_id}`}
-                      dismissDisabled={dismissingNoticeId === notice.id}
-                      onUndo={(n) => void handleUndoNotice(n)}
-                      onDismiss={(n) => void handleDismissNotice(n)}
-                      onMounted={handleAckMountedNotice}
-                    />
+
+                      {isOpen && partitioned && (
+                        <div className="tb-tree-series-list">
+                          {partitioned.active.map((ser) => renderSeriesTreeButton(proj, ser))}
+                          {partitioned.rest.length > 0 && (
+                            <TaskBoardFold
+                              id={`tree-rest:${proj.key}`}
+                              defaultOpen={partitioned.rest.some((s) => s.id === activeGroup)}
+                              summary={t("tree.restSeries", { count: partitioned.rest.length })}
+                            >
+                              {partitioned.rest.map((ser) => renderSeriesTreeButton(proj, ser))}
+                            </TaskBoardFold>
+                          )}
+                          {partitioned.shelvedOnly.length > 0 && (
+                            <TaskBoardFold
+                              id={`tree-shelf:${proj.key}`}
+                              defaultOpen={partitioned.shelvedOnly.some(
+                                (s) => s.id === activeGroup,
+                              )}
+                              summary={t("tree.shelvedSeries", {
+                                count: partitioned.shelvedOnly.length,
+                              })}
+                            >
+                              {partitioned.shelvedOnly.map((ser) => {
+                                const fullName = displaySeriesName(ser.id, ser.name);
+                                const isCurrent = activeGroup === ser.id;
+                                const seriesScopeId = makeFollowScopeId("series", proj.key, ser.id);
+                                return (
+                                  <div key={ser.id} className="tb-tree-node-row">
+                                    <button
+                                      type="button"
+                                      className={`tb-tree-node tb-tree-ser-node ${isCurrent ? "current" : ""}`}
+                                      title={fullName}
+                                      onClick={() => selectSeries(proj.key, ser.id)}
+                                    >
+                                      <span className="tb-tree-node-name">
+                                        {clipDisplayColumns(fullName, 20)}
+                                      </span>
+                                      <span className="tb-tree-cnt-muted">
+                                        {t("tree.shelvedCount", { count: ser.shelved ?? ser.open })}
+                                      </span>
+                                    </button>
+                                    {renderStarButton("series", seriesScopeId, fullName)}
+                                  </div>
+                                );
+                              })}
+                            </TaskBoardFold>
+                          )}
+                        </div>
+                      )}
+                    </div>
                   );
                 })}
-              </section>
-            </div>
-            <button
-              type="button"
-              className="tb-tree-mobile-toggle"
-              aria-expanded={mobileTreeOpen}
-              onClick={() => setMobileTreeOpen((open) => !open)}
-            >
-              <FolderTreeIcon className="size-4" aria-hidden="true" />
-              <span className="tb-tree-mobile-label">
-                {t("tree.mobileSwitcher", { label: mobileCurrentLabel })}
-              </span>
-              <ChevronRightIcon
-                className={`size-4 tb-tree-chev ${mobileTreeOpen ? "rot" : ""}`}
-                aria-hidden="true"
-              />
-            </button>
-
-            <div className="tb-tree-projects">
-              <div className="tb-tree-sec-head">
-                <FolderTreeIcon className="size-3.5" aria-hidden="true" />
-                <span>{t("tree.projectsHeading")}</span>
-                <span className="tb-tree-sec-hint">{t("tree.projectsHint")}</span>
               </div>
+            </nav>
 
-              {projects.length === 0 && <p className="tb-tree-empty">{t("tree.empty")}</p>}
-
-              {projects.map((proj) => {
-                const isOpen = activeProject === proj.key;
-                const isProjSelected = isOpen && activeGroup === null && !parentFilterId;
-                const name = displayProjectName(proj, proj.key);
-                const partitioned = isOpen
-                  ? partitionTreeSeries(proj.series, proj.nowComputed)
-                  : null;
-
-                return (
-                  <div key={proj.key} className={`tb-tree-proj ${isOpen ? "open" : ""}`}>
-                    <div className="tb-tree-node-row">
-                      <button
-                        type="button"
-                        className={`tb-tree-node tb-tree-proj-node ${isProjSelected ? "current" : ""}`}
-                        aria-expanded={isOpen}
-                        aria-current={isProjSelected ? "page" : undefined}
-                        style={{ "--pc": projectColor(proj.key) } as React.CSSProperties}
-                        onClick={() => selectProject(proj.key)}
-                      >
-                        <ChevronRightIcon
-                          className={`size-3.5 tb-tree-chev ${isOpen ? "rot" : ""}`}
-                          aria-hidden="true"
-                        />
-                        <span className="tb-tree-proj-dot" aria-hidden="true" />
-                        <span className="tb-tree-node-name" title={name}>
-                          {name}
-                        </span>
-                        <span className="tb-tree-node-counts">
-                          {(proj.wait ?? 0) > 0 && (
-                            <span className="tb-tree-cnt tone-wait">
-                              <HandIcon className="size-3" aria-hidden="true" />
-                              {formatNumber(proj.wait!)}
-                            </span>
-                          )}
-                          {(proj.run ?? 0) > 0 && (
-                            <span className="tb-tree-cnt tone-run">
-                              <ActivityIcon className="size-3" aria-hidden="true" />
-                              {formatNumber(proj.run!)}
-                            </span>
-                          )}
-                          <span className="tb-tree-cnt-muted">
-                            {formatNumber(
-                              proj.nowComputed && proj.now !== null ? proj.now : proj.open,
-                            )}
-                          </span>
-                        </span>
-                      </button>
-                      {renderStarButton("project", makeFollowScopeId("project", proj.key), name)}
-                    </div>
-
-                    {isOpen && partitioned && (
-                      <div className="tb-tree-series-list">
-                        {partitioned.active.map((ser) => renderSeriesTreeButton(proj, ser))}
-                        {partitioned.rest.length > 0 && (
-                          <TaskBoardFold
-                            id={`tree-rest:${proj.key}`}
-                            defaultOpen={partitioned.rest.some((s) => s.id === activeGroup)}
-                            summary={t("tree.restSeries", { count: partitioned.rest.length })}
-                          >
-                            {partitioned.rest.map((ser) => renderSeriesTreeButton(proj, ser))}
-                          </TaskBoardFold>
-                        )}
-                        {partitioned.shelvedOnly.length > 0 && (
-                          <TaskBoardFold
-                            id={`tree-shelf:${proj.key}`}
-                            defaultOpen={partitioned.shelvedOnly.some((s) => s.id === activeGroup)}
-                            summary={t("tree.shelvedSeries", {
-                              count: partitioned.shelvedOnly.length,
-                            })}
-                          >
-                            {partitioned.shelvedOnly.map((ser) => {
-                              const fullName = displaySeriesName(ser.id, ser.name);
-                              const isCurrent = activeGroup === ser.id;
-                              const seriesScopeId = makeFollowScopeId("series", proj.key, ser.id);
-                              return (
-                                <div key={ser.id} className="tb-tree-node-row">
-                                  <button
-                                    type="button"
-                                    className={`tb-tree-node tb-tree-ser-node ${isCurrent ? "current" : ""}`}
-                                    title={fullName}
-                                    onClick={() => selectSeries(proj.key, ser.id)}
-                                  >
-                                    <span className="tb-tree-node-name">
-                                      {clipDisplayColumns(fullName, 20)}
-                                    </span>
-                                    <span className="tb-tree-cnt-muted">
-                                      {t("tree.shelvedCount", { count: ser.shelved ?? ser.open })}
-                                    </span>
-                                  </button>
-                                  {renderStarButton("series", seriesScopeId, fullName)}
-                                </div>
-                              );
-                            })}
-                          </TaskBoardFold>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </nav>
-
-          {parentFilterId ? (
-            renderParentPane()
-          ) : activeProject !== null ? (
-            <section
-              className="tb-tree-pane"
-              aria-label={activeGroup === null ? activeProjectTitle : activeSeriesTitle}
-            >
-              <header
-                className="tb-tree-pane-head"
-                style={{ "--pc": projectColor(activeProject) } as React.CSSProperties}
+            {parentFilterId ? (
+              renderParentPane()
+            ) : activeProject !== null ? (
+              <section
+                className="tb-tree-pane"
+                aria-label={activeGroup === null ? activeProjectTitle : activeSeriesTitle}
               >
-                <div className="tb-tree-pane-title">
-                  {activeGroup === null ? (
-                    <span className="tb-tree-pane-kind">{t("tree.projectKind")}</span>
-                  ) : (
-                    <span className="tb-tree-pane-kind">
-                      <button
-                        type="button"
-                        className="tb-tree-crumb"
-                        onClick={() => selectProject(activeProject)}
-                      >
-                        {t("tree.seriesKind", { project: activeProjectTitle })}
-                      </button>
-                    </span>
-                  )}
-                  <div className="tb-tree-pane-name">
-                    <h2 title={activeGroup === null ? activeProjectTitle : activeSeriesTitle}>
-                      {activeGroup === null ? activeProjectTitle : activeSeriesTitle}
-                    </h2>
-                    {activeGroup !== null && activeNativeSeries && (
-                      <TaskBoardSeriesRename
-                        projectId={activeNativeSeries.projectId}
-                        seriesId={activeNativeSeries.seriesId}
-                        name={activeSeriesTitle}
-                      />
+                <header
+                  className="tb-tree-pane-head"
+                  style={{ "--pc": projectColor(activeProject) } as React.CSSProperties}
+                >
+                  <div className="tb-tree-pane-title">
+                    {activeGroup === null ? (
+                      <span className="tb-tree-pane-kind">{t("tree.projectKind")}</span>
+                    ) : (
+                      <span className="tb-tree-pane-kind">
+                        <button
+                          type="button"
+                          className="tb-tree-crumb"
+                          onClick={() => selectProject(activeProject)}
+                        >
+                          {t("tree.seriesKind", { project: activeProjectTitle })}
+                        </button>
+                      </span>
+                    )}
+                    <div className="tb-tree-pane-name">
+                      <h2 title={activeGroup === null ? activeProjectTitle : activeSeriesTitle}>
+                        {activeGroup === null ? activeProjectTitle : activeSeriesTitle}
+                      </h2>
+                      {activeGroup !== null && activeNativeSeries && (
+                        <TaskBoardSeriesRename
+                          projectId={activeNativeSeries.projectId}
+                          seriesId={activeNativeSeries.seriesId}
+                          name={activeSeriesTitle}
+                        />
+                      )}
+                    </div>
+                    {activeGroup !== null && activeNativeSeries?.description && (
+                      <p className="rt-route-desc">{activeNativeSeries.description}</p>
                     )}
                   </div>
-                  {activeGroup !== null && activeNativeSeries?.description && (
-                    <p className="rt-route-desc">{activeNativeSeries.description}</p>
-                  )}
-                </div>
-                <div className="tb-tree-pane-counts">
-                  {(projectPane?.waiting.length ?? seriesPane?.waiting.length ?? 0) > 0 && (
-                    <span className="tb-ov-pill tone-wait">
-                      {t("tree.headerWait", {
-                        count: projectPane?.waiting.length ?? seriesPane?.waiting.length ?? 0,
+                  <div className="tb-tree-pane-counts">
+                    {(projectPane?.stopped.length ?? seriesPane?.stopped.length ?? 0) > 0 && (
+                      <span className="tb-ov-pill tone-stall">
+                        {t("tree.headerStopped", {
+                          count: projectPane?.stopped.length ?? seriesPane?.stopped.length ?? 0,
+                        })}
+                      </span>
+                    )}
+                    <span className="tb-ov-pill tone-run">
+                      {t("tree.headerDoing", {
+                        count: projectPane?.doingCount ?? seriesPane?.doingCount ?? 0,
                       })}
                     </span>
-                  )}
-                  <span className="tb-ov-pill tone-run">
-                    {t("tree.headerDoing", {
-                      count: projectPane?.doingCount ?? seriesPane?.doingCount ?? 0,
-                    })}
-                  </span>
-                  <span className="tb-ov-pill tone-idle">
-                    {t("tree.headerFuture", {
-                      count: projectPane?.futureCount ?? seriesPane?.futureCount ?? 0,
-                    })}
-                  </span>
-                  <span className="tb-tree-cnt-muted">
-                    {t("tree.headerNowRest", {
-                      now: projectPane?.nowCount ?? seriesPane?.nowCount ?? 0,
-                      rest: projectPane?.restCount ?? seriesPane?.restCount ?? 0,
-                    })}
-                  </span>
-                </div>
-              </header>
-
-              <div className="tb-tree-pane-body">
-                <TaskBoardFold
-                  key={`proj-tl:${activeProject}`}
-                  id={`proj-tl:${activeProject}`}
-                  lazy
-                  className="tb-tree-tl-fold"
-                  summary={t("tree.timelineFold")}
-                >
-                  <ProjectTimelineFoldBody
-                    projectKey={activeProject}
-                    seriesId={activeGroup}
-                    sessions={sessions}
-                    scheduled={scheduled}
-                    onSelectTask={handleTimelineSelectTask}
-                    onExpandTimeline={onExpandTimeline}
-                  />
-                </TaskBoardFold>
-
-                {scopeOpenQuery.data?.truncated && (
-                  <p role="status" className="tb-tree-truncated">
-                    {t("tree.truncatedNotice", { count: scopeOpenQuery.data.tasks.length })}
-                  </p>
-                )}
-
-                {scopeOpenQuery.isError && !scopeOpenQuery.data ? (
-                  <div role="alert" className="tb-tree-inline-error">
-                    <span>{t("tree.scopeLoadFailed")}</span>
-                    <Button size="sm" variant="ghost" onClick={() => void scopeOpenQuery.refetch()}>
-                      {t("board.retry")}
-                    </Button>
+                    <span className="tb-ov-pill tone-idle">
+                      {t("tree.headerFuture", {
+                        count: projectPane?.futureCount ?? seriesPane?.futureCount ?? 0,
+                      })}
+                    </span>
+                    <span className="tb-tree-cnt-muted">
+                      {t("tree.headerNowRest", {
+                        now: projectPane?.nowCount ?? seriesPane?.nowCount ?? 0,
+                        rest: projectPane?.restCount ?? seriesPane?.restCount ?? 0,
+                      })}
+                    </span>
                   </div>
-                ) : scopeOpenQuery.isPending && !scopeOpenQuery.data ? (
-                  <Spinner aria-label={t("board.loading")} className="mx-auto my-8 size-5" />
-                ) : activeGroup === null && projectPane ? (
-                  <>
-                    {projectPane.waiting.length > 0 && (
-                      <div className="tb-tree-block tb-tree-block-wait">
-                        <div className="tb-tree-block-head">
-                          <HandIcon className="size-4 tone-wait" aria-hidden="true" />
-                          <h3>{t("tree.waitingTitle")}</h3>
-                          <span className="tb-tree-cnt-muted">
-                            {formatNumber(projectPane.waiting.length)}
-                          </span>
+                </header>
+
+                <div className="tb-tree-pane-body">
+                  <TaskBoardFold
+                    key={`proj-tl:${activeProject}`}
+                    id={`proj-tl:${activeProject}`}
+                    lazy
+                    className="tb-tree-tl-fold"
+                    summary={t("tree.timelineFold")}
+                  >
+                    <ProjectTimelineFoldBody
+                      projectKey={activeProject}
+                      seriesId={activeGroup}
+                      sessions={sessions}
+                      scheduled={scheduled}
+                      onSelectTask={handleTimelineSelectTask}
+                      onExpandTimeline={onExpandTimeline}
+                    />
+                  </TaskBoardFold>
+
+                  {scopeOpenQuery.data?.truncated && (
+                    <p role="status" className="tb-tree-truncated">
+                      {t("tree.truncatedNotice", { count: scopeOpenQuery.data.tasks.length })}
+                    </p>
+                  )}
+
+                  {scopeOpenQuery.isError && !scopeOpenQuery.data ? (
+                    <div role="alert" className="tb-tree-inline-error">
+                      <span>{t("tree.scopeLoadFailed")}</span>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => void scopeOpenQuery.refetch()}
+                      >
+                        {t("board.retry")}
+                      </Button>
+                    </div>
+                  ) : scopeOpenQuery.isPending && !scopeOpenQuery.data ? (
+                    <Spinner aria-label={t("board.loading")} className="mx-auto my-8 size-5" />
+                  ) : activeGroup === null && projectPane ? (
+                    <>
+                      {projectPane.stopped.length > 0 && (
+                        <div className="tb-tree-block tb-tree-block-wait">
+                          <div className="tb-tree-block-head">
+                            <PauseCircleIcon className="size-4 tone-stall" aria-hidden="true" />
+                            <h3>{t("tree.stoppedTitle")}</h3>
+                            <span className="tb-tree-cnt-muted">
+                              {formatNumber(projectPane.stopped.length)}
+                            </span>
+                          </div>
+                          <TaskRowList
+                            tasks={projectPane.stopped}
+                            now={now}
+                            selectedId={selectedPanelId}
+                            expandedIds={expandedIds}
+                            onToggleExpand={toggleExpand}
+                            sessionsById={sessionsById}
+                            onOpenTask={handleOpenTask}
+                            scopeChildrenByParentId={scopeChildrenByParentId}
+                          />
                         </div>
-                        <TaskRowList
-                          tasks={projectPane.waiting}
-                          now={now}
-                          selectedId={selectedPanelId}
-                          expandedIds={expandedIds}
-                          onToggleExpand={toggleExpand}
-                          sessionsById={sessionsById}
-                          onOpenTask={handleOpenTask}
-                          scopeChildrenByParentId={scopeChildrenByParentId}
-                        />
-                      </div>
-                    )}
-
-                    {projectPane.activeSeries.map((block) =>
-                      renderProjectSeriesBlock(block, false),
-                    )}
-
-                    {projectPane.quietSeries.length > 0 && (
-                      <TaskBoardFold
-                        id={`proj-quiet:${activeProject}`}
-                        className="tb-tree-section-fold"
-                        summary={t("tree.quietSeriesFold", {
-                          count: projectPane.quietSeries.length,
-                          tasks: projectPane.quietSeries.reduce((sum, s) => sum + s.totalOpen, 0),
-                        })}
-                      >
-                        {projectPane.quietSeries.map((block) =>
-                          renderProjectSeriesBlock(block, true),
-                        )}
-                      </TaskBoardFold>
-                    )}
-
-                    {projectPane.shelved.length > 0 && (
-                      <TaskBoardFold
-                        id={`proj-shelf:${activeProject}`}
-                        className="tb-tree-section-fold"
-                        summary={t("tree.shelvedFold", { count: projectPane.shelved.length })}
-                      >
-                        <TaskRowList
-                          tasks={projectPane.shelved}
-                          now={now}
-                          selectedId={selectedPanelId}
-                          expandedIds={expandedIds}
-                          onToggleExpand={toggleExpand}
-                          sessionsById={sessionsById}
-                          onOpenTask={handleOpenTask}
-                          scopeChildrenByParentId={scopeChildrenByParentId}
-                        />
-                      </TaskBoardFold>
-                    )}
-
-                    {projectPane.waiting.length === 0 &&
-                      projectPane.activeSeries.length === 0 &&
-                      projectPane.quietSeries.length === 0 &&
-                      projectPane.shelved.length === 0 && (
-                        <p className="tb-tree-empty">{t("tree.noMatching")}</p>
                       )}
-                  </>
-                ) : activeGroup !== null && seriesPane ? (
-                  <>
-                    {seriesPane.waiting.length > 0 && (
-                      <div className="tb-tree-block tb-tree-block-wait">
-                        <div className="tb-tree-block-head">
-                          <HandIcon className="size-4 tone-wait" aria-hidden="true" />
-                          <h3>{t("tree.waitingTitle")}</h3>
-                          <span className="tb-tree-cnt-muted">
-                            {formatNumber(seriesPane.waiting.length)}
-                          </span>
-                        </div>
-                        <TaskRowList
-                          tasks={seriesPane.waiting}
-                          now={now}
-                          selectedId={selectedPanelId}
-                          expandedIds={expandedIds}
-                          onToggleExpand={toggleExpand}
-                          sessionsById={sessionsById}
-                          onOpenTask={handleOpenTask}
-                          scopeChildrenByParentId={scopeChildrenByParentId}
-                        />
-                      </div>
-                    )}
 
-                    <div className="tb-tree-block">
-                      <div className="tb-tree-block-head">
-                        <ActivityIcon className="size-4 tone-run" aria-hidden="true" />
-                        <h3>{t("tree.doingTitle")}</h3>
-                        <span className="tb-tree-cnt-muted">
-                          {formatNumber(seriesPane.doingCount)}
-                        </span>
-                      </div>
-                      <TaskRowList
-                        tasks={seriesPane.doingNow}
-                        emptyLabel={t("tree.noNowDoing")}
-                        now={now}
-                        selectedId={selectedPanelId}
-                        expandedIds={expandedIds}
-                        onToggleExpand={toggleExpand}
-                        sessionsById={sessionsById}
-                        onOpenTask={handleOpenTask}
-                        scopeChildrenByParentId={scopeChildrenByParentId}
-                      />
-                      {seriesPane.doingRest.length > 0 && (
+                      {projectPane.activeSeries.map((block) =>
+                        renderProjectSeriesBlock(block, false),
+                      )}
+
+                      {projectPane.quietSeries.length > 0 && (
                         <TaskBoardFold
-                          id={`ser-rest:${activeProject}:${activeGroup}`}
-                          summary={t("tree.doingRestFold", {
-                            count: seriesPane.doingRest.length,
+                          id={`proj-quiet:${activeProject}`}
+                          className="tb-tree-section-fold"
+                          summary={t("tree.quietSeriesFold", {
+                            count: projectPane.quietSeries.length,
+                            tasks: projectPane.quietSeries.reduce((sum, s) => sum + s.totalOpen, 0),
                           })}
                         >
+                          {projectPane.quietSeries.map((block) =>
+                            renderProjectSeriesBlock(block, true),
+                          )}
+                        </TaskBoardFold>
+                      )}
+
+                      {projectPane.shelved.length > 0 && (
+                        <TaskBoardFold
+                          id={`proj-shelf:${activeProject}`}
+                          className="tb-tree-section-fold"
+                          summary={t("tree.shelvedFold", { count: projectPane.shelved.length })}
+                        >
                           <TaskRowList
-                            tasks={seriesPane.doingRest}
+                            tasks={projectPane.shelved}
                             now={now}
                             selectedId={selectedPanelId}
                             expandedIds={expandedIds}
@@ -2014,131 +2001,202 @@ export function TaskBoardRoutes({
                           />
                         </TaskBoardFold>
                       )}
-                    </div>
 
-                    <div className="tb-tree-block">
-                      <div className="tb-tree-block-head">
-                        <ClockIcon className="size-4" aria-hidden="true" />
-                        <h3>{t("tree.futureTitle")}</h3>
-                        <span className="tb-tree-cnt-muted">
-                          {formatNumber(seriesPane.futureCount)}
-                        </span>
-                      </div>
-                      <TaskRowList
-                        tasks={seriesPane.future}
-                        emptyLabel={t("tree.noFuture")}
-                        now={now}
-                        selectedId={selectedPanelId}
-                        expandedIds={expandedIds}
-                        onToggleExpand={toggleExpand}
-                        sessionsById={sessionsById}
-                        onOpenTask={handleOpenTask}
-                        scopeChildrenByParentId={scopeChildrenByParentId}
-                      />
-                    </div>
+                      {projectPane.stopped.length === 0 &&
+                        projectPane.activeSeries.length === 0 &&
+                        projectPane.quietSeries.length === 0 &&
+                        projectPane.shelved.length === 0 && (
+                          <p className="tb-tree-empty">{t("tree.noMatching")}</p>
+                        )}
+                    </>
+                  ) : activeGroup !== null && seriesPane ? (
+                    <>
+                      {seriesPane.stopped.length > 0 && (
+                        <div className="tb-tree-block tb-tree-block-wait">
+                          <div className="tb-tree-block-head">
+                            <PauseCircleIcon className="size-4 tone-stall" aria-hidden="true" />
+                            <h3>{t("tree.stoppedTitle")}</h3>
+                            <span className="tb-tree-cnt-muted">
+                              {formatNumber(seriesPane.stopped.length)}
+                            </span>
+                          </div>
+                          <TaskRowList
+                            tasks={seriesPane.stopped}
+                            now={now}
+                            selectedId={selectedPanelId}
+                            expandedIds={expandedIds}
+                            onToggleExpand={toggleExpand}
+                            sessionsById={sessionsById}
+                            onOpenTask={handleOpenTask}
+                            scopeChildrenByParentId={scopeChildrenByParentId}
+                          />
+                        </div>
+                      )}
 
-                    {seriesDoneSplit && (
                       <div className="tb-tree-block">
                         <div className="tb-tree-block-head">
-                          <CircleCheckIcon className="size-4 tone-done" aria-hidden="true" />
-                          <h3>{t("tree.doneTitle")}</h3>
+                          <ActivityIcon className="size-4 tone-run" aria-hidden="true" />
+                          <h3>{t("tree.doingTitle")}</h3>
                           <span className="tb-tree-cnt-muted">
-                            {t("tree.doneRecentHint", { count: DONE_TOP })}
+                            {formatNumber(seriesPane.doingCount)}
                           </span>
                         </div>
-                        {seriesDoneInitialQuery.isPending && !seriesDoneInitialQuery.data ? (
-                          <Spinner
-                            aria-label={t("board.loading")}
-                            className="mx-auto my-4 size-4"
-                          />
-                        ) : (
-                          <>
-                            <TaskRowList
-                              tasks={seriesDoneSplit.top}
-                              emptyLabel={t("tree.doneEmpty")}
-                              now={now}
-                              selectedId={selectedPanelId}
-                              expandedIds={expandedIds}
-                              onToggleExpand={toggleExpand}
-                              sessionsById={sessionsById}
-                              onOpenTask={handleOpenTask}
-                            />
-                            {seriesDoneSplit.earlierCount > 0 && (
-                              <TaskBoardFold
-                                key={`ser-done30:${activeProject}:${activeGroup}`}
-                                id={`ser-done30:${activeProject}:${activeGroup}`}
-                                lazy
-                                summary={t("tree.doneEarlierSummary", {
-                                  count: seriesDoneSplit.earlierCount,
-                                  pageSize: DONE_PAGE,
-                                })}
-                              >
-                                <SeriesDonePager
-                                  project={activeProject}
-                                  group={activeGroup}
-                                  monthCutoffIso={monthCutoffIso}
-                                  weekCutoffIso={weekCutoffIso}
-                                  initialNextCursor={seriesDoneInitialQuery.data?.nextCursor}
-                                  earlierUsesInitialCursor={
-                                    seriesDoneSplit.earlierUsesInitialCursor
-                                  }
-                                  totalPages={seriesDoneSplit.earlierPages}
-                                  now={now}
-                                  selectedId={selectedPanelId}
-                                  expandedIds={expandedIds}
-                                  onToggleExpand={toggleExpand}
-                                  sessionsById={sessionsById}
-                                  onOpenTask={handleOpenTask}
-                                />
-                              </TaskBoardFold>
-                            )}
-                            {seriesDoneSplit.hasOlder && onOpenHistory && (
-                              <div className="tb-tree-history-handoff">
-                                <span className="tb-tree-cnt-muted">
-                                  {t("tree.doneOlderPrompt")}
-                                </span>
-                                <button
-                                  type="button"
-                                  className="tb-ov-link"
-                                  onClick={() => onOpenHistory(activeProject, activeGroup)}
-                                >
-                                  {t("tree.doneMoreHistory")}
-                                  <ChevronRightIcon
-                                    className="size-3.5 inline"
-                                    aria-hidden="true"
-                                  />
-                                </button>
-                              </div>
-                            )}
-                          </>
-                        )}
-                      </div>
-                    )}
-
-                    {seriesPane.shelved.length > 0 && (
-                      <TaskBoardFold
-                        id={`ser-shelf:${activeProject}:${activeGroup}`}
-                        className="tb-tree-section-fold"
-                        summary={t("tree.shelvedFold", { count: seriesPane.shelved.length })}
-                      >
                         <TaskRowList
-                          tasks={seriesPane.shelved}
+                          tasks={seriesPane.doingNow}
+                          emptyLabel={t("tree.noNowDoing")}
                           now={now}
                           selectedId={selectedPanelId}
                           expandedIds={expandedIds}
                           onToggleExpand={toggleExpand}
                           sessionsById={sessionsById}
                           onOpenTask={handleOpenTask}
+                          scopeChildrenByParentId={scopeChildrenByParentId}
                         />
-                      </TaskBoardFold>
-                    )}
-                  </>
-                ) : null}
-              </div>
-            </section>
-          ) : null}
-        </div>
-      )}
-    </section>
+                        {seriesPane.doingRest.length > 0 && (
+                          <TaskBoardFold
+                            id={`ser-rest:${activeProject}:${activeGroup}`}
+                            summary={t("tree.doingRestFold", {
+                              count: seriesPane.doingRest.length,
+                            })}
+                          >
+                            <TaskRowList
+                              tasks={seriesPane.doingRest}
+                              now={now}
+                              selectedId={selectedPanelId}
+                              expandedIds={expandedIds}
+                              onToggleExpand={toggleExpand}
+                              sessionsById={sessionsById}
+                              onOpenTask={handleOpenTask}
+                              scopeChildrenByParentId={scopeChildrenByParentId}
+                            />
+                          </TaskBoardFold>
+                        )}
+                      </div>
+
+                      <div className="tb-tree-block">
+                        <div className="tb-tree-block-head">
+                          <ClockIcon className="size-4" aria-hidden="true" />
+                          <h3>{t("tree.futureTitle")}</h3>
+                          <span className="tb-tree-cnt-muted">
+                            {formatNumber(seriesPane.futureCount)}
+                          </span>
+                        </div>
+                        <TaskRowList
+                          tasks={seriesPane.future}
+                          emptyLabel={t("tree.noFuture")}
+                          now={now}
+                          selectedId={selectedPanelId}
+                          expandedIds={expandedIds}
+                          onToggleExpand={toggleExpand}
+                          sessionsById={sessionsById}
+                          onOpenTask={handleOpenTask}
+                          scopeChildrenByParentId={scopeChildrenByParentId}
+                        />
+                      </div>
+
+                      {seriesDoneSplit && (
+                        <div className="tb-tree-block">
+                          <div className="tb-tree-block-head">
+                            <CircleCheckIcon className="size-4 tone-done" aria-hidden="true" />
+                            <h3>{t("tree.doneTitle")}</h3>
+                            <span className="tb-tree-cnt-muted">
+                              {t("tree.doneRecentHint", { count: DONE_TOP })}
+                            </span>
+                          </div>
+                          {seriesDoneInitialQuery.isPending && !seriesDoneInitialQuery.data ? (
+                            <Spinner
+                              aria-label={t("board.loading")}
+                              className="mx-auto my-4 size-4"
+                            />
+                          ) : (
+                            <>
+                              <TaskRowList
+                                tasks={seriesDoneSplit.top}
+                                emptyLabel={t("tree.doneEmpty")}
+                                now={now}
+                                selectedId={selectedPanelId}
+                                expandedIds={expandedIds}
+                                onToggleExpand={toggleExpand}
+                                sessionsById={sessionsById}
+                                onOpenTask={handleOpenTask}
+                              />
+                              {seriesDoneSplit.earlierCount > 0 && (
+                                <TaskBoardFold
+                                  key={`ser-done30:${activeProject}:${activeGroup}`}
+                                  id={`ser-done30:${activeProject}:${activeGroup}`}
+                                  lazy
+                                  summary={t("tree.doneEarlierSummary", {
+                                    count: seriesDoneSplit.earlierCount,
+                                    pageSize: DONE_PAGE,
+                                  })}
+                                >
+                                  <SeriesDonePager
+                                    project={activeProject}
+                                    group={activeGroup}
+                                    monthCutoffIso={monthCutoffIso}
+                                    weekCutoffIso={weekCutoffIso}
+                                    initialNextCursor={seriesDoneInitialQuery.data?.nextCursor}
+                                    earlierUsesInitialCursor={
+                                      seriesDoneSplit.earlierUsesInitialCursor
+                                    }
+                                    totalPages={seriesDoneSplit.earlierPages}
+                                    now={now}
+                                    selectedId={selectedPanelId}
+                                    expandedIds={expandedIds}
+                                    onToggleExpand={toggleExpand}
+                                    sessionsById={sessionsById}
+                                    onOpenTask={handleOpenTask}
+                                  />
+                                </TaskBoardFold>
+                              )}
+                              {seriesDoneSplit.hasOlder && onOpenHistory && (
+                                <div className="tb-tree-history-handoff">
+                                  <span className="tb-tree-cnt-muted">
+                                    {t("tree.doneOlderPrompt")}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    className="tb-ov-link"
+                                    onClick={() => onOpenHistory(activeProject, activeGroup)}
+                                  >
+                                    {t("tree.doneMoreHistory")}
+                                    <ChevronRightIcon
+                                      className="size-3.5 inline"
+                                      aria-hidden="true"
+                                    />
+                                  </button>
+                                </div>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      )}
+
+                      {seriesPane.shelved.length > 0 && (
+                        <TaskBoardFold
+                          id={`ser-shelf:${activeProject}:${activeGroup}`}
+                          className="tb-tree-section-fold"
+                          summary={t("tree.shelvedFold", { count: seriesPane.shelved.length })}
+                        >
+                          <TaskRowList
+                            tasks={seriesPane.shelved}
+                            now={now}
+                            selectedId={selectedPanelId}
+                            expandedIds={expandedIds}
+                            onToggleExpand={toggleExpand}
+                            sessionsById={sessionsById}
+                            onOpenTask={handleOpenTask}
+                          />
+                        </TaskBoardFold>
+                      )}
+                    </>
+                  ) : null}
+                </div>
+              </section>
+            ) : null}
+          </div>
+        )}
+      </section>
+    </TreeAttentionContext.Provider>
   );
 }
