@@ -555,9 +555,12 @@ def test_required_brokered_catalog_is_bundled_private_and_credential_free(
     assert (tmp_path / "config.toml").stat().st_mode & 0o777 == 0o600
 
 
+@pytest.mark.parametrize("existing_home", [False, True], ids=["fresh", "reused"])
 def test_locked_gateway_catalog_and_tool_preflight_use_same_wrapper_snapshot(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, existing_home: bool
 ) -> None:
+    import tomllib
+
     from omnigent.inner.codex_worker import CodexWorkerLaunch
     from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 
@@ -576,9 +579,18 @@ def test_locked_gateway_catalog_and_tool_preflight_use_same_wrapper_snapshot(
     )
     monkeypatch.setattr(codex_executor.subprocess, "run", run)
 
+    source = tmp_path / "user-home"
+    source.mkdir()
+    (source / "config.toml").write_text(
+        "model_context_window = 900000\nmodel_auto_compact_token_limit = 450000\n"
+    )
+    private_config = tmp_path / "config.toml"
+    if existing_home:
+        private_config.write_text("model_context_window = 700000\n")
+
     codex_executor._populate_codex_home_config(
         tmp_path,
-        tmp_path / "missing-source",
+        source,
         minimal_config=True,
         include_credentials=False,
         required_brokered_probe=(
@@ -595,6 +607,9 @@ def test_locked_gateway_catalog_and_tool_preflight_use_same_wrapper_snapshot(
     assert preflight.args[0][0] == launcher and preflight.args[0][-2:] == ["features", "list"]
     assert catalog.kwargs["env"]["OMNIGENT_CODEX_RUNTIME_BIN"] == runtime
     assert preflight.kwargs["env"].get("OMNIGENT_CODEX_RUNTIME_BIN") == runtime
+    config = tomllib.loads(private_config.read_text())
+    assert config["model_context_window"] == (700000 if existing_home else 900000)
+    assert config.get("model_auto_compact_token_limit") == (None if existing_home else 450000)
 
 
 @pytest.mark.parametrize(
