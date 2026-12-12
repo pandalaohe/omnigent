@@ -11310,7 +11310,7 @@ async def test_handle_model_options_serves_codex_probe_rows_and_caches(
 
 @pytest.mark.parametrize("harness", ["codex-native", "codex"])
 @pytest.mark.parametrize("cached", [False, True])
-@pytest.mark.parametrize("refresh", [None, "auto", "force"])
+@pytest.mark.parametrize("refresh", [None, "auto"])
 async def test_slow_codex_picker_keeps_probe_running_and_serves_matching_cache(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -11365,6 +11365,64 @@ async def test_slow_codex_picker_keeps_probe_running_and_serves_matching_cache(
     finally:
         release.set()
         await store.shutdown_catalog_probes()
+        _cleanup_host(host)
+
+
+@pytest.mark.parametrize("probe_succeeds", [True, False])
+async def test_forced_codex_model_refresh_reports_the_probe_result(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, probe_succeeds: bool
+) -> None:
+    from omnigent.harnesses.codex_native import app_server
+    from omnigent.models import model_catalog_store as store
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(app_server, "_PICKER_CATALOG_WAIT_SECONDS", 0)
+    launch = app_server.NativeCodexLaunch(config_overrides=[], model=None, profile=None)
+    monkeypatch.setattr(app_server, "resolve_native_codex_launch", lambda **_: launch)
+    monkeypatch.setattr(app_server, "codex_catalog_fingerprint", lambda *_, **__: "target")
+    monkeypatch.setattr(
+        "omnigent.host.connect._model_configuration_source_for_harness", lambda _: None
+    )
+    old_rows = [{"id": "last-good"}]
+    new_rows = [{"id": "refreshed"}]
+    store.write_catalog("codex-native", "target", old_rows)
+    probe = AsyncMock(return_value=new_rows if probe_succeeds else [])
+    monkeypatch.setattr(app_server, "probe_codex_model_options", probe)
+    host = _make_host_process()
+    try:
+        result = await host._handle_model_options(
+            HostModelOptionsFrame(request_id="r", harness="codex-native", refresh="force")
+        )
+        probe.assert_awaited_once()
+        assert result.status == ("ok" if probe_succeeds else "failed")
+        assert result.models == (new_rows if probe_succeeds else [])
+        assert store.read_catalog("codex-native", "target") == (
+            new_rows if probe_succeeds else old_rows
+        )
+    finally:
+        await store.shutdown_catalog_probes()
+        _cleanup_host(host)
+
+
+async def test_forced_claude_model_refresh_reports_probe_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.harnesses.claude_native import main as claude_native
+
+    cached_catalog = AsyncMock(return_value=[{"id": "last-good"}])
+    fresh_catalog = AsyncMock(return_value=None)
+    monkeypatch.setattr(claude_native, "claude_launch_catalog", cached_catalog)
+    monkeypatch.setattr(claude_native, "claude_reprobed_launch_catalog", fresh_catalog)
+    monkeypatch.setattr(claude_native, "resolve_native_claude_config", lambda **_: None)
+    host = _make_host_process()
+    try:
+        result = await host._handle_model_options(
+            HostModelOptionsFrame(request_id="r", harness="claude-native", refresh="force")
+        )
+        fresh_catalog.assert_awaited_once_with(None)
+        cached_catalog.assert_not_awaited()
+        assert result.status == "failed"
+    finally:
         _cleanup_host(host)
 
 

@@ -3856,14 +3856,20 @@ async def _execute_list_models_tool(
     return json.dumps(catalog)
 
 
-async def _get_server_object(
+async def _request_server_object(
     server_client: httpx.AsyncClient,
     path: str,
     params: dict[str, str] | None = None,
+    *,
+    post_body: dict[str, str] | None = None,
 ) -> tuple[_JsonObject | None, str | None]:
-    """Read one JSON object from the server, or the reason it could not be read."""
+    """Return a JSON response from the server, or the reason the request failed."""
     try:
-        resp = await server_client.get(path, params=params, timeout=30.0)
+        if post_body is None:
+            resp = await server_client.get(path, params=params, timeout=30.0)
+        else:
+            # Allow the server's longer forced catalog probes to finish.
+            resp = await server_client.post(path, json=post_body, timeout=210.0)
     except httpx.HTTPError as exc:
         return None, f"{path} failed: {type(exc).__name__}: {exc}"
     if resp.status_code != 200:
@@ -3885,14 +3891,15 @@ async def _list_host_catalog(args: _JsonObject, server_client: httpx.AsyncClient
     (``/v1/calling-defaults/resolve``); the rows come from the same catalog
     the new-session picker reads (``/v1/calling-defaults/catalogs``).
 
-    :param args: Tool arguments carrying ``host`` (id or exact name) and
-        ``agent_id``.
+    :param args: Tool arguments carrying ``host`` (id or exact name),
+        ``agent_id`` and optional ``refresh``.
     :param server_client: HTTP client pointed at the Omnigent server.
     :returns: JSON with the host, harness, ``fetched_at``, ``stale`` and
         the model rows, or a JSON ``{"error", "message"}`` object.
     """
     host_arg = _optional_string(args.get("host"))
     agent_id = _optional_string(args.get("agent_id"))
+    refresh = args.get("refresh", False)
     if not host_arg or not agent_id:
         return json.dumps(
             {
@@ -3900,9 +3907,11 @@ async def _list_host_catalog(args: _JsonObject, server_client: httpx.AsyncClient
                 "message": "pass 'host' and 'agent_id' together, both non-empty strings",
             }
         )
+    if not isinstance(refresh, bool):
+        return json.dumps({"error": "invalid_arguments", "message": "'refresh' must be a boolean"})
     if server_client is None:
         return json.dumps({"error": "server_unavailable", "message": HOST_CATALOG_NEEDS_SERVER})
-    host_list, error = await _get_server_object(server_client, "/v1/hosts")
+    host_list, error = await _request_server_object(server_client, "/v1/hosts")
     host_rows = host_list.get("hosts") if host_list is not None else None
     if not isinstance(host_rows, list):
         return json.dumps(
@@ -3912,7 +3921,7 @@ async def _list_host_catalog(args: _JsonObject, server_client: httpx.AsyncClient
     if resolved is None:
         return json.dumps({"error": "host_not_found", "host": host_arg, "message": host_error})
     host_id, host_name = resolved
-    resolution, error = await _get_server_object(
+    resolution, error = await _request_server_object(
         server_client,
         "/v1/calling-defaults/resolve",
         {"host_id": host_id, "agent_id": agent_id},
@@ -3931,13 +3940,15 @@ async def _list_host_catalog(args: _JsonObject, server_client: httpx.AsyncClient
                 ),
             }
         )
-    # The filters keep any refresh scoped to this host and harness. The server
-    # bounds an AG read below this client's HTTP timeout and can return stale rows.
-    catalogs, error = await _get_server_object(
-        server_client,
-        "/v1/calling-defaults/catalogs",
-        {"host_id": host_id, "harness": harness},
-    )
+    filters = {"host_id": host_id, "harness": harness}
+    if refresh:
+        catalogs, error = await _request_server_object(
+            server_client, "/v1/calling-defaults/sync", post_body=filters
+        )
+    else:
+        catalogs, error = await _request_server_object(
+            server_client, "/v1/calling-defaults/catalogs", filters
+        )
     if catalogs is None:
         return json.dumps({"error": "catalog_lookup_failed", "message": error})
     record = next(

@@ -170,6 +170,8 @@ _CREATE_DIR_TIMEOUT_S = 5.0
 # A clone runs git for up to the host's CLONE_TIMEOUT_S; wait a margin longer.
 _CLONE_REPOSITORY_TIMEOUT_S = 420.0
 _MODEL_OPTIONS_TIMEOUT_S = 35.0
+# A forced Claude catalog can run the structured picker, legacy picker and alias resolution.
+_CLAUDE_FORCED_MODEL_OPTIONS_TIMEOUT_S = 195.0
 # ACP probes allow 55 seconds of work and five seconds for cleanup.
 _ACP_MODEL_REFRESH_TIMEOUT_S = 65.0
 # Per-call timeout for host.install_harness round-trips. The host runs
@@ -303,6 +305,8 @@ async def _proxy_model_options(
             if row is not None and row.init_timeout_s is not None
             else _ACP_MODEL_REFRESH_TIMEOUT_S
         )
+    elif refresh == "force" and harness == "claude-native":
+        timeout_s = _CLAUDE_FORCED_MODEL_OPTIONS_TIMEOUT_S
     else:
         timeout_s = _MODEL_OPTIONS_TIMEOUT_S
     try:
