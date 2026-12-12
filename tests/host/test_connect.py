@@ -11539,7 +11539,7 @@ async def test_handle_model_options_claude_sdk_serves_the_replayed_store_rows(
         assert result == HostModelOptionsResultFrame(
             request_id="req_sdk_store",
             status="ok",
-            models=rows,
+            models=[{**rows[0], "defaultReasoningEffort": "high"}],
             routable_models=["claude-sonnet-5"],
         )
     finally:
