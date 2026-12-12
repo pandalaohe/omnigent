@@ -261,7 +261,6 @@ import { ForkDialogContextProvider, type ForkDialogContextValue } from "./ForkDi
 import { resolveDefaultShell } from "./preferredShell";
 import { type ShellCloseCallbacks, WorkspacePanel } from "./WorkspacePanel";
 import { SessionRail } from "./SessionRail";
-import { TasksTabOnOpen } from "./TasksTabOnOpen";
 import {
   SessionCostButton,
   SessionOverview,
@@ -1685,6 +1684,11 @@ function AppShellImpl() {
   const agentCount = childSessions.length + 1;
 
   const hasNativeTasks = useChatStore((s) => s.todos.length > 0);
+  const conversationSnapshotPending = useChatStore(
+    (state) =>
+      serverConversationId !== undefined &&
+      (state.conversationId !== serverConversationId || state.loadingConversation),
+  );
   // Per-tab availability for the right workspace rail — the single source
   // of truth shared by the tab-fallback effect below, the rail's mount
   // gate, and the header's collapse toggle, so they can never disagree.
@@ -2245,10 +2249,18 @@ function AppShellImpl() {
       // A space tab is a dynamic mode too; the rail falls back itself when it goes away.
       if (tab === "sidechat" || tab === "space") return tab;
       if (tab === "content-search" && serverInfo === "loading") return tab;
+      if (tab === "tasks" && (serverInfo === "loading" || conversationSnapshotPending)) return tab;
       if (railTabsAvailable[tab]) return tab;
       return fallbackTab;
     });
-  }, [railTabsAvailable, rightRailTab, openPanels, fallbackWorkspaceTab, serverInfo]);
+  }, [
+    railTabsAvailable,
+    rightRailTab,
+    openPanels,
+    fallbackWorkspaceTab,
+    serverInfo,
+    conversationSnapshotPending,
+  ]);
 
   // Closing a file must not reveal an unpinned scope that was never opened.
   useEffect(() => {
@@ -3230,8 +3242,8 @@ function AppShellImpl() {
         : [],
     [conversationId, sessionSpaces],
   );
-  // A click on the task preview or a task's marker, the agent's first plan, or opening a
-  // session with tasks asks for its Tasks tab; clear the one-shot request, then show it.
+  // A click on the task preview or a task's marker, or the agent's first plan, asks for its
+  // Tasks tab; clear the one-shot request, then show it. Opening a session keeps its own tab.
   const tasksTabToOpen = useSessionTasksActions((state) => state.tasksTabToOpen);
   useEffect(() => {
     if (tasksTabToOpen === null || tasksTabToOpen !== conversationId) return;
@@ -3247,8 +3259,6 @@ function AppShellImpl() {
       }
     }
     selectRightRailTab("tasks");
-    // The rail keeps the session's saved open state, else the Workspace panel default.
-    if (requestedBy === "session-open") return;
     if (tabsModeRef.current) revealTabsSidebar();
     else setRightPanelOpenAnimated(true);
   });
@@ -4352,10 +4362,6 @@ function AppShellImpl() {
             data-android-native={isAndroidShell() ? "true" : undefined}
             data-native-mobile-header={nativeMobileHeaderMode}
           >
-            <TasksTabOnOpen
-              conversationId={serverConversationId}
-              skip={canvasMode || hasWorkspaceUrlSignal(searchParams)}
-            />
             {/* Frameless-window titlebar stand-in (macOS Electron only): the
           sidebar's electron top margin (see index.css) frees this strip of
           canvas for the traffic lights, and the strip is the window's one
