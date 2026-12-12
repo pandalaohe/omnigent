@@ -25,12 +25,19 @@ from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemySche
 
 @pytest.mark.usefixtures("frozen_recurrence_clock")
 @pytest.mark.parametrize(
-    "finish", ["legacy-launch", "claimed-launch", "recovery", "turn", "stale", "archived"]
+    "finish", ["legacy-launch", "claimed-launch", "recovery", "turn", "stale", "archived", "split"]
 )
-async def test_run_completion_writes_one_peer_for_its_lead(db_uri, finish, monkeypatch):
-    conversations = SqlAlchemyConversationStore(db_uri)
-    schedule = SqlAlchemyScheduledTaskStore(db_uri)
+async def test_run_completion_writes_one_peer_for_its_lead(db_uri, finish, monkeypatch, tmp_path):
+    conversation_uri = f"sqlite:///{tmp_path / 'conversations.db'}" if finish == "split" else None
+    conversations = SqlAlchemyConversationStore(db_uri, conversation_uri)
+    schedule = SqlAlchemyScheduledTaskStore(db_uri, conversation_uri)
     peers = SqlAlchemyPeerMessageStore(db_uri)
+    if finish == "split" and peers._engine.dialect.name == "sqlite":
+        # SQLite serializes writes at transaction start. Force the table
+        # lookup locally while the other backends exercise the real row lock.
+        monkeypatch.setattr(
+            peers, "_engine", SimpleNamespace(dialect=SimpleNamespace(name="row-lock"))
+        )
     schedule.run_completion_hook = partial(
         queue_lead_notice,
         conversations=conversations,

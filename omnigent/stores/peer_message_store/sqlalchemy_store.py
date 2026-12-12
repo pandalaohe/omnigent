@@ -10,7 +10,7 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import (
-    SqlConversation,
+    SqlConversationMetadata,
     SqlSessionPeerMessage,
     current_workspace_id,
     uuid_to_bytes,
@@ -92,14 +92,14 @@ class SqlAlchemyPeerMessageStore(PeerMessageStore):
         )
 
     def _lock_receiver(self, session: Session, receiver_id: str) -> None:
-        """Serialize pair admission and claims on the receiver conversation."""
+        """Lock the receiver metadata row, which lives beside the peer records."""
         if self._engine.dialect.name == "sqlite":
             return  # The managed session already began an IMMEDIATE transaction.
         locked_id = session.execute(
-            select(SqlConversation.id)
+            select(SqlConversationMetadata.id)
             .where(
-                SqlConversation.workspace_id == current_workspace_id(),
-                SqlConversation.id == receiver_id,
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.id == receiver_id,
             )
             .with_for_update()
         ).scalar_one_or_none()
