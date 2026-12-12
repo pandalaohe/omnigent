@@ -872,6 +872,19 @@ export function Servers({ rows }: { rows: string[] }) {
   );
 }
 `,
+  sharedRegion: `${IMPORTS}
+export function SharedRow({ entry, cells }: { entry?: typeof FIXTURE_SETTING; cells: string[] }) {
+  return (
+    <SettingsDataRegion as="tr" entry={entry} region="servers">
+      {cells.map((cell) => (
+        <td key={cell} data-settings-region-row>
+          <Button data-settings-row-action="open">{cell}</Button>
+        </td>
+      ))}
+    </SettingsDataRegion>
+  );
+}
+`,
   // Each server's row holds its own tools region; a tool with a description opens to it.
   disclosureRows: `${IMPORTS}
 type Tool = { name: string; description: string | null };
@@ -1248,6 +1261,7 @@ describe("Settings source guard", () => {
 
   it("allows a data-named row action inside a marked region row, through a row component", () => {
     expect(check([fixtureFile("dataNamedRows")])).toEqual([]);
+    expect(check([fixtureFile("sharedRegion")])).toEqual([]);
   });
 
   it("allows a disclosure's summary as a data-named action in a nested region's row", () => {

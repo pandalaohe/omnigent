@@ -71,6 +71,27 @@ afterEach(() => {
 });
 
 describe("auditSettingsDom", () => {
+  it("checks a control's exact name while an open modal temporarily hides the page", () => {
+    const hidden = OWNED_ROW.replace(
+      'data-settings-item="fixture.sync"',
+      'data-settings-item="fixture.sync" data-aria-hidden="true" aria-hidden="true"',
+    );
+    expect(audit(hidden, [SYNC])).toEqual([]);
+    expect(
+      audit(hidden.replace('aria-label="Reset sync"', 'aria-label="Wrong name"'), [SYNC]),
+    ).toEqual([
+      'button "Wrong name": is named "Wrong name", but fixture.sync names it "Reset sync"',
+    ]);
+    expect(
+      audit(
+        hidden
+          .replace('aria-label="Reset sync" ', "")
+          .replace(">Reset sync</button>", "><span hidden>Reset sync</span></button>"),
+        [SYNC],
+      ),
+    ).toEqual(['button "": is named "", but fixture.sync names it "Reset sync"']);
+  });
+
   it("accepts an owned row with its parts, choices, help button and dialog actions", () => {
     expect(
       audit(

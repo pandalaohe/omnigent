@@ -84,7 +84,23 @@ function textOf(element: Element): string {
 
 /** The accessible name a browser exposes, as testing-library computes it. */
 export function accessibleName(element: Element): string {
-  return computeAccessibleName(element);
+  // A modal temporarily removes its siblings from the accessibility tree. The
+  // ownership checks still see their DOM and must validate the names they'll expose
+  // again when the modal closes.
+  const hiddenAncestors: Element[] = [];
+  for (
+    let node = element.closest("[data-aria-hidden][aria-hidden='true']");
+    node;
+    node = node.parentElement?.closest("[data-aria-hidden][aria-hidden='true']") ?? null
+  ) {
+    hiddenAncestors.push(node);
+  }
+  try {
+    for (const node of hiddenAncestors) node.removeAttribute("aria-hidden");
+    return computeAccessibleName(element);
+  } finally {
+    for (const node of hiddenAncestors) node.setAttribute("aria-hidden", "true");
+  }
 }
 
 const HEADING = "h1, h2, h3, h4, h5, h6, [role=heading]";

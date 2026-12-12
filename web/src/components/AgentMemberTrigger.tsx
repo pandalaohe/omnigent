@@ -78,6 +78,10 @@ export function AgentMemberTrigger({
     trigger: { "aria-label"?: string; "data-settings-control": string };
     content: { "data-settings-overlay-owner": string };
     harnessChoice: { "data-settings-runtime-choice": string };
+    configRow: (
+      part: "harnessPicker" | "modelPicker" | "effortPicker" | "speedPicker",
+      value: string,
+    ) => { "data-settings-control": string; "aria-label"?: string };
   };
 }) {
   const [open, setOpen] = useState(false);
@@ -460,6 +464,7 @@ export function AgentMemberTrigger({
             value={harnessLabel}
             testId="agent-member-harness"
             configTestId="agent-member-harness-menu"
+            settingsControl={settingsIdentity?.configRow("harnessPicker", harnessLabel)}
             {...submenuProps("harness")}
           >
             {harnessSectionContent}
@@ -469,6 +474,7 @@ export function AgentMemberTrigger({
             value={modelLabel}
             testId="agent-member-model"
             configTestId="agent-member-model-menu"
+            settingsControl={settingsIdentity?.configRow("modelPicker", modelLabel)}
             {...submenuProps("model")}
           >
             {modelSectionContent}
@@ -479,6 +485,10 @@ export function AgentMemberTrigger({
               value={effortLabel ?? defaultEffortLabel}
               testId="agent-member-effort"
               configTestId="agent-member-effort-menu"
+              settingsControl={settingsIdentity?.configRow(
+                "effortPicker",
+                effort === null ? "Default" : normalizeEffortLabel(effort),
+              )}
               {...submenuProps("effort")}
             >
               {effortSectionContent}
@@ -490,6 +500,10 @@ export function AgentMemberTrigger({
               value={speed === null ? "Default" : (speedLabel ?? speed)}
               testId="agent-member-speed"
               configTestId="agent-member-speed-menu"
+              settingsControl={settingsIdentity?.configRow(
+                "speedPicker",
+                speed === null ? "Default" : (speedLabel ?? speed),
+              )}
               {...submenuProps("speed")}
             >
               {speedSectionContent}

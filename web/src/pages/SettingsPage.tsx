@@ -142,7 +142,10 @@ import {
 } from "@/pages/settings/search/settingsControl";
 import {
   ARCHIVED_RETENTION_OPTIONS,
+  ARCHIVED_ITEMS_ENTRY,
   ARCHIVED_SESSIONS_ENTRY,
+  ARCHIVE_LIST_DIVIDER_ENTRY,
+  ARCHIVE_TRANSCRIPT_ENTRY,
 } from "@/pages/settings/search/catalog/archived";
 import {
   SettingsDataRegion,
@@ -154,18 +157,29 @@ import {
 import {
   ADMIN_VIEW_ENTRY,
   ALWAYS_STEER_ENTRY,
+  APPROVAL_TIMEOUT_ENTRY,
   AUTO_REVIEWER_ENTRY,
   BACKGROUND_SESSION_TITLES_ENTRY,
+  CHILD_SESSIONS_ENTRY,
+  CONTEXT_LIMITS_ENTRY,
+  FILE_LINK_ACCESS_ENTRY,
+  GENERAL_JUMP_LINKS_ENTRY,
   HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY,
+  KEEP_WARM_ENTRY,
+  OPEN_AT_LATEST_ENTRY,
   OPEN_IN_DESKTOP_APP_ENTRY,
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
+  PARENT_SESSIONS_ENTRY,
   PROACTIVE_AGENT_ENTRY,
   PROJECT_KANBAN_BOARD_ENTRY,
   SEND_VIEWING_MARKER_ENTRY,
   SESSION_CHOICE_ENTRY,
+  SOUND_ALERTS_ENTRY,
   SUBMIT_WITH_MOD_ENTER_ENTRY,
   TERMINAL_CLIPBOARD_ENTRY,
+  VOICE_INPUT_ENTRY,
 } from "@/pages/settings/search/catalog/general";
+import type { SettingsEntry } from "@/pages/settings/search/catalog/types";
 import {
   useViewingMarkerMode,
   writeViewingMarkerMode,
@@ -173,16 +187,21 @@ import {
 } from "@/lib/fileBrowserPreferences";
 import {
   APPEARANCE_DATA_ENTRY,
+  CHAT_MINIMUM_WIDTH_ENTRY,
   CODE_FONT_FAMILY_ENTRY,
   CODE_FONT_SIZE_ENTRY,
   CODE_FONT_WEIGHT_ENTRY,
   COLOR_THEME_ENTRY,
+  GOAL_MARKERS_ENTRY,
+  HOST_COLORS_ENTRY,
+  MOBILE_TITLE_ENTRY,
   PEER_SESSION_MESSAGES_ENTRY,
   SHOW_FINAL_ANSWER_ENTRY,
   PANE_CORNERS_ENTRY,
   COLLAPSE_SIDEBAR_FOR_WIDE_CONTENT_ENTRY,
   WIDE_PANEL_DRAG_ENTRY,
   REMEMBERED_PANEL_WIDTHS_ENTRY,
+  REMEMBER_WORKSPACE_TAB_ENTRY,
   TERMINAL_THEME_ENTRY,
   THEME_MODE_ENTRY,
   TRANSCRIPT_VIEW_DEFAULT_ENTRY,
@@ -299,7 +318,6 @@ import { PersonalAttentionSettingsSection } from "@/pages/taskBoard/TaskAttentio
 import { t as taskBoardText } from "@/pages/taskBoard/taskBoardText";
 import { t as usageText } from "@/pages/usageBoard/usageText";
 import { ParentSessionsSettings } from "@/components/ParentSessionsSettings";
-import { t as autoRotationText } from "@/lib/autoRotationText";
 import { isBootFallbackInfo } from "@/lib/bootCapabilities";
 import { useOmnigentAnalytics, useOmnigentPageView } from "@/lib/analytics";
 import {
@@ -729,15 +747,24 @@ function ExpandableSettings({
   children,
   className,
   aliases,
+  entry,
 }: {
   id: string;
   title: string;
   children: ReactNode;
   className?: string;
   aliases?: readonly string[];
+  entry?: SettingsEntry & { parts: { open: string } };
 }) {
   const { hash } = useLocation();
-  const matchesHash = hash === `#${id}` || aliases?.includes(hash) === true;
+  const target = parseSettingsHash(hash);
+  const matchesHash =
+    hash === `#${id}` ||
+    (entry !== undefined &&
+      target?.id === id &&
+      target.part !== undefined &&
+      Object.hasOwn(entry.parts, target.part)) ||
+    aliases?.includes(hash) === true;
   const [open, setOpen] = useState(matchesHash);
   useEffect(() => {
     if (matchesHash) setOpen(true);
@@ -747,17 +774,23 @@ function ExpandableSettings({
       document.getElementById(hash.slice(1))?.scrollIntoView?.();
     }
   }, [hash, id, matchesHash, open]);
-  return (
+  const disclosure = (
     <details
       id={id}
       open={open}
       onToggle={(event) => setOpen(event.currentTarget.open)}
       className={className}
     >
-      <summary className="cursor-pointer font-medium">{title}</summary>
+      <summary
+        {...(entry ? settingsControlProps(entry, "open") : {})}
+        className="cursor-pointer font-medium"
+      >
+        {title}
+      </summary>
       {open && <div className="mt-4">{children}</div>}
     </details>
   );
+  return entry ? <SettingsItem entry={entry}>{disclosure}</SettingsItem> : disclosure;
 }
 
 const transcriptViewCards: {
@@ -1164,12 +1197,12 @@ function InheritLastRightRailTabSetting() {
   const [inheritLastTab, setInheritLastTab] = useState(readInheritLastRightRailTab);
   return (
     <SettingRow
-      label="Remember Workspace tab"
-      hint="New sessions open the last Workspace tab you selected."
+      label={REMEMBER_WORKSPACE_TAB_ENTRY.label}
+      hint={REMEMBER_WORKSPACE_TAB_ENTRY.description}
     >
       <Switch
         checked={inheritLastTab}
-        aria-label="Use last explicitly selected right rail tab for new sessions"
+        {...settingsControlProps(REMEMBER_WORKSPACE_TAB_ENTRY, "toggle")}
         onCheckedChange={(checked) => {
           setInheritLastTab(checked);
           writeInheritLastRightRailTab(checked);
@@ -1703,14 +1736,17 @@ function AppearanceSection() {
         <div key={resetKey} className="flex flex-col gap-6">
           <SettingsGroup title="Theme" testId="settings-group-theme">
             {isEmbedded && !isElectronShell() ? (
-              <div className="flex flex-col gap-3">
-                <SettingsLabel
-                  label="Theme"
+              <SettingsItem entry={THEME_MODE_ENTRY} className="flex flex-col gap-3">
+                <SettingsEntryLabel
+                  entry={THEME_MODE_ENTRY}
                   note="Managed in Databricks preferences."
                   description="Light and dark mode are configured in Databricks preferences."
                 />
                 {themeSettingsUrl && (
                   <a
+                    {...settingsControlProps(THEME_MODE_ENTRY, "databricksSettings", {
+                      alternative: "embedded",
+                    })}
                     href={themeSettingsUrl}
                     target="_blank"
                     rel="noreferrer"
@@ -1719,7 +1755,7 @@ function AppearanceSection() {
                     Open Databricks preferences
                   </a>
                 )}
-              </div>
+              </SettingsItem>
             ) : (
               <ModeControl />
             )}
@@ -1777,7 +1813,9 @@ function AppearanceSection() {
           </SettingsGroup>
 
           <SettingsGroup title="Workspace layout" testId="settings-group-workspace-layout">
-            <ChatReserveWidthSetting />
+            <SettingsItem entry={CHAT_MINIMUM_WIDTH_ENTRY}>
+              <ChatReserveWidthSetting />
+            </SettingsItem>
             <div className="mt-4 border-t border-border pt-4">
               <WideWorkspaceLayoutSettings />
             </div>
@@ -1787,19 +1825,24 @@ function AppearanceSection() {
             >
               <RememberedPanelWidthsSetting />
             </SettingsItem>
-            <div className="mt-4 border-t border-border pt-4">
+            <SettingsItem
+              entry={REMEMBER_WORKSPACE_TAB_ENTRY}
+              className="mt-4 border-t border-border pt-4"
+            >
               <InheritLastRightRailTabSetting />
-            </div>
+            </SettingsItem>
           </SettingsGroup>
 
           <SettingsGroup title="Session markers" testId="settings-group-session-markers">
-            <MobileSessionTitleSetting />
-            <div className="mt-4 border-t border-border pt-4">
+            <SettingsItem entry={MOBILE_TITLE_ENTRY}>
+              <MobileSessionTitleSetting />
+            </SettingsItem>
+            <SettingsItem entry={GOAL_MARKERS_ENTRY} className="mt-4 border-t border-border pt-4">
               <GoalMarkersSetting />
-            </div>
-            <div className="mt-4 border-t border-border pt-4">
+            </SettingsItem>
+            <SettingsItem entry={HOST_COLORS_ENTRY} className="mt-4 border-t border-border pt-4">
               <HostColorsSettings />
-            </div>
+            </SettingsItem>
           </SettingsGroup>
         </div>
 
@@ -2163,9 +2206,11 @@ function AlwaysUseWorktreeControl() {
 
 function DeleteWorktreesOnArchiveControl() {
   const { preference, save } = useArchiveWorktreePreference();
+  const { hash } = useLocation();
   const labelId = useId();
   const [pathsDraft, setPathsDraft] = useState("");
   const previousPaths = useRef<string | null>(null);
+  const directories = useRef<HTMLDetailsElement>(null);
   useEffect(() => {
     if (!preference.data) return;
     const next = preference.data.rebuildable_paths.join("\n");
@@ -2175,6 +2220,16 @@ function DeleteWorktreesOnArchiveControl() {
   }, [preference.data]);
   const disabled = preference.isPending || preference.isError || save.isPending;
   const current = preference.data;
+  useEffect(() => {
+    const part = parseSettingsHash(hash);
+    if (
+      directories.current &&
+      part?.id === DELETE_WORKTREES_ON_ARCHIVE_ENTRY.id &&
+      (part.part === "paths" || part.part === "savePaths" || part.part === "restorePaths")
+    ) {
+      directories.current.open = true;
+    }
+  }, [hash, current?.mode]);
   const parsedPaths = pathsDraft
     .split(/\r?\n/)
     .map((path) => path.trim())
@@ -2192,6 +2247,7 @@ function DeleteWorktreesOnArchiveControl() {
           Source changes and Git branches are kept.
         </p>
         <ArchiveWorktreeTierChoices
+          settingsEntry={DELETE_WORKTREES_ON_ARCHIVE_ENTRY}
           name={labelId}
           mode={current?.mode ?? "never"}
           onChange={(mode) => {
@@ -2221,12 +2277,15 @@ function DeleteWorktreesOnArchiveControl() {
           />
         </div>
         {current?.mode !== "never" && (
-          <details className="space-y-2">
-            <summary className="cursor-pointer text-ui font-normal md:font-medium">
+          <details ref={directories} className="space-y-2">
+            <summary
+              {...settingsControlProps(DELETE_WORKTREES_ON_ARCHIVE_ENTRY, "directories")}
+              className="cursor-pointer text-ui font-normal md:font-medium"
+            >
               Rebuildable ignored directories
             </summary>
             <label htmlFor={`${labelId}-paths`} className="sr-only">
-              Rebuildable ignored directories
+              Ignored directory patterns
             </label>
             <p className="text-sm text-muted-foreground">
               One entry per line. Plain names match ignored directories at any depth; paths with
@@ -2256,6 +2315,7 @@ function DeleteWorktreesOnArchiveControl() {
                 Save directories
               </Button>
               <Button
+                {...settingsControlProps(DELETE_WORKTREES_ON_ARCHIVE_ENTRY, "restorePaths")}
                 type="button"
                 size="sm"
                 variant="outline"
@@ -2769,34 +2829,37 @@ function GeneralSection() {
   const titleInstructions = info !== "loading" && info.session_title_instructions === true;
   const globalShortcut = supportsGlobalShortcut();
   const widenWindowForRightSidebar = supportsWidenWindowForRightSidebar();
+  const sectionLinks = [
+    SESSION_CHOICE_ENTRY,
+    ...(sessionCollabEnabled ? [{ id: "session-collab", label: "Session collaboration" }] : []),
+    PARENT_SESSIONS_ENTRY,
+    CHILD_SESSIONS_ENTRY,
+    KEEP_WARM_ENTRY,
+    CONTEXT_LIMITS_ENTRY,
+  ];
   return (
     <Section title="General">
       <div className="flex flex-col gap-6">
-        <nav
-          aria-label="General settings sections"
-          className="flex flex-wrap gap-x-4 gap-y-2 text-sm"
-        >
-          <Link to="#session-choice" className="text-primary underline underline-offset-2">
-            Session choice
-          </Link>
-          {sessionCollabEnabled && (
-            <Link to="#session-collab" className="text-primary underline underline-offset-2">
-              Session collaboration
-            </Link>
-          )}
-          <Link to="#parent-sessions" className="text-primary underline underline-offset-2">
-            {autoRotationText("parentSessionsTitle")}
-          </Link>
-          <Link to="#child-sessions" className="text-primary underline underline-offset-2">
-            Child sessions
-          </Link>
-          <Link to="#keep-warm" className="text-primary underline underline-offset-2">
-            Keep-warm
-          </Link>
-          <Link to="#context-usage" className="text-primary underline underline-offset-2">
-            Context limits
-          </Link>
-        </nav>
+        <SettingsItem entry={GENERAL_JUMP_LINKS_ENTRY}>
+          <SettingsDataRegion entry={GENERAL_JUMP_LINKS_ENTRY} region="sections">
+            <nav
+              aria-label="General settings sections"
+              className="flex flex-wrap gap-x-4 gap-y-2 text-sm"
+            >
+              {sectionLinks.map(({ id, label }) => (
+                <span key={id} data-settings-region-row>
+                  <Link
+                    to={`#${id}`}
+                    data-settings-row-action="jump"
+                    className="text-primary underline underline-offset-2"
+                  >
+                    {label}
+                  </Link>
+                </span>
+              ))}
+            </nav>
+          </SettingsDataRegion>
+        </SettingsItem>
         <SettingsGroup title="Composer" testId="settings-group-composer">
           <ComposerSendShortcutControl />
           <div className="mt-4 border-t border-border pt-4">
@@ -2812,19 +2875,28 @@ function GeneralSection() {
           </SettingsGroup>
         )}
         <SettingsGroup title="Approvals & Questions" testId="settings-group-approvals">
-          <ApprovalTimeoutSettings />
+          <SettingsItem entry={APPROVAL_TIMEOUT_ENTRY}>
+            <ApprovalTimeoutSettings />
+          </SettingsItem>
           <SettingsItem entry={AUTO_REVIEWER_ENTRY} className="mt-5 border-t border-border pt-5">
             <PermissionReviewerSettings />
           </SettingsItem>
         </SettingsGroup>
         <SettingsGroup title="Sound alerts" testId="settings-group-sound-alerts">
-          <SoundAlertSettings />
+          <SettingsItem entry={SOUND_ALERTS_ENTRY}>
+            <SoundAlertSettings />
+          </SettingsItem>
         </SettingsGroup>
         <SettingsGroup title="Links" testId="settings-group-links">
-          <ArtifactSharingSettings />
+          <SettingsItem entry={FILE_LINK_ACCESS_ENTRY}>
+            <span className="sr-only">{FILE_LINK_ACCESS_ENTRY.label}</span>
+            <ArtifactSharingSettings />
+          </SettingsItem>
         </SettingsGroup>
         <SettingsGroup title={interfaceText("voiceInput")} testId="settings-group-voice-input">
-          <VoiceInputSettings />
+          <SettingsItem entry={VOICE_INPUT_ENTRY}>
+            <VoiceInputSettings />
+          </SettingsItem>
         </SettingsGroup>
         <SettingsGroup title="Sessions" testId="settings-group-sessions" className="max-w-none">
           <BackgroundSessionTitlesControl />
@@ -2833,20 +2905,17 @@ function GeneralSection() {
               <SessionTitleInstructionsControl />
             </div>
           )}
-          <div className="mt-4 border-t border-border pt-4">
+          <SettingsItem entry={OPEN_AT_LATEST_ENTRY} className="mt-4 border-t border-border pt-4">
             <OpenAtLatestSetting />
-          </div>
-          <SettingsItem entry={SESSION_CHOICE_ENTRY} className="mt-4 border-t border-border pt-4">
-            <ExpandableSettings
-              id={SESSION_CHOICE_ENTRY.id}
-              title={SESSION_CHOICE_ENTRY.label}
-              aliases={Object.keys(SESSION_CHOICE_ENTRY.parts).map(
-                (part) => `#${SESSION_CHOICE_ENTRY.id}:${part}`,
-              )}
-            >
-              <SessionChoiceSettings />
-            </ExpandableSettings>
           </SettingsItem>
+          <ExpandableSettings
+            id={SESSION_CHOICE_ENTRY.id}
+            title={SESSION_CHOICE_ENTRY.label}
+            entry={SESSION_CHOICE_ENTRY}
+            className="mt-4 border-t border-border pt-4"
+          >
+            <SessionChoiceSettings />
+          </ExpandableSettings>
           {sessionCollabEnabled && (
             <ExpandableSettings
               id="session-collab"
@@ -2858,7 +2927,8 @@ function GeneralSection() {
           )}
           <ExpandableSettings
             id="parent-sessions"
-            title={autoRotationText("parentSessionsTitle")}
+            title={PARENT_SESSIONS_ENTRY.label}
+            entry={PARENT_SESSIONS_ENTRY}
             className="mt-4 border-t border-border pt-4"
           >
             <ParentSessionsSettings />
@@ -2870,14 +2940,16 @@ function GeneralSection() {
               `#${OPEN_SUBAGENTS_IN_PANEL_ENTRY.id}`,
               `#${OPEN_SUBAGENTS_IN_PANEL_ENTRY.id}:`,
             ]}
-            title="Child sessions"
+            title={CHILD_SESSIONS_ENTRY.label}
+            entry={CHILD_SESSIONS_ENTRY}
             className="mt-4 border-t border-border pt-4"
           >
             <ChildSessionsPanel openingControls={<OpenSubagentsInPanelControl />} />
           </ExpandableSettings>
           <ExpandableSettings
             id="keep-warm"
-            title="Keep-warm"
+            title={KEEP_WARM_ENTRY.label}
+            entry={KEEP_WARM_ENTRY}
             className="mt-4 border-t border-border pt-4"
           >
             <KeepWarmSettings />
@@ -2888,7 +2960,11 @@ function GeneralSection() {
           testId="settings-group-display-usage"
           className="max-w-none"
         >
-          <ExpandableSettings id="context-usage" title="Context limits">
+          <ExpandableSettings
+            id="context-usage"
+            title={CONTEXT_LIMITS_ENTRY.label}
+            entry={CONTEXT_LIMITS_ENTRY}
+          >
             <div className="flex flex-col gap-6">
               <CompactProgressIndicatorControl />
               <ContextUsageSettings />
@@ -4268,32 +4344,37 @@ function ImportSection() {
 
 function ArchiveTabs({ active }: { active: "sessions" | "projects" }) {
   return (
-    <nav aria-label="Archived items" className="flex gap-1 border-b px-3 py-2">
-      <Link
-        to="/settings/archived"
-        aria-current={active === "sessions" ? "page" : undefined}
-        className={cn(
-          "rounded-md px-3 py-2 text-sm",
-          active === "sessions"
-            ? "bg-muted font-medium"
-            : "text-muted-foreground hover:bg-muted/50",
-        )}
-      >
-        Sessions
-      </Link>
-      <Link
-        to="/settings/archived?tab=projects"
-        aria-current={active === "projects" ? "page" : undefined}
-        className={cn(
-          "rounded-md px-3 py-2 text-sm",
-          active === "projects"
-            ? "bg-muted font-medium"
-            : "text-muted-foreground hover:bg-muted/50",
-        )}
-      >
-        Projects
-      </Link>
-    </nav>
+    <SettingsItem entry={ARCHIVED_ITEMS_ENTRY}>
+      <span className="sr-only">{ARCHIVED_ITEMS_ENTRY.label}</span>
+      <nav aria-label="Archived items" className="flex gap-1 border-b px-3 py-2">
+        <Link
+          {...settingsControlProps(ARCHIVED_ITEMS_ENTRY, "sessions")}
+          to="/settings/archived"
+          aria-current={active === "sessions" ? "page" : undefined}
+          className={cn(
+            "rounded-md px-3 py-2 text-sm",
+            active === "sessions"
+              ? "bg-muted font-medium"
+              : "text-muted-foreground hover:bg-muted/50",
+          )}
+        >
+          Sessions
+        </Link>
+        <Link
+          {...settingsControlProps(ARCHIVED_ITEMS_ENTRY, "projects")}
+          to="/settings/archived?tab=projects"
+          aria-current={active === "projects" ? "page" : undefined}
+          className={cn(
+            "rounded-md px-3 py-2 text-sm",
+            active === "projects"
+              ? "bg-muted font-medium"
+              : "text-muted-foreground hover:bg-muted/50",
+          )}
+        >
+          Projects
+        </Link>
+      </nav>
+    </SettingsItem>
   );
 }
 
@@ -4520,21 +4601,31 @@ function ArchivedSection() {
         />
       </div>
       {!singlePane && (
-        <div
-          {...handleProps}
-          aria-label="Resize archive session list"
-          title="Drag to resize the archive list and conversation."
-          className="group relative w-1 shrink-0 cursor-col-resize border-x border-transparent hover:bg-primary/10"
-        >
-          <span className="absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-border group-hover:bg-primary/50" />
-        </div>
+        <SettingsItem entry={ARCHIVE_LIST_DIVIDER_ENTRY} className="contents">
+          <span className="sr-only">{ARCHIVE_LIST_DIVIDER_ENTRY.label}</span>
+          <div
+            {...handleProps}
+            {...settingsControlProps(ARCHIVE_LIST_DIVIDER_ENTRY, "resize")}
+            title="Drag to resize the archive list and conversation."
+            className="group relative w-1 shrink-0 cursor-col-resize border-x border-transparent hover:bg-primary/10"
+          >
+            <span className="absolute inset-y-0 left-1/2 w-px -translate-x-1/2 bg-border group-hover:bg-primary/50" />
+          </div>
+        </SettingsItem>
       )}
       {(!singlePane || selectedConversation) && (
-        <ArchiveTranscriptViewer
-          conversation={selectedConversation}
-          onBack={singlePane ? () => setSelectedConversation(null) : undefined}
-          returnFocusRef={listFocusRef}
-        />
+        <SettingsItem
+          entry={selectedConversation ? ARCHIVE_TRANSCRIPT_ENTRY : undefined}
+          className="contents"
+        >
+          <span className="sr-only">{ARCHIVE_TRANSCRIPT_ENTRY.label}</span>
+          <ArchiveTranscriptViewer
+            inSettings
+            conversation={selectedConversation}
+            onBack={singlePane ? () => setSelectedConversation(null) : undefined}
+            returnFocusRef={listFocusRef}
+          />
+        </SettingsItem>
       )}
     </div>
   );
@@ -4807,6 +4898,7 @@ function ArchivedListPane({
         </div>
 
         <ArchiveLibraryToolbar
+          inSettings
           value={view}
           ageReferenceSeconds={queryView.ageReferenceSeconds}
           projectOptions={projectOptions}
@@ -4878,6 +4970,8 @@ function ArchivedListPane({
             </SettingsDataRegion>
             <SettingsPager
               label="Archived session pages"
+              previousControl={settingsControlProps(ARCHIVED_SESSIONS_ENTRY, "previousPage")}
+              nextControl={settingsControlProps(ARCHIVED_SESSIONS_ENTRY, "loadMore")}
               page={pageNumber - 1}
               hasNext={Boolean(listQuery.data?.has_more)}
               busy={listQuery.isFetching}
@@ -4888,7 +4982,12 @@ function ArchivedListPane({
           </>
         )}
         <details ref={expiryControls} className="border-t px-2 py-3">
-          <summary className="cursor-pointer text-sm font-medium">Expiry &amp; deletion</summary>
+          <summary
+            {...settingsControlProps(ARCHIVED_SESSIONS_ENTRY, "expiry")}
+            className="cursor-pointer text-sm font-medium"
+          >
+            Expiry &amp; deletion
+          </summary>
           <div className="flex min-h-10 flex-wrap items-center gap-2 border-b px-2 py-1.5 text-xs text-muted-foreground">
             <label htmlFor="archived-retention">Mark as expired after</label>
             <Select
@@ -4942,7 +5041,7 @@ function ArchivedListPane({
         </details>
 
         <Dialog open={deleteExpiredOpen} onOpenChange={setDeleteExpiredOpen}>
-          <DialogContent>
+          <DialogContent {...settingsOverlayProps(ARCHIVED_SESSIONS_ENTRY, "deleteExpired")}>
             <DialogHeader>
               <DialogTitle>Delete expired sessions?</DialogTitle>
               <DialogDescription>
@@ -4963,12 +5062,17 @@ function ArchivedListPane({
               <Button
                 type="button"
                 variant="ghost"
+                data-settings-dialog-action="Cancel"
                 onClick={() => setDeleteExpiredOpen(false)}
                 disabled={bulkDelete.isPending}
               >
                 Cancel
               </Button>
               <Button
+                {...settingsControlProps(ARCHIVED_SESSIONS_ENTRY, "expiredConfirm", {
+                  runtime: String(deletableExpiredSessions.length),
+                  variant: deletableExpiredSessions.length === 1 ? "one" : undefined,
+                })}
                 type="button"
                 variant="destructive"
                 disabled={bulkDelete.isPending}
@@ -5288,6 +5392,7 @@ function ArchivedRow({
       <button
         type="button"
         data-testid="archived-open-session"
+        data-settings-row-action="open"
         aria-selected={isActive && !selectionMode}
         aria-pressed={selectionMode ? isSelected : undefined}
         className="flex min-w-0 flex-1 items-center gap-2 rounded-md px-2.5 py-2 text-left outline-none focus-visible:ring-2 focus-visible:ring-ring"
@@ -5377,6 +5482,7 @@ function ArchivedRow({
                 size="icon-sm"
                 className="max-md:size-11"
                 aria-label={locked ? "Unlock session" : "Lock session"}
+                data-settings-row-action={locked ? "unlock" : "lock"}
                 data-testid="archive-lock-toggle"
                 disabled={busy}
                 onClick={() => archiveLock.mutate({ id: conversation.id, locked: !locked })}

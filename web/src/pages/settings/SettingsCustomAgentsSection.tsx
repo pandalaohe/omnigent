@@ -338,6 +338,7 @@ function AgentDetail({
   const preferences = (
     <div className="space-y-4">
       <InstalledAgentPreferences
+        owner={CUSTOM_AGENT_DETAIL_ENTRY}
         agentId={agent.id}
         name={agent.name}
         harness={agent.harness}

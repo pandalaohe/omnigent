@@ -30,12 +30,16 @@ import {
   type SoundLevel,
 } from "@/lib/soundAlertPreferences";
 import { isAudioLocked, playLevel, subscribeAudioLock } from "@/lib/soundPlayer";
-
-const LEVEL_LABELS: Record<SoundLevel, string> = {
-  done: "Done (unread dot)",
-  error: "Error",
-  needs_response: "Needs response",
-};
+import {
+  SOUND_ALERTS_ENTRY,
+  SOUND_ALERT_LEVEL_LABELS as LEVEL_LABELS,
+} from "@/pages/settings/search/catalog/general";
+import { settingsControlProps } from "@/pages/settings/search/settingsControl";
+import {
+  SettingsOwner,
+  settingsOverlayProps,
+  settingsRuntimeChoiceProps,
+} from "@/pages/settings/search/settingsOwnership";
 
 // Distinguishes a device-local system-sound override from a built-in id in the
 // level Select's value space.
@@ -122,12 +126,40 @@ export function SoundAlertSettings() {
       description: "System sound",
     })),
   ];
+  const soundChoices = (level: SoundLevel) => (
+    <Combobox
+      mode="select"
+      options={soundOptions}
+      value={soundValue(level)}
+      onValueChange={(value) => chooseSound(level, value)}
+      aria-label={`${LEVEL_LABELS[level]} sound`}
+      settingsRuntimeName={LEVEL_LABELS[level]}
+      className="h-auto w-full rounded-none! bg-transparent p-0"
+    />
+  );
+  const soundPickers = {
+    done: (
+      <SettingsOwner entry={SOUND_ALERTS_ENTRY} part="doneSound">
+        {soundChoices("done")}
+      </SettingsOwner>
+    ),
+    error: (
+      <SettingsOwner entry={SOUND_ALERTS_ENTRY} part="errorSound">
+        {soundChoices("error")}
+      </SettingsOwner>
+    ),
+    needs_response: (
+      <SettingsOwner entry={SOUND_ALERTS_ENTRY} part="needs_responseSound">
+        {soundChoices("needs_response")}
+      </SettingsOwner>
+    ),
+  } satisfies Record<SoundLevel, React.ReactNode>;
 
   return (
     <div className="flex flex-col gap-3" data-testid="sound-alert-settings">
       <SettingRow label="Play sounds on this device">
         <Switch
-          aria-label="Play sounds on this device"
+          {...settingsControlProps(SOUND_ALERTS_ENTRY, "enabled")}
           checked={device.enabled}
           onCheckedChange={(enabled) => updateDevice({ enabled })}
         />
@@ -139,7 +171,7 @@ export function SoundAlertSettings() {
           min={0}
           max={100}
           step={1}
-          aria-label="Sound volume"
+          {...settingsControlProps(SOUND_ALERTS_ENTRY, "volume")}
           value={Math.round(device.volume * 100)}
           onChange={(event) => updateDevice({ volume: Number(event.target.value) / 100 })}
           className="h-2 w-40 cursor-pointer accent-primary"
@@ -163,6 +195,7 @@ export function SoundAlertSettings() {
             </span>
           ) : (
             <Button
+              {...settingsControlProps(SOUND_ALERTS_ENTRY, "primary")}
               type="button"
               variant="outline"
               size="sm"
@@ -179,7 +212,7 @@ export function SoundAlertSettings() {
         <div key={level} className="border-t border-border pt-3">
           <SettingRow label={LEVEL_LABELS[level]}>
             <Switch
-              aria-label={`Play sound for ${LEVEL_LABELS[level]}`}
+              {...settingsControlProps(SOUND_ALERTS_ENTRY, `${level}Play`)}
               data-testid={`sound-alert-level-${level}`}
               checked={isSoundLevelEnabled(account, level)}
               onCheckedChange={(enabled) => updateLevel(level, { enabled })}
@@ -187,14 +220,7 @@ export function SoundAlertSettings() {
             <div className="flex items-center gap-2">
               {soundOptions.length > COMBOBOX_OPTION_THRESHOLD ? (
                 <div data-testid={`sound-alert-sound-${level}`} className="w-32">
-                  <Combobox
-                    mode="select"
-                    options={soundOptions}
-                    value={soundValue(level)}
-                    onValueChange={(value) => chooseSound(level, value)}
-                    aria-label={`${LEVEL_LABELS[level]} sound`}
-                    className="h-auto w-full rounded-none! bg-transparent p-0"
-                  />
+                  {soundPickers[level]}
                 </div>
               ) : (
                 <Select
@@ -202,13 +228,13 @@ export function SoundAlertSettings() {
                   onValueChange={(value) => chooseSound(level, value)}
                 >
                   <SelectTrigger
-                    aria-label={`${LEVEL_LABELS[level]} sound`}
+                    {...settingsControlProps(SOUND_ALERTS_ENTRY, `${level}Sound`)}
                     data-testid={`sound-alert-sound-${level}`}
                     className="w-32"
                   >
                     <SelectValue />
                   </SelectTrigger>
-                  <SelectContent>
+                  <SelectContent {...settingsOverlayProps(SOUND_ALERTS_ENTRY, `${level}Sound`)}>
                     {BUILTIN_SOUNDS.map((sound) => (
                       <SelectItem key={sound.id} value={sound.id}>
                         {sound.label}
@@ -219,6 +245,7 @@ export function SoundAlertSettings() {
                         <SelectLabel>System sounds</SelectLabel>
                         {systemSounds.map((name) => (
                           <SelectItem
+                            {...settingsRuntimeChoiceProps(SOUND_ALERTS_ENTRY, `${level}Sound`)}
                             key={`system:${name}`}
                             value={`${SYSTEM_SOUND_PREFIX}${name}`}
                           >
@@ -231,6 +258,7 @@ export function SoundAlertSettings() {
                 </Select>
               )}
               <Button
+                {...settingsControlProps(SOUND_ALERTS_ENTRY, `${level}Preview`)}
                 type="button"
                 variant="outline"
                 size="sm"
@@ -253,7 +281,7 @@ export function SoundAlertSettings() {
           hint="Play the done sound for an unread message while background work is still active."
         >
           <Switch
-            aria-label="Done sound during background work"
+            {...settingsControlProps(SOUND_ALERTS_ENTRY, "backgroundDone")}
             checked={account.soundDotWhileBackground}
             onCheckedChange={(soundDotWhileBackground) =>
               writeSoundAlertPreferences({ ...account, soundDotWhileBackground })
@@ -271,14 +299,14 @@ export function SoundAlertSettings() {
       <div className="border-t border-border pt-3">
         <SettingRow label="Quiet hours">
           <Switch
-            aria-label="Quiet hours"
+            {...settingsControlProps(SOUND_ALERTS_ENTRY, "quiet")}
             checked={account.quietHours.enabled}
             onCheckedChange={(enabled) => updateQuietHours({ enabled })}
           />
           <div className="flex items-center gap-2">
             <Input
               type="time"
-              aria-label="Quiet hours start"
+              {...settingsControlProps(SOUND_ALERTS_ENTRY, "quietStart")}
               className="w-28"
               value={account.quietHours.start}
               onChange={(event) =>
@@ -288,7 +316,7 @@ export function SoundAlertSettings() {
             <span className="text-sm text-muted-foreground">to</span>
             <Input
               type="time"
-              aria-label="Quiet hours end"
+              {...settingsControlProps(SOUND_ALERTS_ENTRY, "quietEnd")}
               className="w-28"
               value={account.quietHours.end}
               onChange={(event) =>
@@ -312,6 +340,7 @@ export function SoundAlertSettings() {
             type="button"
             variant="outline"
             size="sm"
+            {...settingsControlProps(SOUND_ALERTS_ENTRY, "unmute")}
             data-testid="sound-alert-unmute-all"
             onClick={() => writeSoundAlertPreferences({ ...account, mutedSessionIds: [] })}
           >

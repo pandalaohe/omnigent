@@ -5,6 +5,8 @@ import {
   useCallingDefaultCatalogs,
 } from "@/lib/callingDefaultCatalogQuery";
 import { nativeModelLabel } from "@/lib/composerModelLabel";
+import type { AgentMatrixOwner } from "@/pages/settings/search/catalog/harnesses";
+import { SettingsDataRegion } from "@/pages/settings/search/settingsOwnership";
 import { ChevronRightIcon, PlusIcon, TriangleAlertIcon, XIcon } from "lucide-react";
 import {
   useEffect,
@@ -906,10 +908,12 @@ export function AgentContextLimits({
   agentName,
   harness,
   readOnly,
+  owner,
 }: {
   agentName: string;
   harness: string;
   readOnly?: boolean;
+  owner?: AgentMatrixOwner;
 }) {
   const preferences = useUsageContextPreferences();
   const { data: hosts = [] } = useHosts();
@@ -1077,7 +1081,10 @@ export function AgentContextLimits({
   const renderMatrixRow = (model: string, hiddenRow = false) => {
     const rowLabel = model || "All models";
     return (
-      <tr
+      <SettingsDataRegion
+        as="tr"
+        entry={owner}
+        region="contextCells"
         key={model || "__all_models__"}
         hidden={hiddenRow}
         data-testid={`agent-context-row-${slug(model || "all-models")}`}
@@ -1105,6 +1112,7 @@ export function AgentContextLimits({
           return (
             <td
               key={key}
+              data-settings-region-row={owner ? true : undefined}
               data-narrow-selected={selectedNarrow ? "true" : undefined}
               className={cn(
                 TABLE_CELL,
@@ -1124,6 +1132,7 @@ export function AgentContextLimits({
                     trigger={
                       <button
                         type="button"
+                        data-settings-row-action={owner ? "edit" : undefined}
                         aria-label={interfaceText("agentDetailEditContext", { target: title })}
                         data-testid={`agent-context-cell-${slug(model || "all-models")}-${column.id}`}
                         className={cn(
@@ -1185,7 +1194,7 @@ export function AgentContextLimits({
             </td>
           );
         })}
-      </tr>
+      </SettingsDataRegion>
     );
   };
 
@@ -1211,6 +1220,7 @@ export function AgentContextLimits({
               size="sm"
               className="min-w-0 flex-1"
               aria-label={interfaceText("agentDetailContextColumnPicker")}
+              data-settings-control={owner ? `${owner.id}:contextComputer` : undefined}
             >
               <SelectValue />
             </SelectTrigger>
@@ -1228,6 +1238,7 @@ export function AgentContextLimits({
         role="region"
         tabIndex={0}
         aria-label="Context limits"
+        data-settings-control={owner ? `${owner.id}:contextMatrix` : undefined}
         data-testid="agent-context-matrix"
         className="max-w-full overflow-x-auto rounded-lg border border-border outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >

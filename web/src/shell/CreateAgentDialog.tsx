@@ -534,6 +534,8 @@ function AgentFormFields({
             trigger: settingsControlProps(CUSTOM_AGENT_CREATE_ENTRY, "harness"),
             content: settingsOverlayProps(CUSTOM_AGENT_CREATE_ENTRY, "harness"),
             harnessChoice: settingsRuntimeChoiceProps(CUSTOM_AGENT_CREATE_ENTRY, "harness"),
+            configRow: (part, runtime) =>
+              settingsControlProps(CUSTOM_AGENT_CREATE_ENTRY, part, { runtime }),
           }}
         />
         {model === null && (
