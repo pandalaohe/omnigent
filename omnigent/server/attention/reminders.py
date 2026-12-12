@@ -261,7 +261,7 @@ def validate_when(
             raise ReportError("bad_value", "when.rrule", "Invalid RRULE")
         tz_name, tz = _validate_timezone(when.get("timezone", "UTC"), "when.timezone")
         try:
-            validate_rrule(rule_str, tz, session_mode="continue", allow_single_fire=True)
+            validate_rrule(rule_str, tz, allow_single_fire=True)
             next_dt = get_next_fire_time(
                 rule_str,
                 datetime.fromtimestamp(now, UTC),

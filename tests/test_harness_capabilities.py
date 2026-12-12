@@ -420,7 +420,7 @@ def test_pi_native_uses_agent_startup_instructions() -> None:
 
 
 def test_native_startup_additive_instruction_delivery() -> None:
-    for harness in ("claude-native", "codex-native", "pi-native"):
+    for harness in ("claude-native", "codex-native", "pi-native", "antigravity-native"):
         assert (
             harness_capabilities()[harness].instruction_delivery
             is InstructionDelivery.AGENT_STARTUP_ADDITIVE

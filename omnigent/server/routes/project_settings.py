@@ -23,6 +23,7 @@ from pydantic import (
 from omnigent.calling_defaults import (
     CallingResolution,
     _catalog_efforts,
+    catalog_age_expired,
     check_calling_defaults,
     default_agent_for_host_or_legacy,
     load_master,
@@ -42,6 +43,10 @@ from omnigent.server.model_resolution import ResolutionContext, read_provider_gr
 from omnigent.server.project_host_agents import resolve_project_host_template
 from omnigent.server.project_placement import default_host, host_roots
 from omnigent.server.routes._auth_helpers import require_user
+from omnigent.server.routes._session_create_validation import (
+    agent_default_model,
+    can_read_agent_defaults,
+)
 from omnigent.server.routes.calling_defaults import _catalog_row
 from omnigent.server.routes.project_collaboration import (
     _DEFAULT_MANIFEST_PATH,
@@ -58,6 +63,7 @@ from omnigent.server.standing_approval import (
 )
 from omnigent.server.task_board.settings import ProjectAttentionSettings
 from omnigent.session_default_modes import mode_values, valid_mode
+from omnigent.stores.host_store import host_is_live
 from omnigent.util.reasoning_effort import efforts_for_harness
 
 _FIELDS = ("model", "effort", "speed", "permission")
@@ -469,6 +475,11 @@ def create_project_settings_router(
                 def agent_harness(agent_id: str) -> str | None:
                     return agent_lookup(agent_id, owner, request.app.state)[0]
 
+                model_context = models[host.host_id]
+                catalog = catalog_map.get((host.host_id, harness))
+                if catalog is not None and not host_is_live(host):
+                    catalog = {**catalog, "stale": True}
+                    model_context = replace(model_context, records={harness: catalog})
                 resolution = resolve_calling(
                     explicit={"harness_override": harness},
                     explicit_fields={"harness_override"},
@@ -476,15 +487,33 @@ def create_project_settings_router(
                     master=master,
                     host_id=host.host_id,
                     agent_harness=agent_harness,
-                    model_resolver=models[host.host_id].resolve,
+                    model_resolver=model_context.resolve,
                 )
-                row_model = (
-                    resolution.model_resolution.row_id
-                    if resolution.model_resolution is not None
-                    else resolution.model
-                )
-                catalog = catalog_map.get((host.host_id, harness))
                 agent_name = agent_lookup(resolution.agent_id, owner, request.app.state)[1]
+                if (
+                    resolution.model is None
+                    and resolution.agent_id
+                    and agent_name
+                    and not resolution.agent_id.startswith("ca_")
+                    and agent_store is not None
+                ):
+                    agent = await asyncio.to_thread(agent_store.get, resolution.agent_id)
+                    if agent is not None and await can_read_agent_defaults(
+                        agent,
+                        owner,
+                        getattr(request.app.state, "permission_store", None),
+                        getattr(request.app.state, "conversation_store", None),
+                    ):
+                        saved_model = await asyncio.to_thread(
+                            agent_default_model,
+                            resolution.agent_id,
+                            agent_store=agent_store,
+                            agent_cache=agent_cache,
+                        )
+                        resolution = model_context.apply_default(resolution, saved_model)
+                evidence = resolution.model_resolution
+                effective_model = resolution.model or (evidence.model if evidence else None)
+                row_model = (evidence.row_id if evidence else None) or effective_model
                 problems = check_calling_defaults(
                     resolution=resolution,
                     host_id=host.host_id,
@@ -495,13 +524,20 @@ def create_project_settings_router(
                     project_name=project.name,
                     path_label="server-side creates",
                 )
+                catalog_row = _catalog_row(catalog, host_registry) if catalog is not None else None
+                if catalog_row is not None and catalog is not None:
+                    catalog_row.stale = (
+                        bool(catalog.get("error"))
+                        or not host_is_live(host)
+                        or catalog_age_expired(catalog)
+                    )
                 rows.append(
                     {
                         "host_id": host.host_id,
                         "harness": harness,
                         "effective": {
                             "agent_id": resolution.agent_id,
-                            "model": resolution.model,
+                            "model": effective_model,
                             "effort": resolution.effort,
                             "speed": resolution.speed,
                             "permission": resolution.permission,
@@ -513,9 +549,7 @@ def create_project_settings_router(
                             if resolution.sources[field] == "none"
                         },
                         "problems": problems,
-                        "catalog": _catalog_row(catalog, host_registry).model_dump()
-                        if catalog is not None
-                        else None,
+                        "catalog": catalog_row.model_dump() if catalog_row is not None else None,
                         "available": {
                             "models": catalog["models"] if catalog is not None else [],
                             "efforts": sorted(

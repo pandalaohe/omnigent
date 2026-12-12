@@ -61,6 +61,7 @@ import {
   isRoutingDecisionItem,
   isSlashCommandItem,
   isTerminalCommandItem,
+  terminalCommandSubmission,
 } from "./conversationItems";
 import { nativePolicyNameForAgentName } from "./nativeCodingAgents";
 import { parsePermissionReviewRecord } from "./permissionReview";
@@ -579,6 +580,7 @@ function userMessageToBlock(item: MessageItem): UserMessageBlock {
       > => c.type === "input_text" || c.type === "input_image" || c.type === "input_file",
     ),
     ...(item.runtime_notice === true ? { runtimeNotice: true as const } : {}),
+    ...(typeof item.origin === "string" ? { origin: item.origin } : {}),
   };
 }
 
@@ -743,6 +745,7 @@ function routingDecisionToBlock(item: RoutingDecisionItem): RoutingDecisionBlock
 function terminalCommandToBlock(item: TerminalCommandItem): TerminalCommandBlock {
   return {
     type: "terminal_command",
+    submission: terminalCommandSubmission(item.submission),
     ctx: ctxFor(item),
     kind: item.kind,
     input: item.input ?? null,

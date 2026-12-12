@@ -202,6 +202,8 @@ function storedSettings(value: unknown): ForkRunConfigValue {
   return {
     modelOverride: asString(value.modelOverride),
     reasoningEffort: asString(value.reasoningEffort),
+    permissionTier: asString(value.permissionTier),
+    permissionMode: asString(value.permissionMode),
     terminalLaunchArgs:
       Array.isArray(args) && args.every((arg) => typeof arg === "string") ? args : undefined,
     codexBypassSandbox: value.codexBypassSandbox === true ? true : undefined,

@@ -75,6 +75,63 @@ afterEach(cleanup);
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
+describe("CommentsPanel close control", () => {
+  it("closes through its header control when onClose is given", () => {
+    const onClose = vi.fn();
+    render(
+      <CommentsPanel
+        comments={[]}
+        addressedComments={[]}
+        activeSelection={null}
+        onAddComment={vi.fn()}
+        onAddressAll={vi.fn()}
+        onEditComment={vi.fn()}
+        onDeleteComment={vi.fn()}
+        onClickComment={vi.fn()}
+        canAddress={false}
+        addressPending={false}
+        onClose={onClose}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Close comments" }));
+    expect(onClose).toHaveBeenCalledOnce();
+  });
+
+  it("has no close control when onClose is not given", () => {
+    renderPanel([], []);
+    expect(screen.queryByRole("button", { name: "Close comments" })).toBeNull();
+  });
+
+  it.each([
+    [1180, true],
+    [1181, false],
+  ])("at %ipx wide shows the close control only below md: %s", (innerWidth, shown) => {
+    const original = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: innerWidth });
+    try {
+      render(
+        <CommentsPanel
+          comments={[]}
+          addressedComments={[]}
+          activeSelection={null}
+          onAddComment={vi.fn()}
+          onAddressAll={vi.fn()}
+          onEditComment={vi.fn()}
+          onDeleteComment={vi.fn()}
+          onClickComment={vi.fn()}
+          canAddress={false}
+          addressPending={false}
+          onClose={vi.fn()}
+        />,
+      );
+      const close = screen.queryByRole("button", { name: "Close comments" });
+      expect(close !== null).toBe(shown);
+    } finally {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: original });
+    }
+  });
+});
+
 describe("CommentsPanel copy-comment-link", () => {
   it("shows a link button for each open comment when onCopyCommentLink is provided", () => {
     renderPanel([makeComment("c1"), makeComment("c2")], [], vi.fn());
@@ -454,6 +511,16 @@ describe("CommentsPanel show more / less", () => {
   });
 });
 
+describe("CommentsPanel emoji shortcodes", () => {
+  it("shows :shortcode: emoji as glyphs and edits the body as typed", () => {
+    renderGated({ canEdit: true, comments: [makeCommentWithBody("c1", "Ship it :rocket:")] });
+    expect(screen.getByText("Ship it 🚀")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit this comment" }));
+    expect(screen.getByRole("textbox")).toHaveValue("Ship it :rocket:");
+  });
+});
+
 // ── Resize affordance (desktop-only width handle) ───────────────────────────
 //
 // The panel is resizable on desktop via a left-edge drag handle, and stacks
@@ -734,7 +801,9 @@ describe("CommentsPanel unsent drafts", () => {
     fireEvent.keyDown(composer, { key: "Enter" });
     expect(onAddComment).toHaveBeenCalledTimes(1);
     fireEvent.keyDown(composer, { key: "Enter" });
-    fireEvent.click(screen.getByRole("button", { name: "Add Comment" }));
+    const submitButton = screen.getByRole("button", { name: "Saving…" });
+    expect(submitButton).toBeDisabled();
+    fireEvent.click(submitButton);
     expect(onAddComment).toHaveBeenCalledTimes(1);
 
     await act(async () => {
@@ -865,5 +934,41 @@ describe("CommentsPanel Address All", () => {
 
     act(() => screen.getByRole("button", { name: /^Address All/ }).focus());
     expect(screen.queryByRole("tooltip")).toBeNull();
+  });
+
+  it("renders an alert when addressError is provided and omits it otherwise", () => {
+    const { rerender } = render(
+      <CommentsPanel
+        comments={[makeComment("c1")]}
+        addressedComments={[]}
+        activeSelection={null}
+        onAddComment={vi.fn()}
+        onAddressAll={vi.fn()}
+        onEditComment={vi.fn()}
+        onDeleteComment={vi.fn()}
+        onClickComment={vi.fn()}
+        canAddress
+        addressPending={false}
+        addressError={null}
+      />,
+    );
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    rerender(
+      <CommentsPanel
+        comments={[makeComment("c1")]}
+        addressedComments={[]}
+        activeSelection={null}
+        onAddComment={vi.fn()}
+        onAddressAll={vi.fn()}
+        onEditComment={vi.fn()}
+        onDeleteComment={vi.fn()}
+        onClickComment={vi.fn()}
+        canAddress
+        addressPending={false}
+        addressError="500 Internal Server Error"
+      />,
+    );
+    expect(screen.getByRole("alert")).toHaveTextContent("500 Internal Server Error");
   });
 });

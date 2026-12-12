@@ -51,6 +51,7 @@ import { SESSION_ACTIONS_LOADING } from "@/lib/sessionCapabilities";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { fetchSessionRepositoryBranches, forkSession, launchRunner } from "@/lib/sessionsApi";
 import { conversationRowFromSession, insertCreatedRowIntoCaches } from "@/lib/sessionListCache";
+import { rememberForkSource } from "@/lib/forkSources";
 import { useAvailableAgents, prefetchAvailableAgentDetails } from "@/hooks/useAvailableAgents";
 import type { AvailableAgent } from "@/hooks/useAvailableAgents";
 import { useProjectConfig } from "@/hooks/useConversations";
@@ -487,7 +488,7 @@ export function ForkRunConfig({
   const seededPermission = useMemo(() => {
     if (remembered) {
       // Only a mode the picker still offers.
-      const mode = claudePermissionModeFromSession(remembered);
+      const mode = remembered.permissionMode ?? claudePermissionModeFromSession(remembered);
       return mode && CLAUDE_NATIVE_PERMISSION_MODES.some((m) => m.value === mode)
         ? mode
         : CLAUDE_NATIVE_DEFAULT_PERMISSION_MODE;
@@ -1970,6 +1971,8 @@ function SupportedForkSessionForm({
           console.warn(`Clone ${fork.id}: background runner launch failed`, e);
         });
       }
+      // A Custom-ordered sidebar lists the fork right below its source.
+      rememberForkSource(fork.id, sourceSessionId);
       // Show the fork now and keep it listed while the list refetch lags.
       insertCreatedRowIntoCaches(queryClient, conversationRowFromSession(fork));
       // Fire-and-forget: the sidebar refresh must not gate navigation.

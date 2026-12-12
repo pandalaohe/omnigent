@@ -4,7 +4,8 @@
 // crashing on `options.map`.
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useFocusQuestionCardHotkey } from "@/hooks/useQuestionCardHotkeys";
@@ -43,7 +44,7 @@ beforeEach(() => {
   openFile.mockClear();
 });
 
-function renderForm(questions: ClaudeQuestion[], context?: string) {
+function renderAsyncForm(questions: ClaudeQuestion[], context?: string) {
   const onSubmit = vi.fn();
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
   render(
@@ -70,7 +71,7 @@ describe("AskUserQuestionForm — async card", () => {
       context: "[r](/abs/report.html)",
     });
     if (payload === null) throw new Error("expected a payload");
-    renderForm(payload.questions, payload.context);
+    renderAsyncForm(payload.questions, payload.context);
 
     // A rule under the context separates the recap from the question.
     expect(screen.getByTestId("ask-user-question-context")).toHaveClass(
@@ -96,7 +97,7 @@ describe("AskUserQuestionForm — async card", () => {
     expect(payload.questions[0]!.header).toBe("");
     expect(payload.questions[0]!.multiSelect).toBe(false);
 
-    const onSubmit = renderForm(payload.questions);
+    const onSubmit = renderAsyncForm(payload.questions);
 
     // No option inputs; only the custom row's toggle.
     expect(screen.queryAllByRole("radio")).toHaveLength(1);
@@ -1044,18 +1045,25 @@ const sessionList = vi.hoisted(() => ({ loaded: [] as unknown[] }));
 const searchSessions = vi.hoisted(() => vi.fn(() => ({ data: undefined })));
 vi.mock("@/hooks/useSidebarData", async (importOriginal) => {
   // Like the app's context, the same value until the loaded list changes.
-  let cached: { list: unknown[]; value: object } | null = null;
+  let cached: {
+    list: unknown[];
+    value: { pages: { data: unknown[] }[]; pageParams: unknown[] };
+  } | null = null;
+  const useOptionalLoadedConversations = () => {
+    if (cached?.list !== sessionList.loaded) {
+      cached = {
+        list: sessionList.loaded,
+        value: { pages: [{ data: sessionList.loaded }], pageParams: [undefined] },
+      };
+    }
+    return cached.value;
+  };
   return {
     ...(await importOriginal<typeof UseSidebarDataModule>()),
-    useOptionalLoadedConversations: () => {
-      if (cached?.list !== sessionList.loaded) {
-        cached = {
-          list: sessionList.loaded,
-          value: { pages: [{ data: sessionList.loaded }], pageParams: [undefined] },
-        };
-      }
-      return cached.value;
-    },
+    useOptionalLoadedConversations,
+    ...(await import("@/test/loadedRowsMock")).loadedRowsSelectorMocks(
+      useOptionalLoadedConversations,
+    ),
   };
 });
 vi.mock("@/hooks/useConversations", async (importOriginal) => ({
@@ -1142,8 +1150,191 @@ function stubMedia(matches: (query: string) => boolean) {
   }));
 }
 
+/** Renders the form; `beside` is rendered after it, outside the form's root. */
+function renderForm(
+  questions: ClaudeQuestion[],
+  options: { keyboardActive?: boolean; beside?: ReactNode; codeMirror?: boolean } = {},
+) {
+  const onSubmit = vi.fn();
+  const onReject = vi.fn();
+  const form = (
+    <AskUserQuestionForm
+      elicitationId={nextElicitationId()}
+      questions={questions}
+      onSubmit={onSubmit}
+      onReject={onReject}
+      keyboardActive={options.keyboardActive ?? true}
+    />
+  );
+  render(
+    <>
+      {options.codeMirror ? (
+        <CapabilitiesProvider info={codeMirrorInfo}>{form}</CapabilitiesProvider>
+      ) : (
+        form
+      )}
+      {options.beside}
+    </>,
+  );
+  return { onSubmit, onReject };
+}
+
 const submitFromEditor = (editor: HTMLElement) =>
   fireEvent.keyDown(editor, { key: "Enter", code: "Enter", ctrlKey: true });
+
+describe("AskUserQuestionForm — two copies of one question", () => {
+  it("keeps each copy's choice its own, so a label picks in the copy it belongs to", () => {
+    // The same prompt shows in the chat and in a space's answer popover at once.
+    const first = vi.fn();
+    const second = vi.fn();
+    const copy = (onSubmit: () => void, testId: string) => (
+      <div data-testid={testId}>
+        <AskUserQuestionForm
+          elicitationId="elic_shared"
+          questions={[framework]}
+          onSubmit={onSubmit}
+          onReject={vi.fn()}
+          keyboardActive={false}
+        />
+      </div>
+    );
+    render(
+      <>
+        {copy(first, "chat-copy")}
+        {copy(second, "popover-copy")}
+      </>,
+    );
+    const chat = within(screen.getByTestId("chat-copy"));
+    const popover = within(screen.getByTestId("popover-copy"));
+
+    fireEvent.click(popover.getByText("Vue"));
+    fireEvent.click(popover.getByTestId("ask-user-question-submit"));
+
+    expect(second).toHaveBeenCalledWith({ framework: "Vue" });
+    expect(first).not.toHaveBeenCalled();
+    expect(chat.getByLabelText("React")).toBeChecked();
+    expect(chat.getByLabelText("Vue")).not.toBeChecked();
+  });
+});
+
+describe("AskUserQuestionForm — Enter", () => {
+  it("inserts a newline on Shift+Enter in the custom input and advances on primary+Enter", async () => {
+    const user = userEvent.setup();
+    renderForm([framework, snacks]);
+    const custom = screen.getByTestId("ask-user-question-custom-input") as HTMLTextAreaElement;
+    await user.click(custom);
+    await user.keyboard("Ramen{Shift>}{Enter}{/Shift}Soba");
+    expect(custom.value).toBe("Ramen\nSoba");
+    expect(progress()).toBe("Question 1 of 2:");
+
+    fireEvent.keyDown(custom, { key: "Enter", code: "Enter", ctrlKey: true });
+    expect(custom.value).toBe("Ramen\nSoba");
+    expect(progress()).toBe("Question 2 of 2:");
+  });
+
+  it("ignores IME composition and auto-repeat on the advance shortcut", () => {
+    renderForm([framework, snacks]);
+    focusCard();
+    pressCard({ key: "Enter", code: "Enter", ctrlKey: true, isComposing: true });
+    pressCard({ key: "Enter", code: "Enter", ctrlKey: true, repeat: true });
+    expect(progress()).toBe("Question 1 of 2:");
+  });
+});
+
+describe("AskUserQuestionForm — unseen questions", () => {
+  it("shows a later question before primary+Enter submits its default answer", () => {
+    const { onSubmit } = renderForm([framework, color]);
+    expect(progress()).toBe("Question 1 of 2:");
+    focusCard();
+    pressCard({ key: "Enter", code: "Enter", ctrlKey: true });
+    expect(progress()).toBe("Question 2 of 2:");
+    expect(onSubmit).not.toHaveBeenCalled();
+    pressCard({ key: "Enter", code: "Enter", ctrlKey: true });
+    expect(onSubmit).toHaveBeenCalledOnce();
+  });
+});
+
+describe("AskUserQuestionForm — keyboard activity", () => {
+  it("does not take focus when it appears", () => {
+    renderForm([framework, snacks]);
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it("keeps focus in the form after a keystroke moves to another question", () => {
+    renderForm([framework, snacks]);
+    const custom = screen.getByTestId("ask-user-question-custom-input");
+    custom.focus();
+    fireEvent.keyDown(custom, { key: "Enter", code: "Enter", ctrlKey: true });
+    expect(progress()).toBe("Question 2 of 2:");
+    expect(screen.getByTestId("ask-user-question-form")).toHaveFocus();
+  });
+
+  it("arrows through the custom row without moving focus into its input", async () => {
+    const user = userEvent.setup();
+    renderForm([framework]);
+    await user.click(screen.getByLabelText("Vue"));
+    await user.keyboard("{ArrowDown}");
+    const toggle = screen.getByTestId("ask-user-question-custom-toggle");
+    expect(toggle).toBeChecked();
+    expect(screen.getByTestId("ask-user-question-custom-input")).not.toHaveFocus();
+    await user.keyboard("{ArrowUp}");
+    expect(screen.getByLabelText("Vue")).toBeChecked();
+    await user.click(toggle);
+    expect(screen.getByTestId("ask-user-question-custom-input")).toHaveFocus();
+  });
+
+  it("leaves keys pressed inside another question form to that form", () => {
+    const active = { onSubmit: vi.fn(), onReject: vi.fn() };
+    const other = { onSubmit: vi.fn(), onReject: vi.fn() };
+    render(
+      <>
+        <AskUserQuestionForm
+          elicitationId={nextElicitationId()}
+          questions={[framework]}
+          keyboardActive
+          {...active}
+        />
+        <AskUserQuestionForm
+          elicitationId={nextElicitationId()}
+          questions={[color]}
+          keyboardActive={false}
+          {...other}
+        />
+      </>,
+    );
+    const [activeForm, otherForm] = screen.getAllByTestId("ask-user-question-form");
+    const otherOption = within(otherForm!).getAllByRole("radio")[0]!;
+    otherOption.focus();
+
+    fireEvent.keyDown(otherOption, { key: "ArrowDown", code: "ArrowDown" });
+    expect(within(otherForm!).getAllByRole("radio")[1]).toBeChecked();
+    expect(within(activeForm!).getAllByRole("radio")[1]).not.toBeChecked();
+
+    fireEvent.keyDown(otherOption, { key: "Enter", code: "Enter", ctrlKey: true });
+    expect(other.onSubmit).toHaveBeenCalledTimes(1);
+    expect(active.onSubmit).not.toHaveBeenCalled();
+  });
+});
+
+describe("AskUserQuestionForm — disabled Submit tooltip Escape", () => {
+  it("closes the reason tooltip on Escape without canceling or leaving the card", async () => {
+    const user = userEvent.setup();
+    const { onReject } = renderKeyboardForm([snacks, framework]);
+    const composer = screen.getByTestId("composer");
+    fireEvent.click(screen.getByTestId("ask-user-question-next"));
+    act(() => screen.getByRole("group", { name: "Submit" }).focus());
+    await waitFor(() => expect(screen.getByRole("tooltip")).toBeVisible());
+
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+    expect(onReject).not.toHaveBeenCalled();
+    expect(composer).not.toHaveFocus();
+
+    await user.keyboard("{Escape}");
+    expect(composer).toHaveFocus();
+    expect(onReject).not.toHaveBeenCalled();
+  });
+});
 
 describe("AskUserQuestionForm — prompt editor", () => {
   beforeEach(() => resetCodeMirrorComposerLoadForTests(async () => CodeMirrorModule));

@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from fractions import Fraction
+from functools import lru_cache
 from typing import Any
 
+from omnigent.llms.context_window import ModelPricing
 from omnigent.usage.analysis import LIST_BASES
 from omnigent.usage.contract import AnalysisRowView, UsageAnalysisView
-from omnigent.usage.price_resolution import row_value
+from omnigent.usage.price_resolution import builtin_model_price, row_value
 from omnigent.usage.pricing import Currency, PricingBaseline, PurchasedCard
 from omnigent.usage.value import Coverage, Value, combine, divide, exact, multiply, subtract
 
 VALUATION_CACHE_LIMIT = 4096
+_BUILTIN_MODEL_PRICE_CACHE_SIZE = 1024
 
 
 def allocation(paid: Fraction, billing: tuple[int, int], selected: tuple[int, int]) -> Fraction:
@@ -60,6 +63,7 @@ def _value_usage_stream(
     models: set[str] | None = None,
     card_ids: set[str] | None = None,
     card_models: dict[tuple[str, int], set[str]],
+    builtin_price: Callable[[str], ModelPricing | None] = builtin_model_price,
     include_components: bool = True,
     valuation_cache: dict | None = None,
     payment_context=None,
@@ -144,15 +148,19 @@ def _value_usage_stream(
         if row.agent_money_unknown:
             return unknown("agents_money_over_total")
         key = (id(row), id(card), id(recorded), len(card_models or ()) > 1)
-        if valuation_cache is None or (
-            key not in valuation_cache and len(valuation_cache) >= VALUATION_CACHE_LIMIT
-        ):
-            return row_value(row, baseline, card=card, card_models=card_models, recorded=recorded)
-        if key not in valuation_cache:
-            valuation_cache[key] = row_value(
-                row, baseline, card=card, card_models=card_models, recorded=recorded
-            )
-        return valuation_cache[key]
+        if valuation_cache is not None and key in valuation_cache:
+            return valuation_cache[key]
+        value = row_value(
+            row,
+            baseline,
+            card=card,
+            card_models=card_models,
+            recorded=recorded,
+            builtin_price=builtin_price,
+        )
+        if valuation_cache is not None and len(valuation_cache) < VALUATION_CACHE_LIMIT:
+            valuation_cache[key] = value
+        return value
 
     for card, period_index, billing in selected_periods():
         if not include_payment:
@@ -673,6 +681,7 @@ class ValueUsageFold:
         include_components=True,
         valuation_cache=None,
         payment_context=None,
+        builtin_price=builtin_model_price,
     ):
         self.view, self.baseline = view, baseline
         self.include_accounts = include_accounts
@@ -707,6 +716,7 @@ class ValueUsageFold:
             include_components=include_components,
             valuation_cache=valuation_cache,
             payment_context=payment_context,
+            builtin_price=builtin_price,
             **self.options,
         )
         self.by_account = (
@@ -718,6 +728,7 @@ class ValueUsageFold:
                     include_components=include_components,
                     valuation_cache=valuation_cache,
                     payment_context=payment_context,
+                    builtin_price=builtin_price,
                     **self.options,
                 )
                 for key in self.accounts
@@ -864,7 +875,12 @@ def value_usage(
     pools = {(parent, pool) for parent in view.account_spans} if pool is not None else pools
     models = {model} if model is not None else models
     card_ids = {card_id} if card_id is not None else card_ids
-    fold = ValueUsageFold(view, baseline, pools=pools, models=models, card_ids=card_ids)
+    # Catalog lookups can deserialize the model list. Share hits and misses
+    # across this preview's rows, then resolve against current prices next time.
+    builtin_price = lru_cache(maxsize=_BUILTIN_MODEL_PRICE_CACHE_SIZE)(builtin_model_price)
+    fold = ValueUsageFold(
+        view, baseline, pools=pools, models=models, card_ids=card_ids, builtin_price=builtin_price
+    )
     fold.add(view.rows)
     return fold.result()
 

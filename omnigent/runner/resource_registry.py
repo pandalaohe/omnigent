@@ -305,6 +305,7 @@ class ToolEnvironmentLease:
     :param sandbox: Sandbox policy resolved from *spec* when it was built.
     :param environment: The live environment; its helper stays warm between calls.
     :param leased: Whether a call currently holds the environment.
+    :param shell_launcher: Trusted host executable selected for this shell lease.
     """
 
     registry: SessionResourceRegistry
@@ -314,6 +315,7 @@ class ToolEnvironmentLease:
     environment: OSEnvironment
     permission_tier: PermissionTier | None = None
     leased: bool = False
+    shell_launcher: str | None = None
 
     async def release(self, *, reusable: bool) -> None:
         """End the call's hold; close the environment unless it stays reusable.
@@ -1486,6 +1488,7 @@ class SessionResourceRegistry:
         spec: OSEnvSpec,
         *,
         permission_tier: PermissionTier | None = None,
+        for_shell: bool = False,
     ) -> ToolEnvironmentLease | None:
         """Lease the session's reusable ``sys_os_*`` environment for one call.
 
@@ -1495,6 +1498,7 @@ class SessionResourceRegistry:
         :param session_id: Session/conversation identifier.
         :param spec: Effective spec for this call, with a concrete cwd.
         :param permission_tier: Resolved session permission tier when known.
+        :param for_shell: Require an independently contained Linux shell request.
         :returns: The lease, or ``None`` while another call holds it so
             concurrent calls fall back to their own environment.
         """
@@ -1504,6 +1508,15 @@ class SessionResourceRegistry:
         # Resolution follows symlinks in the spec's paths, so compare a fresh one.
         cwd = Path(spec.cwd or ".").resolve(strict=False)
         sandbox = resolve_sandbox(spec, cwd)
+        launcher = None
+        if for_shell:
+            from omnigent.inner._bwrap_shell_request import request_launcher
+
+            if spec.fork or spec.start_in_scratch:
+                return None
+            launcher = await asyncio.to_thread(request_launcher, sandbox)
+            if launcher is None:
+                return None
         with self._lock:
             lease = self._tool_envs.get(session_id)
             if (
@@ -1546,6 +1559,7 @@ class SessionResourceRegistry:
                 lease = None
             if lease is not None:
                 lease.leased = True
+                lease.shell_launcher = launcher
         if replaced is not None:
             try:
                 await run_sync_cleanup(
@@ -2129,11 +2143,23 @@ class SessionResourceRegistry:
         # means "never emitted", so the first changed tick always fires.
         last_activity_emit: dict[str, float | None] = {"value": None}
 
+        def _status_observation(replay: bool = False) -> tuple[object, ...] | None:
+            with contextlib.suppress(Exception):
+                report = getattr(status_poller, "_last", None)
+                if report is not None:
+                    return ("osc", replay, report.state, None, None)
+                fallback = getattr(status_poller, "_fallback", status_poller)
+                s = getattr(fallback, "_last_status", None)
+                if s is not None:
+                    return ("status_file", replay, s.raw_status, s.status_updated_at, s.updated_at)
+            return None
+
         def _publish_status_if_current(
             status: str,
             blocked_on: str | None,
             background_task_count: int | None = None,
             failure_detail: str | None = None,
+            observation: tuple[object, ...] | None = None,
             *,
             replayed_idle: bool = False,
         ) -> None:
@@ -2148,6 +2174,16 @@ class SessionResourceRegistry:
                     )
                 else:
                     status_publisher(session_id, status, blocked_on, background_task_count, None)
+            if observation is not None:
+                with contextlib.suppress(Exception):
+                    _logger.info(
+                        "Claude native status published: session=%s status=%s source=%s "
+                        "replay=%s raw=%s statusUpdatedAt=%s updatedAt=%s",
+                        session_id,
+                        status,
+                        *observation,
+                        extra={"session_id": session_id},
+                    )
 
         def _publish_status(
             status: str,
@@ -2158,6 +2194,7 @@ class SessionResourceRegistry:
             failure_activity_epoch: int | None = None,
             failure_detail: str | None = None,
             replay_activity_epoch: int | None = None,
+            observation: tuple[object, ...] | None = None,
         ) -> None:
             if status_publisher is None:
                 return
@@ -2167,6 +2204,8 @@ class SessionResourceRegistry:
             if background_task_count == 0:
                 with self._lock:
                     self._background_task_replay.pop(session_id, None)
+            if record_activity and observation is None:
+                observation = _status_observation()
             if status == "failed":
                 if failure_activity_epoch is None:
                     epoch = self.session_activity_epoch(session_id)
@@ -2178,6 +2217,7 @@ class SessionResourceRegistry:
                             record_activity=record_activity,
                             failure_activity_epoch=epoch,
                             failure_detail=failure_detail,
+                            observation=observation,
                         )
                     )
                     return
@@ -2217,17 +2257,24 @@ class SessionResourceRegistry:
                     blocked_on,
                     background_task_count,
                     failure_detail,
+                    observation,
                     replayed_idle=status == "idle" and replay_activity_epoch is not None,
                 )
             else:
                 loop.call_soon_threadsafe(
-                    _publish_status_if_current, status, blocked_on, background_task_count, None
+                    _publish_status_if_current,
+                    status,
+                    blocked_on,
+                    background_task_count,
+                    None,
+                    observation,
                 )
 
         def _publish_replayed_status(status: str, blocked_on: str | None) -> None:
             if status_poller is None:
                 return
             observation_version = status_poller.observation_version
+            observation = _status_observation(True)
             epoch = self.session_activity_epoch(session_id)
 
             def publish() -> None:
@@ -2235,7 +2282,11 @@ class SessionResourceRegistry:
                 if status_poller.observation_version != observation_version:
                     return
                 _publish_status(
-                    status, blocked_on, record_activity=True, replay_activity_epoch=epoch
+                    status,
+                    blocked_on,
+                    record_activity=True,
+                    replay_activity_epoch=epoch,
+                    observation=observation,
                 )
 
             loop.call_soon_threadsafe(publish)

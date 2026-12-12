@@ -387,7 +387,7 @@ describe("attachment tokens", () => {
     expect(textarea().className).not.toContain("text-transparent");
   });
 
-  it("T20 — a command plus a token mounts the backdrop and tints both", () => {
+  it("T20 — a command with an attachment tints only the attachment token", () => {
     const file = img("one.png");
     renderComposer(<Composer {...composerProps()} />);
 
@@ -395,7 +395,8 @@ describe("attachment tokens", () => {
     fireEvent.change(textarea(), { target: { value: "/review [image 1] " } });
 
     const overlay = screen.getByTestId("composer-highlight-overlay");
-    expect(overlay.querySelector(".text-brand-accent")?.textContent).toBe("/review");
+    expect(overlay).toHaveTextContent("/review");
+    expect(overlay.querySelector(".text-brand-accent")).toBeNull();
     expect(overlay.querySelector(".text-primary")?.textContent).toBe("[image 1]");
     expect(textarea()).toHaveClass("text-transparent");
   });

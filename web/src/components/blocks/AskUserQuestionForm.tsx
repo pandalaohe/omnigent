@@ -265,6 +265,9 @@ function QuestionForm({
   const localElicitationId = useId();
   const elicitationId = savedElicitationId ?? localElicitationId;
   // Form state belongs to the first questions; ApprovalCard remounts the form for new ones.
+  // The same question can show twice at once (in the chat and in a space's answer popover), so
+  // input IDs and radio groups are scoped to this form.
+  const formId = useId();
   const [draftQuestions] = useState(questions);
   const [signature] = useState(() => askUserQuestionSignature(questions));
   const [draft] = useState(() => getAskUserQuestionDraft(elicitationId, signature));
@@ -957,6 +960,14 @@ function QuestionForm({
 
     e.preventDefault();
     e.stopPropagation();
+    if (
+      e.nativeEvent.repeat &&
+      (actionId === "questionCardNextOrSubmit" ||
+        actionId === "questionCardNextQuestion" ||
+        actionId === "questionCardPreviousQuestion")
+    ) {
+      return;
+    }
 
     switch (actionId) {
       // Single-select: moving to a row selects it (custom row included).
@@ -1028,7 +1039,8 @@ function QuestionForm({
   );
 
   const allowCustomInput = current.isOther !== false;
-  const customRowId = `${currentKey}__custom`;
+  const groupName = `${formId}-${currentKey}`;
+  const customRowId = `${groupName}__custom`;
   const customRowChecked = customSelected[currentKey] ?? false;
   const customRowValue = customInputs[currentKey] ?? "";
   const canRestore = !customRowValue && !!clearedInputs[currentKey];
@@ -1172,25 +1184,50 @@ function QuestionForm({
         </legend>
         <div className="flex flex-col gap-2">
           {current.options.map((opt, index) => {
-            const inputId = `${currentKey}-${opt.label}`;
+            const inputId = `${groupName}-${opt.label}`;
             const rowClassName =
-              "flex items-start gap-2 cursor-pointer mobile-touch-target mobile-app:grid mobile-app:grid-cols-[44px_minmax(0,1fr)] mobile-app:items-center rounded-sm text-ui text-foreground data-[highlighted=true]:bg-muted data-[highlighted=true]:ring-1 data-[highlighted=true]:ring-ring/60";
+              "flex flex-1 items-start gap-2 cursor-pointer mobile-touch-target mobile-app:grid mobile-app:grid-cols-[44px_minmax(0,1fr)] mobile-app:items-center rounded-sm text-ui text-foreground data-[highlighted=true]:bg-muted data-[highlighted=true]:ring-1 data-[highlighted=true]:ring-ring/60";
             const rowHighlighted = keyboardActive && highlight === index ? true : undefined;
             if (current.multiSelect) {
               const sel = selections[currentKey];
               const checked = Array.isArray(sel) && sel.includes(opt.label);
               return (
-                <label
-                  key={opt.label}
-                  htmlFor={inputId}
-                  data-highlighted={rowHighlighted}
-                  className={rowClassName}
-                >
+                <div key={opt.label} className="flex items-start gap-2">
+                  <label
+                    htmlFor={inputId}
+                    data-highlighted={rowHighlighted}
+                    className={rowClassName}
+                  >
+                    <input
+                      type="checkbox"
+                      id={inputId}
+                      name={groupName}
+                      checked={checked}
+                      onChange={() => handleMultiToggle(currentKey, opt.label)}
+                      onFocus={() => setHighlight(index)}
+                      className="mt-1 mobile-app:mt-0 mobile-app:justify-self-center"
+                    />
+                    <span className="flex flex-col">
+                      <span>{opt.label}</span>
+                      {opt.description && (
+                        <span className="text-muted-foreground text-sm">{opt.description}</span>
+                      )}
+                    </span>
+                  </label>
+                </div>
+              );
+            }
+            const sel = selections[currentKey];
+            const checked = sel === opt.label && !customSelected[currentKey];
+            return (
+              <div key={opt.label} className="flex items-start gap-2">
+                <label htmlFor={inputId} data-highlighted={rowHighlighted} className={rowClassName}>
                   <input
-                    type="checkbox"
+                    type="radio"
                     id={inputId}
+                    name={groupName}
                     checked={checked}
-                    onChange={() => handleMultiToggle(currentKey, opt.label)}
+                    onChange={() => handleSingleSelect(currentKey, opt.label)}
                     onFocus={() => setHighlight(index)}
                     className="mt-1 mobile-app:mt-0 mobile-app:justify-self-center"
                   />
@@ -1201,33 +1238,7 @@ function QuestionForm({
                     )}
                   </span>
                 </label>
-              );
-            }
-            const sel = selections[currentKey];
-            const checked = sel === opt.label && !customSelected[currentKey];
-            return (
-              <label
-                key={opt.label}
-                htmlFor={inputId}
-                data-highlighted={rowHighlighted}
-                className={rowClassName}
-              >
-                <input
-                  type="radio"
-                  id={inputId}
-                  name={currentKey}
-                  checked={checked}
-                  onChange={() => handleSingleSelect(currentKey, opt.label)}
-                  onFocus={() => setHighlight(index)}
-                  className="mt-1 mobile-app:mt-0 mobile-app:justify-self-center"
-                />
-                <span className="flex flex-col">
-                  <span>{opt.label}</span>
-                  {opt.description && (
-                    <span className="text-muted-foreground text-sm">{opt.description}</span>
-                  )}
-                </span>
-              </label>
+              </div>
             );
           })}
           {allowCustomInput && (
@@ -1249,7 +1260,7 @@ function QuestionForm({
                   <input
                     type={current.multiSelect ? "checkbox" : "radio"}
                     id={customRowId}
-                    name={current.multiSelect ? undefined : currentKey}
+                    name={current.multiSelect ? undefined : groupName}
                     checked={customRowChecked}
                     onChange={() => {
                       if (current.multiSelect) handleCustomToggleMulti(currentKey);

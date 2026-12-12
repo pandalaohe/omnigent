@@ -3516,15 +3516,27 @@ async def test_runner_os_env_helper_restarts_replaces_workspace_and_times_out(
         assert not process_alive(restarted)
 
         processes: list[Popen[str]] = []
+        shell_launchers: list[Popen[bytes]] = []
         start_helper = os_env_module._HelperProcessClient._start_locked
+        spawn_shell = os_env_module._HelperProcessClient._spawn_standalone_shell
 
         def record_start(helper: os_env_module._HelperProcessClient) -> None:
             start_helper(helper)
             assert helper._proc is not None
             processes.append(helper._proc)
 
+        def record_shell(
+            helper: os_env_module._HelperProcessClient, *args: object
+        ) -> Popen[bytes]:
+            process = spawn_shell(helper, *args)
+            shell_launchers.append(process)
+            return process
+
         monkeypatch.setattr(os_env_module._HelperProcessClient, "_start_locked", record_start)
-        # A timed-out command's descendants may outlive it, so its helper is retired.
+        monkeypatch.setattr(
+            os_env_module._HelperProcessClient, "_spawn_standalone_shell", record_shell
+        )
+        # A shell owns its launcher independently of the warm file helper.
         timed_out = await _execute_os_env_tool(
             "sys_os_shell",
             {"command": "sleep 30", "timeout": 1},
@@ -3533,8 +3545,8 @@ async def test_runner_os_env_helper_restarts_replaces_workspace_and_times_out(
             resource_registry=registry,
         )
         assert json.loads(timed_out)["timed_out"] is True
-        assert len(processes) == 1
-        assert processes[0].poll() is not None
+        assert not processes
+        assert len(shell_launchers) == 1 and shell_launchers[0].returncode is not None
         assert process_alive(moved)
         assert await _os_env_helper_pid(registry, agent(tmp_path / "b"), "conv_a") == moved
 
@@ -3549,7 +3561,7 @@ async def test_runner_os_env_busy_helper_serves_concurrent_calls_and_cancellatio
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A held file helper forces fallback; shell cancellation closes only its own helper."""
+    """A held file helper forces fallback; shell cancellation closes its own launcher."""
     import errno
     from subprocess import Popen
     from unittest.mock import Mock
@@ -3570,14 +3582,24 @@ async def test_runner_os_env_busy_helper_serves_concurrent_calls_and_cancellatio
     gate_fd: int | None = None
     fifo = tmp_path / "gate"
     processes: list[Popen[str]] = []
+    shell_launchers: list[Popen[bytes]] = []
     start_helper = os_env_module._HelperProcessClient._start_locked
+    spawn_shell = os_env_module._HelperProcessClient._spawn_standalone_shell
 
     def record_start(helper: os_env_module._HelperProcessClient) -> None:
         start_helper(helper)
         assert helper._proc is not None
         processes.append(helper._proc)
 
+    def record_shell(helper: os_env_module._HelperProcessClient, *args: object) -> Popen[bytes]:
+        process = spawn_shell(helper, *args)
+        shell_launchers.append(process)
+        return process
+
     monkeypatch.setattr(os_env_module._HelperProcessClient, "_start_locked", record_start)
+    monkeypatch.setattr(
+        os_env_module._HelperProcessClient, "_spawn_standalone_shell", record_shell
+    )
 
     def open_gate() -> bool:
         nonlocal gate_fd
@@ -3635,8 +3657,9 @@ async def test_runner_os_env_busy_helper_serves_concurrent_calls_and_cancellatio
         gate_fd = None
         with pytest.raises(asyncio.CancelledError):
             await blocked
-        assert len(processes) == 3
+        assert len(processes) == 2
         assert processes[1].poll() is not None
+        assert len(shell_launchers) == 1 and shell_launchers[0].returncode is not None
         assert process_alive(session_helper)
         await held_lease.release(reusable=False)
         held_lease = None
@@ -3972,6 +3995,7 @@ async def test_runner_os_env_dispatch_preserves_shared_and_fork_ownership(
 
     primary = Mock(spec=OSEnvironment)
     primary.read = AsyncMock(return_value={"content": "primary"})
+    primary.shell = AsyncMock(return_value={"stdout": "primary", "exit_code": 0})
     disposable = [Mock(spec=OSEnvironment) for _ in range(2)]
     for index, environment in enumerate(disposable):
         environment.read = AsyncMock(return_value={"content": f"fork-{index}"})
@@ -4013,11 +4037,24 @@ async def test_runner_os_env_dispatch_preserves_shared_and_fork_ownership(
     primary.close.assert_not_called()
     if shared_copy_on_write:
         assert results == [{"content": "primary"}] * 2
+        for _ in range(2):
+            assert json.loads(
+                await _execute_os_env_tool(
+                    "sys_os_shell",
+                    {"command": "true"},
+                    agent_spec=spec,
+                    conversation_id=session_id,
+                    resource_registry=registry,
+                )
+            ) == {"stdout": "primary", "exit_code": 0}
         assert (
             registry.resolve_environment.call_args_list
-            == [call(session_id, DEFAULT_ENVIRONMENT_ID, spec)] * 2
+            == [call(session_id, DEFAULT_ENVIRONMENT_ID, spec)] * 4
         )
         assert primary.read.await_count == 2
+        assert primary.shell.await_count == 2
+        primary.close.assert_not_called()
+        registry.lease_tool_environment.assert_not_awaited()
         create_environment.assert_not_called()
         for environment in disposable:
             environment.read.assert_not_awaited()
@@ -4028,7 +4065,15 @@ async def test_runner_os_env_dispatch_preserves_shared_and_fork_ownership(
         primary.read.assert_not_awaited()
         assert (
             create_environment.call_args_list
-            == [call(spec.os_env, additional_read_roots=[skills_dir], model_access=None)] * 2
+            == [
+                call(
+                    spec.os_env,
+                    additional_read_roots=[skills_dir],
+                    model_access=None,
+                    disposable_shell=False,
+                )
+            ]
+            * 2
         )
         for environment in disposable:
             environment.read.assert_awaited_once()
@@ -4147,6 +4192,8 @@ async def test_runner_os_env_cold_shell_preserves_file_helper(
     from omnigent.inner.sandbox import SandboxPolicy
     from omnigent.runner.tool_dispatch import _execute_os_env_tool
 
+    # Unsupported kernels/launchers keep the established disposable shell path.
+    monkeypatch.setattr("omnigent.inner._bwrap_shell_request.request_launcher", lambda *_: None)
     shell_started = asyncio.Event()
     shell_blocked = asyncio.Event()
     shell_result = {
@@ -4244,6 +4291,7 @@ async def test_runner_os_env_cold_shell_preserves_file_helper(
                 spec.os_env,
                 additional_read_roots=[registry.codex_skills_dir(session_id)],
                 model_access=None,
+                disposable_shell=True,
             )
         assert json.loads(await execute("sys_os_read", {"path": "note.txt"})) == {
             "content": "file"
@@ -4253,6 +4301,24 @@ async def test_runner_os_env_cold_shell_preserves_file_helper(
             1 if start_in_scratch else 3 if outcome == "cancelled" else 2
         )
         environments[1 if start_in_scratch else 0].close.assert_not_called()
+        if not start_in_scratch and outcome == "success":
+            standalone = Mock(spec=OSEnvironment)
+            standalone.shell = AsyncMock(return_value={"stdout": "standalone", "exit_code": 0})
+            create.side_effect = None
+            create.return_value = standalone
+            result = await _execute_os_env_tool(
+                "sys_os_shell",
+                {"command": "example-command", "timeout": 7},
+                agent_spec=spec,
+            )
+            assert json.loads(result) == {"stdout": "standalone", "exit_code": 0}
+            assert create.call_args == call(
+                spec.os_env,
+                additional_read_roots=[],
+                model_access=None,
+                disposable_shell=True,
+            )
+            standalone.close.assert_called_once_with()
     finally:
         if task is not None:
             task.cancel()
@@ -5606,7 +5672,10 @@ async def test_sys_session_send_in_flight_child_waits_runner_without_relaunch(
             message_posts.append(body)
             if len(message_posts) == 1:
                 return httpx.Response(202, json={"queued": True, "forwarded": False})
-            return httpx.Response(202, json={"queued": True})
+            return httpx.Response(
+                202,
+                json={"queued": True, "forwarded": True, "delivery_outcome": "queued"},
+            )
         return httpx.Response(404, json={"error": str(request.url)})
 
     async with httpx.AsyncClient(
@@ -5627,7 +5696,8 @@ async def test_sys_session_send_in_flight_child_waits_runner_without_relaunch(
             runner_app._session_inboxes_ref.pop("conv_parent_inflight", None)
 
     payload = json.loads(output)
-    assert payload["status"] == "running"
+    assert payload["status"] == "queued"
+    assert payload["delivery_outcome"] == "queued"
     assert len(message_posts) == 2
     assert retry_posts == [], "an online runner needs no relaunch"
 
@@ -9762,6 +9832,58 @@ async def test_session_list_global_sessions_filter_and_connectivity() -> None:
 
 
 @pytest.mark.asyncio
+async def test_session_list_reports_session_times() -> None:
+    """
+    Each global ``sessions`` row carries the session's ``created_at`` and its
+    ``last_activity_at`` (the server's ``updated_at``), in Unix seconds, so an
+    agent can keep only the sessions active within a window. A row the server
+    sends without times keeps its old shape.
+    """
+    from omnigent.runner.tool_dispatch import _execute_session_query_tool
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == "/v1/sessions/conv_x/child_sessions":
+            return httpx.Response(200, json={"object": "list", "data": []})
+        if path == "/v1/sessions/conv_x":
+            return httpx.Response(200, json={"id": "conv_x", "parent_session_id": None})
+        if path == "/v1/sessions":
+            return httpx.Response(
+                200,
+                json={
+                    "object": "list",
+                    "data": [
+                        {
+                            "id": "s1",
+                            "title": "rollout",
+                            "status": "idle",
+                            "created_at": 1_700_000_000,
+                            "updated_at": 1_700_086_400,
+                        },
+                        {"id": "s2", "title": "no times", "status": "idle"},
+                    ],
+                },
+            )
+        raise AssertionError(f"unexpected path {path}")
+
+    async with _session_query_client(handler) as client:
+        out = json.loads(
+            await _execute_session_query_tool(
+                "sys_session_list",
+                json.dumps({}),
+                conversation_id="conv_x",
+                server_client=client,
+            )
+        )
+
+    first, second = out["sessions"]
+    assert first["created_at"] == 1_700_000_000
+    assert first["last_activity_at"] == 1_700_086_400
+    assert "created_at" not in second
+    assert "last_activity_at" not in second
+
+
+@pytest.mark.asyncio
 async def test_sys_agent_download_rejects_path_in_dest_filename(tmp_path: Path) -> None:
     """
     ``sys_agent_download`` rejects a ``dest_filename`` containing a path
@@ -9844,6 +9966,41 @@ async def test_sys_agent_download_rejects_symlink_escape_from_cwd(tmp_path: Path
     assert "error" in info
     # The outside target was never created — the guard blocked the write.
     assert not outside_target.exists()
+
+
+@pytest.mark.parametrize("version", ["invalid/version", "invalid\\version", "invalid\x00version"])
+def test_agent_bundle_filename_validates_generated_name(version: str) -> None:
+    """Header-derived filenames follow the same rules as explicit names."""
+    from omnigent.runner.tool_dispatch import _agent_bundle_filename
+
+    assert _agent_bundle_filename(None, "helper", version) is None
+    assert _agent_bundle_filename("bundle.tar.gz", "helper", version) == "bundle.tar.gz"
+
+
+def test_write_agent_bundle_replaces_regular_file(tmp_path: Path) -> None:
+    """Replacing a bundle also removes any old trailing bytes."""
+    from omnigent.runner.tool_dispatch import _OPEN_BENEATH_SUPPORTED, _write_agent_bundle
+
+    if not _OPEN_BENEATH_SUPPORTED:
+        pytest.skip("descriptor-relative opens are unavailable")
+    target = tmp_path / "bundle.tar.gz"
+    target.write_bytes(b"old bundle contents")
+    _write_agent_bundle(tmp_path, target.name, b"new")
+    assert target.read_bytes() == b"new"
+
+
+def test_write_agent_bundle_refuses_link(tmp_path: Path) -> None:
+    """A link is not a writable bundle destination."""
+    from omnigent.runner.tool_dispatch import _OPEN_BENEATH_SUPPORTED, _write_agent_bundle
+
+    if not _OPEN_BENEATH_SUPPORTED:
+        pytest.skip("descriptor-relative opens are unavailable")
+    target = tmp_path / "existing.tar.gz"
+    target.write_bytes(b"existing")
+    (tmp_path / "bundle.tar.gz").symlink_to(target)
+    with pytest.raises(OSError):
+        _write_agent_bundle(tmp_path, "bundle.tar.gz", b"new")
+    assert target.read_bytes() == b"existing"
 
 
 @pytest.mark.asyncio
@@ -17051,6 +17208,7 @@ def _running_child_server_handler(
     child_busy: bool = False,
     delete_posts: list[int] | None = None,
     events_status: int = 200,
+    delivery_outcome: str = "queued",
 ) -> Any:
     """Build a MockTransport handler for a named-mode in-flight-send test.
 
@@ -17060,8 +17218,9 @@ def _running_child_server_handler(
     accidental untracked create is caught. ``events_status`` forces the child's
     /events response code (e.g. 500 to exercise a post failure), and any DELETE
     of the child is recorded in ``delete_posts`` so a test can assert a still-live
-    turn is never torn down. The child's /events answers with the server's real
-    ``queued`` acknowledgement, which does not say whether the message started a turn.
+    turn is never torn down. ``delivery_outcome`` sets the child /events
+    receipt (``"started"`` for a newly accepted turn, ``"queued"`` for a
+    buffered one).
     """
 
     async def _handler(request: httpx.Request) -> httpx.Response:
@@ -17099,7 +17258,15 @@ def _running_child_server_handler(
             event_posts.append(json.loads(request.content))
             if events_status >= 400:
                 return httpx.Response(events_status, json={"error": "event post failed"})
-            return httpx.Response(202, json={"queued": True, "item_id": "item_steer"})
+            return httpx.Response(
+                202,
+                json={
+                    "queued": True,
+                    "forwarded": True,
+                    "delivery_outcome": delivery_outcome,
+                    "item_id": "item_steer",
+                },
+            )
         return httpx.Response(404, json={"error": str(request.url)})
 
     return _handler
@@ -17162,8 +17329,14 @@ async def test_named_send_reuses_tracked_in_flight_entry_without_restamp(
     entry.status = work_status
     original_work_id = entry.work_id
 
+    expected_outcome = "started" if work_status == "waiting" else "queued"
     handler = _running_child_server_handler(
-        parent_id, child_id, stamped=stamped, event_posts=event_posts, create_posts=create_posts
+        parent_id,
+        child_id,
+        stamped=stamped,
+        event_posts=event_posts,
+        create_posts=create_posts,
+        delivery_outcome=expected_outcome,
     )
     try:
         output = await _run_named_continuation(parent_id, handler)
@@ -17174,9 +17347,10 @@ async def test_named_send_reuses_tracked_in_flight_entry_without_restamp(
 
     assert "already has a launching or running turn" not in output
     payload = json.loads(output)
-    # A steered in-flight turn reports "running" (it continues the live turn),
-    # not "launching" (which would arm the launch-timeout reaper).
-    assert payload["status"] == "running"
+    # Waiting starts a new turn ("running") while running buffers ("queued");
+    # neither reports "launching" (which would arm the launch-timeout reaper).
+    assert payload["status"] == ("running" if work_status == "waiting" else "queued")
+    assert payload["delivery_outcome"] == expected_outcome
     assert payload["conversation_id"] == child_id
     assert create_posts == [], "steering must not create a duplicate child session"
     # The load-bearing invariant against misattribution: no re-stamp, and the
@@ -17357,7 +17531,8 @@ async def test_named_send_adopts_busy_child_as_running_not_launching(
     assert create_posts == []
     if reported_start:
         payload = json.loads(output)
-        assert payload["status"] == "running"
+        assert payload["status"] == "queued"
+        assert payload["delivery_outcome"] == "queued"
         assert payload["conversation_id"] == child_id
         assert work.status == "running"
         assert len(event_posts) == 1
@@ -17465,6 +17640,7 @@ async def test_named_send_registers_fresh_when_tracked_turn_already_ended(
         event_posts=event_posts,
         create_posts=create_posts,
         child_busy=True,
+        delivery_outcome="started",
     )
 
     async def handler(request: httpx.Request) -> httpx.Response:
@@ -17579,6 +17755,7 @@ async def test_named_send_registers_fresh_when_tracked_turn_already_ended(
 
                 payload = json.loads(output)
                 assert payload["status"] == "running"
+                assert payload["delivery_outcome"] == "started"
                 # The replacement's dispatch id must own its eventual completion.
                 assert len(stamped) == 1
                 assert work.work_id == stamped[0]
@@ -17703,7 +17880,8 @@ async def test_in_flight_send_serializes_concurrent_adopts(
             subagent_work.unregister_subagent_work(child_id)
             subagent_work._session_inboxes_ref.pop(parent_id, None)
 
-    assert all(json.loads(o)["status"] == "running" for o in outputs)
+    assert all(json.loads(o)["status"] == "queued" for o in outputs)
+    assert all(json.loads(o)["delivery_outcome"] == "queued" for o in outputs)
     assert len(event_posts) == 2, "both concurrent sends deliver their message"
     # Exactly one dispatch id is stamped (the adopt); the second send reuses the
     # now-running entry. Both handles point at the same coherent work entry.
@@ -17873,7 +18051,10 @@ async def test_send_by_session_id_reuses_running_child_without_restamp() -> None
             return httpx.Response(200, json={"ok": True})
         if request.method == "POST" and request.url.path == "/v1/sessions/conv_byid_coder/events":
             event_posts.append(json.loads(request.content))
-            return httpx.Response(200, json={"ok": True})
+            return httpx.Response(
+                202,
+                json={"queued": True, "forwarded": True, "delivery_outcome": "started"},
+            )
         return httpx.Response(404, json={"error": str(request.url)})
 
     entry = subagent_work.register_subagent_work(
@@ -17908,6 +18089,7 @@ async def test_send_by_session_id_reuses_running_child_without_restamp() -> None
     assert "already has a launching or running turn" not in output
     payload = json.loads(output)
     assert payload["status"] == "running"
+    assert payload["delivery_outcome"] == "started"
     assert payload["conversation_id"] == "conv_byid_coder"
     assert stamped == [], "reusing a tracked in-flight turn must not re-stamp a new id"
     assert work is not None and work.work_id == original_work_id
@@ -17957,7 +18139,10 @@ async def test_send_by_session_id_steers_busy_child_without_work_entry(
             return httpx.Response(200, json={"ok": True})
         if request.method == "POST" and path == f"/v1/sessions/{child_id}/events":
             event_posts.append(json.loads(request.content))
-            return httpx.Response(202, json={"queued": True})
+            return httpx.Response(
+                202,
+                json={"queued": True, "forwarded": True, "delivery_outcome": "queued"},
+            )
         return httpx.Response(404, json={"error": str(request.url)})
 
     monkeypatch.setattr(subagent_work, "register_child_session", lambda *a, **k: None)
@@ -17990,7 +18175,8 @@ async def test_send_by_session_id_steers_busy_child_without_work_entry(
         runner_app._session_inboxes_ref.pop(parent_id, None)
 
     payload = json.loads(output)
-    assert payload["status"] == "running"
+    assert payload["status"] == "queued"
+    assert payload["delivery_outcome"] == "queued"
     assert payload["conversation_id"] == child_id
     assert len(event_posts) == 1
     assert work_status == "running"

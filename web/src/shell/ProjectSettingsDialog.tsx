@@ -65,6 +65,8 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { FactoryOptInField } from "@/projectHome/FactoryOptInField";
+import { FactorySlackLinksSettings } from "@/projectHome/FactorySlackLinksSettings";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useProjectConfig, useUpdateProjectConfig } from "@/hooks/useConversations";
@@ -2900,6 +2902,8 @@ export function ProjectSettingsDialog({
               )}
             </>
           )}
+          {projectId !== null && <FactoryOptInField projectId={projectId} />}
+          {projectId !== null && <FactorySlackLinksSettings projectId={projectId} />}
         </form>
         {projectId !== null && (
           <div

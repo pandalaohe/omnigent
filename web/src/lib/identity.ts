@@ -383,6 +383,20 @@ let identityConnectionId: string | null = null;
 // Bumped when resolveIdentity sees a new Server connection, so a lookup or header
 // from before an A->B->A round trip is never taken for the current one.
 let identityEpoch = 0;
+
+/** Who the latest settled `/v1/me` probe says is signed in. */
+export type IdentityStatus =
+  | { kind: "unknown" }
+  | { kind: "signedIn"; userId: string | null }
+  | { kind: "signedOut" }
+  | { kind: "unreachable" };
+
+let identityStatus: IdentityStatus = { kind: "unknown" };
+
+/** The latest settled identity probe's answer, for state that belongs to one account. */
+export function getIdentityStatus(): IdentityStatus {
+  return identityStatus;
+}
 // A `/v1/me` that fails in transit says nothing about the viewer, so it is
 // retried rather than cached. Retries run only while `subscribeIdentity` has
 // listeners, so an unwatched probe never leaves a timer behind.
@@ -481,6 +495,7 @@ async function adoptIdentityPayload(
   if (!isStillCurrent()) return false;
   currentUserId = data.user_id;
   currentIsAdmin = data.is_admin ?? false;
+  identityStatus = { kind: "signedIn", userId: data.user_id };
   await initializeUserPreferencesSync(
     data.preferences,
     authenticatedFetch,
@@ -740,6 +755,7 @@ async function probeIdentity(
     if (!identityIsCurrent(epoch, connectionId)) return null;
     if (res.status === 401) {
       pauseAuthForConnection(connectionId);
+      identityStatus = { kind: "signedOut" };
       // OIDC / accounts mode: server requires authentication.
       // Redirect to the login URL provided in the response body —
       // unless we're already there (avoid an infinite reload loop
@@ -775,8 +791,15 @@ async function probeIdentity(
       }
       return true;
     }
-    return !isTransientIdentityStatus(res.status);
+    if (isTransientIdentityStatus(res.status)) {
+      identityStatus = { kind: "unreachable" };
+      return false;
+    }
+    // Another refusal, such as a server without this route: nobody is signed in.
+    identityStatus = { kind: "signedOut" };
+    return true;
   } catch {
+    identityStatus = { kind: "unreachable" };
     // Server unreachable, connection dropped, or the body was cut off.
     return false;
   }

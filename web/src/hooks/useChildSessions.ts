@@ -115,11 +115,11 @@ export interface ChildSessionInfo {
 }
 
 /**
- * Wire shape of a single entry in the ``child_sessions`` response.
+ * A row of a ``child_sessions`` or ``descendants`` listing as the server sends it.
  * Field set matches the server's ``ChildSessionSummary`` Pydantic
  * model. Extra wire fields are silently ignored.
  */
-interface ChildSessionWire {
+export interface ChildSessionWire {
   id: string;
   title: string | null;
   task_summary?: string | null;
@@ -151,9 +151,13 @@ interface ChildSessionWire {
   archived_at?: number | null;
   created_at?: number | null;
   warm_state?: string | null;
+  /** Set on rows of a ``descendants`` listing: the row's own parent. */
+  parent_session_id?: string | null;
+  /** Set on rows of a ``descendants`` listing: levels below the requested session. */
+  depth?: number;
 }
 
-interface ChildSessionsResponse {
+export interface ChildSessionsResponse {
   object: "list";
   data: ChildSessionWire[];
   has_more?: boolean;
@@ -318,6 +322,27 @@ function parseChildSessionError(value: unknown): ChildSessionError | null {
   if (typeof record.code !== "string" || typeof record.message !== "string") return null;
   if (!record.code || !record.message) return null;
   return { code: record.code, message: record.message };
+}
+
+/**
+ * The UI's record of one ``child_sessions`` or ``descendants`` row, with absent optional
+ * fields filled in. A ``descendants`` row's tree position is left to the caller.
+ */
+export function childSessionInfoFromWire(row: ChildSessionWire): ChildSessionInfo {
+  return {
+    id: row.id,
+    title: row.title,
+    task_summary: row.task_summary ?? null,
+    tool: row.tool,
+    session_name: row.session_name,
+    labels: row.labels ?? {},
+    current_task_status: row.current_task_status,
+    last_task_error: parseChildSessionError(row.last_task_error),
+    busy: row.busy,
+    last_message_preview: row.last_message_preview ?? null,
+    pending_elicitations_count: row.pending_elicitations_count ?? 0,
+    routed_model: row.routed_model ?? null,
+  };
 }
 
 interface UseChildSessionsResult {

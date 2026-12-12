@@ -3,17 +3,32 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+import time
 from bisect import bisect_right
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, Request, Response
+import jwt
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
+from starlette.responses import RedirectResponse
 
+from omnigent.db.account_authority import account_generation
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.mcp_registry import McpOAuthHooks, McpRegistry, McpUpstreamError
 from omnigent.server.routes._auth_helpers import require_user
-from omnigent.server.routes.connections_base import ConnectionError, create_connection_router
+from omnigent.server.routes._origin import require_trusted_origin
+from omnigent.server.routes.connections_base import (
+    _DEFAULT_RETURN_TO,
+    _STATE_ALG,
+    _STATE_TTL_S,
+    ConnectionError,
+    redirect_with_status,
+    sanitize_return_to,
+)
 from omnigent.stores.credential_store.secret_cipher import SecretTooLargeError
+
+_logger = logging.getLogger(__name__)
 
 
 class ConnectMcpToken(BaseModel):
@@ -29,10 +44,23 @@ def create_mcp_registry_router(
         return require_user(request, auth_provider) or RESERVED_USER_LOCAL
 
     def service(request: Request, service_id: str):
+        registry.sync_if_changed()
         try:
             return registry.service(service_id, user(request))
         except ConnectionError as exc:
             raise HTTPException(404, str(exc)) from exc
+
+    def _oauth_hooks(service_id: str) -> McpOAuthHooks:
+        registry.sync_if_changed()
+        entry = registry.snapshot().services.get(service_id)
+        if (
+            entry is None
+            or not entry.oauth
+            or registry.store is None
+            or len(registry.state_secret) < 32
+        ):
+            raise HTTPException(404, "MCP OAuth service is not configured")
+        return McpOAuthHooks(registry, entry)
 
     @router.get("/mcp-registry/services")
     async def catalog(
@@ -42,15 +70,21 @@ def create_mcp_registry_router(
         after: str = Query(default="", max_length=64),
     ) -> dict[str, Any]:
         response.headers["Cache-Control"] = "no-store"
+        await asyncio.to_thread(registry.sync_if_changed)
         user_id = user(request)
+        snap = registry.snapshot()
+        # Capture one coherent snapshot across awaits so concurrent edits never cross revisions.
+        services_map = snap.services
+        default_ids = set(snap.config.default_services)
         data = []
-        ids = sorted(entry.id for entry in registry.services.values() if entry.permits(user_id))
+        ids = sorted(entry.id for entry in services_map.values() if entry.permits(user_id))
         start = bisect_right(ids, after)
         page = ids[start : start + limit]
         defaults = set()
         for service_id in page:
-            entry = registry.services[service_id]
-            if service_id in registry.config.default_services:
+            entry = services_map[service_id]
+            available = registry.is_available(entry, snap=snap)
+            if service_id in default_ids and available:
                 try:
                     registry.service(service_id, user_id)
                 except ConnectionError:
@@ -58,21 +92,26 @@ def create_mcp_registry_router(
                 else:
                     defaults.add(service_id)
             connected = await asyncio.to_thread(
-                registry.connected, entry, user_id, request.app.state
+                registry.connected, entry, user_id, request.app.state, snap=snap
             )
             row: dict[str, Any] = {
                 "id": entry.id,
                 "title": entry.title,
                 "description": entry.description,
                 "auth": entry.auth,
+                "source": snap.sources.get(entry.id, "file"),
                 "connected": connected,
                 "tools": entry.tools,
-                "connect_provider": f"mcp-{entry.id}" if entry.oauth else entry.auth,
+                "connect_provider": (
+                    f"mcp-{entry.id}" if (entry.oauth and available) else entry.auth
+                ),
             }
-            if entry.auth == "env":
+            if entry.auth in {"env", "api_key"}:
                 row.update(
                     status="configured" if connected else "unavailable", connect_provider=None
                 )
+            elif not available:
+                row.update(status="unavailable", connect_provider=None)
             data.append(row)
         return {
             "data": [{**row, "default": row["id"] in defaults} for row in data],
@@ -94,7 +133,7 @@ def create_mcp_registry_router(
                 user(request),
                 f"mcp:{entry.id}",
                 secret={"access_token": body.token},
-                metadata={},
+                metadata={"bound_url": entry.url},
             )
         except SecretTooLargeError as exc:
             raise HTTPException(400, str(exc)) from None
@@ -127,11 +166,92 @@ def create_mcp_registry_router(
             ) from exc
         return {"tools": [t.name for t in tools]}
 
-    for entry in registry.services.values():
-        if entry.oauth:
-            router.include_router(
-                create_connection_router(
-                    McpOAuthHooks(registry, entry), auth_provider=auth_provider
-                )
-            )
+    # ── Dynamic per-service OAuth connection routes ───────────
+    # Resolves ``registry.services`` live per request so OAuth services added in
+    # Settings work immediately without restarting the server, while the literal
+    # ``mcp-`` prefix guarantees zero overlap with ``github`` or ``databricks``.
+
+    @router.get("/connections/mcp-{service_id}/status")
+    async def oauth_status(request: Request, service_id: str) -> dict[str, object]:
+        hooks = _oauth_hooks(service_id)
+        user_id = user(request)
+        connection = await asyncio.to_thread(hooks.store.get, user_id)
+        return {
+            "enabled": True,
+            "connected": connection is not None,
+            "connected_at": connection.created_at if connection is not None else None,
+            **hooks.status_fields(connection),
+        }
+
+    @router.get("/connections/mcp-{service_id}/connect")
+    async def oauth_connect(
+        request: Request, service_id: str, return_to: str | None = None
+    ) -> RedirectResponse:
+        hooks = _oauth_hooks(service_id)
+        provider = hooks.provider
+        user_id = user(request)
+        clamped = sanitize_return_to(return_to)
+        key = hooks.signing_key()
+
+        def build_state(extra_claims: dict[str, Any]) -> str:
+            payload = {
+                "sub": user_id,
+                "return_to": clamped,
+                "exp": int(time.time()) + _STATE_TTL_S,
+                **extra_claims,
+            }
+            payload["account_generation"] = account_generation(user_id)
+            return jwt.encode(payload, key, algorithm=_STATE_ALG)
+
+        try:
+            start = await asyncio.to_thread(hooks.begin, request, build_state)
+        except ConnectionError as exc:
+            _logger.warning("%s connect failed for %s: %s", provider, user_id, exc)
+            return redirect_with_status(provider, clamped, "error")
+        return RedirectResponse(url=start.authorize_url, status_code=302)
+
+    @router.get("/connections/mcp-{service_id}/callback")
+    async def oauth_callback(
+        request: Request,
+        service_id: str,
+        code: str | None = None,
+        state: str | None = None,
+    ) -> RedirectResponse:
+        hooks = _oauth_hooks(service_id)
+        provider = hooks.provider
+        user_id = user(request)
+        base_path = getattr(request.app.state, "base_path", "")
+        default_return_to = f"{base_path}{_DEFAULT_RETURN_TO}"
+        if not code or not state:
+            return redirect_with_status(provider, default_return_to, "error")
+        try:
+            claims = jwt.decode(state, hooks.signing_key(), algorithms=[_STATE_ALG])
+        except jwt.PyJWTError:
+            _logger.warning("%s callback with invalid state", provider)
+            return redirect_with_status(provider, default_return_to, "error")
+        return_to = sanitize_return_to(claims.get("return_to"))
+        if return_to == _DEFAULT_RETURN_TO:
+            return_to = default_return_to
+        if claims.get("sub") != user_id or claims.get("account_generation") != account_generation(
+            user_id
+        ):
+            _logger.warning("%s callback state/user mismatch", provider)
+            return redirect_with_status(provider, return_to, "error")
+        try:
+            await hooks.complete(user_id, code, claims, request=request)
+        except ConnectionError as exc:
+            _logger.warning("%s connect failed for %s: %s", provider, user_id, exc)
+            return redirect_with_status(provider, return_to, "error")
+        return redirect_with_status(provider, return_to, "connected")
+
+    @router.post(
+        "/connections/mcp-{service_id}/disconnect",
+        dependencies=[Depends(require_trusted_origin)],
+    )
+    async def oauth_disconnect(request: Request, service_id: str) -> dict[str, bool]:
+        hooks = _oauth_hooks(service_id)
+        user_id = user(request)
+        removed = await asyncio.to_thread(hooks.store.delete, user_id)
+        return {"disconnected": removed}
+
     return router

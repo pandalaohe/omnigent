@@ -94,6 +94,42 @@ def test_worked_example_discount_fx_and_quota_independence():
         assert result["remaining_quota"].state == "unknown"
 
 
+def test_valuation_reuses_builtin_prices_across_rows_and_accounts(monkeypatch):
+    from omnigent.llms.context_window import ModelPricing
+
+    sample = view()
+    sample.account_spans = {"account-a": sample.span, "account-b": sample.span}
+    sample.account_cost_classes = {"account-a": "subscription", "account-b": "subscription"}
+    row = sample.rows[0]
+    rows = [
+        row.model_copy(
+            update={"model": model, "account_id": account, "parent_account_id": account}
+        )
+        for model in ("model-a", "model-b")
+        for account in sample.account_spans
+    ]
+    calls = []
+    prices = {"model-a": ModelPricing(1e-6, 1e-6, 1e-6, 1e-6)}
+
+    def lookup(model, *, cached_only=False):
+        assert cached_only
+        calls.append(model)
+        return prices.get(model)
+
+    monkeypatch.setattr("omnigent.usage.price_resolution.selected_price", lambda model: None)
+    monkeypatch.setattr("omnigent.usage.price_resolution.fetch_model_pricing", lookup)
+
+    sample.rows = [*rows, *(entry.model_copy(update={"hour": row.hour + 3600}) for entry in rows)]
+    result = value_usage(sample, PricingBaseline())["api_value"]
+    assert result.state == "partial" and result.low == "148"
+    assert calls == ["model-a", "model-b"]
+
+    prices["model-b"] = ModelPricing(2e-6, 2e-6, 2e-6, 2e-6)
+    sample.rows = rows
+    assert value_usage(sample, PricingBaseline())["api_value"].low == "222"
+    assert calls == ["model-a", "model-b", "model-a", "model-b"]
+
+
 @pytest.mark.parametrize(
     "field,value",
     [

@@ -14,14 +14,18 @@
 //  12. Comments are marked seen (inbox-clearing registry) only while the
 //      comments panel is open — never from merely opening the file.
 
-import { type ComponentProps, useMemo } from "react";
+import { type ComponentProps, startTransition, useLayoutEffect, useMemo, useState } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, type UseQueryResult } from "@tanstack/react-query";
 import { BrowserRouter, MemoryRouter, useSearchParams } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
+import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import type { Comment } from "@/hooks/useComments";
 import { isFilePositionPending } from "./filePositionState";
+import { pendingWorkItems } from "@/lib/pendingWork";
+import { unloadBlocked } from "@/test/unloadBlocked";
 
 const codeViewerRenders = vi.hoisted(() => vi.fn());
 const codeViewerComments = vi.hoisted(() => vi.fn());
@@ -165,6 +169,7 @@ vi.mock("./CommentsPanel", () => ({
     activeSelection,
     addressCount,
     addressFileCount,
+    addressError,
   }: {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     onClickComment?: (comment: any) => void;
@@ -178,6 +183,7 @@ vi.mock("./CommentsPanel", () => ({
     activeSelection?: { comment_id?: string; start_index?: number; end_index?: number } | null;
     addressCount?: number;
     addressFileCount?: number;
+    addressError?: string | null;
   }) => (
     <div
       data-testid="comments-panel"
@@ -187,6 +193,7 @@ vi.mock("./CommentsPanel", () => ({
       data-address-count={addressCount}
       data-address-file-count={addressFileCount}
     >
+      {addressError && <p role="alert">{addressError}</p>}
       {[...(comments ?? []), ...(addressedComments ?? [])].map((c: { id: string }) => (
         <button
           key={c.id}
@@ -309,7 +316,8 @@ vi.mock("@/store/chatStore", () => ({
     selector({ boundAgentId: null, status: "idle" }),
   ),
 }));
-vi.mock("@/lib/agentLabels", () => ({
+vi.mock("@/lib/agentLabels", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
   useFileMentionHarnesses: vi.fn(() => new Set()),
 }));
 vi.mock("./monacoSetup", () => ({
@@ -362,6 +370,16 @@ import type * as hostModule from "@/lib/host";
 import type * as sonnerModule from "sonner";
 import type * as workspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";
 import { clearCommentDraft, setCommentDraft } from "./commentDrafts";
+import {
+  PushUnresolved,
+  RepositoryContextProblem,
+  type ResolveRepositoryContextResponse,
+} from "@/lib/workspaceSidebarApi";
+import {
+  DEFAULT_WORKSPACE_SIDEBAR_SOURCE,
+  setWorkspaceSidebarSourceForTests,
+} from "@/lib/workspaceSidebarSource";
+import { repositoryContextKey } from "@/hooks/useRepositoryContext";
 
 const useCommentsMock = vi.mocked(useComments);
 const useOptionalCommentSenderMock = vi.mocked(useOptionalCommentSender);
@@ -400,11 +418,15 @@ interface RenderProps {
   registerLeaveGuard?: ComponentProps<typeof FileViewer>["registerLeaveGuard"];
   syncUrl?: boolean;
   frameless?: boolean;
+  besideSidebar?: boolean;
+  toolbarLeading?: React.ReactNode;
+  toolbarTrailing?: React.ReactNode;
   mobileOverlay?: boolean;
   position?: { line: number; column?: number };
   open?: boolean;
   mediaActive?: boolean;
   viewport?: "desktop" | "mobile";
+  conversationId?: string;
   path?: string;
   /**
    * Initial URL search string (without leading "?"), e.g. "diff=1" or
@@ -425,6 +447,10 @@ interface RenderProps {
   shareDisabledReason?: string;
   linkedCommentId?: string;
   comparisonDiff?: ComponentProps<typeof FileViewer>["comparisonDiff"];
+  onShowChanges?: () => void;
+  /** The client the tree reads through, so a test can wait for a query to settle. */
+  queryClient?: QueryClient;
+  onCommentsOpenChange?: (open: boolean) => void;
 }
 
 /**
@@ -438,11 +464,15 @@ interface RenderProps {
 function viewerTree({
   syncUrl,
   frameless,
+  besideSidebar,
+  toolbarLeading,
+  toolbarTrailing,
   mobileOverlay,
   position,
   open = false,
   mediaActive,
   viewport,
+  conversationId = "conv_1",
   path = "file1.py",
   initialSearch = "",
   onClose = vi.fn(),
@@ -456,9 +486,11 @@ function viewerTree({
   registerLeaveGuard,
   linkedCommentId,
   comparisonDiff,
+  onShowChanges,
+  queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+  onCommentsOpenChange,
 }: RenderProps = {}) {
   const url = initialSearch ? `/?${initialSearch}` : "/";
-  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return (
     <QueryClientProvider client={queryClient}>
       <MemoryRouter initialEntries={[url]}>
@@ -466,12 +498,15 @@ function viewerTree({
         <FileViewer
           syncUrl={syncUrl}
           frameless={frameless}
+          besideSidebar={besideSidebar}
+          toolbarLeading={toolbarLeading}
+          toolbarTrailing={toolbarTrailing}
           mobileOverlay={mobileOverlay}
           position={position}
           open={open}
           mediaActive={mediaActive}
           viewport={viewport}
-          conversationId="conv_1"
+          conversationId={conversationId}
           path={path}
           onClose={onClose}
           onCloseTab={onCloseTab ?? (escapeCloses ? onClose : undefined)}
@@ -483,6 +518,8 @@ function viewerTree({
           registerLeaveGuard={registerLeaveGuard}
           linkedCommentId={linkedCommentId}
           comparisonDiff={comparisonDiff}
+          onShowChanges={onShowChanges}
+          onCommentsOpenChange={onCommentsOpenChange}
         />
       </MemoryRouter>
     </QueryClientProvider>
@@ -684,6 +721,82 @@ describe("FileViewer mobile keyboard inset", () => {
       expect(screen.getByTestId("file-viewer")).toHaveStyle({ paddingBottom: "300px" });
     },
   );
+
+  it("keeps the frameless layout, with no sidebar cell, when it isn't beside a sidebar", () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    renderViewer({ open: true, frameless: true });
+    const root = screen.getByTestId("file-viewer");
+    expect(root).toHaveClass("flex", "flex-col", "bg-card");
+    expect(root.firstElementChild).toHaveClass("border-b", "px-4", "py-3");
+    expect(root.querySelector(".col-start-1, .col-start-2")).toBeNull();
+  });
+
+  it("beside a sidebar, spans the toolbar over the page with its leading control first", () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    renderViewer({
+      open: true,
+      frameless: true,
+      besideSidebar: true,
+      toolbarLeading: <button type="button">Show tree</button>,
+    });
+    const root = screen.getByTestId("file-viewer");
+    expect(root).toHaveClass("grid-cols-subgrid", "bg-background");
+    const toolbar = root.firstElementChild as HTMLElement;
+    expect(toolbar).toHaveClass("col-span-full", "row-start-1");
+    const leading = within(toolbar).getByRole("button", { name: "Show tree" });
+    expect(toolbar.querySelector("button")).toBe(leading);
+    // The banner and content sit in the cell beside the sidebar, which docks at the right.
+    expect(root.children[1]).toHaveClass("col-start-1", "row-start-2");
+  });
+
+  it("ends the toolbar with a trailing control, after the file's actions", () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    renderViewer({
+      open: true,
+      frameless: true,
+      besideSidebar: true,
+      toolbarTrailing: <button type="button">Hide tree</button>,
+    });
+    const toolbar = screen.getByTestId("file-viewer").firstElementChild as HTMLElement;
+    const buttons = within(toolbar).getAllByRole("button");
+    expect(buttons.at(-1)).toHaveAccessibleName("Hide tree");
+    expect(within(toolbar).getAllByRole("button", { name: "Hide tree" })).toHaveLength(1);
+  });
+
+  it("counts the trailing control's width before deciding the file's actions fit", () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    installCollapsedToolbar();
+    // Room for the path's reserve and the actions, but not for a wide trailing control as well.
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(100);
+    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return this.tagName === "DIV" && this.textContent === "Hide tree" ? 200 : 0;
+    });
+    renderViewer({ open: true, frameless: true, besideSidebar: true });
+    expect(screen.queryByRole("button", { name: "More actions" })).toBeNull();
+    cleanup();
+
+    renderViewer({
+      open: true,
+      frameless: true,
+      besideSidebar: true,
+      toolbarTrailing: <button type="button">Hide tree</button>,
+    });
+    expect(screen.getByRole("button", { name: "More actions" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Hide tree" })).toBeVisible();
+  });
+
+  it("draws no trailing slot when none is given, as every classic viewer is", () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    renderViewer({ open: true, frameless: true });
+    const toolbar = screen.getByTestId("file-viewer").firstElementChild as HTMLElement;
+    const actions = within(toolbar).getByTestId("FILESTOOLBAR");
+    // The file's actions end the toolbar, followed only by the hidden measuring clones.
+    expect([...actions.children].filter((child) => !child.hasAttribute("aria-hidden")).at(-1)).toBe(
+      actions.querySelector(":scope > div.flex.items-center.justify-end"),
+    );
+  });
 
   it("does not pad the desktop rail for the iOS keyboard", () => {
     useCommentsMock.mockReturnValue(makeCommentsQuery([]));
@@ -1236,6 +1349,73 @@ describe("FileViewer URL sync — diff param", () => {
     expect(screen.getByTestId("url-params").textContent).toContain("diff=1");
   });
 
+  it("sends Show changes to the page's Changes review, and Open file leaves a diff", async () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    const onShowChanges = vi.fn();
+    renderViewer({ open: true, path: "file1.py", onShowChanges });
+    expect(screen.queryByRole("button", { name: "Show diff" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Show changes" }));
+    expect(onShowChanges).toHaveBeenCalledTimes(1);
+    // The review shows the diff, so the file stays in its own view.
+    expect(screen.getByTestId("code-viewer")).toBeInTheDocument();
+    cleanup();
+
+    // A file that opens in a diff, as from a ?diff=1 link, leaves it with Open file.
+    renderViewer({ open: true, path: "file1.py", onShowChanges, initialSearch: "diff=1" });
+    expect(await screen.findByTestId("diff-viewer")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Open file" }));
+    expect(await screen.findByTestId("code-viewer")).toBeInTheDocument();
+    expect(onShowChanges).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["image.png", "document.pdf", "model.stl"])(
+    "offers a changed %s's changes in the page's Changes review, which has no inline diff",
+    async (path) => {
+      const files = [{ path, bytes: 10, modified_at: null, name: path, status: "modified" }];
+      await vi.mocked(useWorkspaceChangedFiles).withImplementation(
+        () =>
+          ({ data: { available: true, data: files } }) as ReturnType<
+            typeof useWorkspaceChangedFiles
+          >,
+        async () => {
+          useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+          const onShowChanges = vi.fn();
+          renderViewer({ open: true, path, onShowChanges });
+          fireEvent.click(screen.getByRole("button", { name: "Show changes" }));
+          expect(onShowChanges).toHaveBeenCalledTimes(1);
+          cleanup();
+
+          // Without a Changes review, the viewer still offers no diff for it.
+          renderViewer({ open: true, path });
+          expect(screen.queryByRole("button", { name: "Show diff" })).toBeNull();
+        },
+      );
+    },
+  );
+
+  it("opens a deleted file in its diff, with no Show changes or Open file, beside a Changes review", async () => {
+    const files = [
+      { path: "gone.py", bytes: 0, modified_at: null, name: "gone.py", status: "deleted" },
+    ];
+    await vi.mocked(useWorkspaceChangedFiles).withImplementation(
+      () =>
+        ({ data: { available: true, data: files } }) as ReturnType<typeof useWorkspaceChangedFiles>,
+      async () => {
+        useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+        renderViewer({ open: true, path: "gone.py", onShowChanges: vi.fn() });
+        expect(await screen.findByTestId("diff-viewer")).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: "Show changes" })).toBeNull();
+        expect(screen.queryByRole("button", { name: "Open file" })).toBeNull();
+      },
+    );
+  });
+
+  it("offers no Show changes for an unchanged file, even beside a Changes review", () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    renderViewer({ open: true, path: "image.png", onShowChanges: vi.fn() });
+    expect(screen.queryByRole("button", { name: "Show changes" })).toBeNull();
+  });
+
   it("removes ?diff from the URL when diff is toggled off", async () => {
     useCommentsMock.mockReturnValue(makeCommentsQuery([]));
     renderViewer({ open: true, path: "file1.py", initialSearch: "diff=1" });
@@ -1479,10 +1659,10 @@ describe("FileViewer URL sync — comment param (write)", () => {
 
 describe("FileViewer addressed selection", () => {
   it("keeps the selected comment active while Address All moves it", () => {
-    const mutate = vi.fn();
+    const mutateAsync = vi.fn(() => new Promise<never>(() => {}));
     useOptionalCommentSenderMock.mockReturnValue({
-      mutate,
-      mutateAsync: vi.fn(),
+      mutate: vi.fn(),
+      mutateAsync,
       isPending: false,
     });
     const comment = makeComment("c1");
@@ -1493,7 +1673,7 @@ describe("FileViewer addressed selection", () => {
     fireEvent.click(screen.getByRole("button", { name: "comment c1" }));
     fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
 
-    expect(mutate).toHaveBeenCalledWith({ comment_ids: ["c1"] });
+    expect(mutateAsync).toHaveBeenCalledWith({ comment_ids: ["c1"] });
     expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-active-comment-id", "c1");
   });
 });
@@ -1519,10 +1699,10 @@ describe("FileViewer Address All", () => {
     ["the open file and others", [makeComment("c1"), sentHere], ["c1", "c2"], 2],
     ["only other files", [sentHere], ["c2"], 1],
   ])("sends drafts from %s in one message", (_label, fileComments, expectedIds, fileCount) => {
-    const mutate = vi.fn();
+    const mutateAsync = vi.fn(() => new Promise<never>(() => {}));
     useOptionalCommentSenderMock.mockReturnValue({
-      mutate,
-      mutateAsync: vi.fn(),
+      mutate: vi.fn(),
+      mutateAsync,
       isPending: false,
     });
     // The session-wide list may lag behind this file's list: c4 is still a draft there,
@@ -1542,18 +1722,18 @@ describe("FileViewer Address All", () => {
     fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
     fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
 
-    expect(mutate).toHaveBeenCalledTimes(1);
-    expect(mutate).toHaveBeenCalledWith({ comment_ids: expectedIds });
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
+    expect(mutateAsync).toHaveBeenCalledWith({ comment_ids: expectedIds });
     const panel = screen.getByTestId("comments-panel");
     expect(panel).toHaveAttribute("data-address-count", String(expectedIds.length));
     expect(panel).toHaveAttribute("data-address-file-count", String(fileCount));
   });
 
   it("does not send or count local review comments on any path", () => {
-    const mutate = vi.fn();
+    const mutateAsync = vi.fn();
     useOptionalCommentSenderMock.mockReturnValue({
-      mutate,
-      mutateAsync: vi.fn(),
+      mutate: vi.fn(),
+      mutateAsync,
       isPending: false,
     });
     const localHere = { ...localReview, id: "pr-here", path: "file1.py" };
@@ -1565,7 +1745,7 @@ describe("FileViewer Address All", () => {
     fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
     fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
 
-    expect(mutate).not.toHaveBeenCalled();
+    expect(mutateAsync).not.toHaveBeenCalled();
     const panel = screen.getByTestId("comments-panel");
     expect(panel).toHaveAttribute("data-address-count", "0");
     expect(panel).toHaveAttribute("data-address-file-count", "0");
@@ -1577,10 +1757,10 @@ describe("FileViewer Address All", () => {
     ["file", "loading", { data: undefined, isPending: true }],
     ["file", "failed", { data: undefined, isError: true }],
   ] as const)("sends nothing until the %s list loads (%s)", (unavailableList, _state, query) => {
-    const mutate = vi.fn();
+    const mutateAsync = vi.fn(() => new Promise<never>(() => {}));
     useOptionalCommentSenderMock.mockReturnValue({
-      mutate,
-      mutateAsync: vi.fn(),
+      mutate: vi.fn(),
+      mutateAsync,
       isPending: false,
     });
     const unavailableQuery = query as unknown as ReturnType<typeof useComments>;
@@ -1594,24 +1774,24 @@ describe("FileViewer Address All", () => {
     fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
     fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
 
-    expect(mutate).not.toHaveBeenCalled();
+    expect(mutateAsync).not.toHaveBeenCalled();
     expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-address-count", "0");
 
     loaded = true;
     rerender(viewerTree({ open: true, path: "file1.py" }));
     fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
 
-    expect(mutate).toHaveBeenCalledTimes(1);
-    expect(mutate).toHaveBeenCalledWith({ comment_ids: ["c1", "c2"] });
+    expect(mutateAsync).toHaveBeenCalledTimes(1);
+    expect(mutateAsync).toHaveBeenCalledWith({ comment_ids: ["c1", "c2"] });
   });
 
   it.each(["session", "file"] as const)(
     "keeps sending cached drafts when the %s list's refresh fails",
     (failedList) => {
-      const mutate = vi.fn();
+      const mutateAsync = vi.fn(() => new Promise<never>(() => {}));
       useOptionalCommentSenderMock.mockReturnValue({
-        mutate,
-        mutateAsync: vi.fn(),
+        mutate: vi.fn(),
+        mutateAsync,
         isPending: false,
       });
       useCommentsMock.mockImplementation((_sessionId, path) => {
@@ -1624,10 +1804,302 @@ describe("FileViewer Address All", () => {
       fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
       fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
 
-      expect(mutate).toHaveBeenCalledWith({ comment_ids: ["c1", "c2"] });
+      expect(mutateAsync).toHaveBeenCalledWith({ comment_ids: ["c1", "c2"] });
       expect(screen.getByTestId("comments-panel")).toHaveAttribute("data-address-count", "2");
     },
   );
+
+  interface SendResult {
+    formatted_message: string;
+    sent_comment_ids: string[];
+    attachments: never[];
+    delivered: boolean;
+  }
+
+  function mockDeferredSender() {
+    const calls: { resolve: (value: SendResult) => void; reject: (err: Error) => void }[] = [];
+    const mutate = vi.fn();
+    const mutateAsync = vi.fn(
+      () =>
+        new Promise<SendResult>((resolve, reject) => {
+          calls.push({ resolve, reject });
+        }),
+    );
+    const requireCall = (index: number) => {
+      const call = calls[index];
+      if (!call) {
+        throw new Error(`Expected deferred call at index ${index}, got ${calls.length}`);
+      }
+      return call;
+    };
+    useOptionalCommentSenderMock.mockReturnValue({ mutate, mutateAsync, isPending: false });
+    return { calls, requireCall, mutate, mutateAsync };
+  }
+
+  it("closes the comments panel after Address All succeeds", async () => {
+    const onCommentsOpenChange = vi.fn();
+    const { requireCall, mutate, mutateAsync } = mockDeferredSender();
+    useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
+
+    renderViewer({ open: true, path: "file1.py", onCommentsOpenChange });
+    fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+    expect(screen.getByTestId("comments-panel")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
+    expect(mutate).not.toHaveBeenCalled();
+    expect(mutateAsync).toHaveBeenCalledWith({ comment_ids: ["c1"] });
+    // Still open while pending.
+    expect(screen.getByTestId("comments-panel")).toBeInTheDocument();
+
+    await act(async () => {
+      requireCall(0).resolve({
+        formatted_message: "please address these",
+        sent_comment_ids: ["c1"],
+        attachments: [],
+        delivered: true,
+      });
+    });
+
+    expect(screen.queryByTestId("comments-panel")).toBeNull();
+    expect(onCommentsOpenChange).toHaveBeenLastCalledWith(false);
+  });
+
+  it("keeps the comments panel open and shows the error when Address All fails", async () => {
+    const { requireCall } = mockDeferredSender();
+    useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
+
+    renderViewer({ open: true, path: "file1.py" });
+    fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+    fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
+
+    await act(async () => {
+      requireCall(0).reject(new Error("500 Internal Server Error"));
+    });
+
+    expect(screen.getByTestId("comments-panel")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent("500 Internal Server Error");
+  });
+
+  it("keeps the comments panel open with an error when delivery returns delivered: false", async () => {
+    const { requireCall } = mockDeferredSender();
+    useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
+
+    renderViewer({ open: true, path: "file1.py" });
+    fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+    fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
+
+    await act(async () => {
+      requireCall(0).resolve({
+        formatted_message: "please address these",
+        sent_comment_ids: ["c1"],
+        attachments: [],
+        delivered: false,
+      });
+    });
+
+    expect(screen.getByTestId("comments-panel")).toBeInTheDocument();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "The message didn't reach the agent; the comments stay unhandled.",
+    );
+  });
+
+  it("clears the Address All error on manual close and retry", async () => {
+    let mode: "error" | "pending" = "error";
+    const mutateAsync = vi.fn(() =>
+      mode === "error" ? Promise.reject(new Error("Network error")) : new Promise<never>(() => {}),
+    );
+    useOptionalCommentSenderMock.mockReturnValue({
+      mutate: vi.fn(),
+      mutateAsync,
+      isPending: false,
+    });
+    useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
+
+    renderViewer({ open: true, path: "file1.py" });
+    fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("Network error");
+
+    // Retrying clears the stale error immediately before the attempt settles.
+    mode = "pending";
+    fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // Fail again, then manually close and reopen — stale error is gone.
+    mode = "error";
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("Network error");
+    fireEvent.click(screen.getByRole("button", { name: "Hide comments" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("ignores late Address All settlement after hiding and reopening the sidebar", async () => {
+    const { requireCall } = mockDeferredSender();
+    useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
+
+    renderViewer({ open: true, path: "file1.py" });
+    fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+    fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
+
+    // Hide and reopen before the in-flight send settles.
+    fireEvent.click(screen.getByRole("button", { name: "Hide comments" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+
+    await act(async () => {
+      requireCall(0).resolve({
+        formatted_message: "ok",
+        sent_comment_ids: ["c1"],
+        attachments: [],
+        delivered: true,
+      });
+    });
+    expect(screen.getByTestId("comments-panel")).toBeInTheDocument();
+
+    // Hidden+reopened attempts that reject or return delivered: false must not leak onto the new visit.
+    fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
+    fireEvent.click(screen.getByRole("button", { name: "Hide comments" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+    await act(async () => {
+      requireCall(1).reject(new Error("late failure"));
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
+    fireEvent.click(screen.getByRole("button", { name: "Hide comments" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+    await act(async () => {
+      requireCall(2).resolve({
+        formatted_message: "ok",
+        sent_comment_ids: ["c1"],
+        attachments: [],
+        delivered: false,
+      });
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("ignores late Address All settlement after the workspace collapses (mediaActive=false) and reopens", async () => {
+    const { requireCall } = mockDeferredSender();
+    useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
+
+    const { rerender } = renderViewer({ open: true, mediaActive: true, path: "file1.py" });
+    fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+    fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
+
+    // Collapse the workspace (viewer stays mounted with open=true, mediaActive=false) then reopen.
+    rerender(viewerTree({ open: true, mediaActive: false, path: "file1.py" }));
+    rerender(viewerTree({ open: true, mediaActive: true, path: "file1.py" }));
+
+    await act(async () => {
+      requireCall(0).resolve({
+        formatted_message: "ok",
+        sent_comment_ids: ["c1"],
+        attachments: [],
+        delivered: true,
+      });
+    });
+    expect(screen.getByTestId("comments-panel")).toBeInTheDocument();
+
+    // A rejection settled after collapse/reopen must not leak an alert onto the reopened sidebar.
+    fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
+    rerender(viewerTree({ open: true, mediaActive: false, path: "file1.py" }));
+    rerender(viewerTree({ open: true, mediaActive: true, path: "file1.py" }));
+
+    await act(async () => {
+      requireCall(1).reject(new Error("collapsed failure"));
+    });
+    expect(screen.getByTestId("comments-panel")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("ignores late Address All settlement after switching sessions", async () => {
+    const { requireCall } = mockDeferredSender();
+    useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
+
+    const { rerender } = renderViewer({ open: true, conversationId: "conv_1", path: "file1.py" });
+    fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+    fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
+
+    rerender(viewerTree({ open: true, conversationId: "conv_2", path: "file1.py" }));
+    await act(async () => {
+      requireCall(0).resolve({
+        formatted_message: "ok",
+        sent_comment_ids: ["c1"],
+        attachments: [],
+        delivered: true,
+      });
+    });
+
+    expect(screen.getByTestId("comments-panel")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // Also verify late rejection from an earlier session does not surface on conv_2.
+    rerender(viewerTree({ open: true, conversationId: "conv_1", path: "file1.py" }));
+    fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
+    rerender(viewerTree({ open: true, conversationId: "conv_2", path: "file1.py" }));
+    await act(async () => {
+      requireCall(1).reject(new Error("conv_1 error"));
+    });
+
+    expect(screen.getByTestId("comments-panel")).toBeInTheDocument();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("invalidates a pending Address All attempt in the layout phase when session changes before passive effects", async () => {
+    const { requireCall } = mockDeferredSender();
+    useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
+
+    let settled = false;
+    function CommitProbe({ convId }: { convId: string }) {
+      useLayoutEffect(() => {
+        if (convId === "conv_2" && !settled) {
+          settled = true;
+          // Runs after FileViewer commits + runs its layout effects, before passive effects.
+          queueMicrotask(() => {
+            requireCall(0).resolve({
+              formatted_message: "ok",
+              sent_comment_ids: ["c1"],
+              attachments: [],
+              delivered: true,
+            });
+          });
+        }
+      }, [convId]);
+      return null;
+    }
+
+    let triggerSwitch: (() => void) | undefined;
+    function SwitchHarness() {
+      const [convId, setConvId] = useState("conv_1");
+      triggerSwitch = () => startTransition(() => setConvId("conv_2"));
+      return (
+        <>
+          {viewerTree({ open: true, conversationId: convId, path: "file1.py" })}
+          <CommitProbe convId={convId} />
+        </>
+      );
+    }
+
+    render(<SwitchHarness />);
+    fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+    fireEvent.click(screen.getByRole("button", { name: "address all comments" }));
+
+    // Trigger outside act so React runs commit + useLayoutEffect, drains microtasks
+    // (settling call 0), and only then flushes passive useEffect.
+    triggerSwitch?.();
+    await waitFor(() => expect(settled).toBe(true));
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByTestId("comments-panel")).toBeInTheDocument();
+  });
 });
 
 describe("FileViewer copy-link button", () => {
@@ -2611,6 +3083,15 @@ describe("FileViewer view-preference persistence across refresh", () => {
     expect(screen.getByRole("button", { name: "Unified view" })).toBeInTheDocument();
   });
 
+  it("keeps the CodeMirror viewer's saved sticky scroll choice when it saves its own", async () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    writeFileViewPreferences({ ...DEFAULT_FILE_VIEW_PREFERENCES, stickyScroll: false });
+    render(viewerTree({ open: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Show diff" }));
+    expect(await screen.findByTestId("diff-viewer")).toBeInTheDocument();
+    expect(readFileViewPreferences()).toMatchObject({ diffActive: true, stickyScroll: false });
+  });
+
   it("?diff=1 forces diff on even when the persisted preference is diff-off", async () => {
     useCommentsMock.mockReturnValue(makeCommentsQuery([]));
 
@@ -2643,6 +3124,7 @@ describe("FileViewer agent preview request", () => {
       previewableViewMode: "source",
       hideWhitespace: false,
       wrapLines: false,
+      stickyScroll: true,
     });
 
     // A plain open keeps the stored source preference...
@@ -2666,6 +3148,7 @@ describe("FileViewer agent preview request", () => {
       previewableViewMode: "source",
       hideWhitespace: false,
       wrapLines: false,
+      stickyScroll: true,
     });
     vi.mocked(useWorkspaceChangedFiles).mockReturnValue({
       data: {
@@ -2750,6 +3233,7 @@ describe("FileViewer agent preview request", () => {
       previewableViewMode: "source",
       hideWhitespace: false,
       wrapLines: false,
+      stickyScroll: true,
     });
 
     // The agent opens report.html in preview; consuming the request strips it
@@ -2782,6 +3266,7 @@ describe("FileViewer agent preview request", () => {
       previewableViewMode: "source",
       hideWhitespace: false,
       wrapLines: false,
+      stickyScroll: true,
     });
     let guard: FileNavigationGuard | undefined;
     const registerNavigationGuard = vi.fn((next: FileNavigationGuard) => {
@@ -2826,6 +3311,7 @@ describe("FileViewer agent preview request", () => {
       previewableViewMode: "editor",
       hideWhitespace: false,
       wrapLines: false,
+      stickyScroll: true,
     });
     let guard: FileNavigationGuard | undefined;
     const registerNavigationGuard = vi.fn((next: FileNavigationGuard) => {
@@ -2869,6 +3355,7 @@ describe("FileViewer agent preview request", () => {
       previewableViewMode: "preview",
       hideWhitespace: false,
       wrapLines: false,
+      stickyScroll: true,
     });
     vi.mocked(useWorkspaceChangedFiles).mockReturnValue({
       data: {
@@ -3025,45 +3512,136 @@ describe("FileViewer markdown preview/edit/source modes", () => {
     },
   );
 
-  it("opens a ?comment= link to a CSV in source, then lets the toggle reach the table", () => {
-    renderViewer({ open: true, path: "results.csv", initialSearch: "comment=c1" });
-    expect(viewModeOf()).toBe("source");
-    fireEvent.click(screen.getByRole("button", { name: "View preview" }));
-    expect(viewModeOf()).toBe("preview");
+  // A chart, like a data table, can't show comment anchors once the chart feature is on.
+  const withCharts = (tree: React.ReactElement) => (
+    <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, features: { vega_lite_charts: true } }}>
+      {tree}
+    </CapabilitiesProvider>
+  );
+
+  it("keeps unsaved chart source when an offline file reopens without its citation", () => {
+    const path = "charts/sales.vl.json";
+    vi.mocked(useFileContent).withImplementation(
+      () =>
+        ({
+          data: { path, content: '{"data":{"values":[]},"mark":"bar"}', encoding: "utf-8" },
+          isRefetchError: true,
+          error: new Error("Runner offline"),
+        }) as ReturnType<typeof useFileContent>,
+      () => {
+        const view = render(withCharts(viewerTree({ open: true, path, position: { line: 2 } })));
+        expect(viewModeOf()).toBe("source");
+        expect(screen.getByRole("status")).toHaveTextContent("Runner offline");
+        fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
+
+        view.rerender(withCharts(viewerTree({ open: true, path })));
+        expect(viewModeOf()).toBe("source");
+        fireEvent.click(screen.getByRole("button", { name: "View preview" }));
+        expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+        fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+        expect(viewModeOf()).toBe("source");
+        fireEvent.click(screen.getByRole("button", { name: "View preview" }));
+        fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
+        expect(viewModeOf()).toBe("preview");
+      },
+    );
   });
 
-  it("switches a CSV opened on its table to source when a comment is picked", () => {
-    useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
-    renderViewer({ open: true, path: "results.csv" });
-    expect(viewModeOf()).toBe("preview");
+  const commentPreviews = [
+    {
+      label: "CSV",
+      path: "results.csv",
+      other: "other.csv",
+      wrap: (tree: React.ReactElement) => tree,
+    },
+    {
+      label: "chart",
+      path: "charts/sales.vl.json",
+      other: "charts/other.vl.json",
+      wrap: withCharts,
+    },
+  ];
 
-    fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
-    fireEvent.click(screen.getByRole("button", { name: "comment c1" }));
-    expect(viewModeOf()).toBe("source");
-    // The toggle still returns to the table.
-    fireEvent.click(screen.getByRole("button", { name: "View preview" }));
-    expect(viewModeOf()).toBe("preview");
-  });
+  it.each(commentPreviews)(
+    "opens a ?comment= link to a $label in source, then lets the toggle reach the preview",
+    ({ path, wrap }) => {
+      render(wrap(viewerTree({ open: true, path, initialSearch: "comment=c1" })));
+      expect(viewModeOf()).toBe("source");
+      fireEvent.click(screen.getByRole("button", { name: "View preview" }));
+      expect(viewModeOf()).toBe("preview");
+    },
+  );
 
-  it("ends a picked comment's pull toward source when another file opens", () => {
-    useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
-    const view = renderViewer({ open: true, path: "results.csv" });
-    fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
-    fireEvent.click(screen.getByRole("button", { name: "comment c1" }));
-    expect(viewModeOf()).toBe("source");
+  it.each(commentPreviews)(
+    "switches a $label opened on its preview to source when a comment is picked",
+    ({ path, wrap }) => {
+      useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
+      render(wrap(viewerTree({ open: true, path })));
+      expect(viewModeOf()).toBe("preview");
 
-    view.rerender(viewerTree({ open: true, path: "other.csv" }));
-    view.rerender(viewerTree({ open: true, path: "results.csv" }));
-    expect(viewModeOf()).toBe("preview");
-  });
+      fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+      fireEvent.click(screen.getByRole("button", { name: "comment c1" }));
+      expect(viewModeOf()).toBe("source");
+      // The toggle still returns to the preview.
+      fireEvent.click(screen.getByRole("button", { name: "View preview" }));
+      expect(viewModeOf()).toBe("preview");
+    },
+  );
+
+  it.each(commentPreviews)(
+    "ends a picked comment's pull toward source on a $label when another file opens",
+    ({ path, other, wrap }) => {
+      useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
+      const view = render(wrap(viewerTree({ open: true, path })));
+      fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+      fireEvent.click(screen.getByRole("button", { name: "comment c1" }));
+      expect(viewModeOf()).toBe("source");
+
+      view.rerender(wrap(viewerTree({ open: true, path: other })));
+      view.rerender(wrap(viewerTree({ open: true, path })));
+      expect(viewModeOf()).toBe("preview");
+    },
+  );
 
   it("keeps a Markdown comment link's pull toward its editor across a visit elsewhere", () => {
-    // Only a data table's pull ends on leaving; Markdown keeps its deep-link bias.
+    // Only a data table's or chart's pull ends on leaving; Markdown keeps its deep-link bias.
     const view = renderViewer({ open: true, path: "notes.md", initialSearch: "comment=c1" });
     expect(viewModeOf()).toBe("editor");
     view.rerender(viewerTree({ open: true, path: "other.py", initialSearch: "comment=c1" }));
     view.rerender(viewerTree({ open: true, path: "notes.md", initialSearch: "comment=c1" }));
     expect(viewModeOf()).toBe("editor");
+  });
+
+  it("previews a Vega-Lite file as a chart with a source toggle only when charts are on", () => {
+    const chartViewer = (enabled: boolean) => (
+      <CapabilitiesProvider
+        info={{ ...FALLBACK_SERVER_INFO, features: { vega_lite_charts: enabled } }}
+      >
+        {viewerTree({ open: true, path: "charts/sales.vl.json" })}
+      </CapabilitiesProvider>
+    );
+    const { rerender } = render(chartViewer(false));
+    expect(viewModeOf()).toBe("source");
+    expect(screen.queryByRole("button", { name: "View preview" })).toBeNull();
+
+    rerender(chartViewer(true));
+    expect(viewModeOf()).toBe("preview");
+    fireEvent.click(screen.getByRole("button", { name: "View source" }));
+    expect(viewModeOf()).toBe("source");
+    fireEvent.click(screen.getByRole("button", { name: "View preview" }));
+    expect(viewModeOf()).toBe("preview");
+  });
+
+  it("asks before the page unloads while the editor has unsaved edits, naming the file", () => {
+    const { unmount } = renderViewer({ open: true, path: "docs/notes.md" });
+    selectMode("Edit");
+    expect(unloadBlocked()).toBe(false);
+    fireEvent.click(screen.getByRole("button", { name: "make dirty" }));
+    expect(unloadBlocked()).toBe(true);
+    expect(pendingWorkItems()).toEqual([{ kind: "file", name: "notes.md" }]);
+    unmount();
+    expect(unloadBlocked()).toBe(false);
+    expect(pendingWorkItems()).toEqual([]);
   });
 
   it("guards unsaved edits when leaving the markdown editor, switching only after Discard", () => {
@@ -3169,6 +3747,7 @@ describe("FileViewer markdown preview/edit/source modes", () => {
       previewableViewMode: "editor",
       hideWhitespace: false,
       wrapLines: false,
+      stickyScroll: true,
     });
     renderViewer({ open: true, path: "page.html" });
     expect(viewModeOf()).toBe("preview");
@@ -3185,6 +3764,7 @@ describe("FileViewer markdown preview/edit/source modes", () => {
       previewableViewMode: "editor",
       hideWhitespace: false,
       wrapLines: false,
+      stickyScroll: true,
     });
     renderViewer({ open: true, path: "page.html" });
     expect(viewModeOf()).toBe("preview");
@@ -3218,6 +3798,7 @@ describe("FileViewer markdown preview/edit/source modes", () => {
         previewableViewMode: pref,
         hideWhitespace: false,
         wrapLines: false,
+        stickyScroll: true,
       });
       useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
       renderViewer({ open: true, path: "notes.md", initialSearch: "comment=c1" });
@@ -3239,6 +3820,7 @@ describe("FileViewer markdown preview/edit/source modes", () => {
       previewableViewMode: "preview",
       hideWhitespace: false,
       wrapLines: false,
+      stickyScroll: true,
     });
     useCommentsMock.mockReturnValue(makeCommentsQuery([makeComment("c1")]));
     renderViewer({ open: true, path: "notes.md", initialSearch: "comment=c1" });
@@ -3303,6 +3885,126 @@ describe("FileViewer view-settings menu", () => {
     expect(screen.getByRole("menuitem", { name: "Wrap lines" })).toBeInTheDocument();
     // Hiding whitespace changes only means something in the diff view.
     expect(screen.queryByRole("menuitem", { name: "Hide whitespace changes" })).toBeNull();
+  });
+
+  describe("Open in GitHub", () => {
+    const pushed = "c".repeat(40);
+    const pushTarget = {
+      remoteName: "origin",
+      branch: "feature",
+      host: "github.com",
+      owner: "acme",
+      repo: "app",
+      trackingSha: pushed,
+    };
+    const repositoryContext = (
+      overrides: Partial<ResolveRepositoryContextResponse> = {},
+    ): ResolveRepositoryContextResponse => ({
+      problem: RepositoryContextProblem.UNSPECIFIED,
+      branch: "feature",
+      headSha: pushed,
+      push: pushTarget,
+      pushUnresolved: PushUnresolved.UNSPECIFIED,
+      upstreamRef: "refs/remotes/origin/feature",
+      remotes: [{ name: "origin", host: "github.com", owner: "acme", repo: "app" }],
+      unsupportedRemoteCount: 0,
+      truncatedRemotes: false,
+      workspacePrefix: "web/",
+      ...overrides,
+    });
+    const answering = (response: ResolveRepositoryContextResponse) => {
+      const resolve = vi.fn(() => Promise.resolve(response));
+      setWorkspaceSidebarSourceForTests({
+        ...DEFAULT_WORKSPACE_SIDEBAR_SOURCE,
+        resolveRepositoryContext: resolve,
+      });
+      return resolve;
+    };
+
+    afterEach(() => setWorkspaceSidebarSourceForTests(null));
+
+    it("links the file at its pushed commit, below the workspace's place in the repository", async () => {
+      answering(repositoryContext());
+      const fileUrl = `https://github.com/acme/app/blob/${pushed}/web/file1.py`;
+      // An embedding pane that withholds popups: the row must still navigate.
+      vi.spyOn(window, "open").mockReturnValue(null);
+      const followed: HTMLAnchorElement[] = [];
+      vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(function (
+        this: HTMLAnchorElement,
+      ) {
+        followed.push(this);
+      });
+      render(viewerTree({ open: true }));
+      openSettingsMenu();
+      const item = await screen.findByRole("menuitem", { name: "Open in GitHub" });
+      expect(item).toHaveAttribute("href", fileUrl);
+      fireEvent.click(item);
+      expect(followed.map((link) => [link.href, link.target])).toEqual([[fileUrl, "_self"]]);
+    });
+
+    it("shows the item disabled, with why, while the branch isn't pushed", async () => {
+      answering(repositoryContext({ push: { ...pushTarget, trackingSha: "" } }));
+      render(viewerTree({ open: true }));
+      openSettingsMenu();
+      const item = await screen.findByRole("menuitem", { name: "Open in GitHub" });
+      expect(item).toHaveAttribute("aria-disabled", "true");
+      expect(item).toHaveAccessibleDescription("Push this branch to open the file in GitHub.");
+      expect(item).not.toHaveAttribute("href");
+    });
+
+    it("reads the context again when the menu reopens, so a push made meanwhile links", async () => {
+      let current = repositoryContext({ push: { ...pushTarget, trackingSha: "" } });
+      const resolve = vi.fn(() => Promise.resolve(current));
+      setWorkspaceSidebarSourceForTests({
+        ...DEFAULT_WORKSPACE_SIDEBAR_SOURCE,
+        resolveRepositoryContext: resolve,
+      });
+      render(viewerTree({ open: true }));
+      openSettingsMenu();
+      expect(await screen.findByRole("menuitem", { name: "Open in GitHub" })).toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+      fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+
+      // The agent pushes while the viewer stays mounted and the page keeps focus.
+      current = repositoryContext();
+      const reads = resolve.mock.calls.length;
+      openSettingsMenu();
+      expect(resolve.mock.calls.length).toBeGreaterThan(reads);
+      await waitFor(() =>
+        expect(screen.getByRole("menuitem", { name: "Open in GitHub" })).toHaveAttribute(
+          "href",
+          `https://github.com/acme/app/blob/${pushed}/web/file1.py`,
+        ),
+      );
+    });
+
+    it("leaves the item out of a workspace that isn't a repository", async () => {
+      answering(
+        repositoryContext({
+          problem: RepositoryContextProblem.NOT_A_REPOSITORY,
+          push: undefined,
+          remotes: [],
+          workspacePrefix: undefined,
+        }),
+      );
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      render(viewerTree({ open: true, queryClient }));
+      await waitFor(() =>
+        expect(queryClient.getQueryState(repositoryContextKey("conv_1"))?.status).toBe("success"),
+      );
+      // Let the viewer render the settled answer before checking what it left out.
+      await act(
+        () =>
+          new Promise<void>((resolve) => {
+            setTimeout(resolve, 0);
+          }),
+      );
+      openSettingsMenu();
+      expect(screen.getByRole("menuitem", { name: "Download file" })).toBeInTheDocument();
+      expect(screen.queryByRole("menuitem", { name: /Open in GitHub/ })).toBeNull();
+    });
   });
 
   it("toggling Wrap lines in a code file flips the code viewer's wrapLines prop", () => {
@@ -4251,6 +4953,7 @@ describe("file position navigation", () => {
       previewableViewMode: "source",
       hideWhitespace: false,
       wrapLines: false,
+      stickyScroll: true,
     });
     const { rerender } = renderViewer({ open: true, path: "file1.md", position: { line: 12 } });
     codeViewerRenders.mockClear();
@@ -4294,6 +4997,7 @@ describe("file position navigation", () => {
       previewableViewMode: "preview",
       hideWhitespace: false,
       wrapLines: false,
+      stickyScroll: true,
     });
     renderViewer({ open: true, path: "file1.md", position: { line: 12 } });
     expect(screen.getByTestId("code-viewer")).toHaveAttribute("data-view-mode", "source");
@@ -4442,6 +5146,7 @@ describe("file position navigation", () => {
         previewableViewMode: "editor",
         hideWhitespace: false,
         wrapLines: false,
+        stickyScroll: true,
       });
       const { rerender, unmount } = renderViewer({ open: true, path: "file1.md" });
       const request = { line: 12 };
@@ -4509,6 +5214,7 @@ describe("large Markdown file routing", () => {
       previewableViewMode: mode,
       hideWhitespace: false,
       wrapLines: false,
+      stickyScroll: true,
     });
   const selectMode = (mode: "Preview" | "Edit") => {
     fireEvent.pointerDown(screen.getByRole("button", { name: /^View mode/ }), { button: 0 });
@@ -4622,6 +5328,7 @@ describe("large Markdown file routing", () => {
       previewableViewMode: "source",
       hideWhitespace: false,
       wrapLines: false,
+      stickyScroll: true,
     });
     setContent(c.content);
     render(viewerTree({ open: true, path: `${c.size}.md` }));

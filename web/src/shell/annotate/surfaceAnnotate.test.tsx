@@ -78,6 +78,23 @@ describe("RegionSelectLayer", () => {
     return { layer: screen.getByTestId("region-select-layer"), onBox, onSelectSaved };
   }
 
+  it("takes a release past 4 px as a box even with no move between, and a press as a tap", () => {
+    const onBox = vi.fn();
+    const onTap = vi.fn();
+    render(
+      <RegionSelectLayer active saved={[]} onBox={onBox} onTap={onTap} onSelectSaved={vi.fn()} />,
+    );
+    const layer = screen.getByTestId("region-select-layer");
+    fireEvent.pointerDown(layer, { pointerId: 1, clientX: 30, clientY: 40 });
+    fireEvent.pointerUp(layer, { pointerId: 1, clientX: 90, clientY: 70 });
+    expect(onBox).toHaveBeenCalledTimes(1);
+    expect(onTap).not.toHaveBeenCalled();
+    fireEvent.pointerDown(layer, { pointerId: 2, clientX: 50, clientY: 50 });
+    fireEvent.pointerUp(layer, { pointerId: 2, clientX: 52, clientY: 51 });
+    expect(onTap).toHaveBeenCalledWith({ x: 42, y: 31 }, expect.anything());
+    expect(onBox).toHaveBeenCalledTimes(1);
+  });
+
   it("turns a drag into a fractional box, clamped to the layer", () => {
     const { layer, onBox } = renderLayer(true);
     expect(layer.style.touchAction).toBe("none");

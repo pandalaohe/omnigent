@@ -441,7 +441,7 @@ def stop_targets(app, owner, settings, readings, products, tiles, now, *, stoppi
         after = page.last_id
 
 
-def _stopped_tile(app, conv):
+def _stopped_tile(app, conv, resolved=None):
     from omnigent.server.session_collab import collab_owner_for
 
     def read():
@@ -451,7 +451,16 @@ def _stopped_tile(app, conv):
         readings = app.state.agent_quota_service.pool_readings(QuotaContext(owner, None), now=now)
         floors = app.state.user_preferences_store.choice_floor_off(owner)
         tile, lines = session_lines(
-            app, conv, settings, readings, session_products(app, settings), floors, now
+            app,
+            conv,
+            settings,
+            readings,
+            # Products resolved for other settings would map the session to a stale pool.
+            resolved[1]
+            if resolved is not None and resolved[0] == settings
+            else session_products(app, settings),
+            floors,
+            now,
         )
         return next(((tile, line) for _, line in lines if line.state == "stop"), None)
 
@@ -494,7 +503,7 @@ async def enforce_stop_lines(app):
     owners = await asyncio.to_thread(prefs.stop_line_owners)
     semaphore = asyncio.Semaphore(8)
 
-    async def cut(owner, sid):
+    async def cut(owner, sid, resolved):
         async with semaphore:
             try:
                 conv = await asyncio.to_thread(app.state.conversation_store.get_conversation, sid)
@@ -506,7 +515,8 @@ async def enforce_stop_lines(app):
                     or time.time() - conv.runner_last_seen > 300
                 ):
                     return
-                stopped = await asyncio.to_thread(_stopped_tile, app, conv)
+                # Quota is reread at the cut: a recovery after the scan must not stop it.
+                stopped = await asyncio.to_thread(_stopped_tile, app, conv, resolved)
                 if stopped is None:
                     return
                 tile, line = stopped
@@ -582,7 +592,13 @@ async def enforce_stop_lines(app):
                     now,
                     stopping=True,
                 )
-                await asyncio.gather(*(cut(owner, sid) for ids in targets.values() for sid in ids))
+                await asyncio.gather(
+                    *(
+                        cut(owner, sid, (settings, products))
+                        for ids in targets.values()
+                        for sid in ids
+                    )
+                )
             except Exception:
                 _logger.exception("Quota stop round failed for owner %s", owner)
 

@@ -22,6 +22,10 @@ import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from omnigent.entities.scheduled_task import (
+    DEFAULT_SCHEDULED_TASK_RETRIES,
+    MAX_SCHEDULED_TASK_RETRIES,
+)
 from omnigent.tools.base import Tool
 
 # Shorter waits belong to sys_timer_set. Rounding up to the minute can add up to
@@ -49,14 +53,39 @@ _WORKFLOW_DETAILS_DESC = (
     "workflow, e.g. 'Only the upload tests'."
 )
 
+# The retry count, the same in the create and update schemas.
+_MAX_RETRIES_PROPERTY: dict[str, Any] = {
+    "type": "integer",
+    "minimum": 0,
+    "maximum": MAX_SCHEDULED_TASK_RETRIES,
+    "description": (
+        "Optional. How many times a run is started again, right away, when its startup "
+        "fails before the prompt reaches the agent (for example, its sandbox fails to "
+        "start). 0 never retries. Left out, a new automation gets "
+        f"{DEFAULT_SCHEDULED_TASK_RETRIES} where the server supports retries, unless it "
+        "is a trigger, and 0 elsewhere; an update keeps the saved number. Once the next "
+        "scheduled run is due it takes the place of a retry. A run whose prompt was "
+        "delivered is never retried."
+    ),
+}
+# The overlap mode, the same in the create and update schemas.
+_OVERLAP_MODE_PROPERTY: dict[str, Any] = {
+    "type": "string",
+    "enum": ["allow", "skip", "queue"],
+    "description": (
+        "Optional. What a scheduled run does while the previous run is still going (its "
+        "session busy or waiting on an approval): 'allow' (default) starts it anyway, "
+        "'skip' records it as skipped, 'queue' starts it once the previous run finishes, "
+        "keeping at most one queued (later runs are skipped meanwhile). Run now always "
+        "starts."
+    ),
+}
 _RRULE_DESC = (
     "RFC 5545 recurrence rule, e.g. 'FREQ=DAILY;BYHOUR=9;BYMINUTE=0' (daily at "
     "9am) or 'FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9;BYMINUTE=0' (weekday "
-    "mornings). Must fire at least twice. The minimum is 10 minutes on "
-    "connected hosts in either session mode, or "
-    "in managed sandboxes with session_mode 'continue' "
-    "(e.g. 'FREQ=MINUTELY;INTERVAL=10'). New sandbox sessions, or servers "
-    "without sub-hour support, require 1 hour."
+    "mornings). Must fire at least twice. The minimum is 10 minutes "
+    "(e.g. 'FREQ=MINUTELY;INTERVAL=10'). Older servers require 1 hour for "
+    "new sandbox sessions, or for every schedule without sub-hour support."
 )
 
 
@@ -82,7 +111,9 @@ class SysScheduledTaskCreateTool(Tool):
             "host then, else the run is recorded as failed). The task is filed "
             "in the calling session's project by default, so that project's "
             "model / effort defaults apply on every fire. The task fires "
-            "automatically on its schedule until deleted."
+            "automatically on its schedule until deleted. The result's model_for_run reports "
+            "the model under current settings, a blocking problem, or that the model is "
+            "resolved at run time."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -128,7 +159,9 @@ class SysScheduledTaskCreateTool(Tool):
                         "model_override": {
                             "type": "string",
                             "description": (
-                                "Optional per-run model override. Omit for the agent default."
+                                "Optional per-run model override. Omit to inherit project, "
+                                "account, and agent defaults. Use sys_list_models with host "
+                                "and agent_id to see the target host's available model IDs."
                             ),
                         },
                         "reasoning_effort": {
@@ -181,6 +214,8 @@ class SysScheduledTaskCreateTool(Tool):
                                 "Omit for no automation-specific cap."
                             ),
                         },
+                        "max_retries": _MAX_RETRIES_PROPERTY,
+                        "overlap_mode": _OVERLAP_MODE_PROPERTY,
                         "session_mode": {
                             "type": "string",
                             "enum": ["new", "continue"],
@@ -317,7 +352,8 @@ class SysScheduledTaskUpdateTool(Tool):
             "Pass agent_id to switch which agent/harness "
             "it runs. Pass state='paused' to stop it firing without deleting it, "
             "or state='active' to resume. A 'completed' task has no remaining "
-            "occurrences; change its rrule to schedule it again."
+            "occurrences; change its rrule to schedule it again. The result's model_for_run "
+            "reports the model under current settings or why there is no fixed model."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -355,7 +391,13 @@ class SysScheduledTaskUpdateTool(Tool):
                             ),
                         },
                         "timezone": {"type": "string", "description": "New IANA timezone."},
-                        "model_override": {"type": "string", "description": "New model override."},
+                        "model_override": {
+                            "type": "string",
+                            "description": (
+                                "New model override. Use sys_list_models with host and agent_id "
+                                "to see the target host's available model IDs."
+                            ),
+                        },
                         "reasoning_effort": {
                             "type": "string",
                             "description": "New reasoning-effort hint.",
@@ -399,6 +441,8 @@ class SysScheduledTaskUpdateTool(Tool):
                                 "calls and may leave the task incomplete."
                             ),
                         },
+                        "max_retries": _MAX_RETRIES_PROPERTY,
+                        "overlap_mode": _OVERLAP_MODE_PROPERTY,
                         "session_mode": {
                             "type": "string",
                             "enum": ["new", "continue"],
@@ -635,8 +679,8 @@ class SysReminderSetTool(Tool):
             "say what to check or do. The Automations page doesn't list "
             "reminders; sys_scheduled_task_list does. Cancel one with "
             "sys_scheduled_task_delete and the returned "
-            "scheduled_task_id. Works in top-level sessions you own on a "
-            "connected host, not in sub-agent sessions, side chats or managed sandboxes, "
+            "scheduled_task_id. Works in top-level sessions you own, on a connected "
+            "host or in a managed sandbox, not in sub-agent sessions or side chats, "
             "and wakes the session in whatever permission mode it is in then. For "
             "a shorter wait inside an active turn, use sys_timer_set (when enabled). "
             "For nudges of 30 minutes or more that should respect windows and caps, "

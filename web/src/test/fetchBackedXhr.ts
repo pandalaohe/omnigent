@@ -20,6 +20,7 @@ export class FetchBackedXhr {
   statusText = "";
   responseType: XMLHttpRequestResponseType = "";
   response: unknown = null;
+  responseText = "";
   withCredentials = false;
   readonly upload: { onprogress: Listener } = { onprogress: null };
   onload: Listener = null;
@@ -94,6 +95,7 @@ export class FetchBackedXhr {
     this.statusText = statusText;
     this.responseHeaders = headers;
     this.response = this.responseType === "arraybuffer" ? bytes : new TextDecoder().decode(bytes);
+    this.responseText = typeof this.response === "string" ? this.response : "";
     this.finish(this.onload);
   }
 

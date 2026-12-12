@@ -678,6 +678,7 @@ def _seed_claude_import_agent(db_uri: str) -> None:
 
 async def test_import_with_project_defaults_workspace_and_files_session(
     project_create_client: httpx.AsyncClient,
+    project_create_app: FastAPI,
     db_uri: str,
 ) -> None:
     """An import naming a project consumes the resolver's decisions for real."""
@@ -695,6 +696,29 @@ async def test_import_with_project_defaults_workspace_and_files_session(
     assert session.status_code == 200, session.text
     assert session.json()["workspace"] == "/work/import"
     assert session.json()["project_id"] == project_id
+
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from tests.server.integration.test_sessions_attribution import _bind_runner
+
+    source_id = response.json()["session_id"]
+    project_create_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory"}
+    )
+    agent_headers = {
+        **_headers(),
+        **_bind_runner(db_uri, source_id),
+        ORCHESTRATION_SOURCE_HEADER: source_id,
+    }
+    inherited = await project_create_client.post(
+        "/v1/imports",
+        json=_import_payload("inherited-import"),
+        headers=agent_headers,
+    )
+    assert inherited.status_code == 201, inherited.text
+    imported = SqlAlchemyConversationStore(db_uri).get_conversation(inherited.json()["session_id"])
+    assert imported is not None and imported.project_id == project_id
+    assert imported.workspace is None
 
 
 async def test_import_with_unowned_or_unknown_project_is_404(
@@ -935,12 +959,12 @@ async def test_default_agent_unready_harness_refused(
     assert "harness 'codex' is False" in message
 
 
-async def test_fresh_catalog_missing_default_model_warns_and_tries_unknown(
+async def test_fresh_catalog_missing_default_model_refuses_create(
     calling_app: FastAPI,
     calling_client: httpx.AsyncClient,
     calling_seams: None,
 ) -> None:
-    """A fresh catalog miss keeps the saved model and warns before launch."""
+    """Reject a concrete catalog miss and tell the caller what they can use."""
     calling_app.state.host_store.upsert_on_connect(HOST_WORKSTATION, "workstation", ALICE)
     calling_app.state.host_model_catalog_cache_store.upsert(
         HOST_WORKSTATION,
@@ -961,25 +985,18 @@ async def test_fresh_catalog_missing_default_model_warns_and_tries_unknown(
         json={"project_id": project_id, "host_id": HOST_WORKSTATION, "workspace": "/work"},
         headers=_headers(),
     )
-    assert response.status_code == 201, response.text
-    body = response.json()
-    assert body["model_override"] == "gpt-6-sol"
-    assert body["reasoning_effort"] == "high"
-    assert body["warnings"] == [
-        "gpt-6-sol is not in this host's model catalog; passing it to the host unchanged."
-    ]
-    assert {(note["setting"], note["outcome"]) for note in body["notes"]} == {
-        ("project_host", "missing"),
-        ("session", "missing"),
-    }
+    assert response.status_code == 400, response.text
+    message = response.json()["error"]["message"]
+    assert "Default model 'gpt-6-sol'" in message
+    assert "Available models: gpt-5.5" in message
 
 
-async def test_fresh_catalog_missing_legacy_all_hosts_model_warns_and_tries_unknown(
+async def test_fresh_catalog_missing_legacy_all_hosts_model_refuses_create(
     calling_app: FastAPI,
     calling_client: httpx.AsyncClient,
     calling_seams: None,
 ) -> None:
-    """A legacy All hosts catalog miss keeps the saved model and warns."""
+    """Old project-wide defaults use the same refusal as host-specific defaults."""
     calling_app.state.host_store.upsert_on_connect(HOST_WORKSTATION, "workstation", ALICE)
     calling_app.state.host_model_catalog_cache_store.upsert(
         HOST_WORKSTATION, "codex", [{"id": "gpt-5.5"}], 1700000000
@@ -993,16 +1010,11 @@ async def test_fresh_catalog_missing_legacy_all_hosts_model_warns_and_tries_unkn
         json={"project_id": project_id, "host_id": HOST_WORKSTATION, "workspace": "/work"},
         headers=_headers(),
     )
-    assert response.status_code == 201, response.text
-    body = response.json()
-    assert body["model_override"] == "gpt-6-sol"
-    assert body["warnings"] == [
-        "gpt-6-sol is not in this host's model catalog; passing it to the host unchanged."
-    ]
-    assert {(note["setting"], note["outcome"]) for note in body["notes"]} == {
-        ("project_legacy", "missing"),
-        ("session", "missing"),
-    }
+    assert response.status_code == 400, response.text
+    message = response.json()["error"]["message"]
+    assert "Default model 'gpt-6-sol'" in message
+    assert "All hosts row" in message
+    assert "Available models: gpt-5.5" in message
 
 
 async def test_stale_catalog_does_not_block(
@@ -1035,6 +1047,27 @@ async def test_stale_catalog_does_not_block(
     body = response.json()
     assert body["model_override"] == "gpt-6-sol"
     assert body["reasoning_effort"] == "high"
+
+
+async def test_create_cannot_disclose_a_foreign_hosts_model_catalog(
+    calling_app: FastAPI,
+    calling_client: httpx.AsyncClient,
+    calling_seams: None,
+) -> None:
+    calling_app.state.host_model_catalog_cache_store.upsert(
+        HOST_WORKSTATION, "codex", [{"id": "private-host-model"}], 1700000000
+    )
+    calling_app.state.user_preferences_store.patch_namespace(
+        BOB, "calling_defaults", {"*": {"codex": {"model": "retired-model"}}}
+    )
+    response = await calling_client.post(
+        "/v1/sessions",
+        json={"agent_id": CODEX_AGENT_ID, "host_id": HOST_WORKSTATION, "workspace": "/work"},
+        headers=_headers(BOB),
+    )
+    assert response.status_code == 403, response.text
+    assert response.json()["detail"] == "not your host"
+    assert "private-host-model" not in response.text
 
 
 async def test_child_takes_parent_project_host_default(
@@ -1139,10 +1172,15 @@ async def test_sub_agent_child_keeps_an_unset_model(
 
 
 async def test_routing_on_create_does_not_fill_default_model(
+    calling_app: FastAPI,
     calling_client: httpx.AsyncClient,
     calling_seams: None,
 ) -> None:
     """F3a: a routing-on create owns model / effort; defaults must not pin them."""
+    calling_app.state.host_store.upsert_on_connect(HOST_WORKSTATION, "workstation", ALICE)
+    calling_app.state.host_model_catalog_cache_store.upsert(
+        HOST_WORKSTATION, "codex", [{"id": "gpt-5.5"}], 1700000000
+    )
     project_id = await _project(
         calling_client,
         {
@@ -1179,6 +1217,34 @@ async def test_routing_on_create_does_not_fill_default_model(
     assert body["reasoning_effort"] is None
     assert "omnigent.speed_tier" not in body["labels"]
     assert "omnigent.codex_sdk.approval_mode" not in body["labels"]
+
+
+async def test_routing_on_create_keeps_explicit_model_mapping_validation(
+    calling_app: FastAPI,
+    calling_client: httpx.AsyncClient,
+    calling_seams: None,
+) -> None:
+    calling_app.state.user_preferences_store.patch_namespace(
+        ALICE,
+        "agent_controls",
+        {"version": 1, "agents": {"codex": {"model": {"map": {"old/pick": "new/pick"}}}}},
+    )
+    calling_app.state.host_model_catalog_cache_store.upsert(
+        HOST_WORKSTATION, "codex", [{"id": "current/model"}], 1700000000
+    )
+    response = await calling_client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": CODEX_AGENT_ID,
+            "host_id": HOST_WORKSTATION,
+            "workspace": "/work",
+            "cost_control_mode_override": "on",
+            "model_override": "old/pick",
+        },
+        headers=_headers(),
+    )
+    assert response.status_code == 400, response.text
+    assert "new/pick" in response.json()["error"]["message"]
 
 
 async def test_child_without_default_names_the_project_setting(
