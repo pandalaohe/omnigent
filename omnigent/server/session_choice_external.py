@@ -16,6 +16,11 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr
 from pydantic.alias_generators import to_camel
 
 from omnigent.models.model_reference import ProviderGroups
+from omnigent.usage.contract import (
+    POOL_ADMISSION_CLOCK_SKEW_SECONDS,
+    POOL_ADMISSION_MAX_AGE_SECONDS,
+    PoolAdmissionObservation,
+)
 
 if TYPE_CHECKING:
     from omnigent.server.session_choice import ChoiceRequest, FloorOff, SessionChoice
@@ -23,6 +28,55 @@ if TYPE_CHECKING:
 
 
 HeaderToken = Annotated[StrictStr, Field(min_length=1, max_length=128, pattern=r"^[\w.-]+$")]
+
+
+class PoolAdmissionState:
+    """Short-lived observations indexed by authenticated owner and routing host."""
+
+    def __init__(self) -> None:
+        self._observations: TTLCache[tuple[str, str], dict[str, PoolAdmissionObservation]] = (
+            TTLCache(
+                maxsize=4096,
+                ttl=POOL_ADMISSION_MAX_AGE_SECONDS + POOL_ADMISSION_CLOCK_SKEW_SECONDS,
+            )
+        )
+
+    def record(
+        self, owner: str, observations: tuple[PoolAdmissionObservation, ...], now: float
+    ) -> None:
+        for observation in observations:
+            key = (owner, observation.host)
+            by_pool = self._observations.get(key, {})
+            current = by_pool.get(observation.pool)
+            if observation.observed_at.timestamp() + POOL_ADMISSION_MAX_AGE_SECONDS > now and (
+                current is None or observation.observed_at > current.observed_at
+            ):
+                # Keep the latest ready observation until older unavailable reports age out.
+                self._observations[key] = {**by_pool, observation.pool: observation}
+
+    def active(
+        self, owner: str, now: float, *, host: str | None = None
+    ) -> list[PoolAdmissionObservation]:
+        if host is None:
+            matches = (
+                observation
+                for (report_owner, _), reports in self._observations.items()
+                if report_owner == owner
+                for observation in reports.values()
+            )
+        else:
+            matches = iter(self._observations.get((owner, host), {}).values())
+        return [
+            observation for observation in matches if observation.valid_until.timestamp() > now
+        ]
+
+    def payload(self, owner: str, now: float, *, host: str | None = None) -> list[dict]:
+        return [
+            observation.model_dump(mode="json", by_alias=True)
+            for observation in sorted(
+                self.active(owner, now, host=host), key=lambda item: (item.host, item.pool)
+            )
+        ]
 
 
 class ExternalAdmission(BaseModel):

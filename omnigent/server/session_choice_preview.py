@@ -667,6 +667,7 @@ async def scoped_choice_diagnostics(
             "policyActive": False,
             "available": False,
             "reason": "target_host_required",
+            "poolAdmission": [],
             "targetHost": None,
             "project": (
                 {
@@ -874,6 +875,7 @@ async def scoped_choice_diagnostics(
         "pausedAgents": paused_agents,
         "exclusions": exclusions,
         "cooldowns": cooldowns,
+        "poolAdmission": state.pool_admission.payload(owner, now, host=host_id) if state else [],
         "floors": floors_view,
         "runtime": stored.get("runtime"),
         "capabilities": capabilities,

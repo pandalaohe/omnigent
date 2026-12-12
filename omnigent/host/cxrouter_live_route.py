@@ -21,7 +21,6 @@ LIVE_ROUTE_CLOCK_SKEW_SECONDS = 120
 _MAX_CHAIN_LENGTH = 8
 _MAX_REPORT_BYTES = 4096
 _ROUTE_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,39}")
-# A host code is an installation label (e.g. "TMB"), not a relay route name.
 _HOST_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,39}")
 
 

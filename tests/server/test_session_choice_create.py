@@ -5,7 +5,7 @@ import json
 import time
 from contextlib import asynccontextmanager
 from copy import deepcopy
-from datetime import datetime
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -98,6 +98,177 @@ async def choice_settings_client(choice_env):
 
 async def save_choice(client, settings, revision):
     return await client.put(CHOICE_URL, json={"settings": settings, "expected_revision": revision})
+
+
+def pool_observation(host, pool, admission, observed_at, valid_for=900):
+    return {
+        "host": host,
+        "pool": pool,
+        "admission": admission,
+        "reason": "agrouter-exhausted",
+        "observedAt": datetime.fromtimestamp(observed_at, UTC).isoformat(),
+        "validUntil": datetime.fromtimestamp(observed_at + valid_for, UTC).isoformat(),
+        "retryAt": None,
+    }
+
+
+def pool_admission_report(now, *observations):
+    return {
+        "schema_version": 2,
+        "observed_at": now,
+        "pool_admission": {"schemaVersion": 1, "observations": list(observations)},
+    }
+
+
+@pytest.mark.asyncio
+async def test_usage_pool_admission_controls_create_until_recovery_or_expiry(
+    choice_env, monkeypatch
+):
+    from omnigent.server.routes.agent_quota import create_agent_quota_router
+
+    env = choice_env
+    owner = RESERVED_USER_LOCAL
+    hosts = env.app.state.host_store
+    other_host = "2" * 32
+    hosts.upsert_on_connect(other_host, "another-host", owner)
+    report_app = FastAPI()
+    report_app.state = env.app.state
+    report_app.include_router(create_session_choice_router(env.prefs, None), prefix="/v1")
+    report_app.include_router(
+        create_agent_quota_router(
+            env.app.state.agent_quota_service, auth_provider=None, host_store=hosts
+        ),
+        prefix="/v1",
+    )
+    env.settings["hosts"][HOST]["work"][0][0]["links"][0]["meter"] = "gemini"
+    env.prefs.replace_session_choice(
+        owner, env.settings, env.prefs.session_choice(owner)["revision"]
+    )
+    clock = [float(int(time.time()))]
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+
+    async def pick(pool):
+        response = await create(env)
+        assert response.status_code == 201, response.text
+        result = response.json()
+        env.store.set_session_live_status(result["id"], "idle")
+        assert result["session_choice"]["pool"] == pool
+        return result["session_choice"]
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=report_app), base_url="http://test"
+    ) as client:
+        path = "/v1/me/usage/accounts/relay-admission"
+        unavailable = pool_observation(HOST, "gemini", "unavailable", clock[0])
+        other_pool = pool_observation(HOST, "claude-gpt", "ready", clock[0])
+        other_host_health = pool_observation(other_host, "gemini", "unavailable", clock[0])
+        payload = pool_admission_report(clock[0], unavailable, other_pool, other_host_health)
+        response = await client.put(path, json=payload)
+        assert response.status_code == 204, response.text
+        assert "relay-admission" not in {
+            account.id for account in env.app.state.agent_quota_service.overview(owner).accounts
+        }
+        choice = await pick("pool-1")
+        assert choice["skipped"][0]["why"] == "pool_unavailable"
+        assert choice["skipped"][0]["until"] == clock[0] + 900
+        scoped = await client.get(CHOICE_URL, params={"target_host": HOST, "profile": "work"})
+        assert scoped.status_code == 200, scoped.text
+        assert [(item["host"], item["pool"]) for item in scoped.json()["poolAdmission"]] == [
+            (HOST, "claude-gpt"),
+            (HOST, "gemini"),
+        ]
+
+        clock[0] += 60
+        ready = pool_observation(HOST, "gemini", "ready", clock[0], valid_for=30)
+        recovered = await client.put(path, json=pool_admission_report(clock[0], ready))
+        assert recovered.status_code == 204, recovered.text
+        # An older retry leaves the newer ready observation and both other keys intact.
+        replay = await client.put(path, json=payload)
+        assert replay.status_code == 204, replay.text
+        read = await client.get(CHOICE_URL)
+        assert [
+            (item["host"], item["pool"], item["admission"])
+            for item in read.json()["poolAdmission"]
+        ] == [
+            (HOST, "claude-gpt", "ready"),
+            (HOST, "gemini", "ready"),
+            (other_host, "gemini", "unavailable"),
+        ]
+        await pick("gemini")
+        clock[0] += 30
+        replay = await client.put(path, json=payload)
+        assert replay.status_code == 204, replay.text
+        await pick("gemini")
+
+        unavailable = pool_observation(HOST, "gemini", "unavailable", clock[0], valid_for=60)
+        response = await client.put(path, json=pool_admission_report(clock[0], unavailable))
+        assert response.status_code == 204, response.text
+        await pick("pool-1")
+        clock[0] += 60
+        await pick("gemini")
+        assert all(
+            (item["host"], item["pool"]) != (HOST, "gemini")
+            for item in (await client.get(CHOICE_URL)).json()["poolAdmission"]
+        )
+
+
+@pytest.mark.asyncio
+async def test_usage_pool_admission_rejects_foreign_host_without_partial_apply(choice_env):
+    from omnigent.server.auth import UnifiedAuthProvider, resolve_auth_header
+    from omnigent.server.routes.agent_quota import create_agent_quota_router
+
+    env = choice_env
+    owner = "owner@example.test"
+    other_owner = "other@example.test"
+    other_host = "2" * 32
+    hosts = env.app.state.host_store
+    owned_host = "3" * 32
+    hosts.upsert_on_connect(owned_host, "owned-host", owner)
+    hosts.upsert_on_connect(other_host, "another-host", other_owner)
+    provider = UnifiedAuthProvider(source="header")
+    report_app = FastAPI()
+    report_app.state = env.app.state
+    report_app.include_router(create_session_choice_router(env.prefs, provider), prefix="/v1")
+    report_app.include_router(
+        create_agent_quota_router(
+            env.app.state.agent_quota_service, auth_provider=provider, host_store=hosts
+        ),
+        prefix="/v1",
+    )
+    now = time.time()
+    owned = pool_observation(owned_host, "gemini", "unavailable", now)
+    foreign = pool_observation(other_host, "gemini", "unavailable", now)
+    path = "/v1/me/usage/accounts/relay-admission"
+    owner_headers = {resolve_auth_header(): owner}
+    foreign_headers = {resolve_auth_header(): other_owner}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=report_app), base_url="http://test"
+    ) as client:
+        invalid = pool_admission_report(now)
+        invalid["windows"] = []
+        malformed = await client.put(path, json=invalid, headers=owner_headers)
+        assert malformed.status_code == 422, malformed.text
+        for version in (None, 1):
+            legacy = {**invalid, "schema_version": version}
+            if version is None:
+                del legacy["schema_version"]
+            refused = await client.put(path, json=legacy, headers=owner_headers)
+            assert refused.status_code == 422, refused.text
+        rejected = await client.put(
+            path, json=pool_admission_report(now, owned, foreign), headers=owner_headers
+        )
+        assert rejected.status_code == 404, rejected.text
+        assert (await client.get(CHOICE_URL, headers=owner_headers)).json()["poolAdmission"] == []
+        assert "relay-admission" not in {
+            account.id for account in env.app.state.agent_quota_service.overview(owner).accounts
+        }
+        accepted = await client.put(
+            path, json=pool_admission_report(now, foreign), headers=foreign_headers
+        )
+        assert accepted.status_code == 204, accepted.text
+        assert (await client.get(CHOICE_URL, headers=owner_headers)).json()["poolAdmission"] == []
+        read = await client.get(CHOICE_URL, headers=foreign_headers)
+        assert [item["host"] for item in read.json()["poolAdmission"]] == [other_host]
 
 
 @pytest.fixture
@@ -1166,7 +1337,10 @@ async def test_named_acp_model_uses_the_agent_catalog(choice_env, db_uri, harnes
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("naming", [{}, {"user_named": True}, {"choice_reason": "Requested"}])
-async def test_acp_override_uses_target_catalog_and_declared_pool(choice_env, db_uri, naming):
+async def test_acp_override_uses_target_catalog_and_declared_pool(
+    choice_env, db_uri, monkeypatch, naming
+):
+    from omnigent.host.cxrouter_live_route import LiveRoute
     from omnigent.stores.host_model_catalog_cache_store import HostModelCatalogCacheStore
 
     env = choice_env
@@ -1176,7 +1350,9 @@ async def test_acp_override_uses_target_catalog_and_declared_pool(choice_env, db
         executor={"type": "omnigent", "config": {"harness": "codex-native"}},
         include_llm=False,
     )
-    link = {"agent": agent["id"], "model": "selected-model"}
+    model = "cxrouter/selected-model"
+    link = {"agent": agent["id"], "model": model}
+    env.settings["codexRoutePools"] = {"cxrouter": "pool-0", "official": "pool-1"}
     env.settings["presets"][0]["links"] = [link]
     env.settings["hosts"][HOST]["work"][0][0]["links"] = [link]
     env.prefs.replace_session_choice(
@@ -1186,14 +1362,19 @@ async def test_acp_override_uses_target_catalog_and_declared_pool(choice_env, db
     )
     catalogs = HostModelCatalogCacheStore(db_uri)
     catalogs.upsert(HOST, "codex-native", [{"id": "spec-model"}], 1)
-    catalogs.upsert(HOST, "acp:alternate", [{"id": "selected-model"}], 1)
+    catalogs.upsert(HOST, "acp:alternate", [{"id": model}], 1)
     env.app.state.host_model_catalog_cache_store = catalogs
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.codex_relay_route",
+        lambda *args: LiveRoute("official", ("official", "krill"), time.time()),
+    )
     response = await create(env, agent_id=agent["id"], harness_override="acp:alternate", **naming)
     assert response.status_code == 201, response.text
     body = response.json()
-    assert body["session_choice"]["model"] == body["model_override"] == "selected-model"
+    assert body["session_choice"]["model"] == body["model_override"] == model
     assert not body.get("notes") and not body["session_choice"]["warnings"]
-    assert body["session_choice"]["pool"] == "codex:selected-model"
+    assert body["session_choice"]["pool"] == "pool-0"
+    assert "poolLabel" not in body["session_choice"]
 
 
 @pytest.mark.asyncio
@@ -1569,7 +1750,6 @@ async def test_capacity_failure_cools_pool_until_next_pick(
                 "source": "execution",
                 "code": "subagent_result",
             },
-            "response_id": "busy-turn",
             "source_id": "busy-error",
         }
     )
@@ -1605,17 +1785,80 @@ async def test_capacity_failure_cools_pool_until_next_pick(
     third = await create(env)
     assert third.status_code == 201, third.text
     assert third.json()["session_choice"]["pool"] == "pool-0"
+    if event_type == "error":
+        event = {"type": "external_conversation_item", "data": data}
+        events_url = f"/v1/sessions/{first['id']}/events"
+        replay = await env.client.post(events_url, json=event)
+        assert replay.status_code == 202 and replay.json()["replayed"]
+        assert (await choice_settings_client.get(CHOICE_URL)).json()["cooldowns"] == {}
+        data["source_id"] = "another-dispatch"
+        repeated = await env.client.post(events_url, json=event)
+        assert repeated.status_code == 202 and not repeated.json()["replayed"]
+        assert (await choice_settings_client.get(CHOICE_URL)).json()["cooldowns"] == {
+            "pool-0": clock[0] + POOL_COOLDOWN_SECONDS
+        }
+        del data["source_id"]
+        clock[0] += 1
+        unkeyed = await env.client.post(events_url, json=event)
+        assert unkeyed.status_code == 202, unkeyed.text
+        unkeyed_until = clock[0] + POOL_COOLDOWN_SECONDS
+        clock[0] += 5
+        unkeyed_retry = await env.client.post(events_url, json=event)
+        assert unkeyed_retry.status_code == 202, unkeyed_retry.text
+        assert (await choice_settings_client.get(CHOICE_URL)).json()["cooldowns"] == {
+            "pool-0": unkeyed_until
+        }
+
+
+@pytest.mark.asyncio
+async def test_capacity_report_does_not_consume_the_same_turns_quota_receipt(quota_runner):
+    from omnigent.server.session_choice import state_for
+
+    env = quota_runner
+    child = (await create(env)).json()
+    path = f"/v1/sessions/{child['id']}/events"
+    item = await env.client.post(
+        path,
+        json={
+            "type": "external_conversation_item",
+            "data": {
+                "item_type": "error",
+                "item_data": {
+                    "source": "execution",
+                    "code": "native_turn_error",
+                    "message": "server_busy",
+                },
+                "response_id": "busy-turn",
+            },
+        },
+    )
+    assert item.status_code == 202, item.text
+    status = await env.client.post(
+        path,
+        json={
+            "type": "external_session_status",
+            "data": {
+                "status": "failed",
+                "output": "Individual quota reached. Resets in 1h",
+                "response_id": "busy-turn",
+            },
+        },
+    )
+    assert status.status_code == 202, status.text
+    state = state_for(env.app)
+    key = (RESERVED_USER_LOCAL, "pool-0")
+    assert state.exhausted[key] > state.cooldowns[key]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("model", "host_owner", "age", "expected_label"),
     [
-        ("test-model", RESERVED_USER_LOCAL, 0, "pool-1"),
+        ("test-model", RESERVED_USER_LOCAL, 0, None),
         ("cxrouter/test-model", RESERVED_USER_LOCAL, 0, "pool-1"),
         ("krill/test-model", RESERVED_USER_LOCAL, 0, None),
-        ("test-model", "another-owner", 0, None),
-        ("test-model", RESERVED_USER_LOCAL, 151, None),
+        ("cxrouter/test-model", "another-owner", 0, None),
+        ("cxrouter/test-model", RESERVED_USER_LOCAL, 151, None),
     ],
 )
 async def test_pool_label_follows_the_relay_live_route(
@@ -1626,6 +1869,13 @@ async def test_pool_label_follows_the_relay_live_route(
     env = choice_env
     owner = RESERVED_USER_LOCAL
     link = env.settings["hosts"][HOST]["work"][0][0]["links"][0]
+    codex = await create_test_agent(
+        env.client,
+        name="relay-codex",
+        executor={"type": "omnigent", "config": {"harness": "codex-native"}},
+        include_llm=False,
+    )
+    link["agent"] = codex["id"]
     link["model"] = model
     env.settings["codexRoutePools"] = {
         "cxrouter": "pool-0",

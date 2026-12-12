@@ -524,6 +524,7 @@ def create_session_choice_router(
             return {
                 **result,
                 "cooldowns": cooldowns,
+                "poolAdmission": state.pool_admission.payload(owner, now) if state else [],
                 "capabilities": {
                     "documentVersions": [1, 2],
                     "limitRules": True,

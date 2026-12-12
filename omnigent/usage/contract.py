@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
 from pydantic import (
+    AwareDatetime,
     BaseModel,
     ConfigDict,
     Field,
@@ -15,9 +17,11 @@ from pydantic import (
     StrictFloat,
     StrictInt,
     computed_field,
+    field_validator,
     model_serializer,
     model_validator,
 )
+from pydantic.alias_generators import to_camel
 
 from omnigent.usage.prices import PriceEstimate
 from omnigent.usage.value import Value
@@ -317,6 +321,48 @@ class QuotaLockoutRetirement(BaseModel):
     published_at: Annotated[StrictFloat, Field(gt=0, allow_inf_nan=False)]
 
 
+POOL_ADMISSION_MAX_AGE_SECONDS = 900
+POOL_ADMISSION_CLOCK_SKEW_SECONDS = 300
+
+
+class PoolAdmissionObservation(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, alias_generator=to_camel)
+
+    host: Annotated[str, Field(min_length=1, max_length=128)]
+    pool: Literal["gemini", "claude-gpt", "gemini-hds", "claude-gpt-hds"]
+    admission: Literal["unavailable", "ready"]
+    reason: Literal["agrouter-exhausted"]
+    observed_at: AwareDatetime
+    valid_until: AwareDatetime
+    retry_at: AwareDatetime | None
+
+    @field_validator("observed_at", "valid_until", "retry_at", mode="before")
+    @classmethod
+    def require_iso_timestamp(cls, value: object) -> object:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("expected an ISO 8601 timestamp with a UTC offset")
+        return datetime.fromisoformat(value)
+
+    @model_validator(mode="after")
+    def validate_observation_window(self) -> PoolAdmissionObservation:
+        if (
+            not timedelta()
+            < self.valid_until - self.observed_at
+            <= timedelta(seconds=POOL_ADMISSION_MAX_AGE_SECONDS)
+        ):
+            raise ValueError("observation must be valid for at most 15 minutes")
+        return self
+
+
+class PoolAdmissionReport(BaseModel):
+    model_config = ConfigDict(extra="forbid", alias_generator=to_camel)
+
+    schema_version: Literal[1]
+    observations: Annotated[list[PoolAdmissionObservation], Field(min_length=1, max_length=128)]
+
+
 class UsageReportV2(_ReportFields):
     schema_version: Literal[2]
     windows: Annotated[list[UsageWindow], Field(max_length=16)] = Field(default_factory=list)
@@ -328,6 +374,7 @@ class UsageReportV2(_ReportFields):
     pool_relation: PoolRelationClaim | None = None
     quota_source_rejection: QuotaSourceRejection | None = None
     quota_lockout_retirement: QuotaLockoutRetirement | None = None
+    pool_admission: PoolAdmissionReport | None = Field(default=None, exclude=True)
 
     @model_validator(mode="after")
     def validate_sections(self) -> UsageReportV2:

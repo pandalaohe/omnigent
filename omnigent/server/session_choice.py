@@ -35,7 +35,11 @@ from omnigent.models.model_reference import (
     canonical_pool_values,
 )
 from omnigent.quota_pace import AgentQuota, QuotaTiers, Window, agent_quota
-from omnigent.server.session_choice_external import ExternalAdmission, ExternalAdmissionState
+from omnigent.server.session_choice_external import (
+    ExternalAdmission,
+    ExternalAdmissionState,
+    PoolAdmissionState,
+)
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
@@ -1293,6 +1297,7 @@ class ChoiceRequest:
     launcher_admission: Mapping[str, tuple[HarnessAdmission, str | None]] = field(
         default_factory=dict
     )
+    pool_admission_blocks: Mapping[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -2236,6 +2241,8 @@ def _filter_link(
         return Skipped(link, "model_unavailable")
     if _launcher_refuses(settings, link, request):
         return Skipped(link, "launcher_not_ready")
+    if (valid_until := request.pool_admission_blocks.get(pool, 0)) > now:
+        return Skipped(link, "pool_unavailable", valid_until)
     caller_level = _ability(settings, request.caller_product, request.caller_model, request)
     level = _ability(settings, product, link.model, request)
     if caller_level is not None and level is not None and level < caller_level:
@@ -2292,6 +2299,7 @@ def link_closed(
     )
     return (
         _launcher_refuses(settings, link, request)
+        or request.pool_admission_blocks.get(pool, 0) > now
         or (request.link_exclusions or {}).get(link.agent_id, 0) > now
         or _paused_skip(settings, link, request) is not None
         or _pool_cooldown(pool, request, cooldowns) > now
@@ -2716,6 +2724,7 @@ class ChoiceState:
     def __init__(self) -> None:
         self.counters: dict[CounterKey, float] = {}
         self.cooldowns: dict[tuple[str, str], float] = {}
+        self.capacity_rejections: set[tuple[str, str]] = set()
         self.exhausted: dict[tuple[str, str], float] = {}
         self.quota_rejections: set[tuple[str, str]] = set()
         self.pending_drain_closures: dict[
@@ -2726,6 +2735,7 @@ class ChoiceState:
         self.provider_recoveries: dict[tuple[str, str, str], float] = {}
         self.tiers: dict[tuple[str, str, str, int], tuple[Row, ...]] = {}
         self.external_admission = ExternalAdmissionState()
+        self.pool_admission = PoolAdmissionState()
 
     def quota_readings(
         self,

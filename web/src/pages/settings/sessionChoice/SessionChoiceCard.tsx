@@ -133,8 +133,14 @@ export function SessionChoiceCard({
               </dd>
             </>
           )}
+          {(record.poolLabel ?? record.pool) && (
+            <>
+              <dt className="text-muted-foreground">Pool</dt>
+              <dd>{record.poolLabel ?? record.pool}</dd>
+            </>
+          )}
           <dt className="text-muted-foreground">Meter</dt>
-          <dd>{record.poolLabel ?? record.meter ?? "No meter"}</dd>
+          <dd>{record.meter ?? "No meter"}</dd>
           {record.tier && (
             <>
               <dt className="text-muted-foreground">Tier</dt>
