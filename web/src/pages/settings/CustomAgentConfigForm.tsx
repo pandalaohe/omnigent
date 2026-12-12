@@ -350,14 +350,16 @@ export function CustomAgentConfigForm({
                           className="min-w-0 flex-1"
                           {...settingsControlProps(CUSTOM_AGENT_DETAIL_ENTRY, "model")}
                         >
-                          <CatalogModelField
-                            hostId={searchParams.get("host") || modelHostId}
-                            harness={draft.harness}
-                            value={draft.model || null}
-                            label="Model"
-                            defaultLabel="Agent default"
-                            onChange={(model) => setDraft({ ...draft, model: model ?? "" })}
-                          />
+                          <SettingsOwner entry={CUSTOM_AGENT_DETAIL_ENTRY} part="refreshModel">
+                            <CatalogModelField
+                              hostId={searchParams.get("host") || modelHostId}
+                              harness={draft.harness}
+                              value={draft.model || null}
+                              label="Model"
+                              defaultLabel="Agent default"
+                              onChange={(model) => setDraft({ ...draft, model: model ?? "" })}
+                            />
+                          </SettingsOwner>
                         </div>
                       </div>
                     </div>

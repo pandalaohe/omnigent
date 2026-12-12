@@ -302,6 +302,7 @@ function AgentLayerEditor({
           )}
           {onRefreshCatalog && (
             <Button
+              {...settingsControlProps(AGENT_CALLING_DEFAULTS_ENTRY, "refreshCellCatalog")}
               type="button"
               variant="ghost"
               size="sm"

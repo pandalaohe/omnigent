@@ -126,6 +126,8 @@ export const CUSTOM_AGENT_DETAIL_ENTRY = settingsEntry({
     defaultsMatrix: "Defaults per host",
     contextMatrix: "Context limits",
     contextComputer: "Computer",
+    contextInheritedToggle: "Inherited model limits",
+    refreshModel: "Refresh models",
     delete: "Delete agent",
     confirmDelete: "Delete",
     retry: "Retry loading this agent",
@@ -150,6 +152,8 @@ export const CUSTOM_AGENT_DETAIL_ENTRY = settingsEntry({
     defaultsMatrix: { states: ["configured host"] },
     contextMatrix: { states: ["has harness"] },
     contextComputer: { states: ["multiple computers"] },
+    contextInheritedToggle: { states: ["has inherited models"] },
+    refreshModel: { states: ["refreshable host model"] },
     delete: { states: ["owned"] },
     confirmDelete: { overlay: "delete" },
     retry: { states: ["load failed"] },
@@ -169,6 +173,7 @@ export const CUSTOM_AGENT_DETAIL_ENTRY = settingsEntry({
     delete: { dialogActions: ["Cancel"], captured: true },
     // Back, Cancel and Reload latest ask before discarding a draft; Cancel names the dialog.
     cancel: { dialogActions: ["Keep editing"], captured: true },
+    contextComputer: { runtimeChoices: {} },
   },
   // The agent's MCP servers, each with its arguments and credentials; none of their data is
   // searchable. A field is named after its server, or its place in the list for a new one.

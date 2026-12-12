@@ -16,8 +16,12 @@ import { ApiError } from "@/lib/sessionsApi";
 import { useDesktopHostId } from "@/lib/desktopHostId";
 import { revealLabel } from "@/shell/RevealInFileManager";
 import { WorkspacePickerDialog } from "@/shell/WorkspacePickerDialog";
-import type { HarnessDetailOwner } from "./search/catalog/harnesses";
-import { SettingsDataRegion } from "./search/settingsOwnership";
+import {
+  HARNESS_DETAIL_ENTRIES,
+  HARNESS_DETAIL_OTHER_ENTRY,
+  type HarnessDetailOwner,
+} from "./search/catalog/harnesses";
+import { SettingsDataRegion, SettingsOwner } from "./search/settingsOwnership";
 
 const LABELS: Record<string, string> = {
   model: "Model",
@@ -65,7 +69,7 @@ export function AgentSettingsFolder({
 function FolderCard({
   host,
   harness,
-  owner,
+  owner = HARNESS_DETAIL_OTHER_ENTRY,
 }: {
   host: Host;
   harness: string;
@@ -83,6 +87,7 @@ function FolderCard({
   const view = query.data;
   const [editing, setEditing] = useState<string | null>(null);
   const [draft, setDraft] = useState("");
+  const nativeHarness = HARNESS_DETAIL_ENTRIES.members.find((member) => member === harness);
   const [choosing, setChoosing] = useState(false);
   const [notice, setNotice] = useState<{ text: string; error?: boolean } | null>(null);
   const localHostId = useDesktopHostId();
@@ -299,15 +304,34 @@ function FolderCard({
                   >
                     <div className="flex flex-wrap items-center gap-2">
                       {["model", "defaultModel"].includes(field.key) ? (
-                        <CatalogModelField
-                          hostId={host.host_id}
-                          harness={harness}
-                          value={draft || null}
-                          label={`New ${label}`}
-                          modelValue="model"
-                          onChange={(model) => setDraft(model ?? "")}
-                          disabled={locked}
-                        />
+                        nativeHarness ? (
+                          <SettingsOwner
+                            entry={HARNESS_DETAIL_ENTRIES.entry(nativeHarness)}
+                            part="refreshModel"
+                          >
+                            <CatalogModelField
+                              hostId={host.host_id}
+                              harness={harness}
+                              value={draft || null}
+                              label={`New ${label}`}
+                              modelValue="model"
+                              onChange={(model) => setDraft(model ?? "")}
+                              disabled={locked}
+                            />
+                          </SettingsOwner>
+                        ) : (
+                          <SettingsOwner entry={HARNESS_DETAIL_OTHER_ENTRY} part="refreshModel">
+                            <CatalogModelField
+                              hostId={host.host_id}
+                              harness={harness}
+                              value={draft || null}
+                              label={`New ${label}`}
+                              modelValue="model"
+                              onChange={(model) => setDraft(model ?? "")}
+                              disabled={locked}
+                            />
+                          </SettingsOwner>
+                        )
                       ) : (
                         <Input
                           autoFocus

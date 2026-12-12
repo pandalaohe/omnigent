@@ -287,6 +287,8 @@ export const HARNESS_DETAIL_ENTRIES = settingsEntryFamily({
         defaultsMatrix: "Defaults per host",
         contextMatrix: "Context limits",
         contextComputer: "Computer",
+        contextInheritedToggle: "Inherited model limits",
+        refreshModel: "Refresh models",
         ...MACHINE_SETUP_PARTS,
         ...FIX_DIALOG_PARTS,
       },
@@ -309,11 +311,17 @@ export const HARNESS_DETAIL_ENTRIES = settingsEntryFamily({
         fixAction: { states: ["needs setup"] },
         defaultsMatrix: { states: ["configured host"] },
         contextComputer: { states: ["multiple computers"] },
+        contextInheritedToggle: { states: ["has inherited models"] },
+        refreshModel: { states: ["refreshable host model"] },
         ...MACHINE_SETUP_PRESENCE,
         ...fixDialogPresence("fixAction"),
       },
       regions: MACHINE_SETUP_REGIONS,
-      overlays: { fixAction: FIX_DIALOG_OVERLAY, connectModels: { captured: true as const } },
+      overlays: {
+        fixAction: FIX_DIALOG_OVERLAY,
+        connectModels: { captured: true as const },
+        contextComputer: { runtimeChoices: {} },
+      },
     };
     if (!hasInventory) return settingsEntry(page);
     return settingsEntry({
@@ -514,8 +522,23 @@ export const AGENT_CALLING_DEFAULTS_ENTRY = settingsEntry({
     agentEdit: "Edit agent defaults",
     agentCell: "Edit agent on host",
     agentModels: "Edit agent model names",
+    refreshCellCatalog: "Refresh models",
+    legacyDrafts: "Earlier offline edits",
+    reviewOverrides: "Review overrides",
+    overrideView: "Saved model overrides",
+    overrideRefresh: "Refresh models",
+    overrideSelectAll: "Select listed overrides",
+    overridePreview: "Review selected",
+    overrideCancel: "Cancel",
+    overrideClear: "Clear selected overrides",
+    overrideSelect: "Select override",
+    overrideReplacement: "Choose a replacement model",
+    overrideReplace: "Replace",
   },
-  partChoices: { field: ["Model", "Thinking", "Permission", "Prompt", "Provider", "Speed"] },
+  partChoices: {
+    field: ["Model", "Thinking", "Permission", "Prompt", "Provider", "Speed"],
+    overrideView: ["Project overrides", "Stale and unverified"],
+  },
   nameAlternatives: { selectCells: { done: "Done selecting" } },
   regions: {
     hosts: { rowActions: { choose: { dataName: true } } },
@@ -525,6 +548,8 @@ export const AGENT_CALLING_DEFAULTS_ENTRY = settingsEntry({
     agentLink: { before: "", after: " details" },
     agentEdit: { before: "Edit ", variants: { select: { before: "Select " } } },
     agentCell: { before: "Edit ", variants: { select: { before: "Select " } } },
+    overridePreview: { before: "Review ", after: " selected" },
+    overrideSelect: { before: "Select " },
     agentModels: {
       before: "Edit ",
       after: " model names",
@@ -542,8 +567,22 @@ export const AGENT_CALLING_DEFAULTS_ENTRY = settingsEntry({
     agentEdit: { states: ["editable agent rows"] },
     agentCell: { states: ["editable agent cells"] },
     agentModels: { states: ["agent controls available"] },
+    refreshCellCatalog: { states: ["empty host catalog"] },
+    legacyDrafts: { states: ["has earlier offline edits"] },
+    overrideView: { states: ["reviewing overrides"] },
+    overrideRefresh: { states: ["reviewing overrides"] },
+    overrideSelectAll: { states: ["reviewing overrides"] },
+    overridePreview: { states: ["reviewing overrides"] },
+    overrideCancel: { states: ["reviewing overrides"] },
+    overrideClear: { states: ["reviewing overrides"] },
+    overrideSelect: { states: ["reviewing overrides"] },
+    overrideReplacement: { states: ["reviewing overrides"] },
+    overrideReplace: { states: ["reviewing overrides"] },
   },
-  overlays: { projectAgent: { runtimeChoices: { fixed: ["No template", "Unavailable agent"] } } },
+  overlays: {
+    projectAgent: { runtimeChoices: { fixed: ["No template", "Unavailable agent"] } },
+    overrideReplacement: { runtimeChoices: {} },
+  },
 });
 
 export const HARNESS_TERMINAL_ACCESS_ENTRIES = settingsEntryFamily({
@@ -579,6 +618,8 @@ export const HARNESS_DETAIL_OTHER_ENTRY = settingsEntry({
     defaultsMatrix: "Defaults per host",
     contextMatrix: "Context limits",
     contextComputer: "Computer",
+    contextInheritedToggle: "Inherited model limits",
+    refreshModel: "Refresh models",
     ...MACHINE_SETUP_PARTS,
   },
   partChoices: { section: [...HARNESS_SECTIONS] },
@@ -592,10 +633,15 @@ export const HARNESS_DETAIL_OTHER_ENTRY = settingsEntry({
   presence: {
     defaultsMatrix: { states: ["configured host"] },
     contextComputer: { states: ["multiple computers"] },
+    contextInheritedToggle: { states: ["has inherited models"] },
+    refreshModel: { states: ["refreshable host model"] },
     ...MACHINE_SETUP_PRESENCE,
   },
   regions: MACHINE_SETUP_REGIONS,
-  overlays: { connectModels: { captured: true } },
+  overlays: {
+    connectModels: { captured: true },
+    contextComputer: { runtimeChoices: {} },
+  },
 });
 
 export type HarnessDetailOwner = HarnessDetailEntry | typeof HARNESS_DETAIL_OTHER_ENTRY;

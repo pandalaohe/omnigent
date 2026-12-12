@@ -11,6 +11,8 @@ import {
 } from "./sessionChoiceData";
 import type { ChoiceAgent } from "./sessionChoiceEdits";
 import { choiceMaxRunningErrors, limitRuleErrors } from "./choiceLimitEdits";
+import { SESSION_CHOICE_ENTRY } from "../search/catalog/general";
+import { SettingsOwner } from "../search/settingsOwnership";
 
 const FIELD_LABELS: Record<string, string> = {
   maxRunning: "Max running",
@@ -169,17 +171,19 @@ export function ChoiceCandidateCheck({
           </label>
           <div className="grid min-w-0 gap-1 text-sm">
             <span>Preview model</span>
-            <CatalogModelField
-              hostId={targetHost || null}
-              harness={agents.find((item) => item.id === agent)?.harness ?? ""}
-              label="Preview model"
-              value={model || null}
-              defaultLabel="Use resolved default"
-              onChange={(next) => {
-                setModel(next ?? "");
-                setError(null);
-              }}
-            />
+            <SettingsOwner entry={SESSION_CHOICE_ENTRY} part="refreshModel">
+              <CatalogModelField
+                hostId={targetHost || null}
+                harness={agents.find((item) => item.id === agent)?.harness ?? ""}
+                label="Preview model"
+                value={model || null}
+                defaultLabel="Use resolved default"
+                onChange={(next) => {
+                  setModel(next ?? "");
+                  setError(null);
+                }}
+              />
+            </SettingsOwner>
           </div>
         </div>
         <Button

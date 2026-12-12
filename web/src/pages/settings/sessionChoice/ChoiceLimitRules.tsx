@@ -20,7 +20,7 @@ import {
 import { canonicalNativeHarness } from "@/lib/nativeHarnessModes";
 import { SESSION_CHOICE_ENTRY } from "../search/catalog/general";
 import { settingsControlProps } from "../search/settingsControl";
-import { SettingsOwner, settingsRuntimeChoiceProps } from "../search/settingsOwnership";
+import { SettingsOwner } from "../search/settingsOwnership";
 import { CHOICE_SELECT } from "./ChoiceLinkEditor";
 import { ChoiceCandidateCheck } from "./ChoiceCandidateCheck";
 import { limitRuleErrors, moveLimitRule, replaceLimitRules } from "./choiceLimitEdits";
@@ -202,11 +202,7 @@ function ScopeFields({
             </option>
           )}
           {models.map((model) => (
-            <option
-              key={model}
-              value={model}
-              {...settingsRuntimeChoiceProps(SESSION_CHOICE_ENTRY, "scopeModel")}
-            >
+            <option key={model} value={model}>
               {model}
             </option>
           ))}
@@ -214,6 +210,9 @@ function ScopeFields({
         {agent?.harness && (
           <div className="flex flex-wrap items-center gap-2">
             <Button
+              {...settingsControlProps(SESSION_CHOICE_ENTRY, "refreshModels", {
+                runtime: labelPrefix,
+              })}
               type="button"
               variant="ghost"
               size="sm"

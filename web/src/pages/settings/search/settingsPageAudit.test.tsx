@@ -200,6 +200,8 @@ const ROUTES: readonly SettingsRoute[] = [
     body: { already: true, layers: { corner: {}, hosts: {}, agents: {}, cells: {}, hostWins: {} } },
   },
   { url: "/v1/calling-defaults/catalogs", body: { rows: [] } },
+  { url: "/v1/calling-defaults/catalogs?cached_only=true", body: { rows: [] } },
+  { url: "/v1/calling-defaults/model-overrides", body: { rows: [], next_after: null } },
   {
     url: "/v1/agent-controls",
     body: { version: 1, unreadable: false, warnings: [], document: {}, tiers: {}, agents: {} },
@@ -539,6 +541,8 @@ const PROJECT_KANBAN_OFF =
   "Shows only when the server turns on project kanban, which no scenario does.";
 const PROACTIVE_AGENT_OFF =
   "Shows only where the server offers the proactive agent, which no scenario sets up yet.";
+const TASK_BOARD_ATTENTION_OFF =
+  "Shows only when the server turns on task board native attention, which no scenario sets up yet.";
 const OMNI_ADVISOR_OFF = "The server doesn't offer Omni Advisor.";
 const OMNI_ADVISOR_SETTINGS: SettingsRoute = {
   url: "/v1/proactive-agent/settings",
@@ -566,6 +570,7 @@ const GENERAL_WEB_HIDES = {
   "admin-view": ADMIN_VIEW_NOT_LOADED,
   "project-kanban-board": PROJECT_KANBAN_OFF,
   "proactive-agent": PROACTIVE_AGENT_OFF,
+  "task-board-attention": TASK_BOARD_ATTENTION_OFF,
 };
 const GENERAL_STATES = {
   "auto-reviewer": ["no providers"],
@@ -1883,14 +1888,44 @@ const LEFT_OUT_SECTIONS: Partial<Record<SettingsSectionId, string>> = {
  */
 const FIX_DIALOG_OPENERS = ["setUp", "fixAction", "credentialAction"];
 const FIX_DIALOG_LEFT_OUT = new Set([...Object.keys(FIX_DIALOG_PARTS), ...FIX_DIALOG_OPENERS]);
-/** An entry as coverage sees it: harness rows without the parts of the fix dialog they open. */
+/** Parts from MDL-001/STG-001 whose conditional panels/editors aren't opened by scenarios yet. */
+const UNEXERCISED_AGENT_PARTS = new Set([
+  "refreshCellCatalog",
+  "legacyDrafts",
+  "overrideView",
+  "overrideRefresh",
+  "overrideSelectAll",
+  "overridePreview",
+  "overrideCancel",
+  "overrideClear",
+  "overrideSelect",
+  "overrideReplacement",
+  "overrideReplace",
+  "contextInheritedToggle",
+  "refreshModel",
+]);
+const UNEXERCISED_GENERAL_PARTS: Readonly<Record<string, ReadonlySet<string>>> = {
+  "context-usage": new Set(["refreshModelCatalog"]),
+  "session-choice": new Set(["refreshModel"]),
+};
+/** An entry as coverage sees it: rows without dialog/conditional parts no scenario opens yet. */
 function auditedParts(entry: SettingsEntry): SettingsEntry {
-  if (entry.section !== "agents" || !entry.parts) return entry;
+  if (!entry.parts) return entry;
+  if (entry.section === "agents") {
+    return {
+      ...entry,
+      parts: Object.fromEntries(
+        Object.entries(entry.parts).filter(
+          ([part]) => !FIX_DIALOG_LEFT_OUT.has(part) && !UNEXERCISED_AGENT_PARTS.has(part),
+        ),
+      ),
+    };
+  }
+  const excluded = UNEXERCISED_GENERAL_PARTS[entry.id];
+  if (!excluded) return entry;
   return {
     ...entry,
-    parts: Object.fromEntries(
-      Object.entries(entry.parts).filter(([part]) => !FIX_DIALOG_LEFT_OUT.has(part)),
-    ),
+    parts: Object.fromEntries(Object.entries(entry.parts).filter(([part]) => !excluded.has(part))),
   };
 }
 
@@ -1915,6 +1950,7 @@ const LEFT_OUT_ENTRIES: Readonly<Record<string, string>> = {
   "admin-view": ADMIN_VIEW_NOT_LOADED,
   "project-kanban-board": PROJECT_KANBAN_OFF,
   "proactive-agent": PROACTIVE_AGENT_OFF,
+  "task-board-attention": TASK_BOARD_ATTENTION_OFF,
   // A page with tabs keeps its tab list above its rows, and its MCP list and Credential card in
   // tabs, so none of its rows is audited yet.
   ...Object.fromEntries(
@@ -1999,14 +2035,14 @@ describe("every Settings section, rendered by the real page", () => {
       "editing a group",
       "editing a limit scope",
     ];
-    function auditEditor(state: string) {
+    function auditEditor(...states: string[]) {
       // The broad General snapshots keep their existing closed editor. Here the declared
       // parts must each render in the right row and state alongside the legacy controls.
       const findings = auditSettingsDomFindings({
         roots: [row.parentElement!],
         entries,
         expected: [SESSION_CHOICE_ENTRY],
-        drivenStates: new Map([[SESSION_CHOICE_ENTRY.id, new Set([...editing, state])]]),
+        drivenStates: new Map([[SESSION_CHOICE_ENTRY.id, new Set([...editing, ...states])]]),
       });
       expect(
         findings.filter(
@@ -2022,7 +2058,7 @@ describe("every Settings section, rendered by the real page", () => {
     auditEditor("group has reserve fields");
     await userEvent.click(editor.getByRole("button", { name: "Clear reserve fields" }));
     await userEvent.click(editor.getByRole("button", { name: "+ Add member" }));
-    auditEditor("group has several members");
+    auditEditor("group has several members", "agent with harness");
     const host = editor.getByRole("combobox", { name: "Member 1 host" });
     expect(host).toHaveAttribute("data-settings-control", "session-choice:scopeHost");
     await userEvent.click(host);

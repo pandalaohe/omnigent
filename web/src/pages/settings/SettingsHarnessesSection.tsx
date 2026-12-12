@@ -849,34 +849,6 @@ function HarnessDetail({
       )}
     </div>
   );
-  const sectionTriggers = (
-    <>
-      <TabsTrigger
-        value="limits"
-        className="flex-none"
-        data-testid="agent-section-tab-limits"
-        data-settings-choice={HARNESS_SECTION_LABELS.limits}
-      >
-        {interfaceText("agentDetailTabLimits")}
-      </TabsTrigger>
-      <TabsTrigger
-        value="setup"
-        className="flex-none"
-        data-testid="agent-section-tab-setup"
-        data-settings-choice={HARNESS_SECTION_LABELS.setup}
-      >
-        {interfaceText("agentDetailTabSetup")}
-      </TabsTrigger>
-      <TabsTrigger
-        value="connections"
-        className="flex-none"
-        data-testid="agent-section-tab-connections"
-        data-settings-choice={HARNESS_SECTION_LABELS.connections}
-      >
-        {interfaceText("agentDetailTabConnections")}
-      </TabsTrigger>
-    </>
-  );
   const renderTabbedShell = (connectionsBody: ReactNode) => (
     <>
       {header}
@@ -886,13 +858,36 @@ function HarnessDetail({
         className="mt-2 gap-2.5"
       >
         <div ref={tabsListRef} className="min-w-0 max-w-full">
-          {detail ? (
+          {nativeId ? (
             <TabsList
               variant="line"
               className="flex w-full max-w-full justify-start gap-1 overflow-x-auto border-b border-border px-0"
-              {...settingsControlProps(detail, "section")}
+              {...settingsControlProps(HARNESS_DETAIL_ENTRIES.entry(nativeId), "section")}
             >
-              {sectionTriggers}
+              <TabsTrigger
+                value="limits"
+                className="flex-none"
+                data-testid="agent-section-tab-limits"
+                data-settings-choice={HARNESS_SECTION_LABELS.limits}
+              >
+                {interfaceText("agentDetailTabLimits")}
+              </TabsTrigger>
+              <TabsTrigger
+                value="setup"
+                className="flex-none"
+                data-testid="agent-section-tab-setup"
+                data-settings-choice={HARNESS_SECTION_LABELS.setup}
+              >
+                {interfaceText("agentDetailTabSetup")}
+              </TabsTrigger>
+              <TabsTrigger
+                value="connections"
+                className="flex-none"
+                data-testid="agent-section-tab-connections"
+                data-settings-choice={HARNESS_SECTION_LABELS.connections}
+              >
+                {interfaceText("agentDetailTabConnections")}
+              </TabsTrigger>
             </TabsList>
           ) : (
             <TabsList
@@ -900,7 +895,30 @@ function HarnessDetail({
               className="flex w-full max-w-full justify-start gap-1 overflow-x-auto border-b border-border px-0"
               {...settingsControlProps(HARNESS_DETAIL_OTHER_ENTRY, "section")}
             >
-              {sectionTriggers}
+              <TabsTrigger
+                value="limits"
+                className="flex-none"
+                data-testid="agent-section-tab-limits"
+                data-settings-choice={HARNESS_SECTION_LABELS.limits}
+              >
+                {interfaceText("agentDetailTabLimits")}
+              </TabsTrigger>
+              <TabsTrigger
+                value="setup"
+                className="flex-none"
+                data-testid="agent-section-tab-setup"
+                data-settings-choice={HARNESS_SECTION_LABELS.setup}
+              >
+                {interfaceText("agentDetailTabSetup")}
+              </TabsTrigger>
+              <TabsTrigger
+                value="connections"
+                className="flex-none"
+                data-testid="agent-section-tab-connections"
+                data-settings-choice={HARNESS_SECTION_LABELS.connections}
+              >
+                {interfaceText("agentDetailTabConnections")}
+              </TabsTrigger>
             </TabsList>
           )}
         </div>

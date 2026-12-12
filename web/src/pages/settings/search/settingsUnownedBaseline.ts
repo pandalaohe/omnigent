@@ -110,10 +110,6 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 2,
     reason: FORK_CONTROL_REASON,
   },
-  "src/components/AgentDefaultsTable.tsx › AgentLayerEditor › Input": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
   "src/components/AgentDefaultsTable.tsx › AgentLayerEditor › SelectContent": {
     count: 1,
     reason: FORK_CONTROL_REASON,
@@ -155,7 +151,15 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 2,
     reason: FORK_CONTROL_REASON,
   },
-  "src/components/AgentMemberTrigger.tsx › AgentMemberTrigger › Input": {
+  "src/components/AgentOfficialRulesSection.tsx › AgentOfficialRulesSection › Button": {
+    count: 2,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/AgentOfficialRulesSection.tsx › AgentOfficialRulesSection › Textarea": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/components/AgentOfficialRulesSection.tsx › AgentOfficialRulesSection › p": {
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
@@ -428,7 +432,7 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/components/ContextUsageSettings.tsx › EntryPicker › CommandItem": {
-    count: 2,
+    count: 1,
     reason: FORK_CONTROL_REASON,
   },
   "src/components/ContextUsageSettings.tsx › EntryPicker › PopoverContent": {
@@ -1307,15 +1311,23 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
-  "src/pages/settings/AgentSettingsFolder.tsx › FolderCard › datalist": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
-  "src/pages/settings/AgentSettingsFolder.tsx › FolderCard › option": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
   "src/pages/settings/AgentSettingsFolder.tsx › FolderCard › p": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/pages/AdminGeneralPage.tsx › AdminGeneralPage › Link": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/pages/ColdArchivePage.tsx › ColdArchivePage › Button": {
+    count: 1,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/pages/ColdArchivePage.tsx › ColdArchivePage › Link": {
+    count: 2,
+    reason: FORK_CONTROL_REASON,
+  },
+  "src/pages/ColdArchivePage.tsx › ColdArchivePage › button": {
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
@@ -1573,10 +1585,6 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     count: 1,
     reason: FORK_CONTROL_REASON,
   },
-  "src/pages/settings/sessionChoice/ChoiceCandidateCheck.tsx › ChoiceCandidateCheck › Input": {
-    count: 1,
-    reason: FORK_CONTROL_REASON,
-  },
   "src/pages/settings/sessionChoice/ChoiceCandidateCheck.tsx › ChoiceCandidateCheck › option": {
     count: 4,
     reason: FORK_CONTROL_REASON,
@@ -1646,7 +1654,7 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/pages/settings/sessionChoice/ChoiceLinkEditor.tsx › ChoiceLinkEditor › Input": {
-    count: 3,
+    count: 2,
     reason: FORK_CONTROL_REASON,
   },
   "src/pages/settings/sessionChoice/ChoiceLinkEditor.tsx › ChoiceLinkEditor › a": {
@@ -1654,11 +1662,11 @@ export const UNOWNED_CONTROLS: Readonly<Record<string, { count: number; reason: 
     reason: FORK_CONTROL_REASON,
   },
   "src/pages/settings/sessionChoice/ChoiceLinkEditor.tsx › ChoiceLinkEditor › datalist": {
-    count: 2,
+    count: 1,
     reason: FORK_CONTROL_REASON,
   },
   "src/pages/settings/sessionChoice/ChoiceLinkEditor.tsx › ChoiceLinkEditor › option": {
-    count: 10,
+    count: 9,
     reason: FORK_CONTROL_REASON,
   },
   "src/pages/settings/sessionChoice/ChoiceLinkEditor.tsx › ChoiceLinkEditor › select": {

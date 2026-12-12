@@ -20,6 +20,7 @@ import { canonicalNativeHarness } from "@/lib/nativeHarnessModes";
 import { splitModelId } from "@/lib/modelReference";
 import { LINK_PERMISSION_CHOICES, SESSION_CHOICE_ENTRY } from "../search/catalog/general";
 import { settingsControlProps } from "../search/settingsControl";
+import { SettingsOwner } from "../search/settingsOwnership";
 
 export const CHOICE_SELECT =
   "h-8 min-w-0 rounded-md border border-input bg-background px-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
@@ -149,14 +150,16 @@ export function ChoiceLinkEditor({
       <div className="grid grid-cols-[minmax(0,1fr)_minmax(80px,0.55fr)] gap-2">
         <div className="flex min-w-0 flex-col gap-1 text-xs">
           <span>Model</span>
-          <CatalogModelField
-            hostId={host?.host_id ?? null}
-            harness={agent?.harness ?? ""}
-            label="Link model"
-            value={link.model ?? null}
-            defaultLabel="Agent default"
-            onChange={(nextModel) => changeIdentity({ model: nextModel, effort: null })}
-          />
+          <SettingsOwner entry={SESSION_CHOICE_ENTRY} part="refreshModel">
+            <CatalogModelField
+              hostId={host?.host_id ?? null}
+              harness={agent?.harness ?? ""}
+              label="Link model"
+              value={link.model ?? null}
+              defaultLabel="Agent default"
+              onChange={(nextModel) => changeIdentity({ model: nextModel, effort: null })}
+            />
+          </SettingsOwner>
         </div>
         <label className="flex min-w-0 flex-col gap-1 text-xs">
           Effort

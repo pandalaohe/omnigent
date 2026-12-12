@@ -26,6 +26,8 @@ import {
   refreshUserPreferencesFromServer,
 } from "@/lib/userPreferencesSync";
 import type { CallingDefaultsCatalogRow } from "@/lib/callingDefaultsApi";
+import { AGENT_CALLING_DEFAULTS_ENTRY } from "@/pages/settings/search/catalog/harnesses";
+import { settingsControlId, settingsControlProps } from "@/pages/settings/search/settingsControl";
 
 const EMPTY_ROWS: ModelOverrideRow[] = [];
 const keyOf = (target: ModelOverrideTarget) =>
@@ -115,6 +117,7 @@ function ReplacementPicker({
         className="min-w-0 flex-1"
       />
       <Button
+        {...settingsControlProps(AGENT_CALLING_DEFAULTS_ENTRY, "overrideReplace")}
         type="button"
         size="sm"
         variant="outline"
@@ -187,11 +190,13 @@ export function ModelOverridesPanel({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h3 className="text-sm font-medium">{interfaceText("overrideTitle")}</h3>
         <Button
+          {...settingsControlProps(AGENT_CALLING_DEFAULTS_ENTRY, "reviewOverrides")}
           type="button"
           size="sm"
           variant="outline"
           onClick={() => onOpenChange(!open)}
           aria-expanded={open}
+          aria-label={open ? interfaceText("overrideClose") : interfaceText("overrideOpen")}
         >
           {open ? interfaceText("overrideClose") : interfaceText("overrideOpen")}
         </Button>
@@ -200,6 +205,10 @@ export function ModelOverridesPanel({
         <>
           <div className="flex flex-wrap items-center gap-2">
             <Segmented<"project" | "stale">
+              data-settings-control={settingsControlId(
+                AGENT_CALLING_DEFAULTS_ENTRY,
+                "overrideView",
+              )}
               label={interfaceText("overrideTitle")}
               options={[
                 { value: "project", label: interfaceText("overrideProjects") },
@@ -213,6 +222,7 @@ export function ModelOverridesPanel({
               }}
             />
             <Button
+              {...settingsControlProps(AGENT_CALLING_DEFAULTS_ENTRY, "overrideRefresh")}
               type="button"
               size="sm"
               variant="outline"
@@ -246,6 +256,7 @@ export function ModelOverridesPanel({
           {view === "project" && !review && selectable.length > 0 && (
             <div className="flex flex-wrap items-center gap-2">
               <Button
+                {...settingsControlProps(AGENT_CALLING_DEFAULTS_ENTRY, "overrideSelectAll")}
                 type="button"
                 variant="outline"
                 size="sm"
@@ -255,6 +266,9 @@ export function ModelOverridesPanel({
                 {interfaceText("overrideSelectAll")}
               </Button>
               <Button
+                {...settingsControlProps(AGENT_CALLING_DEFAULTS_ENTRY, "overridePreview", {
+                  runtime: String(selection.length),
+                })}
                 type="button"
                 size="sm"
                 disabled={busy || !selection.length || selection.length > 200}
@@ -284,6 +298,7 @@ export function ModelOverridesPanel({
               ))}
               <div className="flex flex-wrap gap-2">
                 <Button
+                  {...settingsControlProps(AGENT_CALLING_DEFAULTS_ENTRY, "overrideCancel")}
                   type="button"
                   size="sm"
                   variant="outline"
@@ -293,6 +308,7 @@ export function ModelOverridesPanel({
                   {interfaceText("overrideCancel")}
                 </Button>
                 <Button
+                  {...settingsControlProps(AGENT_CALLING_DEFAULTS_ENTRY, "overrideClear")}
                   type="button"
                   size="sm"
                   variant="destructive"
@@ -344,9 +360,8 @@ export function ModelOverridesPanel({
                 <div className="flex min-w-0 items-start gap-2">
                   {view === "project" && (
                     <Checkbox
-                      aria-label={interfaceText("overrideSelect", {
-                        name: row.name,
-                        model: row.saved,
+                      {...settingsControlProps(AGENT_CALLING_DEFAULTS_ENTRY, "overrideSelect", {
+                        runtime: `${row.name}, ${row.saved}`,
                       })}
                       checked={selection.some((target) => keyOf(target) === keyOf(row.target))}
                       disabled={busy || review !== null}

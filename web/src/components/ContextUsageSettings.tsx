@@ -5,8 +5,16 @@ import {
   useCallingDefaultCatalogs,
 } from "@/lib/callingDefaultCatalogQuery";
 import { nativeModelLabel } from "@/lib/composerModelLabel";
-import type { AgentMatrixOwner } from "@/pages/settings/search/catalog/harnesses";
-import { SettingsDataRegion } from "@/pages/settings/search/settingsOwnership";
+import {
+  HARNESS_DETAIL_OTHER_ENTRY,
+  type AgentMatrixOwner,
+} from "@/pages/settings/search/catalog/harnesses";
+import { CONTEXT_LIMITS_ENTRY } from "@/pages/settings/search/catalog/general";
+import { settingsControlProps } from "@/pages/settings/search/settingsControl";
+import {
+  SettingsDataRegion,
+  settingsOverlayProps,
+} from "@/pages/settings/search/settingsOwnership";
 import { ChevronRightIcon, PlusIcon, TriangleAlertIcon, XIcon } from "lucide-react";
 import {
   useEffect,
@@ -908,7 +916,7 @@ export function AgentContextLimits({
   agentName,
   harness,
   readOnly,
-  owner,
+  owner = HARNESS_DETAIL_OTHER_ENTRY,
 }: {
   agentName: string;
   harness: string;
@@ -1132,7 +1140,7 @@ export function AgentContextLimits({
                     trigger={
                       <button
                         type="button"
-                        data-settings-row-action={owner ? "edit" : undefined}
+                        data-settings-row-action="edit"
                         aria-label={interfaceText("agentDetailEditContext", { target: title })}
                         data-testid={`agent-context-cell-${slug(model || "all-models")}-${column.id}`}
                         className={cn(
@@ -1219,12 +1227,12 @@ export function AgentContextLimits({
               id={pickerId}
               size="sm"
               className="min-w-0 flex-1"
+              {...settingsControlProps(owner, "contextComputer")}
               aria-label={interfaceText("agentDetailContextColumnPicker")}
-              data-settings-control={owner ? `${owner.id}:contextComputer` : undefined}
             >
               <SelectValue />
             </SelectTrigger>
-            <SelectContent>
+            <SelectContent {...settingsOverlayProps(owner, "contextComputer")}>
               {columns.map((column) => (
                 <SelectItem key={column.id} value={column.id}>
                   {column.label}
@@ -1238,7 +1246,7 @@ export function AgentContextLimits({
         role="region"
         tabIndex={0}
         aria-label="Context limits"
-        data-settings-control={owner ? `${owner.id}:contextMatrix` : undefined}
+        {...settingsControlProps(owner, "contextMatrix")}
         data-testid="agent-context-matrix"
         className="max-w-full overflow-x-auto rounded-lg border border-border outline-none focus-visible:ring-2 focus-visible:ring-ring"
       >
@@ -1321,6 +1329,7 @@ export function AgentContextLimits({
               <tr data-testid="agent-context-inherited-row">
                 <td colSpan={2} className={cn(TABLE_CELL, "bg-muted/30 px-3 py-1")}>
                   <button
+                    {...settingsControlProps(owner, "contextInheritedToggle")}
                     ref={inheritedToggleRef}
                     type="button"
                     aria-expanded={showInherited}
@@ -2395,6 +2404,7 @@ export function ContextUsageSettings() {
               }
               footer={
                 <Button
+                  {...settingsControlProps(CONTEXT_LIMITS_ENTRY, "refreshModelCatalog")}
                   type="button"
                   variant="ghost"
                   size="sm"

@@ -26,7 +26,12 @@ import { customAgentForPicker, useCustomAgents } from "@/lib/customAgentsApi";
 import { setPickerAgentHidden } from "@/lib/pickerEntryVisibility";
 import { useProjectHostAgents } from "@/lib/projectHostAgents";
 import { Link } from "@/lib/routing";
-import type { AgentMatrixOwner, HarnessDetailOwner } from "./search/catalog/harnesses";
+import {
+  HARNESS_DETAIL_OTHER_ENTRY,
+  type AgentMatrixOwner,
+  type HarnessDetailOwner,
+} from "./search/catalog/harnesses";
+import { settingsControlProps } from "./search/settingsControl";
 import { SettingsDataRegion } from "./search/settingsOwnership";
 
 const DEFAULT_FIELDS: readonly { id: AgentField; label: string }[] = [
@@ -39,7 +44,7 @@ const DEFAULT_FIELDS: readonly { id: AgentField; label: string }[] = [
 function AgentCallingDefaults({
   harness,
   readOnly,
-  owner,
+  owner = HARNESS_DETAIL_OTHER_ENTRY,
 }: {
   harness: string;
   readOnly?: boolean;
@@ -81,7 +86,7 @@ function AgentCallingDefaults({
         role="region"
         tabIndex={0}
         aria-label={interfaceText("agentDetailDefaults")}
-        data-settings-control={owner ? `${owner.id}:defaultsMatrix` : undefined}
+        {...settingsControlProps(owner, "defaultsMatrix")}
         data-testid="agent-defaults-matrix"
         className="max-w-full outline-none focus-visible:ring-2 focus-visible:ring-ring @[40rem]/settings:overflow-x-auto @[40rem]/settings:rounded-lg @[40rem]/settings:border @[40rem]/settings:border-border"
       >

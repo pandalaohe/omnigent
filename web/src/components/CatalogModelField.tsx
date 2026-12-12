@@ -5,6 +5,7 @@ import { Combobox, type ComboboxOption } from "@/components/ui/combobox";
 import { refreshHostModelOptions, useHostModelOptions } from "@/hooks/useHosts";
 import { nativeModelLabel } from "@/lib/composerModelLabel";
 import { interfaceText } from "@/lib/interfaceText";
+import { useSettingsOwnership } from "@/pages/settings/search/settingsOwnership";
 
 const DEFAULT_MODEL_OPTION = "__default_model__";
 
@@ -27,6 +28,7 @@ export function CatalogModelField({
   disabled?: boolean;
   modelValue?: "id" | "model";
 }) {
+  const settings = useSettingsOwnership();
   const catalog = useHostModelOptions(hostId, harness, Boolean(harness));
   const client = useQueryClient();
   const refresh = useMutation({
@@ -67,6 +69,7 @@ export function CatalogModelField({
         )}
         {hostId && harness && !disabled && (
           <Button
+            {...settings.control()}
             type="button"
             size="sm"
             variant="ghost"

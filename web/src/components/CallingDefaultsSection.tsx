@@ -526,10 +526,15 @@ export function CallingDefaultsSection() {
         </>
       )}
       {field === "model" && (
-        <SettingsDataRegion entry={AGENT_CALLING_DEFAULTS_ENTRY} region="agents">
+        <>
           {earlierDrafts.length > 0 && (
             <details className="space-y-2 rounded-lg border p-3 text-sm">
-              <summary className="cursor-pointer">{interfaceText("overrideLegacyDrafts")}</summary>
+              <summary
+                {...settingsControlProps(AGENT_CALLING_DEFAULTS_ENTRY, "legacyDrafts")}
+                className="cursor-pointer"
+              >
+                {interfaceText("overrideLegacyDrafts")}
+              </summary>
               <p className="text-muted-foreground">{interfaceText("overrideLegacyDraftsHelp")}</p>
               {earlierDrafts.map((draft) => {
                 if (!draft || typeof draft !== "object") return null;
@@ -562,7 +567,7 @@ export function CallingDefaultsSection() {
             </details>
           )}
           <ModelOverridesPanel open={overridesOpen} onOpenChange={setOverridesOpen} />
-        </SettingsDataRegion>
+        </>
       )}
       {agentControls && editingPermissionHarness !== null && (
         <AgentPermissionEditorSheet
