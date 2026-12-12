@@ -224,14 +224,14 @@ function useMobileViewport(): () => void {
 function renderDialog(projectId: string | null = "p_1", onOpenChangeSpy?: (open: boolean) => void) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const onOpenChange = onOpenChangeSpy ?? vi.fn();
-  const view = (open: boolean, pid: string | null = projectId) => (
+  const view = (open: boolean, pid: string | null = projectId, projectName = "Work") => (
     <QueryClientProvider client={client}>
       <TooltipProvider>
         <ProjectSettingsDialog
           open={open}
           onOpenChange={onOpenChange}
           projectId={pid}
-          projectName="Work"
+          projectName={projectName}
         />
       </TooltipProvider>
     </QueryClientProvider>
@@ -243,6 +243,7 @@ function renderDialog(projectId: string | null = "p_1", onOpenChangeSpy?: (open:
     onOpenChange,
     rerenderOpen: (open: boolean) => result.rerender(view(open)),
     rerenderProject: (pid: string | null) => result.rerender(view(true, pid)),
+    rerenderLabel: (name: string) => result.rerender(view(true, null, name)),
   };
 }
 
@@ -391,6 +392,27 @@ it("keeps an explicit host Agent clear when registering its first directory", as
 });
 
 describe("ProjectSettingsDialog", () => {
+  it.each(["Session defaults", "Code"])(
+    "confirms a save from %s without closing or switching tabs",
+    async (tabName) => {
+      getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config: {} });
+      const { onOpenChange } = renderDialog();
+      const save = screen.getByTestId("project-settings-save");
+      await waitFor(() => expect(save).toBeEnabled());
+      const tab = screen.getByRole("tab", { name: tabName });
+      fireEvent.mouseDown(tab, { button: 0 });
+      expect(screen.queryByText("Saved", { exact: true })).not.toBeInTheDocument();
+
+      fireEvent.click(save);
+
+      expect(await screen.findByText("Saved", { exact: true })).toHaveAttribute("role", "status");
+      expect(tab).toHaveAttribute("aria-selected", "true");
+      expect(onOpenChange).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole("button", { name: /^Close$/ }));
+      expect(onOpenChange).toHaveBeenCalledExactlyOnceWith(false);
+    },
+  );
+
   it("keeps inheritance when the account default refreshes during editing", async () => {
     writeAlwaysUseWorktree(false);
     getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config: {} });
@@ -409,13 +431,15 @@ describe("ProjectSettingsDialog", () => {
   it("shows a Code-page configuration save failure visibly", async () => {
     getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config: {} });
     updateMock.mockRejectedValue(new Error("Could not save settings"));
-    renderDialog();
+    const { onOpenChange } = renderDialog();
     await waitFor(() => expect(screen.getByTestId("project-settings-save")).toBeEnabled());
     fireEvent.mouseDown(screen.getByRole("tab", { name: "Code" }), { button: 0 });
     fireEvent.click(screen.getByTestId("project-settings-worktree"));
     fireEvent.click(screen.getByTestId("project-settings-save"));
     expect(await screen.findByRole("alert")).toBeVisible();
     expect(screen.getByRole("alert")).toHaveTextContent("Could not save settings");
+    expect(screen.queryByText("Saved", { exact: true })).not.toBeInTheDocument();
+    expect(onOpenChange).not.toHaveBeenCalled();
   });
   it("saves a real project's entry before updating its default-host mirror", async () => {
     hostsMock.mockReturnValue({ data: [SERVER] });
@@ -593,6 +617,7 @@ describe("ProjectSettingsDialog", () => {
 
   it("promotes a label-only folder (id=null) on save via createProject", async () => {
     createMock.mockResolvedValue({ id: "p_new", name: "Work" });
+    updateMock.mockImplementation(async (id, config) => ({ id, name: "Work", config }));
     renderDialog(null);
     // No fetch for a label-only folder (nothing to read).
     expect(getProjectMock).not.toHaveBeenCalled();
@@ -600,8 +625,67 @@ describe("ProjectSettingsDialog", () => {
     fireEvent.click(screen.getByTestId("project-settings-worktree"));
     fireEvent.click(screen.getByTestId("project-settings-save"));
 
-    await waitFor(() => expect(createMock).toHaveBeenCalledWith("Work"));
-    expect(updateMock).toHaveBeenCalledWith("p_new", { use_worktree: true }, expect.anything());
+    expect(await screen.findByText("Saved", { exact: true })).toBeInTheDocument();
+    expect(createMock).toHaveBeenCalledWith("Work");
+    expect(updateMock).toHaveBeenCalledWith("p_new", { use_worktree: true }, {});
+
+    fireEvent.click(screen.getByTestId("project-settings-worktree"));
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+    await waitFor(() =>
+      expect(updateMock).toHaveBeenLastCalledWith("p_new", {}, { use_worktree: true }),
+    );
+    expect(createMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not reuse a promoted id after switching to a different label-only folder", async () => {
+    createMock
+      .mockResolvedValueOnce({ id: "p_work", name: "Work" })
+      .mockResolvedValueOnce({ id: "p_home", name: "Home" });
+    updateMock.mockImplementation(async (id, config) => ({
+      id,
+      name: id === "p_work" ? "Work" : "Home",
+      config,
+    }));
+    const dialog = renderDialog(null);
+    const save = () => fireEvent.click(screen.getByTestId("project-settings-save"));
+    fireEvent.click(screen.getByTestId("project-settings-worktree"));
+    save();
+    await screen.findByText("Saved", { exact: true });
+
+    dialog.rerenderLabel("Home");
+    save();
+    await waitFor(() => expect(updateMock).toHaveBeenLastCalledWith("p_home", {}, {}));
+    expect(createMock).toHaveBeenNthCalledWith(2, "Home");
+  });
+
+  it("keeps an Agent clear on the next save after promoting a label-only folder", async () => {
+    hostsMock.mockReturnValue({ data: [{ ...LAPTOP, status: "offline" }] });
+    availableAgentsMock.mockReturnValue({
+      data: [pickerAgent({ id: "ca_example", harness: null })],
+    });
+    createMock.mockResolvedValue({ id: "p_new", name: "Work" });
+    updateMock.mockImplementation(async (id, config) => ({ id, name: "Work", config }));
+    putEntryMock.mockResolvedValue({
+      ...entry("h1", "/opt/work/example"),
+      host_agent_id: "ca_example",
+    });
+    renderDialog(null);
+    fireEvent.click(screen.getByTestId("project-settings-add-host"));
+    fireEvent.click(screen.getByRole("option", { name: "Laptop" }));
+    await pickOption("project-settings-host-agent-h1", "Hello");
+    const save = screen.getByTestId("project-settings-save");
+    fireEvent.click(save);
+    await screen.findByText("Saved", { exact: true });
+    const savedConfig = { calling_defaults: { h1: { agent_id: "ca_example" } } };
+    expect(updateMock).toHaveBeenLastCalledWith("p_new", savedConfig, {});
+    expect(putEntryMock).not.toHaveBeenCalled();
+
+    await pickOption("project-settings-host-agent-h1", "No project agent set");
+    fireEvent.change(screen.getByTestId("project-settings-entry-path-h1"), {
+      target: { value: "/opt/work/example" },
+    });
+    fireEvent.click(save);
+    await waitFor(() => expect(updateMock).toHaveBeenLastCalledWith("p_new", {}, savedConfig));
   });
 
   it("persists host, workspace, and agent from a seeded config on save", async () => {

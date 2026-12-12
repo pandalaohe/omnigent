@@ -197,7 +197,10 @@ def test_project_settings_model_and_effort_defaults_round_trip(
     page.get_by_role("option", name="High", exact=True).click()
     expect(effort).to_contain_text("High")
     page.get_by_test_id("project-settings-save").click()
-    expect(page.get_by_test_id("project-settings-save")).to_have_count(0)
+    dialog = page.get_by_role("dialog", name="Project settings", exact=True)
+    expect(dialog.get_by_text("Saved", exact=True)).to_be_visible()
+    dialog.get_by_role("button", name="Close", exact=True).click()
+    expect(dialog).to_be_hidden()
 
     # The stored config must carry the chosen model under the `model` key —
     # the contract the composer's prefill (and the create's model_override)
