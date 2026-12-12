@@ -1291,6 +1291,7 @@ class ClaudeTaskNotification:
     result: str | None = None
     replayed: bool = False
     timestamp: str | None = None
+    native_attachment: bool = field(default=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -14811,7 +14812,8 @@ def _queued_task_notification_from_entry(entry: _JsonObject) -> ClaudeTaskNotifi
     prompt = attachment.get("prompt")
     if not isinstance(prompt, str):
         return None
-    return _task_notification_from_text(prompt, timestamp=_record_timestamp(entry))
+    notification = _task_notification_from_text(prompt, timestamp=_record_timestamp(entry))
+    return replace(notification, native_attachment=True) if notification is not None else None
 
 
 def _tool_result_task_notification(entry: _JsonObject) -> ClaudeTaskNotification | None:
@@ -14897,7 +14899,10 @@ def _dedupe_task_notifications(
         # Rebuilt tool-result and compaction metadata timestamp their envelopes
         # separately. They still represent the same historical call outcome.
         key = replace(notification, timestamp=None) if notification.replayed else notification
-        deduped.setdefault(key, notification)
+        if notification.native_attachment:
+            deduped[key] = notification
+        else:
+            deduped.setdefault(key, notification)
     return tuple(deduped.values())
 
 

@@ -10545,11 +10545,21 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             return (kept_ids, moved_ids)
 
-        return run_write_transaction(
+        direct_ids, moved_ids = run_write_transaction(
             self._conv_session_immediate,
             "reassign_live_children",
             move,
         )
+        if moved_ids:
+            from omnigent.server.session_live_state import note_liveness_edge
+
+            # The move walks breadth-first. Refresh its descendants bottom-up
+            # and each root once to avoid rereading siblings for every child.
+            for session_id in reversed(moved_ids):
+                note_liveness_edge(session_id, propagate=False)
+            note_liveness_edge(old_id)
+            note_liveness_edge(new_id)
+        return direct_ids, moved_ids
 
     def _retarget_succession_tasks(self, session: Session, old_id: str, new_id: str) -> None:
         from omnigent.server.auth import RESERVED_USER_LOCAL
@@ -13932,9 +13942,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                         SqlConversation.id == conversation_id,
                     )
                 )
-                # Retention deletes a packed archived tree bottom-up: the parent is the next
-                # member, and seeding its projection would change its packed owned row.
-                if expected_ids and liveness_enabled() and retention_guard is None
+                if expected_ids and liveness_enabled()
                 else None
             )
         if not expected_ids:

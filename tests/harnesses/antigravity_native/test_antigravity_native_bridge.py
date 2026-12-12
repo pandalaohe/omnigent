@@ -1697,6 +1697,17 @@ def test_agy_input_region_skips_background_task_panel(rows: str) -> None:
     assert _mod._draft_in_input_region(draft, "Reply with exactly PONG", ">")
 
 
+def test_agy_background_count_reads_live_panel_only() -> None:
+    active = _AGY_TASK_ROWS["one_task"]
+    rows = "\n".join([active, active, active.replace("running", "completed")])
+    pane = _agy_task_panel_pane(">", _AGY_TASK_DRAFT_FOOTER, rows)
+    assert _mod.agy_pane_background_task_count(pane) == 2
+    foreground = _agy_task_panel_pane(">", "esc to cancel", rows)
+    assert _mod.agy_pane_background_task_count(foreground) == 2
+    stopped = pane.replace("running", "completed")
+    assert _mod.agy_pane_background_task_count(f"{active}\n{stopped}") == 0
+
+
 _AGY_TASK_SHAPED_DRAFT = "> [12:45:28] sleep 600 && echo done... running"
 
 

@@ -79,6 +79,7 @@ class SessionLivenessStore:
         runner_edge: RunnerLivenessEdge | None = None,
         now: float | None = None,
         seed: bool = False,
+        propagate: bool = True,
     ) -> bool:
         """Refresh the changed session and the affected ancestry in one transaction.
 
@@ -303,7 +304,7 @@ class SessionLivenessStore:
                     break
                 for key, value in changed.items():
                     setattr(row, key, value)
-                if changed.keys() == {"liveness_last_activity"}:
+                if not propagate or changed.keys() == {"liveness_last_activity"}:
                     break
                 session.flush()
                 current = own.parent_conversation_id

@@ -162,10 +162,10 @@ _pending_work: WorkspaceScopedCache[str, dict[str, tuple[int, int, PendingWork]]
 )
 
 
-def _refresh_liveness(session_id: str) -> None:
+def _refresh_liveness(session_id: str, propagate: bool = True) -> None:
     store = _liveness_store
     if store is not None:
-        store.refresh(session_id)
+        store.refresh(session_id, propagate=propagate)
 
 
 def _refresh_liveness_prompt(session_id: str) -> None:
@@ -190,9 +190,9 @@ def online_liveness_hosts(host_store: HostStore | None = None) -> set[str]:
     return set(registry.online_host_ids()) if registry is not None else set()
 
 
-def note_liveness_edge(session_id: str) -> None:
+def note_liveness_edge(session_id: str, *, propagate: bool = True) -> None:
     if _liveness_store is not None:
-        submit("session_liveness", _refresh_liveness, session_id)
+        submit("session_liveness", _refresh_liveness, session_id, propagate)
 
 
 def note_reminder_liveness(target: str) -> None:
