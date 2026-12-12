@@ -176,6 +176,35 @@ export interface SystemBusiestProcess {
   saturated: boolean;
 }
 
+/** Live OS memory-pressure reading from host or server telemetry. */
+export interface SystemMemoryPressure {
+  grade: "none" | "warn" | "critical" | "unknown";
+  source: string | null;
+  reading_at?: string | null;
+  macos_level?: number | null;
+  psi_some_avg60?: number | null;
+  psi_full_avg60?: number | null;
+  commit_pct?: number | null;
+  swapout_per_s?: number | null;
+  swap_used_pct?: number | null;
+}
+
+/** Whole-machine CPU, memory, swap, load, and pressure sampled on the server host. */
+export interface SystemServerMachine {
+  cpu_pct: number | null;
+  mem_available: number | null;
+  mem_total: number | null;
+  mem_pct: number | null;
+  swap_used: number | null;
+  swap_total: number | null;
+  swap_used_pct: number | null;
+  swapout_per_s: number | null;
+  memory_pressure: SystemMemoryPressure | null;
+  load1: number | null;
+  load_per_core: number | null;
+  sampled_at: string | null;
+}
+
 /** One server process point; `req` / `err` are deltas since the prior tick. */
 export interface SystemServerPoint {
   t: number;
@@ -190,6 +219,8 @@ export interface SystemServerPoint {
   /** Event-loop delay over the 60 s before the point; absent from older servers. */
   loop_p95_ms?: number | null;
   loop_max_ms?: number | null;
+  /** Whole-machine CPU % over the tick; absent from older servers. */
+  machine_cpu_pct?: number | null;
 }
 
 /** The server's event-loop delay and process CPU (last 60 s). */
@@ -210,6 +241,10 @@ export interface SystemServerStatus {
   last_point: SystemServerPoint | null;
   /** Older servers omit this field. */
   responsiveness?: SystemServerResponsiveness;
+  /** Whole-machine telemetry on the server host; older servers omit this field. */
+  machine?: SystemServerMachine | null;
+  /** Unexpired generic status entries from ``run/server-status.d/<writer>.json``. */
+  status_entries?: SystemHostStatusEntry[];
 }
 
 /** The monitor's own measured cost, shown in the page footer. */
@@ -255,6 +290,8 @@ export interface SystemServerHistoryPoint {
   /** Event-loop delay over the 60 s before the point; absent from older servers. */
   loop_p95_ms?: number | null;
   loop_max_ms?: number | null;
+  /** Whole-machine CPU % over the tick; absent from older servers. */
+  machine_cpu_pct?: number | null;
 }
 
 /** The history endpoint returns target-specific points (see the two above). */

@@ -1,6 +1,7 @@
 """Host-load notices use inherited placement, a fake clock and real stores/hub."""
 
 import asyncio
+import json
 import time
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -775,3 +776,123 @@ async def test_memory_pressure_hold_names_the_grade(enabled_notices):
     await _tick(h)
     assert len(h.posts) == 1
     assert "is on new-session hold (memory pressure critical)" in h.posts[0][1]
+
+
+def _write_server_status(
+    h, writer: str, label: str, value: str, *, reason: str | None = None
+) -> None:
+    status_dir = h.hub._data_dir / "run" / "server-status.d"
+    status_dir.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "label": label,
+        "value": value,
+        "expires_at": datetime.fromtimestamp(h.clock.now + 90, UTC).isoformat(),
+    }
+    if reason is not None:
+        payload["reason"] = reason
+    (status_dir / f"{writer}.json").write_text(json.dumps(payload), encoding="utf-8")
+
+
+async def test_server_status_d_notices_coalesce_and_skip_refreshes(enabled_notices):
+    from omnigent.server.host_load_notices import hosts_line
+
+    h = enabled_notices
+    parent = _parent(h)
+    await _status_tick(h)  # empty server-status.d baseline
+    assert h.posts == []
+
+    h.clock.now += 60
+    _write_server_status(h, "door", "queue", "2/4 run", reason="admission")
+    await _status_tick(h)
+    assert len(h.posts) == 1
+    assert h.posts[0][0] == parent.id
+    assert "Server status:" in h.posts[0][1]
+    assert "queue=2/4 run (door; admission)" in h.posts[0][1]
+
+    # Refresh-only rewrite inside the 60 s window: unchanged value sends no notice.
+    h.clock.now += 30
+    _write_server_status(h, "door", "queue", "2/4 run", reason="refreshed")
+    await _status_tick(h)
+    assert len(h.posts) == 1
+
+    # Second change within 60 s of the first delivery coalesces; delivers once window elapses.
+    h.clock.now += 10
+    _write_server_status(h, "door", "queue", "4/4 run")
+    await _status_tick(h)
+    h.clock.now += 10
+    _write_server_status(h, "door", "queue", "1/4 run")
+    await _status_tick(h)
+    assert len(h.posts) == 1
+
+    h.clock.now += 15
+    _write_server_status(h, "door", "queue", "1/4 run")
+    await _status_tick(h)
+    assert len(h.posts) == 2
+    assert "queue=1/4 run (door) (was 2/4 run)" in h.posts[1][1]
+
+    assert hosts_line(h.hub, 0, set(), h.clock.now) == "Hosts: server [queue=1/4 run]"
+
+    # Expiry triggers removal notice once expired.
+    h.clock.now += 100
+    await _status_tick(h)
+    assert len(h.posts) == 3
+    assert "No longer reported: queue." in h.posts[2][1]
+
+
+async def test_server_status_d_notices_skip_non_admin_parents(enabled_notices):
+    h = enabled_notices
+    admin_parent = _parent(h)
+    _parent(h)
+    h.notifier._owner_for = lambda parent: "admin" if parent.id == admin_parent.id else "member"
+    h.notifier._is_admin_owner = lambda owner: owner == "admin"
+
+    await _status_tick(h)  # empty server-status.d baseline
+    h.clock.now += 60
+    _write_server_status(h, "door", "queue", "2/4 run")
+    await _status_tick(h)
+    assert [post[0] for post in h.posts] == [admin_parent.id]
+
+
+async def test_server_status_d_reuses_app_poll_and_holds_on_transient_io_error(
+    enabled_notices, monkeypatch: pytest.MonkeyPatch
+):
+    """A pre-polled tick does not re-poll, and ok=False avoids false removal notices."""
+    h = enabled_notices
+    parent = _parent(h)
+    await _status_tick(h)  # empty server-status.d baseline
+
+    h.clock.now += 60
+    _write_server_status(h, "door", "queue", "1/4 run")
+    await _status_tick(h)
+    assert len(h.posts) == 1
+    assert "queue=1/4 run" in h.posts[0][1]
+
+    # Trigger a change inside the 60s cooldown so delivery stays pending, then simulate
+    # a transient directory I/O failure (ok=False) supplied by the outer tick loop.
+    h.clock.now += 15
+    _write_server_status(h, "door", "queue", "2/4 run")
+    await _status_tick(h)
+    assert len(h.posts) == 1
+
+    calls: list[float] = []
+    monkeypatch.setattr(
+        h.hub,
+        "poll_server_status",
+        lambda *, now: calls.append(now) or ([], False),
+    )
+    h.clock.now += 60
+    poll_res = h.hub.poll_server_status(now=h.clock.now)
+    assert len(calls) == 1
+    await h.notifier.tick(h.hub, None, server_status_poll=poll_res)
+    await asyncio.sleep(0)
+    assert len(calls) == 1  # notifier did not re-poll when given server_status_poll
+    assert len(h.posts) == 1  # no false "No longer reported" notice during ok=False
+
+    # Recovery with ok=True delivers the real pending value.
+    monkeypatch.undo()
+    h.clock.now += 60
+    _write_server_status(h, "door", "queue", "2/4 run")
+    await _status_tick(h)
+    assert len(h.posts) == 2
+    assert "queue=2/4 run" in h.posts[1][1]
+    assert parent.id == h.posts[1][0]

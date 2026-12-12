@@ -12736,27 +12736,66 @@ async def _execute_host_load(args: _JsonObject, client: httpx.AsyncClient | None
         hosts = _json_object_list(raw_hosts)
         if not isinstance(raw_hosts, list) or len(hosts) != len(raw_hosts):
             return json.dumps({"error": "sys_host_load received an invalid host list"})
-        return json.dumps(
-            {
-                "hosts": [
-                    {
-                        **{field: host.get(field) for field in fields},
-                        "scheduling_advice": (
-                            "Host is not online; confirm connectivity before dispatching work."
-                            if host.get("state") != "online"
-                            else advice.get(
-                                _optional_string(host.get("level")) or "",
-                                "Unrecognized load level; verify capacity "
-                                "before dispatching work.",
-                            )
-                        ),
-                    }
-                    for host in hosts
-                ]
-            }
-        )
+        result: dict[str, object] = {
+            "hosts": [
+                {
+                    **{field: host.get(field) for field in fields},
+                    "scheduling_advice": (
+                        "Host is not online; confirm connectivity before dispatching work."
+                        if host.get("state") != "online"
+                        else advice.get(
+                            _optional_string(host.get("level")) or "",
+                            "Unrecognized load level; verify capacity before dispatching work.",
+                        )
+                    ),
+                }
+                for host in hosts
+            ]
+        }
+        raw_server = _string_object_dict(payload.get("server")) if payload is not None else None
+        if raw_server is not None:
+            result["server"] = _server_load_entry(raw_server)
+        return json.dumps(result)
     except Exception as exc:  # noqa: BLE001
         return json.dumps({"error": f"sys_host_load failed: {exc}"})
+
+
+def _server_load_entry(raw_server: _JsonObject) -> dict[str, object]:
+    """Project the admin ``server`` block from ``/v1/system/status`` for ``sys_host_load``."""
+    last_point = _string_object_dict(raw_server.get("last_point")) or {}
+    machine = _string_object_dict(raw_server.get("machine")) or {}
+    pressure = _string_object_dict(machine.get("memory_pressure"))
+    load1 = machine.get("load1") if "load1" in machine else last_point.get("load1")
+    load_per_core = machine.get("load_per_core")
+    cpu_count = raw_server.get("cpu_count")
+    if (
+        load_per_core is None
+        and isinstance(load1, (int, float))
+        and not isinstance(load1, bool)
+        and isinstance(cpu_count, int)
+        and not isinstance(cpu_count, bool)
+        and cpu_count > 0
+    ):
+        load_per_core = round(float(load1) / cpu_count, 2)
+    raw_entries = raw_server.get("status_entries")
+    status_entries = raw_entries if isinstance(raw_entries, list) else []
+    return {
+        "state": raw_server.get("state"),
+        "cpu_count": cpu_count,
+        "cpu_pct": machine.get("cpu_pct"),
+        "mem_available": machine.get("mem_available"),
+        "mem_total": machine.get("mem_total"),
+        "mem_pct": machine.get("mem_pct"),
+        "swap_used": machine.get("swap_used"),
+        "swap_total": machine.get("swap_total"),
+        "swap_used_pct": machine.get("swap_used_pct"),
+        "swapout_per_s": machine.get("swapout_per_s"),
+        "memory_pressure": pressure.get("grade") if pressure is not None else None,
+        "load1": load1,
+        "load_per_core": load_per_core,
+        "status_entries": status_entries,
+        "sampled_at": machine.get("sampled_at"),
+    }
 
 
 async def _agent_list_via_rest(

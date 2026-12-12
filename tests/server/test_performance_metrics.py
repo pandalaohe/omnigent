@@ -7,6 +7,7 @@ import contextlib
 import logging
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import httpx
 import pytest
@@ -18,10 +19,15 @@ from starlette.types import Scope
 from omnigent.process_logging import DEFAULT_LOG_DATEFMT, DEFAULT_LOG_PREFIX_FORMAT
 from omnigent.server.performance_metrics import (
     RequestDurationAccessFormatter,
+    ServerMachineSampler,
+    ServerMachineSnapshot,
     ServerMetricsOtelPublisher,
     ServerMetricsSnapshot,
     ServerPerformanceMetrics,
     SystemLoadAverage,
+    parse_proc_meminfo,
+    parse_proc_stat_cpu,
+    parse_proc_vmstat_swapout,
     publish_server_metrics_periodically,
     redact_artifact_token,
     set_request_duration_for_access_log,
@@ -1045,3 +1051,170 @@ async def test_create_app_websocket_metrics_count_accepted_connections(
 
     after = app.state.server_metrics.snapshot()
     assert after.active_websockets == before.active_websockets
+
+
+def test_parse_proc_stat_cpu_subtracts_guest_and_counts_iowait_as_idle() -> None:
+    """Linux /proc/stat parser yields (busy, total) excluding guest double-counting."""
+    # user=100, nice=20, sys=30, idle=800, iowait=50, irq=5, softirq=5, steal=10, guest=10, gnice=5
+    # total = 1035 - 15 = 1020 (guest/guest_nice inside user/nice); busy = 1020 - 850 = 170
+    text = "cpu  100 20 30 800 50 5 5 10 10 5\ncpu0 50 10 15 400 25 2 2 5 5 2\n"
+    assert parse_proc_stat_cpu(text) == (170.0, 1020.0)
+    assert parse_proc_stat_cpu("intr 1 2 3\n") is None
+    assert parse_proc_stat_cpu("cpu  10 20\n") is None
+
+
+def test_parse_proc_meminfo_and_vmstat() -> None:
+    """Linux /proc/meminfo and /proc/vmstat parsers extract bytes accurately."""
+    meminfo = (
+        "MemTotal:       32768000 kB\n"
+        "MemFree:         2000000 kB\n"
+        "MemAvailable:   10240000 kB\n"
+        "SwapTotal:       4194304 kB\n"
+        "SwapFree:        1048576 kB\n"
+    )
+    mem_total, mem_available, swap_total, swap_used = parse_proc_meminfo(meminfo)
+    assert mem_total == 32768000 * 1024
+    assert mem_available == 10240000 * 1024
+    assert swap_total == 4194304 * 1024
+    assert swap_used == (4194304 - 1048576) * 1024
+    assert parse_proc_meminfo("") == (None, None, None, None)
+
+    assert parse_proc_vmstat_swapout("pgpgin 100\npswpout 250\n", page_size=4096) == 250 * 4096
+    assert parse_proc_vmstat_swapout("pgpgin 100\n", page_size=4096) is None
+
+
+def test_server_machine_sampler_reads_linux_proc_deltas_swap_rate_and_psi(tmp_path: Path) -> None:
+    """Machine sampler computes CPU deltas, available/swap bytes, swap-out rate, and PSI grade."""
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    stat = proc / "stat"
+    meminfo = proc / "meminfo"
+    vmstat = proc / "vmstat"
+    psi = proc / "pressure_memory"
+
+    stat.write_text("cpu  100 0 50 850 0 0 0 0 0 0\n", encoding="ascii")
+    meminfo.write_text(
+        "MemTotal: 1000 kB\nMemAvailable: 250 kB\nSwapTotal: 500 kB\nSwapFree: 100 kB\n",
+        encoding="ascii",
+    )
+    vmstat.write_text("pswpout 100\n", encoding="ascii")
+    psi.write_text(
+        "some avg10=1.00 avg60=12.50 avg300=2.00 total=100\n"
+        "full avg10=0.00 avg60=1.20 avg300=0.50 total=10\n",
+        encoding="ascii",
+    )
+
+    wall = [1_700_000_000.0]
+    mono = [100.0]
+    sampler = ServerMachineSampler(
+        platform_name="linux",
+        proc_stat_path=stat,
+        proc_meminfo_path=meminfo,
+        proc_vmstat_path=vmstat,
+        proc_psi_path=psi,
+        page_size=4096,
+        wall_clock=lambda: wall[0],
+    )
+    first = sampler.sample(mono[0])
+    assert first.cpu_pct is None  # first tick establishes baseline
+    assert first.mem_total == 1000 * 1024
+    assert first.mem_available == 250 * 1024
+    assert first.swap_total == 500 * 1024
+    assert first.swap_used == 400 * 1024
+    assert first.swapout_per_s is None
+    assert first.memory_pressure is not None
+    assert first.memory_pressure["grade"] == "warn"
+    assert first.memory_pressure["source"] == "linux_psi"
+    assert first.memory_pressure["psi_some_avg60"] == 12.5
+
+    # Advance 10 s: +300 busy, +700 idle (30 % CPU), +10 pages out, PSI full >= 10 -> critical
+    mono[0] += 10.0
+    wall[0] += 10.0
+    stat.write_text("cpu  300 0 150 1550 0 0 0 0 0 0\n", encoding="ascii")
+    vmstat.write_text("pswpout 110\n", encoding="ascii")
+    psi.write_text(
+        "some avg10=5.00 avg60=15.00 avg300=5.00 total=200\n"
+        "full avg10=2.00 avg60=11.00 avg300=2.00 total=50\n",
+        encoding="ascii",
+    )
+    second = sampler.sample(mono[0])
+    assert second.cpu_pct == 30.0
+    assert second.swapout_per_s == round(10 * 4096 / 10.0, 1)
+    assert second.memory_pressure is not None
+    assert second.memory_pressure["grade"] == "critical"
+
+
+def test_server_machine_sampler_handles_missing_proc_files_gracefully(tmp_path: Path) -> None:
+    """Missing Linux proc files degrade individual fields without raising."""
+    sampler = ServerMachineSampler(
+        platform_name="linux",
+        proc_stat_path=tmp_path / "missing-stat",
+        proc_meminfo_path=tmp_path / "missing-meminfo",
+        proc_vmstat_path=tmp_path / "missing-vmstat",
+        proc_psi_path=tmp_path / "missing-psi",
+        wall_clock=lambda: 1_700_000_000.0,
+    )
+    snap = sampler.sample(10.0)
+    assert isinstance(snap, ServerMachineSnapshot)
+    assert snap.cpu_pct is None
+    assert snap.mem_available is None
+    assert snap.mem_total is None
+    assert snap.swap_used is None
+    assert snap.swap_total is None
+    assert snap.swapout_per_s is None
+    assert snap.memory_pressure is not None
+    assert snap.memory_pressure["grade"] == "unknown"
+
+
+def test_server_performance_metrics_attaches_machine_snapshot() -> None:
+    """ServerPerformanceMetrics.snapshot() includes machine telemetry when provided."""
+    inputs = _FakeMetricInputs()
+    fake_machine = ServerMachineSnapshot(
+        cpu_pct=42.5,
+        mem_available=8 * 1024**3,
+        mem_total=32 * 1024**3,
+        swap_used=512 * 1024**2,
+        swap_total=4 * 1024**3,
+        swapout_per_s=1024.0,
+        memory_pressure={"grade": "none", "source": "linux_psi"},
+        sampled_at="2026-12-11T00:00:00+00:00",
+    )
+    metrics = ServerPerformanceMetrics(
+        clock=inputs.clock,
+        process_time_fn=inputs.process_time,
+        rss_bytes_fn=inputs.rss_bytes,
+        load_avg_fn=inputs.load_average,
+        machine_sampler=lambda _now_mono: fake_machine,
+    )
+    snap = metrics.snapshot()
+    assert snap.machine == fake_machine
+
+
+def test_server_machine_sampler_keeps_ram_when_psutil_swap_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A swap read failure on the psutil path still preserves RAM metrics."""
+    from types import SimpleNamespace
+
+    import psutil
+
+    monkeypatch.setattr(
+        psutil,
+        "virtual_memory",
+        lambda: SimpleNamespace(total=32 * 1024**3, available=10 * 1024**3),
+    )
+
+    def fail_swap():
+        raise OSError("swap unavailable")
+
+    monkeypatch.setattr(psutil, "swap_memory", fail_swap)
+    sampler = ServerMachineSampler(
+        platform_name="darwin",
+        wall_clock=lambda: 1_700_000_000.0,
+    )
+    snap = sampler.sample(10.0)
+    assert snap.mem_total == 32 * 1024**3
+    assert snap.mem_available == 10 * 1024**3
+    assert snap.swap_total is None
+    assert snap.swap_used is None
+    assert snap.swapout_per_s is None

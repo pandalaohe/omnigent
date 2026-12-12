@@ -421,6 +421,172 @@ async def test_checkin_includes_all_child_hosts_and_spare_capacity(
         hub.close()
 
 
+async def test_checkin_omits_server_status_entries_for_non_admin_parent(
+    harness: _Harness, db_uri: str, tmp_path
+) -> None:
+    """Non-admin parents never receive server-side status entries in check-ins."""
+    from datetime import UTC, datetime
+
+    from omnigent.server.system_status import SystemStatusHub
+    from omnigent.stores.permission_store import LEVEL_OWNER
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("member", is_admin=False)
+    child = harness.child()
+    parent = harness.store.get_conversation(child.parent_conversation_id)
+    assert parent is not None
+    permissions.grant("member", parent.id, LEVEL_OWNER)
+    harness.store.set_host_id(child.id, None, "/opt/work/project")
+    harness.store.set_host_id(parent.id, None, "/opt/work/project")
+    harness.prefs.patch_namespace(
+        "member",
+        "child_idle",
+        {"enabled": True, "minGapSeconds": 0, "coverage": "changed", "repeatSeconds": 14400},
+    )
+    harness.sweeper._permissions = permissions
+    hub = SystemStatusHub(tmp_path, None)
+    harness.sweeper._app.state.system_status = hub
+    status_dir = tmp_path / "run" / "server-status.d"
+    status_dir.mkdir(parents=True)
+    (status_dir / "door.json").write_text(
+        json.dumps(
+            {
+                "label": "queue",
+                "value": "3/4 run",
+                "expires_at": datetime.fromtimestamp(harness.now + 7200, UTC).isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    try:
+        await harness.sweeper._tick()
+        harness.now += 5400
+        await harness.sweeper._tick()
+        assert len(harness.calls) == 1
+        assert "Hosts:" not in harness.calls[0][1]
+    finally:
+        hub.close()
+
+
+async def test_checkin_includes_server_status_entries_even_without_host_ids(
+    harness: _Harness, tmp_path
+) -> None:
+    """Server-side run/server-status.d entries reach parent check-in context."""
+    from datetime import UTC, datetime
+
+    from omnigent.server.system_status import SystemStatusHub
+
+    child = harness.child()
+    parent = harness.store.get_conversation(child.parent_conversation_id)
+    assert parent is not None
+    harness.store.set_host_id(child.id, None, "/opt/work/project")
+    harness.store.set_host_id(parent.id, None, "/opt/work/project")
+    hub = SystemStatusHub(tmp_path, None)
+    harness.sweeper._app.state.system_status = hub
+    status_dir = tmp_path / "run" / "server-status.d"
+    status_dir.mkdir(parents=True)
+    (status_dir / "door.json").write_text(
+        json.dumps(
+            {
+                "label": "queue",
+                "value": "3/4 run",
+                "expires_at": datetime.fromtimestamp(harness.now + 7200, UTC).isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    try:
+        await harness.sweeper._tick()
+        harness.now += 5400
+        await harness.sweeper._tick()
+        assert len(harness.calls) == 1
+        assert "Hosts: server [queue=3/4 run]" in harness.calls[0][1]
+    finally:
+        hub.close()
+
+
+async def test_post_idle_checkin_rechecks_fresh_owner_admin_before_attaching_server(
+    db_uri: str, tmp_path
+) -> None:
+    """When owner changes/demotes mid-await, _post_idle_checkin omits server entries."""
+    from datetime import UTC, datetime
+
+    from omnigent.server.system_status import SystemStatusHub
+    from omnigent.stores.permission_store import LEVEL_OWNER
+    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+
+    pending_elicitations.reset_for_tests()
+    store = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("user-one", is_admin=True)
+    parent = store.create_conversation(title="parent", runner_id="runner-a")
+    permissions.grant("user-one", parent.id, LEVEL_OWNER)
+    child = store.create_conversation(
+        title="child",
+        kind="sub_agent",
+        parent_conversation_id=parent.id,
+        labels={RUNNING_SINCE_LABEL_KEY: "90000"},
+    )
+    store.set_session_live_status(parent.id, "idle")
+    store.set_session_live_status(child.id, "idle")
+    now = 100000
+    prefs = SqlAlchemyUserPreferencesStore(db_uri)
+    prefs.patch_namespace(
+        "user-one",
+        "child_idle",
+        {"enabled": True, "minGapSeconds": 0, "coverage": "changed", "repeatSeconds": 14400},
+    )
+    hub = SystemStatusHub(tmp_path, None)
+    status_dir = tmp_path / "run" / "server-status.d"
+    status_dir.mkdir(parents=True)
+    (status_dir / "door.json").write_text(
+        json.dumps(
+            {
+                "label": "queue",
+                "value": "3/4 run",
+                "expires_at": datetime.fromtimestamp(now + 7200, UTC).isoformat(),
+            }
+        ),
+        encoding="utf-8",
+    )
+    posts: list[tuple[str, str, str | None]] = []
+
+    def liveness(ids: list[str]) -> dict[str, Any]:
+        # Simulate owner demotion while _true_state probes readiness before fresh owner resolution.
+        if parent.id in ids:
+            permissions.set_admin("user-one", False)
+        return {sid: SimpleNamespace(runner_online=True, host_online=None) for sid in ids}
+
+    async def post(_request: Any, session_id: str, event: Any, **kwargs: Any) -> Any:
+        posts.append((session_id, event.data["content"][0]["text"], kwargs.get("acting_user_id")))
+        return {"forwarded": True}
+
+    state = SimpleNamespace(system_status=hub, user_preferences_store=prefs)
+    app = SimpleNamespace(state=state)
+    register_peer_routes(
+        APIRouter(),
+        conversation_store=store,
+        permission_store=permissions,
+        post_event_impl=post,
+        liveness_lookup=liveness,
+        runner_router=SimpleNamespace(runner_is_online=lambda runner_id: runner_id == "runner-a"),
+        app_state=state,
+    )
+    idle = state.child_idle
+    idle._app = app
+    idle._clock = lambda: now
+    try:
+        await idle._tick()
+        now += 5400
+        await idle._tick()
+        assert len(posts) == 1
+        assert posts[0][2] == "user-one"
+        assert "Hosts:" not in posts[0][1]
+    finally:
+        hub.close()
+
+
 @pytest.mark.parametrize("async_kind", [None, "question", "approval"])
 async def test_any_own_pending_card_restarts_idle_clock(
     harness: _Harness, async_kind: str | None

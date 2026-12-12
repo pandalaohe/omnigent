@@ -25,7 +25,7 @@ import os
 import tempfile
 import time
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -38,7 +38,13 @@ from omnigent.host.frames import (
     HostResourceSnapshotFrame,
     encode_host_frame,
 )
-from omnigent.host.host_telemetry import StatusHookEntry, validate_status_hook_dict
+from omnigent.host.host_telemetry import (
+    SERVER_STATUS_HOOK_DIR_NAME,
+    StatusHookEntry,
+    StatusHookSetCache,
+    filter_unexpired_status_hooks,
+    validate_status_hook_dict,
+)
 from omnigent.host.load_level import (
     FACTORY_CPU_LINES,
     FACTORY_LINES,
@@ -171,6 +177,7 @@ _ROW_ESTIMATE_BYTES = 128
 _STATE_ONLINE = "online"
 _STATE_OFFLINE = "offline"
 _STATE_NEEDS_UPDATE = "needs_update"
+SERVER_STATUS_TARGET = "server"
 
 
 @dataclass(frozen=True)
@@ -189,11 +196,12 @@ class LevelChange:
 
 @dataclass(frozen=True)
 class StatusChange:
-    """A host whose status-entry values differ from its previous fresh snapshot."""
+    """A host or server whose status-entry values differ from its previous fresh check."""
 
     workspace_id: int
     host_id: str
     at: float
+    is_server: bool = False
 
 
 @dataclass
@@ -263,6 +271,8 @@ class SystemStatusHub:
         # Last fresh status values per host; kept across disconnects so a returning
         # host compares against what recipients last saw.
         self._status_values: dict[tuple[int, str], dict[tuple[str, str], str]] = {}
+        self._server_status_cache = StatusHookSetCache(dir_name=SERVER_STATUS_HOOK_DIR_NAME)
+        self._server_status_values: dict[tuple[str, str], str] | None = None
         self._status_changes: list[StatusChange] = []
         self._hub_cpu_ms = 0.0
         self._last_server_counters: tuple[int, int] | None = None
@@ -434,12 +444,15 @@ class SystemStatusHub:
 
     # ── Tick ─────────────────────────────────────────────────────
 
-    def tick(self, now: float, *, server_disk_pct: float) -> bool:
+    def tick(self, now: float, *, server_disk_pct: float, poll_server: bool = True) -> bool:
         """Roll one minute forward: points, trim, findings, nudge.
 
         :param now: Current wall-clock time.
         :param server_disk_pct: Data-dir disk usage, read by the caller off
-            the event loop; this method does no blocking I/O.
+            the event loop; this method does no blocking I/O when
+            ``poll_server`` is ``False``.
+        :param poll_server: Whether to poll ``run/server-status.d`` inline
+            (callers on the event loop pass ``False`` after polling off-loop).
         :returns: ``True`` when the set of ``(finding id, level)`` changed, so
             the caller knows a nudge was published.
         """
@@ -447,6 +460,8 @@ class SystemStatusHub:
         try:
             if self._metrics is not None and self._metrics.last_snapshot is not None:
                 self._append_server_point(now, self._metrics.last_snapshot, server_disk_pct)
+            if poll_server:
+                self.poll_server_status(now=now)
             for entry in self._entries.values():
                 self._expire_load(entry, now)
                 self._close_minute(entry, now)
@@ -480,21 +495,40 @@ class SystemStatusHub:
             req = max(0, snapshot.total_completed - self._last_server_counters[0])
             err = max(0, snapshot.total_failed - self._last_server_counters[1])
         self._last_server_counters = (snapshot.total_completed, snapshot.total_failed)
-        self._server_points.append(
-            {
-                "t": now,
-                "cpu": float(snapshot.process_cpu_percent),
-                "rss": int(snapshot.rss_bytes),
-                "in_flight": int(snapshot.in_flight),
-                "websockets": int(snapshot.active_websockets),
-                "req": req,
-                "err": err,
-                "load1": snapshot.load_average_1m,
-                "disk_pct": disk_pct,
-                "loop_p95_ms": snapshot.loop_delay_p95_ms,
-                "loop_max_ms": snapshot.loop_delay_max_ms,
-            }
-        )
+        point: dict[str, Any] = {
+            "t": now,
+            "cpu": float(snapshot.process_cpu_percent),
+            "rss": int(snapshot.rss_bytes),
+            "in_flight": int(snapshot.in_flight),
+            "websockets": int(snapshot.active_websockets),
+            "req": req,
+            "err": err,
+            "load1": snapshot.load_average_1m,
+            "disk_pct": disk_pct,
+            "loop_p95_ms": snapshot.loop_delay_p95_ms,
+            "loop_max_ms": snapshot.loop_delay_max_ms,
+        }
+        if snapshot.load_average_1m is not None and self._server_cpu_count:
+            point["load_per_core"] = round(snapshot.load_average_1m / self._server_cpu_count, 4)
+        machine = snapshot.machine
+        if machine is not None:
+            if machine.cpu_pct is not None:
+                point["machine_cpu_pct"] = machine.cpu_pct
+            if machine.mem_available is not None:
+                point["mem_available"] = machine.mem_available
+            if machine.mem_total is not None:
+                point["mem_total"] = machine.mem_total
+            if machine.swap_used is not None:
+                point["swap_used"] = machine.swap_used
+            if machine.swap_total is not None:
+                point["swap_total"] = machine.swap_total
+            if machine.swapout_per_s is not None:
+                point["swapout_per_s"] = machine.swapout_per_s
+            if isinstance(machine.memory_pressure, dict):
+                grade = machine.memory_pressure.get("grade")
+                if isinstance(grade, str):
+                    point["memory_pressure"] = grade
+        self._server_points.append(point)
 
     def disk_usage_pct(self) -> float:
         """Disk usage percentage of the data dir; ``0.0`` when unreadable.
@@ -782,6 +816,7 @@ class SystemStatusHub:
         own_offline_hosts: list[dict[str, Any]],
         workspace_id: int,
         summary: bool,
+        server_status_entries: Sequence[StatusHookEntry] | None = None,
     ) -> dict[str, Any]:
         """Build the system-status view for one caller.
 
@@ -793,6 +828,8 @@ class SystemStatusHub:
             added when the hub has no entry for them.
         :param workspace_id: Workspace to read.
         :param summary: When true, return only revision / level / findings.
+        :param server_status_entries: Pre-fetched server hook entries so async
+            routes avoid filesystem I/O and cache locking on the event loop.
         :returns: The view payload.
         """
         started = time.thread_time()
@@ -853,14 +890,21 @@ class SystemStatusHub:
 
             server: dict[str, Any] | None = None
             if is_admin:
+                last_snap = self._metrics.last_snapshot if self._metrics is not None else None
+                last_point = self._server_points[-1] if self._server_points else None
+                resolved_entries = (
+                    self.server_status_entries(now=now)
+                    if server_status_entries is None
+                    else filter_unexpired_status_hooks(list(server_status_entries), now=now)
+                )
                 server = {
                     "state": _STATE_ONLINE,
                     "since": self._started_at,
                     "cpu_count": self._server_cpu_count,
-                    "last_point": self._server_points[-1] if self._server_points else None,
-                    "responsiveness": server_responsiveness(
-                        self._metrics.last_snapshot if self._metrics is not None else None
-                    ),
+                    "last_point": last_point,
+                    "responsiveness": server_responsiveness(last_snap),
+                    "machine": _server_machine_view(last_snap, last_point, self._server_cpu_count),
+                    "status_entries": [asdict(item) for item in resolved_entries],
                 }
             return {
                 "revision": self._revision,
@@ -1388,6 +1432,37 @@ class SystemStatusHub:
         if previous is not None and previous != values:
             self._status_changes.append(StatusChange(entry.workspace_id, entry.host_id, now))
 
+    def notice_workspaces(self) -> set[int]:
+        """Workspace IDs with host-load/status notices enabled."""
+        enabled = self._settings.get("load_notices_enabled", {})
+        if not isinstance(enabled, dict):
+            return set()
+        return {
+            int(ws)
+            for ws, active in enabled.items()
+            if active is True and isinstance(ws, str) and ws.isdecimal()
+        }
+
+    def server_status_entries(self, *, now: float | None = None) -> list[StatusHookEntry]:
+        """Return validated, unexpired entries from ``<data dir>/run/server-status.d/``."""
+        effective_now = time.time() if now is None else now
+        return self._server_status_cache.entries(self._data_dir, now=effective_now)
+
+    def poll_server_status(self, *, now: float) -> tuple[list[StatusHookEntry], bool]:
+        """Refresh server status entries, queue change notices, and report availability."""
+        entries, ok = self._server_status_cache.poll(self._data_dir, now=now)
+        if not ok:
+            return entries, False
+        values = {(item.writer, item.label): item.value for item in entries}
+        previous = self._server_status_values
+        self._server_status_values = values
+        if previous is not None and previous != values:
+            for workspace_id in sorted(self.notice_workspaces()):
+                self._status_changes.append(
+                    StatusChange(workspace_id, SERVER_STATUS_TARGET, now, is_server=True)
+                )
+        return entries, True
+
     def drain_status_changes(self) -> list[StatusChange]:
         """Transfer pending status-value changes to the notifier once per tick."""
         changes, self._status_changes = self._status_changes, []
@@ -1652,6 +1727,98 @@ class SystemStatusHub:
         ]
 
 
+def _server_machine_view(
+    snapshot: ServerMetricsSnapshot | None,
+    last_point: dict[str, Any] | None,
+    cpu_count: int | None,
+) -> dict[str, Any] | None:
+    """Build the ``server.machine`` view payload from the latest snapshot or minute point."""
+    if snapshot is not None and snapshot.machine is not None:
+        machine = snapshot.machine
+        load1 = snapshot.load_average_1m
+        mem_total = machine.mem_total
+        mem_avail = machine.mem_available
+        mem_pct = (
+            round((mem_total - mem_avail) / mem_total * 100.0, 2)
+            if mem_total is not None and mem_total > 0 and mem_avail is not None
+            else None
+        )
+        swap_total = machine.swap_total
+        swap_used = machine.swap_used
+        swap_used_pct = (
+            round(swap_used / swap_total * 100.0, 2)
+            if swap_total is not None and swap_total > 0 and swap_used is not None
+            else None
+        )
+        load_per_core = (
+            round(load1 / cpu_count, 4)
+            if load1 is not None and cpu_count is not None and cpu_count > 0
+            else None
+        )
+        return {
+            "cpu_pct": machine.cpu_pct,
+            "mem_available": mem_avail,
+            "mem_total": mem_total,
+            "mem_pct": mem_pct,
+            "swap_used": swap_used,
+            "swap_total": swap_total,
+            "swap_used_pct": swap_used_pct,
+            "swapout_per_s": machine.swapout_per_s,
+            "memory_pressure": machine.memory_pressure,
+            "load1": load1,
+            "load_per_core": load_per_core,
+            "sampled_at": machine.sampled_at,
+        }
+    if last_point is not None and any(
+        key in last_point
+        for key in ("machine_cpu_pct", "mem_available", "swap_used", "memory_pressure")
+    ):
+        load1 = last_point.get("load1")
+        mem_total = last_point.get("mem_total")
+        mem_avail = last_point.get("mem_available")
+        mem_pct = (
+            round((float(mem_total) - float(mem_avail)) / float(mem_total) * 100.0, 2)
+            if isinstance(mem_total, (int, float))
+            and not isinstance(mem_total, bool)
+            and mem_total > 0
+            and isinstance(mem_avail, (int, float))
+            and not isinstance(mem_avail, bool)
+            else None
+        )
+        swap_total = last_point.get("swap_total")
+        swap_used = last_point.get("swap_used")
+        swap_used_pct = (
+            round(float(swap_used) / float(swap_total) * 100.0, 2)
+            if isinstance(swap_total, (int, float))
+            and not isinstance(swap_total, bool)
+            and swap_total > 0
+            and isinstance(swap_used, (int, float))
+            and not isinstance(swap_used, bool)
+            else None
+        )
+        grade = last_point.get("memory_pressure")
+        return {
+            "cpu_pct": last_point.get("machine_cpu_pct"),
+            "mem_available": mem_avail,
+            "mem_total": mem_total,
+            "mem_pct": mem_pct,
+            "swap_used": swap_used,
+            "swap_total": swap_total,
+            "swap_used_pct": swap_used_pct,
+            "swapout_per_s": last_point.get("swapout_per_s"),
+            "memory_pressure": {"grade": grade} if isinstance(grade, str) else None,
+            "load1": load1,
+            "load_per_core": last_point.get("load_per_core"),
+            "sampled_at": (
+                datetime.fromtimestamp(float(last_point["t"]), UTC).isoformat()
+                if isinstance(last_point.get("t"), (int, float))
+                and not isinstance(last_point.get("t"), bool)
+                else None
+            ),
+        }
+    return None
+
+
 def server_responsiveness(snapshot: ServerMetricsSnapshot | None) -> dict[str, Any]:
     """The server's event-loop delay and process CPU from the latest metrics snapshot.
 
@@ -1890,16 +2057,36 @@ def _server_brief_lines(points: list[dict[str, Any]]) -> list[str]:
     if not points:
         return ["Server: no data", ""]
     latest = points[-1]
+    latest_parts = [
+        f"cpu {float(latest.get('cpu', 0.0)):.1f}%",
+        f"rss {_format_mb(latest.get('rss', 0))} MB",
+        f"in-flight {int(latest.get('in_flight', 0))}",
+        f"websockets {int(latest.get('websockets', 0))}",
+        f"disk {float(latest.get('disk_pct', 0.0)):.1f}%",
+        (
+            f"loop delay p95 {_format_ms(latest.get('loop_p95_ms'))} "
+            f"max {_format_ms(latest.get('loop_max_ms'))}"
+        ),
+    ]
+    if isinstance(latest.get("machine_cpu_pct"), (int, float)):
+        latest_parts.append(f"machine cpu {float(latest['machine_cpu_pct']):.1f}%")
+    if isinstance(latest.get("mem_available"), (int, float)) and isinstance(
+        latest.get("mem_total"), (int, float)
+    ):
+        latest_parts.append(
+            f"mem avail {_format_mb(latest['mem_available'])}/{_format_mb(latest['mem_total'])} MB"
+        )
+    if isinstance(latest.get("swap_used"), (int, float)) and isinstance(
+        latest.get("swap_total"), (int, float)
+    ):
+        latest_parts.append(
+            f"swap {_format_mb(latest['swap_used'])}/{_format_mb(latest['swap_total'])} MB"
+        )
+    if isinstance(latest.get("memory_pressure"), str):
+        latest_parts.append(f"pressure {latest['memory_pressure']}")
     lines = [
         "Server:",
-        "Latest: "
-        f"cpu {float(latest.get('cpu', 0.0)):.1f}% | "
-        f"rss {_format_mb(latest.get('rss', 0))} MB | "
-        f"in-flight {int(latest.get('in_flight', 0))} | "
-        f"websockets {int(latest.get('websockets', 0))} | "
-        f"disk {float(latest.get('disk_pct', 0.0)):.1f}% | "
-        f"loop delay p95 {_format_ms(latest.get('loop_p95_ms'))} "
-        f"max {_format_ms(latest.get('loop_max_ms'))}",
+        "Latest: " + " | ".join(latest_parts),
     ]
     first_t = float(points[0].get("t", 0.0))
     max_cpu = (float(points[0].get("cpu", 0.0)), first_t)
