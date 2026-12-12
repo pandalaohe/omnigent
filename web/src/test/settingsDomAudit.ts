@@ -1011,6 +1011,14 @@ function ownershipProblem(control: Element, entryFor: EntryLookup): string | nul
         ? null
         : `is a choice of ${owner.id} that its entry doesn't list`;
     }
+    // A data field keeps its runtime choices when its combobox portals the listbox.
+    const list = control.closest('[role="listbox"][id]');
+    if (list && control.matches('[role="option"]') && name.trim()) {
+      const fields = list.ownerDocument.querySelectorAll(
+        `[role="combobox"][data-settings-row-field][aria-expanded="true"][aria-controls="${CSS.escape(list.id)}"]`,
+      );
+      if (fields.length === 1 && ownershipProblem(fields[0]!, entryFor) === null) return null;
+    }
   }
 
   const rowAction = control.getAttribute("data-settings-row-action");

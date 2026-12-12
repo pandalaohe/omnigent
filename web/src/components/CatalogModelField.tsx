@@ -18,6 +18,7 @@ export function CatalogModelField({
   defaultLabel,
   disabled,
   modelValue = "id",
+  settingsRowField,
 }: {
   hostId: string | null;
   harness: string;
@@ -27,6 +28,7 @@ export function CatalogModelField({
   defaultLabel?: string;
   disabled?: boolean;
   modelValue?: "id" | "model";
+  settingsRowField?: string;
 }) {
   const settings = useSettingsOwnership();
   const catalog = useHostModelOptions(hostId, harness, Boolean(harness));
@@ -61,6 +63,7 @@ export function CatalogModelField({
           <Combobox
             mode="select"
             aria-label={label}
+            settingsRowField={settingsRowField}
             value={value ?? DEFAULT_MODEL_OPTION}
             options={[...choices.values()]}
             className="min-w-0 flex-1 p-0"

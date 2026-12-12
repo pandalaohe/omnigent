@@ -315,6 +315,7 @@ function FolderCard({
                               value={draft || null}
                               label={`New ${label}`}
                               modelValue="model"
+                              settingsRowField="value"
                               onChange={(model) => setDraft(model ?? "")}
                               disabled={locked}
                             />
@@ -327,6 +328,7 @@ function FolderCard({
                               value={draft || null}
                               label={`New ${label}`}
                               modelValue="model"
+                              settingsRowField="value"
                               onChange={(model) => setDraft(model ?? "")}
                               disabled={locked}
                             />

@@ -4,7 +4,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { authenticatedFetch } from "@/lib/identity";
 import { agentFolderQueryKey, type AgentFolderSettings } from "@/lib/agentFolderSettings";
 import type { Host } from "@/hooks/useHosts";
+import { auditSettingsDomFindings } from "@/test/settingsDomAudit";
 import { AgentSettingsFolder } from "./AgentSettingsFolder";
+import { HARNESS_DETAIL_OTHER_ENTRY } from "./search/catalog/harnesses";
 
 vi.mock("@/lib/identity", () => ({ authenticatedFetch: vi.fn() }));
 vi.mock("@/shell/RevealInFileManager", () => ({
@@ -318,6 +320,25 @@ describe("Settings folder", () => {
     expect(screen.getByText("Not signed in under this folder")).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Change Model" }));
     await chooseModel("second-model");
+  });
+
+  it("owns the model picker and its catalog choices", async () => {
+    const { container } = mount(host, "native-codex");
+    const entry = HARNESS_DETAIL_OTHER_ENTRY;
+    container.setAttribute("data-settings-item", entry.id);
+    fireEvent.click(await screen.findByRole("button", { name: "Change Model" }));
+    const modelField = screen.getByRole("combobox", { name: "New Model" });
+    expect(modelField).toHaveAttribute("data-settings-row-field", "value");
+    fireEvent.change(modelField, { target: { value: "model-two" } });
+    const option = await screen.findByRole("option", { name: /model-two/ });
+    const list = screen.getByRole("listbox");
+    expect(list).toContainElement(option);
+    expect(modelField).toHaveAttribute("aria-controls", list.id);
+    const audit = () =>
+      auditSettingsDomFindings({ roots: [container, list], entries: new Map([[entry.id, entry]]) });
+    expect(audit()).toEqual([]);
+    modelField.removeAttribute("aria-controls");
+    expect(audit()).toEqual([expect.objectContaining({ kind: "unowned", element: option })]);
   });
 
   it.each(["Changed since", "Changed since. Not undone."])(

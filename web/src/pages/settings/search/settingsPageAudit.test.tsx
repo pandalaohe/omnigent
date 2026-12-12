@@ -151,7 +151,18 @@ const harnessDetailRoutes = (harness: string, command: string): SettingsRoute[] 
       exists: true,
       read_only_reason: null,
       revision: null,
-      fields: [],
+      fields:
+        harness === "claude-sdk"
+          ? [
+              {
+                key: "model",
+                present: true,
+                value: "catalog-model",
+                writable: true,
+                undo_available: false,
+              },
+            ]
+          : [],
       account: null,
     },
   },
@@ -797,6 +808,19 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     ],
     ready: [{ row: HARNESS_TERMINAL_ACCESS_OTHER_ENTRY.id }],
     states: { [HARNESS_DETAIL_OTHER_ENTRY.id]: HARNESS_SETUP_STATES },
+    inlineActions: [
+      {
+        name: "edit the settings folder model",
+        open: async () => {
+          await userEvent.click(await screen.findByRole("button", { name: "Change Model" }));
+        },
+        witness: { label: "New Model" },
+        states: { [HARNESS_DETAIL_OTHER_ENTRY.id]: ["refreshable host model"] },
+        close: async () => {
+          await userEvent.click(screen.getByRole("button", { name: "Cancel" }));
+        },
+      },
+    ],
     hides: {
       ...Object.fromEntries(
         Object.entries(HARNESS_PAGE_HIDES).filter(
