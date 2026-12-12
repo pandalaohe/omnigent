@@ -97,8 +97,12 @@ import {
   ESC_KEY,
   KeyboardShortcutTooltip,
   MOD_KEY,
+  shortcutText,
+  useShortcutHint,
 } from "@/components/KeyboardShortcut";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { eventMatchesShortcutAction, ownsShortcutKey } from "@/lib/keyboardShortcutPreferences";
+import { ANNOTATION_SHORTCUT_INPUT_ATTRIBUTE } from "./AnnotationComposer";
 import {
   downloadWorkspaceFile,
   fetchFileContent,
@@ -1771,6 +1775,14 @@ function FileViewerBody({
         return;
       if (!viewerIsActiveSurfaceRef.current) return;
       if (isFocusInDialogOrMenu() || isKeyOwningOverlayOpen()) return;
+      if (
+        e.target instanceof HTMLElement &&
+        e.target.hasAttribute(ANNOTATION_SHORTCUT_INPUT_ATTRIBUTE) &&
+        ownsShortcutKey(e) &&
+        eventMatchesShortcutAction(e, "stackComment")
+      ) {
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       setSearchOpen(true);
@@ -1901,6 +1913,7 @@ function FileViewerBody({
     key: string;
     /** Accessible name for the inline icon button. */
     label: string;
+    ariaKeyShortcuts?: string;
     /** Text label for the inline icon button. */
     textLabel?: string;
     /** Tooltip + dropdown row text; falls back to `label` when omitted. */
@@ -1927,6 +1940,7 @@ function FileViewerBody({
     /** Keep the default action directly available beside its app picker. */
     splitMenu?: boolean;
   }
+  const annotateShortcut = useShortcutHint("toggleAnnotationMode");
   const toolbarActions: ToolbarAction[] = [];
   if (lang === "markdown" && isPreviewable && viewMode !== "diff") {
     // Markdown is a "view mode" picker over Preview, the rich-text Editor, and raw
@@ -2079,7 +2093,8 @@ function FileViewerBody({
     toolbarActions.push({
       key: "annotate",
       label: "Annotate",
-      tooltip: "Annotate (⌘⇧.) — screenshots reach agents that accept images",
+      ariaKeyShortcuts: annotateShortcut.aria,
+      tooltip: `Annotate${annotateShortcut.keys.length ? ` (${shortcutText(annotateShortcut.keys)})` : ""} — screenshots reach agents that accept images`,
       icon: <MousePointerClickIcon className="size-4" />,
       active: annotateControl.on,
       pressed: annotateControl.on,
@@ -2318,6 +2333,7 @@ function FileViewerBody({
         variant={action.active ? "default" : "ghost"}
         size="icon-sm"
         aria-label={action.disabledLabel ?? action.label}
+        aria-keyshortcuts={action.ariaKeyShortcuts}
         aria-pressed={action.pressed}
         disabled={action.disabled}
         tabIndex={interactive ? undefined : -1}

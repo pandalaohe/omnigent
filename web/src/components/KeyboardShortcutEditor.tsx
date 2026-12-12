@@ -584,6 +584,8 @@ export function KeyboardShortcutEditor() {
 
   useEffect(() => {
     if (!recording) return;
+    // Replacing one recording target runs the old listener's cleanup first.
+    setShortcutRecordingActive(true);
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.repeat || event.isComposing) return;
       if ("terminalId" in recording) {

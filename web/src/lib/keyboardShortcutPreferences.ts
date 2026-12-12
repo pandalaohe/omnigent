@@ -108,7 +108,8 @@ export function shortcutEventFromLogicalKey({ key, code, ctrl, alt, cmd, shift }
 
 export type ShortcutGroupId =
   "general" | "chats" | "navigation" | "view" | "slash" | "questionCard";
-export type ShortcutScope = "global" | "composer" | "suggestions" | "questionCard";
+export type ShortcutScope =
+  "global" | "composer" | "suggestions" | "questionCard" | "annotation" | "taskBoardFilter";
 
 export type ShortcutActionId =
   | "newSession"
@@ -118,6 +119,8 @@ export type ShortcutActionId =
   | "findSession"
   | "showShortcuts"
   | "sendMessage"
+  | "stackComment"
+  | "selectAllTaskBoardMatches"
   | "newLine"
   | "recallPreviousPrompt"
   | "recallNextPrompt"
@@ -290,6 +293,20 @@ export const DEFAULT_SHORTCUT_DEFINITIONS: Record<ShortcutActionId, ShortcutDefi
     scope: "composer",
     defaultBindings: [chord("Enter")],
   },
+  stackComment: {
+    id: "stackComment",
+    label: "Stack comment",
+    group: "chats",
+    scope: "annotation",
+    defaultBindings: [chord("Enter", ["alt"])],
+  },
+  selectAllTaskBoardMatches: {
+    id: "selectAllTaskBoardMatches",
+    label: "Select all matching task board filters",
+    group: "navigation",
+    scope: "taskBoardFilter",
+    defaultBindings: [chord("Enter", ["alt"])],
+  },
   newLine: {
     id: "newLine",
     label: "New line in message",
@@ -416,7 +433,7 @@ export const DEFAULT_SHORTCUT_DEFINITIONS: Record<ShortcutActionId, ShortcutDefi
     label: "Toggle annotation mode",
     group: "view",
     scope: "global",
-    defaultBindings: [chord("Period", ["primary", "shift"])],
+    defaultBindings: [chord("Period", ["alt", "shift"])],
   },
   selectWorkspaceTab1: {
     id: "selectWorkspaceTab1",
@@ -832,6 +849,15 @@ function rawDefaultShortcutBindings(
   context: ShortcutDefaultContext,
   platform = currentShortcutPlatform(),
 ): ShortcutChord[] {
+  if (
+    platform === "macos" &&
+    (actionId === "stackComment" || actionId === "selectAllTaskBoardMatches")
+  ) {
+    return [chord("Enter", ["meta"])];
+  }
+  if (actionId === "toggleAnnotationMode" && platform === "macos") {
+    return [chord("Period", ["meta", "shift"])];
+  }
   if (actionId === "focusQuestionCard" && platform === "macos") {
     return [chord("KeyG", ["meta", "shift"])];
   }
@@ -1025,6 +1051,25 @@ export function eventMatchesShortcutAction(
   );
 }
 
+/** Local input shortcuts defer to IME composition and to the Settings recorder. */
+export function ownsShortcutKey(event: KeyboardEvent): boolean {
+  return !(
+    event.defaultPrevented ||
+    event.isComposing ||
+    event.keyCode === 229 ||
+    event.key === "Process" ||
+    shortcutRecordingActive
+  );
+}
+
+export function isPlainEnter(
+  event: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey">,
+): boolean {
+  return (
+    event.key === "Enter" && !(event.ctrlKey || event.metaKey || event.altKey || event.shiftKey)
+  );
+}
+
 /** A chord resolved to concrete modifier flags, for transports without a platform. */
 export interface ResolvedShortcutChord {
   code: string;
@@ -1057,6 +1102,16 @@ function chordIdentity(binding: ShortcutChord, platform: ShortcutPlatform): stri
 function canShareEvent(a: ShortcutActionId, b: ShortcutActionId): boolean {
   const scopeA = DEFAULT_SHORTCUT_DEFINITIONS[a].scope;
   const scopeB = DEFAULT_SHORTCUT_DEFINITIONS[b].scope;
+  const isLocalInput = (scope: ShortcutScope) =>
+    scope === "annotation" || scope === "taskBoardFilter";
+  if (scopeA !== scopeB && scopeA !== "global" && scopeB !== "global") {
+    if (isLocalInput(scopeA) || isLocalInput(scopeB)) return false;
+  }
+  if (
+    (isLocalInput(scopeA) && b === "approvePrompt") ||
+    (isLocalInput(scopeB) && a === "approvePrompt")
+  )
+    return false;
   const isCard = (scope: ShortcutScope) => scope === "questionCard";
   if (isCard(scopeA) && (scopeB === "composer" || scopeB === "suggestions")) return false;
   if (isCard(scopeB) && (scopeA === "composer" || scopeA === "suggestions")) return false;
