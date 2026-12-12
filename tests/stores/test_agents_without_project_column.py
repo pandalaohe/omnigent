@@ -4,7 +4,7 @@ Only Factory code reads or writes ``agents.project_id``. A deployment that appli
 its schema separately may run this build before its database has the column, so
 while Factory is off no statement may name it. These tests run every public agent
 store method, the conversation store paths that write agent rows, and the agent and
-bundle routes against a database migrated only to the revision before the column.
+bundle routes against a database whose upstream branch stops just before the column.
 The database would reject a statement that names the column, and a listener also
 checks that no statement on ``agents`` mentions it.
 """
@@ -46,9 +46,9 @@ from tests._helpers.migrations import scratch_migration_engine
 from tests._helpers.statements import recorded_statements
 from tests.server.helpers import build_agent_bundle
 
-# Stop just below b6331f2646e7 (``agents.project_id``) while still creating
-# the sibling fork branch's ``provider_usage_limits`` table.
-_REVISION_WITHOUT_COLUMN = ("84d572255c16", "a81c20261204")
+# Stop just below upstream's agents.project_id migration. Apply the sibling
+# fork branch through session liveness, which ordinary conversation writes use.
+_REVISION_WITHOUT_COLUMN = ("84d572255c16", "a93c20261209")
 # A statement that reads or writes the ``agents`` table itself.
 _ON_AGENTS = re.compile(r"\b(?:FROM|INTO|UPDATE|JOIN)\s+[`\"]?agents\b", re.IGNORECASE)
 _ALICE = {"X-Forwarded-Email": "alice@example.com"}
