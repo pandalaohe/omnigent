@@ -690,13 +690,7 @@ function HostEffortMeter({
   );
 }
 
-export function ProjectSettingsDialog({
-  open,
-  onOpenChange,
-  projectId,
-  projectName,
-  onArchive,
-}: {
+interface ProjectSettingsDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /** First-class project id, or `null` for a label-only folder (promoted on
@@ -704,7 +698,20 @@ export function ProjectSettingsDialog({
   projectId: string | null;
   projectName: string;
   onArchive?: () => void;
-}) {
+}
+
+export function ProjectSettingsDialog(props: ProjectSettingsDialogProps) {
+  // A label-only project can acquire an id while this dialog stays open.
+  return <ProjectSettingsForm key={props.projectName} {...props} />;
+}
+
+function ProjectSettingsForm({
+  open,
+  onOpenChange,
+  projectId,
+  projectName,
+  onArchive,
+}: ProjectSettingsDialogProps) {
   const queryClient = useQueryClient();
   const capabilities = useHarnessCapabilities();
   // A label-only folder has no row to read; its config starts empty and the
@@ -776,6 +783,7 @@ export function ProjectSettingsDialog({
   const [initializationNotice, setInitializationNotice] = useState<string | null>(null);
   const [blockedTemplateNotice, setBlockedTemplateNotice] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [saveSucceeded, setSaveSucceeded] = useState(false);
   // Post-bind outcome per host from the last Save, so the row can show a
   // warning under its path.
   const [entryHookOutcomes, setEntryHookOutcomes] = useState<ReadonlyMap<string, PostBindResult>>(
@@ -791,6 +799,8 @@ export function ProjectSettingsDialog({
   // The dialog open (or project) whose drafts have been seeded, so a later
   // entries refetch (another client's folder change) can't overwrite edited drafts.
   const seededKeyRef = useRef<string | null>(null);
+  // The parent may still have a label-only row when a second Save starts.
+  const promotedProjectIdRef = useRef<string | null>(null);
   // Undefined keeps inheritance live while the account default refreshes.
   const alwaysUseWorktree = useAlwaysUseWorktree();
   const [worktreeOverride, setWorktreeOverride] = useState<boolean | undefined>();
@@ -864,8 +874,16 @@ export function ProjectSettingsDialog({
     } else {
       // A close re-arms the one-time seed for the next opening.
       seededKeyRef.current = null;
+      promotedProjectIdRef.current = null;
+      setSaveSucceeded(false);
     }
   }, [open]);
+
+  useEffect(() => {
+    if (!saveSucceeded) return;
+    const timeout = window.setTimeout(() => setSaveSucceeded(false), 5000);
+    return () => window.clearTimeout(timeout);
+  }, [saveSucceeded]);
 
   // The agent picker and the host Select portal their dropdowns OUTSIDE
   // DialogContent, so their dismiss (pick an option / click the body while
@@ -1089,7 +1107,12 @@ export function ProjectSettingsDialog({
     if (loadFailed || entriesLoadFailed || saving) return;
     // Preserve config keys owned by other dialogs, then replace only the fields
     // this form edits.
-    const config: ProjectConfig = { ...(stored ?? {}) };
+    const idBeforeSave = projectId ?? promotedProjectIdRef.current;
+    const latest =
+      projectId === null && idBeforeSave !== null
+        ? queryClient.getQueryData<ProjectConfig>(["project-config", idBeforeSave])
+        : stored;
+    const config: ProjectConfig = { ...(latest ?? {}) };
     const normalizedOrchestration = normalizeOrchestrationDraft(orchestrationDraft);
     if (normalizedOrchestration) config.orchestration = normalizedOrchestration;
     else delete config.orchestration;
@@ -1134,19 +1157,22 @@ export function ProjectSettingsDialog({
     setSaveError(null);
     setInitializationNotice(null);
     setBlockedTemplateNotice(false);
+    setSaveSucceeded(false);
     setSaving(true);
-    let id = projectId;
+    let id = idBeforeSave;
     // Whether any entry PUT / DELETE committed this run: the finally block
     // refreshes host-roots + collaboration even when a later write fails.
     let entryWriteCommitted = false;
-    // A hook warning keeps the dialog open after the save instead of closing.
-    let hookWarningSeen = false;
+    // Preserve the row already selected for an entry or setup notice.
+    let entryNoticeSeen = false;
     try {
       if (id === null) {
         // A label-only folder is promoted first; the entry writes below use the
         // returned id.
         try {
           id = (await createProject(projectName)).id;
+          promotedProjectIdRef.current = id;
+          seededKeyRef.current = id;
         } catch (error) {
           setSaveError(errorMessage(error));
           return;
@@ -1162,7 +1188,7 @@ export function ProjectSettingsDialog({
         let written: ProjectHostEntry & { post_bind?: PostBindResult };
         try {
           const entryArgs: Parameters<typeof putProjectEntry> =
-            !savedEntries.has(row.hostId) && (row.agentId || agentId !== (stored?.agent_id ?? null))
+            !savedEntries.has(row.hostId) && (row.agentId || agentId !== (latest?.agent_id ?? null))
               ? [id, row.hostId, path, { agent_id: row.agentId, project_agent_id: agentId }]
               : [id, row.hostId, path];
           // eslint-disable-next-line no-await-in-loop
@@ -1179,7 +1205,7 @@ export function ProjectSettingsDialog({
         if (
           written.host_agent_id &&
           !savedEntries.has(row.hostId) &&
-          !stored?.calling_defaults?.[row.hostId]?.agent_id &&
+          !latest?.calling_defaults?.[row.hostId]?.agent_id &&
           !row.agentId &&
           !agentId
         ) {
@@ -1187,7 +1213,7 @@ export function ProjectSettingsDialog({
           if (draftBlocked.has(written.host_agent_id)) {
             setBlockedTemplateNotice(true);
             setSelectedRowId(row.hostId);
-            hookWarningSeen = true;
+            entryNoticeSeen = true;
           } else {
             config.calling_defaults ??= {};
             config.calling_defaults[row.hostId] = {
@@ -1200,13 +1226,13 @@ export function ProjectSettingsDialog({
         if (written.initialization_notice) {
           setInitializationNotice(written.initialization_notice);
           setSelectedRowId(row.hostId);
-          hookWarningSeen = true;
+          entryNoticeSeen = true;
         }
         setSavedEntries((current) => new Map(current).set(row.hostId, path));
         const postBind = written.post_bind;
         if (postBind && WARNING_HOOK_STATUSES.has(postBind.status)) {
-          if (!hookWarningSeen) setSelectedRowId(row.hostId);
-          hookWarningSeen = true;
+          if (!entryNoticeSeen) setSelectedRowId(row.hostId);
+          entryNoticeSeen = true;
           setActiveTab("defaults");
         }
         setEntryHookOutcomes((current) => {
@@ -1243,7 +1269,7 @@ export function ProjectSettingsDialog({
         return;
       }
       void queryClient.invalidateQueries({ queryKey: ["project-entries", id] });
-      if (!hookWarningSeen) onOpenChange(false);
+      setSaveSucceeded(true);
     } finally {
       if (entryWriteCommitted && id !== null) {
         // Partial progress included: the folder readers (Code tab / host
@@ -2981,15 +3007,21 @@ export function ProjectSettingsDialog({
             >
               Cancel
             </Button>
-            <Button
-              type="submit"
-              form="project-settings-defaults-form"
-              data-testid="project-settings-save"
-              loading={updateConfig.isPending || saving}
-              disabled={isLoading || entriesLoading || loadFailed || entriesLoadFailed}
-            >
-              Save project
-            </Button>
+            <div className="flex items-center">
+              <span role="status" className="text-success text-ui whitespace-nowrap not-empty:me-2">
+                {saveSucceeded ? "Saved" : ""}
+              </span>
+              <Button
+                type="submit"
+                form="project-settings-defaults-form"
+                data-testid="project-settings-save"
+                className="flex-1 sm:flex-none"
+                loading={updateConfig.isPending || saving}
+                disabled={isLoading || entriesLoading || loadFailed || entriesLoadFailed}
+              >
+                Save project
+              </Button>
+            </div>
           </>
         </DialogFooter>
       </DialogContent>

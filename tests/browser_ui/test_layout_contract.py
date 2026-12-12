@@ -56,6 +56,61 @@ _SETTINGS = {
 }
 
 
+@pytest.mark.parametrize(("width", "height"), [(1440, 1000), (390, 844)])
+def test_project_settings_save_footer_layout(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    project = {"id": "example", "name": "Example", "config": {}}
+    project_api = "/v1/projects/example"
+    browser_contract.json("/v1/sessions/projects", [project])
+    browser_contract.json(project_api, project)
+    browser_contract.json(f"{project_api}/entries", {"entries": []})
+    browser_contract.json(f"{project_api}/host-roots", {"roots": []})
+    browser_contract.json(
+        f"{project_api}/collaboration", {"repositories": [], "bindings": [], "problems": []}
+    )
+
+    def save_config(request):
+        project["config"] = request.post_data_json["config"]
+        return project
+
+    browser_contract.json(project_api, save_config, method="PATCH")
+    page.set_viewport_size({"width": width, "height": height})
+    page.goto(appearance_url)
+    actions = page.get_by_role("button", name="Project actions for Example", exact=True)
+    sidebar = page.get_by_role("button", name="Open sidebar")
+    if not actions.is_visible() and sidebar.is_visible():
+        sidebar.click()
+    actions.click()
+    page.get_by_test_id("project-settings").click()
+
+    dialog = page.get_by_role("dialog", name="Project settings", exact=True)
+    dialog.get_by_role("tab", name="Code", exact=True).click()
+    worktree = dialog.get_by_test_id("project-settings-worktree")
+    expect(worktree).to_have_attribute("data-state", "unchecked")
+    worktree.click()
+    defaults = dialog.get_by_role("tab", name="Session defaults", exact=True)
+    defaults.click()
+    dialog.get_by_role("button", name="Save project", exact=True).click()
+    footer = dialog.locator('[data-slot="dialog-footer"]')
+    saved = footer.get_by_role("status")
+    expect(saved).to_have_text("Saved")
+    expect(defaults).to_have_attribute("aria-selected", "true")
+    assert project["config"] == {"use_worktree": True}
+    expect(saved).to_be_in_viewport(ratio=1)
+    for button in ("Archive project", "Cancel", "Save project"):
+        expect(footer.get_by_role("button", name=button, exact=True)).to_be_in_viewport(ratio=1)
+    assert_layout(footer, f"project-settings-save-{width}", Path(output_path))
+    page.screenshot(path=str(Path(output_path) / f"project-settings-saved-{width}.png"))
+    dialog.get_by_role("button", name="Close", exact=True).click()
+    expect(dialog).to_be_hidden()
+
+
 @pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
 def test_task_board_status_and_detail_layout(
     page: Page,
