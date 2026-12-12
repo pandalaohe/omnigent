@@ -801,3 +801,42 @@ async def test_ps_is_never_asked_for_arguments_or_the_environment(
     assert await read_pane_shell(["tmux"], "main", "bash") == ShellInspection(ShellState.IDLE)
     # Exactly these arguments: no `-E` environment, no `args` or `command` column.
     assert calls[-1][1:] == ["-e", "-o", PS_COLUMNS]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path_unset", [True, False], ids=["unset", "restricted"])
+async def test_system_ps_fallback_does_not_change_the_shell_search(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, path_unset: bool
+) -> None:
+    system_bin = tmp_path / "system"
+    system_bin.mkdir()
+    ps = system_bin / "ps"
+    bash = system_bin / "bash"
+    for executable in (ps, bash):
+        executable.touch(mode=0o755)
+    monkeypatch.setattr(os, "defpath", str(system_bin))
+    if path_unset:
+        monkeypatch.delenv("PATH", raising=False)
+        path = ""
+        command = str(bash)
+        expected = IDLE
+    else:
+        path = str(tmp_path)
+        monkeypatch.setenv("PATH", path)
+        command = "bash"
+        expected = UNKNOWN
+
+    calls: list[tuple[str, str]] = []
+
+    async def fake_run(argv: list[str], search_path: str) -> str:
+        calls.append((argv[0], search_path))
+        if argv[0] == "tmux":
+            return f"{TMUX} {PANE}\n"
+        return PLAIN_IDLE
+
+    shell_stat = bash.stat()
+    shell_identity = (shell_stat.st_dev, shell_stat.st_ino)
+    monkeypatch.setattr(shell_inspection, "_run", fake_run)
+    monkeypatch.setattr(shell_inspection, "process_file_identity", lambda pid: shell_identity)
+    assert await read_pane_shell(["tmux"], "main", command) == expected
+    assert calls == [("tmux", path), (str(ps), path)]

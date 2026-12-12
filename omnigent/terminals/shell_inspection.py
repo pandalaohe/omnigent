@@ -465,8 +465,9 @@ async def read_pane_shell(
 ) -> ShellInspection:
     """Inspect one tmux pane's shell: tmux's server and pane pids, then one ``ps`` snapshot.
 
-    Both run with fixed arguments, no shell and the trusted ``PATH``. Any failure, odd output
-    or timeout answers unknown, and nothing either command printed is kept.
+    Both run with fixed arguments, no shell and the trusted ``PATH``. If that path lacks
+    ``ps``, look for it in the system directories. Any failure, odd output or timeout
+    answers unknown, and nothing either command printed is kept.
 
     :param tmux_command: The terminal's own tmux argv prefix, e.g.
         ``["/usr/bin/tmux", "-S", "/tmp/omnigent-terminal-x/tmux.sock", "-f", "/dev/null"]``.
@@ -479,11 +480,8 @@ async def read_pane_shell(
     path = trusted_search_path()
     ps = shutil.which("ps", path=path)
     if ps is None:
-        # A host started with no PATH (a minimal launchd environment) still reads the
-        # system's own process table: the fixed system directories hold ``ps`` and add
-        # no relative entry, so the search stays trusted.
-        path = os.pathsep.join(filter(None, (path, os.defpath)))
-        ps = shutil.which("ps", path=path)
+        # A minimal host environment can lack ps without changing the pane's shell identity.
+        ps = shutil.which("ps", path=os.defpath)
     if ps is None:
         return UNKNOWN
 

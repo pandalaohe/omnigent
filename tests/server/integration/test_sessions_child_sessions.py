@@ -2635,6 +2635,7 @@ async def test_multipart_child_init_notify_carries_global_instructions(
     launch then missed them.
     """
     from omnigent.runtime import _globals
+    from omnigent.server import session_instructions
     from omnigent.stores.global_instructions_store.sqlalchemy_store import (
         SqlAlchemyGlobalInstructionsStore,
     )
@@ -2647,6 +2648,13 @@ async def test_multipart_child_init_notify_carries_global_instructions(
     store = SqlAlchemyGlobalInstructionsStore(db_uri)
     store.save(global_text, created_by=None)
     monkeypatch.setattr(_globals, "_global_instructions_store", store)
+
+    class _BundleInstructions:
+        def current_instructions(self, conversation: Conversation) -> str:
+            return f"Bundle guidance for {conversation.id}."
+
+    monkeypatch.setattr(session_instructions, "_providers", [])
+    session_instructions.register_session_instructions_provider(_BundleInstructions())
 
     posts: list[tuple[str, Any]] = []
 
@@ -2681,8 +2689,9 @@ async def test_multipart_child_init_notify_carries_global_instructions(
         if path == "/v1/sessions" and isinstance(body, dict) and body.get("session_id") == child_id
     ]
     assert len(init_bodies) == 1, posts
-    snapshot = init_bodies[0]["session_init"]["snapshot"]
-    assert snapshot["global_instructions"] == global_text, init_bodies[0]
+    envelope = init_bodies[0]["session_init"]
+    assert envelope["snapshot"]["global_instructions"] == global_text, init_bodies[0]
+    assert envelope["session_instructions"] == f"Bundle guidance for {child_id}."
 
 
 @pytest.mark.parametrize(
