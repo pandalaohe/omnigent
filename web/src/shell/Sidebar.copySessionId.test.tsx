@@ -8,9 +8,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 
+import type * as ConversationsModule from "@/hooks/useConversations";
+
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
 
-vi.mock("@/hooks/useConversations", () => ({
+vi.mock("@/hooks/useConversations", async (importOriginal) => ({
+  ...(await importOriginal<typeof ConversationsModule>()),
   useAutomationsEnabled: () => true,
   useConversations: vi.fn(),
   useConnectedConversations: () => [],
@@ -45,6 +48,7 @@ vi.mock("@/hooks/useConversations", () => ({
     fetchNextPage: vi.fn(),
   }),
   useMoveToProject: () => ({ mutate: vi.fn() }),
+  useMoveToNest: () => ({ mutate: vi.fn() }),
   useDeleteProject: () => ({ mutate: vi.fn(), isPending: false, isError: false }),
   useRenameProject: () => ({ mutate: vi.fn(), isPending: false, isError: false }),
   useCreateProject: () => ({ mutate: vi.fn(), isPending: false, isError: false }),

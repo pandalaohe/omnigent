@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
 import { AccessTab } from "./AccessTab";
 import { expectSettingsPages } from "@/test/settingsPaging";
@@ -23,7 +24,11 @@ it("validates chips, keeps a cancelled widening draft and supports discard and s
       setBrowserAccess: set,
     },
   });
-  render(<AccessTab />);
+  render(
+    <MemoryRouter>
+      <AccessTab />
+    </MemoryRouter>,
+  );
   const input = screen.getByLabelText("Add to Open without asking");
   await waitFor(() => expect(input).not.toBeDisabled());
   fireEvent.change(input, { target: { value: "https://example.com/path" } });
@@ -59,7 +64,11 @@ it("bounds the number of remembered addresses even for a single server", async (
       browserRememberedForget: vi.fn(),
     },
   });
-  render(<AccessTab />);
+  render(
+    <MemoryRouter>
+      <AccessTab />
+    </MemoryRouter>,
+  );
   const returnToFirstPage = await expectSettingsPages("Remembered address pages", rowText);
   returnToFirstPage();
   expect(screen.getByText("This server")).toBeInTheDocument();
@@ -82,7 +91,11 @@ it("forgets a remembered grant without offering a renderer re-grant", async () =
       browserRememberedForget: forget,
     },
   });
-  render(<AccessTab />);
+  render(
+    <MemoryRouter>
+      <AccessTab />
+    </MemoryRouter>,
+  );
   await screen.findByText("localhost:8000");
   fireEvent.click(screen.getByRole("button", { name: "Forget" }));
   await waitFor(() =>

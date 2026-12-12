@@ -9,6 +9,7 @@ from fastapi import HTTPException
 from omnigent.entities import SessionPeerMessage
 from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.sdk_peer_delivery import sdk_attempt_reason
+from omnigent.server.feature_flags import FeatureFlags
 from omnigent.server.routes._sessions import orchestration
 from omnigent.server.routes._sessions.helpers import _build_new_item
 from omnigent.server.schemas import SessionEventInput
@@ -42,6 +43,8 @@ def test_sdk_receipt_requires_bound_runner_and_current_attempt(outcome, state):
     peers = MagicMock()
     peers.get.return_value = record
     client = _make_client(store, peer_message_store=peers)
+    # Runner-token posts read the deployment flags for agent session scope.
+    client.app.state.feature_flags = FeatureFlags()
     body = {
         "type": "sdk_peer_delivery_receipt",
         "data": {

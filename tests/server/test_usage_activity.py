@@ -8,7 +8,7 @@ import httpx
 import pytest
 from fastapi import FastAPI
 
-from omnigent.server.agent_quota import AgentQuotaService
+from omnigent.server.agent_quota import AgentQuotaService, QuotaContext
 from omnigent.server.routes.agent_quota import create_agent_quota_router
 from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -987,6 +987,37 @@ def test_error_thresholds_and_expiry(failed, level):
     assert error_mark(rows, HOUR + 7200, True, MarkSettings()) is None
     assert error_mark([row(requests=19, failed=10)], NOW, True, MarkSettings()) is None
     assert error_mark([row()], NOW, True, MarkSettings()) is None
+
+
+def test_board_marks_fold_once_and_selection_skips_them(service, monkeypatch):
+    windows = [
+        {
+            "id": "7d",
+            "kind": "weekly",
+            "percent_used": 10,
+            "window_minutes": 10080,
+            "resets_at": NOW + 86400,
+        }
+    ]
+    activity = [{"hour": HOUR, "model": "m", "requests": 20, "failed": 4, "tokens": 100}]
+    report(service, windows=windows, activity=activity)
+    calls = {"overview": 0, "activity": 0}
+    for name in calls:
+        original = getattr(service, name)
+
+        def counted(*args, _name=name, _original=original, **kwargs):
+            calls[_name] += 1
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(service, name, counted)
+
+    tile = next(a for a in service.overview(OWNER, now=NOW).accounts if a.id == "gateway")
+    assert tile.mark is not None and tile.mark["level"] == "serious"
+    assert calls == {"overview": 1, "activity": 1}
+
+    calls.update(overview=0, activity=0)
+    service.pool_readings(QuotaContext(OWNER, None), now=NOW)
+    assert calls == {"overview": 1, "activity": 0}
 
 
 def test_report_replaces_activity_keeps_ownership_and_reports_issues(service):

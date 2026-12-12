@@ -38,6 +38,16 @@ def test_speed_migration_roundtrip(db_uri):
         script = ScriptDirectory.from_config(config)
         heads = script.get_heads()
         assert len(heads) == 1
+        mergepoint = script.get_revision(heads[0])
+        while isinstance(mergepoint.down_revision, str):
+            mergepoint = script.get_revision(mergepoint.down_revision)
+        merge_parents = mergepoint.down_revision or ()
+        sibling_heads = {
+            rev
+            for rev in merge_parents
+            if "a80c20261202"
+            not in {node.revision for node in script.iterate_revisions(rev, "base")}
+        }
         lineage = {revision.revision for revision in script.iterate_revisions(heads[0], "base")}
         assert "a67c20261112" in lineage
         assert script.get_revision("a67c20261112").down_revision == "a65c20261112"
@@ -97,12 +107,11 @@ def test_speed_migration_roundtrip(db_uri):
                 sa.event.remove(engine, "before_cursor_execute", fail_rename)
             with engine.connect() as connection:
                 assert connection.execute(sa.select(migrated)).mappings().all() == [payload]
-                assert (
+                assert set(
                     connection.execute(
                         sa.text("SELECT version_num FROM alembic_version")
-                    ).scalar_one()
-                    == "a80c20261202"
-                )
+                    ).scalars()
+                ) - sibling_heads == {"a80c20261202"}
             assert "_usage_speed_points_new" not in sa.inspect(engine).get_table_names()
 
         with engine.begin() as connection:
@@ -117,7 +126,9 @@ def test_speed_migration_roundtrip(db_uri):
         )
         version = sa.Table("alembic_version", sa.MetaData(), autoload_with=engine)
         with engine.connect() as connection:
-            assert connection.execute(sa.select(version)).scalar_one() == "a80c20261202"
+            assert set(connection.execute(sa.select(version)).scalars()) - sibling_heads == {
+                "a80c20261202"
+            }
             assert (
                 connection.execute(sa.select(sa.func.count()).select_from(migrated)).scalar_one()
                 == 3
@@ -140,6 +151,12 @@ def test_speed_migration_roundtrip(db_uri):
                 sa.event.remove(engine, "before_cursor_execute", capture_ddl)
             assert ddl == []
             with engine.connect() as connection:
-                assert connection.scalar(sa.select(version.c.version_num)) == heads[0]
+                # The linear release head preflights before any stamp changes.
+                # When the join itself is the head, its parents remain stamped.
+                expected_stamps = (
+                    set(merge_parents) if heads[0] == mergepoint.revision else {heads[0]}
+                )
+                stamps = set(connection.execute(sa.select(version)).scalars())
+                assert stamps == expected_stamps
     finally:
         _alembic_command(db_uri, migration_engine, "upgrade", "head")

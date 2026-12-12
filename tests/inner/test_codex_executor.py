@@ -8099,6 +8099,108 @@ def test_populate_codex_home_config_minimal_mode_skips_plugins_cache(tmp_path: P
     assert not (target / "plugins" / "cache").exists()
 
 
+def test_minimal_codex_home_uses_omnigent_zone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    route_dir = tmp_path / ".cxrouter"
+    route_dir.mkdir()
+    (route_dir / "routes.toml").write_text("")
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "config.toml").write_text('openai_base_url = "http://127.0.0.1:15731/codex"\n')
+    target = tmp_path / "target"
+    target.mkdir()
+    _populate_codex_home_config(target, source, minimal_config=True)
+    assert tomllib.loads((target / "config.toml").read_text())["openai_base_url"] == (
+        "http://127.0.0.1:15731/codex/omnigent"
+    )
+
+
+def test_reused_minimal_codex_home_upgrades_omnigent_zone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    route_dir = tmp_path / ".cxrouter"
+    route_dir.mkdir()
+    (route_dir / "routes.toml").write_text("")
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "config.toml").write_text('openai_base_url = "http://127.0.0.1:15731/codex"\n')
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "config.toml").write_text('openai_base_url = "http://127.0.0.1:15731/codex"\n')
+    _populate_codex_home_config(target, source, minimal_config=True)
+    assert tomllib.loads((target / "config.toml").read_text())["openai_base_url"] == (
+        "http://127.0.0.1:15731/codex/omnigent"
+    )
+
+
+def test_reused_minimal_codex_home_zones_without_source_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    route_dir = tmp_path / ".cxrouter"
+    route_dir.mkdir()
+    (route_dir / "routes.toml").write_text("")
+    for index, create_source_dir in enumerate((True, False)):
+        source = tmp_path / f"missing-source-{index}"
+        if create_source_dir:
+            source.mkdir()
+        target = tmp_path / f"target-{index}"
+        target.mkdir()
+        (target / "config.toml").write_text('openai_base_url = "http://127.0.0.1:15731/codex"\n')
+        _populate_codex_home_config(target, source, minimal_config=True)
+        assert tomllib.loads((target / "config.toml").read_text())["openai_base_url"] == (
+            "http://127.0.0.1:15731/codex/omnigent"
+        )
+
+
+def test_codex_copy_fallback_uses_omnigent_zone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    route_dir = tmp_path / ".cxrouter"
+    route_dir.mkdir()
+    (route_dir / "routes.toml").write_text("")
+    source = tmp_path / "source"
+    source.mkdir()
+    linked_source = tmp_path / "linked-config.toml"
+    original_bytes = b'openai_base_url = "http://127.0.0.1:15731/codex"'
+    linked_source.write_bytes(original_bytes)
+    (source / "config.toml").symlink_to(linked_source)
+    target = tmp_path / "target"
+    target.mkdir()
+    _populate_codex_home_config(target, source)
+    assert tomllib.loads((target / "config.toml").read_text())["openai_base_url"] == (
+        "http://127.0.0.1:15731/codex/omnigent"
+    )
+    assert linked_source.read_bytes() == original_bytes
+
+
+def test_copy_codex_config_with_zone_stages_single_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.inner import codex_executor
+    from omnigent.util.codex_home_lock import home_lock
+
+    source_file = tmp_path / "source.toml"
+    initial_url = "https://initial.example/codex"
+    source_file.write_text(f'openai_base_url = "{initial_url}"\n')
+    dest_path = tmp_path / "dest.toml"
+
+    def _mutate_source_after_first_read(document: object) -> bool:
+        source_file.write_text('openai_base_url = "http://127.0.0.1:15731/codex"\n')
+        return False
+
+    monkeypatch.setattr(
+        codex_executor, "apply_codex_omnigent_zone", _mutate_source_after_first_read
+    )
+    with home_lock(dest_path):
+        codex_executor._copy_codex_config_with_zone(source_file, dest_path)
+    assert tomllib.loads(dest_path.read_text())["openai_base_url"] == initial_url
+
+
 def test_populate_codex_home_config_minimal_mode_keeps_only_provider_routing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -11251,36 +11353,77 @@ async def test_codex_home_private_mode_refusal_is_posix_only(
         spawn.assert_awaited_once()
 
 
-def test_run_turn_cli_config_uses_binary_default_until_model_picked():
-    """Keep a spec alias out of cli-config turns, but honor the next explicit pick."""
+@pytest.mark.parametrize(
+    ("spec_model", "request_model", "compatible_provider", "expected_model"),
+    [
+        (None, None, True, None),
+        ("native-model-alias", None, True, None),
+        ("system.ai.example-model", None, True, "system.ai.example-model"),
+        ("databricks-example-model", None, True, "databricks-example-model"),
+        ("databricks/databricks-example-model", None, True, "databricks/databricks-example-model"),
+        (
+            "system.ai.example-default",
+            "system.ai.example-selected",
+            True,
+            "system.ai.example-selected",
+        ),
+        ("system.ai.example-default", "native-model-alias", True, None),
+        ("system.ai.example-model", None, False, None),
+    ],
+)
+def test_run_turn_cli_config_preserves_databricks_model_selection(
+    spec_model: str | None,
+    request_model: str | None,
+    compatible_provider: bool,
+    expected_model: str | None,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Explicit Databricks models survive the provider pin; native aliases use CLI defaults."""
 
-    async def _t():
-        fake_session = _FakeAppSession(
-            [[TurnComplete(response="done")], [TurnComplete(response="done")]]
-        )
+    monkeypatch.setenv("HOME", str(tmp_path))
+    codex_home = tmp_path / "custom-codex"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    )
+    endpoint = (
+        "https://workspace.ai-gateway.example.test/codex/v1"
+        if compatible_provider
+        else "https://gateway.example.com/codex/v1"
+    )
+    (codex_home / "config.toml").write_text(
+        'model_provider = "Other"\n'
+        '[model_providers.Other]\nbase_url = "https://gateway.example.com/codex/v1"\n'
+        f'[model_providers.Databricks]\nbase_url = "{endpoint}"\n'
+    )
+
+    async def run() -> None:
+        fake_session = _FakeAppSession([[TurnComplete(response="done")]])
+        factory = Mock(return_value=fake_session)
         executor = CodexExecutor(
             codex_path="/bin/echo",
-            model="gpt-5.6",
+            model=spec_model,
             model_provider_override="Databricks",
-            app_session_factory=lambda **kwargs: fake_session,
+            app_session_factory=factory,
         )
-        async for _ in executor.run_turn(
-            [{"role": "user", "content": "hi", "session_id": "s1"}],
-            [],
-            "",
-        ):
-            pass
-        assert fake_session.calls[0]["model"] is None
-        async for _ in executor.run_turn(
-            [{"role": "user", "content": "hi", "session_id": "s1"}],
-            [],
-            "",
-            ExecutorConfig(model="picked"),
-        ):
-            pass
-        assert fake_session.calls[1]["model"] == "picked"
+        try:
+            async for _ in executor.run_turn(
+                [{"role": "user", "content": "hi", "session_id": "s1"}],
+                [],
+                "",
+                ExecutorConfig(model=request_model),
+            ):
+                pass
+            assert fake_session.calls[0]["model"] == expected_model
+            assert (
+                'model_provider="Databricks"' in factory.call_args.kwargs["codex_config_overrides"]
+            )
+        finally:
+            await executor.close_session("s1")
 
-    _run(_t())
+    _run(run())
 
 
 def test_default_factory_wires_fresh_typed_signer_per_session(tmp_path: Path) -> None:
@@ -13077,9 +13220,10 @@ async def test_codex_update_keeps_thread_when_replacement_cannot_start(
 @pytest.fixture
 def disabled_mcp_session(tmp_path, monkeypatch):
     from omnigent import mcp_disabled_servers as disabled
-    from tests._helpers.mcp_disabled_servers import launch_activation
+    from tests._helpers.mcp_disabled_servers import isolate_codex_system_layers, launch_activation
 
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
+    isolate_codex_system_layers(monkeypatch, tmp_path / "etc-codex")
     source_home = tmp_path / "source-codex-home"
     source_home.mkdir()
     monkeypatch.setenv("CODEX_HOME", str(source_home))
@@ -13362,6 +13506,68 @@ async def test_disabled_mcp_not_applied_early_exit_does_not_retry(disabled_mcp_s
         await harness.session.start()
     assert harness.spawns == [("/bin/echo", "app-server", "-c", "base=true")]
     assert RELAUNCH_WITHOUT_OVERRIDES_EVENT not in caplog.text
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Codex reads /etc layers only on POSIX")
+async def test_strict_mcp_refuses_launch_before_spawn(disabled_mcp_session):
+    from omnigent import mcp_disabled_servers as disabled
+    from tests._helpers.mcp_disabled_servers import write_mcp_inheritance
+
+    harness = disabled_mcp_session
+    write_mcp_inheritance({"inherit": False})
+    disabled.CODEX_SYSTEM_CONFIG_PATH.parent.mkdir(parents=True)
+    disabled.CODEX_SYSTEM_CONFIG_PATH.write_text("[mcp_servers.system\n")
+    with pytest.raises(disabled.McpStrictModeError, match="codex launch"):
+        await harness.session.start()
+    assert harness.spawns == []
+
+
+@pytest.mark.parametrize("mixed_switch", [False, True], ids=["strict", "strict-and-switch"])
+async def test_strict_mcp_early_exit_keeps_disables(disabled_mcp_session, caplog, mixed_switch):
+    from omnigent import mcp_disabled_servers as disabled
+    from omnigent.mcp_disabled_servers import RELAUNCH_WITHOUT_OVERRIDES_EVENT
+    from tests._helpers.mcp_disabled_servers import write_mcp_inheritance
+
+    harness = disabled_mcp_session
+    disabled.set_disabled(disabled.ServerKey("codex", "fixture"), mixed_switch)
+    write_mcp_inheritance({"inherit": False, "allow": ["fixture"] if mixed_switch else []})
+    if mixed_switch:
+        with (harness.source_home / "config.toml").open("a") as config:
+            config.write('[mcp_servers.strict_fixture]\ncommand="true"\n')
+
+    async def initialize(*_args, **_kwargs):
+        if mixed_switch and len(harness.spawns) == 2:
+            return {"result": {}}
+        harness.processes[-1].returncode = 1
+        raise BrokenPipeError
+
+    harness.initialize.side_effect = initialize
+    if mixed_switch:
+        await harness.session.start()
+        baseline = (
+            "/bin/echo",
+            "app-server",
+            "-c",
+            "base=true",
+            "-c",
+            "mcp_servers.strict_fixture.enabled=false",
+        )
+        assert harness.spawns == [(*baseline, "-c", "mcp_servers.fixture.enabled=false"), baseline]
+        assert caplog.text.count(RELAUNCH_WITHOUT_OVERRIDES_EVENT) == 1
+    else:
+        with pytest.raises(BrokenPipeError):
+            await harness.session.start()
+        assert harness.spawns == [
+            (
+                "/bin/echo",
+                "app-server",
+                "-c",
+                "base=true",
+                "-c",
+                "mcp_servers.fixture.enabled=false",
+            )
+        ]
+        assert RELAUNCH_WITHOUT_OVERRIDES_EVENT not in caplog.text
 
 
 @pytest.mark.parametrize("active", [None, [], ["codex"]])

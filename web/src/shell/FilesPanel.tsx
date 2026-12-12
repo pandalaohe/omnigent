@@ -10,7 +10,7 @@ import {
   XIcon,
 } from "lucide-react";
 import { CHANGED_SORT_OPTIONS } from "./fileTree/changedSortOptions";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { useParams } from "@/lib/routing";
 import { useSession } from "@/hooks/useSession";
 import { useSandboxStarting } from "@/hooks/useSessionReconnect";
@@ -280,7 +280,7 @@ function unreachableMessage(error: PathUnreachableError): string {
  * Uploaded/attached files are rendered inline in the message thread and are
  * intentionally not listed here.
  */
-export function FilesPanel({
+export const FilesPanel = memo(function FilesPanel({
   conversationId: sessionId,
   onFileSelect,
   flatView,
@@ -601,12 +601,10 @@ export function FilesPanel({
     : null;
   const dataReady = flatView ? changedQuery.data !== undefined : allFilesQuery.data !== undefined;
   const handleScroll = useScrollRestore(scrollRef, scrollKey, dataReady);
-  // An idle-stopped managed sandbox is asleep, not failed: its status stays
-  // idle, and with neither a runner nor a host to read the workspace from, the
-  // lists can't load. Say so rather than "No files in workspace"; a list
-  // cached before it slept still renders.
-  const showAsleepHint = sandboxAsleep && !dataReady;
-  const sandboxWaking = useSandboxStarting(conversationId);
+  // An asleep (idle-stopped) or still-starting sandbox can't serve the lists, so
+  // say so instead of "No files in workspace"; an already-loaded list still renders.
+  const sandboxStarting = useSandboxStarting(conversationId);
+  const showSandboxHint = (sandboxAsleep || sandboxStarting) && !dataReady;
 
   return (
     <div
@@ -821,8 +819,8 @@ export function FilesPanel({
         )}
         onScroll={handleScroll}
       >
-        {showAsleepHint && <RunnerAsleepHint sandboxOffline waking={sandboxWaking} />}
-        {!showAsleepHint && flatView && (
+        {showSandboxHint && <RunnerAsleepHint sandboxOffline waking={sandboxStarting} />}
+        {!showSandboxHint && flatView && (
           <FlatFileList
             files={changedQuery.data?.data}
             {...fileListStatus(changedQuery, envQuery)}
@@ -836,7 +834,7 @@ export function FilesPanel({
             scrollParentRef={scrollRef}
           />
         )}
-        {!showAsleepHint && !flatView && (
+        {!showSandboxHint && !flatView && (
           <FolderTree
             files={allFilesQuery.data?.data}
             {...fileListStatus(allFilesQuery, envQuery)}
@@ -872,4 +870,4 @@ export function FilesPanel({
       </section>
     </div>
   );
-}
+});

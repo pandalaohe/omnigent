@@ -88,6 +88,7 @@ from omnigent.runner.journal_tools import (
     server_workflows_enabled,
 )
 from omnigent.runner.session_requests import remember_session_host
+from omnigent.runner.space_tools import SPACE_TOOL_NAMES, execute_space_tool
 from omnigent.runner.task_board_tools import (
     execute_attention_tool,
     execute_digest_tool,
@@ -188,7 +189,12 @@ from omnigent.tools.builtins.timer import (
 )
 from omnigent.tools.builtins.ui import OpenFileRequest, UiOpenFileTool
 from omnigent.tools.builtins.update_comment import UpdateCommentTool
-from omnigent.tools.builtins.upload_file import UploadFileTool, safe_resolve
+from omnigent.tools.builtins.upload_file import (
+    _OPEN_BENEATH_SUPPORTED,
+    UploadFileTool,
+    safe_open,
+    safe_resolve,
+)
 from omnigent.util.reasoning_effort import validate_effort_for_harness
 from omnigent.util.session_lifecycle import (
     CLOSED_LABEL_KEY,
@@ -294,6 +300,11 @@ _SESSION_WRAPPER_LABEL_KEY = "omnigent.wrapper"
 # still fails out promptly. Guarded by tests/test_ask_timeout_infinite.py.
 _ASK_GATE_DELIVERY_READ_TIMEOUT_S: float = 86400.0
 _ASK_GATE_DELIVERY_TIMEOUT = httpx.Timeout(_ASK_GATE_DELIVERY_READ_TIMEOUT_S, connect=30.0)
+# A busy server can take over 30s to create a session, and giving up first may
+# strand it with no safe retry. The read matches the five-minute child startup
+# budget below (_SESSION_CREATE_FINALIZE_TIMEOUT_S).
+_SESSION_CREATE_READ_TIMEOUT_S = 300.0
+_SESSION_CREATE_TIMEOUT = httpx.Timeout(60.0, read=_SESSION_CREATE_READ_TIMEOUT_S)
 
 # Read timeouts for the two MCP-proxy hops that carry a tool call back to the
 # runner (runner → Omnigent server → runner). ``sys_os_shell`` accepts caller-provided
@@ -394,7 +405,6 @@ _HOST_RESTART_TOOLS = frozenset({"sys_host_restart"})
 # the agent's budget.
 _AGENT_CREATE_HEADERS = {CREATE_ORIGIN_HEADER: CREATE_ORIGIN_AGENT}
 # The relay leaves response headroom above this five-minute startup budget.
-_SESSION_CREATE_TIMEOUT = httpx.Timeout(60.0, read=300.0)
 _SESSION_CREATE_TOOL_TIMEOUT_S = 305.0
 _SESSION_CREATE_FINALIZE_TIMEOUT_S = 300.0
 _SESSION_START_DEADLINE: ContextVar[float | None] = ContextVar(
@@ -697,6 +707,15 @@ _SESSION_CHOICE_TOOLS = frozenset(
     {"sys_session_choice_read", "sys_session_choice_update", "sys_quota_floor"}
 )
 _KEEP_WARM_TOOLS = frozenset({"sys_keep_warm_read", "sys_keep_warm_update"})
+_MCP_SERVICE_TOOLS = frozenset(
+    {
+        "sys_mcp_service_list",
+        "sys_mcp_service_get",
+        "sys_mcp_service_test",
+        "sys_mcp_service_upsert",
+        "sys_mcp_service_delete",
+    }
+)
 _STANDING_APPROVAL_TOOLS = frozenset(
     {"sys_standing_approval", "sys_standing_pass", "sys_standing_approval_read"}
 )
@@ -718,6 +737,9 @@ _SCHEDULED_TASK_TOOLS = frozenset(
 # Priority 5l.2: The session journal — the runner proxies the server's
 # /v1/sessions/{id}/journal routes (see omnigent/runner/journal_tools.py).
 _JOURNAL_TOOLS = JOURNAL_TOOL_NAMES
+# Spaces: the runner proxies the server's /v1/spaces routes
+# (see omnigent/runner/space_tools.py). Registered when the server enables spaces.
+_SPACE_TOOLS = SPACE_TOOL_NAMES
 # Priority 5l.2: Owner Inbox — the runner proxies /v1/inbox/items. Registered
 # only for agents that opt into ``tool_groups.user_inbox``.
 _USER_INBOX_TOOLS = frozenset({"sys_user_inbox_post", "sys_user_inbox_list"})
@@ -814,14 +836,19 @@ _NATIVE_RELAY_BUILTIN_TOOLS = (
     | _PROJECT_SETTINGS_TOOLS
     | _SESSION_CHOICE_TOOLS
     | _KEEP_WARM_TOOLS
+    | _MCP_SERVICE_TOOLS
     | _STANDING_APPROVAL_TOOLS
     | _APPROVAL_ANSWER_TOOLS
     | _SCHEDULED_TASK_TOOLS
     | _JOURNAL_TOOLS
+    | _SPACE_TOOLS
     | _USER_INBOX_TOOLS
     | _TASK_BOARD_TOOLS
     | _MEMORY_TOOLS
     | _TERMINAL_TOOLS
+    # A timer's wake reaches a native session as a message does, and a saved one
+    # outlives the CLI's own background waits.
+    | _TIMER_TOOLS
     # ``browser_*`` must ride the native relay: the Omnigent desktop app
     # runs native (claude/codex/pi) sessions, which ignore ``request.tools``
     # and see ONLY this relay surface — without this union member the
@@ -1457,6 +1484,7 @@ _ALL_LOCAL_TOOLS = (
     | _PROJECT_SETTINGS_TOOLS
     | _SESSION_CHOICE_TOOLS
     | _KEEP_WARM_TOOLS
+    | _MCP_SERVICE_TOOLS
     | _STANDING_APPROVAL_TOOLS
     | _APPROVAL_ANSWER_TOOLS
     | _SCHEDULED_TASK_TOOLS
@@ -1467,6 +1495,7 @@ _ALL_LOCAL_TOOLS = (
     # the elicitation, so the call must never be relayed upstream.
     | _ASK_USER_TOOLS
     | _JOURNAL_TOOLS
+    | _SPACE_TOOLS
     | _USER_INBOX_TOOLS
     | _TASK_BOARD_TOOLS
     | _MEMORY_TOOLS
@@ -1497,6 +1526,17 @@ def get_call_id(event: _JsonObject) -> str:
     """Extract the call_id from an action_required event."""
     call_id = _event_item(event).get("call_id")
     return call_id if isinstance(call_id, str) else ""
+
+
+def get_item_id(event: _JsonObject) -> str:
+    """Extract the output item ID of an action_required event, ``""`` when it has none.
+
+    The harness mints it once per tool invocation, so it tells apart two invocations
+    that share a call ID (a harness can derive call IDs from the call's content), while a
+    redelivered event keeps it.
+    """
+    item_id = _event_item(event).get("id")
+    return item_id if isinstance(item_id, str) else ""
 
 
 def get_arguments(event: _JsonObject) -> str:
@@ -9398,6 +9438,226 @@ async def _uncertain_control_write(
     return json.dumps(result)
 
 
+_SAFE_MCP_ADMIN_FIELDS = frozenset(
+    {
+        "id",
+        "title",
+        "description",
+        "url",
+        "auth",
+        "header",
+        "header_format",
+        "secret",
+        "clear_secret",
+        "token_env",
+        "oauth",
+        "oauth.authorize_url",
+        "oauth.token_url",
+        "oauth.client_id",
+        "oauth.client_secret",
+        "oauth.clear_client_secret",
+        "oauth.client_secret_env",
+        "oauth.registration_url",
+        "oauth.dynamic_registration",
+        "oauth.scopes",
+        "oauth.resource",
+        "tools",
+        "default",
+        "timeout",
+        "allow_http",
+    }
+)
+_MCP_ADMIN_STATUS_CODES: dict[int, str] = {
+    400: "invalid_request",
+    403: "forbidden",
+    404: "not_found",
+    409: "conflict",
+    422: "validation_failed",
+    502: "upstream_failed",
+    503: "storage_unavailable",
+}
+
+
+_MCP_SECRET_UI_GUIDANCE = (
+    "Agent tools cannot accept raw API keys or OAuth client secrets. "
+    "Ask the user to enter or replace the secret directly in Settings -> MCP."
+)
+
+
+def _sanitized_mcp_admin_error(resp: httpx.Response) -> str:
+    """Return a credential-safe error payload for failed MCP admin REST calls.
+
+    Never forwards arbitrary server message strings, raw response text, or
+    rejected input values back into agent tool output.
+    """
+    code = _MCP_ADMIN_STATUS_CODES.get(resp.status_code, "request_failed")
+    payload: dict[str, object] = {"error": code, "status": resp.status_code}
+    try:
+        body = resp.json()
+    except ValueError:
+        return json.dumps(payload)
+    if isinstance(body, dict):
+        detail = body.get("detail")
+        invalid_fields: list[str] = []
+        if isinstance(detail, dict) and isinstance(detail.get("field_errors"), dict):
+            for key in detail["field_errors"]:
+                if isinstance(key, str) and key in _SAFE_MCP_ADMIN_FIELDS:
+                    invalid_fields.append(key)
+        elif isinstance(detail, list):
+            for item in detail:
+                if not isinstance(item, dict):
+                    continue
+                loc = item.get("loc")
+                if not isinstance(loc, list):
+                    continue
+                parts = [str(p) for p in loc if isinstance(p, str) and p != "body"]
+                joined = ".".join(parts)
+                if joined in _SAFE_MCP_ADMIN_FIELDS and joined not in invalid_fields:
+                    invalid_fields.append(joined)
+        if invalid_fields:
+            deduped = sorted(dict.fromkeys(invalid_fields))
+            payload["invalid_fields"] = deduped
+            if any(field in {"secret", "oauth.client_secret"} for field in deduped):
+                payload["next_step"] = _MCP_SECRET_UI_GUIDANCE
+    return json.dumps(payload)
+
+
+async def _execute_mcp_service_tool(
+    tool_name: str,
+    arguments: str,
+    *,
+    server_client: httpx.AsyncClient | None,
+    conversation_id: str | None = None,
+) -> str:
+    """Proxy admin MCP service REST endpoints without exposing secret values."""
+    if server_client is None:
+        return json.dumps({"error": f"{tool_name} requires server access"})
+    req_headers = {"X-Omnigent-Conversation-Id": conversation_id} if conversation_id else {}
+    try:
+        args = json.loads(arguments) if arguments.strip() else {}
+        if not isinstance(args, dict):
+            raise ValueError("arguments must be an object")
+        from urllib.parse import quote
+
+        if tool_name == "sys_mcp_service_list":
+            if args.keys() - {"include_env_names"}:
+                raise ValueError("unexpected arguments for sys_mcp_service_list")
+            resp = await server_client.get(
+                "/v1/mcp-registry/admin/services", headers=req_headers, timeout=60.0
+            )
+            if resp.status_code != 200:
+                return _sanitized_mcp_admin_error(resp)
+            payload = resp.json()
+            if args.get("include_env_names"):
+                env_resp = await server_client.get(
+                    "/v1/mcp-registry/admin/env-names", headers=req_headers, timeout=60.0
+                )
+                if env_resp.status_code == 200:
+                    payload["env_names"] = env_resp.json().get("names", [])
+            return json.dumps(payload)
+
+        if tool_name == "sys_mcp_service_get":
+            if args.keys() != {"service_id"}:
+                raise ValueError("sys_mcp_service_get requires 'service_id'")
+            service_id = args["service_id"]
+            if not isinstance(service_id, str) or not service_id.strip():
+                raise ValueError("service_id must be a non-empty string")
+            resp = await server_client.get(
+                f"/v1/mcp-registry/admin/services/{quote(service_id.strip(), safe='')}",
+                headers=req_headers,
+                timeout=60.0,
+            )
+            if resp.status_code != 200:
+                return _sanitized_mcp_admin_error(resp)
+            return json.dumps(resp.json())
+
+        if tool_name == "sys_mcp_service_test":
+            if "secret" in args:
+                return json.dumps(
+                    {
+                        "error": "secret_not_allowed_in_tool",
+                        "message": _MCP_SECRET_UI_GUIDANCE,
+                    }
+                )
+            allowed_test = {
+                "service_id",
+                "url",
+                "auth",
+                "header",
+                "header_format",
+                "token_env",
+                "timeout",
+                "allow_http",
+            }
+            if args.keys() - allowed_test:
+                raise ValueError("unexpected arguments for sys_mcp_service_test")
+            body = dict(args)
+            if "service_id" in body:
+                body["id"] = body.pop("service_id")
+            resp = await server_client.post(
+                "/v1/mcp-registry/admin/services/test",
+                json=body,
+                headers=req_headers,
+                timeout=310.0,
+            )
+            if resp.status_code != 200:
+                return _sanitized_mcp_admin_error(resp)
+            return json.dumps(resp.json())
+
+        if tool_name == "sys_mcp_service_upsert":
+            oauth_arg = args.get("oauth")
+            if "secret" in args or (isinstance(oauth_arg, dict) and "client_secret" in oauth_arg):
+                return json.dumps(
+                    {
+                        "error": "secret_not_allowed_in_tool",
+                        "message": _MCP_SECRET_UI_GUIDANCE,
+                    }
+                )
+            service_id = args.get("service_id")
+            if not isinstance(service_id, str) or not service_id.strip():
+                raise ValueError("sys_mcp_service_upsert requires 'service_id'")
+            sid = service_id.strip()
+            if args.get("takeover_file") is True:
+                if args.keys() - {"service_id", "takeover_file"}:
+                    raise ValueError("takeover_file cannot be combined with other service fields")
+                resp = await server_client.post(
+                    f"/v1/mcp-registry/admin/services/{quote(sid, safe='')}/takeover",
+                    headers=req_headers,
+                    timeout=60.0,
+                )
+            else:
+                body = {k: v for k, v in args.items() if k not in {"service_id", "takeover_file"}}
+                resp = await server_client.put(
+                    f"/v1/mcp-registry/admin/services/{quote(sid, safe='')}",
+                    json=body,
+                    headers=req_headers,
+                    timeout=60.0,
+                )
+            if resp.status_code != 200:
+                return _sanitized_mcp_admin_error(resp)
+            return json.dumps(resp.json())
+
+        if tool_name == "sys_mcp_service_delete":
+            if args.keys() != {"service_id"}:
+                raise ValueError("sys_mcp_service_delete requires 'service_id'")
+            service_id = args["service_id"]
+            if not isinstance(service_id, str) or not service_id.strip():
+                raise ValueError("service_id must be a non-empty string")
+            resp = await server_client.delete(
+                f"/v1/mcp-registry/admin/services/{quote(service_id.strip(), safe='')}",
+                headers=req_headers,
+                timeout=60.0,
+            )
+            if resp.status_code != 200:
+                return _sanitized_mcp_admin_error(resp)
+            return json.dumps(resp.json())
+
+        raise ValueError(f"unsupported MCP service tool {tool_name!r}")
+    except (ValueError, httpx.HTTPError) as exc:
+        # Never echo raw arguments (may contain secrets) in error strings.
+        return json.dumps({"error": f"{tool_name}: {type(exc).__name__}"})
+
+
 async def _execute_instruction_layer_tool(
     tool_name: str,
     arguments: str,
@@ -9793,6 +10053,8 @@ _SCHEDULED_TASK_CREATE_FIELDS = (
     "speed",
     "permission_mode",
     "max_cost_usd",
+    "max_retries",
+    "overlap_mode",
     "mcp_services",
     "session_mode",
     "session_id",
@@ -9816,6 +10078,8 @@ _SCHEDULED_TASK_UPDATE_FIELDS = (
     "permission_mode",
     "mcp_services",
     "max_cost_usd",
+    "max_retries",
+    "overlap_mode",
     "session_mode",
     "session_id",
     "workspace",
@@ -9829,6 +10093,10 @@ _SCHEDULED_TASK_UPDATE_FIELDS = (
 _SCHEDULED_TASK_UUID_RE = re.compile(r"^[0-9a-fA-F]{32}$")
 # IDs a deployment allocates in another form, limited to characters safe in one path segment.
 _SCHEDULED_TASK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+_RETRIES_TURNED_OFF = (
+    "has automatic retries turned off; omit max_retries, or send 0, which on an update "
+    "clears the number the task has saved"
+)
 # Optional fields an older server forbids, the ``/v1/info`` flag that admits
 # them, and how to retry without them.
 _SCHEDULED_TASK_GATED_FIELDS = (
@@ -9850,7 +10118,18 @@ _SCHEDULED_TASK_GATED_FIELDS = (
         "exactly '/workflow Run the saved workflow \"<name>\" (ID <id>).', optionally "
         "followed by a blank line and this run's details",
     ),
+    (
+        ("max_retries",),
+        "scheduled_task_retries",
+        "does not support max_retries; omit it: a new task then runs without automatic "
+        "retries, and an update keeps the number the task has",
+    ),
 )
+
+
+# Optional fields whose values an older server may not accept, and the ``/v1/info`` list
+# of the values it does.
+_SCHEDULED_TASK_GATED_VALUES = (("overlap_mode", "scheduled_task_overlap_modes"),)
 
 
 async def _scheduled_task_session_fields_refusal(
@@ -9869,13 +10148,38 @@ async def _scheduled_task_session_fields_refusal(
         for fields, capability, reason in _SCHEDULED_TASK_GATED_FIELDS
         if any(field in payload for field in fields)
     ]
-    if not gated:
+    gated_values = [
+        (field, capability)
+        for field, capability in _SCHEDULED_TASK_GATED_VALUES
+        if field in payload
+    ]
+    if not gated and not gated_values:
         return None
     info = await get_info()
     advertised = info.json() if info.status_code < 400 else {}
     for capability, reason in gated:
-        if advertised.get(capability) is not True:
-            return json.dumps({"error": f"{tool_name}: this Omnigent server {reason}"})
+        if advertised.get(capability) is True:
+            continue
+        if capability == "scheduled_task_retries" and advertised.get(capability) is False:
+            # The server knows the field and has retries turned off: it still takes 0,
+            # which clears the number a task has saved.
+            if type(payload.get("max_retries")) is int and payload["max_retries"] == 0:
+                continue
+            reason = _RETRIES_TURNED_OFF
+        return json.dumps({"error": f"{tool_name}: this Omnigent server {reason}"})
+    for field, capability in gated_values:
+        accepted = advertised.get(capability)
+        if not isinstance(accepted, list) or not accepted:
+            return json.dumps(
+                {"error": f"{tool_name}: this Omnigent server does not support {field}; omit it"}
+            )
+        if payload[field] not in accepted:
+            return json.dumps(
+                {
+                    "error": f"{tool_name}: this Omnigent server does not support {field} "
+                    f"{payload[field]!r}; it accepts {', '.join(map(repr, accepted))}"
+                }
+            )
     return None
 
 
@@ -11730,17 +12034,40 @@ def _agent_bundle_filename(
         ``"researcher"``.
     :param agent_version: Agent version from the ``X-Agent-Version``
         header, e.g. ``"3"``.
-    :returns: A safe bare filename, or ``None`` when ``dest_filename``
-        contains a path separator or is ``"."`` / ``".."``.
+    :returns: A safe bare filename, or ``None`` for an invalid caller or header value.
     """
-    if isinstance(dest_filename, str) and dest_filename:
-        if "/" in dest_filename or "\\" in dest_filename or dest_filename in (".", ".."):
-            return None
-        return dest_filename
     safe_name = (
         "".join(c if c.isalnum() or c in {"-", "_"} else "_" for c in agent_name) or "agent"
     )
-    return f"{safe_name}-v{agent_version}.tar.gz"
+    filename = (
+        dest_filename
+        if isinstance(dest_filename, str) and dest_filename
+        else f"{safe_name}-v{agent_version}.tar.gz"
+    )
+    if "/" in filename or "\\" in filename or "\x00" in filename or filename in (".", ".."):
+        return None
+    return filename
+
+
+def _write_agent_bundle(directory: Path, filename: str, content: bytes) -> None:
+    """Write a validated bare filename without following a destination symlink."""
+    from omnigent.inner.os_env import _DIR_TRAVERSE_FLAGS
+
+    directory_fd = os.open(directory, _DIR_TRAVERSE_FLAGS | os.O_NOFOLLOW)
+    try:
+        file_fd = os.open(
+            filename,
+            os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+            0o666,
+            dir_fd=directory_fd,
+        )
+        with os.fdopen(file_fd, "wb") as file:
+            if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+                raise ValueError("Agent bundle destination is not a regular file")
+            file.truncate(0)
+            file.write(content)
+    finally:
+        os.close(directory_fd)
 
 
 async def _agent_download_via_rest(
@@ -11803,18 +12130,20 @@ async def _agent_download_via_rest(
     assert spec.cwd is not None
     cwd = Path(spec.cwd)
     await asyncio.to_thread(cwd.mkdir, parents=True, exist_ok=True)
-    # Resolve symlinks on the realized cwd and confirm the destination
-    # stays within it before writing. ``filename`` is already a bare name
-    # (``_agent_bundle_filename`` rejects separators), but a symlinked cwd
-    # could still redirect the write outside the sandbox — realpath the
-    # parent and check containment, matching the sys_os_write pattern.
+    # Retain the containment check for the path-based platform fallback.
     resolved_cwd = cwd.resolve()
     dest = (resolved_cwd / filename).resolve()
     if not dest.is_relative_to(resolved_cwd):
         return json.dumps(
             {"error": "sys_agent_download resolved destination escapes the working directory"}
         )
-    await asyncio.to_thread(dest.write_bytes, resp.content)
+    try:
+        if _OPEN_BENEATH_SUPPORTED:
+            await asyncio.to_thread(_write_agent_bundle, resolved_cwd, filename, resp.content)
+        else:
+            await asyncio.to_thread(dest.write_bytes, resp.content)
+    except (OSError, ValueError) as exc:
+        return json.dumps({"error": f"sys_agent_download failed: {exc}"})
     return json.dumps(
         {
             "path": str(dest),
@@ -11939,7 +12268,9 @@ def _scan_local_agent_configs_legacy(configs_dir: Path) -> list[_JsonObject]:
     if not configs_dir.is_dir():
         return []
     entries: list[_JsonObject] = []
-    for path in sorted(configs_dir.glob("*.yaml")):
+    for path in sorted(configs_dir.iterdir()):
+        if not path.name.endswith(".yaml"):
+            continue
         try:
             checked = _checked_legacy_entry(workspace, path)
             if not checked.is_file():
@@ -13520,6 +13851,16 @@ async def _collect_global_sessions(
                 "created_by_session_id": (_string_mapping(r.get("labels")) or {}).get(
                     CREATED_BY_SESSION_LABEL_KEY
                 ),
+                # Unix seconds, as sys_session_get_info reports them, so an agent can
+                # keep only sessions active within a time window.
+                **{
+                    key: r[source]
+                    for key, source in (
+                        ("created_at", "created_at"),
+                        ("last_activity_at", "updated_at"),
+                    )
+                    if isinstance(r.get(source), (int, float))
+                },
                 # Only an archive-inclusive listing can return archived rows.
                 **({"archived": r.get("archived") is True} if include_archived else {}),
                 # Every "mine" row is the caller's; elsewhere an agent must be
@@ -14021,6 +14362,7 @@ async def execute_tool(
     skill_bundle_dir: Path | None = None,
     wake_on_async_result: AsyncResultWake | None = None,
     call_id: str | None = None,
+    invocation_id: str | None = None,
     caller_user_id: str | None = None,
     session_workspace: Path | UnknownSessionWorkspace | None = None,
     permission_tiers: PermissionTierRuntime | None = None,
@@ -14060,6 +14402,9 @@ async def execute_tool(
         runner can wake a session that is no longer in a turn.
     :param call_id: The harness's tool call ID, when the caller has one; the
         journal tools key their writes on it.
+    :param invocation_id: The harness's output item ID for this call (see
+        :func:`get_item_id`), when the caller has one; the space tools key derived
+        operation IDs on it.
     :param session_workspace: The session's own server-stored workspace, e.g.
         ``Path("/repo")``; ``None`` when it has none, or
         :data:`UNKNOWN_SESSION_WORKSPACE` when it could not be read. Bounds
@@ -14437,6 +14782,13 @@ async def execute_tool(
             output = await _execute_keep_warm_tool(
                 tool_name, arguments, server_client=server_client
             )
+        elif tool_name in _MCP_SERVICE_TOOLS:
+            output = await _execute_mcp_service_tool(
+                tool_name,
+                arguments,
+                server_client=server_client,
+                conversation_id=conversation_id,
+            )
         elif tool_name in _PROJECT_SETTINGS_TOOLS:
             output = await _execute_project_settings_tool(
                 tool_name, arguments, server_client=server_client
@@ -14476,6 +14828,15 @@ async def execute_tool(
                 conversation_id=conversation_id,
                 call_id=call_id,
                 publish_event=publish_event,
+            )
+        elif tool_name in _SPACE_TOOLS:
+            output = await execute_space_tool(
+                tool_name,
+                arguments,
+                server_client=server_client,
+                conversation_id=conversation_id,
+                call_id=call_id,
+                invocation_id=invocation_id,
             )
         elif tool_name in _USER_INBOX_TOOLS:
             output = await _execute_user_inbox_tool(
@@ -14649,6 +15010,7 @@ async def dispatch_tool_locally(
     wake_on_async_result: AsyncResultWake | None = None,
     caller_user_id: str | None = None,
     permission_tiers: PermissionTierRuntime | None = None,
+    invocation_id: str | None = None,
 ) -> str:
     """Execute a tool once and POST its result to the harness.
 
@@ -14678,6 +15040,8 @@ async def dispatch_tool_locally(
         ``execute_tool`` for the skill registry.
     :param wake_on_async_result: Forwarded to ``execute_tool`` so a
         ``sys_call_async`` result can wake the session after its turn ends.
+    :param invocation_id: The event's output item ID (:func:`get_item_id`), forwarded
+        to ``execute_tool``.
     :returns: The tool output string.
     """
     if not conversation_id:
@@ -14709,6 +15073,7 @@ async def dispatch_tool_locally(
         skill_bundle_dir=skill_bundle_dir,
         wake_on_async_result=wake_on_async_result,
         call_id=call_id,
+        invocation_id=invocation_id,
         caller_user_id=caller_user_id,
         permission_tiers=permission_tiers,
     )
@@ -14955,17 +15320,22 @@ async def _execute_os_env_tool(
         ``GET …/changes`` endpoint can surface them. ``sys_os_shell``
         is not tracked — shell side-effects cannot be attributed to a
         session.
-    :param resource_registry: Owner of the session's reusable environment;
-        ordinary shells use a separate disposable helper. Scratch-mode calls
-        share their private workspace until the shell retires it. Without a
-        registry (or a session id) each call starts its own helper.
+    :param resource_registry: Owner of the session's reusable environment.
+        Supported Linux shells own separate request lifetimes; other shells
+        use disposable helpers. Scratch calls retain their private workspace
+        until shell retirement. Without a registry each call owns its helper.
     :returns: Serialized tool result string.
     """
-    from omnigent.inner.os_env import _DEFAULT_READ_LIMIT, create_os_environment
+    from omnigent.inner.os_env import (
+        _DEFAULT_READ_LIMIT,
+        create_os_environment,
+        validate_shell_arguments,
+    )
 
     os_env = None
     owns_environment = True
     tool_lease: ToolEnvironmentLease | None = None
+    isolated_shell = False
     completed = False
     try:
         if agent_spec is None and canonicalize_harness(effective_harness) == "claude-sdk":
@@ -14976,6 +15346,12 @@ async def _execute_os_env_tool(
         effective_spec = _effective_runner_os_env_spec(
             agent_spec, conversation_id, runner_workspace
         )
+        if tool_name == SysOsShellTool.name() and effective_spec.type == "caller_process":
+            invalid = validate_shell_arguments(
+                args.get("command", ""), cast("int | None", args.get("timeout"))
+            )
+            if invalid is not None:
+                return json_dumps_transport_safe(invalid)
         model_access = None
         if (
             agent_spec is not None
@@ -15011,7 +15387,6 @@ async def _execute_os_env_tool(
             if (
                 resource_registry is not None
                 and conversation_id is not None
-                and (tool_name != SysOsShellTool.name() or effective_spec.start_in_scratch)
                 and not effective_spec.fork
                 and (
                     effective_spec.sandbox is None
@@ -15020,7 +15395,20 @@ async def _execute_os_env_tool(
             ):
                 # Scratch calls share their private workspace until retirement.
                 # Other shells stay disposable, leaving cached file helpers intact.
-                if permission_tier is not None:
+                if tool_name == SysOsShellTool.name() and not effective_spec.start_in_scratch:
+                    if permission_tier is not None:
+                        tool_lease = await resource_registry.lease_tool_environment(
+                            conversation_id,
+                            effective_spec,
+                            permission_tier=permission_tier,
+                            for_shell=True,
+                        )
+                    else:
+                        tool_lease = await resource_registry.lease_tool_environment(
+                            conversation_id, effective_spec, for_shell=True
+                        )
+                    isolated_shell = tool_lease is not None
+                elif permission_tier is not None:
                     tool_lease = await resource_registry.lease_tool_environment(
                         conversation_id,
                         effective_spec,
@@ -15039,6 +15427,7 @@ async def _execute_os_env_tool(
                     if resource_registry is not None and conversation_id is not None
                     else []
                 )
+                disposable_shell = tool_name == SysOsShellTool.name()
                 if permission_tier is not None:
                     construction = asyncio.create_task(
                         asyncio.to_thread(
@@ -15046,6 +15435,7 @@ async def _execute_os_env_tool(
                             effective_spec,
                             additional_read_roots=additional_read_roots,
                             model_access=model_access,
+                            disposable_shell=disposable_shell,
                             permission_tier=permission_tier,
                         )
                     )
@@ -15056,6 +15446,7 @@ async def _execute_os_env_tool(
                             effective_spec,
                             additional_read_roots=additional_read_roots,
                             model_access=model_access,
+                            disposable_shell=disposable_shell,
                         )
                     )
                 try:
@@ -15135,19 +15526,33 @@ async def _execute_os_env_tool(
                     _path, "modified", conversation_id, lambda: _read_os_env_text(os_env, _path)
                 )
         elif tool_name == SysOsShellTool.name():
-            result = await os_env.shell(
-                command=cast("str", args.get("command", "")),
-                timeout=cast("int | None", args.get("timeout")),
-                env_overrides=(
-                    {"PI_SESSION_ID": conversation_id} if effective_harness == "pi" else None
-                ),
-            )
+            shell_env = {"PI_SESSION_ID": conversation_id} if effective_harness == "pi" else None
+            if isolated_shell:
+                assert tool_lease is not None and tool_lease.shell_launcher is not None
+                result = await os_env.isolated_shell(
+                    command=cast("str", args.get("command", "")),
+                    timeout=cast("int | None", args.get("timeout")),
+                    launcher=tool_lease.shell_launcher,
+                    env_overrides=shell_env,
+                )
+            else:
+                result = await os_env.shell(
+                    command=cast("str", args.get("command", "")),
+                    timeout=cast("int | None", args.get("timeout")),
+                    env_overrides=shell_env,
+                )
         else:
             return f"Error: {tool_name} not implemented"
-        # Shell descendants can outlive a successful command. Retire the whole
-        # tool helper until shell requests have their own complete lifetime boundary.
-        completed = tool_name != SysOsShellTool.name() and not (
-            isinstance(result, dict) and ("error" in result or result.get("timed_out"))
+        # Isolated requests publish an exit status only after their owned lifetimes retire.
+        command_exited = (
+            isolated_shell
+            and isinstance(result, dict)
+            and type(result.get("exit_code")) is int
+            and result.get("exit_code") != 0
+        )
+        completed = (tool_name != SysOsShellTool.name() or isolated_shell) and not (
+            isinstance(result, dict)
+            and (("error" in result and not command_exited) or result.get("timed_out"))
         )
     except Exception as exc:
         _logger.exception(
@@ -15343,26 +15748,26 @@ def _session_upload_roots(
     return roots
 
 
-def _resolve_upload_path(path: str, roots: list[Path]) -> Path:
+def _resolve_upload_path(path: str, roots: list[Path]) -> tuple[Path, Path]:
     """
     Resolve *path* within the first upload root that holds it as a file.
 
     :param path: The agent-supplied path, e.g. ``"out/report.md"``.
     :param roots: Upload roots from :func:`_session_upload_roots`, non-empty.
-    :returns: The file to read; when no root holds it, the first in-bounds
-        candidate, so reading it reports the missing file.
+    :returns: The file and its upload root; when no root holds it, the first
+        in-bounds candidate, so reading it reports the missing file.
     :raises ValueError: If *path* escapes every root.
     """
-    candidates: list[Path] = []
+    candidates: list[tuple[Path, Path]] = []
     first_escape: ValueError | None = None
     for root in roots:
         try:
-            candidates.append(safe_resolve(path, root))
+            candidates.append((safe_resolve(path, root), root))
         except ValueError as exc:
             first_escape = first_escape or exc
-    for candidate in candidates:
+    for candidate, root in candidates:
         if candidate.is_file():
-            return candidate
+            return candidate, root
     if candidates:
         return candidates[0]
     assert first_escape is not None
@@ -15419,12 +15824,12 @@ async def _execute_file_tool(
         if not roots:
             return "Error: sys_files_upload failed: the session workspace is unknown"
         try:
-            resolved = _resolve_upload_path(path, roots)
+            resolved, workspace = _resolve_upload_path(path, roots)
         except ValueError as exc:
             return f"Error: sys_files_upload failed: {exc}"
         filename = resolved.name
         try:
-            with open(resolved, "rb") as f:
+            with safe_open(resolved, workspace) as f:
                 content = f.read()
             resp = await server_client.post(
                 files_path,
@@ -17368,7 +17773,8 @@ def _execute_skill_tool(
         second root), or ``None``.
     :param effective_harness: The harness the session actually runs, when
         the caller knows it; ``None`` falls back to the spec's declaration.
-    :param workflows_enabled: Whether the server enables workflow skills.
+    :param workflows_enabled: Whether the server enables workflow skills; the
+        others, such as ``space``, follow the spec's tool groups.
     :returns: Tool output string.
     """
     from omnigent.spec.types import AgentSpec as _AgentSpec

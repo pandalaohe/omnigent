@@ -40,10 +40,9 @@ import { shortModelName } from "@/components/CostRoutingControl";
 import { DisabledActionTooltip } from "@/components/DisabledActionTooltip";
 import { useScopedConversationId } from "@/components/chat/conversationScope";
 import { t } from "@/lib/autoRotationText";
-import { ATTACHMENT_UPLOAD_FAILED } from "@/lib/blocks";
 import { copyText } from "@/lib/clipboard";
 import { getSessionSignInLink, SIGN_IN_EXPIRED_CODE } from "@/lib/sessionsApi";
-import { clearFailedAttachmentSend, requestNativeSendDraft, useChatStore } from "@/store/chatStore";
+import { requestNativeSendDraft, useChatStore } from "@/store/chatStore";
 import { useForkDialog } from "@/shell/ForkDialogContext";
 import type { RelatedRenderError, RenderErrorDetails } from "@/lib/renderItems";
 import {
@@ -107,6 +106,8 @@ const FAILURE_CODE_DESCRIPTIONS: Record<string, string> = {
   native_turn_error: "The agent ran into an error during this turn.",
   native_prompt_not_recorded: "Message not delivered. Try sending it again.",
   rate_limit_exceeded: "The model's rate limit was reached. You can retry this turn.",
+  model_endpoint_disabled:
+    "The selected model endpoint is disabled because its configured rate limit is 0.",
   transient_upstream_error:
     "The model service hit a temporary error mid-response; retrying usually continues the turn.",
   budget_exhausted:
@@ -129,7 +130,6 @@ const COMPACTION_MODEL_FAILED_CODE = "codex_compaction_model_failed";
 const NEUTRAL_TONE_CODES = new Set(["budget_exhausted", COMPACTION_MODEL_FAILED_CODE]);
 
 const RETRYABLE_ERROR_CODES = new Set([
-  ATTACHMENT_UPLOAD_FAILED,
   "required_terminal_exited",
   "terminal_launch_failed",
   "runner_disconnected",
@@ -453,9 +453,7 @@ export function ErrorBanner({
   ].find((error) => RETRYABLE_ERROR_CODES.has(error.code));
   const retryable = !workspaceMissing && onRetry !== undefined && actionableError !== undefined;
   const retryLabel =
-    actionableError &&
-    (actionableError.code === ATTACHMENT_UPLOAD_FAILED ||
-      CONTINUE_TURN_ERROR_CODES.has(actionableError.code))
+    actionableError && CONTINUE_TURN_ERROR_CODES.has(actionableError.code)
       ? "Retry"
       : "Resume session";
 
@@ -492,10 +490,7 @@ export function ErrorBanner({
           className="relative z-10 h-auto rounded-xl border-border bg-background px-4 py-2 text-sm font-normal text-muted-foreground shadow-xs"
         >
           <Loader2Icon aria-hidden="true" className="animate-spin" />
-          {actionableError?.code === "rate_limit_exceeded" ||
-          actionableError?.code === ATTACHMENT_UPLOAD_FAILED
-            ? "Retrying"
-            : "Reconnecting"}
+          {actionableError?.code === "rate_limit_exceeded" ? "Retrying" : "Reconnecting"}
         </Badge>
       </div>
     );
@@ -553,8 +548,7 @@ export function ErrorBanner({
     setRetryError(null);
     try {
       await onRetry(actionableError);
-      // Upload cards leave the transcript when the store completes the retry handoff.
-      if (actionableError.code !== ATTACHMENT_UPLOAD_FAILED) setDismissed(true);
+      setDismissed(true);
     } catch (error) {
       setRetryError(
         `${retryLabel} failed: ${error instanceof Error ? error.message : String(error)}`,
@@ -665,9 +659,6 @@ export function ErrorBanner({
               }
               onClick={(event) => {
                 event.stopPropagation();
-                if (code === ATTACHMENT_UPLOAD_FAILED && conversationId && itemId) {
-                  clearFailedAttachmentSend(conversationId, itemId);
-                }
                 setDismissed(true);
               }}
               className="size-6 shrink-0 rounded-[var(--control-radius,var(--radius-lg))] text-muted-foreground hover:bg-muted hover:text-foreground"

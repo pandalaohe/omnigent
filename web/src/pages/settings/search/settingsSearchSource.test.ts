@@ -252,15 +252,12 @@ describe("Settings source guard", () => {
   );
 
   it(
-    "finds an owner for every control the Harnesses grid renders",
+    "finds an owner for every control the Harnesses session picker renders",
     () => {
-      // The grid's own components, walked as the page renders them; the detail page comes later.
       const section = path.join(WEB_ROOT, "src/pages/settings/SettingsHarnessesSection.tsx");
       expect(
         unexpectedViolations(
-          violationsFrom(
-            ["HostSelect", "HarnessCard", "SetupButton"].map((name) => ({ file: section, name })),
-          ),
+          violationsFrom(["HarnessSessionPickerSettings"].map((name) => ({ file: section, name }))),
           false,
         ),
       ).toEqual([]);

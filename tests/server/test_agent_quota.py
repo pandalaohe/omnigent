@@ -1,6 +1,7 @@
 """Quota reports stay owner/host/tenant scoped and use current deciding periods."""
 
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import httpx
@@ -102,6 +103,29 @@ def test_pool_readings_use_tile_not_latest_product_projection(db_uri, usage_enab
         service.pool_readings(QuotaContext("other", HOST), now=NOW).keys().isdisjoint({"a", "b"})
     )
     assert service.pool_readings(QuotaContext(OWNER, HOST), now=NOW + 3601)["a"].freshness == "old"
+
+
+def test_pool_readings_skip_the_board_activity_scan(service, db_uri, monkeypatch):
+    from omnigent.stores.usage_hours_store import UsageHoursStore
+
+    service.usage_enabled = True
+    service.hours_store = UsageHoursStore(db_uri)
+    service.report(OWNER, HOST, "claude", snapshot(), now=NOW)
+    history_reads = []
+    read_chunks = service.hours_store.read_chunks
+
+    def track_history_read(owner, start, until, **options):
+        history_reads.append((start, until))
+        return read_chunks(owner, start, until, **options)
+
+    monkeypatch.setattr(service.hours_store, "read_chunks", track_history_read)
+    reading = service.pool_readings(QuotaContext(OWNER, HOST), now=NOW)["claude"]
+    assert reading.windows[0].remaining_pct == 15
+    assert reading.windows[0].resets_at == NOW + 10800
+    assert history_reads == []
+
+    service.overview(OWNER, now=NOW)
+    assert history_reads
 
 
 @pytest.mark.parametrize("report_host", [None, HOST])
@@ -677,6 +701,50 @@ def test_push_value_and_percent_windows_stay_out_of_agents(service):
     assert tile.windows[0].used_value == 41
     assert tile.windows[0].limit_value == 100
     assert overview.agents["codex"]["reason"] == "no_report"
+
+
+@pytest.mark.parametrize(
+    ("window", "state", "window_state"),
+    [
+        # Amount-only card at its limit: empty until the reset whatever its length.
+        (
+            {"id": "card", "used_value": 50, "limit_value": 50, "resets_at": NOW + 3600},
+            "exhausted",
+            "exhausted",
+        ),
+        # Named periods without window_minutes take their nominal length.
+        (
+            {"id": "7d", "kind": "weekly", "percent_used": 20, "resets_at": NOW + 86400},
+            "ok",
+            "ok",
+        ),
+        (
+            {
+                "id": "month",
+                "kind": "monthly",
+                "used_value": 10,
+                "limit_value": 40,
+                "resets_at": NOW + 86400,
+            },
+            "ok",
+            "ok",
+        ),
+        # A partial window of unknown length still has no pace.
+        (
+            {"id": "card", "used_value": 10, "limit_value": 40, "resets_at": NOW + 3600},
+            "unknown",
+            "unknown",
+        ),
+    ],
+)
+def test_windows_without_length_or_percent_still_decide_state(
+    service, window, state, window_state
+):
+    service.report_account(OWNER, "gw", usage_report(windows=[window]), now=NOW)
+
+    tile = account(service.overview(OWNER, now=NOW), "gw")
+    assert (tile.state, tile.windows[0].state) == (state, window_state)
+    assert tile.windows[0].window_minutes is None
 
 
 def test_linked_account_replaces_native_tile_and_projects_to_routing(service):
@@ -1604,6 +1672,278 @@ def test_account_limit_is_bounded(service):
         service.report_account(OWNER, f"gw-{index}", usage_report(), now=NOW)
     with pytest.raises(UsageAccountLimitError):
         service.report_account(OWNER, "gw-33", usage_report(), now=NOW)
+
+
+@pytest.mark.parametrize(
+    ("used", "missing", "days", "pace", "state"),
+    [
+        ([100, 80, 10], False, 2, 70, "ok"),
+        ([100, 100, 100], False, 1, 0, "exhausted"),
+        ([100, 100, 100], True, None, None, "unknown"),
+    ],
+)
+def test_krill_pool_uses_staggered_card_windows(service, used, missing, days, pace, state):
+    def push(account_id, amount, limit, days_left, kind):
+        service.report_account(
+            OWNER,
+            account_id,
+            UsageReportV2.model_validate(
+                {
+                    "schema_version": 2,
+                    "observed_at": NOW,
+                    "source": "krill",
+                    "windows": [
+                        {
+                            "id": "card",
+                            "kind": kind,
+                            "used_value": amount,
+                            "limit_value": limit,
+                            "unit": "USD",
+                            "resets_at": NOW + days_left * 86400,
+                        }
+                    ],
+                }
+            ),
+            now=NOW,
+        )
+
+    push("krill", sum(used), 300, 1, "other")
+    for index, days_left in enumerate((1, 2, 5)):
+        if missing and index == 2:
+            continue
+        push(f"gw-{index:028x}", used[index], 100, days_left, "weekly")
+
+    view = account(service.overview(OWNER, now=NOW), "krill")
+    routing = service.pool_readings(QuotaContext(OWNER, None), now=NOW)["krill"]
+    _, quotas = service.quotas(QuotaContext(OWNER, None, product="codex", pool="krill"), now=NOW)
+    for reading in (view, routing, quotas["codex"]):
+        assert reading.state == state
+        assert reading.pace_pct == pace
+    if days is not None:
+        assert routing.windows[0].resets_at == NOW + days * 86400
+        assert routing.windows[0].window_minutes == 10080
+    service.preferences.replace_session_choice(
+        OWNER,
+        {"codexRoutePools": {"krill": "krill"}},
+        service.preferences.session_choice(OWNER)["revision"],
+    )
+    limits = service.codex_rate_limits_for_session(
+        owner_id=OWNER, host_id=HOST, model="krill/test", now=NOW
+    )["provider_usage_limits"]
+    if days is None:
+        assert limits is None
+    else:
+        assert limits["windows"][0]["resets_at"] == NOW + days * 86400
+        assert limits["windows"][0]["duration_mins"] == 10080
+
+
+@pytest.mark.asyncio
+async def test_new_meter_admitted_with_33_existing_accounts(request, db_uri):
+    app = request.getfixturevalue("auth_app")
+    _make_user(db_uri, OWNER, is_admin=False)
+    now = int(time.time())
+    old = now - 8 * 86400
+    writer = service_with_store(db_uri)
+    for index in range(32):
+        observed = old if index < 2 else now
+        writer.report_account(
+            OWNER, f"meter-{index}", usage_report(observed_at=observed), now=observed
+        )
+    writer.flush(force=True)
+    # Simulate a legacy owner already over the 32-account limit after upgrade.
+    store = writer.snapshot_store
+    assert store is not None
+    existing = store.read(OWNER)["usage.account.meter-2"]
+    store.write(OWNER, "usage.account.meter-32", existing | {"account_id": "meter-32"})
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        url = "/v1/me/usage/accounts/"
+        report = {"schema_version": 2, "observed_at": now, "windows": []}
+        added = await client.put(url + "pi-tmb", json=report, headers=_headers(OWNER))
+        assert added.status_code == 200, added.text
+        full = await client.put(url + "one-more", json=report, headers=_headers(OWNER))
+        assert full.status_code == 409, full.text
+        fresh = {
+            "schema_version": 2,
+            "observed_at": now,
+            "windows": [
+                {"id": "weekly", "kind": "weekly", "percent_used": 10, "resets_at": now + 86400}
+            ],
+        }
+        recovered = await client.put(url + "meter-0", json=fresh, headers=_headers(OWNER))
+        assert recovered.status_code == 200, recovered.text
+        assert (
+            app.state.agent_quota_service.pool_readings(QuotaContext(OWNER, None), now=now)[
+                "meter-0"
+            ].state
+            == "ok"
+        )
+    stored = store.read(OWNER)
+    assert all(f"usage.account.meter-{index}" in stored for index in range(33))
+
+
+def test_silent_account_is_disabled_then_recovers_without_losing_history(db_uri):
+    service = service_with_store(db_uri)
+    meter = "gw-old"
+    context = QuotaContext(OWNER, None)
+    week = 7 * 86400
+    service.report_account(OWNER, meter, usage_report(), now=NOW)
+    service.flush(force=True)
+    store = service.snapshot_store
+    assert store is not None
+    before = store.read(OWNER)["usage.account.gw-old"]
+    restarted = service_with_store(db_uri)
+    assert account(restarted.overview(OWNER, now=NOW + week), meter).state != "disabled"
+
+    after_week = NOW + week + 1
+    silent = account(restarted.overview(OWNER, now=after_week), meter)
+    assert (silent.state, silent.pace_pct) == ("disabled", None)
+    assert restarted.pool_readings(context, now=after_week)[meter].state == "disabled"
+    assert store.read(OWNER)["usage.account.gw-old"] == before
+
+    restarted.report_account(
+        OWNER,
+        meter,
+        usage_report(
+            observed_at=after_week,
+            windows=[
+                {
+                    "id": "weekly",
+                    "kind": "weekly",
+                    "percent_used": 40,
+                    "resets_at": after_week + week,
+                }
+            ],
+        ),
+        now=after_week,
+    )
+    assert restarted.pool_readings(context, now=after_week)[meter].state == "ok"
+    assert account(restarted.overview(OWNER, now=after_week), meter).read_at == after_week
+
+
+def test_silent_meter_ignores_legacy_failures_and_empty_activity(db_uri):
+    from omnigent.stores.usage_hours_store import UsageHoursStore
+
+    now = int(time.time())
+    old = now - 8 * 86400
+    service = service_with_store(db_uri)
+    service.hours_store = UsageHoursStore(db_uri)
+    store = service.snapshot_store
+    assert store is not None
+    store.write(
+        OWNER,
+        "usage.account.activity",
+        {
+            "schema_version": 1,
+            "account_id": "activity",
+            "report": {"schema_version": 2, "observed_at": now},
+            "activity_schema_version": 2,
+            "has_activity": True,
+            "last_report_at": now,
+            "last_attempt_at": now,
+            "last_attempt_status": "unavailable",
+            "report_log": [{"kind": "read_failed", "at": old}],
+        },
+    )
+    assert account(service.overview(OWNER, now=now), "activity").state == "disabled"
+    report = UsageReportV2(schema_version=2, observed_at=now, activity=[])
+    service.report_account(OWNER, "activity", report, now=now)
+    assert account(service.overview(OWNER, now=now), "activity").state == "disabled"
+    skipped = UsageReportV2.model_validate(
+        {
+            "schema_version": 2,
+            "observed_at": now,
+            "activity": [{"hour": now + 86400, "uncached_input_tokens": 5}],
+        }
+    )
+    outcome = service.report_account(OWNER, "activity", skipped, now=now)
+    assert outcome is not None and outcome.skipped and not outcome.applied
+    assert account(service.overview(OWNER, now=now), "activity").state == "disabled"
+    backfill = UsageReportV2.model_validate(
+        {
+            "schema_version": 2,
+            "observed_at": now,
+            "activity": [
+                {"hour": old, "uncached_input_tokens": 5},
+                {"hour": now - 3600, "coverage": "partial"},
+            ],
+        }
+    )
+    outcome = service.report_account(OWNER, "activity", backfill, now=now)
+    assert outcome is not None and outcome.applied == 2
+    assert account(service.overview(OWNER, now=now), "activity").state == "disabled"
+    reading = UsageReportV2.model_validate(
+        {
+            "schema_version": 2,
+            "observed_at": now,
+            "activity": [{"hour": now - 3600, "uncached_input_tokens": 5}],
+        }
+    )
+    service.report_account(OWNER, "activity", reading, now=now)
+    assert account(service.overview(OWNER, now=now), "activity").state != "disabled"
+
+
+def test_silent_otlp_account_preserves_backfill_without_reactivation(db_uri, monkeypatch):
+    from omnigent.stores.usage_hours_store import UsageBuckets, UsageHoursStore
+    from omnigent.usage.otlp import UsageDelta
+
+    now = 2_000_000
+    old = now - 8 * 86400
+    service = service_with_store(db_uri)
+    hours = service.hours_store = UsageHoursStore(db_uri)
+    delta = UsageDelta("metrics", old, "model", "", "list", False, UsageBuckets(input_tokens=4))
+    monkeypatch.setattr("omnigent.server.agent_quota.time.time", lambda: old)
+    service.add_otlp(OWNER, delta)
+    monkeypatch.setattr("omnigent.server.agent_quota.time.time", lambda: now)
+    service.add_otlp(OWNER, replace(delta, hour=old + 3600))
+    assert len(hours.read(OWNER, old - 3600, old + 7200, "metrics")) == 2
+    assert account(service.overview(OWNER, now=now), "metrics").state == "disabled"
+    service.add_otlp(OWNER, replace(delta, hour=now))
+    assert account(service.overview(OWNER, now=now), "metrics").state != "disabled"
+
+
+def test_v1_activity_backfill_keeps_meter_silent_until_recent_measurement(db_uri):
+    from omnigent.stores.usage_hours_store import UsageHoursStore
+
+    now = int(time.time())
+    old = now - 8 * 86400
+    service = service_with_store(db_uri)
+    service.hours_store = UsageHoursStore(db_uri)
+    for observed, hour in ((old, old), (now, old + 3600)):
+        body = UsageReport.model_validate(
+            {"observed_at": observed, "windows": [], "activity": [{"hour": hour, "requests": 1}]}
+        )
+        service.report_account(OWNER, "legacy", body, now=observed)
+    assert account(service.overview(OWNER, now=now), "legacy").state == "disabled"
+    assert len(service.hours_store.read(OWNER, old - 3600, old + 7200, "legacy")) == 2
+
+    body = UsageReport.model_validate(
+        {"observed_at": now, "windows": [], "activity": [{"hour": now - 3600, "requests": 1}]}
+    )
+    service.report_account(OWNER, "legacy", body, now=now)
+    assert account(service.overview(OWNER, now=now), "legacy").state != "disabled"
+
+
+def test_expired_rejection_only_account_is_listed_as_disabled(service):
+    day = 86400
+    for observed in (NOW, NOW + 8 * day):
+        service.report_account(
+            OWNER,
+            "former-source",
+            UsageReportV2(
+                schema_version=2,
+                observed_at=observed,
+                fresh_until=observed + 30,
+                quota_source_rejection={"reason": "reset_changed"},
+            ),
+            now=observed,
+        )
+    late = observed + 60
+    assert account(service.overview(OWNER, now=late), "former-source").state == "disabled"
+    assert service.pool_readings(QuotaContext(OWNER, None), now=late)["former-source"].state == (
+        "disabled"
+    )
 
 
 def test_rejected_reports_also_respect_account_bound(service):

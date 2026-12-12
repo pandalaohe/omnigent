@@ -5,9 +5,10 @@ import { databricksConnectUrl } from "./databricksIntegration";
 export interface RegistryService {
   id: string;
   default?: boolean;
+  source?: "file" | "settings";
   title: string;
   description: string;
-  auth: "none" | "bearer" | "oauth" | "github" | "databricks" | "env";
+  auth: "none" | "bearer" | "oauth" | "github" | "databricks" | "env" | "api_key";
   connected: boolean;
   status?: "configured" | "unavailable";
   tools: string[];
@@ -29,7 +30,7 @@ export function authorizeRegistryService(
   workspace?: string,
 ) {
   const provider = service.connect_provider;
-  if (service.auth === "env" || provider === null) {
+  if (service.auth === "env" || service.auth === "api_key" || provider === null) {
     return Promise.reject(new Error("This MCP service is configured by your server operator."));
   }
   if (service.auth === "databricks" && !workspace?.trim()) {

@@ -606,6 +606,68 @@ def test_probe_codex_home_applies_current_route_endpoint(
     assert probe_config() == {}
 
 
+def test_probe_codex_home_uses_cxrouter_current_route(monkeypatch, tmp_path):
+    from omnigent.harnesses.codex_native import app_server
+
+    source = tmp_path / ".codex"
+    source.mkdir()
+    (source / "config.toml").write_text('model = "source"\n')
+    route_dir = tmp_path / ".cxrouter"
+    route_dir.mkdir()
+    (route_dir / "routes.toml").write_text("")
+    (route_dir / "current.toml").write_text('openai_base_url = "http://127.0.0.1:15731/codex"\n')
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(app_server, "_codex_home_config_source_from_env", lambda: source)
+    assert app_server._codex_current_route_identity() is not None
+    home = app_server._probe_codex_home([])
+    assert tomllib.loads((home / "config.toml").read_text())["openai_base_url"] == (
+        "http://127.0.0.1:15731/codex/omnigent"
+    )
+
+
+def test_routes_toml_changes_invalidate_config_identity_and_probe_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.harnesses.codex_native import app_server
+
+    source = tmp_path / ".codex"
+    source.mkdir()
+    base_url = "http://127.0.0.1:15731/codex"
+    (source / "config.toml").write_text(f'openai_base_url = "{base_url}"\n')
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(app_server, "_codex_home_config_source_from_env", lambda: source)
+
+    identity_off = app_server._codex_config_identity(source)
+    home_off = app_server._probe_codex_home([])
+    assert tomllib.loads((home_off / "config.toml").read_text())["openai_base_url"] == base_url
+
+    route_dir = tmp_path / ".cxrouter"
+    route_dir.mkdir()
+    routes_path = route_dir / "routes.toml"
+    routes_path.write_text("port = 15731\n")
+    identity_on = app_server._codex_config_identity(source)
+    home_on = app_server._probe_codex_home([])
+    assert identity_on != identity_off
+    assert home_on != home_off
+    assert (
+        tomllib.loads((home_on / "config.toml").read_text())["openai_base_url"]
+        == f"{base_url}/omnigent"
+    )
+
+    routes_path.write_text("bypass = true\nport = 15731\n")
+    identity_bypass = app_server._codex_config_identity(source)
+    home_bypass = app_server._probe_codex_home([])
+    assert identity_bypass != identity_on
+    assert home_bypass != home_on
+    assert tomllib.loads((home_bypass / "config.toml").read_text())["openai_base_url"] == base_url
+
+    routes_path.write_text("port = 15732\n")
+    identity_other_port = app_server._codex_config_identity(source)
+    home_other_port = app_server._probe_codex_home([])
+    assert identity_other_port not in (identity_off, identity_on)
+    assert home_other_port not in (home_off, home_on)
+
+
 @pytest.mark.parametrize("external_config", [None, 'model = "external-model"\n'])
 def test_probe_codex_home_defers_when_config_changes_during_publication(
     monkeypatch: pytest.MonkeyPatch,

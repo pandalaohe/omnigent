@@ -213,6 +213,11 @@ class ActivityEntryV2(BaseModel):
             raise ValueError("agent parts must have distinct names")
         if self.cost_basis == "estimate":
             self.cost_basis = "list"
+        if not self.removed and self.coverage != "partial" and not self.has_figures():
+            raise ValueError("an activity entry without figures requires coverage: partial")
+        return self
+
+    def has_figures(self) -> bool:
         figures = (
             self.uncached_input_tokens,
             self.cache_read_input_tokens,
@@ -224,14 +229,7 @@ class ActivityEntryV2(BaseModel):
             self.failed,
             self.cost_usd,
         )
-        if (
-            not self.removed
-            and self.coverage != "partial"
-            and not any(value is not None for value in figures)
-            and not self.reasons
-        ):
-            raise ValueError("an activity entry without figures requires coverage: partial")
-        return self
+        return any(value is not None for value in figures) or bool(self.reasons)
 
     def total(self) -> int | None:
         buckets = (

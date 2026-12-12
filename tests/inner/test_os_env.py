@@ -31,6 +31,7 @@ from omnigent.inner.os_env import (
     CallerProcessOSEnvironment,
     _child_shell_env,
     _handle_helper_request,
+    _HelperProcessClient,
     _project_root,
     _read_impl,
     _shell_impl,
@@ -196,36 +197,67 @@ def test_shell_impl_environment_overrides_are_per_command(tmp_path: Path, monkey
     assert os.environ["PI_SESSION_ID"] == "unrelated"
 
 
+def test_isolated_shell_request_applies_environment_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.inner._bounded_output import CapturedOutput
+    from omnigent.inner._bwrap_request_control import BwrapRequestResult
+    from omnigent.inner._bwrap_shell_request import BwrapShellRequest
+    from omnigent.inner.os_env import _PreparedHelper
+
+    policy = SandboxPolicy(
+        backend_type="linux_bwrap",
+        active=True,
+        read_roots=None,
+        write_roots=[tmp_path],
+        write_files=[],
+        allow_network=False,
+    )
+    helper = _HelperProcessClient(cwd=tmp_path, shell_path="/bin/sh", sandbox=policy)
+    prepared = _PreparedHelper(policy, tmp_path, {"PATH": os.defpath})
+    helper._prepared = prepared
+    helper._shell_metadata = ("utf-8", {})
+    monkeypatch.setattr(helper, "_ensure_started_locked", lambda: None)
+    command_envs: list[dict[str, str]] = []
+
+    def run(*, command_env: dict[str, str], **_options: object) -> BwrapRequestResult:
+        command_envs.append(dict(command_env))
+        return BwrapRequestResult(CapturedOutput(""), CapturedOutput(""), 0, False, "utf-8")
+
+    try:
+        for overrides in ({"PI_SESSION_ID": "conv_pi"}, None):
+            request = BwrapShellRequest()
+            monkeypatch.setattr(request, "run", run)
+            assert helper.shell_request("example", 7, 100, request, overrides)["exit_code"] == 0
+    finally:
+        helper.close()
+    assert [env.get("PI_SESSION_ID") for env in command_envs] == ["conv_pi", None]
+    assert "PI_SESSION_ID" not in prepared.env
+
+
 @pytest.mark.parametrize("exit_code", [0, 7])
-def test_shell_impl_replaces_undecodable_output(
+def test_shell_impl_refuses_undecodable_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exit_code: int
 ) -> None:
+    """Undecodable output fails the call, as upstream's request paths report it."""
     popen = subprocess.Popen
 
     def ascii_popen(*args, **kwargs):
         return popen(*args, encoding="ascii", **kwargs)
 
     monkeypatch.setattr(subprocess, "Popen", ascii_popen)
-    result = _shell_impl(
-        command=(
-            "import sys; "
-            "sys.stdout.buffer.write(b'out\\xff'); "
-            "sys.stderr.buffer.write(b'err\\xff'); "
-            f"sys.exit({exit_code})"
-        ),
-        timeout=10,
-        shell_path=sys.executable,
-        cwd=tmp_path,
-    )
-
-    assert result["stdout"] == "out\ufffd"
-    assert result["stderr"] == "err\ufffd"
-    assert result["exit_code"] == exit_code
-    assert result["timed_out"] is False
-    if exit_code:
-        assert result["error"] == "Command exited with status 7: err\ufffd"
-    else:
-        assert "error" not in result
+    with pytest.raises(UnicodeDecodeError):
+        _shell_impl(
+            command=(
+                "import sys; "
+                "sys.stdout.buffer.write(b'out\\xff'); "
+                "sys.stderr.buffer.write(b'err\\xff'); "
+                f"sys.exit({exit_code})"
+            ),
+            timeout=10,
+            shell_path=sys.executable,
+            cwd=tmp_path,
+        )
 
 
 @pytest.mark.parametrize("missing_stream", ["stdout", "stderr", "both"])
@@ -1371,6 +1403,73 @@ class _UnreadReply:
         self._stdout.close()
 
 
+@pytest.mark.parametrize("failure_at", ["write", "flush"])
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param({"op": "read", "path": "notes.txt"}, id="read"),
+        pytest.param({"op": "write", "path": "notes.txt", "content": "next"}, id="write"),
+        pytest.param(
+            {"op": "edit", "path": "notes.txt", "oldText": "before", "newText": "after"},
+            id="edit",
+        ),
+        pytest.param({"op": "delete", "path": "notes.txt"}, id="delete"),
+        pytest.param({"op": "shell", "command": "true", "timeout": 1}, id="shell"),
+    ],
+)
+def test_helper_send_failure_does_not_prove_the_request_was_undelivered(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    payload: dict[str, object],
+    failure_at: str,
+) -> None:
+    helper = _HelperProcessClient(cwd=tmp_path, shell_path="/bin/sh", sandbox=_inactive_policy())
+    delivered: list[dict[str, object]] = []
+    processes: list[Mock] = []
+
+    def start() -> None:
+        if helper._proc is not None:
+            return
+        first = not processes
+        process = Mock()
+
+        def write(line: str) -> int:
+            delivered.append(json.loads(line))
+            if first and failure_at == "write":
+                raise BrokenPipeError("request accepted before the write failed")
+            return len(line)
+
+        process.stdin.write.side_effect = write
+        if first and failure_at == "flush":
+            process.stdin.flush.side_effect = BrokenPipeError(
+                "request accepted before flush failed"
+            )
+        process.stdout.readline.return_value = '{"content": "observed"}\n'
+        processes.append(process)
+        helper._proc = process
+
+    def stop() -> None:
+        helper._proc = None
+
+    monkeypatch.setattr(helper, "_ensure_started_locked", start)
+    monkeypatch.setattr(helper, "_stop_locked", stop)
+    try:
+        result = helper.request(payload)
+        if payload["op"] == "read":
+            assert result == {"content": "observed"}
+            assert delivered == [payload, payload]
+            assert len(processes) == 2
+        else:
+            assert "may already have run" in result.get("error", ""), result
+            assert "not sent again" in result["error"]
+            assert delivered == [payload]
+            assert len(processes) == 1 and helper._proc is None
+            assert helper.request({"op": "read", "path": "notes.txt"}) == {"content": "observed"}
+            assert delivered == [payload, {"op": "read", "path": "notes.txt"}]
+    finally:
+        helper.close()
+
+
 def _fail_next_request(
     os_env: CallerProcessOSEnvironment, *, delivered: bool
 ) -> subprocess.Popen[str]:
@@ -1529,15 +1628,17 @@ def test_read_is_answered_by_a_new_helper_when_the_first_dies_before_replying(
 
 
 @pytest.mark.parametrize("backend", _HELPER_BACKENDS)
-def test_request_that_never_reached_its_helper_runs_once_on_a_new_one(
-    tmp_path: Path, backend: str
-) -> None:
-    """Any op is safe to send again when the helper never received it."""
+def test_mutation_send_failure_requires_an_explicit_retry(tmp_path: Path, backend: str) -> None:
+    """A failed send leaves delivery uncertain even when this fault sent no bytes."""
     workspace = tmp_path.resolve()
     os_env = _helper_env(workspace, backend)
     try:
         assert asyncio.run(os_env.shell("true")).get("exit_code") == 0
         first_helper = _fail_next_request(os_env, delivered=False)
+        result = asyncio.run(os_env.shell("echo once >> marker.txt"))
+        assert "may already have run" in result.get("error", ""), result
+        assert not (workspace / "marker.txt").exists()
+        assert os_env._helper._proc is None
         result = asyncio.run(os_env.shell("echo once >> marker.txt"))
         assert result.get("exit_code") == 0, result
         assert (workspace / "marker.txt").read_text() == "once\n"

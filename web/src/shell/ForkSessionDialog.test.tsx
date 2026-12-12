@@ -25,6 +25,7 @@ import {
   recentlyCreatedSessions,
   type ConversationsInfiniteData,
 } from "@/lib/sessionListCache";
+import { takeListedForkSources } from "@/lib/forkSources";
 import type { Conversation } from "@/hooks/useConversations";
 import {
   useAvailableAgents,
@@ -572,6 +573,10 @@ describe("ForkSessionDialog", () => {
       agent_id: "ag_source",
     });
     expect(recentlyCreatedSessions.has("conv_fork")).toBe(true);
+    // A Custom-ordered sidebar uses this to list the fork below its source.
+    expect(takeListedForkSources((id) => id === "conv_fork")).toEqual(
+      new Map([["conv_fork", "conv_src"]]),
+    );
   });
 
   it("spins the submit button while the fork is in flight", async () => {
@@ -3583,13 +3588,12 @@ describe("ForkSessionDialog", () => {
 
         openModelSelect();
         fireEvent.click(screen.getByRole("option", { name: "Host model" }));
-        fireEvent.click(screen.getByLabelText("Reasoning effort"));
-        fireEvent.click(screen.getByRole("option", { name: "High" }));
+        fireEvent.click(screen.getByRole("radio", { name: "High" }));
         fireEvent.click(screen.getByTestId("fork-session-config-permission"));
         fireEvent.click(screen.getByRole("option", { name: "Plan" }));
         selectSandbox();
         expect(screen.getByTestId("fork-session-config-model")).toHaveTextContent("Default");
-        expect(screen.getByLabelText("Reasoning effort")).toHaveTextContent("Default");
+        expect(screen.getByTestId("fork-session-config-effort")).toHaveTextContent("Default");
         expect(screen.getByTestId("fork-session-config-permission")).toHaveTextContent("Plan");
         fireEvent.click(screen.getByTestId("fork-session-submit"));
 

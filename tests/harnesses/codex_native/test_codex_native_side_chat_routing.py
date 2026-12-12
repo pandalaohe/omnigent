@@ -61,13 +61,17 @@ async def test_forward_side_chat_turn_redirects_to_parent_with_thread_id() -> No
     from omnigent.server.routes._sessions.common import _CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY
 
     conv = SimpleNamespace(
+        id="conv_side",
         parent_conversation_id="conv_parent",
         kind="sub_agent",
         model_override=None,
         reasoning_effort=None,
         labels={_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY: "thread_side"},
+        cancel_generation=0,
     )
-    body = SimpleNamespace(data={"content": [{"type": "input_text", "text": "and why?"}]})
+    body = SimpleNamespace(
+        data={"content": [{"type": "input_text", "text": "and why?"}]}, workflow_run_id=None
+    )
     client = _FakeRunnerClient()
 
     result = await orch._forward_codex_side_chat_turn(conv, body, client)
@@ -87,7 +91,7 @@ async def test_forward_side_chat_turn_falls_through_without_thread_or_parent() -
     from omnigent.server.routes._sessions import orchestration as orch
     from omnigent.server.routes._sessions.common import _CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY
 
-    body = SimpleNamespace(data={"content": []})
+    body = SimpleNamespace(data={"content": []}, workflow_run_id=None)
     client = _FakeRunnerClient()
 
     conv_no_label = SimpleNamespace(
@@ -133,13 +137,17 @@ async def test_forward_side_chat_turn_translates_runner_errors(
     from omnigent.server.routes._sessions.common import _CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY
 
     conv = SimpleNamespace(
+        id="conv_side",
         parent_conversation_id="conv_parent",
         kind="sub_agent",
         model_override=None,
         reasoning_effort=None,
         labels={_CODEX_NATIVE_SUBAGENT_THREAD_ID_LABEL_KEY: "thread_side"},
+        cancel_generation=0,
     )
-    body = SimpleNamespace(data={"content": [{"type": "input_text", "text": "hi"}]})
+    body = SimpleNamespace(
+        data={"content": [{"type": "input_text", "text": "hi"}]}, workflow_run_id=None
+    )
     client = _FakeRunnerClient(_FakeResp(status, payload))
 
     with pytest.raises(OmnigentError) as excinfo:

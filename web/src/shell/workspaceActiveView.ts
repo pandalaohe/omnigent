@@ -6,7 +6,16 @@ import type { RightRailTab } from "./railTabs";
 
 /** The page beneath any open shell or file. */
 export type WorkspaceScopeView =
-  "sidechat" | "browser" | "github" | "tasks" | "subagents" | "empty" | "content-search" | "files";
+  | "space"
+  | "sidechat"
+  | "browser"
+  | "github"
+  | "tasks"
+  | "subagents"
+  | "archive"
+  | "empty"
+  | "content-search"
+  | "files";
 
 export interface WorkspaceSelection {
   rightRailTab: RightRailTab | null;
@@ -14,6 +23,8 @@ export interface WorkspaceSelection {
   selectedTerminalKey: string | null;
   selectedBrowserId: string | null;
   selectedSideChatId: string | null;
+  /** The selected space tab, while it is still shown beside the session. */
+  selectedSpaceKey?: string | null;
 }
 
 export interface WorkspaceViewAvailability {
@@ -39,6 +50,7 @@ export interface WorkspaceActiveView {
   flat: boolean;
   sideChatSelected: boolean;
   browserSelected: boolean;
+  spaceSelected: boolean;
 }
 
 export function resolveWorkspaceActiveView(
@@ -56,8 +68,11 @@ export function resolveWorkspaceActiveView(
     rightRailTab === "sidechat" && nothingInFront && selection.selectedSideChatId !== null;
   const browserSelected =
     rightRailTab === "browser" && nothingInFront && selection.selectedBrowserId !== null;
-  const scope: WorkspaceScopeView =
-    sideChatSelected && !availability.mobile
+  const spaceSelected =
+    rightRailTab === "space" && nothingInFront && selection.selectedSpaceKey != null;
+  const scope: WorkspaceScopeView = spaceSelected
+    ? "space"
+    : sideChatSelected && !availability.mobile
       ? "sidechat"
       : browserSelected && availability.showBrowserTab
         ? "browser"
@@ -67,11 +82,13 @@ export function resolveWorkspaceActiveView(
             ? "tasks"
             : rightRailTab === "subagents" && availability.hasAgentTree
               ? "subagents"
-              : rightRailTab === null
-                ? "empty"
-                : rightRailTab === "content-search" && availability.showContentSearch
-                  ? "content-search"
-                  : "files";
+              : rightRailTab === "archive"
+                ? "archive"
+                : rightRailTab === null
+                  ? "empty"
+                  : rightRailTab === "content-search" && availability.showContentSearch
+                    ? "content-search"
+                    : "files";
   return {
     terminalKey,
     filePath: terminalKey === null ? selectedFilePath : null,
@@ -79,5 +96,6 @@ export function resolveWorkspaceActiveView(
     flat: rightRailTab === "changes",
     sideChatSelected,
     browserSelected,
+    spaceSelected,
   };
 }

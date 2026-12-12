@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import re
 from pathlib import Path
 
 from playwright.sync_api import Locator, Page, expect
@@ -47,14 +48,22 @@ def _open_table(page: Page, session: BrowserSession, width: int, height: int) ->
 _FIXTURES = Path(__file__).parents[3] / "web" / "src" / "shell" / "__fixtures__"
 
 
-def _serve_binary_file(page: Page, session: BrowserSession, path: str, data: bytes) -> None:
-    """Serve *path* as the runner sends a binary workspace file: base64."""
+def _serve_binary_file(
+    page: Page,
+    session: BrowserSession,
+    path: str,
+    data: bytes,
+    *,
+    content_type: str = "application/octet-stream",
+) -> None:
+    """Serve *path* as raw bytes on ``?download=true`` and base64 JSON otherwise."""
     _mock_markdown_files(page, session, {path: ""})
-    base_url, session_id = session
-    environment_url = f"{base_url}/v1/sessions/{session_id}/resources/environments/default"
-    session.contract.route(
-        f"{environment_url}/filesystem/{path}",
-        lambda route: route.fulfill(
+
+    def handle(route) -> None:
+        if "download=true" in route.request.url:
+            route.fulfill(status=200, content_type=content_type, body=data)
+            return
+        route.fulfill(
             json={
                 "object": "session.environment.filesystem.file_content",
                 "path": path,
@@ -63,8 +72,9 @@ def _serve_binary_file(page: Page, session: BrowserSession, path: str, data: byt
                 "content_type": None,
                 "bytes": len(data),
             }
-        ),
-    )
+        )
+
+    session.contract.route(re.compile(rf"/filesystem/{re.escape(path)}(?:\?.*)?$"), handle)
 
 
 def _scroller(table: Locator) -> Locator:
@@ -98,7 +108,12 @@ def test_a_csv_opens_as_a_table_with_a_sticky_header_and_resizable_columns(
     page.mouse.up()
     assert units.bounding_box()["width"] > width_before + 100, "dragging didn't widen the column"
 
-    viewer.get_by_role("button", name="View source").click()
+    view_source = viewer.get_by_role("button", name="View source")
+    if view_source.count() > 0:
+        view_source.click()
+    else:
+        viewer.get_by_role("button", name="More actions").click()
+        page.get_by_role("menuitem", name="View source").click()
     expect(viewer.locator(".monaco-editor")).to_be_visible(timeout=30_000)
     expect(table).to_have_count(0)
 
@@ -121,11 +136,18 @@ def test_a_workbook_opens_a_tab_per_sheet_and_parquet_as_a_table(
     """Excel and Parquet files are read in the browser and shown on the table, never as binary."""
     base_url, session_id = seeded_session
     _serve_binary_file(
-        page, seeded_session, "src/sales.xlsx", (_FIXTURES / "sales.xlsx").read_bytes()
+        page,
+        seeded_session,
+        "src/sales.xlsx",
+        (_FIXTURES / "sales.xlsx").read_bytes(),
+        content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
     page.set_viewport_size({"width": 1500, "height": 900})
     page.goto(f"{base_url}/c/{session_id}?file=src/sales.xlsx")
     viewer = page.locator('[data-testid="file-viewer"]:visible')
+    # Fork MOD-office-preview opens .xlsx in visual OfficeViewer first with a Table toggle.
+    expect(viewer.get_by_test_id("office-viewer-surface")).to_be_visible(timeout=30_000)
+    viewer.get_by_role("button", name="Switch to table view").click()
     expect(viewer.get_by_role("tab")).to_have_text(["Sales", "Notes", "Empty"], timeout=30_000)
     expect(viewer.get_by_role("cell", name="2026-01-15 09:30:00")).to_be_visible()
     viewer.get_by_role("tab", name="Notes").click()

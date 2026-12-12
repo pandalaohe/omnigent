@@ -1283,8 +1283,10 @@ def test_claude_provider_symlinked_cache_does_not_trust_its_siblings(
     )
     assert out == []
     rejection = next(m for m in caplog.messages if "outside the trusted roots" in m)
-    assert str((cfg / "plugins").resolve()) in rejection
-    assert str((tmp_path / "shared-cache").resolve()) in rejection
+    assert "sp@mkt" in rejection
+    assert str(install) not in rejection
+    assert str((cfg / "plugins").resolve()) not in rejection
+    assert str((tmp_path / "shared-cache").resolve()) not in rejection
 
 
 @pytest.mark.parametrize("cache_link", ["loop", "dangling", "loop_then_parent"])
@@ -1805,7 +1807,7 @@ def _agent_spec(harness: str) -> AgentSpec:
     return AgentSpec(
         spec_version=1,
         executor=ExecutorSpec(type="omnigent", config={"harness": harness}),
-        tool_groups=ToolGroupsConfig(memory=False),
+        tool_groups=ToolGroupsConfig(memory=False, spaces=False),
     )
 
 
@@ -1899,7 +1901,7 @@ def test_session_registry_survives_a_deleted_cwd(
         spec_version=1,
         executor=ExecutorSpec(type="omnigent", config={"harness": harness}),
         skills=[bundled],
-        tool_groups=ToolGroupsConfig(memory=False),
+        tool_groups=ToolGroupsConfig(memory=False, spaces=False),
     )
     gone = tmp_path / "gone"
     gone.mkdir()
@@ -2514,7 +2516,7 @@ def test_framework_skills_gate_each_on_its_own_tool_group(
     memory_on: bool, workflows_enabled: bool
 ) -> None:
     """Workflow skills need the workflows flag; the memory skill needs only its tool group."""
-    spec = AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(memory=memory_on))
+    spec = AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(memory=memory_on, spaces=False))
 
     names = {s.name for s in framework_skills(spec, workflows_enabled=workflows_enabled)}
 

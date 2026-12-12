@@ -156,6 +156,7 @@ import {
   ALWAYS_STEER_ENTRY,
   AUTO_REVIEWER_ENTRY,
   BACKGROUND_SESSION_TITLES_ENTRY,
+  HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY,
   OPEN_IN_DESKTOP_APP_ENTRY,
   OPEN_SUBAGENTS_IN_PANEL_ENTRY,
   PROACTIVE_AGENT_ENTRY,
@@ -445,6 +446,10 @@ import {
   readOpenSubagentsInPanel,
   writeOpenSubagentsInPanel,
 } from "@/lib/subagentPanelPreferences";
+import {
+  useHoldNotificationsForBackgroundWork,
+  writeHoldNotificationsForBackgroundWork,
+} from "@/lib/backgroundWorkNotifications";
 import {
   useProjectKanbanBoardPreference,
   writeProjectKanbanBoard,
@@ -2622,6 +2627,33 @@ function OpenSubagentsInPanelControl() {
   );
 }
 
+function HoldNotificationsForBackgroundWorkControl() {
+  const enabled = useHoldNotificationsForBackgroundWork();
+
+  const toggle = useCallback((next: boolean) => {
+    if (!writeHoldNotificationsForBackgroundWork(next)) {
+      toast.error("Couldn't save this setting. Check that your browser allows site storage.");
+    }
+  }, []);
+
+  return (
+    <SettingsItem
+      entry={HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY}
+      className="flex items-start justify-between gap-6"
+    >
+      <SettingsEntryLabel entry={HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY} className="flex-1" />
+      <Switch
+        {...settingsControlProps(HOLD_NOTIFICATIONS_FOR_BACKGROUND_WORK_ENTRY)}
+        checked={enabled}
+        onCheckedChange={toggle}
+        data-testid="hold-notifications-for-background-work-toggle"
+        className="mt-0.5 shrink-0"
+        componentId="settings.general.hold_notifications_for_background_work"
+      />
+    </SettingsItem>
+  );
+}
+
 function TerminalClipboardControl() {
   const canRemember = canRememberTerminalClipboardPreference();
   const [preference, setPreference] = useState<TerminalClipboardPreference>(
@@ -2788,9 +2820,6 @@ function GeneralSection() {
         <SettingsGroup title="Sound alerts" testId="settings-group-sound-alerts">
           <SoundAlertSettings />
         </SettingsGroup>
-        <SettingsGroup title="Terminal" testId="settings-group-terminal">
-          <TerminalClipboardControl />
-        </SettingsGroup>
         <SettingsGroup title="Links" testId="settings-group-links">
           <ArtifactSharingSettings />
         </SettingsGroup>
@@ -2865,6 +2894,12 @@ function GeneralSection() {
               <ContextUsageSettings />
             </div>
           </ExpandableSettings>
+        </SettingsGroup>
+        <SettingsGroup title="Notifications" testId="settings-group-notifications">
+          <HoldNotificationsForBackgroundWorkControl />
+        </SettingsGroup>
+        <SettingsGroup title="Terminal" testId="settings-group-terminal">
+          <TerminalClipboardControl />
         </SettingsGroup>
         {/* The Usage board module's whole settings surface, present only where
             the deployment allows the module. Its user switch lives inside, so
@@ -4505,6 +4540,21 @@ function ArchivedSection() {
   );
 }
 
+function useLocationCheckpoint(): () => () => boolean {
+  const { key } = useLocation();
+  const currentKey = useRef<string | null>(key);
+  useEffect(() => {
+    currentKey.current = key;
+    return () => {
+      currentKey.current = null;
+    };
+  }, [key]);
+  return useCallback(() => {
+    const keyAtCheckpoint = currentKey.current;
+    return () => keyAtCheckpoint !== null && currentKey.current === keyAtCheckpoint;
+  }, []);
+}
+
 function ArchivedListPane({
   selectedConversationId,
   autoSelectFirst,
@@ -4516,6 +4566,7 @@ function ArchivedListPane({
 }) {
   const location = useLocation();
   const expiryControls = useRef<HTMLDetailsElement>(null);
+  const locationCheckpoint = useLocationCheckpoint();
   useLayoutEffect(() => {
     const target = parseSettingsHash(location.hash);
     const part = target?.part ?? ARCHIVED_SESSIONS_ENTRY.focus;
@@ -4776,6 +4827,20 @@ function ArchivedListPane({
 
         {listQuery.isLoading ? (
           <p className="px-3 py-4 text-ui text-muted-foreground">Loading…</p>
+        ) : listQuery.isError ? (
+          <div className="flex items-center gap-3 px-3 py-4">
+            <p className="text-ui text-muted-foreground">Couldn't load archived sessions.</p>
+            <Button
+              {...settingsControlProps(ARCHIVED_SESSIONS_ENTRY, "retry")}
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="archived-retry"
+              onClick={() => void listQuery.refetch()}
+            >
+              Retry
+            </Button>
+          </div>
         ) : archived.length === 0 ? (
           <p className="px-3 py-4 text-ui text-muted-foreground">No archived sessions match.</p>
         ) : (
@@ -4806,6 +4871,7 @@ function ArchivedListPane({
                     onToggleSelected={toggleSelected}
                     isActive={selectedConversationId === conv.id}
                     onOpen={onSelectConversation}
+                    locationCheckpoint={locationCheckpoint}
                   />
                 ))}
               </ul>
@@ -5132,6 +5198,7 @@ function ArchivedRow({
   onToggleSelected,
   isActive,
   onOpen,
+  locationCheckpoint,
 }: {
   conversation: Conversation;
   projectName?: string;
@@ -5144,6 +5211,7 @@ function ArchivedRow({
   onToggleSelected: (id: string) => void;
   isActive: boolean;
   onOpen: (conversation: Conversation) => void;
+  locationCheckpoint: () => () => boolean;
 }) {
   const navigate = useNavigate();
   const queryClient = useQueryClient();
@@ -5394,12 +5462,15 @@ function ArchivedRow({
                   data-settings-row-action="unarchive"
                   data-testid="unarchive-conversation"
                   disabled={busy}
-                  onClick={() =>
-                    archive.mutate(
-                      { id: conversation.id, archived: false },
-                      { onSuccess: () => navigate(`/c/${conversation.id}`) },
-                    )
-                  }
+                  onClick={() => {
+                    const stillOnArchived = locationCheckpoint();
+                    void archive.mutateAsync({ id: conversation.id, archived: false }).then(
+                      () => {
+                        if (stillOnArchived()) navigate(`/c/${conversation.id}`);
+                      },
+                      () => undefined,
+                    );
+                  }}
                 >
                   <ArchiveRestoreIcon className="size-4" />
                 </Button>

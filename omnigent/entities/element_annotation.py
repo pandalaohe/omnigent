@@ -327,6 +327,15 @@ def _bounded_int(value: Any, low: int, high: int) -> int | None:
     return int(number)
 
 
+def sanitized_page_url(value: str) -> str:
+    """Reduce a page address to http(s) scheme, host and path, capped like an anchor URL.
+
+    :param value: The address, e.g. ``"https://user:pw@example.com/a?q=1"``.
+    :returns: ``"https://example.com/a"``, or ``""`` when it is not a readable http(s) URL.
+    """
+    return _cap(_sanitized_url(value) or "", _MAX_URL)
+
+
 def _sanitized_url(value: Any) -> str | None:
     """Reduce a URL to http(s) scheme, host, and path.
 

@@ -6,7 +6,6 @@ has no rollout to read back. After a turn, the reader sees the native mode.
 The reader's harness has no permission modes, so its own mode reads as null.
 """
 
-import ast
 import json
 import os
 import shutil
@@ -102,6 +101,7 @@ def test_session_info_reports_the_mode_each_session_is_in(tmp_path, isolated_moc
                 )
                 created.raise_for_status()
                 reader = created.json()["session_id"]
+                # Select both initial modes instead of relying on the CLIs' defaults.
                 codex_launch_args = PERMISSION_LAUNCH_ARGS["codex-native"]["approve-for-me"]
                 codex = create_native_session(
                     client,
@@ -118,7 +118,11 @@ def test_session_info_reports_the_mode_each_session_is_in(tmp_path, isolated_moc
                     client,
                     stack.base_url,
                     harness="claude",
-                    metadata={"title": "Claude", **placement},
+                    metadata={
+                        "title": "Claude",
+                        "terminal_launch_args": PERMISSION_LAUNCH_ARGS["claude-native"]["default"],
+                        **placement,
+                    },
                 )["session_id"]
 
                 def session(session_id):
@@ -144,8 +148,8 @@ def test_session_info_reports_the_mode_each_session_is_in(tmp_path, isolated_moc
                         )
                     ]
                     assert outputs, f"no output for {call_id}"
-                    # The agent loop hands the model the tool's result as a Python repr.
-                    return ast.literal_eval(outputs[-1])
+                    # The openai-agents harness sends each tool result as JSON text.
+                    return json.loads(outputs[-1])
 
                 def read_modes(marker, targets):
                     done = f"{marker}_DONE"

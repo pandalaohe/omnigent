@@ -103,8 +103,11 @@ async def recent_route(
     agent_id = _seed_agent(db_uri)
     peer_store = SqlAlchemyPeerMessageStore(db_uri)
 
+    flags = resolve_feature_flags({"OMNIGENT_FEATURES": "session_peer_messaging"})
     app = FastAPI()
     app.state.standing_approval_service = StandingApprovalService(store)
+    # Runner-token posts read the deployment flags for agent session scope.
+    app.state.feature_flags = flags
 
     @app.exception_handler(OmnigentError)
     async def _handle_omnigent_error(request: Request, exc: OmnigentError) -> JSONResponse:
@@ -118,7 +121,7 @@ async def recent_route(
         create_sessions_router(
             store,
             SqlAlchemyAgentStore(db_uri),
-            feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "session_peer_messaging"}),
+            feature_flags=flags,
             peer_message_store=peer_store,
         ),
         prefix="/v1",

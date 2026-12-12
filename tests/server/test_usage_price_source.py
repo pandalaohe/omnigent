@@ -306,6 +306,19 @@ def test_models_join_keeps_stale_owned_hosts_and_scopes_product(service, db_uri,
         usage_models(service, catalogs, "other@example.test", "gateway", now=NOW)
 
 
+def test_models_activity_folds_at_the_overview_time_without_a_clock(service, monkeypatch):
+    report(service)
+    seen = {}
+
+    def activity(owner, **kwargs):
+        seen.update(kwargs)
+        return {"accounts": [], "range": "d7"}
+
+    monkeypatch.setattr(service, "activity", activity)
+    usage_models(service, None, OWNER, "gateway")
+    assert seen["now"] == seen["overview"].generated_at
+
+
 def test_models_read_uses_catalog_caches_without_downloading(service, tmp_path, monkeypatch):
     monkeypatch.delenv("OMNIGENT_DISABLE_CATALOG_LOOKUP", raising=False)
     monkeypatch.setattr(providers, "_catalog_cache_root", lambda: tmp_path / "catalog")

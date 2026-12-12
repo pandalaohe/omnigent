@@ -58,7 +58,7 @@ const windowOf = (element: Element): Window => element.ownerDocument.defaultView
 const WHEEL_LINE_PX = 16;
 
 /** Forward a wheel turn over a tool's layer to what's under it in the (inert) page. */
-function scrollPage(session: ToolSession, event: React.WheelEvent, frame: LayerRect): void {
+export function scrollPage(session: ToolSession, event: React.WheelEvent, frame: LayerRect): void {
   const unit = event.deltaMode === 1 ? WHEEL_LINE_PX : event.deltaMode === 2 ? frame.height : 1;
   const [x, y] = [event.clientX - frame.left, event.clientY - frame.top];
   const [dx, dy] = [event.deltaX * unit, event.deltaY * unit];

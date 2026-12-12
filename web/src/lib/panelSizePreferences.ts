@@ -30,6 +30,8 @@ export interface PanelSizePreferences {
   commentsPanelWidthPx?: number;
   /** Width for the session panel beside every project's board. */
   projectSessionPanelWidthPx?: number;
+  /** Width for the list of pull requests beside one in the workspace. */
+  pullRequestListWidthPx?: number;
   /** Width for the Files tree docked beside a file in the workspace. */
   filesTreeWidthPx?: number;
   /** Width for the docked file list beside an open file in the right panel. */
@@ -51,6 +53,7 @@ const WIDTH_KEYS = [
   "sidebarWidthPx",
   "commentsPanelWidthPx",
   "projectSessionPanelWidthPx",
+  "pullRequestListWidthPx",
   "filesTreeWidthPx",
   "dockedFileTreeWidthPx",
 ] as const satisfies readonly (keyof PanelSizePreferences)[];

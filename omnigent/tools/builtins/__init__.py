@@ -81,6 +81,7 @@ from omnigent.tools.builtins.session_projects import (
     SysSessionUpdateTool,
 )
 from omnigent.tools.builtins.session_rename import SysSessionRenameTool
+from omnigent.tools.builtins.spaces import SPACE_TOOLS
 from omnigent.tools.builtins.spawn import (
     SysSessionCloseTool,
     SysSessionCreateTool,
@@ -107,6 +108,7 @@ from omnigent.tools.builtins.web_search import WebSearchTool
 __all__ = [
     "BUILTIN_NAMES",
     "INSTANTIABLE_BUILTINS",
+    "SPACE_TOOLS",
     "ListCommentsTool",
     "LoadSkillTool",
     "MemoryDeleteTool",
@@ -292,6 +294,11 @@ _BUILTIN_REGISTRY: dict[str, _BuiltinFactory | None] = {
     "sys_project_settings_update": None,
     "sys_keep_warm_read": None,
     "sys_keep_warm_update": None,
+    "sys_mcp_service_list": None,
+    "sys_mcp_service_get": None,
+    "sys_mcp_service_test": None,
+    "sys_mcp_service_upsert": None,
+    "sys_mcp_service_delete": None,
     "sys_schedule": None,
     "sys_standing_approval": None,
     "sys_standing_approval_read": None,

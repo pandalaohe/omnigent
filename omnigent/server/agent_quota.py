@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import re
 import threading
 import time
@@ -113,7 +114,7 @@ class QuotaContext:
 
 
 class UsageAccountLimitError(ValueError):
-    """The owner already has the contract's 32 reported accounts."""
+    """The owner already has 32 active reported accounts."""
 
 
 class UsageWriterConflictError(ValueError):
@@ -137,6 +138,43 @@ def _fresh(snapshot: dict[str, Any], now: float) -> bool:
 
 _MAX_RETAINED_WINDOWS = 16
 _MAX_PROJECTED_WINDOWS = 32
+_ACCOUNT_SILENCE_SECONDS = 7 * 86400
+_GATEWAY_CARD_ID = re.compile(r"gw-[0-9a-f]{28}")
+
+
+def _first_account_observation(record: dict[str, Any], default: float) -> float:
+    if record.get("first_seen_at") is not None:
+        return record["first_seen_at"]
+    rejection = record.get("quota_source_rejection") or {}
+    return min(
+        (
+            float(at)
+            for at in (
+                (record.get("report_log") or [{}])[0].get("at"),
+                record.get("read_at"),
+                record.get("last_attempt_at"),
+                record.get("last_report_at"),
+                rejection.get("first_verified_at"),
+                rejection.get("captured_at"),
+            )
+            if at is not None
+        ),
+        default=default,
+    )
+
+
+def _silent_account(record: dict[str, Any], now: float) -> bool:
+    balances = (record.get("sections") or {}).get("balances") or {}
+    report = record.get("report")
+    has_quota_reading = (
+        report is None or report.get("windows") or record.get("activity_writer") == "otlp"
+    )
+    latest = max(
+        float(record.get("read_at") or 0) if has_quota_reading else 0,
+        float(balances.get("read_at") or 0),
+        float(record.get("last_activity_read_at") or 0),
+    )
+    return (latest or _first_account_observation(record, now)) < now - _ACCOUNT_SILENCE_SECONDS
 
 
 def _reserve_read_at(previous: dict[str, Any], observed: float, now: float) -> float:
@@ -349,6 +387,24 @@ def _account_windows(
 
 def _window_reading_fresh(reading: dict[str, Any], now: float) -> bool:
     return not reading.get("withdrawn") and _fresh(reading, now)
+
+
+# Nominal lengths for named periods a source reports without window_minutes.
+_KIND_MINUTES = {"daily": 1440, "weekly": 10080, "weekly_model": 10080, "monthly": 43200}
+
+
+def _quota_window_inputs(window: UsageWindow, now: float) -> tuple[float | None, float]:
+    """Used percent and length for pace, filled from amounts and the period kind."""
+    used = window.percent_used
+    if used is None and window.used_value is not None and window.limit_value:
+        used = max(0.0, min(100.0, window.used_value / window.limit_value * 100))
+    minutes = window.window_minutes or _KIND_MINUTES.get(window.kind)
+    if minutes:
+        return used, float(minutes) * 60
+    # An empty window is exhausted until its reset whatever its length.
+    if used is not None and used >= 100 and window.resets_at is not None:
+        return used, max(1.0, float(window.resets_at) - now)
+    return used, 0.0
 
 
 def _fresh_routing_snapshot(snapshot: dict[str, Any], now: float) -> dict[str, Any] | None:
@@ -1103,6 +1159,16 @@ class AgentQuotaService:
         with self._lock:
             return {key[2] for key in self._accounts if key[:2] == (workspace, owner)}
 
+    def _check_new_account_limit(self, scope: tuple[int, str], now: float) -> None:
+        # Call with the account write lock and snapshot lock held. Existing accounts
+        # always get to refresh, even if other accounts have filled the active slots.
+        active = sum(
+            key[:2] == scope and not _silent_account(record, now)
+            for key, record in self._accounts.items()
+        )
+        if active >= 32:
+            raise UsageAccountLimitError("at most 32 active usage accounts per owner")
+
     def note_otlp_issue(
         self, owner: str, account_id: str, kind: str, *, metric: str | None = None
     ) -> None:
@@ -1113,9 +1179,9 @@ class AgentQuotaService:
         with self._account_write_lock, self._lock:
             record: dict[str, Any] | None = self._accounts.get(key)
             if record is None:
-                if sum(1 for ws, user, _ in self._accounts if (ws, user) == key[:2]) >= 32:
-                    raise UsageAccountLimitError("at most 32 usage accounts per owner")
+                self._check_new_account_limit(key[:2], now)
                 record = {"schema_version": 1, "account_id": account_id, "report_log": []}
+            record.setdefault("first_seen_at", _first_account_observation(record, now))
             if not any(
                 entry["kind"] == kind
                 and entry.get("metric") == metric
@@ -1137,13 +1203,11 @@ class AgentQuotaService:
                 raise RuntimeError("Usage hours storage unavailable")
             self._hydrate(owner, required=True)
             key = (current_workspace_id(), owner, delta.account)
+            now = time.time()
             with self._lock:
                 previous = self._accounts.get(key)
-                if (
-                    previous is None
-                    and sum(1 for ws, user, _ in self._accounts if (ws, user) == key[:2]) >= 32
-                ):
-                    raise UsageAccountLimitError("at most 32 usage accounts per owner")
+                if previous is None:
+                    self._check_new_account_limit(key[:2], now)
                 record = deepcopy(previous) or {
                     "schema_version": 1,
                     "account_id": delta.account,
@@ -1165,14 +1229,15 @@ class AgentQuotaService:
                 basis = "metered"
             elif source_type == "subscription":
                 basis = "list"
-            now = time.time()
-            record.update(
-                has_activity=True,
-                activity_writer="otlp",
-                read_at=now,
-                last_attempt_at=now,
-                last_attempt_status="available",
-            )
+            record.setdefault("first_seen_at", _first_account_observation(record, now))
+            record.update(has_activity=True, activity_writer="otlp")
+            # OTLP can backfill old buckets. Only mark the reading current
+            # when its own hour is current, and keep the last accepted reading.
+            observed = min(now, delta.hour)
+            if observed >= float(record.get("read_at") or 0):
+                record.update(
+                    read_at=observed, last_attempt_at=observed, last_attempt_status="available"
+                )
             if record.get("report") is None:
                 record["report"] = UsageReportV2(
                     schema_version=2, observed_at=now, source="otlp"
@@ -1214,12 +1279,10 @@ class AgentQuotaService:
         observed = float(report.observed_at)
         with self._lock:
             previous = deepcopy(self._accounts.get(key))
-            if (
-                previous is None
-                and sum(1 for ws, user, _ in self._accounts if (ws, user) == key[:2]) >= 32
-            ):
-                raise UsageAccountLimitError("at most 32 usage accounts per owner")
+            if previous is None:
+                self._check_new_account_limit(key[:2], now)
         record = previous or {"schema_version": 1, "account_id": account_id, "report_log": []}
+        record.setdefault("first_seen_at", _first_account_observation(record, observed))
         if report.quota_source_rejection is None:
             record.pop("quota_source_only", None)
         elif previous is None:
@@ -1436,6 +1499,26 @@ class AgentQuotaService:
             record["has_activity"] = True
             record["activity_writer"] = "report"
             record["activity_schema_version"] = 2
+            if report.status == "available" and outcome.applied:
+                rejected = {
+                    (entry.hour, entry.host, entry.model, entry.cost_basis)
+                    for entry in (*outcome.skipped, *outcome.held)
+                }
+                latest_hour = max(
+                    (
+                        entry.hour
+                        for entry in entries
+                        if not entry.removed
+                        and entry.has_figures()
+                        and (entry.hour, entry.host, entry.model, entry.cost_basis) not in rejected
+                    ),
+                    default=0,
+                )
+                # A report can upload old rows or coverage gaps with today's envelope clock.
+                record["last_activity_read_at"] = max(
+                    float(record.get("last_activity_read_at") or 0),
+                    min(latest_hour, observed, now),
+                )
         marks = dict(record.get("reset_marks") or {})
         if windows_changed and report.status == "available" and not windows_retracted:
             for window in windows_written:
@@ -1505,11 +1588,8 @@ class AgentQuotaService:
                 if not allowed:
                     return windows_written
                 windows_written = [window for window in windows_written if window.id in allowed]
-            if (
-                not previous
-                and sum(1 for ws, user, _ in self._accounts if (ws, user) == key[:2]) >= 32
-            ):
-                raise UsageAccountLimitError("at most 32 usage accounts per owner")
+            if not previous:
+                self._check_new_account_limit(key[:2], now)
         if (
             not older
             and report.status == "available"
@@ -1531,6 +1611,7 @@ class AgentQuotaService:
                 "reset_marks": {},
                 "report_log": [],
             }
+            record.setdefault("first_seen_at", _first_account_observation(record, observed))
             product = (
                 (report.product if not older else None)
                 or previous.get("product")
@@ -1553,6 +1634,24 @@ class AgentQuotaService:
                     record["has_activity"] = True
                     record["activity_schema_version"] = 1
                     record["activity_writer"] = "report"
+                    latest_hour = max(
+                        (
+                            entry.hour
+                            for entry in report.activity
+                            if now - _ACCOUNT_SILENCE_SECONDS <= entry.hour <= now
+                            and (
+                                entry.tokens is not None
+                                or entry.requests is not None
+                                or entry.failed is not None
+                                or entry.cost_usd is not None
+                                or entry.reasons
+                            )
+                        ),
+                        default=0,
+                    )
+                    record["last_activity_read_at"] = max(
+                        float(record.get("last_activity_read_at") or 0), min(latest_hour, observed)
+                    )
                 if (
                     not older
                     and report.pinned_window is not None
@@ -1708,11 +1807,8 @@ class AgentQuotaService:
         key = (current_workspace_id(), owner, account_id)
         with self._lock:
             previous = self._accounts.get(key)
-            if (
-                previous is None
-                and sum(1 for ws, user, _ in self._accounts if (ws, user) == key[:2]) >= 32
-            ):
-                raise UsageAccountLimitError("at most 32 usage accounts per owner")
+            if previous is None:
+                self._check_new_account_limit(key[:2], now)
             record = deepcopy(previous) or {
                 "schema_version": 1,
                 "account_id": account_id,
@@ -1725,6 +1821,7 @@ class AgentQuotaService:
                 "reset_marks": {},
                 "report_log": [],
             }
+            record.setdefault("first_seen_at", _first_account_observation(record, now))
             if format is None:
                 self._append_log(owner, record, "rejected", now)
             else:
@@ -2284,7 +2381,9 @@ class AgentQuotaService:
 
         matching: list[tuple[int, float, dict[str, Any]]] = []
         for account_id, record in accounts:
-            if canonical_pool(account_id, model_groups) == pool_id:
+            if canonical_pool(account_id, model_groups) == pool_id and not _silent_account(
+                record, now
+            ):
                 rec_host = record.get("host_id")
                 host_rank = 1 if host_id is not None and rec_host == host_id else 0
                 ts = float(record.get("read_at") or record.get("last_attempt_at") or 0)
@@ -2309,6 +2408,7 @@ class AgentQuotaService:
         raw = record.get("report")
         report = parse_usage_report(raw) if raw is not None else None
         windows = _account_windows(record, report)
+        windows = self._staggered_krill_windows(record, windows, accounts, now)
         freshness = self._freshness(record, now)
         fresh = freshness == "fresh"
         product = record.get("product") if isinstance(record.get("product"), str) else None
@@ -2414,6 +2514,7 @@ class AgentQuotaService:
         pool_id: str,
         record: dict[str, Any],
         *,
+        accounts: Sequence[tuple[str, dict[str, Any]]],
         now: float,
     ) -> dict[str, Any] | None:
         if self._freshness(record, now) != "fresh":
@@ -2432,7 +2533,8 @@ class AgentQuotaService:
         used_labels: set[str] = set()
         readings = record.get("window_readings") or {}
         included_reads: list[float] = []
-        for window in _account_windows(record, report):
+        account_windows = _account_windows(record, report)
+        for window in self._staggered_krill_windows(record, account_windows, accounts, now):
             if len(windows) >= 8:
                 break
             measured = readings.get(window.id)
@@ -2564,7 +2666,9 @@ class AgentQuotaService:
 
         matching: list[tuple[int, float, str, dict[str, Any]]] = []
         for account_id, record in accounts:
-            if canonical_pool(account_id, model_groups) == active_pool:
+            if canonical_pool(account_id, model_groups) == active_pool and not _silent_account(
+                record, now
+            ):
                 rec_host = record.get("host_id")
                 host_rank = 1 if context.host_id is not None and rec_host == context.host_id else 0
                 ts = float(record.get("read_at") or record.get("last_attempt_at") or 0)
@@ -2582,7 +2686,7 @@ class AgentQuotaService:
                     "pool": active_pool,
                 }
             reported_limits = self._provider_usage_limits_from_account(
-                matched_id, active_pool, record, now=now
+                matched_id, active_pool, record, accounts=accounts, now=now
             )
             reported_ts = float(record.get("read_at") or 0)
 
@@ -2879,6 +2983,7 @@ class AgentQuotaService:
                 if key[:2] == (workspace, owner)
                 and (
                     not record.get("quota_source_only")
+                    or _silent_account(record, now)
                     or (
                         display_source_rejections
                         and _fresh(record.get("quota_source_rejection") or {}, now)
@@ -2938,21 +3043,12 @@ class AgentQuotaService:
                     tiers,
                     settings,
                     now,
+                    account_records,
                 )
             )
         from omnigent.harness_plugins import native_agents
 
         missing = AgentQuota("unknown", None, None, (), reason="no_report")
-        if include_marks and self.usage_enabled and self.hours_store is not None:
-            try:
-                projected = self.activity(
-                    owner, range_key="h24", now=now, record_evidence=record_evidence
-                )
-                marks = {item["account"]: item["error_mark"] for item in projected["accounts"]}
-                for account in accounts:
-                    account.mark = marks.get(account.id)
-            except Exception:
-                _logger.warning("Could not read usage error marks", exc_info=True)
         if record_evidence and self.event_store is not None:
             self.event_store.record_quota_tiers(owner, accounts, tiers, now)
         if display_source_rejections:
@@ -2960,7 +3056,11 @@ class AgentQuotaService:
             for account in accounts:
                 record = records.get(account.id, {})
                 observation = record.get("quota_source_rejection")
-                if observation is None or not _fresh(observation, now):
+                if (
+                    account.state == "disabled"
+                    or observation is None
+                    or not _fresh(observation, now)
+                ):
                     continue
                 rejection = QuotaSourceRejection.model_validate(observation)
                 account.quota_source_rejection = rejection
@@ -2978,7 +3078,7 @@ class AgentQuotaService:
                     else None
                 )
                 account.freshness = "old" if account.read_at is not None else "none"
-        return UsageOverview(
+        result = UsageOverview(
             generated_at=now,
             tiers=asdict(tiers),
             accounts=accounts,
@@ -2986,6 +3086,22 @@ class AgentQuotaService:
                 agent.key: asdict(quotas.get(agent.key, missing)) for agent in native_agents()
             },
         )
+        if include_marks and self.usage_enabled and self.hours_store is not None:
+            # The marks fold reads the display view; reuse this one when it is that view.
+            try:
+                projected = self.activity(
+                    owner,
+                    range_key="h24",
+                    now=now,
+                    record_evidence=record_evidence,
+                    overview=result if display_source_rejections else None,
+                )
+                marks = {item["account"]: item["error_mark"] for item in projected["accounts"]}
+                for account in accounts:
+                    account.mark = marks.get(account.id)
+            except Exception:
+                _logger.warning("Could not read usage error marks", exc_info=True)
+        return result
 
     def _activity_meters(self, owner: str) -> dict[tuple[str, str], set[str | None]]:
         from omnigent.runtime.instruction_layers import quota_product_for_harness
@@ -3037,12 +3153,14 @@ class AgentQuotaService:
         board_accounts: set[str] | None = None,
         now: float | None = None,
         record_evidence: bool = True,
+        overview: UsageOverview | None = None,
     ) -> dict[str, Any]:
         now = time.time() if now is None else now
         zone = ZoneInfo(tz)
-        overview = self.overview(
-            owner, now=now, include_marks=False, record_evidence=record_evidence
-        )
+        if overview is None:
+            overview = self.overview(
+                owner, now=now, include_marks=False, record_evidence=record_evidence
+            )
         fees = None
         if (
             account is not None
@@ -3735,7 +3853,13 @@ class AgentQuotaService:
         return issues
 
     def tile_lines(
-        self, owner: str, *, now: float | None = None, settings=None, choice_state=None
+        self,
+        owner: str,
+        *,
+        now: float | None = None,
+        settings=None,
+        choice_state=None,
+        readings: dict[str, UsageAccountView] | None = None,
     ) -> dict:
         from dataclasses import asdict
 
@@ -3746,7 +3870,8 @@ class AgentQuotaService:
         now = time.time() if now is None else now
         if settings is None:
             settings = read_collab_settings(self.preferences, owner).session_choice
-        readings = self.pool_readings(QuotaContext(owner, None), now=now)
+        if readings is None:
+            readings = self.pool_readings(QuotaContext(owner, None), now=now)
         if choice_state is not None:
             readings = choice_state.quota_readings(owner, readings, now)
         floors = self.preferences.choice_floor_off(owner) if self.preferences else {}
@@ -3776,21 +3901,33 @@ class AgentQuotaService:
         now: float | None = None,
         record_evidence: bool = True,
     ) -> dict[str, UsageAccountView]:
-        """Read the same tiles as the board, including reset data for selection."""
+        """Read quota windows and reset data for selection."""
         from omnigent.models.model_reference import canonical_pool
         from omnigent.server.model_resolution import read_provider_groups
 
         now = time.time() if now is None else now
         groups = read_provider_groups(self.preferences, context.owner_id)
         result: dict[str, UsageAccountView] = {}
+        # Selection reads no error marks; skip the 24-hour activity fold behind them.
         for tile in self.overview(
             context.owner_id,
             now=now,
+            include_marks=False,
             display_source_rejections=False,
             record_evidence=record_evidence,
         ).accounts:
             pool = canonical_pool(tile.id, groups)
             previous = result.get(pool)
+            if previous is not None and tile.state == "disabled" and previous.state != "disabled":
+                continue
+            if tile.state == "disabled":
+                # The selector still needs the disabled marker, without the historical windows.
+                tile.windows = []
+                tile.balances = []
+                tile._retained_windows.clear()
+                tile._pool_observations = None
+            elif previous is not None and previous.state == "disabled":
+                previous = None
             if previous and previous._pool_observations and tile._pool_observations:
                 previous_fresh, previous_at = previous._pool_observations
                 fresh, observed_at = tile._pool_observations
@@ -3800,6 +3937,90 @@ class AgentQuotaService:
                 )
             result[pool] = tile
         return result
+
+    def _staggered_krill_windows(
+        self,
+        record: dict[str, Any],
+        windows: list[UsageWindow],
+        accounts: Sequence[tuple[str, dict[str, Any]]],
+        now: float,
+    ) -> list[UsageWindow]:
+        # The gateway publishes one summary and hashed card destinations with the
+        # same source and quota observation. The summary's earliest reset cannot
+        # describe the amount or duration of the card that will actually be usable.
+        if record.get("source") != "krill":
+            return windows
+        aggregate = next(
+            (
+                w
+                for w in windows
+                if w.id == "card" and w.kind == "other" and w.window_minutes is None
+            ),
+            None,
+        )
+        if aggregate is None:
+            return windows
+        projected = [window for window in windows if window is not aggregate]
+        if self._freshness(record, now) != "fresh":
+            return projected
+
+        observed = record.get("read_at")
+        cards: list[tuple[float, str, float, float, UsageWindow]] = []
+        for account_id, item in accounts:
+            if (
+                item is record
+                or item.get("source") != "krill"
+                or item.get("read_at") != observed
+                or not _GATEWAY_CARD_ID.fullmatch(account_id)
+                or self._freshness(item, now) != "fresh"
+                or _silent_account(item, now)
+            ):
+                continue
+            raw = item.get("report")
+            if raw is None:
+                continue
+            card = next(
+                (w for w in _account_windows(item, parse_usage_report(raw)) if w.id == "card"),
+                None,
+            )
+            if (
+                card is not None
+                and card.kind in {"weekly", "monthly"}
+                and card.resets_at is not None
+                and card.resets_at > now
+                and card.used_value is not None
+                and card.limit_value is not None
+                and card.limit_value > 0
+                and card.unit == aggregate.unit
+            ):
+                timing = (item.get("window_readings") or {}).get("card")
+                if timing is not None and (
+                    timing.get("captured_at") != observed or not _window_reading_fresh(timing, now)
+                ):
+                    continue
+                cards.append((card.resets_at, account_id, card.used_value, card.limit_value, card))
+
+        available = [card for card in cards if card[2] < card[3]]
+        if not available and (
+            cards
+            and aggregate.used_value is not None
+            and aggregate.limit_value is not None
+            and math.isclose(sum(card[2] for card in cards), aggregate.used_value)
+            and math.isclose(sum(card[3] for card in cards), aggregate.limit_value)
+        ):
+            available = cards
+        if available:
+            selected = min(available, key=lambda card: (card[0], card[1]))[4]
+            projected.append(
+                selected.model_copy(
+                    update={
+                        "window_minutes": selected.window_minutes or _KIND_MINUTES[selected.kind],
+                        "percent_used": _quota_window_inputs(selected, now)[0],
+                        "group": aggregate.group,
+                    }
+                )
+            )
+        return projected
 
     def _pool_observations(
         self, records: list[dict[str, Any]], now: float
@@ -3879,6 +4100,7 @@ class AgentQuotaService:
         tiers: QuotaTiers,
         settings: Any,
         now: float,
+        accounts: Sequence[tuple[str, dict[str, Any]]],
     ) -> UsageAccountView:
         raw = record.get("report")
         report = parse_usage_report(raw) if raw is not None else None
@@ -3902,6 +4124,9 @@ class AgentQuotaService:
             )
         else:
             windows = []
+        raw_windows = windows
+        if base_record is record:
+            windows = self._staggered_krill_windows(record, windows, accounts, now)
         extra_retained: list[dict[str, Any]] = []
         if base_record is not record and isinstance(record.get("last_windows"), dict):
             extra_retained.append(record["last_windows"])
@@ -3936,6 +4161,17 @@ class AgentQuotaService:
             display_name=(report.display_name if report else None) or account_id,
             extra_last_windows=extra_retained or None,
         )
+        if raw_windows is not windows:
+            # The last aggregate has no usable reserve clock if all card reports are missing.
+            view._retained_windows.pop("card", None)
+        if _silent_account(record, now) and (
+            base_record is record or _silent_account(base_record, now)
+        ):
+            view.state = "disabled"
+            view.reason = "silent_account"
+            view.pace_pct = None
+            view.deciding_window = None
+            view.freshness = "old" if view.read_at is not None else "none"
         quota_records = [item for _, _, item in native_records]
         if report is not None:
             view.plan = report.plan
@@ -4164,8 +4400,7 @@ class AgentQuotaService:
         quota_windows = [
             Window(
                 window.id,
-                window.percent_used,
-                float(window.window_minutes or 0) * 60,
+                *_quota_window_inputs(window, now),
                 window.resets_at,
                 readings.get(window.id, {}).get("captured_at") or now,
             )

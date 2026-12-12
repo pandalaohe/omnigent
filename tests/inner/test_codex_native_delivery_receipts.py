@@ -180,7 +180,7 @@ async def test_native_receipt_requires_exact_delivery_identity(
             delivery_attempt_id=None if receipt_kind == "no-server-id" else "c" * 32,
         )
         ctx = TurnContext(
-            response_id="resp_receipt", event_queue=asyncio.Queue(), cancelled=asyncio.Event()
+            response_id="resp_" + "0" * 32, event_queue=asyncio.Queue(), cancelled=asyncio.Event()
         )
         if receipt_kind == "cancel-read":
             task = asyncio.create_task(adapter.run_turn(request, ctx))

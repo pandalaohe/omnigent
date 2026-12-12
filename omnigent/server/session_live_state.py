@@ -39,6 +39,7 @@ unaffected.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import functools
 import logging
@@ -261,8 +262,14 @@ def submit(description: str, fn, *args, on_failure=None) -> Future[Any]:  # type
     def _run() -> Any:
         try:
             return fn(*args)
-        except Exception:
-            _logger.warning("session live-state write failed (%s)", description, exc_info=True)
+        except Exception:  # best-effort display state
+            with contextlib.suppress(Exception):
+                _logger.warning(
+                    "session live-state write failed (%s): session=%s status=%s",
+                    description,
+                    *(args if description == "live_status" else (None, None)),
+                    exc_info=True,
+                )
             if on_failure is not None:
                 on_failure()
 
@@ -319,7 +326,8 @@ def persist_live_status(
     stamp_settle = status == "idle" and check_real_turn_settle
     transition_at = int(time.time()) if status == "failed" or stamp_settle else None
 
-    def _write() -> None:
+    # Takes the ids as arguments so a failed write logs its session and status.
+    def _write(session_id: str, status: str) -> None:
         if status == "failed":
             try:
                 previous = store.get_conversation(session_id)
@@ -337,7 +345,7 @@ def persist_live_status(
                 )
         store.set_session_live_status(session_id, status)
 
-    submit("live_status", _write, on_failure=_evict)
+    submit("live_status", _write, session_id, status, on_failure=_evict)
 
 
 def persist_running_since(

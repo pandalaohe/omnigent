@@ -9,7 +9,12 @@ vi.mock("@/hooks/useSandboxModelOptions", () => ({
   useSandboxModelOptions: () => ({ data: undefined }),
   previewIsUnsupported: () => false,
 }));
-vi.mock("@/lib/agentLabels", () => ({
+vi.mock("@/lib/agentControlsApi", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  useAgentControls: vi.fn(() => ({ data: undefined, isLoading: false, isError: false })),
+}));
+vi.mock("@/lib/agentLabels", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
   useHarnessCapabilities: () => ({
     pi: { calling_defaults: { model_options: true, inherits_from: "pi-native" } },
   }),

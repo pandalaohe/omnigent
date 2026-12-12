@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
+from omnigent.acp_cli_harnesses import is_acp_harness
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import canonicalize_harness
 from omnigent.harness_availability import is_harness_availability
@@ -86,6 +87,7 @@ class CallingResolution:
     level: dict[str, str] = field(default_factory=dict)
     model_resolution: ModelResolution | None = None
     notes: tuple[dict[str, str], ...] = ()
+    catalog_default: str | None = None
 
 
 def _setting(value: object) -> str | None:
@@ -464,6 +466,37 @@ def _catalog_model_ids(rows: list[Mapping[str, Any]]) -> set[str]:
     return ids
 
 
+def catalog_default_model(catalog: Mapping[str, Any] | None) -> str | None:
+    """Return the picker ID of a default advertised by a usable host catalog."""
+    if not catalog or catalog.get("error") or catalog.get("stale") or catalog_age_expired(catalog):
+        return None
+    rows = catalog.get("models")
+    if isinstance(rows, list):
+        for row in rows:
+            if isinstance(row, Mapping) and row.get("isDefault") is True:
+                model = row.get("id") or row.get("model")
+                if isinstance(model, str) and model:
+                    return model
+    return None
+
+
+def catalog_age_expired(catalog: Mapping[str, Any], *, now: int | None = None) -> bool:
+    """Use the host catalog's freshness window for Antigravity and ACP."""
+    harness = catalog.get("harness")
+    if not isinstance(harness, str):
+        return False
+    if (
+        harness != "antigravity-native"
+        and canonicalize_harness(harness) != "acp"
+        and not is_acp_harness(harness)
+    ):
+        return False
+    fetched_at = catalog.get("fetched_at")
+    if not isinstance(fetched_at, (int, float)):
+        return True
+    return (now if now is not None else datetime.now(UTC).timestamp()) - fetched_at >= 300
+
+
 def _catalog_efforts(rows: list[Mapping[str, Any]], model: str | None) -> set[str] | None:
     """Effort values one matching catalog row advertises, or ``None``.
 
@@ -508,6 +541,8 @@ def _setting_phrase(setting: str, project_name: str | None) -> str:
     if setting == "project_legacy":
         project = f"project {project_name!r}" if project_name else "the project"
         return f"{project} All hosts row"
+    if setting == "agent_default":
+        return "the agent configuration"
     return "the master table"
 
 
@@ -519,6 +554,7 @@ def _offered_problem(
     host_id: str,
     project_name: str | None,
     catalog: Mapping[str, Any],
+    choices: str = "",
 ) -> dict[str, str]:
     """Build one ``check_offered`` problem in the shared message shape."""
     return {
@@ -527,7 +563,7 @@ def _offered_problem(
         "message": (
             f"Default {field} {value!r} from {_setting_phrase(setting, project_name)} is not "
             f"offered by host {host_id!r} ({harness}, last sync "
-            f"{_format_sync_time(catalog.get('fetched_at'))}). "
+            f"{_format_sync_time(catalog.get('fetched_at'))}). {choices}"
             f"Change the setting, pass {field}, or run Sync models (Settings › Calling "
             f"defaults) if the host offers it now."
         ),
@@ -545,7 +581,7 @@ def check_offered(
     host_id: str,
     project_name: str | None = None,
     row_id: str | None = None,
-    allow_unknown_model: bool = False,
+    skip_model: bool = False,
 ) -> list[dict]:
     """Report default-sourced model / effort values a fresh catalog lacks.
 
@@ -569,10 +605,16 @@ def check_offered(
     """
     if not isinstance(catalog, Mapping):
         return []
-    if catalog.get("error") or not isinstance(catalog.get("models"), list):
+    if (
+        catalog.get("error")
+        or catalog.get("stale")
+        or catalog_age_expired(catalog)
+        or not isinstance(catalog.get("models"), list)
+    ):
         return []
     rows = [row for row in catalog["models"] if isinstance(row, Mapping)]
-    if not rows:
+    model_ids = _catalog_model_ids(rows)
+    if not model_ids:
         return []
     problems: list[dict] = []
     model_source = sources.get("model", "none")
@@ -580,11 +622,19 @@ def check_offered(
     if (
         model is not None
         and model_source not in _EXPLICIT_SOURCES
-        and not allow_unknown_model
-        and lookup_model not in _catalog_model_ids(rows)
+        and not skip_model
+        and lookup_model not in model_ids
+        and not _accepts_claude_model_alias(harness, model)
     ):
+        default = catalog_default_model(catalog)
+        offered = sorted(model_ids, key=lambda model_id: (model_id != default, model_id))
+        choices = "Available models: " + ", ".join(offered[:8]) + ". "
+        if len(offered) > 8:
+            choices += "Use sys_list_models with host and agent_id for the full list. "
         problems.append(
-            _offered_problem("model", model, model_source, harness, host_id, project_name, catalog)
+            _offered_problem(
+                "model", model, model_source, harness, host_id, project_name, catalog, choices
+            )
         )
     effort_source = sources.get("effort", "none")
     if effort is not None and effort_source not in _EXPLICIT_SOURCES:
@@ -632,6 +682,15 @@ def check_offered(
                         )
                     )
     return problems
+
+
+def _accepts_claude_model_alias(harness: str, model: str) -> bool:
+    """Claude resolves its family aliases even when the picker lists concrete IDs."""
+    if harness not in {"claude-native", "claude-sdk"}:
+        return False
+    from omnigent.models.claude_model_vocabulary import claude_model_alias
+
+    return claude_model_alias(model, env={}) == model.lower()
 
 
 def _readiness_problem(
@@ -754,7 +813,13 @@ def check_calling_defaults(
             host_id=host_id,
             project_name=project_name,
             row_id=ev.row_id if ev else None,
-            allow_unknown_model=ev is not None and ev.outcome in {"missing", "unverified"},
+            skip_model=ev is not None
+            and ev.target is not None
+            and ev.outcome
+            in {
+                "missing",
+                "unverified",
+            },
         )
     )
     return problems

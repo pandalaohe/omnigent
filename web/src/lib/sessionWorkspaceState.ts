@@ -23,6 +23,7 @@ const RAIL_TABS: readonly RightRailTab[] = [
   "browser",
   "sidechat",
   "content-search",
+  "space",
 ];
 
 // Dynamic soft-tab modes, never the user's own nav pick, so a value stored by
@@ -61,6 +62,8 @@ export interface SessionWorkspaceState {
   openSubagentTabs?: string[];
   /** The active side-chat tab (null = a file/scope/other view is active). */
   selectedSideChatId?: string | null;
+  /** The active space tab (`space:<id>`), restored once the session's spaces load. */
+  selectedSpaceKey?: string | null;
   /** Split panes of the main terminal view; absent while unsplit. */
   terminalSplit?: TerminalSplitState;
 }
@@ -289,6 +292,9 @@ function sanitize(entry: unknown): SessionWorkspaceState {
   if (record.selectedSideChatId === null || typeof record.selectedSideChatId === "string") {
     state.selectedSideChatId = record.selectedSideChatId;
   }
+  if (record.selectedSpaceKey === null || typeof record.selectedSpaceKey === "string") {
+    state.selectedSpaceKey = record.selectedSpaceKey;
+  }
   const terminalSplit = parseTerminalSplitState(record.terminalSplit);
   if (terminalSplit) state.terminalSplit = terminalSplit;
   return state;
@@ -410,6 +416,7 @@ export function resetSessionWorkspaceTabSelections(): void {
     delete state.selectedTerminalKey;
     delete state.selectedBrowserId;
     delete state.selectedSideChatId;
+    delete state.selectedSpaceKey;
   }
   writeStore(store);
 }

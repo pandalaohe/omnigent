@@ -228,8 +228,8 @@ async def test_claude_launch_restores_only_own_cost_without_loading_display_usag
     Claude-native stores Claude Code's own billing total, so the cost needs no
     completeness flag. A child's spend is already counted under the child.
     """
-    monkeypatch.setattr(
-        orchestration, "_resolve_harness", lambda *_args, **_kwargs: "claude-native"
+    usage_app.conversations.update_conversation(
+        usage_app.parent_id, harness_override="claude-native"
     )
     monkeypatch.setattr(
         orchestration,

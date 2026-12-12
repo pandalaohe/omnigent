@@ -609,10 +609,10 @@ async def test_resolve_a_named_member_with_an_explicit_harness(
     assert body["effort"] == "high"
 
 
-async def test_resolve_project_default_keeps_catalog_miss_unknown_and_warns(
+async def test_resolve_project_default_reports_model_missing_from_usable_catalog(
     client: httpx.AsyncClient, stores: _Stores
 ) -> None:
-    """A catalog miss warns and keeps the saved model; an errored catalog is unknown."""
+    """Preview the same actionable error as create, using only usable catalog evidence."""
     stores.host_store.upsert_on_connect(HOST_A, "box-a", "local")
     _seed_agent(stores, AGENT_ID, harness="codex")
     project = (
@@ -647,16 +647,35 @@ async def test_resolve_project_default_keeps_catalog_miss_unknown_and_warns(
     body = (await client.get("/v1/calling-defaults/resolve", params=params)).json()
     assert body["model"] == "gpt-6-sol"
     assert body["sources"]["model"] == "project_host"
-    assert body["problems"] == []
+    [problem] = body["problems"]
+    assert problem["field"] == "model"
+    assert "Default model 'gpt-6-sol'" in problem["message"]
+    assert "Available models: gpt-5.5" in problem["message"]
     assert body["notes"][0]["outcome"] == "missing"
     assert body["notes"][0]["saved"] == "gpt-6-sol"
-    assert any("passing it to the host unchanged" in warning for warning in body["warnings"])
+    assert not any("passing it to the host unchanged" in warning for warning in body["warnings"])
 
     # Once the pair is stale, the offered check is skipped entirely.
     stores.cache.mark_error(HOST_A, "codex", "unsupported")
     stale = (await client.get("/v1/calling-defaults/resolve", params=params)).json()
     assert stale["model"] == "gpt-6-sol"
     assert stale["problems"] == []
+
+
+async def test_resolve_does_not_report_another_users_agent_model(
+    multi_user_client: httpx.AsyncClient, stores: _Stores
+) -> None:
+    stores.host_store.upsert_on_connect(HOST_A, "alice-host", ALICE)
+    stores.cache.upsert(HOST_A, "codex", [{"id": "available-model"}], now_epoch())
+    stores.artifact_store.put("private/bundle", _bundle("codex", model="private-agent-model"))
+    stores.agent_store.create_user_agent(AGENT_ID, "Private agent", "private/bundle", BOB)
+    response = await multi_user_client.get(
+        "/v1/calling-defaults/resolve",
+        params={"host_id": HOST_A, "agent_id": AGENT_ID},
+        headers=_as_user(ALICE),
+    )
+    assert response.status_code == 200, response.text
+    assert "private-agent-model" not in response.text
 
 
 async def test_resolve_foreign_project_and_host_404(

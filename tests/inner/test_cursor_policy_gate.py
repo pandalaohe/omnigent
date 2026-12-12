@@ -177,9 +177,10 @@ async def test_hook_waits_for_interactive_approval(
         return next(decisions)
 
     executor._policy_evaluator = allow
-    executor._elicitation_handler = approve
     gate = await executor._start_policy_gate(str(workspace))
     try:
+        assert (await _ask_hook(gate.home))["permission"] == "deny"
+        executor._elicitation_handler = approve
         assert (await _ask_hook(gate.home))["permission"] == "deny"
         assert await _ask_hook(gate.home) == {"permission": "allow"}
     finally:
@@ -515,8 +516,8 @@ async def test_missing_api_key_fails_before_creating_the_policy_home(
 @pytest.mark.parametrize(
     ("tool", "sandbox", "message"),
     [
-        ("sys_os_shell", OSEnvSandboxSpec(type="none"), "cannot isolate bridged OS tools"),
-        ("sys_os_shell", None, "cannot isolate bridged OS tools"),
+        ("sys_os_shell", OSEnvSandboxSpec(type="none"), "require an active sandbox"),
+        ("sys_os_shell", None, "require an isolated OS environment"),
         ("sys_terminal_launch", None, "terminal tools"),
     ],
 )

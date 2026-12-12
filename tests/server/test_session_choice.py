@@ -1244,6 +1244,20 @@ def pick(
     )
 
 
+def test_silent_pool_is_skipped_even_with_a_cached_provider_exhaustion():
+    state = ChoiceState()
+    state.exhausted[(OWNER, "pool-0")] = NOW + 86400
+    silent = reading(state="disabled", freshness="old")
+    views = state.quota_readings(OWNER, {"pool-0": silent}, NOW)
+    chosen = pick(table(), readings=views)
+    assert chosen.pool == "pool-1"
+    assert chosen.skipped[0].why == "paused"
+
+    state.exhausted.clear()
+    views = state.quota_readings(OWNER, {"pool-0": reading()}, NOW)
+    assert pick(table(), readings=views).pool == "pool-0"
+
+
 def fallback_table(*, second_mode="drain", third_mode="return", **changes):
     links = [
         {"agent": "route-primary", "model": "gpt-primary", "meter": "pool-0"},

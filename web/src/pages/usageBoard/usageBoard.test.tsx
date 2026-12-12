@@ -474,6 +474,32 @@ describe("layout", () => {
     expect(bands[0].accounts.map((account) => account.id)).not.toContain("grok");
   });
 
+  it("groups a silent account under Disabled and restores its saved placement after a read", () => {
+    const active = accounts[0];
+    const board = {
+      ...mocks.board.current,
+      bands: [{ id: "b1", name: "Paid", accounts: [active.id], open: true }],
+    };
+    const disabled = { ...active, state: "disabled", freshness: "old" as const };
+    const pausedBands = boardBands(board, [disabled, ...accounts.slice(1)]);
+    expect(pausedBands[0].accounts.map(({ id }) => id)).not.toContain(active.id);
+    expect(pausedBands.at(-1)).toMatchObject({ name: "Disabled", accounts: [disabled] });
+    expect(boardBands(board, accounts)[0].accounts[0].id).toBe(active.id);
+  });
+
+  it("opens a disabled account for inspection from the collapsed group", () => {
+    const data = usageBoardData();
+    const disabled = { ...data.accounts[0], state: "disabled", freshness: "old" };
+    mocks.overview.current = { ...LOADED, data: { ...data, accounts: [disabled] } };
+    renderRoute();
+    const toggle = screen.getByRole("button", { name: /^Disabled/ });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(document.querySelector('[data-account="codex"]')).toBeNull();
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(document.querySelector('[data-account="codex"]')).toBeTruthy();
+  });
+
   it("swaps a tile with its neighbour, and hands it on at the edge", () => {
     const seeded = seedBands({ ...mocks.board.current, bands: [] }, accounts);
     expect(seeded[0].accounts[0]).toBe(accounts[0].id);

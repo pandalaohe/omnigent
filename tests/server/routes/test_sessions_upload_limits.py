@@ -284,6 +284,9 @@ def test_animated_gif_obeys_filesystem_cap_count_and_host_capability(
         ("clip.mp4", "video/mp4", "filesystem"),
         ("clip.MP4", "application/octet-stream", "filesystem"),
         ("clip.mp4", "text/plain", "filesystem"),
+        ("Screen Recording.mov", "video/quicktime", "filesystem"),
+        ("clip.MOV", "application/octet-stream", "filesystem"),
+        ("demo.webm", "video/webm", "filesystem"),
     ],
 )
 def test_upload_supported_types(
@@ -467,7 +470,7 @@ def test_send_admits_stored_upload_for_any_harness(
     assert conversations.list_items(session_id).data == before
 
 
-@pytest.mark.parametrize("filename", ["huge.zip", "huge.mp4"])
+@pytest.mark.parametrize("filename", ["huge.zip", "huge.mp4", "huge.mov"])
 def test_upload_rejects_oversized_filesystem_file(
     upload_client: tuple[TestClient, str],
     monkeypatch: pytest.MonkeyPatch,

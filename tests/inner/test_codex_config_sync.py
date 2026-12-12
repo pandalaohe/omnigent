@@ -646,6 +646,99 @@ def route_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return route_dir / "current.toml"
 
 
+@pytest.mark.parametrize("existing", [False, True])
+@pytest.mark.parametrize("route_home", [".cxrouter", ".codex-route"])
+def test_omnigent_zone_private_home(homes, tmp_path, monkeypatch, existing, route_home):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    route_dir = tmp_path / route_home
+    route_dir.mkdir()
+    (route_dir / "routes.toml").write_text("port = 12345\n")
+    source, target = homes
+    config = (
+        'openai_base_url = "http://127.0.0.1:12345/codex/"\n'
+        '[profiles.work]\nopenai_base_url = "http://127.0.0.1:12345/codex"\n'
+    )
+    (source / "config.toml").write_text(config)
+    if existing:
+        (target / "config.toml").write_text(config)
+    _populate_codex_home_config(target, source)
+    data = tomllib.loads((target / "config.toml").read_text())
+    assert data["openai_base_url"] == "http://127.0.0.1:12345/codex/omnigent"
+    assert data["profiles"]["work"]["openai_base_url"] == data["openai_base_url"]
+
+
+@pytest.mark.parametrize(
+    "routes,url",
+    [
+        (None, "http://127.0.0.1:15731/codex"),
+        ("bypass = true", "http://127.0.0.1:15731/codex"),
+        ('bypass = "true"', "http://127.0.0.1:15731/codex"),
+        ("port = 12345", "http://127.0.0.1:15731/codex"),
+        ("", "https://proxy.example/codex"),
+        ("port = true", "http://127.0.0.1:15731/codex"),
+        ("port = [", "http://127.0.0.1:15731/codex"),
+    ],
+)
+def test_omnigent_zone_leaves_unrelated_routes(homes, tmp_path, monkeypatch, routes, url):
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    if routes is not None:
+        route_dir = tmp_path / ".cxrouter"
+        route_dir.mkdir()
+        (route_dir / "routes.toml").write_text(routes)
+    source, target = homes
+    (source / "config.toml").write_text(f'openai_base_url = "{url}"\n')
+    _populate_codex_home_config(target, source)
+    assert tomllib.loads((target / "config.toml").read_text())["openai_base_url"] == url
+
+
+def test_dangling_cxrouter_entries_do_not_fall_back_to_legacy(homes, route_file, tmp_path):
+    route_file.write_text('model = "legacy"\n')
+    (route_file.parent / "routes.toml").write_text("port = 15731\n")
+    cxrouter_dir = tmp_path / ".cxrouter"
+    cxrouter_dir.mkdir()
+    (cxrouter_dir / "current.toml").symlink_to(tmp_path / "missing-current.toml")
+    (cxrouter_dir / "routes.toml").symlink_to(tmp_path / "missing-routes.toml")
+    source, target = homes
+    (source / "config.toml").write_text(
+        'model = "host"\nopenai_base_url = "http://127.0.0.1:15731/codex"\n'
+    )
+    _populate_codex_home_config(target, source)
+    data = tomllib.loads((target / "config.toml").read_text())
+    assert data["model"] == "host"
+    assert data["openai_base_url"] == "http://127.0.0.1:15731/codex"
+
+
+@pytest.mark.parametrize(
+    "new_route,expected",
+    [
+        ('model = "new"\n', "new"),
+        (None, "legacy"),
+        ("model = [\n", "host"),
+    ],
+)
+def test_current_route_home_precedence(homes, route_file, tmp_path, new_route, expected):
+    route_file.write_text('model = "legacy"\n')
+    if new_route is not None:
+        route_dir = tmp_path / ".cxrouter"
+        route_dir.mkdir()
+        (route_dir / "current.toml").write_text(new_route)
+    source, target = homes
+    _populate_codex_home_config(target, source)
+    assert tomllib.loads((target / "config.toml").read_text())["model"] == expected
+
+
+def test_current_route_applies_omnigent_zone(homes, route_file, tmp_path):
+    route_dir = tmp_path / ".cxrouter"
+    route_dir.mkdir()
+    (route_dir / "routes.toml").write_text("")
+    (route_dir / "current.toml").write_text('openai_base_url = "http://127.0.0.1:15731/codex"\n')
+    source, target = homes
+    _populate_codex_home_config(target, source)
+    assert tomllib.loads((target / "config.toml").read_text())["openai_base_url"] == (
+        "http://127.0.0.1:15731/codex/omnigent"
+    )
+
+
 @pytest.mark.parametrize("content", [None, 'model = ["DO_NOT_LOG",\n'])
 def test_current_route_missing_or_invalid_keeps_source_copy(
     homes: tuple[Path, Path],
@@ -886,3 +979,97 @@ def test_windows_lstat_fstat_ctime_divergence_syncs_and_still_detects_concurrent
     monkeypatch.setattr(codex_config_sync.os, "fstat", _mutated_during_read_fstat)
     with pytest.raises(ValueError, match="CONCURRENT_CHANGE"):
         codex_config_sync._snapshot(source_path)
+
+
+def test_sync_codex_config_defers_zoning_when_profile_journal_exists(
+    homes: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tomlkit
+
+    from omnigent.harnesses.codex_native.launch_args import (
+        materialize_codex_config_profile,
+        validate_codex_config_profile_state,
+    )
+
+    source, target = homes
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    route_dir = tmp_path / ".cxrouter"
+    route_dir.mkdir()
+    (route_dir / "routes.toml").write_text("")
+    base_url = "http://127.0.0.1:15731/codex"
+    (source / "config.toml").write_text(_SOURCE + f'openai_base_url = "{base_url}"\n')
+    (source / "work.config.toml").write_text(f'openai_base_url = "{base_url}"\n')
+    initial_config = {
+        "model": "session",
+        "openai_base_url": base_url,
+        "auto_review": {"extra_policy": "abc"},
+    }
+    pending_config = {**initial_config, "sandbox_mode": "read-only"}
+    (target / "config.toml").write_text(tomlkit.dumps(initial_config))
+    (target / ".omnigent-config-profile.toml").write_text(
+        tomlkit.dumps(
+            {"base": initial_config, "applied": initial_config, "pending": pending_config}
+        )
+    )
+
+    codex_config_sync.sync_codex_config(
+        source / "config.toml",
+        target / "config.toml",
+        minimal_config=False,
+        include_credentials=True,
+        update_only=True,
+    )
+    validate_codex_config_profile_state(target)
+    materialize_codex_config_profile(target, source, "work", codex_version=(0, 166, 0))
+    assert (
+        tomllib.loads((target / "config.toml").read_text())["openai_base_url"]
+        == f"{base_url}/omnigent"
+    )
+
+
+def test_apply_codex_omnigent_zone_rejects_oversized_int_and_invalid_port_with_bypass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    route_dir = tmp_path / ".cxrouter"
+    route_dir.mkdir()
+    routes_path = route_dir / "routes.toml"
+    base_url = "http://127.0.0.1:15731/codex"
+
+    routes_path.write_text(f"oversized = 1{'0' * 5000}\n")
+    doc = {"openai_base_url": base_url}
+    with caplog.at_level("WARNING"):
+        assert codex_config_sync.apply_codex_omnigent_zone(doc) is False
+    assert doc["openai_base_url"] == base_url
+    assert "oversized" not in caplog.text
+
+    caplog.clear()
+    routes_path.write_text('bypass = true\nport = "secret-bad"\n')
+    with caplog.at_level("WARNING"):
+        assert codex_config_sync.apply_codex_omnigent_zone(doc) is False
+    assert doc["openai_base_url"] == base_url
+    assert "Codex routes config skipped: invalid port" in caplog.text
+    assert "secret-bad" not in caplog.text
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX FIFOs require POSIX")
+def test_read_codex_route_file_rejects_fifo_without_blocking_or_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    preferred = tmp_path / ".cxrouter"
+    legacy = tmp_path / ".codex-route"
+    preferred.mkdir()
+    legacy.mkdir()
+    os.mkfifo(preferred / "routes.toml")
+    os.mkfifo(preferred / "current.toml")
+    (legacy / "routes.toml").write_text("port = 15731\n")
+    (legacy / "current.toml").write_text('model = "legacy"\n')
+
+    doc = {"openai_base_url": "http://127.0.0.1:15731/codex"}
+    with caplog.at_level("WARNING"):
+        assert codex_config_sync.apply_codex_omnigent_zone(doc) is False
+    assert doc["openai_base_url"] == "http://127.0.0.1:15731/codex"
+    assert "Codex routes config skipped:" in caplog.text
+    with pytest.raises(OSError):
+        codex_config_sync.read_codex_current_route_bytes()

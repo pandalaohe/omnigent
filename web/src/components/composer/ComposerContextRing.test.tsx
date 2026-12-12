@@ -21,7 +21,7 @@ vi.mock("@/lib/routing", () => ({
   useNavigate: () => mocks.navigate,
 }));
 
-import { ComposerContextRing } from "./ComposerContextRing";
+import { ComposerContextRing, contextUsedPercent } from "./ComposerContextRing";
 
 function renderRing(contextWindow: number | null, tokensUsed: number | null, sourceKey = "") {
   return render(
@@ -178,5 +178,18 @@ describe("ComposerContextRing", () => {
     expect(localStorage.getItem(USAGE_CONTEXT_STORAGE_KEY)).toBeNull();
     expect(readUsageContextPreferences().overrides).toEqual({});
     expect(queueUserPreferencePatch).not.toHaveBeenCalled();
+  });
+});
+
+describe("contextUsedPercent", () => {
+  it("rounds usage to a whole percent and clamps it at 100", () => {
+    expect(contextUsedPercent(1000, 123)).toBe(12);
+    expect(contextUsedPercent(1000, 4000)).toBe(100);
+  });
+
+  it("returns null when either figure is unknown or the window is not positive", () => {
+    expect(contextUsedPercent(null, 100)).toBeNull();
+    expect(contextUsedPercent(0, 100)).toBeNull();
+    expect(contextUsedPercent(1000, null)).toBeNull();
   });
 });

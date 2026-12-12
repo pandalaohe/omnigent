@@ -112,7 +112,6 @@ class DigestSchedule(StoredDigestSchedule):
             validate_rrule(
                 self.rrule,
                 ZoneInfo(self.timezone),
-                session_mode="continue",
                 allow_single_fire=True,
             )
         except RRuleValidationError as exc:
