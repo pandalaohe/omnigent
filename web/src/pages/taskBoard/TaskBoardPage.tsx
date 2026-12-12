@@ -75,7 +75,12 @@ import {
 import { SidePanel, useBoardSidePanel } from "./SidePanel";
 import { isLookupSummary } from "./taskBoardCardData";
 import { BoardLegend } from "./boardTags";
-import { taskRef, useAttentionList, type AttentionRowRecord } from "./taskAttentionApi";
+import {
+  patchAttentionItem,
+  taskRef,
+  useAttentionList,
+  type AttentionRowRecord,
+} from "./taskAttentionApi";
 import {
   formatTimelineHash,
   mergeOverviewWithSessions,
@@ -465,6 +470,26 @@ function TaskBoardContent({
     if (!raw || !raw.waiting || !raw.timeline || !raw.tiles) return null;
     return mergeOverviewWithSessions(raw, prompts.sessions, scheduledTasks);
   }, [overviewQuery.data, prompts.sessions, scheduledTasks]);
+  const serverUnattended = overviewQuery.data?.waiting?.stalled;
+  useEffect(() => {
+    // A failed or scoped refresh cannot confirm a reported task's server mark.
+    if (!nativeAttentionOn || !overviewQuery.isSuccess || overviewScope || !serverUnattended)
+      return;
+    setUnattendedMarks((marks) => {
+      if (!marks.size) return marks;
+      const stillListed = new Set(
+        serverUnattended.map((task) => JSON.stringify([task.source, task.uid])),
+      );
+      const pending = new Map([...marks].filter(([key]) => stillListed.has(key)));
+      return pending.size === marks.size ? marks : pending;
+    });
+  }, [
+    nativeAttentionOn,
+    overviewQuery.isSuccess,
+    overviewScope,
+    serverUnattended,
+    setUnattendedMarks,
+  ]);
   const unattended = mergedOverview?.overview.waiting.stalled ?? [];
   const visibleUnattended = unattended.filter(
     (task) =>
@@ -474,20 +499,40 @@ function TaskBoardContent({
     (task: BoardTask) => unattendedMarks.get(taskIdentity(task)) === unattendedTaskRevision(task),
     [unattendedMarks],
   );
-  function markReportedTask(task: OverviewTaskItem, shelve: boolean) {
+  async function markReportedTask(task: OverviewTaskItem, shelve: boolean) {
     const key = JSON.stringify([task.source, task.uid]);
     const revision = unattendedTaskRevision(task);
+    const ref = taskRef({ "omnigent.ai:source": task.source, uid: task.uid });
+    const clearMark = () =>
+      setUnattendedMarks((previous) => {
+        if (previous.get(key) !== revision) return previous;
+        const remaining = new Map(previous);
+        remaining.delete(key);
+        return remaining;
+      });
+    const persist = async (mark: "shelved" | "closed" | null) => {
+      if (!nativeAttentionOn) return;
+      await patchAttentionItem(ref, { board_mark: mark });
+      await Promise.all(
+        ["overview", "tasks", "tree", "attention"].map((queryName) =>
+          queryClient.invalidateQueries({ queryKey: ["taskBoard", queryName] }),
+        ),
+      );
+    };
     setUnattendedMarks((previous) => new Map(previous).set(key, revision));
+    try {
+      await persist(shelve ? "shelved" : "closed");
+    } catch {
+      clearMark();
+      toast.error(t("stopped.taskActionFailed"));
+      return;
+    }
     toast.success(t(shelve ? "stopped.reportShelved" : "stopped.reportClosed"), {
       action: {
         label: t("stopped.undo"),
-        onClick: () =>
-          setUnattendedMarks((previous) => {
-            if (previous.get(key) !== revision) return previous;
-            const remaining = new Map(previous);
-            remaining.delete(key);
-            return remaining;
-          }),
+        onClick: () => {
+          void persist(null).then(clearMark, () => toast.error(t("stopped.taskActionFailed")));
+        },
       },
     });
   }
@@ -1026,14 +1071,14 @@ function TaskBoardContent({
                   <button
                     className="tb-ov-btn"
                     type="button"
-                    onClick={() => markReportedTask(task, true)}
+                    onClick={() => void markReportedTask(task, true)}
                   >
                     {t("stopped.shelveTask")}
                   </button>
                   <button
                     className="tb-ov-btn"
                     type="button"
-                    onClick={() => markReportedTask(task, false)}
+                    onClick={() => void markReportedTask(task, false)}
                   >
                     {t("stopped.closeTask")}
                   </button>

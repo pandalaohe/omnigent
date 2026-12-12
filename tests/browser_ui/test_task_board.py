@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import pytest
-from playwright.sync_api import Page, Request, expect
+from playwright.sync_api import Page, Request, Response, expect
 
 from tests.browser_ui._layout_helpers import assert_layout
 from tests.browser_ui.conftest import BrowserContract
@@ -815,6 +815,18 @@ def test_task_board_display_switch_and_source_list(
             },
         )
         browser_contract.json("/v1/me/tasks/account-spend", {"cost_usd": 0, "priced_days": 0})
+        browser_contract.json("/v1/me/tasks/files/tree", {"total": 0, "projects": []})
+        browser_contract.json(
+            "/v1/me/tasks/files/tasks",
+            {
+                "tasks": [],
+                "next_cursor": None,
+                "capped": False,
+                "matched": {"tasks": 0, "files": 0},
+                "closed_matched": {"tasks": 0, "files": 0},
+                "scope_files": 0,
+            },
+        )
         board_settings.update(theme="dark", defaultView="log")
         for route in ("/task-board", "/frame/task-board"):
             page.goto(appearance_url + route)
@@ -826,7 +838,9 @@ def test_task_board_display_switch_and_source_list(
             page.get_by_role("region", name="History", exact=True).get_by_role(
                 "radio", name="Summary", exact=True
             ).click()
-            expect(page.get_by_text("No project has tasks yet.", exact=True)).to_be_visible()
+            expect(
+                page.locator(".s-list").get_by_text("No project has tasks yet.", exact=True)
+            ).to_be_visible()
             navigation = page.get_by_role("navigation", name="Board views")
             tabs = navigation.get_by_role("radio")
             expect(tabs).to_have_count(6)
@@ -875,6 +889,13 @@ def test_task_board_display_switch_and_source_list(
         {"id": verdict, "host": f"host-{verdict}", "verdict": verdict, "count": 7, "at": observed}
         for verdict in ("passed", "failed", "flaky")
     ]
+    # These observed sessions only exist in the task source's display payload.
+    for session_id in ("source-stale", "source-archive"):
+        browser_contract.json(
+            f"/v1/sessions/{session_id}",
+            {"error": {"code": "not_found", "message": "Session not found"}},
+            status=404,
+        )
     browser_contract.json(
         "/v1/me/tasks",
         {
@@ -2436,10 +2457,10 @@ def test_task_board_tree_accordion_caps_and_470_done(
         ]
         return {"entries": filtered, "more": False}
 
-    overview_requests: list[str] = []
+    overview_projects: list[str] = []
 
     def overview_response(incoming: Request) -> dict[str, object]:
-        overview_requests.append(incoming.url)
+        overview_projects.extend(parse_qs(urlparse(incoming.url).query).get("project", []))
         past_from = (now - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
         future_to = (now + timedelta(hours=12)).isoformat().replace("+00:00", "Z")
         return {
@@ -2537,14 +2558,13 @@ def test_task_board_tree_accordion_caps_and_470_done(
 
     # Relative ages render cleanly via formatAgeChip (never raw i18n keys).
     expect(tasks_region.get_by_text("time.hours")).to_have_count(0)
-    # Timeline fold is collapsed by default: zero overview requests before expanding.
-    assert overview_requests == []
+    # The project timeline is read only when its fold opens.
+    assert overview_projects == []
 
     # Fold check on project view (shelved fold, timeline fold) at both widths.
     failures = _check_folds(page, f"s7-project-{width}", ".tb-tree")
     assert not failures, failures
-    assert len(overview_requests) >= 1
-    assert any("project=proj-omn" in url for url in overview_requests)
+    assert "proj-omn" in overview_projects
 
     # Accordion: open Gateway Service -> collapses Omnigent Core.
     nav = tasks_region.get_by_role("navigation", name="Projects and series", exact=True)
@@ -3058,6 +3078,7 @@ def test_task_board_s16c_stopped_and_inbox_reminder(
     attention_patches: list[dict[str, object]] = []
 
     def patch_attention(req: Request) -> dict[str, object]:
+        assert parse_qs(urlparse(req.url).query).get("ref") == ["tracker/stall-1"]
         body = req.post_data_json or {}
         attention_patches.append(body)
         return {
@@ -3087,9 +3108,25 @@ def test_task_board_s16c_stopped_and_inbox_reminder(
     browser_contract.json("/v1/me/tasks/native", patch_native, method="PATCH")
     browser_contract.json("/v1/me/tasks/attention/item", get_attention, method="GET")
     browser_contract.json("/v1/me/tasks/attention/item", patch_attention, method="PATCH")
-    browser_contract.json(
-        "/v1/me/tasks/overview",
-        {
+    stalled_task = {
+        "source": "tracker",
+        "uid": "stall-1",
+        "projectKey": "proj-1",
+        "groupId": "ser-1",
+        "key": "TRK-7",
+        "title": "Reported idle cleanup",
+        "progress": "in-process",
+        "state": "stalled",
+        "scheduled": False,
+        "plannedAt": None,
+        "at": stale_iso,
+        "liveSessions": [],
+        "workedSessions": [],
+    }
+
+    def task_overview(_request: Request) -> dict[str, object]:
+        mark = attention_patches[-1]["board_mark"] if attention_patches else None
+        return {
             "asOf": now_iso,
             "project": None,
             "tiles": {
@@ -3097,31 +3134,15 @@ def test_task_board_s16c_stopped_and_inbox_reminder(
                 "done24Projects": 0,
                 "now": 2,
                 "otherOpen": 1,
-                "shelved": 0,
-                "stalled": 1,
+                "shelved": int(mark == "shelved"),
+                "stalled": int(mark is None),
                 "waitingTasks": 0,
                 "stoppedSessions": 1,
                 "runningTasks": 0,
             },
             "waiting": {
                 "decide": [],
-                "stalled": [
-                    {
-                        "source": "tracker",
-                        "uid": "stall-1",
-                        "projectKey": "proj-1",
-                        "groupId": "ser-1",
-                        "key": "TRK-7",
-                        "title": "Reported idle cleanup",
-                        "progress": "in-process",
-                        "state": "stalled",
-                        "scheduled": False,
-                        "plannedAt": None,
-                        "at": stale_iso,
-                        "liveSessions": [],
-                        "workedSessions": [],
-                    }
-                ],
+                "stalled": [] if mark else [stalled_task],
             },
             "stopped": {"total": 1, "items": []},
             "now": {"total": 1, "items": []},
@@ -3142,8 +3163,9 @@ def test_task_board_s16c_stopped_and_inbox_reminder(
                 "sourcesWithoutPlanned": [],
             },
             "projects": [],
-        },
-    )
+        }
+
+    browser_contract.json("/v1/me/tasks/overview", task_overview)
 
     receipt_posts: list[dict[str, object]] = []
 
@@ -3225,16 +3247,42 @@ def test_task_board_s16c_stopped_and_inbox_reminder(
     page.get_by_role("navigation", name="Board views").get_by_role(
         "radio", name="Overview", exact=True
     ).click()
-    page.get_by_role("button", name=re.compile("Stalled")).first.click()
-    stalled_drawer = page.locator("section.tb-ov-wait-panel")
+    overview = page.get_by_role("region", name="Overview", exact=True)
+    overview.get_by_role("button", name=re.compile(r"^Nobody working ")).click()
+    stalled_drawer = page.get_by_role("region", name="Nobody working", exact=True)
     expect(stalled_drawer.get_by_text("Reported idle cleanup")).to_be_visible()
     assert_layout(stalled_drawer, f"s16c-stalled-drawer-{width}", output)
     page.screenshot(path=str(output / f"s16c-stalled-drawer-{width}.png"), full_page=True)
-    with page.expect_response(
-        lambda res: "/v1/me/tasks/attention/item" in res.url and res.request.method == "PATCH"
+
+    def is_overview_refresh(response: Response) -> bool:
+        return response.ok and urlparse(response.url).path == "/v1/me/tasks/overview"
+
+    def is_attention_patch(response: Response) -> bool:
+        return (
+            response.ok
+            and response.request.method == "PATCH"
+            and urlparse(response.url).path == "/v1/me/tasks/attention/item"
+        )
+
+    with (
+        page.expect_response(is_overview_refresh) as shelved_overview,
+        page.expect_response(is_attention_patch),
     ):
         stalled_drawer.get_by_role("button", name="Shelve", exact=True).click()
     assert attention_patches == [{"board_mark": "shelved"}]
+    assert shelved_overview.value.json()["waiting"]["stalled"] == []
+    expect(stalled_drawer.get_by_text("Reported idle cleanup")).to_have_count(0)
+    shelved_notice = page.locator("[data-sonner-toast]").filter(
+        has_text="Task shelved on this board until its source updates it."
+    )
+    with (
+        page.expect_response(is_overview_refresh) as restored_overview,
+        page.expect_response(is_attention_patch),
+    ):
+        shelved_notice.get_by_role("button", name="Undo", exact=True).click()
+    assert attention_patches == [{"board_mark": "shelved"}, {"board_mark": None}]
+    assert restored_overview.value.json()["waiting"]["stalled"] == [stalled_task]
+    expect(stalled_drawer.get_by_text("Reported idle cleanup")).to_be_visible()
 
     # 4. Inbox: Reminder confirmation card with Confirm receipt.
     page.goto(appearance_url + "/inbox")
