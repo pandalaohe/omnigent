@@ -140,7 +140,7 @@ it("writes the tile floor immediately and reports a failure without pretending i
 it("offers account inheritance, off and a preset pin for a project", () => {
   const change = vi.fn();
   mount(<ProjectSessionChoiceField value={{ pin: "deleted" }} onChange={change} />);
-  const field = screen.getByLabelText("Project session choice");
+  const field = screen.getByLabelText("Project session routing");
   expect(field).toHaveValue("pin:deleted");
   fireEvent.change(field, { target: { value: "pin:code" } });
   expect(change).toHaveBeenLastCalledWith({ pin: "code" });

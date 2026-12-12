@@ -178,7 +178,7 @@ export async function choiceRequest<T>(path = "", init?: RequestInit): Promise<T
   if (!response.ok)
     throw new ChoiceRequestError(
       response.status,
-      data.detail ?? `Session choice request failed (${response.status}).`,
+      data.detail ?? `Session routing request failed (${response.status}).`,
     );
   return data as T;
 }

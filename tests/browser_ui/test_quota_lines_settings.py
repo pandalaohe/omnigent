@@ -84,7 +84,7 @@ def test_quota_lines_save_and_preview(
     browser_contract.json("/v1/me/session-choice", save, method="PUT")
     page.set_viewport_size({"width": width, "height": 900})
     page.goto(f"{appearance_url}/settings/general#session-choice")
-    section = page.get_by_role("region", name="Session choice settings")
+    section = page.get_by_role("region", name="Session routing settings")
     section.get_by_text("Limits", exact=True).click()
     expect(section.get_by_text("Warn: 12%", exact=True)).to_be_visible()
     stop = section.get_by_role("spinbutton", name="Coding plan stop percent")
@@ -102,6 +102,6 @@ def test_quota_lines_save_and_preview(
             response.request.method == "PUT" and response.url.endswith("/v1/me/session-choice")
         )
     ):
-        section.get_by_role("button", name="Save session choice").click()
-    expect(section.get_by_text("Saved session choice.", exact=True)).to_be_visible()
+        section.get_by_role("button", name="Save session routing").click()
+    expect(section.get_by_text("Saved session routing.", exact=True)).to_be_visible()
     assert settings["limits"]["plan"]["reserve"] is None

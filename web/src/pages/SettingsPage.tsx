@@ -2777,7 +2777,7 @@ function GeneralSection() {
           className="flex flex-wrap gap-x-4 gap-y-2 text-sm"
         >
           <Link to="#session-choice" className="text-primary underline underline-offset-2">
-            Session choice
+            Session routing
           </Link>
           {sessionCollabEnabled && (
             <Link to="#session-collab" className="text-primary underline underline-offset-2">

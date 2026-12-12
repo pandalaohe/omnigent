@@ -102,7 +102,7 @@ export function SessionChoiceCard({
         align="start"
         className="max-h-[70vh] w-80 max-w-[calc(100vw-1rem)] space-y-3 overflow-y-auto text-sm"
       >
-        <h3 className="font-medium">Session choice</h3>
+        <h3 className="font-medium">Session routing</h3>
         {queued && (
           <p className="text-xs text-muted-foreground">
             Queued. Waiting for capacity or reserve to become available.

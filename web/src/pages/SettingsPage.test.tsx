@@ -599,11 +599,11 @@ it.each(["#child-sessions", "#child-idle"])(
     const group = screen.getByTestId("settings-group-sessions");
     expect(
       within(group)
-        .getAllByText(/^(Session choice|Session collaboration|Child sessions|Keep-warm)$/, {
+        .getAllByText(/^(Session routing|Session collaboration|Child sessions|Keep-warm)$/, {
           selector: "summary",
         })
         .map((node) => node.textContent),
-    ).toEqual(["Session choice", "Session collaboration", "Child sessions", "Keep-warm"]);
+    ).toEqual(["Session routing", "Session collaboration", "Child sessions", "Keep-warm"]);
     const opening = within(group).getByRole("region", { name: "Opening" });
     const checkins = within(group).getByRole("region", { name: "Check-ins" });
     const offline = within(group).getByRole("region", { name: "Offline hosts" });
