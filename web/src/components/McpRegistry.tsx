@@ -280,7 +280,7 @@ function McpRegistryConnectionsPage({ scope, enabled }: { scope: string; enabled
 
       {callbackFailed && (
         <p role="alert" className="text-sm text-destructive">
-          Account connection failed. Try connecting again.
+          {interfaceText("mcpOAuthConnectFailed")}
         </p>
       )}
       {loadErrorMessages.length > 0 && (
@@ -339,6 +339,9 @@ function McpRegistryConnectionsPage({ scope, enabled }: { scope: string; enabled
           open
           mode={formState.mode}
           initial={formState.service}
+          oauthConnected={Boolean(
+            formState.service && memberById.get(formState.service.id)?.connected,
+          )}
           capabilities={capabilities}
           onClose={() => setFormState(null)}
           onSaved={(saved, savedMode) => {
@@ -443,6 +446,7 @@ function ServiceConnection({
 
   const serverManaged = service.auth === "env" || service.auth === "api_key";
   const adminAvailable = adminService?.status === "available";
+  const canTestSavedService = hasMemberRecord && service.connected;
   const source = adminService?.source ?? service.source;
 
   async function run(action: () => Promise<void>) {
@@ -593,8 +597,8 @@ function ServiceConnection({
             </a>
           </p>
         )}
-        {((hasMemberRecord && service.connected) ||
-          (canManage && adminService && adminAvailable)) && (
+        {(canTestSavedService ||
+          (canManage && adminService && adminAvailable && service.auth !== "oauth")) && (
           <Button
             data-settings-row-action="test"
             size="sm"
@@ -602,30 +606,30 @@ function ServiceConnection({
             disabled={busy}
             onClick={() =>
               void run(async () => {
+                // The member test only lists tools already enabled for agents.
                 const useAdminTest =
-                  canManage && adminService !== null && (!hasMemberRecord || !service.connected);
+                  canManage &&
+                  adminService !== null &&
+                  (service.auth === "oauth" || !canTestSavedService);
                 const result = useAdminTest
-                  ? await testAdminMcpService({
-                      id: adminService.id,
-                      url: adminService.url,
-                      auth: adminService.auth,
-                      header: adminService.header,
-                      header_format: adminService.header_format,
-                      token_env: adminService.token_env,
-                      timeout: adminService.timeout,
-                    })
+                  ? await testAdminMcpService({ id: adminService.id })
                   : await registryRequest<{ tools: string[] }>(`/${service.id}/test`, {
                       method: "POST",
                     });
+                const message = useAdminTest
+                  ? result.tools.length > 0
+                    ? "mcpRowTestPassed"
+                    : "mcpTestPassedNoTools"
+                  : "mcpRowTestEnabled";
                 setNotice(
-                  interfaceText("mcpRowTestPassed", {
+                  interfaceText(message, {
                     tools: result.tools.join(", ") || interfaceText("mcpRowTestNoTools"),
                   }),
                 );
               })
             }
           >
-            Test connection
+            {interfaceText("mcpTestConnection")}
           </Button>
         )}
         {hasMemberRecord &&

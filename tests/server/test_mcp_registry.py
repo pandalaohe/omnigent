@@ -167,6 +167,33 @@ async def test_tool_and_service_rules_are_checked_before_credential_resolution(
 
 
 @pytest.mark.asyncio
+async def test_expired_oauth_state_returns_to_mcp_settings(oauth_app, monkeypatch, caplog):
+    from omnigent.server.routes import mcp_registry
+
+    oauth_app.state.base_path = "/example"
+    exchange = AsyncMock()
+    monkeypatch.setattr(oauth_app.state.mcp_registry, "exchange", exchange)
+    monkeypatch.setattr(mcp_registry, "_STATE_TTL_S", -1)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=oauth_app),
+        base_url="http://test",
+        headers={"x-test-user": "alice"},
+    ) as browser:
+        start = await browser.get("/v1/connections/mcp-tracker/connect")
+        assert start.status_code == 302
+        state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
+        expired = await browser.get(
+            "/v1/connections/mcp-tracker/callback",
+            params={"code": "synthetic-code", "state": state},
+        )
+    assert expired.status_code == 302
+    assert expired.headers["location"] == "/example/settings/mcp?mcp-tracker=error"
+    assert "callback with expired state" in caplog.text
+    assert state not in caplog.text
+    exchange.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "refresh_response", [{}, {"refresh_token": None}, {"refresh_token": "rotated"}]
 )

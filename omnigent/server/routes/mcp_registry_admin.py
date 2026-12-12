@@ -359,6 +359,7 @@ def create_mcp_registry_admin_router(
     async def test_draft_service(
         request: Request, body: AdminMcpServiceTestInput
     ) -> dict[str, Any]:
+        await asyncio.to_thread(registry.sync_if_changed)
         errors: dict[str, str] = {}
         snap = registry.snapshot()
         existing = snap.services.get(body.id) if body.id else None

@@ -155,7 +155,7 @@ export function discoverAdminMcpOAuth(
 }
 
 export function testAdminMcpService(
-  payload: AdminMcpServiceTestPayload,
+  payload: AdminMcpServiceTestPayload | { id: string },
 ): Promise<{ tools: string[] }> {
   return adminRequest<{ tools: string[] }>("/services/test", {
     method: "POST",

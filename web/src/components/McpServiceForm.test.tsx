@@ -158,6 +158,47 @@ beforeEach(() => {
 });
 
 describe("MCP admin management UI", () => {
+  it("discovers OAuth tools by saved ID only after the current user connects", async () => {
+    let connected = false;
+    const adminService = { ...OAUTH_ENV_SERVICE, tools: [] };
+    vi.mocked(listAdminMcpServices).mockResolvedValue({
+      services: [adminService],
+      capabilities: CAPS_FULL,
+    });
+    vi.mocked(registryRequest).mockImplementation(async () => ({
+      data: [{ ...adminService, connected, connect_provider: "mcp-linear" }],
+    }));
+    vi.mocked(testAdminMcpService).mockResolvedValue({ tools: ["get_issue"] });
+
+    const signedOut = renderConnections();
+    expect(await screen.findByRole("link", { name: "Connect" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Test connection" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    expect(
+      screen.getByText("Connect your account from the service row before testing."),
+    ).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Test connection" })).not.toBeInTheDocument();
+    signedOut.unmount();
+
+    connected = true;
+    renderConnections();
+    fireEvent.click(await screen.findByRole("button", { name: "Test connection" }));
+    expect(await screen.findByRole("status")).toHaveTextContent("Tools: get_issue");
+    expect(testAdminMcpService).toHaveBeenCalledWith({ id: "linear" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    const dialog = within(screen.getByRole("dialog"));
+    fireEvent.click(dialog.getByRole("button", { name: "Test connection" }));
+    expect(await dialog.findByRole("checkbox", { name: "get_issue" })).not.toBeChecked();
+    fireEvent.change(dialog.getByLabelText("URL"), {
+      target: { value: "https://other.example.test/mcp" },
+    });
+    expect(
+      dialog.getByText("Save the service and connect your account before testing."),
+    ).toBeVisible();
+    expect(dialog.queryByRole("button", { name: "Test connection" })).not.toBeInTheDocument();
+  });
+
   it("shows Add service, transitions file row to Managed here after takeover, and shows restricted services", async () => {
     let adminRows: AdminMcpService[] = [
       FILE_SERVICE,
@@ -476,6 +517,10 @@ describe("McpServiceForm", () => {
       target: { value: "https://mcp.example.test/mcp" },
     });
     fireEvent.click(screen.getByRole("button", { name: "OAuth" }));
+    expect(
+      screen.getByText("Save the service and connect your account before testing."),
+    ).toBeVisible();
+    expect(screen.queryByRole("button", { name: "Test connection" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Discover OAuth" }));
 
     await waitFor(() =>

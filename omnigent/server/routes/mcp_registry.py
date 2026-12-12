@@ -29,6 +29,7 @@ from omnigent.server.routes.connections_base import (
 from omnigent.stores.credential_store.secret_cipher import SecretTooLargeError
 
 _logger = logging.getLogger(__name__)
+_MCP_SETTINGS_PATH = "/settings/mcp"
 
 
 class ConnectMcpToken(BaseModel):
@@ -191,6 +192,8 @@ def create_mcp_registry_router(
         provider = hooks.provider
         user_id = user(request)
         clamped = sanitize_return_to(return_to)
+        if clamped == _DEFAULT_RETURN_TO:
+            clamped = f"{getattr(request.app.state, 'base_path', '')}{_MCP_SETTINGS_PATH}"
         key = hooks.signing_key()
 
         def build_state(extra_claims: dict[str, Any]) -> str:
@@ -221,13 +224,14 @@ def create_mcp_registry_router(
         provider = hooks.provider
         user_id = user(request)
         base_path = getattr(request.app.state, "base_path", "")
-        default_return_to = f"{base_path}{_DEFAULT_RETURN_TO}"
+        default_return_to = f"{base_path}{_MCP_SETTINGS_PATH}"
         if not code or not state:
             return redirect_with_status(provider, default_return_to, "error")
         try:
             claims = jwt.decode(state, hooks.signing_key(), algorithms=[_STATE_ALG])
-        except jwt.PyJWTError:
-            _logger.warning("%s callback with invalid state", provider)
+        except jwt.PyJWTError as exc:
+            outcome = "expired" if isinstance(exc, jwt.ExpiredSignatureError) else "invalid"
+            _logger.warning("%s callback with %s state", provider, outcome)
             return redirect_with_status(provider, default_return_to, "error")
         return_to = sanitize_return_to(claims.get("return_to"))
         if return_to == _DEFAULT_RETURN_TO:
