@@ -191,7 +191,15 @@ _AGY_TOOL_PRIORITY_TIERS: tuple[_CatalogTier, ...] = (
     # required prose (667b9d901b), and any byte a new tool adds comes out of a
     # survivor rather than out of an optional tool.
     _CatalogTier(
-        ("sys_keep_warm_*", "sys_mcp_service_*", "sys_schedule", "sys_digest"), optional=True
+        (
+            "sys_keep_warm_*",
+            "sys_mcp_service_*",
+            "sys_calling_defaults_*",
+            "sys_model_overrides_*",
+            "sys_schedule",
+            "sys_digest",
+        ),
+        optional=True,
     ),
 )
 _REGISTRY_MCP_TIER_INDEX = next(
