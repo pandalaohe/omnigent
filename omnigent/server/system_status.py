@@ -38,7 +38,7 @@ from omnigent.host.frames import (
     HostResourceSnapshotFrame,
     encode_host_frame,
 )
-from omnigent.host.host_telemetry import validate_status_hook_dict
+from omnigent.host.host_telemetry import StatusHookEntry, validate_status_hook_dict
 from omnigent.host.load_level import (
     FACTORY_CPU_LINES,
     FACTORY_LINES,
@@ -187,6 +187,15 @@ class LevelChange:
     at: float
 
 
+@dataclass(frozen=True)
+class StatusChange:
+    """A host whose status-entry values differ from its previous fresh snapshot."""
+
+    workspace_id: int
+    host_id: str
+    at: float
+
+
 @dataclass
 class _HostEntry:
     """Server-side state for one ``(workspace, host)`` target."""
@@ -251,6 +260,10 @@ class SystemStatusHub:
         self._revision = 0
         self._lines_revision = 0
         self._level_changes: list[LevelChange] = []
+        # Last fresh status values per host; kept across disconnects so a returning
+        # host compares against what recipients last saw.
+        self._status_values: dict[tuple[int, str], dict[tuple[str, str], str]] = {}
+        self._status_changes: list[StatusChange] = []
         self._hub_cpu_ms = 0.0
         self._last_server_counters: tuple[int, int] | None = None
         # One writer serializes both state files; its thread starts lazily on
@@ -402,6 +415,7 @@ class SystemStatusHub:
                 now,
             )
             entry.last_runner_count = int(frame.runner_count)
+            self._record_status_values(entry, now)
             obs_t = entry.last_sampled_at if entry.last_sampled_at is not None else now
             entry.minute_buffer.append(
                 {"t": now, "obs_t": obs_t, "snapshot": snapshot, "level": entry.level}
@@ -1292,25 +1306,12 @@ class SystemStatusHub:
             {"10s": cpu_10s, "60s": cpu_60s} if machine else None
         )
         basis = report.get("basis") if report.get("basis") in ("load", "cpu") else "load"
-        fresh_snapshot = (
-            entry is not None
-            and entry.state == _STATE_ONLINE
-            and entry.last_received_at is not None
-            and 0 <= effective_now - entry.last_received_at <= MAX_READING_AGE_S
-            and entry.last_sampled_at is not None
-            and 0 <= effective_now - entry.last_sampled_at <= MAX_READING_AGE_S
+        fresh_snapshot = entry is not None and self._snapshot_fresh(entry, effective_now)
+        status_entries: list[dict[str, Any]] = (
+            [asdict(item) for item in self._valid_status_entries(entry)]
+            if fresh_snapshot and entry is not None
+            else []
         )
-        status_entries: list[dict[str, Any]] = []
-        if fresh_snapshot and entry is not None:
-            for item in entry.status_entries:
-                if not isinstance(item, dict):
-                    continue
-                writer = item.get("writer")
-                if not isinstance(writer, str):
-                    continue
-                validated = validate_status_hook_dict(writer, item, now=effective_now)
-                if validated is not None:
-                    status_entries.append(asdict(validated))
         presence_out = (
             normalize_presence_dict(entry.presence, now=effective_now)
             if fresh_snapshot and entry is not None and entry.presence is not None
@@ -1334,6 +1335,7 @@ class SystemStatusHub:
             "mem_pct": _mem_pct(machine) if machine else None,
             "gpu": machine.get("gpu") if fresh_snapshot else None,
             "user_idle_s": machine.get("user_idle_s") if fresh_snapshot else None,
+            "memory_pressure": machine.get("memory_pressure") if fresh_snapshot else None,
             "status_entries": status_entries,
             "presence": presence_out,
             "active_cpu_share": (
@@ -1348,7 +1350,77 @@ class SystemStatusHub:
             load["decision_load_per_core"] = report.get("decision_load_per_core")
             load["decision_cpu_pct"] = report.get("decision_cpu_pct")
             load["decision_mem_pct"] = report.get("decision_mem_pct")
+            load["decision_memory_pressure"] = report.get("decision_memory_pressure")
         return load
+
+    @staticmethod
+    def _valid_status_entries(entry: _HostEntry) -> list[StatusHookEntry]:
+        """Entries unexpired at the snapshot's own sample time (host clock vs host clock).
+
+        The host pushes a snapshot when entry values change or expire, so a
+        refresh-only writer whose ``expires_at`` passes between idle snapshots
+        does not flicker; a gone host drops out through snapshot staleness.
+        """
+        sampled_at = entry.last_sampled_at
+        if sampled_at is None:
+            return []
+        entries: list[StatusHookEntry] = []
+        for item in entry.status_entries:
+            if not isinstance(item, dict):
+                continue
+            writer = item.get("writer")
+            if not isinstance(writer, str):
+                continue
+            validated = validate_status_hook_dict(writer, item, now=sampled_at)
+            if validated is not None:
+                entries.append(validated)
+        return entries
+
+    def _record_status_values(self, entry: _HostEntry, now: float) -> None:
+        if entry.last_sampled_at is None:
+            return
+        key = (entry.workspace_id, entry.host_id)
+        values = {
+            (item.writer, item.label): item.value for item in self._valid_status_entries(entry)
+        }
+        previous = self._status_values.get(key)
+        self._status_values[key] = values
+        if previous is not None and previous != values:
+            self._status_changes.append(StatusChange(entry.workspace_id, entry.host_id, now))
+
+    def drain_status_changes(self) -> list[StatusChange]:
+        """Transfer pending status-value changes to the notifier once per tick."""
+        changes, self._status_changes = self._status_changes, []
+        return changes
+
+    def current_status_entries(
+        self, workspace_id: int, host_id: str, *, now: float
+    ) -> list[StatusHookEntry] | None:
+        """Status entries of a fresh host snapshot; ``None`` while the host is stale or unseen."""
+        entry = self._entries.get((workspace_id, host_id))
+        if entry is None or not self._snapshot_fresh(entry, now):
+            return None
+        return self._valid_status_entries(entry)
+
+    @staticmethod
+    def _snapshot_fresh(entry: _HostEntry, now: float) -> bool:
+        return (
+            entry.state == _STATE_ONLINE
+            and entry.last_received_at is not None
+            and 0 <= now - entry.last_received_at <= MAX_READING_AGE_S
+            and entry.last_sampled_at is not None
+            and 0 <= now - entry.last_sampled_at <= MAX_READING_AGE_S
+        )
+
+    def hosts_with_status(self, *, now: float) -> set[tuple[int, str]]:
+        """Fresh hosts whose last snapshot carried at least one status entry."""
+        return {
+            key
+            for key, values in self._status_values.items()
+            if values
+            and (entry := self._entries.get(key)) is not None
+            and self._snapshot_fresh(entry, now)
+        }
 
     def drain_level_changes(self) -> list[LevelChange]:
         """Transfer pending transitions to the notifier once per tick."""

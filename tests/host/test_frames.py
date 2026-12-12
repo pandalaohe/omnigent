@@ -1986,6 +1986,7 @@ def test_resource_snapshot_frame_round_trip_with_telemetry_and_hooks() -> None:
             cpu_pct_60s=91.2,
             gpu=ResourceGpu(util_pct=22.5, vram_used_mb=3426.0, vram_total_mb=24564.0),
             user_idle_s=18.4,
+            memory_pressure="warn",
         ),
         processes=[],
         runner_count=2,
@@ -2003,6 +2004,7 @@ def test_resource_snapshot_frame_round_trip_with_telemetry_and_hooks() -> None:
             cpu_heavy=85.0,
             cpu_new_session=95.0,
             decision_cpu_pct=91.2,
+            decision_memory_pressure="warn",
         ),
         status_entries=[
             HostStatusEntry(
@@ -2017,6 +2019,16 @@ def test_resource_snapshot_frame_round_trip_with_telemetry_and_hooks() -> None:
     )
     decoded = decode_host_frame(encode_host_frame(original))
     assert decoded == original
+
+    # An unrecognized grade from a newer host reads as absent instead of dropping the frame.
+    payload = json.loads(encode_host_frame(original))
+    payload["machine"]["memory_pressure"] = "extreme"
+    payload["load_level"]["decision_memory_pressure"] = "extreme"
+    lenient = decode_host_frame(json.dumps(payload))
+    assert isinstance(lenient, HostResourceSnapshotFrame)
+    assert lenient.machine.memory_pressure is None
+    assert lenient.load_level is not None
+    assert lenient.load_level.decision_memory_pressure is None
 
 
 def test_resource_snapshot_frame_without_started_at_decodes_none() -> None:

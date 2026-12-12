@@ -32,6 +32,11 @@ from typing import Any
 import psutil
 
 from omnigent.host.load_level import MAX_READING_AGE_S
+from omnigent.host.memory_pressure import (
+    MemoryPressureReading,
+    SwapRate,
+    read_memory_pressure,
+)
 from omnigent.host.presence import LIVE_PLAY_MAX_TTL_S
 from omnigent.host.windows_idle import read_windows_input_idle as _read_windows_input_idle
 
@@ -97,6 +102,21 @@ class TelemetrySnapshot:
     gpu: GpuSnapshot | None
     user_idle_s: float | None
     mem_sampled: bool = False
+    memory_pressure: MemoryPressureReading | None = None
+    pressure_reading_at: float | None = None
+    swapout_per_s: float | None = None
+    swap_used_pct: float | None = None
+
+
+def fresh_memory_pressure(snap: object, now_wall: float) -> MemoryPressureReading | None:
+    """Return the snapshot's pressure reading unless missing or older than the staleness bound."""
+    reading = getattr(snap, "memory_pressure", None)
+    at = getattr(snap, "pressure_reading_at", None)
+    if not isinstance(reading, MemoryPressureReading) or not isinstance(at, (int, float)):
+        return None
+    if not 0.0 <= now_wall - at <= MAX_READING_AGE_S:
+        return None
+    return reading
 
 
 def cpu_busy_total(times: object) -> tuple[float, float]:
@@ -137,6 +157,10 @@ class HostTelemetrySampler:
         self._gpu_lock = threading.Lock()
         self._gpu_samples: deque[tuple[float, GpuSnapshot]] = deque(maxlen=4)
         self._user_idle_s: float | None = None
+        self._pressure: MemoryPressureReading | None = None
+        self._known_grade: str | None = None
+        self._pressure_at: float | None = None
+        self._swap_rate = SwapRate()
 
     def tick_1hz(self, now_mono: float, now_wall: float) -> None:
         """Record one whole-machine CPU delta and memory reading.
@@ -173,10 +197,29 @@ class HostTelemetrySampler:
             mem_used = 0
             mem_total = 0
             mem_pct = None
+        previous_grade = self._known_grade
+        pressure = read_memory_pressure(previous_grade)
+        swap_due = sys.platform != "win32" and self._swap_rate.due(now_mono)
+        swapped_out: int | None = None
+        swap_pct: float | None = None
+        if swap_due:
+            # Windows swap counters are not swap-outs; commit charge carries its pressure.
+            try:
+                swap = psutil.swap_memory()
+                swapped_out, swap_pct = int(swap.sout), float(swap.percent)
+            except Exception:
+                _logger.debug("host telemetry could not read swap", exc_info=True)
 
         with self._lock:
             if self._last_cpu_mono is not None and now_mono - self._last_cpu_mono <= 0.0:
                 return
+            self._pressure = pressure
+            self._pressure_at = now_wall
+            if pressure.grade != "unknown":
+                # A failed probe must not reset hysteresis to a clear grade.
+                self._known_grade = pressure.grade
+            if swap_due:
+                self._swap_rate.record(now_mono, swapped_out, swap_pct)
             if cpu_reading is not None:
                 busy, total = cpu_reading
                 prev_cpu = self._prev_cpu
@@ -251,6 +294,10 @@ class HostTelemetrySampler:
             reading_at = self._reading_at
             user_idle_s = self._user_idle_s
             mem_sampled = self._mem_sampled
+            pressure = self._pressure
+            pressure_at = self._pressure_at
+            swapout_per_s = self._swap_rate.per_second()
+            swap_used_pct = self._swap_rate.swap_used_pct
         gpu = self._gpu_summary(now_mono)
         return TelemetrySnapshot(
             cpu_pct_10s=cpu_10s,
@@ -264,6 +311,10 @@ class HostTelemetrySampler:
             gpu=gpu,
             user_idle_s=user_idle_s,
             mem_sampled=mem_sampled,
+            memory_pressure=pressure,
+            pressure_reading_at=pressure_at,
+            swapout_per_s=swapout_per_s,
+            swap_used_pct=swap_used_pct,
         )
 
     def _prune_cpu(self, now_mono: float) -> None:
@@ -779,6 +830,63 @@ def _read_bounded_regular_file(
         os.close(fd)
 
 
+def _list_status_hook_candidates(data_dir: Path) -> list[Path] | None:
+    """List up to ``STATUS_HOOK_MAX_FILES`` sorted ``.json`` candidates without following symlinks.
+
+    Returns ``[]`` for a missing, symlinked, reparse-point, or non-directory hook
+    path; returns ``None`` on a transient directory read failure.
+    """
+    hook_dir = data_dir / "run" / STATUS_HOOK_DIR_NAME
+    try:
+        dir_st = os.lstat(hook_dir)
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return None
+    if _is_symlink_or_reparse(dir_st) or not stat.S_ISDIR(dir_st.st_mode):
+        return []
+    try:
+        return sorted(
+            (
+                entry
+                for entry in hook_dir.iterdir()
+                if entry.name.endswith(".json") and _WRITER_RE.fullmatch(entry.stem) is not None
+            ),
+            key=lambda p: p.name,
+        )[:STATUS_HOOK_MAX_FILES]
+    except OSError:
+        return None
+
+
+def _read_status_hook_candidates(
+    candidates: list[Path], *, now: float
+) -> tuple[list[StatusHookEntry], bool]:
+    """Read and validate *candidates*, also reporting whether any candidate failed I/O."""
+    entries: list[StatusHookEntry] = []
+    had_io_error = False
+    for path in candidates:
+        try:
+            raw_bytes = _read_bounded_regular_file(path, max_bytes=STATUS_HOOK_MAX_BYTES)
+        except OSError:
+            _logger.debug("ignoring unreadable host-status hook %s", path.name, exc_info=True)
+            had_io_error = True
+            continue
+        except Exception:
+            _logger.debug("ignoring unreadable host-status hook %s", path.name, exc_info=True)
+            continue
+        if raw_bytes is None:
+            continue
+        try:
+            payload = json.loads(raw_bytes.decode("utf-8"))
+            validated = validate_status_hook_dict(path.stem, payload, now=now)
+        except Exception:
+            _logger.debug("ignoring malformed host-status hook %s", path.name, exc_info=True)
+            continue
+        if validated is not None:
+            entries.append(validated)
+    return entries, had_io_error
+
+
 def read_status_hooks(data_dir: Path, *, now: float) -> list[StatusHookEntry]:
     """Read validated, unexpired entries from ``<data dir>/run/host-status.d/``.
 
@@ -788,36 +896,61 @@ def read_status_hooks(data_dir: Path, *, now: float) -> list[StatusHookEntry]:
     verified via ``lstat`` and opened-handle ``fstat`` to be a regular file
     within :data:`STATUS_HOOK_MAX_BYTES`.
     """
-    hook_dir = data_dir / "run" / STATUS_HOOK_DIR_NAME
-    try:
-        dir_st = os.lstat(hook_dir)
-        if _is_symlink_or_reparse(dir_st) or not stat.S_ISDIR(dir_st.st_mode):
-            return []
-        candidates = sorted(
-            (
-                entry
-                for entry in hook_dir.iterdir()
-                if entry.name.endswith(".json") and _WRITER_RE.fullmatch(entry.stem) is not None
-            ),
-            key=lambda p: p.name,
-        )[:STATUS_HOOK_MAX_FILES]
-    except OSError:
+    candidates = _list_status_hook_candidates(data_dir)
+    if not candidates:
         return []
+    entries, _ = _read_status_hook_candidates(candidates, now=now)
+    return entries
 
-    entries: list[StatusHookEntry] = []
+
+class StatusHookSetCache:
+    """Detects value changes across ``host-status.d`` entries between periodic checks.
+
+    Only the ``(writer, label, value)`` set counts: a refresh that moves
+    ``expires_at``, ``since`` or ``reason`` is not a change; a new, removed or
+    expired entry is. The first check records a baseline and reports no change.
+    Shares the hardened no-follow candidate list and skips re-parsing while the
+    candidates' stat keys are unchanged and no entry has expired; transient I/O
+    errors stay uncached so recovery is noticed on the next check.
+    """
+
+    def __init__(self) -> None:
+        self._values: frozenset[tuple[str, str, str]] | None = None
+        self._stat_key: tuple[tuple[str, int, int, int, int], ...] | None = None
+        self._next_expiry: float | None = None
+
+    def changed(self, data_dir: Path, *, now: float) -> bool:
+        candidates = _list_status_hook_candidates(data_dir)
+        if candidates is None:
+            return False
+        key = _candidates_stat_key(candidates)
+        if (
+            key is not None
+            and key == self._stat_key
+            and (self._next_expiry is None or now < self._next_expiry)
+        ):
+            return False
+        entries, had_io_error = _read_status_hook_candidates(candidates, now=now)
+        values = frozenset((entry.writer, entry.label, entry.value) for entry in entries)
+        expiries = [_parse_aware_iso(entry.expires_at)[1] for entry in entries]
+        self._next_expiry = min((at for at in expiries if at is not None), default=None)
+        self._stat_key = None if had_io_error else key
+        previous, self._values = self._values, values
+        return previous is not None and previous != values
+
+
+def _candidates_stat_key(
+    candidates: list[Path],
+) -> tuple[tuple[str, int, int, int, int], ...] | None:
+    """No-follow stat tuple per capped candidate; ``None`` if any ``lstat`` fails."""
+    items: list[tuple[str, int, int, int, int]] = []
     for path in candidates:
         try:
-            raw_bytes = _read_bounded_regular_file(path, max_bytes=STATUS_HOOK_MAX_BYTES)
-            if raw_bytes is None:
-                continue
-            payload = json.loads(raw_bytes.decode("utf-8"))
-            validated = validate_status_hook_dict(path.stem, payload, now=now)
-        except Exception:
-            _logger.debug("ignoring unreadable host-status hook %s", path.name, exc_info=True)
-            continue
-        if validated is not None:
-            entries.append(validated)
-    return entries
+            st = os.lstat(path)
+        except OSError:
+            return None
+        items.append((path.name, st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino))
+    return tuple(items)
 
 
 _LIVE_PLAY_HOOK_FILE = "live-play.json"

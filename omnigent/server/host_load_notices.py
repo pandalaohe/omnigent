@@ -1,4 +1,4 @@
-"""Coalesced host-load advice, composed only when a parent can receive it.
+"""Coalesced host-load and host-status advice, composed only when a parent can receive it.
 
 Parents whose runners are on another replica get no push; use sys_host_load and timer wakes.
 """
@@ -14,6 +14,8 @@ from typing import Any
 
 from omnigent.db.db_models import workspace_scope
 from omnigent.entities import Conversation
+from omnigent.host.host_telemetry import StatusHookEntry
+from omnigent.host.memory_pressure import ELEVATED_GRADES
 from omnigent.server.peer_sweeper import PeerSweeper
 from omnigent.server.routes._sessions.helpers import (
     Placement,
@@ -27,6 +29,10 @@ from omnigent.util.session_lifecycle import is_session_closed
 
 _logger = logging.getLogger(__name__)
 _HOLDS = {"heavy_hold", "new_session_hold"}
+# At most one status notice per host per parent in this window.
+STATUS_NOTICE_INTERVAL_S = 60.0
+# Without changes, parents newly placed on a host with entries are found at this pace.
+STATUS_RESCAN_INTERVAL_S = 600.0
 
 
 def child_host_ids(store: ConversationStore, children: list[Conversation]) -> set[str]:
@@ -44,6 +50,15 @@ def child_host_ids(store: ConversationStore, children: list[Conversation]) -> se
     return hosts
 
 
+def _status_text(entries: list[dict[str, Any]] | list[StatusHookEntry]) -> str:
+    parts = []
+    for item in entries:
+        label = item["label"] if isinstance(item, dict) else item.label
+        value = item["value"] if isinstance(item, dict) else item.value
+        parts.append(f"{label}={value}")
+    return ", ".join(parts)
+
+
 def hosts_line(hub: SystemStatusHub, workspace_id: int, hosts: set[str], now: float) -> str:
     rows = []
     for host in sorted(hosts):
@@ -52,12 +67,21 @@ def hosts_line(hub: SystemStatusHub, workspace_id: int, hosts: set[str], now: fl
             cpu_pct = load.get("cpu_pct") or {}
             cpu_val = cpu_pct.get("10s") if isinstance(cpu_pct, dict) else None
             reading = f"{cpu_val:.0f}% CPU" if isinstance(cpu_val, (int, float)) else "unknown CPU"
-            rows.append(f"{hub.host_name(workspace_id, host)} {reading} {load['level']}")
+            row = f"{hub.host_name(workspace_id, host)} {reading} {load['level']}"
         else:
             value = load["load_per_core"]
             reading = f"{value:.2f}" if value is not None else "unknown"
-            rows.append(f"{hub.host_name(workspace_id, host)} {reading}/core {load['level']}")
+            row = f"{hub.host_name(workspace_id, host)} {reading}/core {load['level']}"
+        entries = load.get("status_entries") or []
+        rows.append(f"{row} [{_status_text(entries)}]" if entries else row)
     return "Hosts: " + "; ".join(rows)
+
+
+def _memory_detail(hub: SystemStatusHub, workspace: int, host: str, load: dict[str, Any]) -> str:
+    grade = load.get("decision_memory_pressure") or load.get("memory_pressure")
+    if grade in ELEVATED_GRADES:
+        return f"memory pressure {grade}"
+    return f"current memory line {hub.effective_load_lines(workspace, host).mem_pct:g}%"
 
 
 def _notice(hub: SystemStatusHub, workspace: int, host: str, load: dict[str, Any]) -> str:
@@ -82,8 +106,7 @@ def _notice(hub: SystemStatusHub, workspace: int, host: str, load: dict[str, Any
     cpu_lines = load.get("cpu_lines") or {}
     if level == "heavy_hold":
         if load["reason"] == "memory":
-            threshold = hub.effective_load_lines(workspace, host).mem_pct
-            detail = f"current memory line {threshold:g}%"
+            detail = _memory_detail(hub, workspace, host, load)
         elif basis == "cpu" or load["reason"] == "cpu":
             cpu_heavy = cpu_lines.get("heavy", hub.effective_cpu_load_lines(workspace, host).heavy)
             detail = f"current CPU line {cpu_heavy:g}%"
@@ -102,7 +125,9 @@ def _notice(hub: SystemStatusHub, workspace: int, host: str, load: dict[str, Any
             else "New child-session queuing is disabled. Do not dispatch new child sessions "
             "or heavy test runs to this host until it is clear."
         )
-        if basis == "cpu" or load["reason"] == "cpu":
+        if load["reason"] == "memory":
+            line_desc = _memory_detail(hub, workspace, host, load)
+        elif basis == "cpu" or load["reason"] == "cpu":
             cpu_new = cpu_lines.get(
                 "new_session", hub.effective_cpu_load_lines(workspace, host).new_session
             )
@@ -122,9 +147,42 @@ def _notice(hub: SystemStatusHub, workspace: int, host: str, load: dict[str, Any
     )
 
 
+def status_notice(
+    host_name: str,
+    entries: list[StatusHookEntry],
+    previous: dict[tuple[str, str], str] | None,
+) -> str:
+    """Generic notice listing a host's current status entries and what changed."""
+    before = previous or {}
+    current = {(item.writer, item.label) for item in entries}
+    parts = []
+    for item in entries:
+        text = f"{item.label}={item.value} ({item.writer}"
+        text += f"; {item.reason})" if item.reason else ")"
+        old = before.get((item.writer, item.label))
+        if previous is not None and old != item.value:
+            text += f" (was {old})" if old is not None else " (new)"
+        parts.append(text)
+    gone = sorted(label for writer, label in before if (writer, label) not in current)
+    body = "; ".join(parts) if parts else "no status entries"
+    tail = f" No longer reported: {', '.join(gone)}." if gone else ""
+    return (
+        f"[System: host status] Host {host_name} status: {body}.{tail} "
+        "Entries come from the host's status writers; sys_host_load has the full reading."
+    )
+
+
 @dataclass
 class _Delivery:
     level: str | None = None
+    at: float | None = None
+    pending: bool = False
+
+
+@dataclass
+class _StatusDelivery:
+    # Last delivered ``{(writer, label): value}``; ``None`` until the first delivery.
+    values: dict[tuple[str, str], str] | None = None
     at: float | None = None
     pending: bool = False
 
@@ -148,10 +206,20 @@ class HostLoadNotices:
         self._clock = clock
         self._deliveries: dict[tuple[int, str, str], _Delivery] = {}
         self._tasks: dict[tuple[int, str, str], asyncio.Task[None]] = {}
+        self._status_deliveries: dict[tuple[int, str, str], _StatusDelivery] = {}
+        self._status_tasks: dict[tuple[int, str, str], asyncio.Task[None]] = {}
+        # Hosts whose recipients were baselined silently after this server started.
+        self._status_baselined: set[tuple[int, str]] = set()
+        self._status_scanned_at: dict[int, float] = {}
+        self._status_changed: dict[int, set[str]] = {}
         self._slots = asyncio.Semaphore(4)
 
     def _recipients(self, host: str) -> set[str]:
-        recipients: set[str] = set()
+        return self._recipient_map({host}).get(host, set())
+
+    def _recipient_map(self, hosts: set[str]) -> dict[str, set[str]]:
+        """Parents with live children on each host, in one pass over live children."""
+        recipients: dict[str, set[str]] = {}
         after = None
         while True:
             page = self._store.list_conversations(
@@ -167,10 +235,28 @@ class HostLoadNotices:
                     or is_session_closed(parent.labels, parent.title)
                 ):
                     continue
-                if host in child_host_ids(self._store, [child, parent]):
-                    recipients.add(parent.id)
+                for host in child_host_ids(self._store, [child, parent]) & hosts:
+                    recipients.setdefault(host, set()).add(parent.id)
             if not page.has_more or page.last_id is None:
                 return recipients
+            after = page.last_id
+
+    def _parent_still_on_host(self, parent: Conversation, host: str) -> bool:
+        """Whether *parent* still has an unarchived child tied to *host*."""
+        after = None
+        while True:
+            page = self._store.list_conversations(
+                kind="sub_agent",
+                parent_conversation_id=parent.id,
+                include_archived=False,
+                limit=200,
+                after=after,
+            )
+            for child in page.data:
+                if host in child_host_ids(self._store, [child, parent]):
+                    return True
+            if not page.has_more or page.last_id is None:
+                return False
             after = page.last_id
 
     async def tick(self, hub: SystemStatusHub, app: Any) -> None:
@@ -194,9 +280,92 @@ class HostLoadNotices:
             self._tasks[key] = asyncio.create_task(
                 self._run_delivery(hub, app, key, delivery), name="host-load-notice"
             )
+        await self._tick_status(hub, app)
+
+    async def _tick_status(self, hub: SystemStatusHub, app: Any) -> None:
+        # Changed hosts stay queued until a recipient scan for them succeeds.
+        for change in hub.drain_status_changes():
+            self._status_changed.setdefault(change.workspace_id, set()).add(change.host_id)
+        with_status: dict[int, set[str]] = {}
+        for workspace, host in hub.hosts_with_status(now=self._clock()):
+            with_status.setdefault(workspace, set()).add(host)
+        for workspace in sorted(set(self._status_changed) | set(with_status)):
+            if not hub.notices_enabled(workspace):
+                self._status_changed.pop(workspace, None)
+                continue
+            changed = set(self._status_changed.get(workspace, set()))
+            hosts = changed | with_status.get(workspace, set())
+            # A tick with changes scans once; otherwise a rate-limited pass finds new parents.
+            last_scan = self._status_scanned_at.get(workspace)
+            if (
+                not changed
+                and last_scan is not None
+                and self._clock() - last_scan < STATUS_RESCAN_INTERVAL_S
+            ):
+                continue
+            scan_start = self._clock()
+            pre_baseline: dict[str, dict[tuple[str, str], str]] = {}
+            for host in hosts:
+                if (workspace, host) not in self._status_baselined and host not in changed:
+                    entries = hub.current_status_entries(workspace, host, now=scan_start)
+                    if entries is not None:
+                        pre_baseline[host] = _values(entries)
+            try:
+                with workspace_scope(workspace):
+                    recipient_map = await asyncio.to_thread(self._recipient_map, hosts)
+            except Exception:
+                _logger.warning("Host-status recipients unavailable", exc_info=True)
+                continue
+            now = self._clock()
+            self._status_scanned_at[workspace] = now
+            queued = self._status_changed.get(workspace)
+            if queued is not None:
+                queued.difference_update(changed)
+                if not queued:
+                    self._status_changed.pop(workspace, None)
+            for host in hosts:
+                self._status_baselined.add((workspace, host))
+                current = hub.current_status_entries(workspace, host, now=now)
+                parents = recipient_map.get(host, set())
+                for key in [k for k in self._status_deliveries if k[0] == workspace]:
+                    if key[2] == host and key[1] not in parents:
+                        # The parent no longer has a child on this host.
+                        self._status_deliveries.pop(key)
+                for parent in parents:
+                    key = (workspace, parent, host)
+                    delivery = self._status_deliveries.get(key)
+                    if delivery is None:
+                        delivery = self._status_deliveries[key] = _StatusDelivery()
+                        if host in pre_baseline:
+                            # Context from before this server started already holds pre_baseline;
+                            # a change or expiry during the scan still notifies.
+                            pre = pre_baseline[host]
+                            delivery.values = pre
+                            if current is None or _values(current) != pre:
+                                delivery.pending = True
+                            continue
+                        # A stale host stays pending; delivery compares once it reports.
+                        delivery.pending = current is None or bool(current)
+                    elif host in changed:
+                        delivery.pending = True
+        now = self._clock()
+        for key, delivery in list(self._status_deliveries.items()):
+            workspace, _parent, host = key
+            if not hub.notices_enabled(workspace):
+                self._status_deliveries.pop(key)
+                continue
+            if not delivery.pending or key in self._status_tasks:
+                continue
+            if host in self._status_changed.get(workspace, ()):
+                continue
+            if hub.current_status_entries(workspace, host, now=now) is None:
+                continue
+            self._status_tasks[key] = asyncio.create_task(
+                self._run_status_delivery(hub, app, key, delivery), name="host-status-notice"
+            )
 
     async def shutdown(self) -> None:
-        tasks = list(self._tasks.values())
+        tasks = [*self._tasks.values(), *self._status_tasks.values()]
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -214,24 +383,40 @@ class HostLoadNotices:
         finally:
             self._tasks.pop(key, None)
 
-    async def _deliver(
-        self, hub: SystemStatusHub, app: Any, key: tuple[int, str, str], delivery: _Delivery
+    async def _run_status_delivery(
+        self,
+        hub: SystemStatusHub,
+        app: Any,
+        key: tuple[int, str, str],
+        delivery: _StatusDelivery,
     ) -> None:
         workspace, parent_id, host = key
-        if not hub.notices_enabled(workspace) or self._deliveries.get(key) is not delivery:
-            return
+        try:
+            async with self._slots:
+                with workspace_scope(workspace):
+                    await self._deliver_status(hub, app, key, delivery)
+        except Exception:
+            _logger.exception("Host-status notice failed for parent %s, host %s", parent_id, host)
+        finally:
+            self._status_tasks.pop(key, None)
+
+    async def _ready_parent(
+        self,
+        hub: SystemStatusHub,
+        workspace: int,
+        parent_id: str,
+        forget: Callable[[], object],
+    ) -> tuple[Conversation, str | None] | None:
+        """Return the parent and acting owner when it can take a runtime notice now."""
         parent = await asyncio.to_thread(self._store.get_conversation, parent_id)
         if parent is None or parent.archived or is_session_closed(parent.labels, parent.title):
-            self._deliveries.pop(key, None)
-            return
+            forget()
+            return None
         if not self._owns_parent(parent):
-            return
-        now = self._clock()
-        if delivery.at is not None and now - delivery.at < 300:
-            return
+            return None
         state, _online = await self._true_state(parent)
         if state not in {"idle", "steerable"}:
-            return
+            return None
         fresh = await asyncio.to_thread(self._store.get_conversation, parent_id)
         if (
             fresh is None
@@ -241,10 +426,40 @@ class HostLoadNotices:
             or fresh.archive_revision != parent.archive_revision
             or not self._owns_parent(fresh)
         ):
-            return
+            return None
         owner = await asyncio.to_thread(self._owner_for, fresh)
+        if not hub.notices_enabled(workspace):
+            return None
+        return fresh, owner
+
+    async def _post(self, app: Any, parent_id: str, owner: str | None, text: str) -> Any:
+        return await asyncio.wait_for(
+            self._post_event(
+                PeerSweeper._synthetic_request(parent_id, app, runtime_notice=True),
+                parent_id,
+                SessionEventInput(
+                    type="message",
+                    data={"role": "user", "content": [{"type": "input_text", "text": text}]},
+                ),
+                acting_user_id=owner,
+            ),
+            timeout=120,
+        )
+
+    async def _deliver(
+        self, hub: SystemStatusHub, app: Any, key: tuple[int, str, str], delivery: _Delivery
+    ) -> None:
+        workspace, parent_id, host = key
         if not hub.notices_enabled(workspace) or self._deliveries.get(key) is not delivery:
             return
+        if delivery.at is not None and self._clock() - delivery.at < 300:
+            return
+        ready = await self._ready_parent(
+            hub, workspace, parent_id, lambda: self._deliveries.pop(key, None)
+        )
+        if ready is None or self._deliveries.get(key) is not delivery:
+            return
+        _parent, owner = ready
         now = self._clock()
         load = hub.host_load(workspace, host, now=now, include_decision=True)
         level = load["level"]
@@ -257,18 +472,55 @@ class HostLoadNotices:
         previous = (delivery.level, delivery.at)
         # A lost response may already have woken the parent; spend the budget first.
         delivery.level, delivery.at, delivery.pending = level, now, False
-        result = await asyncio.wait_for(
-            self._post_event(
-                PeerSweeper._synthetic_request(parent_id, app, runtime_notice=True),
-                parent_id,
-                SessionEventInput(
-                    type="message",
-                    data={"role": "user", "content": [{"type": "input_text", "text": text}]},
-                ),
-                acting_user_id=owner,
-            ),
-            timeout=120,
-        )
+        result = await self._post(app, parent_id, owner, text)
         if isinstance(result, dict) and result.get("forwarded") is False:
             delivery.level, delivery.at = previous
             delivery.pending = True
+
+    async def _deliver_status(
+        self,
+        hub: SystemStatusHub,
+        app: Any,
+        key: tuple[int, str, str],
+        delivery: _StatusDelivery,
+    ) -> None:
+        workspace, parent_id, host = key
+        if not hub.notices_enabled(workspace) or self._status_deliveries.get(key) is not delivery:
+            return
+        if host in self._status_changed.get(workspace, ()):
+            return
+        if delivery.at is not None and self._clock() - delivery.at < STATUS_NOTICE_INTERVAL_S:
+            return
+        if hub.current_status_entries(workspace, host, now=self._clock()) is None:
+            return
+        ready = await self._ready_parent(
+            hub, workspace, parent_id, lambda: self._status_deliveries.pop(key, None)
+        )
+        if ready is None or self._status_deliveries.get(key) is not delivery:
+            return
+        parent, owner = ready
+        if host in self._status_changed.get(workspace, ()):
+            return
+        if not await asyncio.to_thread(self._parent_still_on_host, parent, host):
+            self._status_deliveries.pop(key, None)
+            return
+        now = self._clock()
+        current = hub.current_status_entries(workspace, host, now=now)
+        if current is None:
+            # A stale host is not a change; compare again once it reports.
+            return
+        values = _values(current)
+        if values == delivery.values or (delivery.values is None and not values):
+            delivery.pending = False
+            return
+        text = status_notice(hub.host_name(workspace, host), current, delivery.values)
+        previous = (delivery.values, delivery.at)
+        delivery.values, delivery.at, delivery.pending = values, now, False
+        result = await self._post(app, parent_id, owner, text)
+        if isinstance(result, dict) and result.get("forwarded") is False:
+            delivery.values, delivery.at = previous
+            delivery.pending = True
+
+
+def _values(entries: list[StatusHookEntry]) -> dict[tuple[str, str], str]:
+    return {(item.writer, item.label): item.value for item in entries}

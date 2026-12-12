@@ -693,3 +693,141 @@ def test_status_hook_truncates_overlong_fields_with_ellipsis_and_keeps_entry(
     )
     entries_after = read_status_hooks(tmp_path, now=now)
     assert "oversized" not in {entry.writer for entry in entries_after}
+
+
+def test_tick_records_live_pressure_and_snapshot_drops_it_when_stale(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The 1 Hz tick carries the live pressure grade; a stale reading is not reused."""
+    from omnigent.host.host_telemetry import fresh_memory_pressure
+    from omnigent.host.memory_pressure import MemoryPressureReading
+
+    monkeypatch.setattr(telemetry_mod.sys, "platform", "linux")
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "cpu_times",
+        lambda: _PosixCpuTimes(user=1.0, nice=0.0, system=0.0, idle=9.0),
+    )
+    monkeypatch.setattr(
+        telemetry_mod.psutil, "virtual_memory", lambda: SimpleNamespace(total=1000, available=600)
+    )
+    monkeypatch.setattr(
+        telemetry_mod.psutil,
+        "swap_memory",
+        lambda: SimpleNamespace(sout=4096, percent=83.0),
+    )
+    previous: list[str | None] = []
+    grades = iter(["warn", "warn", "unknown", "none"])
+
+    def fake_read(previous_grade: str | None = None) -> MemoryPressureReading:
+        previous.append(previous_grade)
+        return MemoryPressureReading(
+            grade=next(grades), source="linux_psi", psi_some_avg60=12.0, psi_full_avg60=1.0
+        )
+
+    monkeypatch.setattr(telemetry_mod, "read_memory_pressure", fake_read)
+    sampler = HostTelemetrySampler()
+    sampler.tick_1hz(now_mono=10.0, now_wall=1_800_000_000.0)
+    sampler.tick_1hz(now_mono=11.0, now_wall=1_800_000_001.0)
+    snap = sampler.snapshot(11.0)
+
+    assert previous == [None, "warn"]
+    assert snap.memory_pressure is not None and snap.memory_pressure.grade == "warn"
+    assert snap.swap_used_pct == 83.0
+    assert fresh_memory_pressure(snap, 1_800_000_002.0) == snap.memory_pressure
+    assert fresh_memory_pressure(snap, 1_800_000_001.0 + 181.0) is None
+
+    # A failed probe reads unknown but keeps the last known grade for hysteresis.
+    sampler.tick_1hz(now_mono=12.0, now_wall=1_800_000_002.0)
+    assert sampler.snapshot(12.0).memory_pressure.grade == "unknown"
+    sampler.tick_1hz(now_mono=13.0, now_wall=1_800_000_003.0)
+    assert previous == [None, "warn", "warn", "warn"]
+
+
+def test_status_hook_set_cache_reports_value_changes_not_refreshes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only (writer, label, value) changes count; unchanged keys skip file reads."""
+    import os
+
+    from omnigent.host.host_telemetry import STATUS_HOOK_MAX_FILES, StatusHookSetCache
+
+    now = 1_800_000_000.0
+    hook_dir = tmp_path / "run" / "host-status.d"
+    hook_dir.mkdir(parents=True)
+    hook = hook_dir / "slots-writer.json"
+
+    def write(target: Path, value: str, expires_in: float, reason: str = "two free") -> None:
+        tmp = target.with_suffix(".tmp")
+        tmp.write_text(
+            json.dumps(
+                {
+                    "label": "slots",
+                    "value": value,
+                    "reason": reason,
+                    "expires_at": _utc_iso(now + expires_in),
+                }
+            ),
+            encoding="utf-8",
+        )
+        os.replace(tmp, target)
+
+    real_read = telemetry_mod._read_bounded_regular_file
+    read_calls = 0
+    fail_reads = False
+
+    def counting_read(path: Path, *, max_bytes: int) -> bytes | None:
+        nonlocal read_calls
+        read_calls += 1
+        if fail_reads:
+            raise OSError("transient read failure")
+        return real_read(path, max_bytes=max_bytes)
+
+    monkeypatch.setattr(telemetry_mod, "_read_bounded_regular_file", counting_read)
+
+    cache = StatusHookSetCache()
+    write(hook, "2", 90)
+    assert cache.changed(tmp_path, now=now) is False  # baseline
+    assert read_calls == 1
+    # Unchanged metadata before expiry does not reopen or parse files.
+    assert cache.changed(tmp_path, now=now + 10) is False
+    assert read_calls == 1
+    write(hook, "2", 120, reason="refreshed")
+    assert cache.changed(tmp_path, now=now + 30) is False
+    assert read_calls == 2
+    write(hook, "1", 150)
+    assert cache.changed(tmp_path, now=now + 40) is True
+    assert cache.changed(tmp_path, now=now + 50) is False
+    assert read_calls == 3
+    # The writer stops refreshing: expiry triggers a re-read and reports a change.
+    assert cache.changed(tmp_path, now=now + 151) is True
+    assert read_calls == 4
+
+    # A transient I/O error leaves the key uncached so recovery notifies without a metadata change.
+    write(hook, "3", 300)
+    fail_reads = True
+    assert cache.changed(tmp_path, now=now + 160) is False
+    fail_reads = False
+    assert cache.changed(tmp_path, now=now + 170) is True
+
+    # Files past STATUS_HOOK_MAX_FILES are ignored and do not force reparsing.
+    cap_root = tmp_path / "capped"
+    cap_dir = cap_root / "run" / "host-status.d"
+    cap_dir.mkdir(parents=True)
+    for idx in range(STATUS_HOOK_MAX_FILES + 2):
+        write(cap_dir / f"w{idx:02d}.json", "ok", 300)
+    cap_cache = StatusHookSetCache()
+    read_calls = 0
+    assert cap_cache.changed(cap_root, now=now) is False
+    assert read_calls == STATUS_HOOK_MAX_FILES
+    write(cap_dir / f"w{STATUS_HOOK_MAX_FILES + 1:02d}.json", "changed", 300)
+    assert cap_cache.changed(cap_root, now=now + 5) is False
+    assert read_calls == STATUS_HOOK_MAX_FILES
+
+    # A symlinked hook directory is never followed.
+    sym_root = tmp_path / "sym"
+    (sym_root / "run").mkdir(parents=True)
+    (sym_root / "run" / "host-status.d").symlink_to(hook_dir)
+    read_calls = 0
+    assert StatusHookSetCache().changed(sym_root, now=now) is False
+    assert read_calls == 0

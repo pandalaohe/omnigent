@@ -473,3 +473,305 @@ async def test_cpu_basis_notice_and_hosts_line_use_cpu_units(enabled_notices):
     assert "deciding window averaged 91.0% CPU and 50.0% memory" in h.posts[0][1]
     assert "per core" not in h.posts[0][1]
     assert "94% CPU heavy_hold" in hosts_line(h.hub, 0, {HOST_A}, now)
+
+
+def _status(h, values, *, host=HOST_A, reason="from the writer"):
+    """Ingest a fresh snapshot carrying one ``slots-writer`` entry per label."""
+    from omnigent.host.frames import HostStatusEntry
+
+    now = h.clock.now
+    _connect(h.hub, host_id=host, now=now, workspace_id=0)
+    stamp = datetime.fromtimestamp(now, UTC).isoformat()
+    frame = _frame(mem_used=50, mem_total=100)
+    h.hub.ingest(
+        host_id=host,
+        workspace_id=0,
+        now=now,
+        frame=replace(
+            frame,
+            sampled_at=stamp,
+            load_level=LoadLevelReport("normal", None, stamp, 4, 5, None),
+            status_entries=[
+                HostStatusEntry(
+                    writer="slots-writer",
+                    label=label,
+                    value=value,
+                    reason=reason,
+                    expires_at=datetime.fromtimestamp(now + 90, UTC).isoformat(),
+                )
+                for label, value in values.items()
+            ],
+        ),
+    )
+
+
+async def _status_tick(h):
+    await h.notifier.tick(h.hub, None)
+    await asyncio.gather(
+        *list(h.notifier._tasks.values()), *list(h.notifier._status_tasks.values())
+    )
+
+
+async def test_status_change_notice_is_coalesced_and_skips_refreshes(enabled_notices):
+    h = enabled_notices
+    parent = _parent(h)
+    _status(h, {"slots": "2"})
+    await _status_tick(h)
+    assert h.posts == []  # first sight after start: the parent's context already has it
+
+    h.clock.now += 30
+    _status(h, {"slots": "2"}, reason="refreshed")
+    await _status_tick(h)
+    assert h.posts == []
+
+    h.clock.now += 30
+    _status(h, {"slots": "1"})
+    await _status_tick(h)
+    assert len(h.posts) == 1
+    assert h.posts[0][0] == parent.id
+    assert h.posts[0][1].startswith("[System: host status] Host ")
+    assert "slots=1 (slots-writer; from the writer) (was 2)" in h.posts[0][1]
+
+    # A second change inside the window waits, then arrives with the latest value only.
+    h.clock.now += 10
+    _status(h, {"slots": "0"})
+    await _status_tick(h)
+    h.clock.now += 10
+    _status(h, {"slots": "3"})
+    await _status_tick(h)
+    assert len(h.posts) == 1
+    h.clock.now += 45
+    _status(h, {"slots": "3"})
+    await _status_tick(h)
+    assert len(h.posts) == 2
+    assert "slots=3 (slots-writer; from the writer) (was 1)" in h.posts[1][1]
+
+    # A change that reverts before delivery sends nothing.
+    h.clock.state = "busy"
+    h.clock.now += 60
+    _status(h, {"slots": "0"})
+    await _status_tick(h)
+    _status(h, {"slots": "3"})
+    h.clock.state = "idle"
+    h.clock.now += 60
+    await _status_tick(h)
+    assert len(h.posts) == 2
+
+    from omnigent.server.host_load_notices import hosts_line
+
+    assert hosts_line(h.hub, 0, {HOST_A}, h.clock.now).endswith("normal [slots=3]")
+
+
+async def test_status_notice_reaches_a_new_parent_and_reports_removed_entries(enabled_notices):
+    h = enabled_notices
+    _status(h, {"slots": "2", "door": "open"})
+    await _status_tick(h)
+
+    parent = _parent(h)
+    h.clock.now += 60
+    _status(h, {"slots": "2", "door": "open"})
+    await _status_tick(h)
+    assert h.posts == []  # no change: new parents are found by the rate-limited rescan
+
+    h.clock.now += 600
+    _status(h, {"slots": "2", "door": "open"})
+    await _status_tick(h)
+    assert [post[0] for post in h.posts] == [parent.id]
+    assert "slots=2 (slots-writer; from the writer); door=open" in h.posts[0][1]
+    assert "(was" not in h.posts[0][1]
+
+    h.clock.now += 60
+    _status(h, {"slots": "2"})
+    await _status_tick(h)
+    assert len(h.posts) == 2
+    assert "No longer reported: door." in h.posts[1][1]
+
+
+async def test_first_entry_after_an_empty_start_reaches_existing_parents(enabled_notices):
+    h = enabled_notices
+    parent = _parent(h)
+    _status(h, {})
+    await _status_tick(h)
+    h.clock.now += 60
+    _status(h, {"slots": "2"})
+    await _status_tick(h)
+    assert [post[0] for post in h.posts] == [parent.id]
+    assert "slots=2 (slots-writer; from the writer)" in h.posts[0][1]
+
+
+async def test_failed_scan_keeps_the_change_and_a_parent_without_children_gets_none(
+    enabled_notices,
+):
+    h = enabled_notices
+    parent = _parent(h)
+    leaving = _parent(h)
+    _status(h, {"slots": "2"})
+    await _status_tick(h)
+
+    real_map = h.notifier._recipient_map
+
+    def broken(hosts):
+        raise RuntimeError("store unavailable")
+
+    h.notifier._recipient_map = broken
+    h.clock.now += 60
+    _status(h, {"slots": "1"})
+    await _status_tick(h)
+    assert h.posts == []
+
+    h.notifier._recipient_map = real_map
+    for child in h.store.list_conversations(kind="sub_agent", include_archived=False).data:
+        if child.parent_conversation_id == leaving.id:
+            h.store.update_conversation(child.id, archived=True)
+    h.clock.now += 60
+    _status(h, {"slots": "1"})
+    await _status_tick(h)
+    assert [post[0] for post in h.posts] == [parent.id]
+    assert not any(key[1] == leaving.id for key in h.notifier._status_deliveries)
+
+
+async def test_change_during_first_scan_is_not_swallowed_as_baseline(enabled_notices):
+    h = enabled_notices
+    parent = _parent(h)
+    _status(h, {"slots": "2"})
+
+    real_map = h.notifier._recipient_map
+
+    def mutating_scan(hosts):
+        result = real_map(hosts)
+        h.clock.now += 5
+        _status(h, {"slots": "1"})
+        return result
+
+    h.notifier._recipient_map = mutating_scan
+    await _status_tick(h)
+    assert [post[0] for post in h.posts] == [parent.id]
+    assert "slots=1 (slots-writer; from the writer) (was 2)" in h.posts[0][1]
+
+    # The change drained on the next tick already matches what was delivered.
+    h.notifier._recipient_map = real_map
+    h.clock.now += 65
+    await _status_tick(h)
+    assert len(h.posts) == 1
+
+
+async def test_pending_notice_held_on_scan_failure_and_dropped_if_children_leave(
+    enabled_notices,
+):
+    h = enabled_notices
+    leaving = _parent(h)
+    _status(h, {"slots": "2"})
+    await _status_tick(h)
+
+    # Busy parent gets a pending notice, then loses its last child.
+    h.clock.state = "busy"
+    h.clock.now += 60
+    _status(h, {"slots": "1"})
+    await _status_tick(h)
+    assert h.posts == []
+
+    for child in h.store.list_conversations(kind="sub_agent", include_archived=False).data:
+        if child.parent_conversation_id == leaving.id:
+            h.store.update_conversation(child.id, archived=True)
+
+    # Even if a subsequent change's scan fails while the parent turns idle, delivery is held.
+    real_map = h.notifier._recipient_map
+
+    def broken(hosts):
+        raise RuntimeError("store unavailable")
+
+    h.notifier._recipient_map = broken
+    h.clock.state = "idle"
+    h.clock.now += 60
+    _status(h, {"slots": "0"})
+    await _status_tick(h)
+    assert h.posts == []
+
+    # Even without a new change, a formerly busy parent that lost its children is not woken.
+    h.notifier._recipient_map = real_map
+    leaving2 = _parent(h)
+    h.clock.now += 60
+    _status(h, {"slots": "3"})
+    await _status_tick(h)
+    assert len(h.posts) == 1
+    h.clock.state = "busy"
+    h.clock.now += 60
+    _status(h, {"slots": "4"})
+    await _status_tick(h)
+    for child in h.store.list_conversations(kind="sub_agent", include_archived=False).data:
+        if child.parent_conversation_id == leaving2.id:
+            h.store.update_conversation(child.id, archived=True)
+    h.clock.state = "idle"
+    h.clock.now += 60
+    await _status_tick(h)
+    assert len(h.posts) == 1
+
+
+async def test_stale_host_with_pending_notice_skips_parent_probes(enabled_notices):
+    h = enabled_notices
+    _parent(h)
+    _status(h, {"slots": "2"})
+    await _status_tick(h)
+
+    h.clock.state = "busy"
+    h.clock.now += 60
+    _status(h, {"slots": "1"})
+    await _status_tick(h)
+
+    # Host goes stale (> 180 s); ticking again must not probe the parent.
+    probes = 0
+
+    async def counting_state(parent):
+        nonlocal probes
+        probes += 1
+        return "idle", True
+
+    h.notifier._true_state = counting_state
+    h.clock.now += 200
+    await _status_tick(h)
+    assert probes == 0
+    assert h.posts == []
+
+
+async def test_status_notice_respects_the_notices_setting(notices):
+    h = notices
+    _parent(h)
+    _status(h, {"slots": "2"})
+    await _status_tick(h)
+    h.clock.now += 60
+    _status(h, {"slots": "1"})
+    await _status_tick(h)
+    assert h.posts == []
+
+
+async def test_memory_pressure_hold_names_the_grade(enabled_notices):
+    h = enabled_notices
+    _parent(h)
+    now = h.clock.now
+    _connect(h.hub, host_id=HOST_A, now=now, workspace_id=0)
+    stamp = datetime.fromtimestamp(now, UTC).isoformat()
+    frame = _frame(mem_used=60, mem_total=100)
+    h.hub.ingest(
+        host_id=HOST_A,
+        workspace_id=0,
+        now=now,
+        frame=replace(
+            frame,
+            sampled_at=stamp,
+            machine=replace(frame.machine, memory_pressure="critical"),
+            load_level=LoadLevelReport(
+                "new_session_hold",
+                "memory",
+                stamp,
+                4,
+                5,
+                None,
+                decision_load_per_core=0.4,
+                decision_mem_pct=60.0,
+                decision_memory_pressure="critical",
+            ),
+        ),
+    )
+    await _tick(h)
+    assert len(h.posts) == 1
+    assert "is on new-session hold (memory pressure critical)" in h.posts[0][1]

@@ -57,6 +57,7 @@ from omnigent.host.load_level import (
     LoadBasis,
     LoadLines,
 )
+from omnigent.host.memory_pressure import PRESSURE_GRADES
 from omnigent.host.presence import (
     PRESENCE_MODES,
     PresenceMode,
@@ -899,6 +900,8 @@ class ResourceMachine:
     cpu_pct_60s: float | None = None
     gpu: ResourceGpu | None = None
     user_idle_s: float | None = None
+    # Live memory-pressure grade: none / warn / critical / unknown; absent on older hosts.
+    memory_pressure: str | None = None
 
 
 @dataclass
@@ -918,6 +921,7 @@ class LoadLevelReport:
     cpu_heavy: float | None = None
     cpu_new_session: float | None = None
     decision_cpu_pct: float | None = None
+    decision_memory_pressure: str | None = None
 
 
 @dataclass
@@ -3413,6 +3417,11 @@ def encode_host_frame(frame: HostFrame) -> str:
                     "cpu_pct_60s": frame.machine.cpu_pct_60s,
                     "gpu": asdict(frame.machine.gpu) if frame.machine.gpu is not None else None,
                     "user_idle_s": frame.machine.user_idle_s,
+                    **(
+                        {"memory_pressure": frame.machine.memory_pressure}
+                        if frame.machine.memory_pressure is not None
+                        else {}
+                    ),
                 },
                 "processes": [
                     {
@@ -5643,7 +5652,14 @@ def _decode_resource_machine(msg: _JsonObject) -> ResourceMachine:
         cpu_pct_60s=_optional_nullable_float(machine, "cpu_pct_60s"),
         gpu=_decode_resource_gpu(machine.get("gpu")),
         user_idle_s=_optional_nullable_float(machine, "user_idle_s"),
+        memory_pressure=_optional_pressure_grade(machine, "memory_pressure"),
     )
+
+
+def _optional_pressure_grade(msg: _JsonObject, key: str) -> str | None:
+    """Decode an optional pressure grade; unrecognized values read as absent."""
+    value = msg.get(key)
+    return value if isinstance(value, str) and value in PRESSURE_GRADES else None
 
 
 def _encode_load_level(report: LoadLevelReport) -> dict[str, Any]:
@@ -5687,6 +5703,7 @@ def _decode_load_level(msg: _JsonObject) -> LoadLevelReport | None:
         cpu_heavy=_optional_nullable_float(raw, "cpu_heavy"),
         cpu_new_session=_optional_nullable_float(raw, "cpu_new_session"),
         decision_cpu_pct=_optional_nullable_float(raw, "decision_cpu_pct"),
+        decision_memory_pressure=_optional_pressure_grade(raw, "decision_memory_pressure"),
     )
 
 

@@ -205,6 +205,8 @@ from omnigent.host.git_worktree import (
 from omnigent.host.host_telemetry import (
     HostTelemetrySampler,
     LivePlayHookCache,
+    StatusHookSetCache,
+    fresh_memory_pressure,
     probe_nvidia_smi_sync,
     read_display_required_and_lock,
 )
@@ -233,6 +235,7 @@ from omnigent.host.maintenance import (
     RunnerLogRunawayTracker,
     RunnerLogWarningCounter,
 )
+from omnigent.host.memory_pressure import memory_pressure_dict, unknown_memory_pressure_dict
 from omnigent.host.post_bind_hook import PostBindHookRunner
 from omnigent.host.pre_launch_command import run_pre_launch_command
 from omnigent.host.presence import (
@@ -7483,7 +7486,8 @@ class HostProcess:
                                     _HOST_LOAD_PUBLISH_RETRY_INTERVAL_S,
                                 )
                             )
-                        if level_changed:
+                        status_changed = await _run_on_telemetry(self._status_hooks_changed)
+                        if level_changed or status_changed:
                             if snapshot_task is not None:
                                 snapshot_urgent = True
                             else:
@@ -7778,6 +7782,14 @@ class HostProcess:
                 delay = _GPU_BACKOFF_INTERVAL_S if in_backoff else self._gpu_poll_interval()
                 await self._wait_gpu_delay(delay, wakeable=not in_backoff)
 
+    def _status_hooks_changed(self) -> bool:
+        """Report whether the host-status entry values changed since the last check."""
+        cache = getattr(self, "_status_hook_set", None)
+        if cache is None:
+            cache = StatusHookSetCache()
+            self._status_hook_set = cache
+        return cache.changed(data_dir(), now=time.time())
+
     def _publish_local_load(self) -> bool:
         """Refresh idle, classify level, and write ``run/host-load.json`` (schema v2)."""
         started = time.thread_time()
@@ -7820,6 +7832,7 @@ class HostProcess:
                 load_equiv_val = load1
                 load_per_core = load1 / cpu_count if load1 is not None and cpu_count else None
             previous = self._load_report
+            pressure = fresh_memory_pressure(snap, now_wall)
             report = self._build_load_report(
                 now_wall=now_wall,
                 load_per_core=load_per_core,
@@ -7828,6 +7841,7 @@ class HostProcess:
                 cpu_covered_s=snap.cpu_covered_s,
                 telemetry_reading_at=snap.reading_at,
                 use_cpu_basis=not IS_POSIX,
+                pressure=pressure.grade if pressure is not None else None,
             )
             report_reading_at = (
                 self._cpu_load_state.reading_at
@@ -7861,6 +7875,16 @@ class HostProcess:
                 report=report,
                 presence=presence_dict,
                 active_cpu_share=active_cpu_share,
+                memory_pressure=memory_pressure_dict(
+                    pressure,
+                    reading_at=(
+                        utc_iso(snap.pressure_reading_at)
+                        if pressure is not None and snap.pressure_reading_at is not None
+                        else None
+                    ),
+                    swapout_per_s=getattr(snap, "swapout_per_s", None),
+                    swap_used_pct=getattr(snap, "swap_used_pct", None),
+                ),
             )
             self._last_publish_write_ok = bool(wrote_ok)
             if previous is None:
@@ -7879,6 +7903,7 @@ class HostProcess:
         cpu_covered_s: float,
         telemetry_reading_at: float | None,
         use_cpu_basis: bool,
+        pressure: str | None = None,
     ) -> LoadLevelReport:
         lines = self._load_lines
         cpu_lines = getattr(self, "_cpu_load_lines", FACTORY_CPU_LINES)
@@ -7886,6 +7911,7 @@ class HostProcess:
         decision_load: float | None = None
         decision_cpu: float | None = None
         decision_memory: float | None = None
+        decision_pressure: str | None = None
         if use_cpu_basis:
             cpu_state = getattr(self, "_cpu_load_state", None)
             if cpu_state is None:
@@ -7898,16 +7924,19 @@ class HostProcess:
                 mem_pct=mem_pct,
                 reading_at=telemetry_reading_at,
                 lines=cpu_lines,
+                pressure=pressure,
             )
             if cpu_state.decision_reading is not None:
                 decision_cpu, decision_memory = cpu_state.decision_reading
+                decision_pressure = cpu_state.decision_pressure
             basis: LoadBasis = "cpu"
         else:
             if mem_pct is not None:
-                self._load_state.add_sample(now_wall, load_per_core, mem_pct)
+                self._load_state.add_sample(now_wall, load_per_core, mem_pct, pressure)
             level, reason = self._load_state.step(now_wall, lines)
             if self._load_state.decision_reading is not None:
                 decision_load, decision_memory = self._load_state.decision_reading
+                decision_pressure = self._load_state.decision_pressure
             basis = "load"
         return LoadLevelReport(
             level=level,
@@ -7924,6 +7953,7 @@ class HostProcess:
             cpu_heavy=cpu_lines.heavy,
             cpu_new_session=cpu_lines.new_session,
             decision_cpu_pct=decision_cpu,
+            decision_memory_pressure=decision_pressure,
         )
 
     def _write_host_load_file(
@@ -7943,6 +7973,7 @@ class HostProcess:
         report: LoadLevelReport,
         presence: dict[str, Any] | None = None,
         active_cpu_share: float | None = None,
+        memory_pressure: dict[str, Any] | None = None,
     ) -> bool:
         path = data_dir() / "run" / "host-load.json"
         cpu_lines = getattr(self, "_cpu_load_lines", FACTORY_CPU_LINES)
@@ -7978,6 +8009,9 @@ class HostProcess:
                 presence
                 if presence is not None
                 else {"state": "unknown", "since": None, "reading_at": None, "signals": None}
+            ),
+            "memory_pressure": (
+                memory_pressure if memory_pressure is not None else unknown_memory_pressure_dict()
             ),
             "path": str(path),
         }
@@ -8079,6 +8113,7 @@ class HostProcess:
                 cpu_covered_s=snap.cpu_covered_s if snap is not None else 0.0,
                 telemetry_reading_at=snap.reading_at if snap is not None else None,
                 use_cpu_basis=use_cpu_basis,
+                pressure=machine.memory_pressure,
             )
             self._load_report = report
             cpu_state = getattr(self, "_cpu_load_state", None)
