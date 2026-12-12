@@ -337,6 +337,17 @@ describe("listScheduledTaskRuns", () => {
 });
 
 describe("createScheduledTask", () => {
+  it("serializes explicit run placement and reads the legacy default", async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse({ ...TASK_WIRE, run_placement: "under_lead" }));
+    fetchMock.mockResolvedValueOnce(mockResponse(TASK_WIRE));
+    const input = { name: "Brief", prompt: "Summarize.", rrule: "FREQ=DAILY", agentId: "ag_1" };
+    const nested = await createScheduledTask({ ...input, runPlacement: "under_lead" });
+    const legacy = await createScheduledTask(input);
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body).run_placement).toBe("under_lead");
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).not.toHaveProperty("run_placement");
+    expect(nested.runPlacement).toBe("under_lead");
+    expect(legacy.runPlacement).toBe("separate");
+  });
   it.each([undefined, null, 2.5])("sends a cost limit only when set (%s)", async (maxCostUsd) => {
     fetchMock.mockResolvedValueOnce(mockResponse(TASK_WIRE));
     await createScheduledTask({
@@ -532,6 +543,11 @@ describe("createScheduledTask", () => {
 });
 
 describe("updateScheduledTask", () => {
+  it("can restore separate run placement", async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse(TASK_WIRE));
+    await updateScheduledTask("st_1", { runPlacement: "separate" });
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ run_placement: "separate" });
+  });
   it("stops running a saved workflow with an explicit null, and leaves it when omitted", async () => {
     fetchMock.mockResolvedValue(mockResponse(TASK_WIRE));
     await updateScheduledTask("st_1", { workflowId: null, prompt: "Summarize" });

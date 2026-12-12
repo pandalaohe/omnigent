@@ -161,6 +161,7 @@ import {
   type AutomationTemplateId,
   type ScheduledTaskExecutionTarget,
   type ScheduledTaskOverlapMode,
+  type ScheduledTaskRunPlacement,
   type ScheduledTaskSessionMode,
 } from "@/lib/scheduledTasksApi";
 import {
@@ -200,6 +201,10 @@ const AUTOMATION_ADVANCED_CONTROL_TRIGGER_CLASS_NAME = `${AUTOMATION_CONTROL_TRI
 
 // Offered in this order when the server accepts them.
 const OVERLAP_MODES: readonly ScheduledTaskOverlapMode[] = ["allow", "skip", "queue"];
+const RUN_PLACEMENTS = {
+  separate: "Separate session",
+  under_lead: "Under the project's lead session",
+} satisfies Record<ScheduledTaskRunPlacement, string>;
 
 type AutomationTriggerType = "schedule" | TriggerSource;
 const AUTOMATION_TRIGGER_TYPES: readonly AutomationTriggerType[] = ["schedule", ...TRIGGER_SOURCES];
@@ -348,6 +353,7 @@ export function CreateScheduledTaskDialog({
   const worktreesSupported = info !== "loading" && info.scheduled_task_worktrees === true;
   const notificationsSupported = info !== "loading" && info.scheduled_task_notifications === true;
   const sessionModesSupported = info !== "loading" && info.scheduled_task_session_modes === true;
+  const runPlacementSupported = info !== "loading" && info.scheduled_task_run_placement === true;
   const retriesSupported = info !== "loading" && info.scheduled_task_retries === true;
   const overlapModes = OVERLAP_MODES.filter(
     (mode) => info !== "loading" && info.scheduled_task_overlap_modes?.includes(mode),
@@ -658,6 +664,8 @@ export function CreateScheduledTaskDialog({
   // The choice in Session continuity; a workflow can override it (see `sessionMode`).
   const [pickedSessionMode, setSessionMode] = useState<ScheduledTaskSessionMode>("new");
   const [startNewSession, setStartNewSession] = useState(false);
+  const [pickedRunPlacement, setPickedRunPlacement] =
+    useState<ScheduledTaskRunPlacement>("separate");
   const [mcpServices, setMcpServices] = useState<string[]>([]);
   const [mcpAuthorizing, setMcpAuthorizing] = useState(false);
   const [mcpMenuOpen, setMcpMenuOpen] = useState(false);
@@ -764,6 +772,7 @@ export function CreateScheduledTaskDialog({
       setCostLimit(editingTask?.maxCostUsd == null ? "" : String(editingTask.maxCostUsd));
       setMaxRetries(editingTask ? (editingTask.maxRetries ?? 0) : DEFAULT_SCHEDULED_TASK_RETRIES);
       setOverlapMode(editingTask?.overlapMode ?? "allow");
+      setPickedRunPlacement(editingTask?.runPlacement ?? "separate");
       if (editingTask) {
         const parsedSchedule = savedSchedule;
         setName(editingTask.name);
@@ -1306,6 +1315,15 @@ export function CreateScheduledTaskDialog({
   const sessionMode: ScheduledTaskSessionMode = workflowNeedsNewSessions
     ? "new"
     : pickedSessionMode;
+  const runPlacementShown =
+    runPlacementSupported &&
+    projectsSupported &&
+    (projectName !== "" || (savedProjectUnresolved && !savedProjectDeleted)) &&
+    sessionMode === "new" &&
+    executionTarget === "connected_host" &&
+    !startsFromSession &&
+    !libraryAgentSelected;
+  const runPlacement = runPlacementShown ? pickedRunPlacement : "separate";
   const triggerTaskSessionMode: TriggerTaskSessionMode = runsSavedWorkflow
     ? "new"
     : pickedTriggerTaskSessionMode;
@@ -1930,6 +1948,10 @@ export function CreateScheduledTaskDialog({
         ...(!sandboxMode && hostId !== "" ? { hostId } : {}),
         ...workspacePatch,
         ...((editingTask?.sessionMode ?? "new") !== sessionMode ? { sessionMode } : {}),
+        ...(runPlacementSupported &&
+        (editingTask === null || runPlacement !== (editingTask.runPlacement ?? "separate"))
+          ? { runPlacement }
+          : {}),
         ...scheduledWorkflowInput(),
       };
       const projectInput = await projectChangeInput(
@@ -2745,6 +2767,49 @@ export function CreateScheduledTaskDialog({
                                 </DropdownMenu>
                               </div>
                             )}
+                          {runPlacementShown && (
+                            <div data-testid="task-run-placement-field">
+                              <div className="flex min-h-9 items-center justify-between gap-2 py-px">
+                                <span className="shrink-0 text-ui text-muted-foreground">
+                                  Where runs go
+                                </span>
+                                <DropdownMenu>
+                                  <DropdownMenuTrigger asChild>
+                                    <ComposerHarnessTrigger
+                                      label="Where runs go"
+                                      model={
+                                        runPlacement === "under_lead"
+                                          ? "Project lead session"
+                                          : RUN_PLACEMENTS.separate
+                                      }
+                                      className={`${AUTOMATION_ADVANCED_CONTROL_TRIGGER_CLASS_NAME} min-w-0`}
+                                      data-testid="task-run-placement-trigger"
+                                    />
+                                  </DropdownMenuTrigger>
+                                  <DropdownMenuContent align="end" className="min-w-64">
+                                    <DropdownMenuRadioGroup
+                                      value={runPlacement}
+                                      onValueChange={(value) =>
+                                        setPickedRunPlacement(value as ScheduledTaskRunPlacement)
+                                      }
+                                    >
+                                      <DropdownMenuRadioItem value="separate">
+                                        {RUN_PLACEMENTS.separate}
+                                      </DropdownMenuRadioItem>
+                                      <DropdownMenuRadioItem value="under_lead">
+                                        {RUN_PLACEMENTS.under_lead}
+                                      </DropdownMenuRadioItem>
+                                    </DropdownMenuRadioGroup>
+                                  </DropdownMenuContent>
+                                </DropdownMenu>
+                              </div>
+                              <p className="text-ui text-muted-foreground">
+                                {runPlacement === "separate"
+                                  ? "Each run opens as its own session."
+                                  : "Uses the project's most recently active session with children, preferring the run's host. With no eligible lead, it opens on its own."}
+                              </p>
+                            </div>
+                          )}
                           {mcpPickerShown && (
                             <div className="py-px" data-testid="task-mcp-services-field">
                               <div className="flex min-h-9 items-center justify-between gap-4">
