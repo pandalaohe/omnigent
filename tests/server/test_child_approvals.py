@@ -10,7 +10,7 @@ from contextlib import aclosing
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -1980,7 +1980,10 @@ async def test_pi_hook_repark_preserves_queued_by_id_evidence(tree):
 async def test_deferred_clear_cannot_resurrect_a_card_during_handoff(tree, monkeypatch):
     from omnigent.server.routes import sessions as facade
 
-    monkeypatch.setattr(facade, "_HARNESS_ELICITATION_REPARK_GRACE_S", 0.03)
+    schedule_clear = orchestration._schedule_deferred_elicitation_clear
+    deferred_clear = Mock()
+    monkeypatch.setattr(orchestration, "_schedule_deferred_elicitation_clear", deferred_clear)
+    monkeypatch.setattr(facade, "_HARNESS_ELICITATION_REPARK_GRACE_S", 0)
     published = asyncio.Event()
     waiter = asyncio.create_task(
         orchestration._publish_and_wait_for_harness_elicitation(
@@ -1996,6 +1999,7 @@ async def test_deferred_clear_cannot_resurrect_a_card_during_handoff(tree, monke
     await asyncio.wait_for(published.wait(), 5)
     waiter.cancel()
     await asyncio.gather(waiter, return_exceptions=True)
+    deferred_clear.assert_called_once()
     entered, release = asyncio.Event(), asyncio.Event()
     receipt = approvals._receipt
 
@@ -2008,13 +2012,28 @@ async def test_deferred_clear_cannot_resurrect_a_card_during_handoff(tree, monke
     answer = asyncio.create_task(
         _answer(tree, "pass_to_user", note="请决定这次调用。", recommend="approve")
     )
-    await asyncio.wait_for(entered.wait(), 5)
-    with pytest.raises(TimeoutError):
-        await asyncio.wait_for(asyncio.shield(answer), timeout=0.05)
-    assert _pending(tree) is not None
-    release.set()
-    assert await asyncio.wait_for(answer, 5) == {"status": "passed"}
-    await poll_until_async(lambda: _pending(tree) is None, timeout_s=5)
+    clear_tasks: set[asyncio.Task[None]] = set()
+    try:
+        # Start the real deferred clear while the handoff is holding the card lock.
+        await asyncio.wait_for(entered.wait(), 5)
+        clears_before = set(orchestration._deferred_elicitation_clear_tasks)
+        schedule_clear(*deferred_clear.call_args.args, **deferred_clear.call_args.kwargs)
+        clear_tasks = set(orchestration._deferred_elicitation_clear_tasks) - clears_before
+        (clear,) = clear_tasks
+        lock = approvals.card_lock(tree.child_id, "elicit_pi_dialog")
+        await poll_until_async(lambda: bool(lock._waiters), timeout_s=5)
+        assert not clear.done()
+        assert _pending(tree) is not None
+        release.set()
+        assert await asyncio.wait_for(answer, 5) == {"status": "passed"}
+        await asyncio.wait_for(clear, 5)
+        assert _pending(tree) is None
+    finally:
+        release.set()
+        answer.cancel()
+        for clear in clear_tasks:
+            clear.cancel()
+        await asyncio.gather(answer, *clear_tasks, return_exceptions=True)
 
 
 def test_tool_advertisement_and_actor_cannot_be_an_argument():
