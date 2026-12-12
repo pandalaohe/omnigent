@@ -53,19 +53,18 @@ def _upstream_revision(engine: Engine) -> str | tuple[str, ...] | None:
     return revision
 
 
-def _custom_lineage_stamps() -> frozenset[str]:
-    """Custom-line revisions alembic leaves stamped when it rewinds upstream.
+def _custom_lineage_stamps(target: str) -> frozenset[str]:
+    """Sibling revisions Alembic leaves stamped when it rewinds upstream.
 
-    The custom lineage joins upstream in merge revisions. Downgrading past a join
-    drops the merge and stamps its custom-side parent, which no upstream revision
-    reaches, so that revision stays behind in ``alembic_version``.
+    Downgrading past a join removes its stamp and stamps its parents. Parents
+    outside the downgrade path stay behind in ``alembic_version``.
     """
     script = ScriptDirectory.from_config(_build_alembic_config("sqlite://"))
     dropped_revisions = list(
-        script.iterate_revisions(script.get_current_head(), _PREVIOUS, select_for_downgrade=True)
+        script.iterate_revisions(script.get_current_head(), target, select_for_downgrade=True)
     )
     dropped = {revision.revision for revision in dropped_revisions}
-    stamps: set[str] = set()
+    stamps = {target}
     for revision in dropped_revisions:
         parents = (
             revision.down_revision
@@ -73,17 +72,17 @@ def _custom_lineage_stamps() -> frozenset[str]:
             else (revision.down_revision,)
         )
         stamps.update(parent for parent in parents if parent and parent not in dropped)
-    stamps.discard(_PREVIOUS)
-    return frozenset(stamps)
+    # A surviving descendant already accounts for its ancestors.
+    ancestors = {
+        revision.revision
+        for stamp in stamps
+        for revision in script.iterate_revisions(stamp, "base")
+        if revision.revision != stamp
+    }
+    return frozenset(stamps - ancestors - {target})
 
 
-_CUSTOM_LINEAGE_STAMPS = _custom_lineage_stamps()
-
-
-def _custom_lineage_stamp() -> str:
-    """The single custom-line revision a downgrade leaves stamped."""
-    (stamp,) = _CUSTOM_LINEAGE_STAMPS
-    return stamp
+_CUSTOM_LINEAGE_STAMPS = _custom_lineage_stamps(_PREVIOUS)
 
 
 def _hide_old_index(engine: Engine) -> None:

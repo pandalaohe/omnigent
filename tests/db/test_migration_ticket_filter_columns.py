@@ -25,7 +25,7 @@ from omnigent.db.db_models import (
 from omnigent.db.utils import _build_alembic_config, _run_migrations
 from omnigent.factory import ticket_store
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
-from tests.db.test_migration_beta_events_purge_index import _custom_lineage_stamp
+from tests.db.test_migration_beta_events_purge_index import _custom_lineage_stamps
 
 _PREVIOUS = "e65ac7910b42"
 _REVISION = "7a1d9c4e82b6"
@@ -344,9 +344,8 @@ def test_downgrade_retries_after_lost_stamp(
     assert _ticket_schema_and_rows(engine) == upgraded
     _migrate(engine, "downgrade", _PREVIOUS)
     with engine.connect() as conn:
-        # Downgrading across the merge revision after _run_migrations leaves the fork branch head.
         remaining = set(conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalars())
-        assert remaining - {_custom_lineage_stamp()} == {_PREVIOUS}
+        assert remaining == {_PREVIOUS}
     assert not sa.inspect(engine).has_table("_alembic_tmp_project_tickets")
     assert _ticket_schema_and_rows(engine) == upgraded
     with workspace_scope(0):
@@ -588,8 +587,8 @@ def test_autocommitting_downgrade_preserves_rows_across_interruption(
     assert not sa.inspect(engine).has_table("_alembic_tmp_project_tickets")
     assert _ticket_schema_and_rows(engine) == upgraded
     with engine.connect() as conn:
-        # Downgrading across the merge revision after _run_migrations leaves the fork branch head.
+        # The downgrade from head retains each sibling branch's stamp.
         remaining = set(conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalars())
-        assert remaining - {_custom_lineage_stamp()} == {_PREVIOUS}
+        assert remaining == _custom_lineage_stamps(_PREVIOUS) | {_PREVIOUS}
     _migrate(engine, "upgrade", _REVISION)
     assert _ticket_schema_and_rows(engine) == upgraded

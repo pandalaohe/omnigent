@@ -15,7 +15,7 @@ from sqlalchemy.exc import OperationalError
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc, SqlBetaFactoryEvent
 from omnigent.db.db_models import SqlProjectTicketSession
 from tests.db.test_migration_beta_events_purge_index import (
-    _custom_lineage_stamp,
+    _custom_lineage_stamps,
     _migrate,
     _upstream_revision,
 )
@@ -76,11 +76,14 @@ def test_postgres_rebuilds_an_invalid_oldest_index(
             ),
             {"name": index_name},
         )
-        # Rewind only the upstream branch in alembic_version so joined lineage stays stamped.
+        # Rewind the upstream stamp while preserving the sibling branches' schema.
         connection.execute(sa.text("DELETE FROM alembic_version"))
         connection.execute(
-            sa.text("INSERT INTO alembic_version (version_num) VALUES (:previous), (:custom)"),
-            {"previous": previous, "custom": _custom_lineage_stamp()},
+            sa.text("INSERT INTO alembic_version (version_num) VALUES (:revision)"),
+            [
+                {"revision": stamp}
+                for stamp in sorted(_custom_lineage_stamps(previous) | {previous})
+            ],
         )
     _migrate(db_uri, engine, command.upgrade, revision)
     indexes = {index["name"]: index for index in sa.inspect(engine).get_indexes(docs.name)}
