@@ -2587,6 +2587,80 @@ def mark_launch_default(rows: list[_JsonObject], pinned_model: str | None) -> li
     return marked
 
 
+#: Codex config keys that route model traffic to a configured endpoint. With
+#: either present, ``model/list`` should answer that endpoint's catalog, so an
+#: answer equal to the CLI's packaged list means the endpoint was unreadable.
+_ENDPOINT_CATALOG_CONFIG_KEYS: tuple[str, ...] = ("openai_base_url", "model_providers")
+
+
+class CodexPackagedCatalogOnly(RuntimeError):
+    """Codex listed only its packaged models although the home routes an endpoint.
+
+    The configured endpoint's catalog could not be read (an outage, a rejected
+    credential), so Codex fell back to the models compiled into the CLI. Those
+    ids are the CLI's, not the endpoint's, so a caller must treat the probe as
+    failed rather than publish a picker full of ids the endpoint does not serve.
+    """
+
+
+def codex_home_routes_model_catalog(codex_home: Path) -> bool:
+    """
+    Whether *codex_home* sends model traffic to a configured endpoint.
+
+    :param codex_home: The probe's ``CODEX_HOME``.
+    :returns: ``True`` when the config names an endpoint or provider table.
+    """
+    try:
+        document = tomlkit.parse((codex_home / "config.toml").read_text(encoding="utf-8"))
+    except (OSError, ValueError, tomlkit.exceptions.TOMLKitError):
+        return False
+    return any(key in document for key in _ENDPOINT_CATALOG_CONFIG_KEYS)
+
+
+def _catalog_model_slugs(rows: Iterable[Mapping[str, object]]) -> frozenset[str]:
+    """The model ids a catalog's rows name, in either wire field."""
+    return frozenset(
+        slug
+        for row in rows
+        if isinstance(row, Mapping)
+        for slug in (row.get("model") or row.get("id"),)
+        if isinstance(slug, str) and slug
+    )
+
+
+async def codex_catalog_is_packaged(
+    rows: Iterable[Mapping[str, object]], *, codex_home: Path, codex_path: str | None = None
+) -> bool:
+    """
+    Whether *rows* are exactly the models packaged in the Codex CLI.
+
+    Compares model ids against :func:`discover_codex_model_options` — the same
+    binary's credential-free answer, which is its packaged catalog by
+    construction. A discovery failure reports ``False``: an unverifiable answer
+    keeps working rather than blanking a catalog. A row whose id carries a
+    ``/`` cannot be packaged (packaged ids never do), so the common
+    gateway-served answer never pays for the comparison probe.
+
+    :param rows: Raw ``model/list`` rows from the configured probe home.
+    :param codex_home: The probe's ``CODEX_HOME``.
+    :param codex_path: Optional Codex executable override.
+    :returns: ``True`` when every id matches and the home routes an endpoint.
+    """
+    if not codex_home_routes_model_catalog(codex_home):
+        return False
+    served = _catalog_model_slugs(rows)
+    if not served or any("/" in slug for slug in served):
+        return False
+    try:
+        packaged = await discover_codex_model_options(codex_path=codex_path)
+    except Exception:  # classification must never fail the probe
+        _logger.debug("Codex packaged-catalog comparison unavailable", exc_info=True)
+        return False
+    if not packaged:
+        return False
+    return served == _catalog_model_slugs(packaged)
+
+
 async def probe_codex_model_options(
     *, codex_path: str | None = None, launch: NativeCodexLaunch | None = None
 ) -> list[_JsonObject]:
@@ -2602,6 +2676,8 @@ async def probe_codex_model_options(
     :param launch: An already-resolved ``model=None`` launch shape. When
         omitted, resolve the host's default shape.
     :returns: The probe rows with a single default marked.
+    :raises CodexPackagedCatalogOnly: When the configured endpoint's catalog was
+        unreadable and Codex answered with its own packaged models instead.
     :raises ConfigChanged: When the probe home config changes during refresh.
     :raises HomeBusy: When the probe home lock is unavailable within the wait budget.
     :raises ImportError: When the Codex CLI is unavailable.
@@ -2638,6 +2714,11 @@ async def probe_codex_model_options(
         rows = await list_codex_model_options(client)
         if pinned_model is None:
             pinned_model = await _read_codex_probe_default(client)
+    if await codex_catalog_is_packaged(rows, codex_home=codex_home, codex_path=resolved_codex):
+        raise CodexPackagedCatalogOnly(
+            "Codex listed only its packaged models; the configured endpoint's catalog "
+            "was unreadable"
+        )
     return mark_launch_default(rows, pinned_model)
 
 
@@ -2849,6 +2930,12 @@ async def _codex_launch_catalog(
             )
         except (HomeBusy, ConfigChanged) as exc:
             _logger.debug("Codex catalog probe deferred (%s)", type(exc).__name__)
+            return None
+        except CodexPackagedCatalogOnly as exc:
+            # The endpoint's catalog was unreadable; keep any stored answer and
+            # let the picker say the catalog is unavailable rather than offer
+            # the CLI's packaged ids as if the endpoint served them.
+            log_once(_logger, logging.INFO, "codex catalog probe found only %s", exc)
             return None
         except Exception:  # noqa: BLE001 — probe failure means "no catalog", never a crash
             # Best-effort probe re-run on every catalog fetch; log once so a
