@@ -280,7 +280,7 @@ describe("MCP account connections", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "Test connection" }));
     expect(await screen.findByRole("status")).toHaveTextContent(
-      "Tool discovery succeeded. Tools: read_ticket. Individual calls may require additional permissions.",
+      "Connection succeeded. Enabled tools: read_ticket.",
     );
   });
 

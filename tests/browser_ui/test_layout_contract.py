@@ -1867,6 +1867,72 @@ def test_settings_layout(
         expect(fold).to_have_attribute("aria-expanded", "true")
         expect(table.get_by_text("Claude Code", exact=True)).to_be_visible()
     assert_layout(main, f"settings-{section}", Path(output_path))
+    if section == "mcp":
+        main.get_by_role("button", name="Add service").click()
+        dialog = page.get_by_role("dialog")
+        dialog.get_by_role("button", name="OAuth", exact=True).click()
+        hint = dialog.get_by_text("Save the service and connect your account before testing.")
+        hint.scroll_into_view_if_needed()
+        expect(hint).to_be_visible()
+        expect(dialog.get_by_role("button", name="Test connection")).to_have_count(0)
+        if width == 390:
+            assert dialog.evaluate("(el, width) => el.offsetWidth === width", width)
+        actions = dialog.locator('[data-slot="dialog-footer"]')
+        for label in ("Cancel", "Add service"):
+            button = actions.get_by_role("button", name=label, exact=True)
+            expect(button).to_be_in_viewport(ratio=1)
+            assert button.evaluate("""element => {
+                const panel = element.closest('[role="dialog"]').getBoundingClientRect();
+                const button = element.getBoundingClientRect();
+                return button.left >= panel.left && button.right <= panel.right
+                    && button.top >= panel.top && button.bottom <= panel.bottom;
+            }""")
+        page.screenshot(path=str(Path(output_path) / f"mcp-add-oauth-{width}.png"))
+        actions.get_by_role("button", name="Cancel", exact=True).click()
+        expect(dialog).to_have_count(0)
+        service = {
+            "id": "assets",
+            "title": "Asset catalog",
+            "description": "",
+            "url": "https://mcp.example.test/mcp",
+            "source": "settings",
+            "auth": "oauth",
+            "timeout": 60,
+            "tools": [],
+            "oauth": {
+                "authorize_url": "https://auth.example.test/authorize",
+                "token_url": "https://auth.example.test/token",
+                "client_id": "example-client",
+                "scopes": ["read"],
+            },
+            "status": "available",
+        }
+        browser_contract.json(
+            "/v1/mcp-registry/services",
+            {"data": [{**service, "connected": True, "connect_provider": "mcp-assets"}]},
+        )
+        browser_contract.json(
+            "/v1/mcp-registry/admin/services",
+            {
+                "services": [service],
+                "capabilities": {"cipher_configured": True, "oauth_state_secret_configured": True},
+            },
+        )
+        browser_contract.json(
+            "/v1/mcp-registry/admin/services/test",
+            {"tools": ["read_asset"]},
+            method="POST",
+        )
+        page.reload()
+        main.get_by_role("button", name="Edit", exact=True).click()
+        dialog.get_by_role("button", name="Test connection").click()
+        expect(dialog.get_by_role("status")).to_have_text(re.compile("Tools found: 1"))
+        tool_option = dialog.get_by_role("checkbox", name="read_asset")
+        expect(tool_option).not_to_be_checked()
+        tool_option.scroll_into_view_if_needed()
+        for label in ("Cancel", "Save changes"):
+            expect(actions.get_by_role("button", name=label)).to_be_in_viewport(ratio=1)
+        page.screenshot(path=str(Path(output_path) / f"mcp-edit-oauth-{width}.png"))
     if section == "agents":
         main.get_by_role("link", name="Codex SDK details").click()
         edit_badge = page.get_by_role("button", name="Edit badge for Codex SDK")

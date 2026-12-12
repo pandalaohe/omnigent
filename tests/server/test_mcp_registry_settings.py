@@ -15,8 +15,8 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import pytest
 import sqlalchemy as sa
-from fastapi import FastAPI
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse, Response
 from mcp.types import CallToolResult, TextContent, Tool
 
 from omnigent.db.compression import decode as decode_compressed
@@ -591,6 +591,116 @@ async def test_dynamic_oauth_service_and_dcr_work_without_restart(
         )
         assert replay.status_code == 302
         assert "mcp-dyn=error" in replay.headers["location"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("media_type", ["application/json", "text/event-stream"])
+async def test_oauth_discovery_reads_all_pages_with_the_callers_grant(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, media_type: str
+) -> None:
+    monkeypatch.setenv("OMNIGENT_MCP_OAUTH_STATE_SECRET", "test-signing-key-32-characters-long")
+    app, registry = _make_app(db_uri, admins={"admin", "other-admin"})
+    upstream = FastAPI()
+    calls = []
+
+    @upstream.post("/mcp")
+    async def mcp(request: Request) -> Response:
+        assert request.headers["authorization"] == "Bearer synthetic-test-grant"
+        message = await request.json()
+        method = message["method"]
+        cursor = message.get("params", {}).get("cursor")
+        calls.append((method, cursor))
+        if method == "notifications/initialized":
+            return Response(status_code=202)
+        if method == "initialize":
+            result = {
+                "protocolVersion": message["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "test-mcp", "version": "1"},
+            }
+        elif method == "tools/list":
+            if cursor is None:
+                result = {"tools": [], "nextCursor": "second-page"}
+            else:
+                assert cursor == "second-page"
+                result = {
+                    "tools": [
+                        {"name": name, "inputSchema": {"type": "object"}}
+                        for name in ("read_asset", "delete_asset")
+                    ],
+                }
+        else:
+            assert method == "tools/call" and message["params"]["name"] == "read_asset"
+            result = {"content": [{"type": "text", "text": "example asset"}]}
+        reply = {"jsonrpc": "2.0", "id": message["id"], "result": result}
+        if media_type == "text/event-stream":
+            return Response(
+                f"event: message\ndata: {json.dumps(reply)}\n\n", media_type=media_type
+            )
+        return JSONResponse(reply)
+
+    client_class = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kwargs: client_class(transport=httpx.ASGITransport(app=upstream), **kwargs),
+    )
+    data = {
+        "title": "Asset catalog",
+        "url": "https://mcp.example.test/mcp",
+        "auth": "oauth",
+        "oauth": {
+            "authorize_url": "https://auth.example.test/authorize",
+            "token_url": "https://auth.example.test/token",
+            "client_id": "example-client",
+        },
+        "tools": [],
+    }
+    test_path = "/v1/mcp-registry/admin/services/test"
+    service_path = "/v1/mcp-registry/admin/services/assets"
+    async with client_class(
+        transport=httpx.ASGITransport(app=app),
+        base_url="https://omni.example.test",
+        headers={"x-test-user": "admin"},
+    ) as client:
+        assert (await client.put(service_path, json=data)).status_code == 200
+        assert registry.store is not None
+        registry.store.upsert(
+            "admin",
+            "mcp:assets",
+            secret={"access_token": "synthetic-test-grant"},
+            metadata={
+                "bound_url": data["url"],
+                "bound_token_url": data["oauth"]["token_url"],
+                "bound_client_id": data["oauth"]["client_id"],
+            },
+        )
+        wrong_user = await client.post(
+            test_path, json={"id": "assets"}, headers={"x-test-user": "other-admin"}
+        )
+        assert wrong_user.status_code == 400
+        assert calls == []
+
+        discovered = await client.post(test_path, json={"id": "assets"})
+        assert discovered.status_code == 200
+        assert discovered.json() == {"tools": ["read_asset", "delete_asset"]}
+        assert calls == [
+            ("initialize", None),
+            ("notifications/initialized", None),
+            ("tools/list", None),
+            ("tools/list", "second-page"),
+        ]
+        member_test = await client.post("/v1/mcp-registry/services/assets/test")
+        assert member_test.status_code == 200
+        assert member_test.json() == {"tools": []}
+
+        assert (
+            await client.put(service_path, json={**data, "tools": ["read_asset"]})
+        ).status_code == 200
+        tools = await registry.execute("assets", "admin", app.state)
+        assert [tool.name for tool in tools] == ["read_asset"]
+        result = await registry.execute("assets", "admin", app.state, tool="read_asset")
+        assert result.content[0].text == "example asset"
 
 
 @pytest.mark.asyncio

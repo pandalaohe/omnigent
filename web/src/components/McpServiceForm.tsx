@@ -36,6 +36,7 @@ interface McpServiceFormProps {
   open: boolean;
   mode: "add" | "edit";
   initial?: AdminMcpService | null;
+  oauthConnected?: boolean;
   capabilities: AdminMcpCapabilities;
   onClose: () => void;
   onSaved: (service: AdminMcpService, mode: "add" | "edit") => void;
@@ -84,6 +85,7 @@ export function McpServiceForm({
   open,
   mode,
   initial,
+  oauthConnected = false,
   capabilities,
   onClose,
   onSaved,
@@ -154,6 +156,22 @@ export function McpServiceForm({
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [formError, setFormError] = useState<string | null>(null);
 
+  const savedOAuth = isEdit && initial?.auth === "oauth" ? initial.oauth : null;
+  const oauthTestHint =
+    auth !== "oauth"
+      ? null
+      : !savedOAuth ||
+          url.trim() !== initial?.url ||
+          authorizeUrl.trim() !== savedOAuth.authorize_url ||
+          tokenUrl.trim() !== savedOAuth.token_url ||
+          clientId.trim() !== savedOAuth.client_id ||
+          parseListInput(scopesText).join(" ") !== savedOAuth.scopes.join(" ") ||
+          resource.trim() !== (savedOAuth.resource ?? "")
+        ? interfaceText("mcpOAuthToolsHint")
+        : !oauthConnected
+          ? interfaceText("mcpOAuthConnectBeforeTest")
+          : null;
+
   // Guard against stale async responses and silent re-selection of unticked tools.
   const hasDiscoveredOnceRef = useRef(Boolean(isEdit || (initial && initial.tools.length > 0)));
   const testReqRef = useRef(0);
@@ -164,6 +182,8 @@ export function McpServiceForm({
   useEffect(() => {
     testReqRef.current += 1;
     setTesting(false);
+    setTestNotice(null);
+    setTestError(null);
   }, [
     url,
     auth,
@@ -180,6 +200,7 @@ export function McpServiceForm({
     resource,
     clientId,
     timeoutStr,
+    oauthConnected,
   ]);
 
   useEffect(() => {
@@ -323,11 +344,16 @@ export function McpServiceForm({
         if (isInitialDraftDiscovery && prev.length === 0) return uniqueTools;
         return prev.filter((t) => uniqueTools.includes(t));
       });
-      setTestNotice(interfaceText("mcpTestPassedCount", { count: uniqueTools.length }));
+      setTestNotice(
+        uniqueTools.length > 0
+          ? interfaceText("mcpTestPassedCount", { count: uniqueTools.length })
+          : interfaceText("mcpTestPassedNoTools"),
+      );
     } catch (e) {
       if (reqId !== testReqRef.current) return;
       if (e instanceof McpAdminFieldError) {
         setFieldErrors((prev) => ({ ...prev, ...e.fieldErrors }));
+        setTestError(e.message);
       } else {
         setTestError(e instanceof Error ? e.message : interfaceText("mcpTestFailed"));
       }
@@ -454,7 +480,7 @@ export function McpServiceForm({
         {...settingsOverlayProps(MCP_SERVICES_ENTRY, "add")}
         className={cn(
           "flex max-h-[92vh] w-full flex-col gap-0 overflow-hidden p-0",
-          "max-sm:fixed max-sm:inset-x-0 max-sm:left-0 max-sm:right-0 max-sm:top-auto max-sm:bottom-0 max-sm:translate-x-0 max-sm:translate-y-0 max-sm:rounded-b-none max-sm:rounded-t-2xl sm:max-w-[620px]",
+          "max-sm:fixed max-sm:inset-x-0 max-sm:left-0 max-sm:right-0 max-sm:top-auto max-sm:bottom-0 max-sm:max-w-full max-sm:translate-x-0 max-sm:translate-y-0 max-sm:rounded-b-none max-sm:rounded-t-2xl sm:max-w-[620px]",
         )}
       >
         <DialogHeader className="border-b border-border px-5 py-4">
@@ -1146,23 +1172,27 @@ export function McpServiceForm({
             <div className="grid gap-1 sm:grid-cols-[132px_1fr] sm:items-start sm:gap-3">
               <span className="pt-1.5 text-sm font-medium">{interfaceText("mcpFieldTools")}</span>
               <div className="space-y-2">
-                <div className="flex flex-wrap items-center gap-2">
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    disabled={testing || (auth === "api_key" && clearSecret)}
-                    onClick={() => void handleTest()}
-                  >
-                    {testing && <Loader2Icon className="size-3.5 animate-spin" />}
-                    {interfaceText("mcpTestConnection")}
-                  </Button>
-                  {testing && (
-                    <span className="text-xs text-muted-foreground">
-                      {interfaceText("mcpListingTools")}
-                    </span>
-                  )}
-                </div>
+                {oauthTestHint ? (
+                  <p className="text-xs text-muted-foreground">{oauthTestHint}</p>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      disabled={testing || (auth === "api_key" && clearSecret)}
+                      onClick={() => void handleTest()}
+                    >
+                      {testing && <Loader2Icon className="size-3.5 animate-spin" />}
+                      {interfaceText("mcpTestConnection")}
+                    </Button>
+                    {testing && (
+                      <span className="text-xs text-muted-foreground">
+                        {interfaceText("mcpListingTools")}
+                      </span>
+                    )}
+                  </div>
+                )}
 
                 {testNotice && (
                   <p
@@ -1206,13 +1236,11 @@ export function McpServiceForm({
                       );
                     })}
                   </div>
-                ) : (
+                ) : !oauthTestHint && !testNotice ? (
                   <p className="text-xs text-muted-foreground">
-                    {auth === "oauth"
-                      ? interfaceText("mcpOAuthToolsHint")
-                      : interfaceText("mcpToolsEmptyHint")}
+                    {interfaceText("mcpToolsEmptyHint")}
                   </p>
-                )}
+                ) : null}
 
                 <div className="flex gap-2">
                   <Input
@@ -1283,7 +1311,7 @@ export function McpServiceForm({
             </div>
           </div>
 
-          <DialogFooter className="border-t border-border px-5 py-3">
+          <DialogFooter className="mx-0 mb-0 shrink-0 border-t border-border px-5 py-3">
             <Button
               type="button"
               variant="ghost"
