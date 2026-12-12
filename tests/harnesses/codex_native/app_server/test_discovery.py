@@ -2110,6 +2110,7 @@ async def test_probe_accepts_an_endpoint_catalog_under_a_routed_home(
     rows = await fixture.probe()
 
     assert [row["model"] for row in rows] == ["cxrouter/gpt-6.2-sol", "official/gpt-6.2-sol"]
+    assert fixture.discovery_calls == 0, "a namespaced id cannot be a packaged one"
 
 
 @pytest.mark.parametrize(

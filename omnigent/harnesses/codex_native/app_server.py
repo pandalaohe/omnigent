@@ -2637,7 +2637,9 @@ async def codex_catalog_is_packaged(
     Compares model ids against :func:`discover_codex_model_options` — the same
     binary's credential-free answer, which is its packaged catalog by
     construction. A discovery failure reports ``False``: an unverifiable answer
-    keeps working rather than blanking a catalog.
+    keeps working rather than blanking a catalog. A row whose id carries a
+    ``/`` cannot be packaged (packaged ids never do), so the common
+    gateway-served answer never pays for the comparison probe.
 
     :param rows: Raw ``model/list`` rows from the configured probe home.
     :param codex_home: The probe's ``CODEX_HOME``.
@@ -2646,6 +2648,9 @@ async def codex_catalog_is_packaged(
     """
     if not codex_home_routes_model_catalog(codex_home):
         return False
+    served = _catalog_model_slugs(rows)
+    if not served or any("/" in slug for slug in served):
+        return False
     try:
         packaged = await discover_codex_model_options(codex_path=codex_path)
     except Exception:  # classification must never fail the probe
@@ -2653,7 +2658,7 @@ async def codex_catalog_is_packaged(
         return False
     if not packaged:
         return False
-    return _catalog_model_slugs(rows) == _catalog_model_slugs(packaged)
+    return served == _catalog_model_slugs(packaged)
 
 
 async def probe_codex_model_options(
@@ -2930,7 +2935,7 @@ async def _codex_launch_catalog(
             # The endpoint's catalog was unreadable; keep any stored answer and
             # let the picker say the catalog is unavailable rather than offer
             # the CLI's packaged ids as if the endpoint served them.
-            log_once(_logger, logging.INFO, "codex catalog probe found only %s", exc.args[0])
+            log_once(_logger, logging.INFO, "codex catalog probe found only %s", exc)
             return None
         except Exception:  # noqa: BLE001 — probe failure means "no catalog", never a crash
             # Best-effort probe re-run on every catalog fetch; log once so a
