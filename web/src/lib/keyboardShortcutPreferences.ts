@@ -108,8 +108,7 @@ export function shortcutEventFromLogicalKey({ key, code, ctrl, alt, cmd, shift }
 
 export type ShortcutGroupId =
   "general" | "chats" | "navigation" | "view" | "slash" | "questionCard";
-export type ShortcutScope =
-  "global" | "composer" | "suggestions" | "questionCard" | "annotation" | "taskBoardFilter";
+export type ShortcutScope = "global" | "composer" | "suggestions" | "questionCard" | "annotation";
 
 export type ShortcutActionId =
   | "newSession"
@@ -120,7 +119,6 @@ export type ShortcutActionId =
   | "showShortcuts"
   | "sendMessage"
   | "stackComment"
-  | "selectAllTaskBoardMatches"
   | "newLine"
   | "recallPreviousPrompt"
   | "recallNextPrompt"
@@ -298,13 +296,6 @@ export const DEFAULT_SHORTCUT_DEFINITIONS: Record<ShortcutActionId, ShortcutDefi
     label: "Stack comment",
     group: "chats",
     scope: "annotation",
-    defaultBindings: [chord("Enter", ["alt"])],
-  },
-  selectAllTaskBoardMatches: {
-    id: "selectAllTaskBoardMatches",
-    label: "Select all matching task board filters",
-    group: "navigation",
-    scope: "taskBoardFilter",
     defaultBindings: [chord("Enter", ["alt"])],
   },
   newLine: {
@@ -849,10 +840,7 @@ function rawDefaultShortcutBindings(
   context: ShortcutDefaultContext,
   platform = currentShortcutPlatform(),
 ): ShortcutChord[] {
-  if (
-    platform === "macos" &&
-    (actionId === "stackComment" || actionId === "selectAllTaskBoardMatches")
-  ) {
+  if (platform === "macos" && actionId === "stackComment") {
     return [chord("Enter", ["meta"])];
   }
   if (actionId === "toggleAnnotationMode" && platform === "macos") {
@@ -1102,8 +1090,7 @@ function chordIdentity(binding: ShortcutChord, platform: ShortcutPlatform): stri
 function canShareEvent(a: ShortcutActionId, b: ShortcutActionId): boolean {
   const scopeA = DEFAULT_SHORTCUT_DEFINITIONS[a].scope;
   const scopeB = DEFAULT_SHORTCUT_DEFINITIONS[b].scope;
-  const isLocalInput = (scope: ShortcutScope) =>
-    scope === "annotation" || scope === "taskBoardFilter";
+  const isLocalInput = (scope: ShortcutScope) => scope === "annotation";
   if (scopeA !== scopeB && scopeA !== "global" && scopeB !== "global") {
     if (isLocalInput(scopeA) || isLocalInput(scopeB)) return false;
   }

@@ -374,7 +374,6 @@ describe("keyboardShortcutPreferences", () => {
       const macDefaults: Partial<Record<ShortcutActionId, ShortcutChord[]>> = {
         focusQuestionCard: [{ code: "KeyG", modifiers: ["meta", "shift"] }],
         stackComment: [{ code: "Enter", modifiers: ["meta"] }],
-        selectAllTaskBoardMatches: [{ code: "Enter", modifiers: ["meta"] }],
         toggleAnnotationMode: [{ code: "Period", modifiers: ["meta", "shift"] }],
       };
       for (const actionId of SHORTCUT_ACTION_IDS) {
