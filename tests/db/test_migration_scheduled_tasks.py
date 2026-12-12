@@ -24,6 +24,7 @@ from uuid import uuid4
 import pytest
 import sqlalchemy as sa
 from alembic import command
+from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from alembic.util.exc import CommandError
@@ -1158,6 +1159,20 @@ class _RollbackDatabase:
             if self._admin is not None:
                 self._admin.dispose()
 
+    def _migrate(self, engine: Engine, config: Config, target: str, *, downgrade: bool) -> None:
+        """Migrate *engine* to *target*, the way startup migrates the live database.
+
+        CockroachDB gets one prepared transaction for the whole run. Per-migration
+        transactions leave its table rebuild (a80c20261202) with a ``DROP TABLE`` job
+        that cannot finish while the same transaction renames the replacement into the
+        dropped name, so the commit never returns below CRDB 24.1, which has no
+        ``autocommit_before_ddl``.
+        """
+        if engine.dialect.name == "cockroachdb":
+            _migrate_on_one_connection(engine, target, downgrade=downgrade)
+            return
+        (command.downgrade if downgrade else command.upgrade)(config, target)
+
     def _build(self, revision: str, *, crdb_target: str | None = None) -> Engine:
         if self._admin is None:
             self._uri = f"sqlite:///{self._sqlite_path}"
@@ -1184,7 +1199,7 @@ class _RollbackDatabase:
             command.stamp(config, "head")
         engine.dispose()
         engine = get_or_create_engine(self._uri).execution_options(isolation_level="SERIALIZABLE")
-        command.downgrade(config, crdb_target or revision)
+        self._migrate(engine, config, crdb_target or revision, downgrade=True)
         return engine
 
     def _migrate_to(
@@ -1192,13 +1207,14 @@ class _RollbackDatabase:
     ) -> None:
         """Downgrade when ``revision`` is below every current head, otherwise upgrade."""
         assert self._engine is not None
+        engine = self._engine
         config = _build_alembic_config(self._uri)
-        if self._engine.dialect.name == "cockroachdb" and crdb_target is not None:
-            command.upgrade(config, "head")
-            command.downgrade(config, crdb_target)
+        if engine.dialect.name == "cockroachdb" and crdb_target is not None:
+            self._migrate(engine, config, "head", downgrade=False)
+            self._migrate(engine, config, crdb_target, downgrade=True)
             return
         script = ScriptDirectory.from_config(config)
-        with self._engine.connect() as conn:
+        with engine.connect() as conn:
             heads = MigrationContext.configure(conn).get_current_heads()
         below_every_head = bool(heads) and all(
             revision in {ancestor.revision for ancestor in script.iterate_revisions(head, "base")}
@@ -1212,7 +1228,7 @@ class _RollbackDatabase:
             for ancestor in script.iterate_revisions(target, "base")
         }
         if not heads:
-            command.downgrade(config, revision)
+            self._migrate(engine, config, revision, downgrade=True)
             return
         if below_every_head:
             visited = [rev for head in heads for rev in script.iterate_revisions(head, revision)]
@@ -1232,10 +1248,10 @@ class _RollbackDatabase:
                 raise ValueError(
                     f"Downgrading {heads!r} to {revision!r} would strand a sibling branch"
                 )
-            command.downgrade(config, revision)
+            self._migrate(engine, config, revision, downgrade=True)
             return
         if all(head in target_ancestors for head in heads):
-            command.upgrade(config, revision)
+            self._migrate(engine, config, revision, downgrade=False)
         else:
             raise ValueError(
                 f"Cannot migrate directly across sibling branches {heads!r} -> {revision!r}"
