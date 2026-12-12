@@ -10,8 +10,8 @@ import { ComposerConfigTooltipRows } from "@/components/composer/ComposerControl
 import { DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/dropdown-menu";
 import { SMART_ROUTING_LABEL } from "@/lib/agentLabels";
 import type { NativeModelOption, Session } from "@/lib/types";
-import { Input } from "@/components/ui/input";
 import { defaultLevelLabel } from "@/components/ui/level-meter";
+import { interfaceText } from "@/lib/interfaceText";
 import { useSessionModelLabel } from "@/hooks/useSessionModelLabel";
 import { findNativeModelOption } from "@/lib/codexNativeModels";
 import { modelConfigurationSourceRows } from "@/lib/modelConfigurationSource";
@@ -306,18 +306,6 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
     }
   }, [openNonce, disabled, configurable, membersMenu, cancelCycle]);
   useEffect(() => {
-    if (
-      configOpen &&
-      !membersMenu &&
-      showModels &&
-      !inferenceConfigured &&
-      modelPickerKind !== "configured"
-    )
-      void refreshModels("auto");
-    // Only opening this model menu starts an automatic probe.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [configOpen, conversationId]);
-  useEffect(() => {
     cancelCycle();
     setMenuOpen(false);
     setConfigOpen(false);
@@ -415,22 +403,11 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
             <div>
               {(inferenceError || modelOptions.length === 0) && (
                 <span role="status">
-                  {inferenceError ?? "No usable models are available for this session."}
+                  {inferenceError ?? interfaceText("modelCatalogUnavailable")}
                 </span>
               )}
               {refreshError && <div role="alert">{refreshError}</div>}
             </div>
-            {modelPickerKind === "acp" && modelOptions.length < 2 && (
-              <Input
-                aria-label="Model"
-                placeholder="Agent's default"
-                defaultValue={pickerSelectedModel ?? ""}
-                onKeyDown={(event) => {
-                  event.stopPropagation();
-                  if (event.key === "Enter") selectModel(event.currentTarget.value.trim() || null);
-                }}
-              />
-            )}
             {!inferenceConfigured && modelPickerKind !== "configured" && (
               <button
                 type="button"
@@ -503,7 +480,10 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
             ? [
                 {
                   key: "__current__",
-                  label: `${modelSummary ?? "Default"} (current)`,
+                  label:
+                    modelOptions.length > 0
+                      ? interfaceText("modelCatalogUnlisted", { model: pickerSelectedModel })
+                      : (modelSummary ?? pickerSelectedModel),
                   checked: !routingOn,
                   disabled: true,
                   className: "whitespace-normal break-words",

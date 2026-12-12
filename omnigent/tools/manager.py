@@ -277,11 +277,22 @@ class ToolManager:
         for tool in (SysInstructionLayersReadTool(), SysInstructionLayerUpdateTool()):
             self._tools[tool.name()] = tool
         from omnigent.tools.builtins.project_settings import (
+            SysCallingDefaultsReadTool,
+            SysCallingDefaultsUpdateTool,
+            SysModelOverridesClearTool,
+            SysModelOverridesReadTool,
             SysProjectSettingsReadTool,
             SysProjectSettingsUpdateTool,
         )
 
-        for tool in (SysProjectSettingsReadTool(), SysProjectSettingsUpdateTool()):
+        for tool in (
+            SysProjectSettingsReadTool(),
+            SysProjectSettingsUpdateTool(),
+            SysCallingDefaultsReadTool(),
+            SysCallingDefaultsUpdateTool(),
+            SysModelOverridesReadTool(),
+            SysModelOverridesClearTool(),
+        ):
             self._tools[tool.name()] = tool
         from omnigent.tools.builtins.session_choice import (
             SysQuotaFloorTool,

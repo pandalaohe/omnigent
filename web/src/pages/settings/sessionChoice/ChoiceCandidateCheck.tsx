@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Combobox, COMBOBOX_OPTION_THRESHOLD } from "@/components/ui/combobox";
-import { Input } from "@/components/ui/input";
+import { CatalogModelField } from "@/components/CatalogModelField";
 import type { Host } from "@/hooks/useHosts";
 import { CHOICE_SELECT } from "./ChoiceLinkEditor";
 import {
@@ -167,17 +167,20 @@ export function ChoiceCandidateCheck({
               </select>
             )}
           </label>
-          <label className="grid min-w-0 gap-1 text-sm">
-            Preview model
-            <Input
-              value={model}
-              placeholder="Use resolved default"
-              onChange={(e) => {
-                setModel(e.target.value);
+          <div className="grid min-w-0 gap-1 text-sm">
+            <span>Preview model</span>
+            <CatalogModelField
+              hostId={targetHost || null}
+              harness={agents.find((item) => item.id === agent)?.harness ?? ""}
+              label="Preview model"
+              value={model || null}
+              defaultLabel="Use resolved default"
+              onChange={(next) => {
+                setModel(next ?? "");
                 setError(null);
               }}
             />
-          </label>
+          </div>
         </div>
         <Button
           variant="outline"

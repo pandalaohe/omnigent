@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { Host } from "@/hooks/useHosts";
@@ -14,8 +15,9 @@ beforeEach(() => {
 
 function Editor({ initial }: { initial?: string }) {
   const [link, setLink] = useState<ChoiceLink>({ agent: "agent-a", model: initial });
+  const [client] = useState(() => new QueryClient());
   return (
-    <>
+    <QueryClientProvider client={client}>
       <ChoiceLinkEditor
         link={link}
         agents={[
@@ -37,15 +39,15 @@ function Editor({ initial }: { initial?: string }) {
       />
       <output aria-label="Saved model">{link.model}</output>
       <output aria-label="Saved permission tier">{link.permissionTier ?? "none"}</output>
-    </>
+    </QueryClientProvider>
   );
 }
 
-it("defaults the sole provider and saves the full id", () => {
+it("picks the sole provider and saves the full id", async () => {
   render(<Editor />);
-  fireEvent.change(screen.getByLabelText("Link model"), { target: { value: "x" } });
+  fireEvent.change(screen.getByLabelText("Link model"), { target: { value: "provider-a/x" } });
+  fireEvent.click(await screen.findByRole("option", { name: /provider-a\/x/i }));
   expect(screen.getByLabelText("Saved model")).toHaveTextContent("provider-a/x");
-  expect(screen.getByLabelText("Link model")).toHaveValue("x");
   expect(screen.queryByLabelText("Link provider")).not.toBeInTheDocument();
 });
 
@@ -54,15 +56,15 @@ it("shows a provider choice for competing offers of the same model", () => {
   render(<Editor initial="provider-a/x" />);
   fireEvent.change(screen.getByLabelText("Link provider"), { target: { value: "provider-b/x" } });
   expect(screen.getByLabelText("Saved model")).toHaveTextContent("provider-b/x");
-  expect(screen.getByLabelText("Link model")).toHaveValue("x");
 });
 
-it("keeps an absent saved provider visible and preserves full typed ids", () => {
+it("keeps an absent saved provider visible until it is replaced with a listed id", async () => {
   catalog.data = [{ id: "provider-a/x" }, { id: "provider-b/x" }];
   render(<Editor initial="old/x" />);
   expect(screen.getByRole("option", { name: "old (not offered here)" })).toBeInTheDocument();
   expect(screen.getByLabelText("Saved model")).toHaveTextContent("old/x");
   fireEvent.change(screen.getByLabelText("Link model"), { target: { value: "provider-b/x" } });
+  fireEvent.click(await screen.findByRole("option", { name: /provider-b\/x/i }));
   expect(screen.getByLabelText("Saved model")).toHaveTextContent("provider-b/x");
 });
 

@@ -434,6 +434,13 @@ function identityIsCurrent(epoch: number, connectionId: string): boolean {
   return epoch === identityEpoch && connectionId === currentIdentityConnectionId();
 }
 
+export function captureIdentityFence(): () => boolean {
+  const epoch = identityEpoch;
+  const connection = currentIdentityConnectionId();
+  const owner = currentUserId;
+  return () => identityIsCurrent(epoch, connection) && currentUserId === owner;
+}
+
 let frameLoginUrl: string | null = null;
 const frameAuthListeners = new Set<() => void>();
 export const getFrameLoginUrl = () => frameLoginUrl;

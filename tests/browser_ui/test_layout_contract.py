@@ -893,6 +893,7 @@ def test_session_terminal_layout(
     chat.update_session(labels={"omnigent.ui": "terminal", "omnigent.wrapper": "codex-native-ui"})
     session = f"/v1/sessions/{chat.session_id}"
     terminal_id = "terminal_codex_main"
+    chat.contract.json("/v1/calling-defaults/catalogs", {"rows": []})
     chat.contract.json(f"{session}/codex_goal", {"goal": None})
     chat.contract.json(
         f"{session}/resources/terminals",

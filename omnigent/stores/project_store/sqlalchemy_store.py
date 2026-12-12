@@ -682,11 +682,18 @@ class SqlAlchemyProjectStore(ProjectStore):
             host = dict(defaults.get(host_id) or {})
             harnesses = dict(host.get("harnesses") or {})
             setting = dict(harnesses.get(harness) or {})
+            scoped = set(setting.get("harness_wide") or [])
             for field, value in fields.items():
                 if value is None:
                     setting.pop(field, None)
+                    scoped.discard(field)
                 else:
                     setting[field] = value
+                    scoped.add(field)
+            if scoped:
+                setting["harness_wide"] = sorted(scoped)
+            else:
+                setting.pop("harness_wide", None)
             if setting:
                 harnesses[harness] = setting
             else:

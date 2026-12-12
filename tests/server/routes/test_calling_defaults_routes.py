@@ -183,6 +183,122 @@ def _register_host(app: FastAPI, host_id: str) -> None:
     )
 
 
+async def test_account_default_patch_checks_owner_catalog_and_revision(multi_user_client, stores):
+    client = multi_user_client
+    stores.host_store.upsert_on_connect(HOST_A, "box-a", ALICE)
+    stores.host_store.upsert_on_connect(HOST_FOREIGN, "box-b", BOB)
+    stores.cache.upsert(HOST_A, "codex", [{"id": "offered-model"}], now_epoch())
+    stores.prefs.patch_namespace(
+        ALICE, "calling_defaults", {HOST_A: {"codex": {"effort": "high"}}}
+    )
+    url = "/v1/me/calling-defaults"
+    read = (await client.get(url, headers=_as_user(ALICE))).json()
+    assert {host["host_id"] for host in read["hosts"]} == {HOST_A}
+    patch = {
+        "host_id": HOST_A,
+        "harness": "codex",
+        "expected_revision": read["revision"],
+        "fields": {"model": "offered-model"},
+    }
+    foreign = await client.patch(
+        url, headers=_as_user(ALICE), json={**patch, "host_id": HOST_FOREIGN}
+    )
+    assert foreign.status_code == 404
+    invalid = await client.patch(
+        url, headers=_as_user(ALICE), json={**patch, "fields": {"model": "unlisted"}}
+    )
+    assert invalid.status_code == 400
+    saved = await client.patch(url, headers=_as_user(ALICE), json=patch)
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["settings"][HOST_A]["codex"] == {
+        "model": "offered-model",
+        "effort": "high",
+    }
+    stale = await client.patch(url, headers=_as_user(ALICE), json=patch)
+    assert stale.status_code == 409
+    clear = await client.patch(
+        url,
+        headers=_as_user(ALICE),
+        json={**patch, "expected_revision": saved.json()["revision"], "fields": {"model": None}},
+    )
+    assert clear.json()["settings"][HOST_A]["codex"] == {"effort": "high"}
+
+
+async def test_project_model_overrides_preview_then_clear(client, stores):
+    stores.host_store.upsert_on_connect(HOST_A, "box-a", "local")
+    _seed_agent(stores, AGENT_ID, harness="codex")
+    stores.cache.upsert(
+        HOST_A, "codex", [{"id": "inherited-model"}, {"id": "different-model"}], now_epoch()
+    )
+    stores.prefs.patch_namespace(
+        "local", "calling_defaults", {HOST_A: {"codex": {"model": "inherited-model"}}}
+    )
+    targets = []
+    for name, saved in (("one", "inherited-model"), ("two", "different-model")):
+        project = await client.post(
+            "/v1/projects",
+            json={
+                "name": name,
+                "config": {
+                    "custom": "keep",
+                    "agent_id": AGENT_ID,
+                    "calling_defaults": {HOST_A: {"harnesses": {"codex": {"model": saved}}}},
+                },
+            },
+        )
+        assert project.status_code == 200, project.text
+        targets.append({"project_id": project.json()["id"], "host_id": HOST_A, "harness": "codex"})
+    url = "/v1/calling-defaults/model-overrides"
+    listed = (await client.get(url)).json()["rows"]
+    assert {
+        row["destinations"][0]["comparison"] for row in listed if row["kind"] == "project"
+    } == {"equal", "different"}
+    preview = await client.post(f"{url}/preview", json={"targets": targets})
+    assert preview.status_code == 200, preview.text
+    assert all(row["clearable"] for row in preview.json()["rows"])
+    revisions = preview.json()["revisions"]
+    confirmation = preview.json()["confirmation"]
+    duplicate = await client.post(
+        f"{url}/clear",
+        json={
+            "targets": [*targets, targets[1]],
+            "expected_revisions": revisions,
+            "confirmation": confirmation,
+        },
+    )
+    assert duplicate.status_code == 422
+    assert (await client.get(f"/v1/projects/{targets[0]['project_id']}")).json()["config"][
+        "calling_defaults"
+    ]
+    stale = await client.post(
+        f"{url}/clear",
+        json={
+            "targets": targets,
+            "expected_revisions": {target["project_id"]: "invalid" for target in targets},
+            "confirmation": confirmation,
+        },
+    )
+    assert stale.status_code == 200
+    assert all(row["status"] == "conflict" for row in stale.json()["results"])
+    # A revision conflict in one project cannot prevent clearing the other.
+    first_id, second_id = (target["project_id"] for target in targets)
+    changed = await client.get(f"/v1/projects/{second_id}")
+    changed_config = {**changed.json()["config"], "custom": "updated"}
+    assert (
+        await client.patch(f"/v1/projects/{second_id}", json={"config": changed_config})
+    ).status_code == 200
+    applied = await client.post(
+        f"{url}/clear",
+        json={"targets": targets, "expected_revisions": revisions, "confirmation": confirmation},
+    )
+    assert applied.status_code == 200, applied.text
+    assert [result["status"] for result in applied.json()["results"]] == ["cleared", "conflict"]
+    project = await client.get(f"/v1/projects/{first_id}")
+    assert project.json()["config"] == {"custom": "keep", "agent_id": AGENT_ID}
+    project = await client.get(f"/v1/projects/{second_id}")
+    assert project.json()["config"] == changed_config
+
+
 @pytest.mark.parametrize("surface", ["catalog", "model-refresh"])
 @pytest.mark.parametrize("status", ["ok", "failed"])
 async def test_acp_delivery_metadata_without_manual_sync(
@@ -231,7 +347,10 @@ async def test_sync_records_ok_unsupported_and_offline_pairs(
 
     calls: list[tuple[str, str]] = []
 
-    async def fake_proxy(*, host_registry: Any, host_conn: Any, harness: str) -> dict[str, Any]:
+    async def fake_proxy(
+        *, host_registry: Any, host_conn: Any, harness: str, refresh: str
+    ) -> dict[str, Any]:
+        assert refresh == "force"
         calls.append((host_conn.host_id, harness))
         if harness == "codex":
             return {"status": "failed", "error": "unsupported"}
@@ -322,11 +441,106 @@ async def test_catalogs_filter_reads_one_cached_row_without_probing(
     foreign = await client.get("/v1/calling-defaults/catalogs", params={"host_id": HOST_FOREIGN})
     assert foreign.status_code == 404, foreign.text
 
+    picker = await client.get("/v1/calling-defaults/catalogs", params={"cached_only": True})
+    assert picker.status_code == 200, picker.text
+    assert len(picker.json()["rows"]) == 2
+    proxy.assert_not_awaited()
+
     # The unfiltered read still fills B's first-use ACP metadata.
     full = await client.get("/v1/calling-defaults/catalogs")
     assert full.status_code == 200, full.text
     proxy.assert_awaited_once()
     assert proxy.await_args.kwargs["host_conn"].host_id == HOST_B
+
+
+@pytest.mark.parametrize(("setting", "expected"), [(None, 3600), ("120", 900), ("7200", 7200)])
+def test_host_catalog_refresh_interval(setting, expected):
+    assert calling_defaults_routes.catalog_refresh_interval(setting) == expected
+
+
+@pytest.mark.parametrize("harness", ["codex", "acp:neutral"])
+async def test_host_connection_refreshes_stale_pairs_and_shares_a_manual_refresh(
+    app, client, stores, monkeypatch, harness
+):
+    stores.host_store.upsert_on_connect(HOST_A, "box-a", "local")
+    readiness = {harness: True, "claude-native": True}
+    stores.host_store.update_harness_readiness(HOST_A, readiness)
+    _register_host(app, HOST_A)
+    registry = app.state.host_registry
+    connection = registry.get(HOST_A)
+    connection.hello.configured_harnesses = readiness
+    monkeypatch.setattr(
+        calling_defaults_routes, "model_option_harnesses", lambda: ("claude-native",)
+    )
+    stores.cache.upsert(HOST_A, "claude-native", [{"id": "recent"}], now_epoch())
+    started, joined, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    sync_pair = calling_defaults_routes._sync_pair
+
+    async def observe_sync(**kwargs):
+        if connection.model_catalog_refreshes.get(harness) is not None:
+            joined.set()
+        await sync_pair(**kwargs)
+
+    async def probe(**kwargs):
+        assert kwargs["harness"] == harness
+        started.set()
+        await finish.wait()
+        return {"status": "ok", "models": [{"id": "available"}]}
+
+    proxy = AsyncMock(side_effect=probe)
+    monkeypatch.setattr(calling_defaults_routes, "_proxy_model_options", proxy)
+    monkeypatch.setattr(calling_defaults_routes, "_sync_pair", observe_sync)
+    timer = asyncio.create_task(
+        calling_defaults_routes.run_host_catalog_refresh(
+            connection, registry, stores.cache, asyncio.Semaphore(1)
+        )
+    )
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        request = asyncio.create_task(
+            client.post("/v1/calling-defaults/sync", json={"host_id": HOST_A, "harness": harness})
+        )
+        await asyncio.wait_for(joined.wait(), timeout=5)
+        finish.set()
+        response = await asyncio.wait_for(request, timeout=5)
+        assert response.status_code == 200, response.text
+        assert {row["harness"]: row["models"] for row in response.json()["rows"]} == {
+            "claude-native": [{"id": "recent"}],
+            harness: [{"id": "available"}],
+        }
+        proxy.assert_awaited_once()
+    finally:
+        finish.set()
+        timer.cancel()
+        await asyncio.gather(timer, return_exceptions=True)
+
+
+async def test_manual_catalog_refresh_returns_last_snapshot_if_host_disconnects(
+    app, client, stores, monkeypatch
+):
+    stores.host_store.upsert_on_connect(HOST_A, "box-a", "local")
+    _register_host(app, HOST_A)
+    connection = app.state.host_registry.get(HOST_A)
+    stores.cache.upsert(HOST_A, "codex", [{"id": "previous"}], now_epoch())
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def probe(**_kwargs):
+        started.set()
+        await finish.wait()
+
+    monkeypatch.setattr(calling_defaults_routes, "_proxy_model_options", probe)
+    request = asyncio.create_task(
+        client.post("/v1/calling-defaults/sync", json={"host_id": HOST_A, "harness": "codex"})
+    )
+    try:
+        await asyncio.wait_for(started.wait(), timeout=5)
+        connection.model_catalog_refreshes["codex"].cancel()
+        result = await asyncio.wait_for(request, timeout=5)
+        assert result.status_code == 200, result.text
+        assert result.json()["rows"][0]["models"] == [{"id": "previous"}]
+    finally:
+        finish.set()
+        await asyncio.gather(request, return_exceptions=True)
 
 
 @pytest.mark.parametrize("seed", ["missing", "expired"])

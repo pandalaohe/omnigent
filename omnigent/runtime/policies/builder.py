@@ -600,6 +600,8 @@ def any_policies_apply(
             "sys_add_policy",
             "sys_instruction_layer_update",
             "sys_project_settings_update",
+            "sys_calling_defaults_update",
+            "sys_model_overrides_clear",
             "sys_session_choice_update",
             "sys_keep_warm_update",
             "sys_quota_floor",

@@ -802,7 +802,12 @@ describe("project mute", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: "Mute project" }));
 
     expect(mocks.updateProjectConfig.mutate).toHaveBeenCalledWith(
-      { id: PROJECT_ID, name: PROJECT_NAME, config: { host_id: "h1", muted: true } },
+      {
+        id: PROJECT_ID,
+        name: PROJECT_NAME,
+        config: { host_id: "h1", muted: true },
+        expectedConfig: { host_id: "h1" },
+      },
       expect.anything(),
     );
   });
@@ -818,7 +823,12 @@ describe("project mute", () => {
     fireEvent.click(screen.getByRole("menuitem", { name: "Unmute project" }));
 
     expect(mocks.updateProjectConfig.mutate).toHaveBeenCalledWith(
-      { id: PROJECT_ID, name: PROJECT_NAME, config: { host_id: "h1" } },
+      {
+        id: PROJECT_ID,
+        name: PROJECT_NAME,
+        config: { host_id: "h1" },
+        expectedConfig: { host_id: "h1", muted: true },
+      },
       expect.anything(),
     );
   });

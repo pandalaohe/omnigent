@@ -151,6 +151,10 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_instruction_layer_update",
         "sys_project_settings_read",
         "sys_project_settings_update",
+        "sys_calling_defaults_read",
+        "sys_calling_defaults_update",
+        "sys_model_overrides_read",
+        "sys_model_overrides_clear",
         "sys_session_choice_read",
         "sys_session_choice_update",
         # Keep-warm settings tools are registered for every agent and harness, so

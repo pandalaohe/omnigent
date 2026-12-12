@@ -6,6 +6,22 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { CreateAgentDialog } from "./CreateAgentDialog";
 import { setOmnigentHostConfig } from "@/lib/host";
 
+vi.mock("@/hooks/useHosts", async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  useHostModelOptions: (_host: string | null, harness: string) => ({
+    data:
+      harness === "claude-sdk"
+        ? [
+            {
+              id: "opus",
+              displayName: "Opus",
+              efforts: ["high"],
+            },
+          ]
+        : [],
+  }),
+}));
+
 function renderDialog(props: Partial<Parameters<typeof CreateAgentDialog>[0]> = {}) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const onCreate = vi.fn();
@@ -68,8 +84,6 @@ describe("CreateAgentDialog", () => {
       target: { value: "release-lead" },
     });
 
-    // No host is reachable in jsdom, so the Claude harness lists its static
-    // aliases — the same fallback the scheduled-task fields use.
     await choose("agent-member-model", "agent-member-model-opus");
     await choose("agent-member-effort", "agent-member-effort-high");
     fireEvent.click(screen.getByTestId("create-agent-submit"));
@@ -99,68 +113,16 @@ describe("CreateAgentDialog", () => {
     expect(screen.queryByTestId("agent-member-effort")).toBeNull();
     expect(screen.getByTestId("create-agent-submit")).toBeDisabled();
   });
-
-  it("accepts a hand-typed model id when the harness has no catalog rows", async () => {
+  it("shows an unavailable catalog instead of accepting a hand-typed model", async () => {
     const { onCreate } = renderDialog();
-    fireEvent.change(screen.getByTestId("create-agent-name"), {
-      target: { value: "cursor-lead" },
-    });
-    // Cursor has no static aliases and jsdom reaches no host, so the Model
-    // submenu offers only "Default" — the manual entry is the only way to pick.
+    fireEvent.change(screen.getByTestId("create-agent-name"), { target: { value: "cursor-lead" } });
     await choose("agent-member-harness", "agent-member-harness-cursor");
-
     openTrigger();
     fireEvent.click(screen.getByTestId("agent-member-model"));
-    fireEvent.click(await screen.findByTestId("agent-member-model-other"));
-    const field = await screen.findByTestId("agent-member-model-input");
-    // Whitespace-only drafts are ignored.
-    fireEvent.change(field, { target: { value: "   " } });
-    fireEvent.keyDown(field, { key: "Enter" });
+    expect(await screen.findByText("Model catalog unavailable")).toBeVisible();
+    expect(screen.queryByRole("textbox", { name: "Model id" })).toBeNull();
     expect(screen.getByTestId("create-agent-submit")).toBeDisabled();
-
-    fireEvent.change(field, { target: { value: "  composer-2  " } });
-    fireEvent.keyDown(field, { key: "Enter" });
-
-    expect(screen.getByTestId("agent-member-agent-model-value")).toHaveTextContent("composer-2");
-    expect(screen.getByTestId("create-agent-submit")).toBeEnabled();
-
-    fireEvent.click(screen.getByTestId("create-agent-submit"));
-    expect(onCreate).toHaveBeenCalledWith(
-      expect.objectContaining({ harness: "cursor", model: "composer-2" }),
-    );
-  });
-
-  it("reaches the manual model entry by keyboard through the Other model row", async () => {
-    const user = userEvent.setup();
-    const { onCreate } = renderDialog();
-    await user.type(screen.getByTestId("create-agent-name"), "cursor-lead");
-
-    // Keyboard-only journey: open the trigger, pick Cursor (whose empty
-    // catalog leaves one model row), then arrow to the manual entry.
-    const trigger = screen.getByTestId("agent-member-trigger");
-    trigger.focus();
-    await user.keyboard("{ArrowDown}");
-    await user.keyboard("{ArrowRight}{ArrowDown}{ArrowDown}");
-    expect(screen.getByTestId("agent-member-harness-cursor")).toHaveFocus();
-    await user.keyboard("{Enter}");
-    await user.keyboard("{ArrowLeft}");
-    expect(screen.getByTestId("agent-member-harness")).toHaveFocus();
-    await user.keyboard("{ArrowDown}");
-    expect(screen.getByTestId("agent-member-model")).toHaveFocus();
-    await user.keyboard("{ArrowRight}{ArrowDown}");
-    expect(screen.getByTestId("agent-member-model-other")).toHaveFocus();
-    await user.keyboard("{Enter}");
-    const field = screen.getByTestId("agent-member-model-input");
-    expect(field).toHaveFocus();
-
-    await user.keyboard("composer-2");
-    await user.keyboard("{Enter}");
-
-    expect(screen.getByTestId("agent-member-agent-model-value")).toHaveTextContent("composer-2");
-    await user.click(screen.getByTestId("create-agent-submit"));
-    expect(onCreate).toHaveBeenCalledWith(
-      expect.objectContaining({ harness: "cursor", model: "composer-2" }),
-    );
+    expect(onCreate).not.toHaveBeenCalled();
   });
 
   it("emits the harness analytics event the replaced Select used to send", async () => {

@@ -515,7 +515,7 @@ async def test_named_leaves_entry_and_revision_guard(
         url = f"/v1/projects/{project_id}/settings"
         initial = (await client.get(url)).json()
         assert initial["default_host"] == {"host_id": None, "reason": "none"}
-        assert initial["rows"] == []
+        assert {row["harness"] for row in initial["rows"]} == {"codex-native"}
         first_revision = initial["revision"]
         patch: dict[str, Any] = {
             "expected_revision": first_revision,
@@ -597,7 +597,7 @@ async def test_named_leaves_entry_and_revision_guard(
         assert "workspace" not in cleared.json()["config"]
         assert cleared.json()["config"]["calling_defaults"][_HOST_B]["harnesses"][
             "codex-native"
-        ] == {"effort": "high"}
+        ] == {"effort": "high", "harness_wide": ["effort"]}
 
 
 @pytest.mark.asyncio
@@ -620,9 +620,10 @@ async def test_sdk_inheritance_and_unnamed_config_survive_ui_writer(
         ).status_code == 200
         read = await client.get(url, params={"host_id": _HOST_A, "harness": "codex"})
         assert read.status_code == 200, read.text
-        # Under D6, a host with no default agent renders no harness rows and does
-        # not apply stale other-harness rows.
-        assert read.json()["rows"] == []
+        # A supported row can be read without a default agent. The older
+        # unscoped Native model continues to stay dormant for SDK creates.
+        assert read.json()["rows"][0]["harness"] == "codex"
+        assert read.json()["rows"][0]["effective"]["model"] is None
         revision = read.json()["revision"]
         saved = await client.put(
             url,
@@ -644,6 +645,46 @@ async def test_sdk_inheritance_and_unnamed_config_survive_ui_writer(
             json={"expected_revision": revision, "project": {"agent_id": None}},
         )
         assert stale.status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_second_harness_settings_survive_a_guarded_project_dialog_save(settings_app):
+    settings_app.state.host_store.update_harness_readiness(
+        _HOST_A, {"codex-native": True, "codex": True}
+    )
+    settings_app.state.host_model_catalog_cache_store.upsert(
+        _HOST_A, "codex", [{"id": "sdk-model"}], 100
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=settings_app), base_url="http://test"
+    ) as client:
+        project_id = await _make_project(client)
+        url = f"/v1/projects/{project_id}/settings"
+        original = (await client.get(url)).json()
+        assert any(row["harness"] == "codex" for row in original["rows"])
+        saved = await client.put(
+            url,
+            json={
+                "expected_revision": original["revision"],
+                "host": {"host_id": _HOST_A, "harnesses": {"codex": {"model": "sdk-model"}}},
+            },
+        )
+        assert saved.status_code == 200, saved.text
+        row = next(
+            row
+            for row in saved.json()["rows"]
+            if row["host_id"] == _HOST_A and row["harness"] == "codex"
+        )
+        assert row["effective"]["model"] == "sdk-model"
+        stale_dialog = await client.patch(
+            f"/v1/projects/{project_id}",
+            json={
+                "config": {},
+                "expected_config": original["config"],
+            },
+        )
+        assert stale_dialog.status_code == 409
+        assert (await client.get(url)).json()["config"] == saved.json()["config"]
 
 
 @pytest.mark.asyncio

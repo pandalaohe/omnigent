@@ -10843,7 +10843,7 @@ export function useProjectFolderMenu(
         if (projectMuted) delete config.muted;
         else config.muted = true;
         saveConfig(
-          { id: projectId, name: projectName, config },
+          { id: projectId, name: projectName, config, expectedConfig: iconConfig ?? {} },
           {
             onError: () =>
               showToast(
@@ -11004,6 +11004,7 @@ export function useProjectFolderMenu(
                     id: targetId,
                     name: nameChanged ? newName : projectName,
                     config: next,
+                    expectedConfig: iconConfig ?? {},
                   });
                 }
               } catch (error) {

@@ -1,5 +1,5 @@
 import { interfaceText } from "@/lib/interfaceText";
-import { useId, useRef, useState } from "react";
+import { useId } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AgentDefaultsTable, type AgentField } from "@/components/AgentDefaultsTable";
 import { AgentContextLimits } from "@/components/ContextUsageSettings";
@@ -17,8 +17,8 @@ import { selectableSessionAgents } from "@/lib/agentGrouping";
 import { agentConfiguredOnHost, agentSettingsPath } from "@/lib/agentSettings";
 import { callingDefaultCatalogQueryKey } from "@/lib/callingDefaultCatalogQuery";
 import {
-  callingDefaultsPatch,
-  patchCallingDefaults,
+  type CallingDefaultsTable,
+  saveCallingDefaults,
   useCallingDefaults,
 } from "@/lib/callingDefaults";
 import { listCallingDefaultCatalogs, syncCallingDefaults } from "@/lib/callingDefaultsApi";
@@ -42,25 +42,8 @@ function AgentCallingDefaults({ harness, readOnly }: { harness: string; readOnly
   const client = useQueryClient();
   const queryKey = callingDefaultCatalogQueryKey();
   const catalogs = useQuery({ queryKey, queryFn: listCallingDefaultCatalogs });
-  const syncing = useRef(new Set<string>());
-  const [syncFailed, setSyncFailed] = useState(false);
   const applicable = hosts.filter((host) => agentConfiguredOnHost(harness, host, capabilities));
   if (applicable.length === 0) return null;
-  const loadCatalog = (hostId: string, key: string) => {
-    if (
-      catalogs.data?.some(
-        (row) => row.host_id === hostId && row.harness === key && !row.stale && !row.error,
-      )
-    )
-      return;
-    if (syncing.current.has(hostId)) return;
-    syncing.current.add(hostId);
-    setSyncFailed(false);
-    void syncCallingDefaults({ hostId, harness: key })
-      .then(() => client.invalidateQueries({ queryKey, exact: true }))
-      .catch(() => setSyncFailed(true))
-      .finally(() => syncing.current.delete(hostId));
-  };
   const sharedProps = {
     hosts,
     harnesses: [harness],
@@ -68,14 +51,18 @@ function AgentCallingDefaults({ harness, readOnly }: { harness: string; readOnly
     capabilities,
     catalogs: catalogs.data ?? [],
     agentControls,
-    onChange: (next: Parameters<typeof callingDefaultsPatch>[1]) =>
-      patchCallingDefaults(callingDefaultsPatch(master, next)),
-    onLoadCatalog: loadCatalog,
+    onChange: (next: CallingDefaultsTable, before: CallingDefaultsTable) =>
+      saveCallingDefaults(before, next),
+    onRefreshCatalog: async (hostId: string | undefined, key: string) => {
+      await syncCallingDefaults({ hostId, harness: key });
+      await client.cancelQueries({ queryKey, exact: true });
+      await client.invalidateQueries({ queryKey, exact: true });
+    },
   };
   return (
     <section className="space-y-1.5" aria-label={interfaceText("agentDetailDefaults")}>
       <h3 className="text-ui font-medium">{interfaceText("agentDetailDefaults")}</h3>
-      {(catalogs.isError || syncFailed) && (
+      {catalogs.isError && (
         <p role="alert" className="text-sm text-destructive">
           {interfaceText("agentDetailModelsUnavailable")}
         </p>

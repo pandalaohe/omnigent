@@ -25,14 +25,12 @@ function ModelListCard({ host, harness }: { host: Host; harness: string }) {
   const online = host.status === "online";
   const catalog = useHostModelOptions(host.host_id, harness, online, {
     poll: false,
-    timeoutMs: 35_000,
     includePreview: true,
   });
   const [notice, setNotice] = useState<{ text: string; error?: boolean } | null>(null);
   const [copyNotice, setCopyNotice] = useState("");
   const refresh = useMutation({
-    mutationFn: () =>
-      refreshHostModelOptions(client, host.host_id, harness, "force", { timeoutMs: 35_000 }),
+    mutationFn: () => refreshHostModelOptions(client, host.host_id, harness),
     onSuccess: () => setNotice({ text: "Refreshed just now." }),
     onError: () =>
       setNotice({

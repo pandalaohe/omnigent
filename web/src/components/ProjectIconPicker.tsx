@@ -116,6 +116,7 @@ export function ProjectLandingIcon({
       id: projectId,
       name: projectName,
       config: { ...(config ?? {}), icon: native },
+      expectedConfig: config ?? {},
     });
     setOpen(false);
   };
@@ -123,7 +124,7 @@ export function ProjectLandingIcon({
     if (!configReady) return;
     const next = { ...(config ?? {}) };
     delete next.icon;
-    update.mutate({ id: projectId, name: projectName, config: next });
+    update.mutate({ id: projectId, name: projectName, config: next, expectedConfig: config ?? {} });
   };
 
   return (

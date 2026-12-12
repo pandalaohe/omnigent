@@ -452,6 +452,38 @@ def create_projects_router(
                     except Exception:
                         announce_projects_changed(user_id)
                         raise
+            elif body.expected_config is not None:
+
+                def guarded_defaults(live_config: dict[str, Any]) -> dict[str, Any]:
+                    if live_config != body.expected_config:
+                        raise OmnigentError(
+                            "Project settings changed. Reopen settings before saving.",
+                            code=ErrorCode.CONFLICT,
+                        )
+                    assert validated_config is not None
+                    return preserve_project_attention(validated_config, live_config)
+
+                project = await asyncio.to_thread(
+                    project_store.transform_config,
+                    project_id,
+                    user_id=user_id,
+                    expected_revision=None,
+                    transform=guarded_defaults,
+                )
+                if project is None:
+                    raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+                if body.name is not None:
+                    try:
+                        project = await asyncio.to_thread(
+                            project_store.update,
+                            project_id,
+                            user_id=user_id,
+                            name=body.name,
+                            config=None,
+                        )
+                    except Exception:
+                        announce_projects_changed(user_id)
+                        raise
         if project is None:
             project = await asyncio.to_thread(
                 project_store.update,

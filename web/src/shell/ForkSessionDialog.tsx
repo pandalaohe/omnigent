@@ -12,6 +12,8 @@ import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { managedSandboxHostId } from "@/lib/managedSandboxHost";
 import { useNavigate } from "@/lib/routing";
 import { useQueryClient } from "@tanstack/react-query";
+import { refreshCallingDefaultCatalogs } from "@/lib/callingDefaultCatalogQuery";
+import { interfaceText } from "@/lib/interfaceText";
 import {
   AlertTriangleIcon,
   ChevronDownIcon,
@@ -310,6 +312,7 @@ function ForkConfigRow({ label, children }: { label: string; children: ReactNode
  */
 export interface ForkRunConfigValue {
   modelOverride?: string;
+  modelUnavailable?: boolean;
   reasoningEffort?: string;
   terminalLaunchArgs?: string[];
   permissionTier?: string;
@@ -422,6 +425,9 @@ export function ForkRunConfig({
   // native harnesses that expose a picker resolve a catalog; others pass a
   // harmless unused harness key with the query disabled.
   const catalogHarness = showModel && targetHarness ? targetHarness : "claude-native";
+  const catalogClient = useQueryClient();
+  const [refreshingCatalog, setRefreshingCatalog] = useState(false);
+  const [catalogRefreshError, setCatalogRefreshError] = useState(false);
   const hostCatalog = useHostModelOptions(
     selectedHostId,
     catalogHarness,
@@ -647,6 +653,13 @@ export function ForkRunConfig({
     const value: ForkRunConfigValue = {};
     if (showModel && (touched.model || reportAll)) {
       value.modelOverride = model === MODEL_SELECT_DEFAULT ? "default" : model;
+      if (
+        touched.model &&
+        model !== MODEL_SELECT_DEFAULT &&
+        !modelOptions.some((option) => option.id === model)
+      ) {
+        value.modelUnavailable = true;
+      }
     }
     if (touched.effort || (showEffort && reportAll)) {
       value.reasoningEffort = selectedEffort === EFFORT_SELECT_NONE ? "default" : selectedEffort;
@@ -680,6 +693,7 @@ export function ForkRunConfig({
     sourceSession,
     isCodex,
     model,
+    modelOptions,
     selectedEffort,
     permission,
     mode,
@@ -711,29 +725,60 @@ export function ForkRunConfig({
     <div className="flex flex-col gap-4" data-testid="fork-session-run-config">
       {showModel && (
         <ForkConfigRow label="Model">
-          <RoutingModelSelect
-            value={model}
-            onValueChange={changeModel}
-            offerSmartRouting={false}
-            testId="fork-session-config-model"
-            models={modelSelectOptions}
-            defaultLabel={defaultModelLabel(modelOptions)}
-            triggerClassName="text-sm"
-            contentClassName={FORK_SELECT_ITEM_SM}
-            componentId="fork_session.config.model"
-          >
-            {modelsLoading && (
-              <div className="px-2.5 py-1 text-sm text-muted-foreground">Loading models…</div>
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <RoutingModelSelect
+              value={model}
+              onValueChange={changeModel}
+              offerSmartRouting={false}
+              testId="fork-session-config-model"
+              models={modelSelectOptions}
+              defaultLabel={defaultModelLabel(modelOptions)}
+              triggerClassName="text-sm"
+              contentClassName={FORK_SELECT_ITEM_SM}
+              componentId="fork_session.config.model"
+            >
+              {modelsLoading && (
+                <div className="px-2.5 py-1 text-sm text-muted-foreground">Loading models…</div>
+              )}
+              {!modelsLoading && modelOptions.length === 0 && (
+                <div className="px-2.5 py-1 text-sm text-muted-foreground">
+                  {modelCatalog?.emptyReason ??
+                    (selectedHostId === null && modelCatalog === undefined
+                      ? "Select a host to list models"
+                      : "Models unavailable")}
+                </div>
+              )}
+            </RoutingModelSelect>
+            {selectedHostId && modelCatalog === undefined && (
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                loading={refreshingCatalog}
+                onClick={async () => {
+                  setRefreshingCatalog(true);
+                  setCatalogRefreshError(false);
+                  try {
+                    await refreshCallingDefaultCatalogs(catalogClient, {
+                      hostId: selectedHostId,
+                      harness: catalogHarness,
+                    });
+                  } catch {
+                    setCatalogRefreshError(true);
+                  } finally {
+                    setRefreshingCatalog(false);
+                  }
+                }}
+              >
+                {interfaceText("modelCatalogRefresh")}
+              </Button>
             )}
-            {!modelsLoading && modelOptions.length === 0 && (
-              <div className="px-2.5 py-1 text-sm text-muted-foreground">
-                {modelCatalog?.emptyReason ??
-                  (selectedHostId === null && modelCatalog === undefined
-                    ? "Select a host to list models"
-                    : "Models unavailable")}
-              </div>
+            {catalogRefreshError && (
+              <span role="alert" className="text-xs text-destructive">
+                {interfaceText("modelCatalogUnavailable")}
+              </span>
             )}
-          </RoutingModelSelect>
+          </div>
         </ForkConfigRow>
       )}
 
@@ -804,6 +849,13 @@ export function ForkRunConfig({
               </span>
             </div>
           )}
+          {touched.model &&
+            model !== MODEL_SELECT_DEFAULT &&
+            !modelOptions.some((option) => option.id === model) && (
+              <div role="alert" className="px-2 py-1 text-sm text-destructive">
+                Choose an available model.
+              </div>
+            )}
         </>
       )}
 
@@ -1660,6 +1712,8 @@ function SupportedForkSessionForm({
   // source needs a live host + valid directory; a sandbox clone needs neither
   // (the server provisions both), only a coherent repository.
   const submitBlocker = ((): { field: ForkField; message: string } | null => {
+    if (runConfig.modelUnavailable)
+      return { field: "agent", message: "Choose an available model." };
     if (sandboxSelected) {
       if (sandboxUnsupportedReason !== null) {
         return { field: "agent", message: sandboxUnsupportedReason };

@@ -1,15 +1,16 @@
 import { useEffect } from "react";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
   modelCatalogCacheKey,
   readModelCatalogCache,
   writeModelCatalogCache,
 } from "@/lib/modelCatalogCache";
-import { useHostModelOptions, type Host } from "@/hooks/useHosts";
+import { refreshHostModelOptions, useHostModelOptions, type Host } from "@/hooks/useHosts";
 import { useSandboxModelOptions, previewIsUnsupported } from "@/hooks/useSandboxModelOptions";
 import type { AvailableAgent } from "@/hooks/useAvailableAgents";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { getCurrentUserId } from "@/lib/identity";
-import { CLAUDE_NATIVE_MODELS } from "@/lib/claudeNativeModels";
+import { interfaceText } from "@/lib/interfaceText";
 import {
   nativeAgentHasModelSettings,
   nativeCodingAgentForAvailableAgent,
@@ -64,6 +65,13 @@ export function useScheduledHarnessSettings(
       host?.status === "online" &&
       !harnessUnconfiguredOnHost(harness, host),
   );
+  const client = useQueryClient();
+  const refresh = useMutation({
+    mutationFn: (target: { host: string; harness: string }) =>
+      refreshHostModelOptions(client, target.host, target.harness),
+  });
+  const refreshModels =
+    !sandbox && host && harness ? () => refresh.mutate({ host: host.host_id, harness }) : undefined;
   const provider = info === "loading" ? null : info.sandbox_provider;
   const capabilities =
     info !== "loading" && provider ? info.sandbox_provider_capabilities?.[provider] : undefined;
@@ -88,7 +96,7 @@ export function useScheduledHarnessSettings(
     !sandboxModels.isError &&
     sandboxData !== undefined &&
     sandboxData.status !== "unavailable";
-  let liveCatalog = hostModels.data;
+  let liveCatalog: NativeModelOption[] | undefined = hostModels.data;
   if (sandbox) {
     liveCatalog = undefined;
     if (sandboxAuthoritative)
@@ -118,20 +126,15 @@ export function useScheduledHarnessSettings(
     capabilities.inference_models !== true &&
     !(sandboxAuthoritative && sandboxData.status === "unconfigured");
   const supportsModel = nativeModelSettings || sandboxDefaultModels || configured;
-  const catalog: readonly NativeModelOption[] | undefined = liveCatalog ?? cached?.models;
   const unsupported = sandbox && sandboxCatalogOffered && previewIsUnsupported(sandboxModels);
   const blockedReason = unsupported
     ? sandboxData?.error ||
       `No models are available for ${agent?.display_name ?? "this harness"} in this sandbox. Choose another harness.`
     : null;
-  // Claude aliases cover older servers. Fusion rows require a separate editor;
-  // saved concrete model IDs remain available in the field even without a catalog.
-  const models: readonly NativeModelOption[] =
-    catalog?.filter((option) => !option.fusion) ??
-    ((harness === "claude-native" || harness === "claude-sdk") &&
-    !(sandbox && sandboxCatalogOffered)
-      ? CLAUDE_NATIVE_MODELS.map((option) => ({ id: option.id, displayName: option.label }))
-      : []);
+  const models =
+    liveCatalog?.filter((option) => !option.fusion) ??
+    (sandbox ? cached?.models : undefined) ??
+    EMPTY_MODELS;
   // Like New Chat, provider default catalogs own effort choices even for Claude/Pi.
   const effortHarness = sandboxDefaultModels ? "codex-native" : harness;
   const effortsForModel = (picked: string) =>
@@ -187,8 +190,7 @@ export function useScheduledHarnessSettings(
     : hostModels.error;
   let catalogMessage: string | null = null;
   if (supportsModel && !blockedReason && models.length === 0) {
-    if (!sandbox && host?.status === "offline")
-      catalogMessage = "Connect your host to load models.";
+    if (!sandbox && !loading) catalogMessage = interfaceText("modelCatalogUnavailable");
     else if (loading) catalogMessage = "Loading models…";
     else if (error)
       catalogMessage = "Could not load models. Default uses the agent's configuration.";
@@ -204,5 +206,7 @@ export function useScheduledHarnessSettings(
     speedOptions,
     catalogMessage,
     blockedReason,
+    refreshModels,
+    refreshingModels: refresh.isPending,
   };
 }

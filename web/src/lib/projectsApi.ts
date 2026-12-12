@@ -19,6 +19,7 @@ export interface ProjectCallingDefaultsHarness {
   effort?: string;
   speed?: string;
   permission?: string;
+  harness_wide?: ("model" | "effort" | "speed" | "permission")[];
 }
 
 /** One host's per-project default agent and harness overrides. */
@@ -329,11 +330,18 @@ export async function renameProject(id: string, name: string): Promise<Project> 
  * (the server treats `{}` as "clear", distinct from omitting the field, which
  * leaves config unchanged). Only `config` is sent, so the name is untouched.
  */
-export async function updateProjectConfig(id: string, config: ProjectConfig): Promise<Project> {
+export async function updateProjectConfig(
+  id: string,
+  config: ProjectConfig,
+  expectedConfig?: ProjectConfig,
+): Promise<Project> {
   const res = await authenticatedFetch(`/v1/projects/${encodeURIComponent(id)}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ config }),
+    body: JSON.stringify({
+      config,
+      ...(expectedConfig ? { expected_config: expectedConfig } : {}),
+    }),
   });
   if (!res.ok) throw new Error(await readError(res));
   return (await res.json()) as Project;

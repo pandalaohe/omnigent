@@ -7518,6 +7518,7 @@ class UpdateProjectRequest(BaseModel):
 
     name: str | None = None
     config: dict[str, Any] | None = None
+    expected_config: dict[str, Any] | None = None
 
     @field_validator("name")
     @classmethod

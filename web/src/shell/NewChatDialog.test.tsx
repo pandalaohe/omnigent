@@ -2127,6 +2127,15 @@ function selectAgent(agentId: string): void {
 
 /** Give the open Create-Agent dialog a model so its submit enables. */
 async function chooseCreateAgentModel(): Promise<void> {
+  const resolve = useHostModelOptionsMock.getMockImplementation();
+  useHostModelOptionsMock.mockImplementation((hostId, harness, enabled, options) =>
+    hostId && harness === "claude-sdk" && enabled !== false
+      ? ({ ...SUCCESS_QUERY_STATE, data: [{ id: "opus", displayName: "Opus" }] } as ReturnType<
+          typeof useHostModelOptions
+        >)
+      : (resolve?.(hostId, harness, enabled, options) ??
+        (DISABLED_QUERY_RESULT as ReturnType<typeof useHostModelOptions>)),
+  );
   const trigger = screen.getByTestId("agent-member-trigger");
   if (trigger.getAttribute("data-state") === "closed") {
     fireEvent.pointerDown(trigger, { button: 0, pointerType: "mouse" });
@@ -12333,23 +12342,17 @@ describe("NewChatLandingScreen custom-agent sandbox gating", () => {
     fireEvent.click(screen.getByTestId("new-chat-landing-create-agent"));
     await waitFor(() => expect(screen.getByTestId("create-agent-dialog")).toBeTruthy());
     fireEvent.change(screen.getByTestId("create-agent-name"), { target: { value: "my-agent" } });
-    await chooseCreateAgentModel();
     const trigger = screen.getByTestId("agent-member-trigger");
-    if (trigger.getAttribute("data-state") === "closed") {
-      fireEvent.pointerDown(trigger, { button: 0 });
-    }
+    fireEvent.pointerDown(trigger, { button: 0, pointerType: "mouse" });
     fireEvent.click(screen.getByTestId("agent-member-harness"));
     fireEvent.click(screen.getByRole("menuitemcheckbox", { name: harnessLabel }));
-    fireEvent.keyDown(screen.getByTestId("agent-member-menu"), { key: "Escape" });
-    fireEvent.pointerDown(screen.getByTestId("agent-member-trigger"), { button: 0 });
     fireEvent.click(screen.getByTestId("agent-member-model"));
-    fireEvent.click(screen.getByTestId("agent-member-model-other"));
-    fireEvent.change(screen.getByTestId("agent-member-model-input"), {
-      target: { value: "databricks-gpt-5-5" },
-    });
-    fireEvent.keyDown(screen.getByTestId("agent-member-model-input"), { key: "Enter" });
+    const model = await screen.findByTestId("agent-member-model-databricks-gpt-5-5");
+    fireEvent.click(model);
+    const submit = screen.getByTestId("create-agent-submit");
+    expect(submit).toBeEnabled();
     fireEvent.keyDown(screen.getByTestId("agent-member-menu"), { key: "Escape" });
-    fireEvent.click(screen.getByTestId("create-agent-submit"));
+    fireEvent.click(submit);
     await waitFor(() => expect(screen.queryByTestId("create-agent-dialog")).toBeNull());
   }
 
@@ -13224,7 +13227,7 @@ describe("NewChatLandingScreen smart routing", () => {
     );
     // The checkbox is the only way out: no model or Default row is offered.
     const models = screen.getByTestId("new-chat-landing-agent-models");
-    expect(within(models).getByText("Models unavailable")).toBeVisible();
+    expect(within(models).getByText("Model catalog unavailable")).toBeVisible();
     expect(within(models).queryByRole("menuitemcheckbox", { name: "Default" })).toBeNull();
 
     fireEvent.click(smartRouting());
@@ -13687,19 +13690,19 @@ describe("NewChatLandingScreen generic model catalog", () => {
     const { body } = await submitAndReadBody();
     expect(body).toMatchObject({ model_override: "model-b", reasoning_effort: "high" });
   });
-  it("accepts a typed model when ACP advertises no list", async () => {
+  it("keeps the agent default and offers refresh when ACP has no catalog", async () => {
     const harness = "acp:neutral";
     mockAgents([testAgent("generic", "Generic agent", { harness, display_name: "Generic agent" })]);
     mockHosts([{ ...host("online"), configured_harnesses: { [harness]: true } }]);
     mockModelQueries(() => ({ ...SUCCESS_QUERY_STATE, data: [] }));
     renderLanding();
     openAgentModels("generic");
-    const input = screen.getByRole("textbox", { name: /^Model$/ });
-    expect(input).toHaveAttribute("placeholder", "Agent's default");
-    fireEvent.change(input, { target: { value: "model-custom" } });
+    expect(screen.getByText("Model catalog unavailable")).toBeVisible();
+    expect(screen.getByTestId("new-chat-model-refresh")).toBeEnabled();
+    expect(screen.queryByRole("textbox", { name: /^Model$/ })).toBeNull();
     closePrimaryPicker();
     const { body } = await submitAndReadBody();
-    expect(body.model_override).toBe("model-custom");
+    expect(body.model_override).toBeUndefined();
   });
 });
 
@@ -13738,7 +13741,7 @@ describe("NewChatLandingScreen Pi RPC model catalog", () => {
       mockHosts([{ ...host("online"), platform, configured_harnesses: { pi: true } }]);
       renderLanding();
       fireEvent.keyDown(window, { code: "KeyM", ctrlKey: true, shiftKey: true });
-      expect(screen.queryAllByText("Models unavailable")).toHaveLength(0);
+      expect(screen.queryAllByText("Model catalog unavailable")).toHaveLength(0);
       pickPrimaryOption("model", "Host model A");
       pickPrimaryOption("effort", "High");
       expect(screen.getByTestId("new-chat-landing-agent-efforts")).toHaveTextContent(
@@ -13766,7 +13769,8 @@ describe("NewChatLandingScreen Pi RPC model catalog", () => {
     }));
     renderLanding();
     fireEvent.keyDown(window, { code: "KeyM", ctrlKey: true, shiftKey: true });
-    expect(screen.getByText("Host model lookup failed")).toBeVisible();
+    expect(screen.getByText("Model catalog unavailable")).toBeVisible();
+    expect(screen.getByTestId("new-chat-model-refresh")).toBeEnabled();
   });
 
   it.each([false, true])("keeps Pi permissions when declared modes are %s", async (declared) => {

@@ -274,14 +274,21 @@ def _apply_patch(config: dict[str, Any], body: _SettingsPatch) -> tuple[dict[str
                         f"host.harnesses.{supplied_harness}", "use a canonical supported harness"
                     )
                 setting = deepcopy(harnesses.get(harness) or {})
+                scoped = set(setting.get("harness_wide") or [])
                 for field in _FIELDS:
                     if field in patch.model_fields_set:
                         value = getattr(patch, field)
                         if value is None:
                             setting.pop(field, None)
+                            scoped.discard(field)
                         else:
                             setting[field] = value
+                            scoped.add(field)
                         named.append(f"host.harnesses.{harness}.{field}")
+                if scoped:
+                    setting["harness_wide"] = sorted(scoped)
+                else:
+                    setting.pop("harness_wide", None)
                 if setting:
                     harnesses[harness] = setting
                 else:
@@ -464,12 +471,25 @@ def create_project_settings_router(
             default_harness = default_harness_for_host(
                 project.config, host.host_id, owner, request.app.state
             )
-            if default_harness is None:
-                continue
-            if canonical is not None and canonical != default_harness:
-                continue
-            for harness in (default_harness,):
-                if capability_for_harness(harness) is None:
+            saved = ((project.config.get("calling_defaults") or {}).get(host.host_id) or {}).get(
+                "harnesses", {}
+            )
+            harnesses = (
+                set(saved)
+                | {
+                    key
+                    for key, ready in (host.configured_harnesses or {}).items()
+                    if ready is True
+                }
+                | {key for (host_id, key) in catalog_map if host_id == host.host_id}
+            )
+            if default_harness:
+                harnesses.add(default_harness)
+            if canonical is not None:
+                harnesses = {canonical}
+            for harness in sorted(harnesses):
+                capability = capability_for_harness(harness)
+                if capability is None or capability.calling_defaults is None:
                     continue
 
                 def agent_harness(agent_id: str) -> str | None:
@@ -535,6 +555,7 @@ def create_project_settings_router(
                     {
                         "host_id": host.host_id,
                         "harness": harness,
+                        "saved": saved.get(harness, {}),
                         "effective": {
                             "agent_id": resolution.agent_id,
                             "model": effective_model,
@@ -672,6 +693,12 @@ def create_project_settings_router(
             if host_id not in host_map:
                 raise _invalid(field, "choose an owned host to validate this setting")
             readiness = host_map[host_id].configured_harnesses or {}
+            if (
+                harness.startswith("acp:")
+                and harness not in readiness
+                and any(key.startswith("acp:") for key in readiness)
+            ):
+                raise _invalid(field, f"{harness} is not configured on this host")
             key = "acp" if harness.startswith("acp:") and harness not in readiness else harness
             if key not in readiness:
                 return
@@ -716,21 +743,7 @@ def create_project_settings_router(
             ).outcome not in {"exact", "renamed", "pinned"}:
                 raise _invalid("project.model", "model is not offered by the selected host")
         if body.host and body.host.harnesses:
-            host_default_harness = default_harness_for_host(
-                next_config, body.host.host_id, owner, request.app.state
-            )
             for harness, patch in body.host.harnesses.items():
-                if host_default_harness is None:
-                    raise _invalid(
-                        f"host.harnesses.{harness}",
-                        "set a default agent on this host before configuring harness settings",
-                    )
-                if harness != host_default_harness:
-                    raise _invalid(
-                        f"host.harnesses.{harness}",
-                        f"only the host's default agent harness ({host_default_harness}) "
-                        "can be configured",
-                    )
                 supplied = patch.model_fields_set
                 if not supplied:
                     continue
@@ -813,9 +826,12 @@ def create_project_settings_router(
             host_default_harness = default_harness_for_host(
                 next_config, host_id, owner, request.app.state
             )
-            if host_default_harness is None or host_default_harness not in option_harnesses:
-                continue
-            for harness in (host_default_harness,):
+            harnesses = (
+                {host_default_harness} if host_default_harness in option_harnesses else set()
+            )
+            if body.host is not None and body.host.host_id == host_id:
+                harnesses.update((body.host.harnesses or {}).keys())
+            for harness in sorted(h for h in harnesses if h is not None):
                 previous = resolved_for(project.config, host_id, harness)
                 current = resolved_for(next_config, host_id, harness)
                 if previous.model == current.model:

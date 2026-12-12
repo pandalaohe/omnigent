@@ -2072,7 +2072,7 @@ async def test_preferences_api_accepts_the_calling_defaults_namespaces(
     runtime_init: None,
     tmp_path: Path,
 ) -> None:
-    """Both calling-defaults namespaces are allowlisted and round-trip."""
+    """Calling defaults use a revisioned write route; carry-over remains a preference patch."""
     app = _preferences_app(db_uri, tmp_path)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -2083,8 +2083,7 @@ async def test_preferences_api_accepts_the_calling_defaults_namespaces(
             headers=headers,
             json={"value": master},
         )
-        assert patched.status_code == 200, patched.text
-        assert patched.json()["settings"]["calling_defaults"] == master
+        assert patched.status_code == 409, patched.text
 
         last = {"enabled": True, "p:proj": {"workstation": {"last_agent_id": "codex-sdk"}}}
         patched = await client.patch(

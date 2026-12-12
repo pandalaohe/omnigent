@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
 
 import type * as AgentLabelsModule from "@/lib/agentLabels";
+import type * as CallingDefaultsModule from "@/lib/callingDefaults";
 import { ProjectSettingsDialog } from "./ProjectSettingsDialog";
 import { readCallingDefaults } from "@/lib/callingDefaults";
 import { writeAlwaysUseWorktree } from "@/lib/worktreeDefaultPreferences";
@@ -44,6 +45,19 @@ vi.mock("@/lib/projectsApi", () => ({
   verifyProjectHostBinding: vi.fn(),
   updateProjectConfig: vi.fn(),
 }));
+vi.mock("@/lib/callingDefaults", async (importOriginal) => {
+  const actual = await importOriginal<typeof CallingDefaultsModule>();
+  return {
+    ...actual,
+    saveCallingDefaults: (
+      before: Parameters<typeof actual.callingDefaultsPatch>[0],
+      after: Parameters<typeof actual.callingDefaultsPatch>[1],
+    ) => {
+      actual.patchCallingDefaults(actual.callingDefaultsPatch(before, after));
+      return Promise.resolve();
+    },
+  };
+});
 // Hoisted so the vi.mock factory below can reference it; per-test overrides
 // let cases control the host list, the agent catalog, and the server info
 // (the defaults are set in beforeEach).
@@ -295,6 +309,7 @@ it("retains the first-entry agent initialization when saving the project draft",
     expect(updateMock).toHaveBeenCalledWith(
       "p_1",
       expect.objectContaining({ calling_defaults: { h3: { agent_id: "ag_1" } } }),
+      expect.anything(),
     ),
   );
 });
@@ -333,6 +348,7 @@ it("retains the initialized agent after a committed entry PUT loses its response
     expect(updateMock).toHaveBeenCalledWith(
       "p_1",
       expect.objectContaining({ calling_defaults: { h3: { agent_id: "ag_1" } } }),
+      expect.anything(),
     ),
   );
 });
@@ -371,7 +387,7 @@ it("keeps an explicit host Agent clear when registering its first directory", as
     target: { value: "/opt/work/example" },
   });
   fireEvent.click(screen.getByTestId("project-settings-save"));
-  await waitFor(() => expect(updateMock).toHaveBeenCalledWith("p_1", {}));
+  await waitFor(() => expect(updateMock).toHaveBeenCalledWith("p_1", {}, expect.anything()));
 });
 
 describe("ProjectSettingsDialog", () => {
@@ -386,7 +402,7 @@ describe("ProjectSettingsDialog", () => {
       "checked",
     );
     fireEvent.click(screen.getByTestId("project-settings-save"));
-    await waitFor(() => expect(updateMock).toHaveBeenCalledWith("p_1", {}));
+    await waitFor(() => expect(updateMock).toHaveBeenCalledWith("p_1", {}, expect.anything()));
     writeAlwaysUseWorktree(false);
   });
 
@@ -409,10 +425,14 @@ describe("ProjectSettingsDialog", () => {
     fireEvent.change(folder, { target: { value: "/opt/work/omnigent/fork/wt" } });
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", {
-        host_id: "h3",
-        workspace: "/opt/work/omnigent/fork/wt",
-      }),
+      expect(updateMock).toHaveBeenCalledWith(
+        "p_1",
+        {
+          host_id: "h3",
+          workspace: "/opt/work/omnigent/fork/wt",
+        },
+        expect.anything(),
+      ),
     );
     expect(putEntryMock).toHaveBeenCalledWith("p_1", "h3", "/opt/work/omnigent/fork/wt");
     expect(putEntryMock.mock.invocationCallOrder[0]).toBeLessThan(
@@ -471,7 +491,7 @@ describe("ProjectSettingsDialog", () => {
     fireEvent.click(screen.getByTestId("project-settings-save"));
 
     await waitFor(() => expect(updateMock).toHaveBeenCalled());
-    expect(updateMock).toHaveBeenCalledWith("p_1", { use_worktree: true });
+    expect(updateMock).toHaveBeenCalledWith("p_1", { use_worktree: true }, expect.anything());
   });
 
   it("preserves the project icon when saving settings", async () => {
@@ -491,7 +511,11 @@ describe("ProjectSettingsDialog", () => {
     fireEvent.click(screen.getByTestId("project-settings-save"));
 
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", { icon: "🔥", use_worktree: true }),
+      expect(updateMock).toHaveBeenCalledWith(
+        "p_1",
+        { icon: "🔥", use_worktree: true },
+        expect.anything(),
+      ),
     );
   });
 
@@ -505,7 +529,7 @@ describe("ProjectSettingsDialog", () => {
     );
     // Leave the toggle OFF (default) → config clears to {} (use_worktree absent).
     fireEvent.click(screen.getByTestId("project-settings-save"));
-    await waitFor(() => expect(updateMock).toHaveBeenCalledWith("p_1", {}));
+    await waitFor(() => expect(updateMock).toHaveBeenCalledWith("p_1", {}, expect.anything()));
   });
 
   it("shows the base-branch field only when the worktree default is on, and saves it", async () => {
@@ -527,7 +551,11 @@ describe("ProjectSettingsDialog", () => {
 
     // Trimmed and stored alongside the worktree default.
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", { use_worktree: true, base_branch: "main" }),
+      expect(updateMock).toHaveBeenCalledWith(
+        "p_1",
+        { use_worktree: true, base_branch: "main" },
+        expect.anything(),
+      ),
     );
   });
 
@@ -547,7 +575,7 @@ describe("ProjectSettingsDialog", () => {
     // Turn the worktree default OFF → base branch drops, config clears to {}.
     fireEvent.click(screen.getByTestId("project-settings-worktree"));
     fireEvent.click(screen.getByTestId("project-settings-save"));
-    await waitFor(() => expect(updateMock).toHaveBeenCalledWith("p_1", {}));
+    await waitFor(() => expect(updateMock).toHaveBeenCalledWith("p_1", {}, expect.anything()));
   });
 
   it("hides the sandbox option when managed sandboxes are disabled", async () => {
@@ -573,7 +601,7 @@ describe("ProjectSettingsDialog", () => {
     fireEvent.click(screen.getByTestId("project-settings-save"));
 
     await waitFor(() => expect(createMock).toHaveBeenCalledWith("Work"));
-    expect(updateMock).toHaveBeenCalledWith("p_new", { use_worktree: true });
+    expect(updateMock).toHaveBeenCalledWith("p_new", { use_worktree: true }, expect.anything());
   });
 
   it("persists host, workspace, and agent from a seeded config on save", async () => {
@@ -592,11 +620,15 @@ describe("ProjectSettingsDialog", () => {
     expect(screen.getByTestId("project-settings-entry-h1")).toHaveTextContent("/repo");
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", {
-        host_id: "h1",
-        workspace: "/repo",
-        agent_id: "ag_1",
-      }),
+      expect(updateMock).toHaveBeenCalledWith(
+        "p_1",
+        {
+          host_id: "h1",
+          workspace: "/repo",
+          agent_id: "ag_1",
+        },
+        expect.anything(),
+      ),
     );
     expect(putEntryMock).toHaveBeenCalledWith("p_1", "h1", "/repo");
     expect(deleteEntryMock).not.toHaveBeenCalled();
@@ -633,10 +665,14 @@ describe("ProjectSettingsDialog", () => {
     fireEvent.click(screen.getByTestId("project-settings-save"));
     // Save promotes the legacy workspace to the default host's entry.
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", {
-        host_id: "h1",
-        workspace: "/legacy/repo",
-      }),
+      expect(updateMock).toHaveBeenCalledWith(
+        "p_1",
+        {
+          host_id: "h1",
+          workspace: "/legacy/repo",
+        },
+        expect.anything(),
+      ),
     );
     expect(putEntryMock).toHaveBeenCalledWith("p_1", "h1", "/legacy/repo");
     expect(deleteEntryMock).not.toHaveBeenCalled();
@@ -684,7 +720,7 @@ describe("ProjectSettingsDialog", () => {
 
     await waitFor(() => expect(createMock).toHaveBeenCalledWith("Work"));
     expect(putEntryMock).toHaveBeenCalledWith("p_new", "h3", "/srv/work");
-    expect(updateMock).toHaveBeenCalledWith("p_new", {});
+    expect(updateMock).toHaveBeenCalledWith("p_new", {}, expect.anything());
     const order = (mock: { mock: { invocationCallOrder: number[] } }) =>
       mock.mock.invocationCallOrder[0];
     expect(order(createMock)).toBeLessThan(order(putEntryMock));
@@ -744,7 +780,11 @@ describe("ProjectSettingsDialog", () => {
 
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() => expect(putEntryMock).toHaveBeenCalledWith("p_new", "h1", "/picked/dir"));
-    expect(updateMock).toHaveBeenCalledWith("p_new", { host_id: "h1", workspace: "/picked/dir" });
+    expect(updateMock).toHaveBeenCalledWith(
+      "p_new",
+      { host_id: "h1", workspace: "/picked/dir" },
+      expect.anything(),
+    );
   });
 
   it("blocks Save (does not clear defaults) when the config load fails", async () => {
@@ -860,7 +900,11 @@ describe("ProjectSettingsDialog", () => {
     // Save untouched — the model rides back out unchanged.
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", { agent_id: "ag_claude", model: "opus" }),
+      expect(updateMock).toHaveBeenCalledWith(
+        "p_1",
+        { agent_id: "ag_claude", model: "opus" },
+        expect.anything(),
+      ),
     );
   });
 
@@ -881,7 +925,9 @@ describe("ProjectSettingsDialog", () => {
     );
     expect(screen.queryByTestId("project-settings-model")).not.toBeInTheDocument();
     fireEvent.click(screen.getByTestId("project-settings-save"));
-    await waitFor(() => expect(updateMock).toHaveBeenCalledWith("p_1", { agent_id: "ag_1" }));
+    await waitFor(() =>
+      expect(updateMock).toHaveBeenCalledWith("p_1", { agent_id: "ag_1" }, expect.anything()),
+    );
   });
 
   it("preserves a stored model when the default agent hasn't resolved from discovery", async () => {
@@ -902,60 +948,53 @@ describe("ProjectSettingsDialog", () => {
     );
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", {
-        agent_id: "ag_claude",
-        model: "opus",
-        effort: "high",
-      }),
+      expect(updateMock).toHaveBeenCalledWith(
+        "p_1",
+        {
+          agent_id: "ag_claude",
+          model: "opus",
+          effort: "high",
+        },
+        expect.anything(),
+      ),
     );
   });
 
-  // The All hosts model field lists from the cached per-host catalogs (the
-  // same rows the server's create-time offered check reads), refreshed by one
-  // full sync each time the dialog opens.
-  it("syncs all catalogs on open and lists the model offer from the synced rows", async () => {
+  it("opens with cached models and refreshes only on explicit request", async () => {
     availableAgentsMock.mockReturnValue({ data: [claudeAgent()] });
     getProjectMock.mockResolvedValue({
       id: "p_1",
       name: "Work",
       config: { agent_id: "ag_claude" },
     });
-    // The cached list is older (opus only); the sync widens the offer. The
-    // list resolves after the sync and must not overwrite its rows.
-    let resolveList!: (rows: unknown[]) => void;
-    listCatalogsMock.mockImplementation(
+    listCatalogsMock.mockResolvedValue([
+      catalogRow("h1", "claude-native", [{ id: "opus", displayName: "Opus" }]),
+    ]);
+    const updatedRows = [
+      catalogRow("h1", "claude-native", [{ id: "sonnet", displayName: "Sonnet" }]),
+    ];
+    let finishRefresh!: () => void;
+    syncCatalogsMock.mockImplementationOnce(
       () =>
         new Promise((resolve) => {
-          resolveList = resolve;
+          finishRefresh = () => {
+            listCatalogsMock.mockResolvedValue(updatedRows);
+            resolve(updatedRows);
+          };
         }),
     );
-    syncCatalogsMock.mockResolvedValue([
-      catalogRow("h1", "claude-native", [
-        { id: "opus", displayName: "Opus" },
-        { id: "sonnet", displayName: "Sonnet" },
-      ]),
-      catalogRow("h2", "claude-native", [
-        { id: "opus", displayName: "Opus" },
-        { id: "sonnet", displayName: "Sonnet" },
-      ]),
-    ]);
+
     renderDialog();
-    await waitFor(() => expect(syncCatalogsMock).toHaveBeenCalledTimes(1));
-    expect(syncCatalogsMock).toHaveBeenCalledWith(undefined);
-
-    // The synced rows are applied once the field's hint leaves the empty /
-    // refreshing states.
     await waitFor(() => expect(screen.getByTestId("project-settings-model")).toBeEnabled());
-    resolveList([catalogRow("h1", "claude-native", [{ id: "opus", displayName: "Opus" }])]);
-
+    expect(syncCatalogsMock).not.toHaveBeenCalled();
+    const refresh = screen.getByRole("button", { name: "Refresh models" });
+    fireEvent.click(refresh);
+    expect(refresh).toBeDisabled();
+    await act(async () => finishRefresh());
+    await waitFor(() => expect(refresh).toBeEnabled());
     fireEvent.click(screen.getByTestId("project-settings-model"));
-    await waitFor(() =>
-      expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual([
-        "No default",
-        "Opus",
-        "Sonnet",
-      ]),
-    );
+    expect(await screen.findByRole("option", { name: "Sonnet" })).toBeVisible();
+    expect(screen.queryByRole("option", { name: "Opus" })).toBeNull();
   });
 
   it("offers only the models every host's catalog lists, skipping errored rows", async () => {
@@ -992,18 +1031,15 @@ describe("ProjectSettingsDialog", () => {
     );
   });
 
-  it("does not re-sync when the dialog reopens inside the freshness window", async () => {
+  it("reuses the shared read and does not sync on reopening the dialog", async () => {
     getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config: {} });
     const { rerenderOpen } = renderDialog();
-    await waitFor(() => expect(syncCatalogsMock).toHaveBeenCalledTimes(1));
-    // Let the resolved sync land in the shared query cache before reopening.
+    await waitFor(() => expect(listCatalogsMock).toHaveBeenCalledTimes(1));
     await act(async () => {});
-
     rerenderOpen(false);
     rerenderOpen(true);
-    // The reopen re-lists the cached rows but skips the still-fresh sync.
-    await waitFor(() => expect(listCatalogsMock).toHaveBeenCalledTimes(2));
-    expect(syncCatalogsMock).toHaveBeenCalledTimes(1);
+    expect(listCatalogsMock).toHaveBeenCalledTimes(1);
+    expect(syncCatalogsMock).not.toHaveBeenCalled();
   });
 
   it("marks a stored model the offer lacks as not offered by every host", async () => {
@@ -1029,7 +1065,11 @@ describe("ProjectSettingsDialog", () => {
     // The stored value stays selectable so an unrelated save can't drop it.
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", { agent_id: "ag_claude", model: "opus" }),
+      expect(updateMock).toHaveBeenCalledWith(
+        "p_1",
+        { agent_id: "ag_claude", model: "opus" },
+        expect.anything(),
+      ),
     );
   });
 
@@ -1066,162 +1106,6 @@ describe("ProjectSettingsDialog", () => {
     await waitFor(() => expect(screen.getByTestId("project-settings-model")).toBeEnabled());
     expect(screen.getByTestId("project-settings-model")).toHaveTextContent("claude-opus-5-5");
     expect(screen.getByTestId("project-settings-model")).not.toHaveTextContent("not offered");
-  });
-
-  it("drops a list answer from an earlier opening after a reopen", async () => {
-    availableAgentsMock.mockReturnValue({ data: [claudeAgent()] });
-    getProjectMock.mockResolvedValue({
-      id: "p_1",
-      name: "Work",
-      config: { agent_id: "ag_claude" },
-    });
-    const current = [catalogRow("h1", "claude-native", [{ id: "opus", displayName: "Opus" }])];
-    let resolveFirstList!: (rows: unknown[]) => void;
-    listCatalogsMock.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          resolveFirstList = resolve;
-        }),
-    );
-    listCatalogsMock.mockResolvedValue(current);
-    syncCatalogsMock.mockResolvedValue(current);
-    const { rerenderOpen } = renderDialog();
-    await waitFor(() => expect(syncCatalogsMock).toHaveBeenCalledTimes(1));
-    await act(async () => {});
-
-    rerenderOpen(false);
-    rerenderOpen(true);
-    await waitFor(() => expect(listCatalogsMock).toHaveBeenCalledTimes(2));
-    // The first opening's list answers last, with rows older than the sync's.
-    await act(async () => {
-      resolveFirstList([
-        catalogRow("h1", "claude-native", [{ id: "opus[1m]", displayName: "Opus (1M context)" }]),
-      ]);
-    });
-
-    await waitFor(() => expect(screen.getByTestId("project-settings-model")).toBeInTheDocument());
-    fireEvent.click(screen.getByTestId("project-settings-model"));
-    await waitFor(() =>
-      expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual([
-        "No default",
-        "Opus",
-      ]),
-    );
-  });
-
-  it("drops a listed catalog the full sync no longer returns", async () => {
-    availableAgentsMock.mockReturnValue({ data: [claudeAgent()] });
-    getProjectMock.mockResolvedValue({
-      id: "p_1",
-      name: "Work",
-      config: { agent_id: "ag_claude" },
-    });
-    const laptop = catalogRow("h1", "claude-native", [
-      { id: "opus", displayName: "Opus" },
-      { id: "sonnet", displayName: "Sonnet" },
-    ]);
-    // h2 was removed after the cached list was read; the sync omits it.
-    listCatalogsMock.mockResolvedValue([
-      laptop,
-      catalogRow("h2", "claude-native", [{ id: "opus", displayName: "Opus" }]),
-    ]);
-    let resolveFullSync!: (rows: unknown[]) => void;
-    syncCatalogsMock.mockImplementation(
-      () =>
-        new Promise((resolve) => {
-          resolveFullSync = resolve;
-        }),
-    );
-    renderDialog();
-    await waitFor(() => expect(listCatalogsMock).toHaveBeenCalledTimes(1));
-    // Let the list land first, so the stale h2 row is in state when the sync answers.
-    await act(async () => {});
-    await act(async () => {
-      resolveFullSync([laptop]);
-    });
-    await waitFor(() => expect(screen.queryByText("Refreshing models…")).not.toBeInTheDocument());
-
-    fireEvent.click(screen.getByTestId("project-settings-model"));
-    await waitFor(() =>
-      expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual([
-        "No default",
-        "Opus",
-        "Sonnet",
-      ]),
-    );
-  });
-
-  it("keeps a per-host catalog synced while the open-time sync was running", async () => {
-    hostsMock.mockReturnValue({
-      data: [{ ...LAPTOP, configured_harnesses: { "claude-native": true } }],
-    });
-    availableAgentsMock.mockReturnValue({ data: [claudeAgent()] });
-    getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config: {} });
-    let resolveFullSync!: (rows: unknown[]) => void;
-    syncCatalogsMock.mockImplementation((options?: { hostId?: string }) =>
-      options?.hostId
-        ? Promise.resolve([
-            catalogRow("h1", "claude-native", [{ id: "opus", displayName: "Opus" }]),
-          ])
-        : new Promise((resolve) => {
-            resolveFullSync = resolve;
-          }),
-    );
-    renderDialog();
-    await waitFor(() =>
-      expect((screen.getByTestId("project-settings-save") as HTMLButtonElement).disabled).toBe(
-        false,
-      ),
-    );
-    fireEvent.click(screen.getByTestId("project-settings-add-host"));
-    fireEvent.click(await screen.findByRole("option", { name: "Laptop" }));
-    await pickOption("project-settings-host-agent-h1", "Claude Code");
-    await pickOption("project-settings-host-model-h1", "Opus");
-
-    // The full sync answers last and its snapshot lacks the pair.
-    await act(async () => {
-      resolveFullSync([]);
-    });
-    fireEvent.click(screen.getByTestId("project-settings-host-model-h1"));
-    expect(await screen.findByRole("option", { name: "Opus" })).toBeInTheDocument();
-  });
-
-  it("hints Refreshing models… while the open-time sync is in flight", async () => {
-    availableAgentsMock.mockReturnValue({ data: [claudeAgent()] });
-    getProjectMock.mockResolvedValue({
-      id: "p_1",
-      name: "Work",
-      config: { agent_id: "ag_claude" },
-    });
-    listCatalogsMock.mockResolvedValue([
-      catalogRow("h1", "claude-native", [{ id: "opus", displayName: "Opus" }]),
-    ]);
-    let resolveSync!: (rows: unknown[]) => void;
-    syncCatalogsMock.mockImplementation(
-      () =>
-        new Promise((resolve) => {
-          resolveSync = resolve;
-        }),
-    );
-    renderDialog();
-    fireEvent.click(await screen.findByRole("button", { name: "About model" }));
-    expect(await screen.findByText("Refreshing models…")).toBeInTheDocument();
-
-    resolveSync([
-      catalogRow("h1", "claude-native", [
-        { id: "opus", displayName: "Opus" },
-        { id: "sonnet", displayName: "Sonnet" },
-      ]),
-    ]);
-    await waitFor(() => expect(screen.queryByText("Refreshing models…")).not.toBeInTheDocument());
-    fireEvent.click(screen.getByTestId("project-settings-model"));
-    await waitFor(() =>
-      expect(screen.getAllByRole("option").map((o) => o.textContent)).toEqual([
-        "No default",
-        "Opus",
-        "Sonnet",
-      ]),
-    );
   });
 
   it("shows both tabs and mounts the Code section without the feature flag", async () => {
@@ -1431,18 +1315,22 @@ describe("ProjectSettingsDialog", () => {
 
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", {
-        calling_defaults: {
-          h1: {
-            agent_id: "ag_codex_sdk",
-            harnesses: { codex: { model: "gpt-6-sol", effort: "high" } },
+      expect(updateMock).toHaveBeenCalledWith(
+        "p_1",
+        {
+          calling_defaults: {
+            h1: {
+              agent_id: "ag_codex_sdk",
+              harnesses: { codex: { model: "gpt-6-sol", effort: "high" } },
+            },
           },
         },
-      }),
+        expect.anything(),
+      ),
     );
   });
 
-  it("adds a host and edits its agent / model / effort (one sync per pair)", async () => {
+  it("adds a host and edits its agent, model and effort from the stored catalog", async () => {
     hostsMock.mockReturnValue({
       data: [{ ...LAPTOP, configured_harnesses: { "claude-native": true, "codex-native": false } }],
     });
@@ -1458,13 +1346,9 @@ describe("ProjectSettingsDialog", () => {
       ],
     });
     getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config: {} });
-    // The open-time full sync (no filter) returns nothing; only the per-pair
-    // sync below fills (h1, claude-native).
-    syncCatalogsMock.mockImplementation(async (options?: { hostId?: string }) =>
-      options?.hostId
-        ? [catalogRow("h1", "claude-native", [{ id: "opus", displayName: "Opus" }])]
-        : [],
-    );
+    listCatalogsMock.mockResolvedValue([
+      catalogRow("h1", "claude-native", [{ id: "opus", displayName: "Opus" }]),
+    ]);
     renderDialog();
     await waitFor(() =>
       expect((screen.getByTestId("project-settings-save") as HTMLButtonElement).disabled).toBe(
@@ -1482,28 +1366,24 @@ describe("ProjectSettingsDialog", () => {
     expect(screen.queryByRole("option", { name: "Codex" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("option", { name: "Claude Code" }));
 
-    // Opening the model dropdown syncs the missing (h1, claude-native) pair
-    // once; the now-cached pair is not re-synced by the sibling dropdown.
-    // The open-time full sync also calls the mock, so count the filtered
-    // (per-pair) calls specifically.
-    const pairSyncs = () =>
-      syncCatalogsMock.mock.calls.filter(([options]) => options !== undefined);
     await pickOption("project-settings-host-model-h1", "Opus");
-    expect(pairSyncs()).toHaveLength(1);
-    expect(syncCatalogsMock).toHaveBeenCalledWith({ hostId: "h1", harness: "claude-native" });
     fireEvent.click(screen.getByTestId("project-settings-host-effort-h1-high"));
-    expect(pairSyncs()).toHaveLength(1);
+    expect(syncCatalogsMock).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", {
-        calling_defaults: {
-          h1: {
-            agent_id: "ag_claude",
-            harnesses: { "claude-native": { model: "opus", effort: "high" } },
+      expect(updateMock).toHaveBeenCalledWith(
+        "p_1",
+        {
+          calling_defaults: {
+            h1: {
+              agent_id: "ag_claude",
+              harnesses: { "claude-native": { model: "opus", effort: "high" } },
+            },
           },
         },
-      }),
+        expect.anything(),
+      ),
     );
   });
 
@@ -1545,16 +1425,22 @@ describe("ProjectSettingsDialog", () => {
     expect(screen.queryByTestId("project-settings-host-other-toggle-h1")).not.toBeInTheDocument();
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", {
-        calling_defaults: {
-          h1: {
-            agent_id: "ag_codex_sdk",
-            harnesses: {
-              codex: { speed: "fast", permission: "approve-for-me" },
+      expect(updateMock).toHaveBeenCalledWith(
+        "p_1",
+        {
+          calling_defaults: {
+            h1: {
+              agent_id: "ag_codex_sdk",
+              harnesses: {
+                codex: { speed: "fast", permission: "approve-for-me" },
+                "claude-native": { speed: "standard", permission: "plan" },
+                "claude-sdk": { speed: "fast" },
+              },
             },
           },
         },
-      }),
+        expect.anything(),
+      ),
     );
   });
 
@@ -1606,9 +1492,13 @@ describe("ProjectSettingsDialog", () => {
     }
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", {
-        calling_defaults: { h1: { agent_id: "ag_codex_sdk" } },
-      }),
+      expect(updateMock).toHaveBeenCalledWith(
+        "p_1",
+        {
+          calling_defaults: { h1: { agent_id: "ag_codex_sdk" } },
+        },
+        expect.anything(),
+      ),
     );
   });
 
@@ -1658,7 +1548,11 @@ describe("ProjectSettingsDialog", () => {
     expect(screen.getByTestId("project-settings-host-model-h2")).toHaveTextContent("Opus");
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", { calling_defaults: callingDefaults }),
+      expect(updateMock).toHaveBeenCalledWith(
+        "p_1",
+        { calling_defaults: callingDefaults },
+        expect.anything(),
+      ),
     );
   });
 
@@ -1696,16 +1590,21 @@ describe("ProjectSettingsDialog", () => {
     expect(screen.getByTestId("project-settings-host-model-h1")).toHaveTextContent("Opus");
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", {
-        calling_defaults: {
-          h1: {
-            agent_id: "ag_claude",
-            harnesses: {
-              "claude-native": { model: "opus" },
+      expect(updateMock).toHaveBeenCalledWith(
+        "p_1",
+        {
+          calling_defaults: {
+            h1: {
+              agent_id: "ag_claude",
+              harnesses: {
+                codex: { model: "gpt-6-sol", effort: "high" },
+                "claude-native": { model: "opus" },
+              },
             },
           },
         },
-      }),
+        expect.anything(),
+      ),
     );
   });
 
@@ -1732,9 +1631,13 @@ describe("ProjectSettingsDialog", () => {
     fireEvent.click(screen.getByTestId("project-settings-save"));
 
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", {
-        calling_defaults: { h1: { agent_id: "ag_claude" } },
-      }),
+      expect(updateMock).toHaveBeenCalledWith(
+        "p_1",
+        {
+          calling_defaults: { h1: { agent_id: "ag_claude" } },
+        },
+        expect.anything(),
+      ),
     );
     // Removing a host drops both its entry and its defaults.
     expect(deleteEntryMock).toHaveBeenCalledWith("p_1", "h2");
@@ -1773,9 +1676,13 @@ describe("ProjectSettingsDialog", () => {
 
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", {
-        calling_defaults: { h1: { agent_id: "ca_joint" } },
-      }),
+      expect(updateMock).toHaveBeenCalledWith(
+        "p_1",
+        {
+          calling_defaults: { h1: { agent_id: "ca_joint" } },
+        },
+        expect.anything(),
+      ),
     );
   });
 
@@ -1803,7 +1710,11 @@ describe("ProjectSettingsDialog", () => {
 
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", { agent_id: "ag_claude", model: "opus" }),
+      expect(updateMock).toHaveBeenCalledWith(
+        "p_1",
+        { agent_id: "ag_claude", model: "opus" },
+        expect.anything(),
+      ),
     );
   });
 
@@ -1911,11 +1822,18 @@ describe("ProjectSettingsDialog", () => {
     fireEvent.click(screen.getByTestId("project-settings-host-reset-row-h1-codex"));
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", {
-        calling_defaults: {
-          h1: { agent_id: "ag_codex_sdk" },
+      expect(updateMock).toHaveBeenCalledWith(
+        "p_1",
+        {
+          calling_defaults: {
+            h1: {
+              agent_id: "ag_codex_sdk",
+              harnesses: { "claude-native": { model: "sonnet" } },
+            },
+          },
         },
-      }),
+        expect.anything(),
+      ),
     );
   });
 
@@ -2105,9 +2023,13 @@ describe("ProjectSettingsDialog", () => {
     expect(reset).toBeDisabled();
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", {
-        calling_defaults: { h1: { agent_id: "ag_codex_sdk" } },
-      }),
+      expect(updateMock).toHaveBeenCalledWith(
+        "p_1",
+        {
+          calling_defaults: { h1: { agent_id: "ag_codex_sdk" } },
+        },
+        expect.anything(),
+      ),
     );
   });
 
@@ -2151,9 +2073,13 @@ describe("ProjectSettingsDialog", () => {
 
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", {
-        calling_defaults: { h1: { agent_id: "ag_codex_sdk" } },
-      }),
+      expect(updateMock).toHaveBeenCalledWith(
+        "p_1",
+        {
+          calling_defaults: { h1: { agent_id: "ag_codex_sdk" } },
+        },
+        expect.anything(),
+      ),
     );
   });
 
@@ -2304,11 +2230,15 @@ describe("ProjectSettingsDialog", () => {
       fireEvent.keyDown(screen.getByRole("listbox"), { key: "Escape" });
       fireEvent.click(screen.getByTestId("project-settings-save"));
       await waitFor(() =>
-        expect(updateMock).toHaveBeenCalledWith("p_1", {
-          agent_id: chosenAgent.id,
-          ...globalModel,
-          calling_defaults: { h1: { harnesses: { [harness]: { effort: "high" } } } },
-        }),
+        expect(updateMock).toHaveBeenCalledWith(
+          "p_1",
+          {
+            agent_id: chosenAgent.id,
+            ...globalModel,
+            calling_defaults: { h1: { harnesses: { [harness]: { effort: "high" } } } },
+          },
+          expect.anything(),
+        ),
       );
     },
   );
@@ -2702,15 +2632,19 @@ describe("ProjectSettingsDialog", () => {
     });
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", {
-        orchestration: { child_cap: 4 },
-      }),
+      expect(updateMock).toHaveBeenCalledWith(
+        "p_1",
+        {
+          orchestration: { child_cap: 4 },
+        },
+        expect.anything(),
+      ),
     );
 
     updateMock.mockClear();
     fireEvent.click(screen.getByTestId("project-orchestration-restore-all"));
     fireEvent.click(screen.getByTestId("project-settings-save"));
-    await waitFor(() => expect(updateMock).toHaveBeenCalledWith("p_1", {}));
+    await waitFor(() => expect(updateMock).toHaveBeenCalledWith("p_1", {}, expect.anything()));
   });
 
   it("handles blocked agents: offline picker disabled with removable chips, inherited *, Not installed, deleted id, and default exclusion (Scenario 16)", async () => {
@@ -2775,13 +2709,17 @@ describe("ProjectSettingsDialog", () => {
 
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", {
-        calling_defaults: { h1: { agent_id: "ag_claude" } },
-        blocked_agents: {
-          "*": ["ag_pi"],
-          h1: ["ag_codex"],
+      expect(updateMock).toHaveBeenCalledWith(
+        "p_1",
+        {
+          calling_defaults: { h1: { agent_id: "ag_claude" } },
+          blocked_agents: {
+            "*": ["ag_pi"],
+            h1: ["ag_codex"],
+          },
         },
-      }),
+        expect.anything(),
+      ),
     );
   });
 
@@ -2812,7 +2750,8 @@ describe("ProjectSettingsDialog", () => {
       updated_at: null,
     });
     renderDialog();
-    await screen.findByTestId("project-settings-add-host");
+    const addHost = await screen.findByTestId("project-settings-add-host");
+    await waitFor(() => expect(addHost).toBeEnabled());
     await pickOption("project-settings-add-host", "Laptop");
     fireEvent.click(screen.getByTestId("project-settings-entry-browse-h1"));
     fireEvent.click(screen.getByRole("button", { name: "pick dir" }));
@@ -2821,9 +2760,13 @@ describe("ProjectSettingsDialog", () => {
     fireEvent.click(screen.getByTestId("project-settings-save"));
 
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", {
-        blocked_agents: { h1: ["ag_antigravity"] },
-      }),
+      expect(updateMock).toHaveBeenCalledWith(
+        "p_1",
+        {
+          blocked_agents: { h1: ["ag_antigravity"] },
+        },
+        expect.anything(),
+      ),
     );
     expect(screen.getByRole("alert")).toHaveTextContent(
       "New project agent unavailable on this host",
@@ -2862,9 +2805,13 @@ describe("ProjectSettingsDialog", () => {
 
     fireEvent.click(screen.getByTestId("project-settings-save"));
     await waitFor(() =>
-      expect(updateMock).toHaveBeenCalledWith("p_1", {
-        blocked_agents: { "*": ["ag_pi"] },
-      }),
+      expect(updateMock).toHaveBeenCalledWith(
+        "p_1",
+        {
+          blocked_agents: { "*": ["ag_pi"] },
+        },
+        expect.anything(),
+      ),
     );
   });
 });

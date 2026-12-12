@@ -1,5 +1,13 @@
-import { useState } from "react";
-import { cleanup, fireEvent, render, screen, within, waitFor } from "@testing-library/react";
+import { useState, type ReactNode } from "react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  cleanup,
+  fireEvent,
+  render as renderView,
+  screen,
+  within,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { Host } from "@/hooks/useHosts";
 import { ChoicePolicyEditor } from "./ChoicePolicyEditor";
@@ -9,10 +17,24 @@ import { EMPTY_CHOICE, type ChoiceLink, type SessionChoiceDocument } from "./ses
 
 vi.mock("@/hooks/useHosts", () => ({
   useHostModelOptions: () => ({
-    data: [{ id: "model-a", displayName: "Model A", efforts: ["high"] }],
+    data: [
+      { id: "model-a", displayName: "Model A", efforts: ["high"] },
+      ...["typed-model", "provider/model", "another/model", "model-x", "model-xy"].map((id) => ({
+        id,
+      })),
+    ],
   }),
 }));
 afterEach(cleanup);
+function render(tree: ReactNode) {
+  const client = new QueryClient();
+  return renderView(<QueryClientProvider client={client}>{tree}</QueryClientProvider>);
+}
+
+async function chooseModel(value: string, field = screen.getByLabelText("Link model")) {
+  fireEvent.change(field, { target: { value } });
+  fireEvent.click(await screen.findByRole("option", { name: new RegExp(value) }));
+}
 const host = {
   host_id: "a",
   name: "Desktop",
@@ -90,7 +112,7 @@ it("edits fallback modes in a preset, defaults to Return and omits Return from t
   expect(value().presets[0].links[0].fallbackMode).toBe("drain");
 });
 
-it("edits links in place, protects adjusted rows from Apply, and restores a row", () => {
+it("edits links in place, protects adjusted rows from Apply, and restores a row", async () => {
   mount();
   fireEvent.change(screen.getAllByRole("spinbutton")[0], { target: { value: "5" } });
   expect(value().hosts.a.work[0][0]).toMatchObject({ weight: 5 });
@@ -103,7 +125,7 @@ it("edits links in place, protects adjusted rows from Apply, and restores a row"
   expect(value().hosts.a.work[0][1].links[0].model).toBe("custom");
   const tier = screen.getByLabelText("Tier 1");
   fireEvent.click(within(tier).getByRole("button", { name: /New name.*Coding agent/ }));
-  fireEvent.change(within(tier).getByLabelText("Link model"), { target: { value: "typed-model" } });
+  await chooseModel("typed-model", within(tier).getByLabelText("Link model"));
   expect(value().hosts.a.work[0][0].adjusted).toBe(true);
   fireEvent.click(screen.getByRole("button", { name: "Back to preset" }));
   expect(value().hosts.a.work[0][0]).toMatchObject({
@@ -170,7 +192,7 @@ it.each(["Simple", "Recommended"])("keeps the owner's route mapping when applyin
   expect(value().codexRoutePools).toEqual(codexRoutePools);
 });
 
-it("guesses a meter as identity changes until the user chooses it by hand", () => {
+it("guesses a meter as identity changes until the user chooses it by hand", async () => {
   function Chain() {
     const [links, setLinks] = useState<ChoiceLink[]>([{ agent: "" }]);
     return (
@@ -186,10 +208,10 @@ it("guesses a meter as identity changes until the user chooses it by hand", () =
   render(<Chain />);
   fireEvent.change(screen.getByLabelText("Link agent"), { target: { value: "agent" } });
   expect(screen.getByLabelText("Link meter")).toHaveValue("codex");
-  fireEvent.change(screen.getByLabelText("Link model"), { target: { value: "provider/model" } });
+  await chooseModel("provider/model");
   expect(screen.getByLabelText("Link meter")).toHaveValue("");
   fireEvent.change(screen.getByLabelText("Link meter"), { target: { value: "codex" } });
-  fireEvent.change(screen.getByLabelText("Link model"), { target: { value: "another/model" } });
+  await chooseModel("another/model");
   expect(screen.getByLabelText("Link meter")).toHaveValue("codex");
 });
 
@@ -323,7 +345,8 @@ it("keeps Weight and Link model inputs focused across consecutive edits", () => 
   fireEvent.change(model, { target: { value: "model-x" } });
   expect(model).toHaveFocus();
   fireEvent.change(model, { target: { value: "model-xy" } });
-  expect(value().hosts.a.work[0][0].links[0].model).toBe("model-xy");
+  expect(model).toHaveFocus();
+  expect(value().hosts.a.work[0][0].links[0].model).toBeUndefined();
 });
 
 it("Tab away and Escape on a normal control cannot leave a stale drag to commit", () => {

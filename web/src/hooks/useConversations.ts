@@ -3861,13 +3861,17 @@ export function useUpdateProjectConfig() {
       id,
       name,
       config,
+      expectedConfig,
     }: {
       id: string | null;
       name: string;
       config: ProjectConfig;
+      expectedConfig?: ProjectConfig;
     }) => {
       const projectId = id ?? (await apiCreateProject(name)).id;
-      return apiUpdateProjectConfig(projectId, config);
+      return expectedConfig === undefined
+        ? apiUpdateProjectConfig(projectId, config)
+        : apiUpdateProjectConfig(projectId, config, expectedConfig);
     },
     onSuccess: (project) => {
       // Seed the fresh config into the cache (not just invalidate) so the
