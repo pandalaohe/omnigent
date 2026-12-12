@@ -27,6 +27,7 @@ from omnigent.db.account_authority import (
 )
 from omnigent.db.db_models import (
     SqlAnnotationReceiver,
+    SqlConversationMetadata,
     SqlScheduledTask,
     SqlScheduledTaskShare,
     SqlSessionPermission,
@@ -963,6 +964,25 @@ class SqlAlchemyPermissionStore(PermissionStore):
                     )
                     .values(user_id=to_user_id)
                 )
+            # The board's owner index follows the live root-owner grant in
+            # this same transaction, including descendants with no direct grant.
+            metadata = SqlConversationMetadata
+            session.execute(
+                update(metadata)
+                .where(
+                    metadata.workspace_id == current_workspace_id(),
+                    metadata.liveness_owner_id == from_user_id,
+                    select(SqlSessionPermission.conversation_id)
+                    .where(
+                        SqlSessionPermission.workspace_id == metadata.workspace_id,
+                        SqlSessionPermission.conversation_id == metadata.liveness_root_id,
+                        SqlSessionPermission.user_id == to_user_id,
+                        SqlSessionPermission.level == LEVEL_OWNER,
+                    )
+                    .exists(),
+                )
+                .values(liveness_owner_id=to_user_id)
+            )
             for conversation_id in conversation_ids:
                 _clear_annotation_receiver(session, from_user_id, conversation_id)
             return len(reassign_ids), True

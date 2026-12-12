@@ -146,12 +146,42 @@ export interface ReminderWhen {
   repeat?: boolean;
 }
 
+export type ReminderAction =
+  "review_close" | "continue_next" | "answer_question" | "check_checklist" | "custom";
+
+export type ReminderChannel = "session_queue" | "inbox" | "daily_digest";
+
+export type ReminderReceiptStatus = "seen" | "done" | "snoozed";
+
+export interface ReminderReceiptRecord {
+  event_id: string;
+  reminder_id?: string | null;
+  delivery_id?: string | null;
+  ref?: string | null;
+  status: ReminderReceiptStatus | "unconfirmed";
+  actor?: string | null;
+  sender?: string | null;
+  time: number;
+  note?: string | null;
+  snooze_until?: number | null;
+  deadline_at?: number | null;
+  target?: string | null;
+  text?: string | null;
+  sender_notified?: boolean;
+  snooze_delivery_id?: string | null;
+}
+
 export interface ReminderRecord {
   id: string;
   target: string;
   ref: string | null;
   text: string;
   when: ReminderWhen;
+  action?: ReminderAction;
+  channel?: ReminderChannel;
+  confirm_after_minutes?: number | null;
+  last_delivery_id?: string | null;
+  last_receipt?: ReminderReceiptRecord | null;
   condition_kind: string | null;
   condition_ref: string | null;
   next_due_at: number | null;
@@ -170,7 +200,7 @@ export interface DeliveryRecord {
   due_at: number;
   window_at: number;
   urgency: "normal" | "decision";
-  mode: "wake" | "ride_along";
+  mode: "wake" | "ride_along" | "digest";
   state: "pending" | "leased" | "delivered" | "expired" | "cancelled" | "failed";
   attempts: number;
   delivered_at: number | null;
@@ -178,6 +208,7 @@ export interface DeliveryRecord {
   created_actor: string;
   created_at: number;
   updated_at?: number;
+  receipt?: ReminderReceiptRecord | null;
 }
 
 export interface UnifiedScheduleItem {
@@ -187,11 +218,18 @@ export interface UnifiedScheduleItem {
   target: string;
   ref: string | null;
   text: string;
+  reminder_id?: string | null;
+  action?: ReminderAction | null;
+  channel?: ReminderChannel | null;
+  confirm_after_minutes?: number | null;
+  last_delivery_id?: string | null;
+  last_receipt?: ReminderReceiptRecord | null;
+  receipt?: ReminderReceiptRecord | null;
   next_fire_at: number | null;
   due_at?: number;
   window_at?: number;
   urgency?: "normal" | "decision";
-  mode?: "wake" | "ride_along";
+  mode?: "wake" | "ride_along" | "digest";
   state: string;
   can_merge: boolean;
   when?: ReminderWhen;
@@ -202,6 +240,7 @@ export interface UnifiedScheduleResponse {
   reminders: ReminderRecord[];
   deliveries: DeliveryRecord[];
   items: UnifiedScheduleItem[];
+  unconfirmed_deliveries?: ReminderReceiptRecord[];
   excluded_sources: string[];
   notes: string;
   window_minutes?: number;
@@ -245,8 +284,18 @@ export interface NativeTaskCreateInput {
   description?: string;
   progress?: "needs-action" | "in-process";
   keywords?: Record<string, boolean>;
-  group?: { id: string; name?: string };
+  project?: string | null;
+  key?: string | null;
+  series?: string | null;
+  group?: { id: string; name?: string } | null;
   owner?: string;
+}
+
+export interface NativeSeriesRenameResult {
+  project: string | null;
+  series_id: string;
+  name: string;
+  updated: number;
 }
 
 export type AgeTone = "none" | "normal" | "x1" | "x2";
@@ -350,6 +399,8 @@ export function formatAttentionError(err: unknown): string {
         return t("attn.error.closeReason");
       case "too_long":
         return t("attn.error.tooLong");
+      case "too_wide":
+        return err.reason || t("attn.error.tooWide");
       case "bad_value":
       case "bad_type":
         return t("attn.error.badValue");
@@ -582,6 +633,17 @@ export async function reopenNativeTask(uid: string): Promise<BoardTask> {
   });
 }
 
+export async function renameNativeSeries(body: {
+  project?: string | null;
+  series_id: string;
+  name: string;
+}): Promise<NativeSeriesRenameResult> {
+  return attentionRequest<NativeSeriesRenameResult>("/v1/me/tasks/native/series", {
+    method: "PATCH",
+    body: JSON.stringify(body),
+  });
+}
+
 export async function patchAttentionItem(
   ref: string,
   patch: Partial<{
@@ -601,10 +663,14 @@ export async function patchAttentionItem(
   );
 }
 
-export async function addChecklistLine(ref: string, text: string): Promise<AttentionRowData> {
+export async function addChecklistLine(
+  ref: string,
+  text: string,
+  done = false,
+): Promise<AttentionRowData> {
   return attentionRequest<AttentionRowData>(
     `/v1/me/tasks/attention/checklist?${new URLSearchParams({ ref })}`,
-    { method: "POST", body: JSON.stringify({ text }) },
+    { method: "POST", body: JSON.stringify(done ? { text, done: true } : { text }) },
   );
 }
 
@@ -635,6 +701,9 @@ export async function createReminder(body: {
   text: string;
   when: ReminderWhen;
   ref?: string;
+  action?: ReminderAction;
+  channel?: ReminderChannel;
+  confirm_after_minutes?: number | null;
 }): Promise<{ reminder: ReminderRecord; merge_suggestions: MergeSuggestionEntry[] }> {
   return attentionRequest("/v1/me/schedule/reminders", {
     method: "POST",
@@ -649,6 +718,9 @@ export async function patchReminder(
     text?: string;
     when?: ReminderWhen;
     ref?: string | null;
+    action?: ReminderAction;
+    channel?: ReminderChannel;
+    confirm_after_minutes?: number | null;
     active?: boolean;
   },
 ): Promise<{ reminder: ReminderRecord }> {
@@ -662,6 +734,33 @@ export async function deleteReminder(id: string): Promise<{ reminder: ReminderRe
   return attentionRequest(`/v1/me/schedule/reminders?${new URLSearchParams({ id })}`, {
     method: "DELETE",
   });
+}
+
+export async function recordReminderReceipt(body: {
+  delivery_id?: string;
+  reminder_id?: string;
+  status: ReminderReceiptStatus;
+  note?: string;
+  snooze_minutes?: number;
+}): Promise<{ receipt: ReminderReceiptRecord }> {
+  return attentionRequest("/v1/me/schedule/reminders/receipt", {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+}
+
+export function formatReminderTarget(
+  target: string,
+  sessions: { id: string; title?: string | null }[] = [],
+): string {
+  if (target === "user") return t("attn.reminders.who.me");
+  if (target.startsWith("coordinator:")) return t("attn.reminders.who.coordinator");
+  if (target.startsWith("session:")) {
+    const sid = target.slice("session:".length);
+    const found = sessions.find((session) => session.id === sid);
+    return found?.title || sid.slice(0, 8);
+  }
+  return target;
 }
 
 export async function suggestScheduleMerges(target?: string): Promise<ScheduleSuggestResponse> {

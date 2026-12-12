@@ -2318,7 +2318,7 @@ const HOST_OFFLINE_HOLD_HEADER = "x-omnigent-hold-when-host-offline";
 export async function postEvent(
   sessionId: string,
   event: SessionEventInput,
-  opts?: { holdWhenHostOffline?: boolean },
+  opts?: { holdWhenHostOffline?: boolean; onlyIfStopped?: boolean },
 ): Promise<PostEventResponse> {
   const res = await authenticatedFetch(`/v1/sessions/${encodeURIComponent(sessionId)}/events`, {
     method: "POST",
@@ -2327,6 +2327,7 @@ export async function postEvent(
       ...PERMISSION_TIERS_PROTOCOL_HEADERS,
       ...backgroundSessionTitlesRequestHeaders(),
       ...(opts?.holdWhenHostOffline ? { [HOST_OFFLINE_HOLD_HEADER]: "on" } : {}),
+      ...(opts?.onlyIfStopped ? { "X-Omnigent-If-Stopped": "1" } : {}),
     },
     body: JSON.stringify(event),
   });
@@ -2420,12 +2421,17 @@ export function sendUserMessage(
   sessionId: string,
   text: string,
   workflowRunId?: string,
+  options?: { onlyIfStopped?: boolean },
 ): Promise<PostEventResponse> {
-  return postEvent(sessionId, {
-    type: "message",
-    data: { role: "user", content: [{ type: "input_text", text }] },
-    ...(workflowRunId ? { workflow_run_id: workflowRunId } : {}),
-  });
+  return postEvent(
+    sessionId,
+    {
+      type: "message",
+      data: { role: "user", content: [{ type: "input_text", text }] },
+      ...(workflowRunId ? { workflow_run_id: workflowRunId } : {}),
+    },
+    options,
+  );
 }
 
 /** Reconnect or relaunch the existing runner without replaying user input. */

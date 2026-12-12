@@ -141,6 +141,7 @@ from omnigent.server.annotation_batch import (
     render_annotation_batch,
 )
 from omnigent.session_import.models import IMPORT_SOURCE_LABEL_KEY
+from omnigent.session_liveness import Liveness, StoredState
 from omnigent.session_recovery import (
     RECOVERY_LABEL_PREFIX,
     SessionRecovery,
@@ -297,6 +298,7 @@ _RUNNER_BINDING_LIMIT = 200
 _RUNNER_HOST_LOOKUP_LIMIT = 10_000
 
 _BindingWrite = TypeVar("_BindingWrite", bound=Callable[..., Any])
+_UsageUpdateResult = TypeVar("_UsageUpdateResult")
 
 
 def _host_binding_admission(method: _BindingWrite) -> _BindingWrite:
@@ -657,6 +659,18 @@ def _to_conversation(
         runner_last_seen=meta.runner_last_seen if meta else None,
         next_position=row.next_position,
         background_work_running=meta.background_work_running if meta else None,
+        task_board_liveness=(
+            Liveness(
+                cast(StoredState, meta.liveness_state),
+                meta.idle_since,
+                meta.next_wake_at,
+                meta.child_idle_until,
+                meta.child_next_wake_at,
+            )
+            if meta is not None and meta.liveness_state is not None
+            else None
+        ),
+        task_board_shell_count=(meta.liveness_shell_count or 0) if meta else 0,
         blocked_on=meta.blocked_on if meta else None,
         project_id=meta.project_id if meta else None,
         side_chat_parent_id=meta.side_chat_parent_id if meta else None,
@@ -5054,6 +5068,45 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
         return changed
 
+    def increment_session_usage_with_project(
+        self,
+        conversation_id: str,
+        delta: dict[str, Any],
+    ) -> tuple[dict[str, Any], str | None]:
+        """Atomically increment ``session_usage`` and return the locked row's ``project_id``."""
+        import json
+
+        from omnigent.stores.conversation_store import apply_session_usage_delta
+
+        def write(session: Session) -> tuple[dict[str, Any], str | None]:
+            ws_id = current_workspace_id()
+            q = select(SqlConversationMetadata).where(
+                SqlConversationMetadata.workspace_id == ws_id,
+                SqlConversationMetadata.id == conversation_id,
+            )
+            if self._meta_supports_for_update:
+                q = q.with_for_update()
+            meta = session.scalars(q).first()
+            current: dict[str, Any] = (
+                dict(json.loads(meta.session_usage)) if meta and meta.session_usage else {}
+            )
+            apply_session_usage_delta(current, delta)
+            session.execute(
+                update(SqlConversationMetadata)
+                .where(
+                    SqlConversationMetadata.workspace_id == ws_id,
+                    SqlConversationMetadata.id == conversation_id,
+                )
+                .values(session_usage=json.dumps(current))
+            )
+            return current, (meta.project_id if meta is not None else None)
+
+        return run_write_transaction(
+            self._session_immediate,
+            "increment_session_usage",
+            write,
+        )
+
     def increment_session_usage(
         self,
         conversation_id: str,
@@ -5081,35 +5134,47 @@ class SqlAlchemyConversationStore(ConversationStore):
             :meth:`ConversationStore.increment_session_usage`).
         :returns: The updated ``session_usage`` dict.
         """
+        updated, _ = self.increment_session_usage_with_project(conversation_id, delta)
+        return updated
+
+    def update_session_usage_atomic(
+        self,
+        conversation_id: str,
+        updater: Callable[[dict[str, Any]], tuple[dict[str, Any], _UsageUpdateResult]],
+    ) -> tuple[dict[str, Any], str | None, _UsageUpdateResult] | None:
+        """Atomically transform ``session_usage`` under row lock and return ``project_id``."""
         import json
 
-        from omnigent.stores.conversation_store import apply_session_usage_delta
-
-        def write(session: Session) -> dict[str, Any]:
+        def write(
+            session: Session,
+        ) -> tuple[dict[str, Any], str | None, _UsageUpdateResult] | None:
+            ws_id = current_workspace_id()
             q = select(SqlConversationMetadata).where(
-                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.workspace_id == ws_id,
                 SqlConversationMetadata.id == conversation_id,
             )
             if self._meta_supports_for_update:
                 q = q.with_for_update()
             meta = session.scalars(q).first()
-            current: dict[str, Any] = (
-                dict(json.loads(meta.session_usage)) if meta and meta.session_usage else {}
+            if meta is None:
+                return None
+            existing: dict[str, Any] = (
+                dict(json.loads(meta.session_usage)) if meta.session_usage else {}
             )
-            apply_session_usage_delta(current, delta)
+            updated, extra = updater(existing)
             session.execute(
                 update(SqlConversationMetadata)
                 .where(
-                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.workspace_id == ws_id,
                     SqlConversationMetadata.id == conversation_id,
                 )
-                .values(session_usage=json.dumps(current))
+                .values(session_usage=json.dumps(updated))
             )
-            return current
+            return updated, meta.project_id, extra
 
         return run_write_transaction(
             self._session_immediate,
-            "increment_session_usage",
+            "update_session_usage_atomic",
             write,
         )
 
@@ -10084,6 +10149,11 @@ class SqlAlchemyConversationStore(ConversationStore):
         else:
             meta = self._get_meta(conversation_id)
         conversation = _to_conversation(row, meta, labels)
+        if archived is not None:
+            from omnigent.server.session_live_state import note_liveness_edge
+
+            for session_id in sorted({conversation_id, *archived_ids_committed}):
+                note_liveness_edge(session_id)
         if archived is True and archived_ids_committed and self._post_archive_hook is not None:
             try:
                 self._post_archive_hook(list(archived_ids_committed))
@@ -11169,9 +11239,14 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             return result.rowcount == 1
 
-        return run_write_transaction(
+        changed = run_write_transaction(
             self._session_immediate, "settle_intentionally_stopped_session", write
         )
+        if changed:
+            from omnigent.server.session_live_state import note_liveness_edge
+
+            note_liveness_edge(conversation_id)
+        return changed
 
     def settle_orphaned_live_status(self, conversation_id: str, stale_before: int) -> bool:
         """Settle a stale running row with one conditional update."""
@@ -13824,6 +13899,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         # and only an explicit agent removal deletes one.
 
         from omnigent.server.scheduled.schedule import continued_sandbox_host_id
+        from omnigent.server.session_live_state import liveness_enabled, note_liveness_edge
 
         def subtree_ids_in(ap_sess: Session, start_id: str = conversation_id) -> list[str]:
             # One query per tree level, not a recursive CTE: MySQL 8.4 fails a recursive
@@ -13845,6 +13921,18 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         with self._conv_session("delete_conversation_subtree") as session:
             expected_ids = subtree_ids_in(session)
+            parent_id = (
+                session.scalar(
+                    select(SqlConversation.parent_conversation_id).where(
+                        SqlConversation.workspace_id == current_workspace_id(),
+                        SqlConversation.id == conversation_id,
+                    )
+                )
+                # Retention deletes a packed archived tree bottom-up: the parent is the next
+                # member, and seeding its projection would change its packed owned row.
+                if expected_ids and liveness_enabled() and retention_guard is None
+                else None
+            )
         if not expected_ids:
             return False
         with self._session("delete_conversation_hosts") as session:
@@ -14245,6 +14333,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             self._delete_session_journals(subtree_ids)
 
+        if parent_id is not None:
+            note_liveness_edge(parent_id)
         return True
 
     def _delete_session_journals(self, conversation_ids: list[str]) -> None:

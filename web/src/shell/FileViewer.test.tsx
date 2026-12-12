@@ -5475,4 +5475,30 @@ describe("FileViewer large text fast first screen", () => {
       } as unknown as ReturnType<typeof fileContentMod.useLargeTextPreview>);
     }
   });
+
+  it("shows a Retry button on the retained-content refresh error banner when a file returns 404", async () => {
+    const fileContentMod = await import("@/hooks/useFileContent");
+    const useFileContentMockLocal = vi.mocked(fileContentMod.useFileContent);
+    const refetch = vi.fn();
+    const goneError = Object.assign(new Error("File not found (404)"), { status: 404 });
+    useFileContentMockLocal.mockReturnValue({
+      data: { content: "previous content", path: "file1.py" },
+      isLoading: false,
+      isRefetchError: true,
+      error: goneError,
+      refetch,
+    } as unknown as ReturnType<typeof fileContentMod.useFileContent>);
+    try {
+      useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+      renderViewer({ open: true, path: "file1.py" });
+      const banner = screen.getByRole("status");
+      expect(banner).toHaveTextContent(/Showing the last loaded version/i);
+      fireEvent.click(within(banner).getByRole("button", { name: "Retry" }));
+      expect(refetch).toHaveBeenCalledTimes(1);
+    } finally {
+      useFileContentMockLocal.mockReturnValue({
+        data: { content: "", path: "file1.py" },
+      } as unknown as ReturnType<typeof fileContentMod.useFileContent>);
+    }
+  });
 });

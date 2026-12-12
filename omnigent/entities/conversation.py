@@ -15,6 +15,7 @@ from omnigent.inner.native_attachments import (
     reject_authored_framework_notices,
 )
 from omnigent.llms.adapters._content import redact_binary_payloads
+from omnigent.session_liveness import Liveness
 
 # Attachment markers the native executors prepend to prompt text
 # ("[Attached: /tmp/.../x.png]" from claude-native's _content_to_text,
@@ -360,6 +361,8 @@ class Conversation:
     # Store snapshot used to fence recovery against concurrently accepted input.
     next_position: int | None = None
     background_work_running: bool | None = None
+    task_board_liveness: Liveness | None = None
+    task_board_shell_count: int = 0
     blocked_on: str | None = None
     project_id: str | None = None
     side_chat_parent_id: str | None = None

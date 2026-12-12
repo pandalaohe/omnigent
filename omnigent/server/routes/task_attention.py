@@ -44,12 +44,24 @@ class NativeFields(_Body):
     keywords: dict[str, bool] | None = None
     relatedTo: dict[str, Any] | None = None
     links: dict[str, Any] | None = None
+    start: str | None = None
+    due: str | None = None
+    timeZone: str | None = None
+    project: str | None = Field(default=None, max_length=64)
+    key: str | None = Field(default=None, max_length=64)
+    series: str | None = Field(default=None, max_length=64)
     group: dict[str, Any] | None = None
     owner: str | None = None
 
 
 class NativePatch(NativeFields):
     expected_sequence: int | None = Field(default=None, ge=0)
+
+
+class NativeSeriesRename(_Body):
+    project: str | None = Field(default=None, max_length=64)
+    series_id: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=64)
 
 
 class CommentBody(_Body):
@@ -74,6 +86,7 @@ class AttentionPatch(_Body):
 
 class ChecklistAdd(_Body):
     text: str = Field(min_length=1, max_length=300)
+    done: bool = False
 
 
 class ChecklistTick(_Body):
@@ -212,16 +225,54 @@ def settings_notice(
     return notify
 
 
+def _resolved_item_project(item: dict[str, Any] | None) -> str | None:
+    if not item:
+        return None
+    project = item.get("omnigent.ai:project")
+    if isinstance(project, str) and project and not project.startswith("src:"):
+        return project
+    group = item.get("omnigent.ai:group")
+    if isinstance(group, dict) and isinstance(group.get("id"), str) and group["id"]:
+        return group["id"]
+    return None
+
+
 def _native_fields(
-    request: Request, owner: str, fields: dict[str, Any], auth_provider: AuthProvider | None
+    request: Request,
+    owner: str,
+    fields: dict[str, Any],
+    auth_provider: AuthProvider | None,
+    *,
+    existing_scope: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
-    group = fields.get("group")
-    if group is not None:
-        project_id = group.get("id")
-        if not isinstance(project_id, str):
-            raise ReportError("bad_value", "group.id", "Expected project id")
-        project = _project(request, owner, project_id, auth_provider)
-        fields["group"] = {"id": project.id, "name": project.name}
+    explicit_project = "project" in fields
+    if explicit_project:
+        project_id = fields["project"]
+        if project_id is not None:
+            if not isinstance(project_id, str) or not project_id:
+                raise ReportError("bad_value", "project", "Expected project id")
+            project = _project(request, owner, project_id, auth_provider)
+            fields["project"] = project.id
+    if "series" in fields and "group" in fields:
+        raise ReportError("bad_value", "series", "Specify either series or group, not both")
+    if "group" in fields:
+        group = fields["group"]
+        if group is None:
+            if not explicit_project:
+                # Legacy group=None clears project unless the item carries a persisted series.
+                has_series = bool(existing_scope and existing_scope[1])
+                if not has_series:
+                    fields["project"] = None
+                    fields.pop("group", None)
+        else:
+            group_id = group.get("id")
+            if not isinstance(group_id, str):
+                raise ReportError("bad_value", "group.id", "Expected group id")
+            if not explicit_project:
+                # Legacy group-only create/PATCH always requires an owned project.
+                project = _project(request, owner, group_id, auth_provider)
+                fields["project"] = project.id
+                fields.pop("group", None)
     assigned = fields.get("owner")
     if isinstance(assigned, str) and assigned.startswith("session:"):
         session = _session(request, owner, assigned.removeprefix("session:"), auth_provider)
@@ -291,6 +342,7 @@ def add_task_attention_routes(
             attention_store=attention,
             conversation_store=conv_store,
             permission_store=perm_store,
+            project_store=proj_store,
             inbox_item_store=inbox_store,
             user_preferences_store=prefs_store,
             kinds=kinds,
@@ -314,12 +366,19 @@ def add_task_attention_routes(
         request: Request, body: NativePatch, uid: str = Query(max_length=255)
     ) -> dict[str, Any]:
         owner, actor = await mutation(request)
+        raw_fields = body.model_dump(exclude={"expected_sequence"}, exclude_unset=True)
+        existing_scope = (
+            await asyncio.to_thread(store.get_native_scope, owner, uid)
+            if "group" in raw_fields and "project" not in raw_fields
+            else None
+        )
         fields = await asyncio.to_thread(
             _native_fields,
             request,
             owner,
-            body.model_dump(exclude={"expected_sequence"}, exclude_unset=True),
+            raw_fields,
             auth_provider,
+            existing_scope=existing_scope,
         )
         settings = await asyncio.to_thread(personal_settings, request, owner)
         updated = await asyncio.to_thread(
@@ -371,7 +430,7 @@ def add_task_attention_routes(
                 project_settings,
                 request,
                 owner,
-                item.get("omnigent.ai:group", {}).get("id"),
+                _resolved_item_project(item),
                 auth_provider,
             )
         except ReportError as exc:
@@ -413,6 +472,24 @@ def add_task_attention_routes(
             kinds=("item_progress",),
         )
         return reopened
+
+    @router.patch("/native/series")
+    async def rename_native_series(request: Request, body: NativeSeriesRename) -> dict[str, Any]:
+        owner, actor = await mutation(request)
+        project_id: str | None = None
+        if body.project is not None:
+            project_id = (
+                await asyncio.to_thread(_project, request, owner, body.project, auth_provider)
+            ).id
+        return await asyncio.to_thread(
+            store.native_rename_series,
+            owner,
+            actor.id,
+            body.series_id,
+            body.name,
+            project=project_id,
+            **actor.native_args(),
+        )
 
     @router.get("/attention")
     async def list_attention(
@@ -458,7 +535,7 @@ def add_task_attention_routes(
                 owner, {parsed.source_id}, refs={(parsed.source_id, parsed.uid)}
             )
             item = items[0] if items else None
-            project_id = item.get("omnigent.ai:group", {}).get("id") if item else None
+            project_id = _resolved_item_project(item)
             try:
                 settings = project_settings(request, owner, project_id, auth_provider)
             except ReportError:
@@ -518,7 +595,18 @@ def add_task_attention_routes(
         request: Request, body: ChecklistAdd, ref: str = Query(max_length=320)
     ) -> dict[str, Any]:
         owner, actor = await mutation(request)
-        return await asyncio.to_thread(attention.checklist_add, owner, actor.id, ref, body.text)
+        updated = await asyncio.to_thread(
+            attention.checklist_add, owner, actor.id, ref, body.text, done=body.done
+        )
+        if body.done:
+            await asyncio.to_thread(
+                _run_item_producers,
+                request,
+                owner,
+                updated["ref"],
+                kinds=("checklist_complete",),
+            )
+        return updated
 
     @router.patch("/attention/checklist")
     async def tick_line(

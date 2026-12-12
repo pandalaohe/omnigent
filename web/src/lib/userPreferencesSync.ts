@@ -812,7 +812,7 @@ function legacyTaskBoardPreferences(): Record<string, unknown> {
   return preferences;
 }
 
-function taskBoardScope() {
+export function taskBoardScope() {
   return window.sessionStorage.getItem(TASK_BOARD_TAB_SCOPE_KEY) ?? UNBOUND_BOARD_OWNER;
 }
 

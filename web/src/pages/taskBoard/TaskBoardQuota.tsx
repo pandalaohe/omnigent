@@ -1,11 +1,8 @@
-import { PinIcon } from "lucide-react";
+import { ArrowDownIcon, ArrowUpIcon } from "lucide-react";
 import type { UsageAccountView, UsageWindowView } from "@/pages/usageBoard/usageBoardData";
 import { quotaSourceRejectionLabel } from "@/pages/usageBoard/usageBoardFormat";
-import type { BoardPreferences } from "./taskBoardPreferences";
-import { FixedPane } from "./BoardPane";
+import { QUOTA_ORDER_LIMIT } from "./taskBoardPreferences";
 import { formatDate, formatNumber, t } from "./taskBoardText";
-import { BoardIdentityMark } from "./BoardIdentityMark";
-import type { UsageAccountActivity } from "@/pages/usageBoard/usageActivityData";
 
 export const quotaWindows = (account: UsageAccountView) =>
   account.windows.filter(
@@ -16,7 +13,8 @@ export const quotaWindows = (account: UsageAccountView) =>
   );
 export const quotaReading = (account: UsageAccountView) =>
   [...quotaWindows(account)].sort((a, b) => b.percent_used! - a.percent_used!)[0];
-export function quotaAccounts(accounts: UsageAccountView[], pins: string[]) {
+/** Readable accounts: the user's order first, then the rest by their fullest window. */
+export function quotaAccounts(accounts: UsageAccountView[], order: string[]) {
   const live = accounts
     .filter(
       (account) =>
@@ -24,17 +22,17 @@ export function quotaAccounts(accounts: UsageAccountView[], pins: string[]) {
     )
     .sort((a, b) => quotaReading(b)!.percent_used! - quotaReading(a)!.percent_used!);
   return [
-    ...pins.flatMap((id) => live.filter((account) => account.id === id)),
-    ...live.filter((account) => !pins.includes(account.id)),
+    ...order.flatMap((id) => live.filter((account) => account.id === id)),
+    ...live.filter((account) => !order.includes(account.id)),
   ];
 }
-const windowLabel = (window: UsageWindowView) =>
+export const windowLabel = (window: UsageWindowView) =>
   window.window_minutes != null
     ? window.window_minutes >= 1440
       ? `${formatNumber(window.window_minutes / 1440)}d`
       : `${formatNumber(window.window_minutes / 60)}h`
     : window.label || window.id;
-const resetLabel = (window: UsageWindowView) =>
+export const resetLabel = (window: UsageWindowView) =>
   window.resets_at == null
     ? undefined
     : formatDate(window.resets_at * 1000, {
@@ -43,7 +41,7 @@ const resetLabel = (window: UsageWindowView) =>
         hour: "2-digit",
         minute: "2-digit",
       });
-const percent = (window: UsageWindowView) =>
+export const quotaPercent = (window: UsageWindowView) =>
   `${formatNumber(window.percent_used!, { maximumFractionDigits: 2 })}%`;
 export function BoardMeter({ value, warm, hot }: { value: number; warm?: boolean; hot?: boolean }) {
   return (
@@ -52,209 +50,76 @@ export function BoardMeter({ value, warm, hot }: { value: number; warm?: boolean
     </i>
   );
 }
-export function TaskBoardQuotaBand({
-  accounts,
-  preferences,
-  onOpen,
-  loading,
-  failed,
-  retry,
-}: {
-  accounts: UsageAccountView[];
-  preferences: BoardPreferences;
-  onOpen: () => void;
-  loading: boolean;
-  failed: boolean;
-  retry: () => void;
-}) {
-  const shown = quotaAccounts(accounts, preferences.pinnedQuota).slice(0, 4);
-  const shortName = (name: string) => name.split(/[（(]/)[0].trim();
-  const names = shown.map((account) => shortName(account.display_name));
-  return (
-    <section className="tb-quota-band" aria-label={t("band.quota")}>
-      <h2>
-        {t("band.quota")}
-        {accounts.length > shown.length && (
-          <button
-            type="button"
-            onClick={onOpen}
-            aria-label={t("quota.all", { count: accounts.length })}
-            title={t("band.moreAccounts.help")}
-          >
-            {t("band.moreAccounts", { count: accounts.length - shown.length })}
-          </button>
-        )}
-      </h2>
-      {failed ? (
-        <button type="button" onClick={retry}>
-          {t("band.retryFailure", { message: t("quota.failed"), retry: t("board.retry") })}
-        </button>
-      ) : (
-        <div className="tb-quota-grid">
-          {shown.map((account) => {
-            const window = quotaReading(account)!,
-              value = window.percent_used!;
-            return (
-              <button
-                type="button"
-                className={value >= 90 ? "hot" : value >= preferences.watch ? "warm" : ""}
-                key={account.id}
-                onClick={onOpen}
-                title={resetLabel(window)}
-              >
-                <span>
-                  <BoardIdentityMark
-                    id={account.id}
-                    label={account.display_name}
-                    product={account.product}
-                  />
-                  <b>
-                    {shortName(account.display_name)}
-                    {names.filter((name) => name === shortName(account.display_name)).length >
-                      1 && (
-                      <small className="tb-quota-provider">
-                        {account.display_name.match(/[（(]([^）)]*)[）)]/)?.[1]}
-                      </small>
-                    )}
-                  </b>
-                  <em>{percent(window)}</em>
-                  <small>{windowLabel(window)}</small>
-                </span>
-                <BoardMeter value={value} warm={value >= preferences.watch} hot={value >= 90} />
-              </button>
-            );
-          })}
-          {!shown.length && (
-            <button type="button" onClick={onOpen}>
-              {t(loading ? "board.loading" : "quota.empty")}
-            </button>
-          )}
-        </div>
-      )}
-    </section>
-  );
+/** Accounts without a usable reading (not among `readable`), each with the reason shown on the board. */
+export function quotaUnreadable(accounts: UsageAccountView[], readable: UsageAccountView[]) {
+  const ids = new Set(readable.map((account) => account.id));
+  return accounts
+    .filter((account) => !ids.has(account.id))
+    .map((account) => ({
+      account,
+      reason:
+        quotaSourceRejectionLabel(account) ??
+        t(account.state === "paused" ? "quota.paused" : "quota.stale"),
+    }));
 }
-export function TaskBoardQuotaPanel({
-  accounts,
-  preferences,
-  update,
-  costs,
+/** Swap one shown account with its neighbour. Ids not shown now (no reading) keep their saved slots. */
+export function moveQuotaOrder(order: string[], shown: string[], id: string, step: -1 | 1) {
+  const next = [...shown];
+  const from = next.indexOf(id),
+    to = from + step;
+  if (from >= 0 && to >= 0 && to < next.length) [next[from], next[to]] = [next[to], next[from]];
+  const visible = new Set(shown);
+  const slots = [...order, ...shown.filter((item) => !order.includes(item))];
+  let filled = 0;
+  const result = slots.map((item) => (visible.has(item) ? next[filled++] : item));
+  // Over the limit, unread ids give way from the end so the shown order always fits.
+  for (let index = result.length - 1; result.length > QUOTA_ORDER_LIMIT && index >= 0; index--)
+    if (!visible.has(result[index])) result.splice(index, 1);
+  return result.slice(0, QUOTA_ORDER_LIMIT);
+}
+/** The moved row re-renders in a new place; keep focus on its arrow, or the other one at an end. */
+function keepFocus(button: HTMLButtonElement) {
+  requestAnimationFrame(() => {
+    if (!button.isConnected) return;
+    const other = button.parentElement?.querySelector<HTMLButtonElement>("button:not(:disabled)");
+    (button.disabled ? other : button)?.focus();
+  });
+}
+export function QuotaMoveButtons({
+  name,
+  first,
+  last,
+  onMove,
 }: {
-  accounts: UsageAccountView[];
-  preferences: BoardPreferences;
-  update: (change: Partial<BoardPreferences>) => boolean | void;
-  costs?: UsageAccountActivity[];
+  name: string;
+  first: boolean;
+  last: boolean;
+  onMove: (step: -1 | 1) => void;
 }) {
-  const live = quotaAccounts(accounts, []),
-    ids = new Set(live.map((account) => account.id));
-  const off = accounts.filter((account) => !ids.has(account.id));
   return (
-    <div className="tb-resource-panel">
-      <p>
-        {t("quota.panelHint", {
-          count: live.filter((account) => quotaReading(account)!.percent_used! >= preferences.watch)
-            .length,
-          threshold: preferences.watch,
-        })}
-      </p>
-      <FixedPane label={t("band.quota")}>
-        <div className="tb-account-grid">
-          {live.map((account) => {
-            const deciding = quotaReading(account)!,
-              pinned = preferences.pinnedQuota.includes(account.id);
-            const totals = costs?.find((cost) => cost.account === account.id)?.totals;
-            const amount = totals?.cost_usd;
-            return (
-              <article key={account.id} className="tb-account-card">
-                <button
-                  type="button"
-                  className="tb-pin"
-                  aria-label={t(pinned ? "quota.unpin" : "quota.pin", {
-                    name: account.display_name,
-                  })}
-                  aria-pressed={pinned}
-                  disabled={!pinned && preferences.pinnedQuota.length >= 4}
-                  title={
-                    !pinned && preferences.pinnedQuota.length >= 4
-                      ? t("display.pinsHint")
-                      : undefined
-                  }
-                  onClick={() =>
-                    update({
-                      pinnedQuota: pinned
-                        ? preferences.pinnedQuota.filter((id) => id !== account.id)
-                        : [...preferences.pinnedQuota, account.id],
-                    })
-                  }
-                >
-                  <PinIcon size={14} />
-                </button>
-                <h3>
-                  <BoardIdentityMark
-                    id={account.id}
-                    label={account.display_name}
-                    product={account.product}
-                    size={24}
-                  />
-                  {account.display_name}
-                </h3>
-                <small>
-                  {account.plan || account.kind}
-                  {amount != null &&
-                    ` · ${t("quota.todayCost", { amount: formatNumber(amount, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) })}`}
-                </small>
-                <div className="tb-quota-big">
-                  <b>{percent(deciding)}</b>
-                  <span>
-                    {windowLabel(deciding)}
-                    <small>{resetLabel(deciding)}</small>
-                  </span>
-                </div>
-                <BoardMeter
-                  value={deciding.percent_used!}
-                  warm={deciding.percent_used! >= preferences.watch}
-                  hot={deciding.percent_used! >= 90}
-                />
-                {quotaWindows(account)
-                  .filter((window) => window !== deciding)
-                  .map((window) => (
-                    <div className="tb-quota-window" key={window.id}>
-                      <span>{windowLabel(window)}</span>
-                      <BoardMeter
-                        value={window.percent_used!}
-                        warm={window.percent_used! >= preferences.watch}
-                      />
-                      <b>{percent(window)}</b>
-                      <small>{resetLabel(window)}</small>
-                    </div>
-                  ))}
-              </article>
-            );
-          })}
-        </div>
-        {!!off.length && (
-          <>
-            <h3>{t("quota.excluded")}</h3>
-            <p>{t("quota.excludedHint")}</p>
-            <div className="tb-off-accounts">
-              {off.map((account) => (
-                <article key={account.id}>
-                  <b>{account.display_name}</b>
-                  <small>
-                    {quotaSourceRejectionLabel(account) ?? (
-                      <>
-                        {t(account.state === "paused" ? "quota.paused" : "quota.stale")}
-                        {account.read_at != null &&
-                          ` · ${formatDate(account.read_at * 1000, { month: "2-digit", day: "2-digit" })}`}
-                      </>
-                    )}
-                  </small>
-                </article>
-              ))}
-            </div>
-          </>
-        )}
-      </FixedPane>
-    </div>
+    <span className="tb-quota-move">
+      <button
+        type="button"
+        aria-label={t("quota.moveUp", { name })}
+        disabled={first}
+        onClick={(event) => {
+          keepFocus(event.currentTarget);
+          onMove(-1);
+        }}
+      >
+        <ArrowUpIcon className="size-3.5" aria-hidden="true" />
+      </button>
+      <button
+        type="button"
+        aria-label={t("quota.moveDown", { name })}
+        disabled={last}
+        onClick={(event) => {
+          keepFocus(event.currentTarget);
+          onMove(1);
+        }}
+      >
+        <ArrowDownIcon className="size-3.5" aria-hidden="true" />
+      </button>
+    </span>
   );
 }

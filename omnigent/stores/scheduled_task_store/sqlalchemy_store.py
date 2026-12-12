@@ -8,6 +8,7 @@ import logging
 import uuid
 from collections.abc import Callable, Collection, Sequence
 from functools import partial
+from itertools import chain
 from typing import Any, TypeVar, cast
 from zoneinfo import ZoneInfo
 
@@ -19,6 +20,8 @@ from sqlalchemy import (
     asc,
     delete,
     desc,
+    event,
+    inspect,
     or_,
     select,
     tuple_,
@@ -858,7 +861,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         validate_target: Callable[[Session], None] | None = None,
     ) -> _WriteResult:
         if session_id is None:
-            return run_write_transaction(self._session_immediate, name, write)
+            return self._write_calendar(name, write)
 
         def lock_target(session: Session) -> None:
             # Handover also takes the conversation lock before writing the task.
@@ -879,13 +882,48 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             # In split-DB mode hold the AP lock through the metadata commit.
             with self._conversation_session_immediate(name) as conversation_session:
                 lock_target(conversation_session)
-                return run_write_transaction(self._session_immediate, name, write)
+                return self._write_calendar(name, write)
 
         def locked_write(session: Session) -> _WriteResult:
             lock_target(session)
             return write(session)
 
-        return run_write_transaction(self._session_immediate, name, locked_write)
+        return self._write_calendar(name, locked_write)
+
+    def _write_calendar(self, name: str, write: Callable[[Session], _WriteResult]) -> _WriteResult:
+        from omnigent.server.session_live_state import liveness_enabled, note_liveness_edge
+
+        if not liveness_enabled():
+            return run_write_transaction(self._session_immediate, name, write)
+        changed_sessions: set[str] = set()
+
+        def record_edges(session: Session, *_args: object) -> None:
+            for row in chain(session.new, session.dirty, session.deleted):
+                if not isinstance(row, SqlScheduledTask):
+                    continue
+                attrs = inspect(row).attrs
+                if row in session.dirty and not any(
+                    attrs[key].history.has_changes()
+                    for key in ("session_id", "state", "next_run_at")
+                ):
+                    continue
+                if row.session_id is not None:
+                    changed_sessions.add(row.session_id)
+                changed_sessions.update(
+                    previous
+                    for previous in attrs.session_id.history.deleted
+                    if previous is not None
+                )
+
+        def capture(session: Session) -> _WriteResult:
+            changed_sessions.clear()  # A serialization retry gets its own committed changes.
+            event.listen(session, "before_flush", record_edges)
+            return write(session)
+
+        result = run_write_transaction(self._session_immediate, name, capture)
+        for session_id in sorted(changed_sessions):
+            note_liveness_edge(session_id)
+        return result
 
     def create(
         self,
@@ -1140,7 +1178,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             session.flush()
             return _to_entity(row)
 
-        return run_write_transaction(self._session_immediate, "pause_project_archive_task", write)
+        return self._write_calendar("pause_project_archive_task", write)
 
     def restore_from_project_archive(
         self, task_id: str, project_id: str, batch: str, *, op_id: str | None = None
@@ -1162,9 +1200,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 session.flush()
             return _to_entity(row) if row.state == encode_scheduled_task_state("active") else None
 
-        return run_write_transaction(
-            self._session_immediate, "restore_project_archive_task", write
-        )
+        return self._write_calendar("restore_project_archive_task", write)
 
     def clear_project_archive_marker(
         self,
@@ -1640,7 +1676,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             row.updated_at = now_epoch()
             return "adopted"
 
-        return run_write_transaction(self._session_immediate, "adopt_task_session", write)
+        return self._write_calendar("adopt_task_session", write)
 
     def release_session(
         self,
@@ -1676,7 +1712,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             return True
 
         if expected_archive_revision is None:
-            return run_write_transaction(self._session_immediate, "release_task_session", write)
+            return self._write_calendar("release_task_session", write)
 
         def validate_target(session: Session) -> None:
             from omnigent.server.startup_inputs import STARTUP_LABEL, STARTUP_SETTLED_BY_LABEL
@@ -1730,6 +1766,10 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             )
 
         self._write_with_target_lock("retarget_continued_sessions", new_id, write)
+        from omnigent.server.session_live_state import note_liveness_edge
+
+        note_liveness_edge(old_id)
+        note_liveness_edge(new_id)
 
     def delete(
         self,
@@ -1767,7 +1807,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 delete_unused_host_in_session(session, host)
             return removed
 
-        removed = run_write_transaction(self._session_immediate, "delete_task", write)
+        removed = self._write_calendar("delete_task", write)
         cursor = None
         try:
             while True:
@@ -2565,7 +2605,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             row.next_run_at = next_run_at
             return True
 
-        return run_write_transaction(self._session_immediate, "initialize_schedule", write)
+        return self._write_calendar("initialize_schedule", write)
 
     def pause_invalid_schedule(self, task: ScheduledTask) -> bool:
         """Pause an invalid schedule only if no concurrent edit changed the snapshot."""
@@ -2584,7 +2624,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             _drop_queued_run(session, row, timestamp, "task_paused")
             return True
 
-        return run_write_transaction(self._session_immediate, "pause_invalid_schedule", write)
+        return self._write_calendar("pause_invalid_schedule", write)
 
     def complete_schedule(self, task: ScheduledTask) -> bool:
         """Mark an exhausted schedule completed only if no concurrent edit changed it."""
@@ -2603,7 +2643,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             row.updated_at = now_epoch()
             return True
 
-        return run_write_transaction(self._session_immediate, "complete_schedule", write)
+        return self._write_calendar("complete_schedule", write)
 
     def list_due_tasks(
         self, now: int, *, after: DispatchCursor | None = None, limit: int = 100
@@ -2702,7 +2742,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             session.add(run)
             return _run_to_entity(run)
 
-        return run_write_transaction(self._session_immediate, operation, write)
+        return self._write_calendar(operation, write)
 
     def claim_scheduled_run(
         self,
@@ -2778,7 +2818,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             row.next_run_at = next_run_at
             return True
 
-        return run_write_transaction(self._session_immediate, "skip_occurrence", write)
+        return self._write_calendar("skip_occurrence", write)
 
     def skip_overlapping_occurrence(
         self,
@@ -3188,4 +3228,4 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             task.updated_at = timestamp
             return _run_to_entity(row)
 
-        return run_write_transaction(self._session_immediate, "hand_back_timer_firing", write)
+        return self._write_calendar("hand_back_timer_firing", write)

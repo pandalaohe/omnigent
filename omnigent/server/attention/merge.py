@@ -390,6 +390,9 @@ def merge_scheduled_tasks(
                 skipped.append(skip_entry)
             continue
         merged_id, merged_kind, created = outcome
+        from omnigent.server.session_live_state import note_reminder_liveness
+
+        note_reminder_liveness(created.target)
         _purge_deleted_task_history(same_engine_store, merged_id)
         merged.append(
             {

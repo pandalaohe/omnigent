@@ -2237,6 +2237,37 @@ def _ensure_default_polly_agent(
     return owned
 
 
+def build_owned_task_session_lookup(
+    conversation_store: Any,
+    auth_provider: AuthProvider | None,
+    permission_store: Any | None,
+) -> Callable[[Session, str, set[str]], dict[str, int | None]]:
+    """Build a batched session ownership lookup for task board work-span reconciliation."""
+
+    def owned_task_sessions(session: Session, owner: str, ids: set[str]) -> dict[str, int | None]:
+        rows = conversation_store.task_board_session_rows(session, ids)
+        if owner == RESERVED_USER_LOCAL or auth_provider is None or permission_store is None:
+            return {session_id: archived_at for session_id, _, archived_at in rows}
+        distinct_roots = sorted({root for _, root, _ in rows})
+        grants_by_root = (
+            permission_store.list_for_sessions(distinct_roots, user_id=owner)
+            if distinct_roots
+            else {}
+        )
+        owned_roots = {
+            root
+            for root, grants in grants_by_root.items()
+            if any(grant.user_id == owner and grant.level >= LEVEL_OWNER for grant in grants)
+        }
+        return {
+            session_id: archived_at
+            for session_id, root, archived_at in rows
+            if root in owned_roots
+        }
+
+    return owned_task_sessions
+
+
 def create_app(
     agent_store: AgentStore,
     file_store: FileStore,
@@ -2763,6 +2794,7 @@ def create_app(
     )
     from omnigent.stores.usage_pool_store import UsagePoolStore
     from omnigent.stores.usage_pricing_store import UsagePricingStore
+    from omnigent.stores.usage_project_rollup_store import UsageProjectRollupStore
     from omnigent.stores.usage_quota_closings import UsageQuotaClosingStore
     from omnigent.stores.usage_requests_store import UsageRequestsStore
     from omnigent.stores.usage_snapshot_store import UsageSnapshotStore
@@ -2779,6 +2811,8 @@ def create_app(
     usage_requests_limit = usage_requests_max_rows(resolved_server_config)
     usage_requests_bytes = usage_requests_body_limit(resolved_server_config)
     usage_hours_store = UsageHoursStore(conversation_store.storage_location)
+    usage_project_rollup_store = UsageProjectRollupStore(conversation_store.storage_location)
+    conversation_store.project_usage_store = usage_project_rollup_store
     usage_requests_store = UsageRequestsStore(conversation_store.storage_location)
     usage_evidence_service = UsageEvidenceService(
         UsageEvidenceStore(conversation_store.storage_location),
@@ -2974,6 +3008,9 @@ def create_app(
         from anyio import to_thread as _to_thread
 
         _to_thread.current_default_thread_limiter().total_tokens = 200
+        liveness = getattr(app_inst.state, "session_liveness_store", None)
+        if liveness is not None:
+            await asyncio.to_thread(liveness.seed_existing_sessions)
 
         # Apply OMNIGENT_LOG_LEVEL to the omnigent namespace after
         # uvicorn's dictConfig runs (dictConfig resets existing handlers,
@@ -3502,10 +3539,30 @@ def create_app(
         )
         if factory_notifications is not None:
             factory_notifications.start(turn_end_enabled=factory_background_open)
+
+        async def expire_runner_reports(expire: Callable[[], int]) -> None:
+            while True:
+                await asyncio.sleep(30)
+                try:
+                    await asyncio.to_thread(expire)
+                except Exception:
+                    _logger.exception("Could not expire stale runner work reports")
+
+        runner_work_expiry = (
+            asyncio.create_task(
+                expire_runner_reports(liveness.expire_runner_reports), name="runner-work-expiry"
+            )
+            if liveness is not None
+            else None
+        )
         try:
             with monitor_event_loop(on_delay=server_metrics.record_loop_delay):
                 yield
         finally:
+            if runner_work_expiry is not None:
+                runner_work_expiry.cancel()
+                with suppress(asyncio.CancelledError):
+                    await runner_work_expiry
             if factory_notifications is not None:
                 await factory_notifications.stop()
             if unregister_factory_instructions is not None:
@@ -3816,6 +3873,7 @@ def create_app(
         prefix="/v1",
     )
     app.state.host_model_catalog_cache_store = host_model_catalog_cache_store
+    session_liveness_store = None
     if isinstance(conversation_store, SqlAlchemyConversationStore):
         conversation_store.set_task_board_archive_hook(None)
         conversation_store.set_post_archive_hook(None)
@@ -3832,31 +3890,13 @@ def create_app(
         native_enabled = task_board_native_attention_enabled(resolved_server_config)
         if isinstance(conversation_store, SqlAlchemyConversationStore):
             from omnigent.server.routes._auth_helpers import get_session_owner_id
+            from omnigent.stores.session_liveness_store import SessionLivenessStore
 
             sqlalchemy_conversations = conversation_store
-
-            def owned_task_sessions(
-                session: Session, owner: str, ids: set[str]
-            ) -> dict[str, int | None]:
-                rows = sqlalchemy_conversations.task_board_session_rows(session, ids)
-                if (
-                    owner == RESERVED_USER_LOCAL
-                    or auth_provider is None
-                    or permission_store is None
-                ):
-                    return {session_id: archived_at for session_id, _, archived_at in rows}
-                owned_roots = {
-                    root
-                    for root in {root for _, root, _ in rows}
-                    if (grant := permission_store.get(owner, root)) is not None
-                    and grant.user_id == owner
-                    and grant.level >= LEVEL_OWNER
-                }
-                return {
-                    session_id: archived_at
-                    for session_id, root, archived_at in rows
-                    if root in owned_roots
-                }
+            session_liveness_store = SessionLivenessStore(conversation_store)
+            owned_task_sessions = build_owned_task_session_lookup(
+                sqlalchemy_conversations, auth_provider, permission_store
+            )
 
             def close_task_work_spans(
                 session: Session, rows: list[SqlConversation], archive_time: int | None
@@ -3882,11 +3922,18 @@ def create_app(
             if native_enabled:
                 task_board_store.session_fence = sqlalchemy_conversations.fence_task_board_session
                 sqlalchemy_conversations.set_task_board_archive_hook(close_task_work_spans)
+        from omnigent.server.routes.task_board_files import create_task_board_files_router
+
+        app.include_router(
+            create_task_board_files_router(task_board_store, auth_provider=auth_provider),
+            prefix="/v1",
+        )
         app.include_router(
             create_task_board_router(
                 task_board_store,
                 auth_provider=auth_provider,
                 native_attention=native_enabled,
+                project_usage_store=usage_project_rollup_store,
             ),
             prefix="/v1",
         )
@@ -3940,6 +3987,7 @@ def create_app(
                             reminders=_hub_reminders,
                             conversation_store=conversation_store,
                             permission_store=permission_store,
+                            project_store=project_store,
                             inbox_item_store=inbox_item_store,
                             user_preferences_store=user_preferences_store,
                         )
@@ -3947,6 +3995,7 @@ def create_app(
                 conversation_store.set_post_archive_hook(_on_sessions_archived)
             app.include_router(attention_router, prefix="/v1")
     app.state.mcp_gateway_backend = mcp_gateway_backend
+    app.state.session_liveness_store = session_liveness_store
     app.state.mcp_registry = mcp_registry
     app.state.mcp_registry_auth = auth_provider
     app.state.runner_tunnel_tokens = runner_tunnel_tokens
@@ -4472,6 +4521,7 @@ def create_app(
         scheduled_task_store,
         host_session_recoverer=host_session_recoverer,
         user_preferences_store=user_preferences_store,
+        liveness_store=session_liveness_store,
     )
     # Extend a managed sandbox while its runner tunnel is live (the managed-path
     # caller for SandboxHostLauncher.keep_alive); no-op without a sandbox config.
@@ -7472,6 +7522,7 @@ def create_app(
                 runner_id,
             )
             return
+        session_live_state.clear_pending_work(runner_id, connection_at=connection.connected_at)
         from omnigent.server.routes.sessions import _note_runner_idle_shutdown
 
         idle_shutdown = connection.peer_close_reason == RUNNER_IDLE_SHUTDOWN_CLOSE_REASON
@@ -7658,6 +7709,11 @@ def create_app(
             inputs.runner_changed(app, runner_id)
         # A runner back on this replica is this replica's to reconcile again.
         shutdown_state.clear_runner_handoff(runner_id)
+        pending_cleanup = session_live_state.clear_pending_work(
+            runner_id, connection_at=connection.connected_at, reconnect=True
+        )
+        if pending_cleanup is not None:
+            await asyncio.wrap_future(pending_cleanup)
         # Other replicas must see the runner online before the first liveness sweep.
         session_live_state.touch_runner_liveness([runner_id])
         # The by-runner lookup is read-after-write consistent and includes archived
@@ -8341,6 +8397,13 @@ def create_app(
                 harness_install=app.state.harness_install,
                 catalog_store=host_model_catalog_cache_store,
             ),
+            prefix="/v1",
+            tags=["hosts"],
+        )
+        from omnigent.server.routes.host_file_state import create_host_file_state_router
+
+        app.include_router(
+            create_host_file_state_router(host_registry, host_store, auth_provider=auth_provider),
             prefix="/v1",
             tags=["hosts"],
         )

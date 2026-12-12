@@ -47,7 +47,6 @@ const cache = (days: SourceCache["display"]["closedDays"]): SourceCache => ({
   display: { version: 1, asOf: new Date(now).toISOString(), timeZone: "UTC", closedDays: days },
   tasks: [],
   history: [],
-  counts: [],
 });
 describe("route source projection", () => {
   it("uses supplied identities, unique group colours and explicit cross-source relations without uid guessing", () => {

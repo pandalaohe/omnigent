@@ -434,6 +434,7 @@ from omnigent.server.routes._sessions.helpers import (
     _read_state_entry,
     _record_daily_cost,
     _record_native_hours,
+    _record_project_usage,
     _record_usage_hours,
     _recorded_token_total,
     _reject_model_resolution_label_seed,
@@ -510,6 +511,7 @@ from omnigent.server.schemas import (
     SessionEventInput,
     SessionFamily,
     SessionListItem,
+    SessionLivenessBackground,
     SessionModelEvent,
     SessionPullRequestSummary,
     SessionResponse,
@@ -546,6 +548,7 @@ from omnigent.session_default_modes import (
     valid_speed_tier,
 )
 from omnigent.session_event_batch import MAX_SESSION_EVENT_REQUEST_BYTES
+from omnigent.session_liveness import STUCK_SECONDS, Liveness, derive_liveness
 from omnigent.session_recovery import is_native_recovery_echo
 from omnigent.spec.types import (
     AgentSpec,
@@ -3063,6 +3066,7 @@ def _build_session_list_item(
     project_level: int | None = None,
     pending_revision: int = 0,
     reply_tier_enabled: bool = False,
+    liveness_hosts: set[str] | None = None,
 ) -> SessionListItem:
     """
     Assemble one :class:`SessionListItem` from a conversation row and
@@ -3172,6 +3176,29 @@ def _build_session_list_item(
     # activity rolls up into ``status`` but must not read as busy here.
     busy = own_status in ("running", "waiting")
     now = now_epoch()
+    liveness_snapshot = Liveness("archived") if conv.archived else conv.task_board_liveness
+    liveness = None
+    background = None
+    if liveness_snapshot is not None:
+        liveness = derive_liveness(
+            liveness_snapshot,
+            now=now,
+            online=conv.host_id is None
+            or conv.host_id
+            in (
+                liveness_hosts
+                if liveness_hosts is not None
+                else session_live_state.online_liveness_hosts()
+            ),
+        )
+        pending_work = session_live_state.pending_work_for(conv.id, conv.runner_id)
+        background = SessionLivenessBackground(
+            shells=max(conv.task_board_shell_count, int(bool(conv.background_work_running))),
+            async_calls=pending_work.async_calls if pending_work else 0,
+            sub_agents=pending_work.sub_agents if pending_work else 0,
+            queued_inputs=pending_work.queued_inputs if pending_work else 0,
+            unknown=pending_work is None,
+        )
     warm_harness = (
         keep_warm_harnesses.get((conv.agent_id, conv.harness_override, conv.sub_agent_name))
         if keep_warm_harnesses is not None
@@ -3187,6 +3214,16 @@ def _build_session_list_item(
         agent_template_id=(agent_template_ids or {}).get(conv.agent_id),
         status=derived_status,
         foreground_status=own_status,
+        state=liveness_snapshot.state if liveness_snapshot is not None else None,
+        idle_since=liveness_snapshot.idle_since if liveness_snapshot is not None else None,
+        next_wake_at=liveness_snapshot.next_wake_at if liveness_snapshot is not None else None,
+        liveness=liveness,
+        possibly_stuck=(
+            liveness == "running" and conv.updated_at <= now - STUCK_SECONDS
+            if liveness is not None
+            else None
+        ),
+        background=background,
         reply_state=(
             stored_reply_state(conv.labels)
             if reply_tier_enabled
@@ -4136,24 +4173,37 @@ def _accumulate_session_usage(
             model_delta["total_cost_usd"] = cost_delta
         delta["by_model"] = {llm_model: model_delta}
 
-    new_current = conversation_store.increment_session_usage(session_id, delta)
+    new_current, committed_project_id = conversation_store.increment_session_usage_with_project(
+        session_id,
+        delta,
+    )
     # Per-user daily rollup (policy-gated; this is the per-turn delta).
     _record_daily_cost(conv, cost_delta, conversation_store)
     # Hourly usage rows: the board's amounts, one row per model and hour.
+    turn_growth = TokenGrowth(
+        input_tokens=input_tokens,
+        cached_tokens=cache_read_input_tokens,
+        cache_write_tokens=cache_creation_input_tokens,
+        output_tokens=output_tokens,
+        total_tokens=total_tokens,
+    )
     _record_usage_hours(
         conv,
         conversation_store,
         model=llm_model,
-        growth=TokenGrowth(
-            input_tokens=input_tokens,
-            cached_tokens=cache_read_input_tokens,
-            cache_write_tokens=cache_creation_input_tokens,
-            output_tokens=output_tokens,
-            total_tokens=total_tokens,
-        ),
+        growth=turn_growth,
         cost_usd=cost_delta,
         priced=priced,
         price_ref=price_ref,
+    )
+    _record_project_usage(
+        conv,
+        conversation_store,
+        model=llm_model,
+        growth=turn_growth,
+        cost_usd=cost_delta,
+        priced=priced,
+        project_id=committed_project_id or "",
     )
     return _priced_cost_for_display(new_current)
 
@@ -4325,11 +4375,11 @@ def _persist_native_cumulative_usage(
     ):
         return None
 
-    # Deliberately a FRESH read — never a caller-supplied row. This row is the
-    # baseline for the monotonic clamps and the daily-rollup delta below, and
-    # ``set_session_usage`` rewrites the whole usage JSON; a row read earlier
-    # in the request would widen the forged-low-report race window and could
-    # overwrite a concurrent report's growth with stale state.
+    has_cost_complete = "cost_complete" in data
+    if has_cost_complete and type(data["cost_complete"]) is not bool:
+        raise OmnigentError("cost_complete must be a bool", code=ErrorCode.INVALID_INPUT)
+    cost_complete_flag = bool(data["cost_complete"]) if has_cost_complete else False
+
     conv = conversation_store.get_conversation(session_id)
     harness = _resolve_harness(conv) if conv else None
     is_pi = harness == "pi-native"
@@ -4338,108 +4388,10 @@ def _persist_native_cumulative_usage(
         cost = None
     if is_pi and cost is None and policy_cost is None and not any((cin, cout, tokens_by_model)):
         return None
-    current: dict[str, Any] = dict(conv.session_usage) if conv and conv.session_usage else {}
-    # Native usage is cumulative (SET semantics), so the per-turn delta
-    # for the daily rollup is new_total - old_total. Capture the old
-    # cumulative + enforcement costs before the fields below overwrite them.
-    # Both are clamped MONOTONIC below (a write may only raise them): the
-    # ``external_session_usage`` event is posted with the session owner's own
-    # bearer token (the forwarder uses no privileged identity), so a client
-    # could otherwise replay it with a falsified low cost to reset the gate's
-    # cost to ~0 (disabling the budget DENY/ASK) and drive the daily rollup
-    # delta negative (clawing back already-spent budget). Monotonicity makes a
-    # downward report a no-op, so the worst a forged post can do is leave the
-    # figure unchanged. (See also the runner-token guard on cost_control.*
-    # label writes — usage was the missing half.)
-    if "cost_complete" in data:
-        if type(data["cost_complete"]) is not bool:
-            raise OmnigentError("cost_complete must be a bool", code=ErrorCode.INVALID_INPUT)
-        current["native_cost_complete"] = data["cost_complete"] and cost is not None
-    else:
-        current.pop("native_cost_complete", None)
-    old_cost = float(current.get("total_cost_usd", 0.0) or 0.0)
-    old_policy_cost = float(current.get("policy_cost_usd", 0.0) or 0.0)
-    # Old cumulative token totals, captured before the overwrites below so
-    # per-model attribution can add only this report's growth (new - old).
-    old_tokens = {key: int(current.get(key, 0) or 0) for key in _MODEL_TOKEN_KEYS}
-    # The BILLING baseline: a per-bucket high-water mark, kept apart from the
-    # displayed (SET) counters above. Growth is measured from the mark, so a
-    # replayed or rebased report below it bills nothing, and the count coming
-    # back up is not charged a second time.
-    billed_tokens = _parse_token_buckets(current.get("native_billed_tokens"))
-    if not billed_tokens:
-        # A session persisted before this build has counters and a cost but no
-        # mark. Seed it from those counters, so upgrading neither bills the
-        # history again nor charges it once a price appears. A brand-new
-        # session's counters are zero, so it still records its first report in
-        # full.
-        billed_tokens = dict(old_tokens)
-    # Whether this session already carries usage from before this build: the
-    # first report of such a session adopts its totals instead of backfilling
-    # history into the current hour.
-    had_recorded_usage = _had_recorded_usage(current, old_cost)
-    # Baseline for the per-model token growth a Claude host reports with its
-    # cost: cumulative per model, so a retried or repeated post adds nothing.
-    old_tokens_by_model = _parse_tokens_by_model(current.get("native_tokens_by_model"))
-    if cin is not None:
-        # The reported input total is INCLUSIVE of cached tokens (codex's
-        # ``inputTokens`` counts cache reads). Split the cached portion into
-        # its own bucket so compute_llm_cost prices it at the cache-read rate;
-        # ``input_tokens`` keeps only the non-cached remainder (its contract).
-        # Clamp cached to the total so a malformed report never makes
-        # ``input_tokens`` negative.
-        if ccache is None:
-            # Cumulative cache counts never shrink: a report that omits the
-            # field keeps the persisted split instead of re-billing earlier
-            # cache reads at the full input rate.
-            ccache = int(current.get("cache_read_input_tokens", 0) or 0)
-        cached = min(int(ccache), int(cin))
-        if int(ccache) > int(cin):
-            # Reported or carried cache reads exceed the input total; surface it
-            # so operators can spot a malformed or shrunken cumulative report
-            # instead of silently clamping.
-            _logger.warning(
-                "Cumulative cache reads (%d) exceed the reported input total (%d) "
-                "for session %r; clamping cache reads to the input total.",
-                int(ccache),
-                int(cin),
-                session_id,
-            )
-        current["cache_read_input_tokens"] = cached
-        current["input_tokens"] = int(cin) - cached
-    if cout is not None:
-        current["output_tokens"] = cout
-    if cin is not None or cout is not None:
-        # ``total_tokens`` reflects the full input (non-cached + cached) plus
-        # output, so the split above doesn't shrink the displayed total.
-        current["total_tokens"] = (
-            int(current.get("input_tokens", 0))
-            + int(current.get("cache_read_input_tokens", 0))
-            + int(current.get("output_tokens", 0))
-        )
 
-    # Resolve the model for per-model attribution on any broadcast that carries
-    # tokens OR a priced cost — both the token-pricing branch and the per-model
-    # attribution below need it. A cost-only broadcast must resolve it too:
-    # claude-native forwards Claude Code's statusLine total (S) with NO token
-    # counts, so gating model resolution on tokens alone dropped that cost from
-    # ``by_model`` entirely — the per-model TOKEN USAGE view undercounted the
-    # session total by every native (sub-)agent's spend, while the flat
-    # ``total_cost_usd`` (and the Session-cost badge) still included it.
-    # Priority mirrors the relay path's ``_accumulate_session_usage``: the
-    # event's ``model`` (the statusLine's active model, forwarded alongside the
-    # cost) wins, then the session's ``model_override`` (the forwarder mirrors
-    # in-pane /model switches there), then the agent spec's static model.
-    # Computed once out of the pricing-only branch so attribution works even on
-    # an unpriced turn. (The agent-cache lookup in ``_resolve_llm_model`` is
-    # memoized, so resolving on cost-only polls is cheap.)
+    # Resolve model and catalog pricing before acquiring the row lock so no
+    # config or catalog lookup runs inside the metadata write transaction.
     has_tokens = cin is not None or cout is not None
-    # Whether THIS report's growth carries a cost. A reported cumulative cost
-    # covers it; so does a price for the model its tokens are priced with.
-    # Anything else records the growth as an unpriced row the board can fill
-    # once a price exists.
-    price_ref = "provider" if cost is not None else None
-    growth_priced = cost is not None
     needs_model = has_tokens or cost is not None
     model_name = (
         (
@@ -4450,168 +4402,202 @@ def _persist_native_cumulative_usage(
         if needs_model
         else None
     )
-    if cost is not None:
-        # Monotonic: a reported total below the persisted one is ignored.
-        current["total_cost_usd"] = max(old_cost, float(cost))
-    elif has_tokens:
-        if isinstance(model_name, str) and model_name:
-            from omnigent.llms.context_window import (
-                compute_llm_cost,
-                fetch_model_pricing_with_provider,
-            )
-            from omnigent.onboarding.provider_config import load_config
-
-            harness, provider_entry = _resolve_session_pricing_context(conv)
-            provider_config = load_config() if provider_entry is None else None
-            pricing = fetch_model_pricing_with_provider(
-                model_name,
-                provider_config=provider_config,
-                harness=harness,
-                provider_entry=provider_entry,
-            )
-            if pricing is not None:
-                # PER GROWTH, not the running total: this report's token growth
-                # is priced at the price in force now, so a mid-session model
-                # switch or a model that gains a price never reprices earlier
-                # usage. At a fixed price and model this equals pricing the
-                # running total, because compute_llm_cost is linear in each
-                # count. Growth is measured from the monotonic billing mark, so
-                # a lower report bills nothing and the count coming back up
-                # bills nothing either — a replayed total cannot double charge.
-                growth = {
-                    key: max(0, int(current.get(key, 0) or 0) - billed_tokens.get(key, 0))
-                    for key in _MODEL_TOKEN_KEYS
-                }
-                current["total_cost_usd"] = old_cost + compute_llm_cost(growth, pricing)
-                price_ref = pricing.price_ref
-                growth_priced = True
-
-    clear_unpriced_zero = (
-        is_pi
-        and not growth_priced
-        and current.get("total_cost_usd") == 0
-        and any(
-            int(current.get(key, 0) or 0) > billed_tokens.get(key, 0) for key in _MODEL_TOKEN_KEYS
+    resolved_pricing = None
+    if cost is None and has_tokens and isinstance(model_name, str) and model_name:
+        from omnigent.llms.context_window import (
+            compute_llm_cost,
+            fetch_model_pricing_with_provider,
         )
-    )
-    if clear_unpriced_zero:
-        current.pop("total_cost_usd")
+        from omnigent.onboarding.provider_config import load_config
 
-    if has_tokens:
-        # Advance the billing mark unconditionally: an unpriced growth is
-        # recorded once, in its own hourly row, and must not be charged later
-        # when a price appears (design §2.10 — only the fill reaches it).
-        current["native_billed_tokens"] = {
-            key: max(int(current.get(key, 0) or 0), billed_tokens.get(key, 0))
-            for key in _MODEL_TOKEN_KEYS
-        }
+        harness, provider_entry = _resolve_session_pricing_context(conv)
+        provider_config = load_config() if provider_entry is None else None
+        resolved_pricing = fetch_model_pricing_with_provider(
+            model_name,
+            provider_config=provider_config,
+            harness=harness,
+            provider_entry=provider_entry,
+        )
+    else:
+        from omnigent.llms.context_window import compute_llm_cost
 
-    # ADD this report's growth (new - old) to the active model, not the whole
-    # cumulative total, so per-model buckets sum to the flat total across model
-    # switches. Clamp >= 0 so a lowered report never claws a bucket back (flat
-    # tokens are SET not clamped, so buckets can exceed them then — fail-safe).
-    if isinstance(model_name, str) and model_name:
-        if is_pi and isinstance(by_model := current.get("by_model"), dict):
-            _, _, bare = model_name.partition("/")
-            qualified_bucket = by_model.get(model_name)
-            # Repair the old split only when the qualified startup bucket is
-            # empty and there is no other provider for the same bare id.
-            if (
-                bare in by_model
-                and isinstance(qualified_bucket, dict)
-                and not any(qualified_bucket.values())
-                and sum(key.partition("/")[2] == bare for key in by_model) == 1
-            ):
-                by_model[model_name] = by_model.pop(bare)
-        bucket = _model_usage_bucket(current, model_name)
-        for key in _MODEL_TOKEN_KEYS:
-            if key in current:
-                bucket[key] = int(bucket.get(key, 0)) + max(0, int(current[key]) - old_tokens[key])
-        if clear_unpriced_zero and bucket.get("total_cost_usd") == 0:
-            bucket.pop("total_cost_usd")
-        if "total_cost_usd" in current and (not is_pi or growth_priced):
-            bucket["total_cost_usd"] = float(bucket.get("total_cost_usd", 0.0)) + max(
-                0.0, float(current["total_cost_usd"]) - old_cost
+    def _apply_native_update(
+        existing: dict[str, Any],
+    ) -> tuple[
+        dict[str, Any],
+        tuple[float, dict[str, int], bool, str | None, dict[str, TokenGrowth]],
+    ]:
+        current = dict(existing)
+        if has_cost_complete:
+            current["native_cost_complete"] = cost_complete_flag and cost is not None
+        else:
+            current.pop("native_cost_complete", None)
+        old_cost = float(current.get("total_cost_usd", 0.0) or 0.0)
+        old_policy_cost = float(current.get("policy_cost_usd", 0.0) or 0.0)
+        old_tokens = {key: int(current.get(key, 0) or 0) for key in _MODEL_TOKEN_KEYS}
+        billed_tokens = _parse_token_buckets(current.get("native_billed_tokens"))
+        if not billed_tokens:
+            billed_tokens = dict(old_tokens)
+        had_recorded_usage = _had_recorded_usage(current, old_cost)
+        old_tokens_by_model = _parse_tokens_by_model(current.get("native_tokens_by_model"))
+        if cin is not None:
+            effective_ccache = (
+                int(current.get("cache_read_input_tokens", 0) or 0)
+                if ccache is None
+                else int(ccache)
+            )
+            cached = min(effective_ccache, int(cin))
+            if effective_ccache > int(cin):
+                _logger.warning(
+                    "Cumulative cache reads (%d) exceed the reported input total (%d) "
+                    "for session %r; clamping cache reads to the input total.",
+                    effective_ccache,
+                    int(cin),
+                    session_id,
+                )
+            current["cache_read_input_tokens"] = cached
+            current["input_tokens"] = int(cin) - cached
+        if cout is not None:
+            current["output_tokens"] = cout
+        if cin is not None or cout is not None:
+            current["total_tokens"] = (
+                int(current.get("input_tokens", 0))
+                + int(current.get("cache_read_input_tokens", 0))
+                + int(current.get("output_tokens", 0))
             )
 
-    # Enforcement value (claude-native display/policy split). Stored
-    # separately from the displayed ``total_cost_usd`` so the gate can read
-    # the real-time figure (incl. in-flight sub-agent spend) while the badge
-    # shows the frozen statusLine total. Monotonic, like total_cost_usd: this
-    # is the value the cost-budget gate actually reads, so a forged low report
-    # must never lower it. When an in-flight estimate later resolves below a
-    # prior peak the clamp keeps the peak — conservative (the gate errs toward
-    # MORE enforcement, never less), which is the safe direction for a budget.
-    if policy_cost is not None:
-        current["policy_cost_usd"] = max(old_policy_cost, float(policy_cost))
-    if subagent_costs:
-        stored = current.get("subagent_costs_usd")
-        merged: dict[str, float] = dict(stored) if isinstance(stored, dict) else {}
-        for child_id, child_cost in subagent_costs.items():
-            # Past the cap, new children stay unestimated; known ones keep updating.
-            if child_id in merged or len(merged) < _MAX_SUBAGENT_COSTS:
-                merged[child_id] = max(float(merged.get(child_id, 0.0)), child_cost)
-        current["subagent_costs_usd"] = merged
-
-    # Per-model token growth a Claude host reports alongside its cost. The
-    # baseline is monotonic per model, so a retried post adds nothing and a
-    # shrunken report (a ``/clear``) contributes no negative growth.
-    token_growth_by_model: dict[str, TokenGrowth] = {}
-    if tokens_by_model:
-        if not old_tokens_by_model and had_recorded_usage:
-            # An existing session upgraded to this build: its usage predates the
-            # hourly table, and there is no history to take (design §2.7 closes
-            # the hours at install). Adopt the reported totals as the baseline
-            # and record no token growth for this report, so history is not
-            # backfilled into the current hour.
-            current["native_tokens_by_model"] = {
-                token_model: {key: counts.get(key, 0) for key in _USAGE_HOUR_TOKEN_KEYS}
-                for token_model, counts in tokens_by_model.items()
+        price_ref = "provider" if cost is not None else None
+        growth_priced = cost is not None
+        if cost is not None:
+            current["total_cost_usd"] = max(old_cost, float(cost))
+        elif has_tokens and resolved_pricing is not None:
+            growth = {
+                key: max(0, int(current.get(key, 0) or 0) - billed_tokens.get(key, 0))
+                for key in _MODEL_TOKEN_KEYS
             }
-        else:
-            merged_baseline = dict(old_tokens_by_model)
-            for token_model, counts in tokens_by_model.items():
-                prior = old_tokens_by_model.get(token_model, {})
-                if prior and _recorded_token_total(counts) < _recorded_token_total(prior):
-                    # The transcript ledger restarted below the persisted
-                    # baseline — a cross-host reconstruction replays history
-                    # without usage. Rebase this model to zero so the new
-                    # transcript's tokens are recorded rather than masked; the
-                    # billing mark above keeps the money from being recharged.
-                    prior = {}
-                token_growth_by_model[token_model] = TokenGrowth(
-                    input_tokens=max(
-                        0, counts.get("input_tokens", 0) - prior.get("input_tokens", 0)
-                    ),
-                    cached_tokens=max(
-                        0, counts.get("cached_tokens", 0) - prior.get("cached_tokens", 0)
-                    ),
-                    cache_write_tokens=max(
-                        0,
-                        counts.get("cache_write_tokens", 0) - prior.get("cache_write_tokens", 0),
-                    ),
-                    output_tokens=max(
-                        0, counts.get("output_tokens", 0) - prior.get("output_tokens", 0)
-                    ),
-                    total_tokens=max(
-                        0, counts.get("total_tokens", 0) - prior.get("total_tokens", 0)
-                    ),
-                )
-                merged_baseline[token_model] = {
-                    key: max(counts.get(key, 0), prior.get(key, 0))
-                    for key in _USAGE_HOUR_TOKEN_KEYS
-                }
-            current["native_tokens_by_model"] = merged_baseline
+            current["total_cost_usd"] = old_cost + compute_llm_cost(growth, resolved_pricing)
+            price_ref = resolved_pricing.price_ref
+            growth_priced = True
 
-    conversation_store.set_session_usage(session_id, current)
-    # Per-user daily rollup. Native reports cumulative totals, so the turn's
-    # delta is the increase in cumulative cost. Uses the authoritative
-    # ``total_cost_usd`` (= statusLine S), NOT ``policy_cost_usd`` — the
-    # daily report must reflect real spend, not the real-time gate estimate.
-    new_cost = float(current.get("total_cost_usd", 0.0) or 0.0)
-    # Non-negative by the monotonic clamp above; ``max(0.0, ...)`` keeps the
-    # daily rollup from ever being clawed back even if that invariant changes.
-    cost_growth = max(0.0, new_cost - old_cost)
+        clear_unpriced_zero = (
+            is_pi
+            and not growth_priced
+            and current.get("total_cost_usd") == 0
+            and any(
+                int(current.get(key, 0) or 0) > billed_tokens.get(key, 0)
+                for key in _MODEL_TOKEN_KEYS
+            )
+        )
+        if clear_unpriced_zero:
+            current.pop("total_cost_usd")
+
+        if has_tokens:
+            current["native_billed_tokens"] = {
+                key: max(int(current.get(key, 0) or 0), billed_tokens.get(key, 0))
+                for key in _MODEL_TOKEN_KEYS
+            }
+
+        if isinstance(model_name, str) and model_name:
+            if is_pi and isinstance(by_model := current.get("by_model"), dict):
+                _, _, bare = model_name.partition("/")
+                qualified_bucket = by_model.get(model_name)
+                if (
+                    bare in by_model
+                    and isinstance(qualified_bucket, dict)
+                    and not any(qualified_bucket.values())
+                    and sum(key.partition("/")[2] == bare for key in by_model) == 1
+                ):
+                    by_model[model_name] = by_model.pop(bare)
+            bucket = _model_usage_bucket(current, model_name)
+            for key in _MODEL_TOKEN_KEYS:
+                if key in current:
+                    bucket[key] = int(bucket.get(key, 0)) + max(
+                        0, int(current[key]) - old_tokens[key]
+                    )
+            if clear_unpriced_zero and bucket.get("total_cost_usd") == 0:
+                bucket.pop("total_cost_usd")
+            if "total_cost_usd" in current and (not is_pi or growth_priced):
+                bucket["total_cost_usd"] = float(bucket.get("total_cost_usd", 0.0)) + max(
+                    0.0, float(current["total_cost_usd"]) - old_cost
+                )
+
+        if policy_cost is not None:
+            current["policy_cost_usd"] = max(old_policy_cost, float(policy_cost))
+        if subagent_costs:
+            stored = current.get("subagent_costs_usd")
+            merged: dict[str, float] = dict(stored) if isinstance(stored, dict) else {}
+            for child_id, child_cost in subagent_costs.items():
+                if child_id in merged or len(merged) < _MAX_SUBAGENT_COSTS:
+                    merged[child_id] = max(float(merged.get(child_id, 0.0)), child_cost)
+            current["subagent_costs_usd"] = merged
+
+        token_growth_by_model: dict[str, TokenGrowth] = {}
+        if tokens_by_model:
+            if not old_tokens_by_model and had_recorded_usage:
+                current["native_tokens_by_model"] = {
+                    token_model: {key: counts.get(key, 0) for key in _USAGE_HOUR_TOKEN_KEYS}
+                    for token_model, counts in tokens_by_model.items()
+                }
+            else:
+                merged_baseline = dict(old_tokens_by_model)
+                for token_model, counts in tokens_by_model.items():
+                    prior = old_tokens_by_model.get(token_model, {})
+                    if prior and _recorded_token_total(counts) < _recorded_token_total(prior):
+                        prior = {}
+                    token_growth_by_model[token_model] = TokenGrowth(
+                        input_tokens=max(
+                            0, counts.get("input_tokens", 0) - prior.get("input_tokens", 0)
+                        ),
+                        cached_tokens=max(
+                            0, counts.get("cached_tokens", 0) - prior.get("cached_tokens", 0)
+                        ),
+                        cache_write_tokens=max(
+                            0,
+                            counts.get("cache_write_tokens", 0)
+                            - prior.get("cache_write_tokens", 0),
+                        ),
+                        output_tokens=max(
+                            0, counts.get("output_tokens", 0) - prior.get("output_tokens", 0)
+                        ),
+                        total_tokens=max(
+                            0, counts.get("total_tokens", 0) - prior.get("total_tokens", 0)
+                        ),
+                    )
+                    merged_baseline[token_model] = {
+                        key: max(counts.get(key, 0), prior.get(key, 0))
+                        for key in _USAGE_HOUR_TOKEN_KEYS
+                    }
+                current["native_tokens_by_model"] = merged_baseline
+
+        new_cost = float(current.get("total_cost_usd", 0.0) or 0.0)
+        cost_growth = max(0.0, new_cost - old_cost)
+        return current, (
+            cost_growth,
+            billed_tokens,
+            growth_priced,
+            price_ref,
+            token_growth_by_model,
+        )
+
+    committed = conversation_store.update_session_usage_atomic(
+        session_id,
+        _apply_native_update,
+    )
+    if committed is None:
+        fallback_current, _ = _apply_native_update({})
+        return _priced_cost_for_display(fallback_current)
+
+    (
+        current,
+        committed_project_id,
+        (
+            cost_growth,
+            billed_tokens,
+            growth_priced,
+            price_ref,
+            token_growth_by_model,
+        ),
+    ) = committed
     _record_daily_cost(conv, cost_growth, conversation_store)
     # The whole hourly-recording operation is guarded here as well as inside
     # itself: a bookkeeping write must never fail a turn whose usage and cost
@@ -4628,6 +4614,7 @@ def _persist_native_cumulative_usage(
             price_ref=price_ref,
             tokens_by_model_reported=bool(tokens_by_model),
             token_growth_by_model=token_growth_by_model,
+            project_id=committed_project_id or "",
         )
     except Exception:  # noqa: BLE001 — the turn continues without hourly rows
         _logger.warning("usage_hours recording failed; continuing the turn", exc_info=True)

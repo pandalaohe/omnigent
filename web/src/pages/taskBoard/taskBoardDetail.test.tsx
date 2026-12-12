@@ -1,5 +1,14 @@
 import userEvent from "@testing-library/user-event";
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
@@ -10,6 +19,8 @@ import { boardGroupColors, boardSessionRows } from "./taskBoardSessionData";
 import type { BoardSession } from "./taskBoardNative";
 import type * as TaskBoardNative from "./taskBoardNative";
 import type { SourceCache } from "./taskBoardSnapshotData";
+import { isLookupSummary, markLookupSummary } from "./taskBoardCardData";
+import { useTaskLookup } from "./TaskBoardCardBlocks";
 
 const detailRows = vi.hoisted(() => ({ rows: [] as BoardSession[] }));
 vi.mock("./taskBoardNative", async (importOriginal) => ({
@@ -121,12 +132,28 @@ const other: BoardTask = {
   title: "Upstream task",
   "omnigent.ai:source": "example",
 };
+function markedSummary(): BoardTask {
+  const summary: BoardTask = {
+    uid: "looked",
+    title: "Looked up",
+    "omnigent.ai:source": "example",
+    progress: "in-process",
+    "omnigent.ai:sourceDisplay": {
+      version: 1,
+      sessions: [{ id: "s", status: "running" } as unknown as DisplaySession],
+    },
+  };
+  markLookupSummary(summary);
+  return summary;
+}
 function mount(
   current = task,
   selectedSessionId?: string,
   native: boolean | BoardSession[] = false,
   allTasks = [current, other],
   inSidePanel = false,
+  withCache = true,
+  seed?: (client: QueryClient) => void,
 ) {
   const cache = {
     display: { version: 1, asOf, timeZone: "UTC", checkHosts: ["workstation", "other-host"] },
@@ -134,6 +161,7 @@ function mount(
   const onSelect = vi.fn(),
     onClose = vi.fn();
   const client = new QueryClient();
+  seed?.(client);
   client.setQueryData(["taskBoard", "system"], {
     hosts: [
       { host_id: "station", name: "station.example.test" },
@@ -154,7 +182,7 @@ function mount(
                 ? [{ id: "session-1", title: "Session 1", status: "idle", archived: true }]
                 : []
           }
-          sourceCache={cache}
+          sourceCache={withCache ? cache : undefined}
           onSelect={onSelect}
           onClose={onClose}
           selectedSessionId={selectedSessionId}
@@ -170,7 +198,9 @@ it("renders distinct current, need and next, estimated sessions-first cost, chec
   expect(container.querySelector(".tb-dc-group-badge")?.textContent).toBe("ENG");
   expect(screen.getByText("Decision required")).toBeTruthy();
   expect(screen.getByText("Next work")).toBeTruthy();
-  expect(screen.getByText("$0.06")).toBeTruthy();
+  expect(
+    within(container.querySelector(".tb-dc-tiles") as HTMLElement).getByText("$0.06"),
+  ).toBeTruthy();
   expect(screen.queryByText("$999.00")).toBeNull();
   expect(container.querySelector(".tb-dc-tile.failed")?.textContent).toContain("0 items");
   expect(container.querySelector(".tb-dc-tile.failed")?.textContent).toContain(
@@ -182,21 +212,79 @@ it("renders distinct current, need and next, estimated sessions-first cost, chec
   expect(container.querySelector("blockquote")?.textContent).toContain("<script>example</script>");
   expect(container.querySelector("script")).toBeNull();
 });
-it("excludes the expanded session from the three-session footer and avoids inventing source-only exits", () => {
+it("opens a lookup summary whose source sessions are slim without crashing", () => {
+  const summary = markedSummary();
+  const { container } = mount(summary, undefined, false, [summary]);
+  expect(container.querySelector(".tb-dc-title")?.textContent).toBe("Looked up");
+});
+it("waits for the item read before looking up shown relations", () => {
+  const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise(() => {}));
+  const parent: BoardTask = {
+    uid: "parent",
+    title: "Parent",
+    "omnigent.ai:source": "example",
+    relatedTo: { far: { relation: { child: true } } },
+  };
+  mount(parent, undefined, false, [parent], false, false);
+  const urls = fetchSpy.mock.calls.map(([input]) => String(input));
+  expect(urls.some((url) => url.includes("/v1/me/tasks/item"))).toBe(true);
+  expect(urls.some((url) => url.includes("/v1/me/tasks/lookup"))).toBe(false);
+  fetchSpy.mockRestore();
+});
+it("keeps a refreshed lookup result openable", async () => {
+  const titles = ["First", "Second"];
+  vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+    Response.json({
+      entries: [{ uid: "far", title: titles.shift(), "omnigent.ai:source": "example" }],
+    }),
+  );
+  const client = new QueryClient();
+  const refs = [{ source: "example", uid: "far" }];
+  const { result } = renderHook(() => useTaskLookup(refs), {
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    ),
+  });
+  await waitFor(() => expect(result.current.data?.[0]?.title).toBe("First"));
+  await act(() => client.invalidateQueries({ queryKey: ["taskBoard", "lookup"] }));
+  await waitFor(() => expect(result.current.data?.[0]?.title).toBe("Second"));
+  expect(isLookupSummary(result.current.data?.[0])).toBe(true);
+  vi.restoreAllMocks();
+});
+it("waits for a stale item's refetch before looking up shown relations", () => {
+  const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise(() => {}));
+  const parent: BoardTask = {
+    uid: "parent",
+    title: "Parent",
+    "omnigent.ai:source": "example",
+    relatedTo: { far: { relation: { child: true } } },
+  };
+  mount(parent, undefined, false, [parent], false, false, (client) =>
+    client.setQueryData(
+      ["taskBoard", "item", "example", "parent", undefined, undefined, undefined],
+      parent,
+      { updatedAt: 1 },
+    ),
+  );
+  const urls = fetchSpy.mock.calls.map(([input]) => String(input));
+  expect(urls.some((url) => url.includes("/v1/me/tasks/item"))).toBe(true);
+  expect(urls.some((url) => url.includes("/v1/me/tasks/lookup"))).toBe(false);
+  fetchSpy.mockRestore();
+});
+it("lists every linked session, the selected one included, and invents no source-only exits", () => {
   const { container } = mount(task, "session-0");
   expect(container.querySelector(".tb-dc-now")).toBeNull();
-  const footer = container.querySelector(".tb-dc-sessions") as HTMLElement;
-  expect(within(footer).queryByText("Session 0")).toBeNull();
-  expect(footer.querySelectorAll("li")).toHaveLength(3);
-  expect(footer.querySelector("a")).toBeNull();
+  const block = container.querySelector(".tb-card-sessions") as HTMLElement;
+  expect(within(block).getByText("Session 0")).toBeTruthy();
+  expect(block.querySelectorAll("li")).toHaveLength(5);
+  expect(block.querySelector("a")).toBeNull();
 });
-it("selects scoped relations, pages four at a time and closes without executing actions", () => {
+it("selects scoped relations, lists up to ten per side and closes without executing actions", () => {
   const { container, onSelect, onClose } = mount();
-  expect(container.querySelectorAll(".tb-dc-relation")).toHaveLength(4);
+  expect(container.querySelectorAll(".tb-card-rel")).toHaveLength(5);
+  expect(container.querySelector(".tb-card-more")).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: /Upstream task/ }));
   expect(onSelect).toHaveBeenCalledWith(other);
-  fireEvent.click(screen.getByRole("button", { name: "Next page" }));
-  expect(container.querySelectorAll(".tb-dc-relation")).toHaveLength(1);
   fireEvent.click(screen.getByRole("button", { name: "Close" }));
   expect(onClose).toHaveBeenCalledOnce();
 });
@@ -231,7 +319,7 @@ it("keeps missing cost absent and known zero visible without empty footer scaffo
 it("opens a real session outside the board frame in a new tab", () => {
   window.history.replaceState({}, "", "/frame/task-board");
   const { container } = mount(task, "session-0", true);
-  const link = container.querySelector(".tb-dc-sessions a");
+  const link = container.querySelector(".tb-card-sessions a");
   expect(link?.getAttribute("href")).toBe("/c/session-1");
   expect(link?.getAttribute("target")).toBe("_blank");
   expect(link?.getAttribute("rel")).toContain("noopener");
@@ -260,15 +348,19 @@ it.each(["next", "first"])(
       relatedTo: { right: { relation: { [relation]: true, "omnigent.ai:depends-on": true } } },
     };
     const right: BoardTask = { uid: "right", title: "Right", "omnigent.ai:source": "example" };
+    const kinds = (root: HTMLElement) =>
+      [...root.querySelectorAll(".tb-card-rel-kind")].map((node) => node.textContent);
     const view = mount(left, undefined, false, [left, right]);
     const forward = relation === "next";
-    expect(screen.getByText(forward ? "Successor" : "Predecessor")).toBeTruthy();
-    expect(screen.getByText("Depends on")).toBeTruthy();
-    expect(view.container.querySelectorAll(".tb-dc-relation")).toHaveLength(2);
+    expect(kinds(view.container)).toEqual(
+      forward ? ["Depends on 1", "Next 1"] : ["Previous 1", "Depends on 1"],
+    );
+    expect(view.container.querySelectorAll(".tb-card-rel")).toHaveLength(2);
     view.unmount();
-    mount(right, undefined, false, [left, right]);
-    expect(screen.getByText(forward ? "Predecessor" : "Successor")).toBeTruthy();
-    expect(screen.getByText("Blocking")).toBeTruthy();
+    const back = mount(right, undefined, false, [left, right]);
+    expect(kinds(back.container)).toEqual(
+      forward ? ["Previous 1", "Blocks 1"] : ["Next 1", "Blocks 1"],
+    );
     window.history.replaceState({}, "", "/");
   },
 );
@@ -329,7 +421,7 @@ it("shares full-board collision colours even without sessions, and separates log
   expect(
     container.querySelector(".tb-dc-axis .tb-agent-logo.compact svg")?.getAttribute("width"),
   ).toBe("11");
-  expect(container.querySelector(".tb-dc-sessions .tb-identity-mark")).toBeTruthy();
+  expect(container.querySelectorAll(".tb-card-sessions li").length).toBeGreaterThan(0);
   unmount();
   const empty = {
     ...second,
@@ -488,7 +580,7 @@ it("activates artifact copy by keyboard and hides placeholder path actions", asy
   expect(writeText).toHaveBeenCalledTimes(2);
 });
 
-it("offers file-panel navigation only on the matching linked session and copies the full host", async () => {
+it("offers a file check only on a known host and copies the full host", async () => {
   const { TaskSourceDetails } = await import("./TaskSourceDetails");
   const host = "workstation.example.test";
   const writeText = vi.fn().mockResolvedValue(undefined);
@@ -510,8 +602,9 @@ it("offers file-panel navigation only on the matching linked session and copies 
       />
     </MemoryRouter>,
   );
-  const panelLink = screen.getByRole("link", { name: "Open file in panel" });
-  expect(panelLink).toHaveAttribute("href", "/c/linked?file=%2Fworkspace%2Fnotes.md");
+  // The panel link appears only after a click checks the file (taskFileState.test.tsx).
+  expect(screen.queryByRole("link", { name: "Open file in panel" })).toBeNull();
+  expect(screen.getAllByRole("button", { name: "Open" })).toHaveLength(1);
   const matching = screen.getByTitle(`${host}:/workspace/notes.md`);
   expect(within(matching).getByText("bench")).toHaveAttribute("title", host);
   expect(screen.getByTitle("desk.example.test:/workspace/notes.md")).toBeTruthy();
@@ -547,7 +640,7 @@ it("keeps the indexed mirrored request after loading detail and rejects file lin
       id: "session-0",
       status: "running",
       host_id: "station",
-      liveness: { hostId: "station", runnerOnline: true, hostOnline: true },
+      hostObservation: { hostId: "station", runnerOnline: true, hostOnline: true },
       pending_approval_ids: ["question"],
       pending_elicitations: [
         {
@@ -615,7 +708,7 @@ it("does not open files via an explicitly disconnected session after fetching de
         id: "session-0",
         status: "running",
         host_id: "station",
-        liveness: { hostId: "station", runnerOnline: false, hostOnline: false },
+        hostObservation: { hostId: "station", runnerOnline: false, hostOnline: false },
       },
     ],
     [current],
@@ -623,4 +716,109 @@ it("does not open files via an explicitly disconnected session after fetching de
   );
   expect(screen.queryByRole("link", { name: "Open file in panel" })).toBeNull();
   expect(screen.getByTitle("station.example.test:/workspace/a.md")).toBeTruthy();
+});
+
+it("clips wide key and series in header while visibly showing full text and description in card", () => {
+  const longKey = "网站首页改版第二阶段-导航";
+  const longSeries = "任务看板重设计第四步骤扩展";
+  const wideTask = {
+    ...task,
+    "omnigent.ai:key": longKey,
+    "omnigent.ai:group": {
+      id: "ser-wide",
+      name: longSeries,
+      description: "Full series description text",
+    },
+    "omnigent.ai:sourceDisplay": {
+      ...task["omnigent.ai:sourceDisplay"]!,
+      identity: {
+        ...task["omnigent.ai:sourceDisplay"]!.identity!,
+        key: longKey,
+        groupLabel: longSeries,
+      },
+    },
+  };
+  mount(wideTask, undefined, [], [wideTask], true);
+  expect(screen.getByText("网站首页改版第二阶…")).toBeVisible();
+  expect(screen.getAllByText("任务看板重设计第四…").length).toBeGreaterThan(0);
+  expect(screen.getByText(longKey)).toBeVisible();
+  expect(screen.getByText(longSeries)).toBeVisible();
+  expect(screen.getByText("Full series description text")).toBeVisible();
+});
+
+it("preserves explicit hex-like user key and series labels in the card", () => {
+  const hexLabel = "0123456789abcdef";
+  const hexTask = {
+    ...task,
+    "omnigent.ai:key": hexLabel,
+    "omnigent.ai:group": { id: "ser-hex", name: hexLabel },
+    "omnigent.ai:sourceDisplay": {
+      ...task["omnigent.ai:sourceDisplay"]!,
+      identity: {
+        ...task["omnigent.ai:sourceDisplay"]!.identity!,
+        key: hexLabel,
+        groupLabel: hexLabel,
+      },
+    },
+  };
+  mount(hexTask, undefined, [], [hexTask], true);
+  expect(screen.getAllByText(hexLabel).length).toBeGreaterThanOrEqual(2);
+});
+
+it("renders close-time checklist snapshot on closed native cards and percent fallback on reported cards", () => {
+  const closedNative: BoardTask = {
+    uid: "native-done",
+    title: "Closed native work",
+    progress: "completed",
+    "omnigent.ai:source": "native",
+    "omnigent.ai:history": [
+      {
+        id: "close-1",
+        time: "2026-12-08T05:00:00Z",
+        kind: "closed",
+        checklist: [
+          { id: "c1", text: "Unit checks green", done: true, state: "done", evidence: "ok" },
+          { id: "c2", text: "Follow-up doc", done: false, state: "open", evidence: null },
+        ],
+      },
+    ],
+  };
+  mount(closedNative, undefined, false, [closedNative]);
+  const block = screen.getByRole("region", { name: "Checklist at close" });
+  expect(within(block).getByText("1/2")).toBeTruthy();
+  expect(within(block).getByText("Unit checks green")).toBeTruthy();
+  expect(within(block).getByText("ok")).toBeTruthy();
+  expect(within(block).getByText("Follow-up doc")).toBeTruthy();
+
+  cleanup();
+  const emptyCloseNative: BoardTask = {
+    uid: "native-empty",
+    title: "Closed native with empty list",
+    progress: "completed",
+    "omnigent.ai:source": "native",
+    "omnigent.ai:history": [
+      { id: "close-2", time: "2026-12-08T05:00:00Z", kind: "closed", checklist: [] },
+    ],
+  };
+  mount(emptyCloseNative, undefined, false, [emptyCloseNative]);
+  expect(
+    within(screen.getByRole("region", { name: "Checklist at close" })).getByText(
+      "No checklist items at close.",
+    ),
+  ).toBeTruthy();
+
+  cleanup();
+  const percentOnlyReported: BoardTask = {
+    uid: "rep-pct",
+    title: "Legacy reporter task",
+    progress: "in-process",
+    percentComplete: 75,
+    "omnigent.ai:source": "example",
+  };
+  mount(percentOnlyReported, undefined, false, [percentOnlyReported]);
+  expect(
+    within(screen.getByRole("region", { name: "Checklist" })).getByText(
+      "75% complete; the source does not send checklist items.",
+    ),
+  ).toBeTruthy();
 });

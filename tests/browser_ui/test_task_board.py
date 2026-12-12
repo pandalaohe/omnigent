@@ -12,8 +12,8 @@ import pytest
 from playwright.sync_api import Page, Request, expect
 
 from tests.browser_ui._layout_helpers import assert_layout
-from tests.browser_ui._task_board_scroll import scroll_to_history_row, wait_for_history_list
 from tests.browser_ui.conftest import BrowserContract
+from tests.browser_ui.task_board_contract import empty_task_board_overview
 from tests.browser_ui.test_sessions_appearance import appearance_features as appearance_features
 from tests.browser_ui.test_sessions_appearance import appearance_url as appearance_url
 
@@ -118,6 +118,13 @@ def test_task_board_display_switch_and_source_list(
             rows = []
         return {"data": rows, "has_more": False, "last_id": None, "first_id": None}
 
+    browser_contract.json(
+        "/v1/me/tasks/by-session",
+        lambda request: {
+            "session": (parse_qs(urlparse(request.url).query).get("session") or [""])[0],
+            "entries": [],
+        },
+    )
     browser_contract.json("/v1/sessions", session_list)
     for session in native_sessions:
         browser_contract.json(
@@ -148,7 +155,134 @@ def test_task_board_display_switch_and_source_list(
     browser_contract.websocket("**/v1/sessions/updates*", socket)
     browser_contract.json("/v1/me/usage", {"accounts": []})
     browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
+    now_iso = now.isoformat().replace("+00:00", "Z")
+    past_iso = (now - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
+    future_iso = (now + timedelta(hours=12)).isoformat().replace("+00:00", "Z")
+    browser_contract.json("/v1/me/tasks/follows", {"follows": [], "notices": []})
+    browser_contract.json(
+        "/v1/me/tasks/overview",
+        {
+            "asOf": now_iso,
+            "project": None,
+            "tiles": {
+                "done24": 1,
+                "done24Projects": 1,
+                "now": 1,
+                "otherOpen": 0,
+                "shelved": 0,
+                "stalled": 0,
+                "waitingTasks": 1,
+                "runningTasks": 0,
+            },
+            "waiting": {
+                "decide": [
+                    {
+                        "source": "example",
+                        "uid": "retry",
+                        "projectKey": "src:example",
+                        "groupId": "v2",
+                        "key": "ENG-1",
+                        "title": "Retry failed uploads",
+                        "progress": "in-process",
+                        "state": "waiting",
+                        "scheduled": False,
+                        "plannedAt": None,
+                        "waitingNote": "Approve the retry budget",
+                        "at": now_iso,
+                        "stale": False,
+                        "liveSessions": ["parent"],
+                        "workedSessions": ["parent"],
+                    }
+                ],
+                "stalled": [],
+            },
+            "now": {"total": 1, "items": []},
+            "timeline": {
+                "pastFrom": past_iso,
+                "now": now_iso,
+                "futureTo": future_iso,
+                "done24Total": 1,
+                "started24Total": 0,
+                "done6h": [
+                    {
+                        "index": i,
+                        "from": (now - timedelta(hours=24 - i * 6))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "to": (now - timedelta(hours=18 - i * 6))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "count": 1 if i == 3 else 0,
+                        "items": [],
+                    }
+                    for i in range(4)
+                ],
+                "done2h": [
+                    {
+                        "index": i,
+                        "from": (now - timedelta(hours=24 - i * 2))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "to": (now - timedelta(hours=22 - i * 2))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "count": 1 if i == 11 else 0,
+                        "items": [],
+                    }
+                    for i in range(12)
+                ],
+                "started6h": [
+                    {
+                        "index": i,
+                        "from": (now - timedelta(hours=24 - i * 6))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "to": (now - timedelta(hours=18 - i * 6))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "count": 0,
+                        "items": [],
+                    }
+                    for i in range(4)
+                ],
+                "started3h": [
+                    {
+                        "index": i,
+                        "from": (now - timedelta(hours=24 - i * 3))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "to": (now - timedelta(hours=21 - i * 3))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "count": 0,
+                        "items": [],
+                    }
+                    for i in range(8)
+                ],
+                "earlier": {"count": 0, "items": []},
+                "future12h": {"count": 0, "items": []},
+                "later": {"count": 0, "items": []},
+                "unplannedTodo": {"count": 0, "items": []},
+                "sourcesWithoutPlanned": ["example"],
+            },
+            "projects": [
+                {
+                    "key": "src:example",
+                    "name": "Example tracker",
+                    "now": 1,
+                    "wait": 1,
+                    "run": 0,
+                    "rest": 0,
+                    "open": 1,
+                    "shelved": 0,
+                    "done24": 1,
+                    "stalled": 0,
+                }
+            ],
+        },
+    )
     source_name = "Example tracker"
+    browser_contract.json("/v1/me/tasks/by-session", {"session": "sess-worker", "entries": []})
     browser_contract.json(
         "/v1/me/tasks/sources",
         {
@@ -165,60 +299,122 @@ def test_task_board_display_switch_and_source_list(
             ]
         },
     )
+    browser_contract.json("/v1/me/tasks/follows", {"follows": [], "notices": []})
+    browser_contract.json(
+        "/v1/me/tasks/tree",
+        lambda incoming: {
+            "asOf": now_iso,
+            "openProject": parse_qs(urlparse(incoming.url).query).get("project", [None])[0],
+            "openGroup": parse_qs(urlparse(incoming.url).query).get("group", [None])[0],
+            "projects": [
+                {
+                    "key": "src:example",
+                    "name": source_name,
+                    "open": 1,
+                    "activeOpen": 1,
+                    "shelved": 0,
+                    "now": 1,
+                    "wait": 1,
+                    "run": 1,
+                    "nowComputed": True,
+                    "series": [
+                        {
+                            "id": "v2",
+                            "name": "Version two",
+                            "open": 1,
+                            "activeOpen": 1,
+                            "shelved": 0,
+                            "now": 1,
+                            "wait": 1,
+                            "run": 1,
+                        }
+                    ],
+                }
+            ],
+            "seriesDone": (
+                {"within7d": 1, "within30d": 1, "hasOlder": False}
+                if parse_qs(urlparse(incoming.url).query).get("group") == ["v2"]
+                else None
+            ),
+        },
+    )
     browser_contract.json(
         "/v1/me/tasks",
-        {
+        lambda incoming: {
             "@type": "Group",
             "uid": "omnigent:tasks",
-            "updated": "2026-11-06T06:30:00Z",
+            "updated": now_iso,
             "entries": [
-                {
-                    "@type": "Task",
-                    "uid": "retry",
-                    "updated": "2026-11-06T06:30:00Z",
-                    "title": "Retry failed uploads",
-                    "progress": "in-process",
-                    "omnigent.ai:source": "example",
-                    "omnigent.ai:key": "ENG-1",
-                    "omnigent.ai:waiting": {"on": "user", "note": "Approve the retry budget"},
-                    "omnigent.ai:next": "Check a slow connection",
-                    "omnigent.ai:workedBy": [
-                        {"session": "parent", "from": "2026-11-06T05:00:00Z"}
-                    ],
-                    "omnigent.ai:group": {"id": "v2", "name": "Version two"},
-                    "relatedTo": {"drop": {"relation": {"next": True}}},
-                    "links": {
-                        "page": {
-                            "@type": "Link",
-                            "rel": "alternate",
-                            "href": "https://tracker.example.com/retry",
-                        }
+                entry
+                for entry in [
+                    {
+                        "@type": "Task",
+                        "uid": "retry",
+                        "updated": now_iso,
+                        "title": "Retry failed uploads",
+                        "progress": "in-process",
+                        "omnigent.ai:source": "example",
+                        "omnigent.ai:project": "src:example",
+                        "omnigent.ai:key": "ENG-1",
+                        "omnigent.ai:waiting": {"on": "user", "note": "Approve the retry budget"},
+                        "omnigent.ai:next": "Check a slow connection",
+                        "omnigent.ai:workedBy": [
+                            {"session": "parent", "from": "2026-11-06T05:00:00Z"}
+                        ],
+                        "omnigent.ai:group": {"id": "v2", "name": "Version two"},
+                        "relatedTo": {"drop": {"relation": {"next": True}}},
+                        "links": {
+                            "page": {
+                                "@type": "Link",
+                                "rel": "alternate",
+                                "href": "https://tracker.example.com/retry",
+                            }
+                        },
                     },
-                },
-                {
-                    "@type": "Task",
-                    "uid": "drop",
-                    "updated": now.isoformat(),
-                    "progressUpdated": now.isoformat(),
-                    "title": "Drop the legacy endpoint",
-                    "progress": "cancelled",
-                    "omnigent.ai:source": "example",
-                    "links": {
-                        "page": {
-                            "@type": "Link",
-                            "rel": "alternate",
-                            "href": "javascript:alert(1)",
-                        }
+                    {
+                        "@type": "Task",
+                        "uid": "drop",
+                        "updated": now.isoformat(),
+                        "progressUpdated": now.isoformat(),
+                        "title": "Drop the legacy endpoint",
+                        "progress": "cancelled",
+                        "omnigent.ai:source": "example",
+                        "omnigent.ai:project": "src:example",
+                        "omnigent.ai:group": {"id": "v2", "name": "Version two"},
+                        "links": {
+                            "page": {
+                                "@type": "Link",
+                                "rel": "alternate",
+                                "href": "javascript:alert(1)",
+                            }
+                        },
                     },
-                },
-                {
-                    "uid": "past",
-                    "title": "Earlier recovery check",
-                    "progress": "completed",
-                    "omnigent.ai:source": "example",
-                    "omnigent.ai:group": {"id": "past", "name": "Earlier checks"},
-                    "progressUpdated": (now - timedelta(days=180)).isoformat(),
-                },
+                    {
+                        "uid": "past",
+                        "title": "Earlier recovery check",
+                        "progress": "completed",
+                        "omnigent.ai:source": "example",
+                        "omnigent.ai:project": "src:example",
+                        "omnigent.ai:group": {"id": "past", "name": "Earlier checks"},
+                        "progressUpdated": (now - timedelta(days=180)).isoformat(),
+                    },
+                ]
+                if (
+                    parse_qs(urlparse(incoming.url).query).get("state", ["all"])[0] == "all"
+                    or (
+                        parse_qs(urlparse(incoming.url).query).get("state", ["all"])[0] == "open"
+                        and entry["progress"] in ("in-process", "needs-action")
+                    )
+                    or (
+                        parse_qs(urlparse(incoming.url).query).get("state", ["all"])[0] == "closed"
+                        and entry["progress"] not in ("in-process", "needs-action")
+                        and (
+                            "group" not in parse_qs(urlparse(incoming.url).query)
+                            or entry.get("omnigent.ai:group", {}).get("id", "")
+                            == parse_qs(urlparse(incoming.url).query)["group"][0]
+                        )
+                    )
+                )
             ],
         },
     )
@@ -238,8 +434,70 @@ def test_task_board_display_switch_and_source_list(
         },
     )
     browser_contract.json(
-        "/v1/me/tasks/closed-counts",
-        {"days": [{"day": "2020-01-15", "source": "example", "closed": 2}]},
+        "/v1/me/tasks/summary",
+        {
+            "projects": [
+                {
+                    "project": "src:example",
+                    "open": 3,
+                    "done": 2,
+                    "cancelled": 0,
+                    "firstAt": "2026-10-01T00:00:00Z",
+                    "lastDoneAt": "2026-11-06T06:00:00Z",
+                }
+            ]
+        },
+    )
+    browser_contract.json("/v1/me/tasks/project-usage", {"projects": []})
+    browser_contract.json(
+        "/v1/me/tasks/counts",
+        {
+            "closed": 2,
+            "opened": 5,
+            "hours": [
+                {
+                    "hour": "2026-11-06T06:00:00Z",
+                    "project": "src:example",
+                    "closed": 2,
+                    "opened": 0,
+                }
+            ],
+            "projects": [],
+        },
+    )
+    browser_contract.json("/v1/me/tasks/search/options", {"hosts": ["alpha"], "agents": ["codex"]})
+    history_searches: list[dict[str, list[str]]] = []
+
+    def history_search(request) -> dict:
+        query = parse_qs(urlparse(request.url).query)
+        history_searches.append(query)
+        return {
+            "entries": [
+                {
+                    "uid": "drop",
+                    "title": "Drop the legacy endpoint",
+                    "omnigent.ai:source": "example",
+                    "omnigent.ai:project": "src:example",
+                    "omnigent.ai:key": "EX-7",
+                    "progress": "cancelled",
+                    "progressUpdated": "2026-11-06T06:00:00Z",
+                    "omnigent.ai:gone": {"at": "2026-11-06T07:00:00Z"},
+                }
+            ],
+            "more": False,
+        }
+
+    browser_contract.json("/v1/me/tasks/search", history_search)
+    browser_contract.json(
+        "/v1/me/tasks/sources/example/display",
+        {
+            "display": {
+                "version": 1,
+                "asOf": "2026-11-06T07:00:00Z",
+                "timeZone": "UTC",
+                "identity": {"label": source_name},
+            }
+        },
     )
     browser_contract.json(
         "/v1/me/tasks/item",
@@ -302,8 +560,29 @@ def test_task_board_display_switch_and_source_list(
     expect(toggle).to_be_checked()
     page.goto(appearance_url + "/task-board")
     if width < 768:
-        page.get_by_role("button", name="Open sidebar", exact=True).click()
+        menu = page.get_by_role("button", name="Open navigation", exact=True)
+        for close in (lambda: page.keyboard.press("Escape"), page.go_back):
+            menu.click()
+            expect(page.get_by_test_id("sidebar-scrim")).to_be_visible()
+            close()
+            expect(page.get_by_test_id("sidebar-scrim")).not_to_be_visible()
+        menu.click()
     page.get_by_role("link", name="Task board", exact=True).click()
+    overview_region = page.get_by_role("region", name="Overview", exact=True)
+    expect(overview_region).to_be_visible()
+    overview_region.get_by_role("button", name="Expand", exact=True).click()
+    tl_page = page.get_by_role("region", name="Timeline · All projects", exact=True)
+    expect(tl_page).to_be_visible()
+    assert "#tab=tl" in page.url
+    page.go_back()
+    expect(overview_region).to_be_visible()
+    overview_region.get_by_role("button", name="Expand", exact=True).click()
+    expect(tl_page).to_be_visible()
+    page.get_by_role("radio", name="Overview", exact=True).click()
+    expect(overview_region).to_be_visible()
+    page.get_by_role("navigation", name="Board views").get_by_role(
+        "radio", name="Sessions", exact=True
+    ).click()
     native = page.get_by_role("region", name="Sessions", exact=True)
     expect(native.get_by_text("Transfer reliability", exact=True)).to_be_visible()
     if width == 390:
@@ -323,30 +602,30 @@ def test_task_board_display_switch_and_source_list(
         expect(sheet.get_by_role("button", name="Close details panel", exact=True)).to_be_focused()
         page.keyboard.press("Escape")
         expect(sheet).to_have_count(0)
-    expect(native.locator('a[href="/c/child"]')).to_be_visible()
-    if width >= 621:
-        native.get_by_role(
-            "button", name="Collapse child sessions: Transfer reliability", exact=True
+        page.get_by_role("navigation", name="Board views").get_by_role(
+            "radio", name="Sessions", exact=True
         ).click()
-        expect(native.locator('a[href="/c/child"]')).to_have_count(0)
-        pane = native.locator(".tb-fixed-pane-body").first
-        assert pane.evaluate("pane => pane.scrollHeight <= pane.clientHeight + 1")
-        native.get_by_role(
-            "button", name="Expand child sessions: Transfer reliability", exact=True
-        ).click()
-        expect(native.locator('a[href="/c/child"]')).to_be_visible()
-    native.get_by_role("button", name="1 archived today", exact=True).click()
-    expect(native.locator('a[href="/c/archived"]')).to_be_visible()
+        expect(native.get_by_text("Transfer reliability", exact=True)).to_be_visible()
+    expect(
+        native.get_by_role("button", name="Session details: Check retry behaviour", exact=True)
+    ).to_be_visible()
+    expect(native.locator('[data-session-id="child"].child')).to_be_visible()
+    native.get_by_role("button", name=re.compile(r"^All")).click()
+    expect(
+        native.get_by_role("button", name="Session details: Document recovery", exact=True)
+    ).to_be_visible()
+    native.get_by_role("button", name=re.compile(r"^Running")).click()
     native.get_by_role("button", name="Session details: Transfer reliability", exact=True).click()
     side = page.get_by_role("complementary", name="Selected item details")
     session_detail = side.get_by_role(
         "region", name="Session details: Transfer reliability", exact=True
     )
-    expect(
-        session_detail.get_by_text("No linked task was supplied for this session.")
-    ).to_be_visible()
+    expect(session_detail.get_by_text("No tasks are linked to this session yet.")).to_be_visible()
+    expect(session_detail.get_by_text("Verify resumed chunks")).to_be_visible()
+    expect(session_detail.get_by_role("link", name="Open session")).to_have_attribute(
+        "href", "/c/parent"
+    )
     side.get_by_role("button", name="Close details panel", exact=True).click()
-    expect(native.get_by_text("Verify resumed chunks").first).to_be_visible()
     page.get_by_role("button", name="2 Waiting on me", exact=True).click()
     waiting = page.get_by_role("region", name="Waiting on me", exact=True)
     expect(waiting.get_by_text("Approve the retry budget")).to_be_visible()
@@ -356,16 +635,21 @@ def test_task_board_display_switch_and_source_list(
     waiting.get_by_role("button", name=re.compile("Approve the retry budget")).click()
     waiting_detail = side.get_by_role("region", name="Details: Retry failed uploads", exact=True)
     expect(waiting_detail).to_be_visible()
+    side.get_by_role("button", name="Back in details", exact=True).click()
+    expect(waiting).to_be_visible()
     side.get_by_role("button", name="Close details panel", exact=True).click()
-    waiting.get_by_role("button", name="Close", exact=True).click()
     page.get_by_role("navigation", name="Board views").get_by_role(
-        "radio", name="Routes", exact=True
+        "radio", name="Tasks", exact=True
     ).click()
-    region = page.get_by_role("region", name="Routes", exact=True)
+    region = page.get_by_role("region", name="Tasks", exact=True)
     panel = page.get_by_role("complementary", name="Selected item details", exact=True)
     close_panel = panel.get_by_role("button", name="Close details panel", exact=True)
-    expect(region.get_by_role("heading", name="Version two")).to_be_visible()
-    retry_row = region.get_by_role("button", name="Retry failed uploads", exact=True)
+    # Legacy By group / By host / By time view tabs are removed.
+    expect(region.get_by_role("radio", name="By group", exact=True)).to_have_count(0)
+    expect(region.get_by_role("radio", name="By host", exact=True)).to_have_count(0)
+    expect(region.get_by_role("radio", name="By time", exact=True)).to_have_count(0)
+    retry_row = region.get_by_role("button", name=re.compile("Retry failed uploads"))
+    expect(retry_row).to_be_visible()
     retry_row.click()
     detail = panel.get_by_role("region", name="Details: Retry failed uploads", exact=True)
     expect(detail.get_by_text("Check a slow connection")).to_be_visible()
@@ -380,127 +664,27 @@ def test_task_board_display_switch_and_source_list(
     expect(tiles).to_be_visible()
     close_panel.click()
     expect(retry_row).to_be_focused()
-    completed_lane = region.get_by_role("article").filter(
-        has=page.get_by_role("heading", name="Tasks", exact=True)
-    )
-    closed_task = completed_lane.get_by_role("button", name="Drop the legacy endpoint", exact=True)
-    expect(closed_task).to_have_count(0)
-    completed_lane.get_by_role("button", name="Lane complete (1 task)", exact=True).click()
+    # Select Version two to inspect completed items and verify unsafe URLs stay plain text.
+    tree_nav = region.get_by_role("navigation", name="Projects and series", exact=True)
+    if width <= 860:
+        tree_nav.locator(".tb-tree-mobile-toggle").click()
+    tree_nav.get_by_role("button", name=re.compile("Version two")).click()
+    closed_task = region.get_by_role("button", name=re.compile("Drop the legacy endpoint"))
+    expect(closed_task).to_be_visible()
     closed_task.click()
     no_page = panel.get_by_role("region", name="Details: Drop the legacy endpoint", exact=True)
     expect(no_page.locator("a[href^=javascript]")).to_have_count(0)
     expect(page.locator('a[href^="javascript:"]')).to_have_count(0)
     close_panel.click()
-    page.get_by_role("radio", name="By time", exact=True).click()
-    page.locator("summary").filter(has_text="Task route map").click()
-    timeline = page.get_by_role("region", name="Task route map", exact=True)
-    expect(timeline.locator(".rt-axis")).to_be_visible()
-    if width == 1440:
-        edge = timeline.locator(".rt-edge-hit").first
-        edge.scroll_into_view_if_needed()
-        hit = edge.evaluate(
-            """el => {
-              const p = el.getPointAtLength(el.getTotalLength()/2), m = el.getScreenCTM();
-              return {x:p.x*m.a+p.y*m.c+m.e, y:p.x*m.b+p.y*m.d+m.f};
-            }"""
-        )
-        page.mouse.move(hit["x"], hit["y"])
-        expect(page.get_by_role("tooltip")).to_contain_text("No relationship date supplied")
-        page.mouse.click(hit["x"], hit["y"])
-        relation = page.get_by_role("region", name="Related tasks", exact=True)
-        expect(relation).to_contain_text("Predecessor / successor")
-        relation.get_by_role("button", name="Close", exact=True).click()
-    retry_stop = timeline.locator('.rt-stop[data-route-task="retry"]')
-    retry_stop.click()
-    expect(detail).to_be_visible()
-    detail.get_by_text("More details", exact=True).click()
-    expect(tiles).to_be_visible()
-    close_panel.click()
-    expect(retry_stop).to_be_focused()
-    overview = page.get_by_role(
-        "region", name="All-history overview: drag the window or its edges"
-    )
-    expect(overview).to_be_visible()
-    original = [
-        timeline.get_attribute("data-window-from"),
-        timeline.get_attribute("data-window-to"),
-    ]
-    page.get_by_role("button", name="Zoom out", exact=True).click()
-    assert int(timeline.get_attribute("data-window-to")) == int(original[1])
-    assert (
-        int(timeline.get_attribute("data-window-to"))
-        - int(timeline.get_attribute("data-window-from"))
-        == 4 * 24 * 3600000
-    )
-    overview.scroll_into_view_if_needed()
-    window_box = overview.locator(".rt-overview-window").bounding_box()
-    assert window_box
-    page.mouse.move(
-        window_box["x"] + window_box["width"] / 2, window_box["y"] + window_box["height"] / 2
-    )
-    page.mouse.down()
-    page.mouse.move(window_box["x"] - 40, window_box["y"] + window_box["height"] / 2, steps=5)
-    page.mouse.up()
-    expect(timeline).not_to_have_attribute(
-        "data-window-from", str(int(original[0]) - 2 * 24 * 3600000)
-    )
-    timeline.press("0")
-    assert abs(int(timeline.get_attribute("data-window-from")) - int(original[0])) < 10000
-    assert abs(int(timeline.get_attribute("data-window-to")) - int(original[1])) < 10000
-    page.get_by_role("button", name="How to read this map", exact=True).click()
-    expect(page.get_by_role("region", name="How to read this map")).to_contain_text(
-        "Plain vertical scrolling"
-    )
-    page.get_by_role("button", name="How to read this map", exact=True).click()
-    if width == 390:
-        page.get_by_role("button", name="7D", exact=True).click()
-        before_pinch = int(timeline.get_attribute("data-window-to")) - int(
-            timeline.get_attribute("data-window-from")
-        )
-        # The overview shares the map's pinch handler. Its full strip accepts
-        # touch input even when the selected window has only a short density lane.
-        overview.scroll_into_view_if_needed()
-        box = overview.bounding_box()
-        assert box
-        cx = box["x"] + box["width"] / 2
-        cy = box["y"] + box["height"] / 2
-        cdp = page.context.new_cdp_session(page)
-        try:
-            cdp.send("Emulation.setTouchEmulationEnabled", {"enabled": True, "maxTouchPoints": 2})
-            cdp.send(
-                "Input.dispatchTouchEvent",
-                {
-                    "type": "touchStart",
-                    "touchPoints": [
-                        {"x": cx - 30, "y": cy, "id": 1},
-                        {"x": cx + 30, "y": cy, "id": 2},
-                    ],
-                },
-            )
-            cdp.send(
-                "Input.dispatchTouchEvent",
-                {
-                    "type": "touchMove",
-                    "touchPoints": [
-                        {"x": cx - 55, "y": cy, "id": 1},
-                        {"x": cx + 55, "y": cy, "id": 2},
-                    ],
-                },
-            )
-            cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
-        finally:
-            cdp.send("Emulation.setTouchEmulationEnabled", {"enabled": False})
-            cdp.detach()
-        page.wait_for_function(
-            """before => {
-                const { windowTo, windowFrom } = document.querySelector(".rt-map").dataset;
-                return Number(windowTo) - Number(windowFrom) < before;
-            }""",
-            arg=before_pinch,
-        )
-        timeline.press("0")
-    graph = timeline.locator("svg.rt-svg").first
-    assert graph.bounding_box()
+    # Expand collapsed per-project timeline (S6 component) and open dedicated timeline page.
+    region.get_by_text("Project timeline", exact=True).click()
+    expect(region.locator(".tb-tl")).to_be_visible()
+    region.get_by_role("button", name="Expand timeline", exact=True).click()
+    scoped_tl = page.get_by_role("region", name=re.compile("Timeline ·"))
+    expect(scoped_tl).to_be_visible()
+    assert "#tab=tl" in page.url
+    page.go_back()
+    expect(region).to_be_visible()
     assert page.locator("main").last.evaluate(
         "element => element.scrollWidth <= element.clientWidth"
     )
@@ -512,74 +696,22 @@ def test_task_board_display_switch_and_source_list(
         query["kind"] == ["any"] for query in board_session_queries
     )
     assert watch_frames and all(frame["type"] == "watch" for frame in watch_frames)
-    page.get_by_role("radio", name="Log", exact=True).click()
-    expect(
-        page.get_by_role("region", name="Log").get_by_text("Keep confirmed chunks")
-    ).to_be_visible()
-    log = page.get_by_role("region", name="Log", exact=True)
-    log.get_by_role("radio", name="By root session", exact=True).click()
-    expect(
-        page.get_by_role("region", name="Log").get_by_role("heading", name="Transfer reliability")
-    ).to_be_visible()
-    log.get_by_role("button", name="Retry failed uploads", exact=True).click()
-    log_detail = log.get_by_role("region", name="Details: Retry failed uploads", exact=True)
-    expect(log_detail).to_be_visible()
-    expect(log.get_by_text("Keep confirmed chunks")).to_be_visible()
-    log_detail.get_by_role("button", name="Close", exact=True).click()
     page.get_by_role("radio", name="History", exact=True).click()
     history = page.get_by_role("region", name="History", exact=True)
-    history_source = history.locator(".h-list").get_by_role(
-        "button", name=re.compile(rf"\b{re.escape(source_name)}\b")
+    expect(
+        history.get_by_text("Nothing is loaded until you search or pick a common query.")
+    ).to_be_visible()
+    assert history_searches == []
+    history.get_by_role("button", name="Cancelled in the last 30 days", exact=True).click()
+    history.get_by_role("button", name="Drop the legacy endpoint", exact=True).click()
+    expect(history.get_by_text("Archived", exact=True)).to_be_visible()
+    assert history_searches and history_searches[0]["state"] == ["cancelled"]
+    close_panel.click()
+    history.get_by_role("radio", name="Summary", exact=True).click()
+    expect(history.get_by_role("button", name=source_name, exact=True)).to_be_visible()
+    assert page.locator("main").last.evaluate(
+        "element => element.scrollWidth <= element.clientWidth"
     )
-    history.get_by_role("radio", name="1 year", exact=True).click()
-    history_source.click()
-    history.get_by_role("button", name=re.compile("Earlier checks")).click()
-    expect(history.get_by_text("Earlier recovery check", exact=True)).to_be_visible()
-    old_requests: list[dict[str, list[str]]] = []
-
-    def archived_page(route) -> None:
-        query = parse_qs(urlparse(route.request.url).query)
-        if "closed_before" not in query:
-            route.fallback()
-            return
-        old_requests.append(query)
-        second = "cursor" in query
-        route.fulfill(
-            json={
-                "entries": [
-                    {
-                        "uid": "archived-second" if second else "archived-first",
-                        "title": "Archived second check" if second else "Archived first check",
-                        "omnigent.ai:source": "example",
-                        "omnigent.ai:group": {"id": "archive", "name": "Archive checks"},
-                        "progress": "completed",
-                        "created": "2020-01-15T00:00:00Z",
-                        "progressUpdated": "2020-01-15T02:00:00Z",
-                    }
-                ],
-                **({} if second else {"omnigent.ai:cursor": "second-page"}),
-            }
-        )
-
-    browser_contract.route(
-        re.compile(rf"^{re.escape(appearance_url)}/v1/me/tasks(?:\?.*)?$"), archived_page
-    )
-    history.get_by_role("button", name="Find by month", exact=True).click()
-    history.get_by_label("Find month", exact=True).fill("2020-01")
-    history.get_by_role("button", name="Load month", exact=True).click()
-    expect(history.locator(".h-stat>b").first).to_have_text("2")
-    history_source.click()
-    history.get_by_role("button", name=re.compile("Archive checks")).click()
-    expect(history.get_by_text("Archived first check", exact=True)).to_be_visible()
-    expect(history.get_by_text("Archived second check", exact=True)).to_be_visible()
-    assert len(old_requests) == 2 and old_requests[1]["cursor"] == ["second-page"]
-    history.get_by_role("button", name="Back to recent", exact=True).click()
-    expect(history.get_by_text("Archived first check", exact=True)).to_have_count(0)
-    page.get_by_role("radio", name="Today", exact=True).click()
-    today = page.get_by_role("region", name="Today", exact=True)
-    expect(today.get_by_role("heading", name=re.compile("Who worked today"))).to_be_visible()
-    expect(today.get_by_text("Closed today", exact=True)).to_be_visible()
-    expect(today.get_by_text("Task-linked commits", exact=True)).to_be_visible()
     page.get_by_role("button", name="Settings", exact=True).click()
     display = page.get_by_role("region", name="Settings", exact=True)
     display.get_by_role("radio", name="Dark" if theme == "dark" else "Light", exact=True).click()
@@ -592,28 +724,22 @@ def test_task_board_display_switch_and_source_list(
     project_bullet = display.locator(".tb-project-bullet")
     expect(project_bullet).to_have_css("border-radius", "50%")
     expect(project_bullet).to_have_css("background-color", "rgb(238, 53, 46)")
-    display.get_by_label("Station level up to", exact=True).select_option("3")
-    display.get_by_label("Board window", exact=True).select_option("72")
     display.get_by_role("button", name=source_name, exact=True).click()
     page.get_by_role("navigation", name="Board views").get_by_role(
-        "radio", name="Routes", exact=True
+        "radio", name="Tasks", exact=True
     ).click()
-    expect(page.get_by_role("heading", name="Version two")).to_have_count(0)
+    expect(page.get_by_role("button", name=re.compile("Retry failed uploads"))).to_have_count(0)
     page.get_by_role("button", name="Settings", exact=True).click()
     display.get_by_role("button", name="Restore defaults", exact=True).click()
     reply_tier = display.get_by_role("switch", name="Waiting for your reply")
-    reply_tier.click()
-    units = display.get_by_role("spinbutton", name="Row units per page")
     with page.expect_response(
         lambda response: (
             urlparse(response.url).path == "/v1/me/preferences/task_board"
             and response.request.method == "PATCH"
-            and response.request.post_data_json["value"].get("maxUnits") == 12
+            and response.request.post_data_json["value"].get("replyTier") is True
         )
     ):
-        units.fill("12")
-        units.press("Enter")
-    expect(units).to_have_value("12")
+        reply_tier.click()
     expect(reply_tier).to_be_checked()
     expect(display.get_by_role("status")).to_contain_text("Saved in this browser")
     expect(page.locator("main").last).to_be_visible()
@@ -632,7 +758,7 @@ def test_task_board_display_switch_and_source_list(
     output = Path(request.config.getoption("--output"))
     output.mkdir(parents=True, exist_ok=True)
     page.screenshot(path=str(output / f"task-board-{width}-{theme}.png"), full_page=True)
-    units.locator("xpath=ancestor::section[1]").screenshot(
+    reply_tier.locator("xpath=ancestor::section[1]").screenshot(
         path=str(output / f"task-board-settings-{width}-{theme}.png")
     )
     detail_query = urlencode({"detail": json.dumps(["example", "retry"], separators=(",", ":"))})
@@ -645,24 +771,60 @@ def test_task_board_display_switch_and_source_list(
             {"entries": [], "updated": "2026-11-06T06:30:00Z"},
         )
         browser_contract.json("/v1/me/tasks/history", {"entries": []})
+        browser_contract.json("/v1/me/tasks/summary", {"projects": []})
         board_settings.update(theme="dark", defaultView="log")
         for route in ("/task-board", "/frame/task-board"):
             page.goto(appearance_url + route)
-            expect(page.get_by_text("No activity to show.", exact=True)).to_be_visible()
-            measured = page.locator(".tb-page").evaluate(
-                """board => {
-                  const tabs = board.querySelector('.tb-view-tabs');
-                  const b = board.getBoundingClientRect(), n = tabs.getBoundingClientRect();
-                  return { boardBottom:b.bottom, navTop:n.top };
+            expect(
+                page.get_by_text(
+                    "Nothing is loaded until you search or pick a common query.", exact=True
+                )
+            ).to_be_visible()
+            page.get_by_role("region", name="History", exact=True).get_by_role(
+                "radio", name="Summary", exact=True
+            ).click()
+            expect(page.get_by_text("No project has tasks yet.", exact=True)).to_be_visible()
+            navigation = page.get_by_role("navigation", name="Board views")
+            tabs = navigation.get_by_role("radio")
+            expect(tabs).to_have_count(6)
+            geometry = tabs.evaluate_all(
+                """controls => {
+                  const header = controls[0].closest('.tb-page-header');
+                  const title = header.querySelector('h1').getBoundingClientRect();
+                  const actions = header.querySelector('.tb-header-controls')
+                    .getBoundingClientRect();
+                  const nav = controls[0].closest('nav').getBoundingClientRect();
+                  return controls.map(control => {
+                    const rect = control.getBoundingClientRect();
+                    const hit = document.elementFromPoint(
+                      rect.left + rect.width / 2, rect.top + rect.height / 2
+                    );
+                    return {
+                      firstRowBottom: Math.max(title.bottom, actions.bottom),
+                      navTop: nav.top, top: rect.top,
+                      left: rect.left, right: rect.right, width: rect.width,
+                      viewport: innerWidth, clickable: control.contains(hit),
+                    };
+                  });
                 }"""
             )
+            assert all(
+                tab["top"] >= tab["firstRowBottom"] - 1
+                and abs(tab["top"] - geometry[0]["top"]) <= 1
+                and tab["top"] >= tab["navTop"] - 1
+                and tab["left"] >= -1
+                and tab["right"] <= tab["viewport"] + 1
+                and tab["width"] > 0
+                and tab["clickable"]
+                for tab in geometry
+            ), geometry
             page.screenshot(
                 path=str(output / f"empty-{route.strip('/').replace('/', '-')}-dark.png")
             )
-            assert measured["boardBottom"] >= measured["navTop"], measured
-            navigation = page.get_by_role("navigation", name="Board views")
-            expect(navigation).to_have_css("background-color", "rgb(24, 31, 37)")
-            navigation.get_by_role("radio", name="Sessions", exact=True).click()
+            for label in ("Overview", "Tasks", "Timeline", "Documents", "History", "Sessions"):
+                tab = navigation.get_by_role("radio", name=label, exact=True)
+                tab.click()
+                expect(tab).to_be_checked()
             expect(page.get_by_role("region", name="Sessions", exact=True)).to_be_visible()
     observed = now.isoformat()
     ref = {"source": "example", "uid": "observations"}
@@ -744,165 +906,124 @@ def test_task_board_display_switch_and_source_list(
     )
     board_settings.update(theme=theme, defaultView="sessions")
     page.goto(appearance_url + "/task-board")
-    marker = page.locator('[data-session-id="source-stale"] .tb-session-station.current')
+    stale_row = page.locator('[data-session-id="source-stale"]')
     danger = "rgb(231, 98, 125)" if theme == "dark" else "rgb(193, 49, 74)"
-    expect(marker).to_have_css("background-color", danger)
-    expect(marker).to_have_css("border-top-color", danger)
-    expect(marker).to_have_css("color", "rgb(255, 255, 255)")
-    failed = page.get_by_role("button", name=re.compile("host-failed failed"))
-    expect(failed.locator(".tb-recent-kind")).to_have_css("color", danger)
-    flaky = page.get_by_role("button", name=re.compile("host-flaky flaky"))
-    expect(flaky.locator(".tb-recent-kind")).to_have_css(
-        "color", "rgb(212, 151, 42)" if theme == "dark" else "rgb(129, 95, 34)"
-    )
-    if width >= 621:
-        page.get_by_role("button", name="Session details: Source stale", exact=True).hover()
-        expect(page.get_by_role("tooltip").locator(".tb-session-context b.hot")).to_have_css(
-            "background-color", danger
-        )
-        page.get_by_role("button", name="2 archived today", exact=True).click()
-        page.get_by_role("button", name="Session details: Source archive", exact=True).hover()
-        expect(page.get_by_role("tooltip")).to_contain_text("Archived")
-        expect(page.get_by_role("tooltip")).to_contain_text(str(now.year))
-        expect(page.get_by_role("tooltip").locator(".tb-session-context b.hot")).to_have_count(0)
-        failed.focus()
-        expect(page.get_by_role("tooltip")).to_contain_text("Recovery owner")
-        expect(page.get_by_role("tooltip")).to_contain_text("Verify the recovery path")
-        expect(page.get_by_role("tooltip")).to_contain_text("host-failed failed")
-        page.keyboard.press("Escape")
-        expect(page.get_by_role("tooltip")).to_have_count(0)
-    navigation_checks = []
-    for boundary in ["source", "group", "focus"] + (["phone"] if width == 390 else []):
-        count = {"source": 13, "group": 11, "focus": 2, "phone": 9}[boundary]
-        navigation_tasks = [
-            {
-                "uid": f"nav-{index}",
-                "title": f"Navigation task {index + 1}",
-                "created": (now - timedelta(minutes=count - index)).isoformat(),
-                "updated": observed,
-                "progress": "in-process",
-                # Routes requires live work to give a task running priority.
-                "omnigent.ai:workedBy": [{"session": f"worker-{index}", "from": observed}],
-                "omnigent.ai:source": f"source-{index}" if boundary == "source" else "example",
-                "omnigent.ai:group": {
-                    "id": "shared" if boundary == "phone" else f"group-{index}",
-                    "name": "Shared group" if boundary == "phone" else f"Group {index + 1}",
-                },
-                "omnigent.ai:sourceDisplay": {
-                    "version": 1,
-                    "state": "running",
-                    "lastActivity": observed,
-                },
-            }
-            for index in range(count)
-        ]
-        first, last = navigation_tasks[0], navigation_tasks[-1]
-        first["omnigent.ai:sourceDisplay"]["relations"] = [
-            {
-                "id": "navigation",
-                "from": {"source": first["omnigent.ai:source"], "uid": first["uid"]},
-                "to": {"source": last["omnigent.ai:source"], "uid": last["uid"]},
-                "kind": "dependency",
-                "origin": "manual",
-                "provenance": "Example dependency",
-            }
-        ]
-        source_ids = list(dict.fromkeys(task["omnigent.ai:source"] for task in navigation_tasks))
-        browser_contract.json(
-            "/v1/me/tasks/sources",
-            {
-                "sources": [
-                    {
-                        "id": source,
-                        "name": source,
-                        "source": None,
-                        "created": observed,
-                        "issues": [],
-                    }
-                    for source in source_ids
-                ]
-            },
-        )
-        browser_contract.json("/v1/me/tasks", {"entries": navigation_tasks, "updated": observed})
-        browser_contract.json("/v1/me/tasks/history", {"entries": []})
-        browser_contract.json(
-            "/v1/me/tasks/item",
-            lambda incoming, items=navigation_tasks: next(
-                task
-                for task in items
-                if task["uid"] == parse_qs(urlparse(incoming.url).query)["uid"][0]
-            ),
-        )
-        preferences = {
-            "theme": theme,
-            "defaultView": "routes",
-            "defaultMode": "group",
-            "refresh": 0,
-            "maxUnits": 20 if width == 390 else 10,
-            "laneOrder": [
-                json.dumps(
-                    [task["omnigent.ai:source"], task["omnigent.ai:group"]["id"]],
-                    separators=(",", ":"),
-                )
-                for task in navigation_tasks
+    expect(stale_row.locator('.tb-s2-icon[data-state="stale"]')).to_have_css("color", danger)
+    if width >= 721:
+        expect(stale_row.locator(".tb-s2-plan")).to_contain_text("0/1")
+    stale_row.click()
+    side = page.get_by_role("complementary", name="Selected item details")
+    expect(side.locator(".tb-sd-context-bar b.hot")).to_have_css("background-color", danger)
+    expect(side.get_by_text("Review recovered output")).to_be_visible()
+    side.get_by_role("button", name="Close details panel", exact=True).click()
+    page.get_by_role("button", name=re.compile(r"^All")).click()
+    archive_row = page.locator('[data-session-id="source-archive"]')
+    expect(archive_row.locator('.tb-s2-icon[data-state="archived"]')).to_be_visible()
+    archive_row.click()
+    expect(side.locator(".tb-sd-context-bar b.hot")).to_have_count(0)
+    side.get_by_role("button", name="Close details panel", exact=True).click()
+    # Related-task navigation from a task tree row opens target in SidePanel and restores focus.
+    nav_first = {
+        "uid": "nav-0",
+        "title": "Navigation task 1",
+        "created": (now - timedelta(minutes=10)).isoformat(),
+        "updated": observed,
+        "progress": "in-process",
+        "omnigent.ai:workedBy": [{"session": "worker-0", "from": observed}],
+        "omnigent.ai:source": "example",
+        "omnigent.ai:project": "src:example",
+        "omnigent.ai:group": {"id": "group-0", "name": "Group 1"},
+        "relatedTo": {"nav-1": {"relation": {"next": True}}},
+        "omnigent.ai:relatedTargets": {"nav-1": {"source": "example", "uid": "nav-1"}},
+        "omnigent.ai:relationStates": {"nav-1": {"progress": "in-process"}},
+    }
+    nav_last = {
+        "uid": "nav-1",
+        "title": "Navigation task 2",
+        "created": (now - timedelta(minutes=5)).isoformat(),
+        "updated": observed,
+        "progress": "in-process",
+        "omnigent.ai:source": "example",
+        "omnigent.ai:project": "src:example",
+        "omnigent.ai:group": {"id": "group-1", "name": "Group 2"},
+    }
+    browser_contract.json("/v1/me/tasks/follows", {"follows": [], "notices": []})
+    browser_contract.json(
+        "/v1/me/tasks/tree",
+        {
+            "asOf": observed,
+            "openProject": "src:example",
+            "openGroup": None,
+            "projects": [
+                {
+                    "key": "src:example",
+                    "name": "Example",
+                    "open": 2,
+                    "activeOpen": 2,
+                    "shelved": 0,
+                    "now": 2,
+                    "wait": 0,
+                    "run": 1,
+                    "nowComputed": True,
+                    "series": [
+                        {
+                            "id": "group-0",
+                            "name": "Group 1",
+                            "open": 1,
+                            "activeOpen": 1,
+                            "shelved": 0,
+                            "now": 1,
+                            "wait": 0,
+                            "run": 1,
+                        },
+                        {
+                            "id": "group-1",
+                            "name": "Group 2",
+                            "open": 1,
+                            "activeOpen": 1,
+                            "shelved": 0,
+                            "now": 1,
+                            "wait": 0,
+                            "run": 0,
+                        },
+                    ],
+                }
             ],
-            "focus": [],
-        }
-        if boundary == "focus":
-            preferences["focus"] = [json.dumps(["example", "group-0"], separators=(",", ":"))]
-        board_settings.update(preferences)
-        page.goto(appearance_url + "/task-board")
-        routes = page.get_by_role("region", name="Routes", exact=True)
-        trigger = routes.locator(f'button[data-route-task="{first["uid"]}"]')
-        target_stop = routes.locator(f'button[data-route-task="{last["uid"]}"]')
-        pager = routes.get_by_role("navigation", name="Pages", exact=True)
-        paged = boundary in ("source", "group")
-        if paged:
-            expect(pager).to_contain_text("1 / 2")
-        else:
-            expect(pager).to_have_count(0)
-        expect(trigger).to_be_visible()
-        if boundary == "phone":
-            expect(target_stop).to_have_count(1)
-            expect(target_stop).not_to_be_in_viewport()
-        else:
-            expect(target_stop).to_have_count(0)
-        trigger.click()
-        current_detail = panel.get_by_role("region", name=f"Details: {first['title']}", exact=True)
-        expect(current_detail).to_be_visible()
-        current_detail.get_by_role("button", name=last["title"], exact=True).click()
-        destination = panel.get_by_role("region", name=f"Details: {last['title']}", exact=True)
-        expect(destination).to_be_visible()
-        if width == 390:
-            assert panel.evaluate(
-                "el => Math.abs(el.getBoundingClientRect().bottom - innerHeight) <= 1"
-            )
-        if paged:
-            expect(pager).to_contain_text("1 / 2")
-        if boundary != "phone":
-            expect(target_stop).to_have_count(0)
-        page.screenshot(
-            path=str(output / f"route-related-{boundary}-{width}-{theme}.png"), full_page=True
+            "seriesDone": None,
+        },
+    )
+    browser_contract.json("/v1/me/tasks", {"entries": [nav_first, nav_last], "updated": observed})
+    browser_contract.json(
+        "/v1/me/tasks/item",
+        lambda incoming: (
+            nav_first if parse_qs(urlparse(incoming.url).query)["uid"][0] == "nav-0" else nav_last
+        ),
+    )
+    browser_contract.json("/v1/me/tasks/lookup", {"entries": [nav_last]}, method="POST")
+    board_settings.update({"theme": theme, "defaultView": "routes", "refresh": 0})
+    page.goto(appearance_url + "/task-board")
+    routes = page.get_by_role("region", name="Tasks", exact=True)
+    trigger = routes.get_by_role("button", name=re.compile("Navigation task 1"))
+    expect(trigger).to_be_visible()
+    trigger.click()
+    current_detail = panel.get_by_role("region", name="Details: Navigation task 1", exact=True)
+    expect(current_detail).to_be_visible()
+    current_detail.get_by_role("button", name=re.compile("Navigation task 2")).click()
+    destination = panel.get_by_role("region", name="Details: Navigation task 2", exact=True)
+    expect(destination).to_be_visible()
+    if width == 390:
+        assert panel.evaluate(
+            "el => Math.abs(el.getBoundingClientRect().bottom - innerHeight) <= 1"
         )
-        close_panel.click()
-        expect(trigger).to_be_focused()
-        if paged:
-            pager.get_by_role("button", name="Next page", exact=True).click()
-            expect(pager).to_contain_text("2 / 2")
-            expect(target_stop).to_be_visible()
-            expect(trigger).to_have_count(0)
-        elif boundary == "phone":
-            target_stop.scroll_into_view_if_needed()
-            expect(target_stop).to_be_in_viewport()
-        navigation_checks.append(boundary)
-    print("ROUTE_RELATED_NAVIGATION", width, theme, navigation_checks, flush=True)
+    close_panel.click()
+    expect(trigger).to_be_focused()
     assert not errors
 
 
 @pytest.mark.parametrize(
     "width,theme", [(1440, "dark"), (1440, "light"), (390, "dark"), (390, "light")]
 )
-def test_task_board_history_source_names_and_scroll(
+def test_task_board_history_summary_and_query_fit(
     page: Page,
     appearance_url: str,
     browser_contract: BrowserContract,
@@ -944,6 +1065,133 @@ def test_task_board_history_source_names_and_scroll(
     )
     browser_contract.json("/v1/me/usage", {"accounts": []})
     browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
+    now = datetime(2026, 12, 5, 12, tzinfo=UTC)
+    now_iso = now.isoformat().replace("+00:00", "Z")
+    past_iso = (now - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
+    future_iso = (now + timedelta(hours=12)).isoformat().replace("+00:00", "Z")
+    browser_contract.json("/v1/me/tasks/follows", {"follows": [], "notices": []})
+    browser_contract.json(
+        "/v1/me/tasks/overview",
+        {
+            "asOf": now_iso,
+            "project": None,
+            "tiles": {
+                "done24": 1,
+                "done24Projects": 1,
+                "now": 1,
+                "otherOpen": 0,
+                "shelved": 0,
+                "stalled": 0,
+                "waitingTasks": 1,
+                "runningTasks": 0,
+            },
+            "waiting": {
+                "decide": [
+                    {
+                        "source": "example",
+                        "uid": "retry",
+                        "projectKey": "src:example",
+                        "groupId": "v2",
+                        "key": "ENG-1",
+                        "title": "Retry failed uploads",
+                        "progress": "in-process",
+                        "state": "waiting",
+                        "scheduled": False,
+                        "plannedAt": None,
+                        "waitingNote": "Approve the retry budget",
+                        "at": now_iso,
+                        "stale": False,
+                        "liveSessions": ["parent"],
+                        "workedSessions": ["parent"],
+                    }
+                ],
+                "stalled": [],
+            },
+            "now": {"total": 1, "items": []},
+            "timeline": {
+                "pastFrom": past_iso,
+                "now": now_iso,
+                "futureTo": future_iso,
+                "done24Total": 1,
+                "started24Total": 0,
+                "done6h": [
+                    {
+                        "index": i,
+                        "from": (now - timedelta(hours=24 - i * 6))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "to": (now - timedelta(hours=18 - i * 6))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "count": 1 if i == 3 else 0,
+                        "items": [],
+                    }
+                    for i in range(4)
+                ],
+                "done2h": [
+                    {
+                        "index": i,
+                        "from": (now - timedelta(hours=24 - i * 2))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "to": (now - timedelta(hours=22 - i * 2))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "count": 1 if i == 11 else 0,
+                        "items": [],
+                    }
+                    for i in range(12)
+                ],
+                "started6h": [
+                    {
+                        "index": i,
+                        "from": (now - timedelta(hours=24 - i * 6))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "to": (now - timedelta(hours=18 - i * 6))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "count": 0,
+                        "items": [],
+                    }
+                    for i in range(4)
+                ],
+                "started3h": [
+                    {
+                        "index": i,
+                        "from": (now - timedelta(hours=24 - i * 3))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "to": (now - timedelta(hours=21 - i * 3))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "count": 0,
+                        "items": [],
+                    }
+                    for i in range(8)
+                ],
+                "earlier": {"count": 0, "items": []},
+                "future12h": {"count": 0, "items": []},
+                "later": {"count": 0, "items": []},
+                "unplannedTodo": {"count": 0, "items": []},
+                "sourcesWithoutPlanned": ["example"],
+            },
+            "projects": [
+                {
+                    "key": "src:example",
+                    "name": "Example tracker",
+                    "now": 1,
+                    "wait": 1,
+                    "run": 0,
+                    "rest": 0,
+                    "open": 1,
+                    "shelved": 0,
+                    "done24": 1,
+                    "stalled": 0,
+                }
+            ],
+        },
+    )
     browser_contract.json("/v1/me/tasks/history", {"entries": []})
     observed = datetime.now(UTC).isoformat()
     errors: list[str] = []
@@ -952,6 +1200,7 @@ def test_task_board_history_source_names_and_scroll(
     output = Path(request.config.getoption("--output"))
     output.mkdir(parents=True, exist_ok=True)
     source_ids = [f"project-{index:02d}" for index in range(1, 11)]
+    browser_contract.json("/v1/me/tasks/by-session", {"session": "sess-worker", "entries": []})
     browser_contract.json(
         "/v1/me/tasks/sources",
         {
@@ -961,44 +1210,85 @@ def test_task_board_history_source_names_and_scroll(
             ]
         },
     )
-    closed_at = (datetime.now(UTC) - timedelta(days=2)).isoformat()
+    projects = [f"src:{source}" for source in source_ids]
+    closed_at = (datetime.now(UTC) - timedelta(hours=2)).isoformat()
+    browser_contract.json("/v1/me/tasks", {"entries": [], "updated": observed})
     browser_contract.json(
-        "/v1/me/tasks",
+        "/v1/me/tasks/summary",
+        {
+            "projects": [
+                {
+                    "project": project,
+                    "open": 100,
+                    "done": 1065 - index,
+                    "cancelled": 35,
+                    "firstAt": "2026-09-12T00:00:00Z",
+                    "lastDoneAt": closed_at,
+                }
+                for index, project in enumerate(projects)
+            ]
+        },
+    )
+    browser_contract.json("/v1/me/tasks/project-usage", {"projects": []})
+    browser_contract.json(
+        "/v1/me/tasks/counts",
+        {
+            "closed": 10,
+            "opened": 10,
+            "hours": [
+                {"hour": closed_at[:13] + ":00:00Z", "project": project, "closed": 1, "opened": 1}
+                for project in projects
+            ],
+            "projects": [],
+        },
+    )
+    browser_contract.json(
+        "/v1/me/tasks/search/options",
+        {"hosts": ["alpha", "beta"], "agents": ["claude", "codex"]},
+    )
+    browser_contract.json(
+        "/v1/me/tasks/search",
         {
             "entries": [
                 {
-                    "uid": "closed-check",
-                    "title": f"Closed check in {source}",
+                    "uid": f"done-{index}",
+                    "title": f"Closed check {index} with a long title that wraps on a phone",
                     "omnigent.ai:source": source,
-                    "omnigent.ai:group": {"id": "checks", "name": "Recovery checks"},
+                    "omnigent.ai:project": f"src:{source}",
+                    "omnigent.ai:key": f"26KEY-{index:03d}",
                     "progress": "completed",
-                    "created": closed_at,
                     "progressUpdated": closed_at,
+                    **({"omnigent.ai:gone": {"at": closed_at}} if index % 3 == 0 else {}),
                 }
-                for source in source_ids
+                for index, source in enumerate(source_ids)
             ],
-            "updated": observed,
+            "more": True,
+            "cursor": "next",
         },
     )
-    browser_contract.json("/v1/me/tasks/closed-counts", {"days": []})
     page.goto(appearance_url + "/task-board")
-    names = page.locator(".h-p .h-name b")
-    expect(names).to_have_text(source_ids)
-    wait_for_history_list(page, len(source_ids))
-    if width == 390:
-        scrolling = []
-        for row in page.locator(".h-p").all():
-            scrolling.append(scroll_to_history_row(row))
-        last = page.locator(".h-p").last.bounding_box()
-        navigation = page.locator(".tb-view-tabs").bounding_box()
-        assert last and navigation and last["y"] + last["height"] <= navigation["y"]
-        print(
-            "HISTORY_SOURCE_SCROLL",
-            theme,
-            json.dumps({"last": last, "navigation": navigation, "rows": scrolling}),
-            flush=True,
-        )
-        page.screenshot(path=str(output / f"history-source-scroll-{width}-{theme}.png"))
+    history = page.get_by_role("region", name="History", exact=True)
+    fits = "element => element.scrollWidth <= element.clientWidth + 1"
+    expect(history.get_by_role("radio", name="Query", exact=True)).to_have_attribute(
+        "aria-checked", "true"
+    )
+    expect(
+        history.get_by_text("Nothing is loaded until you search or pick a common query.")
+    ).to_be_visible()
+    assert page.locator("main").last.evaluate(fits)
+    page.screenshot(path=str(output / f"history-query-empty-{width}-{theme}.png"), full_page=True)
+    history.get_by_role("button", name="Done in the last 24 hours", exact=True).click()
+    expect(history.locator(".hq-result-table tbody tr")).to_have_count(len(source_ids))
+    expect(history.get_by_role("status")).to_contain_text("more than 10")
+    assert page.locator("main").last.evaluate(fits)
+    for selector in (".hq-form", ".hq-results", ".hq-result-table tbody tr"):
+        box = page.locator(selector).first.bounding_box()
+        assert box and box["x"] >= 0 and box["x"] + box["width"] <= width + 1, (selector, box)
+    page.screenshot(path=str(output / f"history-query-{width}-{theme}.png"), full_page=True)
+    history.get_by_role("radio", name="Summary", exact=True).click()
+    expect(history.locator(".hq-summary-table tbody tr")).to_have_count(len(source_ids))
+    assert page.locator("main").last.evaluate(fits)
+    page.screenshot(path=str(output / f"history-summary-{width}-{theme}.png"), full_page=True)
     assert not errors
 
 
@@ -1051,6 +1341,132 @@ def test_task_board_attention_ui_layout(
     browser_contract.json("/v1/system/status", {"hosts": [], "findings": [], "level": "ok"})
     browser_contract.json("/v1/me/usage", {"accounts": []})
     browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
+    now_iso = now.isoformat().replace("+00:00", "Z")
+    past_iso = (now - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
+    future_iso = (now + timedelta(hours=12)).isoformat().replace("+00:00", "Z")
+    browser_contract.json("/v1/me/tasks/follows", {"follows": [], "notices": []})
+    browser_contract.json(
+        "/v1/me/tasks/overview",
+        {
+            "asOf": now_iso,
+            "project": None,
+            "tiles": {
+                "done24": 1,
+                "done24Projects": 1,
+                "now": 1,
+                "otherOpen": 0,
+                "shelved": 0,
+                "stalled": 0,
+                "waitingTasks": 1,
+                "runningTasks": 0,
+            },
+            "waiting": {
+                "decide": [
+                    {
+                        "source": "example",
+                        "uid": "retry",
+                        "projectKey": "src:example",
+                        "groupId": "v2",
+                        "key": "ENG-1",
+                        "title": "Retry failed uploads",
+                        "progress": "in-process",
+                        "state": "waiting",
+                        "scheduled": False,
+                        "plannedAt": None,
+                        "waitingNote": "Approve the retry budget",
+                        "at": now_iso,
+                        "stale": False,
+                        "liveSessions": ["parent"],
+                        "workedSessions": ["parent"],
+                    }
+                ],
+                "stalled": [],
+            },
+            "now": {"total": 1, "items": []},
+            "timeline": {
+                "pastFrom": past_iso,
+                "now": now_iso,
+                "futureTo": future_iso,
+                "done24Total": 1,
+                "started24Total": 0,
+                "done6h": [
+                    {
+                        "index": i,
+                        "from": (now - timedelta(hours=24 - i * 6))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "to": (now - timedelta(hours=18 - i * 6))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "count": 1 if i == 3 else 0,
+                        "items": [],
+                    }
+                    for i in range(4)
+                ],
+                "done2h": [
+                    {
+                        "index": i,
+                        "from": (now - timedelta(hours=24 - i * 2))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "to": (now - timedelta(hours=22 - i * 2))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "count": 1 if i == 11 else 0,
+                        "items": [],
+                    }
+                    for i in range(12)
+                ],
+                "started6h": [
+                    {
+                        "index": i,
+                        "from": (now - timedelta(hours=24 - i * 6))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "to": (now - timedelta(hours=18 - i * 6))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "count": 0,
+                        "items": [],
+                    }
+                    for i in range(4)
+                ],
+                "started3h": [
+                    {
+                        "index": i,
+                        "from": (now - timedelta(hours=24 - i * 3))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "to": (now - timedelta(hours=21 - i * 3))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                        "count": 0,
+                        "items": [],
+                    }
+                    for i in range(8)
+                ],
+                "earlier": {"count": 0, "items": []},
+                "future12h": {"count": 0, "items": []},
+                "later": {"count": 0, "items": []},
+                "unplannedTodo": {"count": 0, "items": []},
+                "sourcesWithoutPlanned": ["example"],
+            },
+            "projects": [
+                {
+                    "key": "src:example",
+                    "name": "Example tracker",
+                    "now": 1,
+                    "wait": 1,
+                    "run": 0,
+                    "rest": 0,
+                    "open": 1,
+                    "shelved": 0,
+                    "done24": 1,
+                    "stalled": 0,
+                }
+            ],
+        },
+    )
     project_obj = {
         "id": "proj-core",
         "name": "Example Core",
@@ -1124,6 +1540,7 @@ def test_task_board_attention_ui_layout(
             "pending_elicitations": [],
         },
     )
+    browser_contract.json("/v1/me/tasks/by-session", {"session": "sess-worker", "entries": []})
     browser_contract.json(
         "/v1/me/tasks/sources",
         {
@@ -1147,16 +1564,51 @@ def test_task_board_attention_ui_layout(
         "created": (now - timedelta(hours=30)).isoformat(),
         "updated": (now - timedelta(hours=1)).isoformat(),
         "omnigent.ai:source": "native",
+        "omnigent.ai:project": "proj-core",
         "omnigent.ai:group": {"id": "proj-core", "name": "Example Core"},
         "omnigent.ai:owner": "session:sess-worker",
         "omnigent.ai:workedBy": [
             {"session": "sess-worker", "from": (now - timedelta(hours=30)).isoformat()}
         ],
     }
+    browser_contract.json("/v1/me/tasks/follows", {"follows": [], "notices": []})
+    browser_contract.json(
+        "/v1/me/tasks/tree",
+        {
+            "asOf": now.isoformat(),
+            "openProject": "proj-core",
+            "openGroup": None,
+            "projects": [
+                {
+                    "key": "proj-core",
+                    "name": "Example Core",
+                    "open": 1,
+                    "activeOpen": 1,
+                    "shelved": 0,
+                    "now": 1,
+                    "wait": 0,
+                    "run": 1,
+                    "nowComputed": True,
+                    "series": [
+                        {
+                            "id": "proj-core",
+                            "name": "Example Core",
+                            "open": 1,
+                            "activeOpen": 1,
+                            "shelved": 0,
+                            "now": 1,
+                            "wait": 0,
+                            "run": 1,
+                        }
+                    ],
+                }
+            ],
+            "seriesDone": None,
+        },
+    )
     browser_contract.json("/v1/me/tasks", {"entries": [native_task], "updated": now.isoformat()})
     browser_contract.json("/v1/me/tasks/item", native_task)
     browser_contract.json("/v1/me/tasks/history", {"entries": []})
-    browser_contract.json("/v1/me/tasks/closed-counts", {"days": []})
     attention_row = {
         "ref": "native/n-ui-1",
         "star": 1,
@@ -1244,6 +1696,17 @@ def test_task_board_attention_ui_layout(
                     "ref": "native/n-ui-1",
                     "text": "Follow up on phone layout check",
                     "when": {"every_minutes": 60},
+                    "action": "review_close",
+                    "channel": "session_queue",
+                    "confirm_after_minutes": 120,
+                    "last_receipt": {
+                        "event_id": "rcpt-ui-0",
+                        "reminder_id": "rem-1",
+                        "delivery_id": "del-ui-1",
+                        "status": "seen",
+                        "actor": "session:sess-worker",
+                        "time": now_sec - 120,
+                    },
                     "condition_kind": None,
                     "condition_ref": None,
                     "next_due_at": now_sec + 1800,
@@ -1256,20 +1719,74 @@ def test_task_board_attention_ui_layout(
             "items": [
                 {
                     "id": "rem-1",
-                    "origin": "reminder",
+                    "origin": "attention_reminder",
                     "kind": "reminder",
                     "target": "session:sess-worker",
                     "ref": "native/n-ui-1",
                     "text": "Follow up on phone layout check",
+                    "action": "review_close",
+                    "channel": "session_queue",
+                    "last_receipt": {
+                        "event_id": "rcpt-ui-0",
+                        "reminder_id": "rem-1",
+                        "delivery_id": "del-ui-1",
+                        "status": "seen",
+                        "actor": "session:sess-worker",
+                        "time": now_sec - 120,
+                    },
                     "next_fire_at": now_sec + 1800,
                     "state": "active",
                     "can_merge": True,
                 }
             ],
+            "unconfirmed_deliveries": [],
             "excluded_sources": ["flows"],
             "notes": "",
             "window_minutes": 30,
         },
+    )
+    browser_contract.json(
+        "/v1/me/schedule/reminders",
+        {
+            "reminder": {
+                "id": "rem-created",
+                "target": "user",
+                "ref": "native/n-ui-1",
+                "text": "Verify build before release",
+                "when": {"every_minutes": 60},
+                "action": "check_checklist",
+                "channel": "inbox",
+                "confirm_after_minutes": 120,
+                "condition_kind": None,
+                "condition_ref": None,
+                "next_due_at": now_sec + 3600,
+                "active": True,
+                "created_actor": "user:local",
+                "created_at": now_sec,
+            },
+            "merge_suggestions": [],
+        },
+        method="POST",
+    )
+    browser_contract.json(
+        "/v1/me/schedule/reminders/receipt",
+        {
+            "receipt": {
+                "event_id": "rcpt-ui-1",
+                "reminder_id": "rem-1",
+                "delivery_id": "del-ui-1",
+                "ref": "native/n-ui-1",
+                "status": "done",
+                "actor": "user:local",
+                "sender": "user:local",
+                "time": now_sec,
+                "note": None,
+                "snooze_until": None,
+                "sender_notified": False,
+                "snooze_delivery_id": None,
+            }
+        },
+        method="POST",
     )
     browser_contract.json(
         "/v1/me/schedule/suggest",
@@ -1316,19 +1833,33 @@ def test_task_board_attention_ui_layout(
     page.set_viewport_size({"width": width, "height": height})
     page.goto(appearance_url + "/frame/task-board")
 
-    band = page.get_by_role("region", name="Status", exact=True)
-    expect(band.get_by_text("+1 watched stalled or overdue")).to_be_visible()
-    assert_layout(band, f"task-board-attention-band-{width}", Path(output_path))
+    header = page.locator(".tb-page-header")
+    expect(header.get_by_role("button", name="1 Waiting on me", exact=True)).to_be_visible()
+    expect(page.get_by_text("+1 watched stalled or overdue")).to_be_visible()
+    assert_layout(header, f"task-board-attention-band-{width}", Path(output_path))
 
-    if width < 640:
-        page.get_by_role("button", name="Board filters").click()
     expect(page.get_by_role("button", name=re.compile("^Watching"))).to_be_visible()
     expect(page.get_by_placeholder("Quick add task, press Enter to create")).to_be_visible()
 
-    # Open expanded native create form and verify layout
+    # Open expanded native create form and verify layout + 20-col key/series counter & block
     page.get_by_role("button", name="New task", exact=True).click()
     create_form = page.locator(".tb-qadd-form")
     expect(create_form).to_be_visible()
+    page.get_by_placeholder("Quick add task, press Enter to create").fill("Keyed check")
+    key_input = create_form.get_by_label(re.compile(r"^Key \(optional\)"))
+    key_input.fill("网站首页改版第二阶段-导航")
+    expect(create_form.get_by_test_id("native-create-key-counter")).to_have_text("25 / 20 cols")
+    expect(create_form.get_by_role("button", name="Create task", exact=True)).to_be_disabled()
+    key_input.fill("WEB-12")
+    expect(create_form.get_by_test_id("native-create-key-counter")).to_have_text("6 / 20 cols")
+    create_form.get_by_label("Series (optional)").select_option("__new")
+    series_input = create_form.get_by_label(re.compile(r"^New series name"))
+    series_input.fill("任务看板重设计第四步骤")
+    expect(create_form.get_by_test_id("native-create-series-counter")).to_have_text("22 / 20 cols")
+    expect(create_form.get_by_role("button", name="Create task", exact=True)).to_be_disabled()
+    series_input.fill("网站改版")
+    expect(create_form.get_by_test_id("native-create-series-counter")).to_have_text("8 / 20 cols")
+    expect(create_form.get_by_role("button", name="Create task", exact=True)).to_be_enabled()
     assert_layout(create_form, f"task-board-attention-create-{width}", Path(output_path))
     page.get_by_role("button", name="Cancel", exact=True).click()
 
@@ -1340,14 +1871,30 @@ def test_task_board_attention_ui_layout(
         detail.get_by_text("Check zero horizontal overflow on desktop and phone.")
     ).to_be_visible()
     expect(detail.get_by_text("contract ok")).to_be_visible()
+    rem_row = detail.locator(".tb-attn-rem-item").first
+    expect(rem_row.get_by_text("Follow up on phone layout check")).to_be_visible()
+    expect(rem_row.get_by_text("Review & close")).to_be_visible()
+    expect(rem_row.get_by_text("Seen", exact=True).first).to_be_visible()
+    detail.get_by_role("button", name="Mark reminder done", exact=True).click()
+    expect(detail.get_by_role("status")).to_contain_text("Receipt recorded")
+    detail.get_by_label("Remind who").select_option("user")
+    detail.get_by_label("Reminder action").select_option("check_checklist")
+    detail.get_by_label("Reminder schedule type").select_option("every")
+    detail.get_by_label("Delivery channel").select_option("inbox")
+    detail.get_by_label("Confirmation deadline").select_option("120")
+    detail.get_by_label("Reminder message").fill("Verify build before release")
+    detail.get_by_role("button", name="Add", exact=True).click()
+    expect(detail.get_by_role("status")).to_contain_text("Reminder added")
     assert_layout(detail, f"task-board-attention-detail-{width}", Path(output_path))
     side.get_by_role("button", name="Close details panel", exact=True).click()
 
     # Open Sessions view -> session detail -> Next up schedule table + clickable schedule control
     page.get_by_role("radio", name="Sessions", exact=True).click()
+    page.get_by_role("button", name=re.compile(r"^Online")).click()
     page.get_by_role("button", name=re.compile("Worker session")).first.click()
     next_up = side.get_by_role("region", name="Next up", exact=True)
     expect(next_up.get_by_text("Follow up on phone layout check")).to_be_visible()
+    expect(next_up.get_by_text("Review & close")).to_be_visible()
     next_up.get_by_role("button", name="Check mergeable timers", exact=True).click()
     expect(next_up.get_by_text("Merge nearby timers")).to_be_visible()
     assert_layout(next_up, f"task-board-attention-schedule-{width}", Path(output_path))
@@ -1382,3 +1929,700 @@ def test_task_board_attention_ui_layout(
     proj_attn.get_by_label("Close with unticked checklist").select_option("block")
     expect(proj_attn.get_by_role("status")).to_contain_text("Saved")
     assert not errors
+
+
+@pytest.mark.parametrize(("width", "height"), [(1440, 900), (390, 844)])
+def test_task_board_tree_accordion_caps_and_470_done(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+    width: int,
+    height: int,
+    request: pytest.FixtureRequest,
+) -> None:
+    """S7 Tasks view: accordion, caps, OMN-470 done pager, in-place children, and folds."""
+    from tests.browser_ui.test_task_board_folds import _check_folds
+
+    now = datetime(2026, 12, 9, 12, 0, tzinfo=UTC)
+    now_iso = now.isoformat().replace("+00:00", "Z")
+    page.clock.set_fixed_time(now)
+
+    browser_contract.json(
+        "/v1/info",
+        {
+            "single_user": True,
+            "accounts_enabled": False,
+            "features": {},
+            "task_board_enabled": True,
+        },
+    )
+    preferences = {
+        "user_id": "local",
+        "is_admin": True,
+        "preferences": {
+            "version": 1,
+            "settings": {
+                "session_navigation": {"showTaskBoard": True},
+                "task_board": {"defaultView": "routes", "refresh": 0},
+            },
+        },
+    }
+    browser_contract.json("/v1/me", preferences)
+    browser_contract.json("/v1/me/preferences", preferences)
+    browser_contract.json(
+        "/v1/me/preferences/task_board", {"version": 1, "settings": {}}, method="PATCH"
+    )
+    browser_contract.json(
+        "/v1/agents/with-sessions", {"agent_ids": [], "template_by_agent_id": {}}
+    )
+    browser_contract.json(
+        "/v1/me/preferences/keep_warm/convert", {"layers": {}, "already": True}, method="POST"
+    )
+    browser_contract.json(
+        "/v1/system/settings",
+        {"health_check": {"project_id": None, "host_id": None, "prompt": None}},
+    )
+    browser_contract.json("/v1/me/usage", {"accounts": []})
+    browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
+    browser_contract.json("/v1/sessions", {"data": [], "has_more": False, "last_id": None})
+    browser_contract.json(
+        "/v1/me/tasks/sources", {"sources": [{"id": "omn", "name": "Omnigent", "issues": []}]}
+    )
+    browser_contract.json("/v1/me/tasks/history", {"entries": []})
+
+    parent_task = {
+        "uid": "omn-parent",
+        "title": "Coordinate task board redesign",
+        "progress": "in-process",
+        "updated": (now - timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+        "omnigent.ai:source": "omn",
+        "omnigent.ai:project": "proj-omn",
+        "omnigent.ai:key": "OMN-100",
+        "omnigent.ai:group": {"id": "OMN", "name": "Omnigent Core"},
+        "omnigent.ai:workedBy": [
+            {
+                "session": "s-1",
+                "agent": "codex",
+                "host": "workstation",
+                "from": (now - timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+            }
+        ],
+    }
+    child_task = {
+        "uid": "omn-child",
+        "title": "Build project series tree",
+        "progress": "in-process",
+        "updated": (now - timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+        "omnigent.ai:source": "omn",
+        "omnigent.ai:project": "proj-omn",
+        "omnigent.ai:key": "OMN-101",
+        "omnigent.ai:group": {"id": "OMN", "name": "Omnigent Core"},
+        "relatedTo": {"omn-parent": {"relation": {"parent": True}}},
+        "omnigent.ai:relatedTargets": {"omn-parent": {"source": "omn", "uid": "omn-parent"}},
+    }
+    open_omn = [
+        {
+            "uid": "omn-wait",
+            "title": "Approve release candidate",
+            "progress": "in-process",
+            "updated": (now - timedelta(hours=2)).isoformat().replace("+00:00", "Z"),
+            "omnigent.ai:source": "omn",
+            "omnigent.ai:project": "proj-omn",
+            "omnigent.ai:key": "OMN-W1",
+            "omnigent.ai:group": {"id": "OMN", "name": "Omnigent Core"},
+            "omnigent.ai:waiting": {"on": "user", "note": "Approve batch"},
+        },
+        parent_task,
+        child_task,
+        *[
+            {
+                "uid": f"omn-doing-{i}",
+                "title": f"Active implementation task {i}",
+                "progress": "in-process",
+                "updated": (now - timedelta(hours=2 + i)).isoformat().replace("+00:00", "Z"),
+                "omnigent.ai:source": "omn",
+                "omnigent.ai:project": "proj-omn",
+                "omnigent.ai:key": f"OMN-D{i}",
+                "omnigent.ai:group": {"id": "OMN", "name": "Omnigent Core"},
+            }
+            for i in range(4)
+        ],
+        *[
+            {
+                "uid": f"omn-future-{i}",
+                "title": f"Planned upcoming task {i}",
+                "progress": "needs-action",
+                "updated": (now - timedelta(hours=2 + i)).isoformat().replace("+00:00", "Z"),
+                "omnigent.ai:source": "omn",
+                "omnigent.ai:project": "proj-omn",
+                "omnigent.ai:key": f"OMN-F{i}",
+                "omnigent.ai:group": {"id": "OMN", "name": "Omnigent Core"},
+            }
+            for i in range(4)
+        ],
+        {
+            "uid": "omn-rest-1",
+            "title": "Older idle task",
+            "progress": "in-process",
+            "updated": (now - timedelta(days=5)).isoformat().replace("+00:00", "Z"),
+            "omnigent.ai:source": "omn",
+            "omnigent.ai:project": "proj-omn",
+            "omnigent.ai:key": "OMN-R1",
+            "omnigent.ai:group": {"id": "OMN", "name": "Omnigent Core"},
+        },
+        {
+            "uid": "omn-shelf-1",
+            "title": "Shelved exploration",
+            "progress": "in-process",
+            "updated": (now - timedelta(days=2)).isoformat().replace("+00:00", "Z"),
+            "keywords": {"shelved": True},
+            "omnigent.ai:source": "omn",
+            "omnigent.ai:project": "proj-omn",
+            "omnigent.ai:key": "OMN-S1",
+            "omnigent.ai:group": {"id": "OMN", "name": "Omnigent Core"},
+        },
+    ]
+    open_beta = [
+        {
+            "uid": "beta-1",
+            "title": "Check gateway health",
+            "progress": "in-process",
+            "updated": (now - timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+            "omnigent.ai:source": "omn",
+            "omnigent.ai:project": "proj-beta",
+            "omnigent.ai:key": "BET-1",
+            "omnigent.ai:group": {"id": "GW", "name": "Gateway"},
+        }
+    ]
+    done_recent_10 = [
+        {
+            "uid": f"done-7d-{i}",
+            "title": f"Recent finished item {i}",
+            "progress": "completed",
+            "progressUpdated": (now - timedelta(hours=1 + i)).isoformat().replace("+00:00", "Z"),
+            "omnigent.ai:source": "omn",
+            "omnigent.ai:project": "proj-omn",
+            "omnigent.ai:key": f"OMN-7D{i}",
+            "omnigent.ai:group": {"id": "OMN", "name": "Omnigent Core"},
+        }
+        for i in range(10)
+    ]
+    done_page_1 = [
+        {
+            "uid": f"done-p1-{i}",
+            "title": f"Earlier page1 item {i}",
+            "progress": "completed",
+            "progressUpdated": (now - timedelta(days=8, hours=i))
+            .isoformat()
+            .replace("+00:00", "Z"),
+            "omnigent.ai:source": "omn",
+            "omnigent.ai:project": "proj-omn",
+            "omnigent.ai:key": f"OMN-P1{i}",
+            "omnigent.ai:group": {"id": "OMN", "name": "Omnigent Core"},
+        }
+        for i in range(10)
+    ]
+    done_page_2 = [
+        {
+            "uid": f"done-p2-{i}",
+            "title": f"Earlier page2 item {i}",
+            "progress": "completed",
+            "progressUpdated": (now - timedelta(days=12, hours=i))
+            .isoformat()
+            .replace("+00:00", "Z"),
+            "omnigent.ai:source": "omn",
+            "omnigent.ai:project": "proj-omn",
+            "omnigent.ai:key": f"OMN-P2{i}",
+            "omnigent.ai:group": {"id": "OMN", "name": "Omnigent Core"},
+        }
+        for i in range(10)
+    ]
+
+    def tree_response(incoming: Request) -> dict[str, object]:
+        q = parse_qs(urlparse(incoming.url).query)
+        open_proj = q.get("project", [None])[0]
+        open_grp = q.get("group", [None])[0]
+        return {
+            "asOf": now_iso,
+            "openProject": open_proj,
+            "openGroup": open_grp,
+            "projects": [
+                {
+                    "key": "proj-omn",
+                    "name": "Omnigent",
+                    "open": len(open_omn),
+                    "activeOpen": len(open_omn) - 1 if open_proj == "proj-omn" else None,
+                    "shelved": 1 if open_proj == "proj-omn" else None,
+                    "now": len(open_omn) - 2 if open_proj == "proj-omn" else None,
+                    "wait": 1 if open_proj == "proj-omn" else None,
+                    "run": 1 if open_proj == "proj-omn" else None,
+                    "nowComputed": open_proj == "proj-omn",
+                    "series": [
+                        {
+                            "id": "OMN",
+                            "name": "Omnigent Core",
+                            "open": len(open_omn),
+                            "activeOpen": len(open_omn) - 1 if open_proj == "proj-omn" else None,
+                            "shelved": 1 if open_proj == "proj-omn" else None,
+                            "now": len(open_omn) - 2 if open_proj == "proj-omn" else None,
+                            "wait": 1 if open_proj == "proj-omn" else None,
+                            "run": 1 if open_proj == "proj-omn" else None,
+                        }
+                    ],
+                },
+                {
+                    "key": "proj-beta",
+                    "name": "Gateway Service",
+                    "open": 1,
+                    "activeOpen": 1 if open_proj == "proj-beta" else None,
+                    "shelved": 0 if open_proj == "proj-beta" else None,
+                    "now": 1 if open_proj == "proj-beta" else None,
+                    "wait": 0 if open_proj == "proj-beta" else None,
+                    "run": 0 if open_proj == "proj-beta" else None,
+                    "nowComputed": open_proj == "proj-beta",
+                    "series": [
+                        {
+                            "id": "GW",
+                            "name": "Gateway",
+                            "open": 1,
+                            "activeOpen": 1 if open_proj == "proj-beta" else None,
+                            "shelved": 0 if open_proj == "proj-beta" else None,
+                            "now": 1 if open_proj == "proj-beta" else None,
+                            "wait": 0 if open_proj == "proj-beta" else None,
+                            "run": 0 if open_proj == "proj-beta" else None,
+                        }
+                    ],
+                },
+            ],
+            "seriesDone": (
+                {"within7d": 28, "within30d": 186, "hasOlder": True}
+                if open_proj == "proj-omn" and open_grp == "OMN"
+                else None
+            ),
+        }
+
+    closed_requests: list[str] = []
+
+    beta_closed = {
+        "uid": "beta-done-1",
+        "title": "Beta unrelated closed item",
+        "progress": "completed",
+        "progressUpdated": (now - timedelta(hours=3)).isoformat().replace("+00:00", "Z"),
+        "omnigent.ai:source": "omn",
+        "omnigent.ai:project": "proj-beta",
+        "omnigent.ai:key": "BET-99",
+        "omnigent.ai:group": {"id": "GW", "name": "Gateway"},
+    }
+
+    def tasks_response(incoming: Request) -> dict[str, object]:
+        q = parse_qs(urlparse(incoming.url).query)
+        proj = q.get("project", [None])[0]
+        state = q.get("state", ["open"])[0]
+        if state == "closed":
+            closed_requests.append(incoming.url)
+            cursor = q.get("cursor", [None])[0]
+            if cursor is None:
+                return {
+                    "entries": done_recent_10,
+                    "omnigent.ai:cursor": "cur-p1",
+                    "updated": now_iso,
+                }
+            if cursor == "cur-p1":
+                return {"entries": done_page_1, "omnigent.ai:cursor": "cur-p2", "updated": now_iso}
+            return {"entries": done_page_2, "updated": now_iso}
+        if proj is None:
+            return {"entries": [*done_recent_10[:2], beta_closed], "updated": now_iso}
+        return {"entries": open_beta if proj == "proj-beta" else open_omn, "updated": now_iso}
+
+    def search_response(incoming: Request) -> dict[str, object]:
+        q = parse_qs(urlparse(incoming.url).query)
+        proj = q.get("project", [None])[0]
+        series = q.get("series", [None])[0]
+        pool = [*done_recent_10[:2], beta_closed]
+        filtered = [
+            item
+            for item in pool
+            if (proj is None or item.get("omnigent.ai:project") == proj)
+            and (series is None or (item.get("omnigent.ai:group") or {}).get("id") == series)
+        ]
+        return {"entries": filtered, "more": False}
+
+    overview_requests: list[str] = []
+
+    def overview_response(incoming: Request) -> dict[str, object]:
+        overview_requests.append(incoming.url)
+        past_from = (now - timedelta(hours=24)).isoformat().replace("+00:00", "Z")
+        future_to = (now + timedelta(hours=12)).isoformat().replace("+00:00", "Z")
+        return {
+            "asOf": now_iso,
+            "project": "proj-omn",
+            "tiles": {
+                "done24": 2,
+                "done24Projects": 1,
+                "now": len(open_omn) - 2,
+                "otherOpen": 1,
+                "shelved": 1,
+                "stalled": 0,
+                "waitingTasks": 1,
+                "runningTasks": 1,
+            },
+            "waiting": {
+                "decide": [],
+                "stalled": [],
+            },
+            "now": {
+                "total": 1,
+                "items": [
+                    {
+                        "source": "omn",
+                        "uid": "omn-parent",
+                        "projectKey": "proj-omn",
+                        "groupId": "OMN",
+                        "key": "OMN-100",
+                        "title": "Coordinate task board redesign",
+                        "progress": "in-process",
+                        "state": "running",
+                        "scheduled": False,
+                        "plannedAt": None,
+                        "liveSessions": ["s-1"],
+                        "workedSessions": ["s-1"],
+                        "lastActivity": (now - timedelta(hours=1))
+                        .isoformat()
+                        .replace("+00:00", "Z"),
+                    }
+                ],
+            },
+            "timeline": {
+                "pastFrom": past_from,
+                "now": now_iso,
+                "futureTo": future_to,
+                "done24Total": 1,
+                "started24Total": 1,
+                "done6h": [],
+                "done2h": [],
+                "started6h": [],
+                "started3h": [],
+                "earlier": {"count": 0, "items": []},
+                "future12h": {"count": 0, "items": []},
+                "later": {"count": 0, "items": []},
+                "unplannedTodo": {"count": 0, "items": []},
+                "sourcesWithoutPlanned": [],
+            },
+            "projects": [],
+        }
+
+    browser_contract.json("/v1/me/tasks/follows", {"follows": [], "notices": []})
+    browser_contract.json(
+        "/v1/me/tasks/search/options", {"hosts": [], "agents": [], "series": ["GW", "OMN"]}
+    )
+    browser_contract.json("/v1/me/tasks/search", search_response)
+    browser_contract.json("/v1/me/tasks/tree", tree_response)
+    browser_contract.json("/v1/me/tasks/overview", overview_response)
+    browser_contract.json("/v1/me/tasks", tasks_response)
+    browser_contract.json("/v1/me/tasks/item", parent_task)
+
+    errors: list[str] = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.set_viewport_size({"width": width, "height": height})
+    page.goto(appearance_url + "/task-board")
+
+    tasks_region = page.get_by_role("region", name="Tasks", exact=True)
+    expect(tasks_region).to_be_visible()
+    expect(tasks_region.get_by_text("Approve release candidate", exact=True)).to_be_visible()
+    # Caps: doing <= 4 (+2 more since 6 doing items total) and future <= 3 (+1 more), plus Other 1.
+    expect(tasks_region.get_by_text("Other 1", exact=True)).to_be_visible()
+    # In-place parent -> child expansion.
+    expect(tasks_region.get_by_text("Build project series tree", exact=True)).to_have_count(0)
+    tasks_region.get_by_role("button", name="Expand child tasks", exact=True).click()
+    expect(tasks_region.get_by_text("Build project series tree", exact=True)).to_be_visible()
+    assert_layout(
+        tasks_region,
+        f"task-board-tree-project-{width}",
+        Path(request.config.getoption("--output")),
+    )
+
+    output = Path(request.config.getoption("--output"))
+    output.mkdir(parents=True, exist_ok=True)
+    page.screenshot(path=str(output / f"s7-tree-project-{width}.png"), full_page=True)
+
+    # Relative ages render cleanly via formatAgeChip (never raw i18n keys).
+    expect(tasks_region.get_by_text("time.hours")).to_have_count(0)
+    # Timeline fold is collapsed by default: zero overview requests before expanding.
+    assert overview_requests == []
+
+    # Fold check on project view (shelved fold, timeline fold) at both widths.
+    failures = _check_folds(page, f"s7-project-{width}", ".tb-tree")
+    assert not failures, failures
+    assert len(overview_requests) >= 1
+    assert any("project=proj-omn" in url for url in overview_requests)
+
+    # Accordion: open Gateway Service -> collapses Omnigent Core.
+    nav = tasks_region.get_by_role("navigation", name="Projects and series", exact=True)
+    if width <= 860:
+        nav.locator(".tb-tree-mobile-toggle").click()
+    nav.get_by_role("button", name=re.compile("Gateway Service")).click()
+    expect(tasks_region.get_by_text("Check gateway health", exact=True)).to_be_visible()
+    if width <= 860:
+        nav.locator(".tb-tree-mobile-toggle").click()
+    expect(nav.get_by_role("button", name=re.compile("Omnigent Core"))).to_have_count(0)
+
+    # Open Omnigent -> OMN series view -> verify 470 done: 10 / 18 pages / history hand-off.
+    nav.get_by_role("button", name=re.compile("^Omnigent")).click()
+    if width <= 860:
+        nav.locator(".tb-tree-mobile-toggle").click()
+    nav.get_by_role("button", name=re.compile("Omnigent Core")).click()
+
+    expect(tasks_region.get_by_text("Recent finished item 0", exact=True)).to_be_visible()
+    expect(tasks_region.get_by_text("Recent finished item 9", exact=True)).to_be_visible()
+    assert len(closed_requests) == 1
+
+    # Expand lazy 30-day fold -> Page 1 / 18 (1 keyset request of 10).
+    earlier_summary = tasks_region.get_by_text("Earlier · 176 more within 30 days (10 per page)")
+    expect(earlier_summary).to_be_visible()
+    earlier_summary.click()
+    expect(tasks_region.get_by_text("Earlier page1 item 0", exact=True)).to_be_visible()
+    expect(tasks_region.get_by_text("Page 1 / 18", exact=True)).to_be_visible()
+    assert len(closed_requests) == 2
+
+    # Next page -> Page 2 / 18; Previous -> cached Page 1 (no extra request).
+    tasks_region.get_by_role("button", name="Next", exact=True).click()
+    expect(tasks_region.get_by_text("Earlier page2 item 0", exact=True)).to_be_visible()
+    expect(tasks_region.get_by_text("Page 2 / 18", exact=True)).to_be_visible()
+    assert len(closed_requests) == 3
+
+    tasks_region.get_by_role("button", name="Previous", exact=True).click()
+    expect(tasks_region.get_by_text("Earlier page1 item 0", exact=True)).to_be_visible()
+    assert len(closed_requests) == 3
+
+    # Compact density toggle + screenshot of series view with OMN-470 done pager.
+    tasks_region.get_by_role("radio", name="Compact", exact=True).click()
+    expect(page.locator(".tb-tree.compact")).to_be_visible()
+    assert_layout(tasks_region, f"task-board-tree-series-{width}", output)
+    page.screenshot(path=str(output / f"s7-tree-series-{width}.png"), full_page=True)
+    earlier_summary.scroll_into_view_if_needed()
+    page.screenshot(path=str(output / f"s7-tree-done-{width}.png"), full_page=True)
+
+    # History hand-off opens History Query with project & series prefilled and filtered.
+    tasks_region.get_by_role("button", name=re.compile("More in History")).click()
+    history_region = page.get_by_role("region", name="History", exact=True)
+    expect(history_region).to_be_visible()
+    assert "project=proj-omn" in page.url and "group=OMN" in page.url
+    project_select = history_region.get_by_role("combobox", name="Project", exact=True)
+    series_select = history_region.get_by_role("combobox", name="Series", exact=True)
+    expect(project_select).to_have_value("proj-omn")
+    expect(series_select).to_have_value("OMN")
+    expect(history_region.get_by_text("Recent finished item 0", exact=True)).to_be_visible()
+    expect(history_region.get_by_text("Beta unrelated closed item")).to_have_count(0)
+    # Clear project & series filters -> search shows Beta unrelated closed item too.
+    project_select.select_option("")
+    series_select.select_option("")
+    history_region.get_by_role("button", name="Search", exact=True).click()
+    expect(history_region.get_by_text("Beta unrelated closed item", exact=True)).to_be_visible()
+    assert not errors
+
+
+def test_task_board_ws_session_delta_network_log(
+    page: Page,
+    appearance_url: str,
+    browser_contract: BrowserContract,
+) -> None:
+    """A WS session event patches watched rows in place and uses one active delta on discovery."""
+    now = datetime(2026, 12, 8, 12, tzinfo=UTC)
+    now_sec = int(now.timestamp())
+    page.clock.set_fixed_time(now)
+    browser_contract.json(
+        "/v1/info",
+        {
+            "single_user": True,
+            "accounts_enabled": False,
+            "features": {},
+            "task_board_enabled": True,
+        },
+    )
+    preferences = {
+        "user_id": "local",
+        "is_admin": True,
+        "preferences": {
+            "version": 1,
+            "settings": {
+                "session_navigation": {"showTaskBoard": True},
+                "task_board": {"defaultView": "sessions", "refresh": 0},
+            },
+        },
+    }
+    browser_contract.json("/v1/me", preferences)
+    browser_contract.json("/v1/me/preferences", preferences)
+    browser_contract.json(
+        "/v1/agents/with-sessions", {"agent_ids": [], "template_by_agent_id": {}}
+    )
+    browser_contract.json(
+        "/v1/me/preferences/keep_warm/convert", {"layers": {}, "already": True}, method="POST"
+    )
+    browser_contract.json(
+        "/v1/system/settings",
+        {"health_check": {"project_id": None, "host_id": None, "prompt": None}},
+    )
+    browser_contract.json("/v1/system/status", {"hosts": [], "findings": [], "level": "ok"})
+    browser_contract.json("/v1/me/usage", {"accounts": []})
+    browser_contract.json("/v1/scheduled-tasks", {"scheduled_tasks": []})
+    browser_contract.json("/v1/me/tasks/sources", {"sources": []})
+    browser_contract.json("/v1/me/tasks/overview", empty_task_board_overview(now.isoformat()))
+    browser_contract.json("/v1/me/tasks", {"entries": [], "updated": now.isoformat()})
+
+    alpha: dict[str, object] = {
+        "id": "alpha",
+        "title": "Alpha worker",
+        "status": "idle",
+        "host_id": "workstation",
+        "updated_at": now_sec - 120,
+        "labels": {"a": "1", "b": "2"},
+        "family": {"root_id": "alpha"},
+    }
+    beta: dict[str, object] = {
+        "id": "beta",
+        "title": "Beta worker",
+        "status": "idle",
+        "host_id": "workstation",
+        "updated_at": now_sec - 120,
+        "labels": {"x": "9"},
+        "family": {"root_id": "beta"},
+    }
+    gamma: dict[str, object] = {
+        "id": "gamma",
+        "title": "Gamma discovered",
+        "status": "running",
+        "host_id": "workstation",
+        "updated_at": now_sec + 30,
+    }
+    sessions_state: list[dict[str, object]] = [alpha, beta]
+
+    def ws_wire_item(row: dict[str, object]) -> dict[str, object]:
+        # Mirror server WS dumps: include liveness flags, nested nulls omitted by HTTP,
+        # and reversed label key order.
+        item = dict(row)
+        item["runner_online"] = True
+        item["host_online"] = True
+        if isinstance(item.get("labels"), dict):
+            item["labels"] = dict(reversed(list(item["labels"].items())))
+        if isinstance(item.get("family"), dict):
+            item["family"] = {**item["family"], "pinned_at": None}
+        return item
+
+    def session_list(request: Request) -> dict[str, object]:
+        query = parse_qs(urlparse(request.url).query)
+        if query.get("kind") != ["any"]:
+            return {"data": [], "has_more": False, "last_id": None, "first_id": None}
+        if "archived_only" in query:
+            rows: list[dict[str, object]] = []
+        elif "updated_after" in query:
+            since = int(query["updated_after"][0])
+            rows = [row for row in sessions_state if int(row["updated_at"]) >= since]
+        else:
+            rows = list(sessions_state)
+        return {"data": rows, "has_more": False, "last_id": None, "first_id": None}
+
+    browser_contract.json("/v1/sessions", session_list)
+    for row in (alpha, beta, gamma):
+        sid = str(row["id"])
+        browser_contract.json(
+            f"/v1/sessions/{sid}",
+            lambda _req, sid=sid: {
+                **next(item for item in sessions_state if item["id"] == sid),
+                "pending_elicitations": [],
+            },
+        )
+
+    board_sockets: list[object] = []
+    watch_frames: list[dict[str, object]] = []
+
+    def socket(ws):
+        if not urlparse(ws.url).query:
+            board_sockets.append(ws)
+
+            def on_watch(body: str) -> None:
+                frame = json.loads(body)
+                watch_frames.append(frame)
+                if frame.get("type") == "watch":
+                    watched = set(frame.get("session_ids") or [])
+                    ws.send(
+                        json.dumps(
+                            {
+                                "type": "snapshot",
+                                "items": [
+                                    ws_wire_item(row)
+                                    for row in sessions_state
+                                    if row["id"] in watched
+                                ],
+                            }
+                        )
+                    )
+
+            ws.on_message(on_watch)
+
+    browser_contract.websocket("**/v1/sessions/updates*", socket)
+
+    network_log: list[str] = []
+    page.on(
+        "request",
+        lambda req: (
+            network_log.append(f"{urlparse(req.url).path}?{urlparse(req.url).query}")
+            if urlparse(req.url).path.startswith("/v1/sessions")
+            else None
+        ),
+    )
+
+    page.set_viewport_size({"width": 1440, "height": 900})
+    page.goto(appearance_url + "/frame/task-board")
+    # Both sessions are idle: the Sessions view lists them under Online, not Running.
+    with page.expect_response(lambda res: "/v1/sessions/alpha?" in res.url):
+        with page.expect_response(lambda res: "/v1/sessions/beta?" in res.url):
+            page.get_by_role("button", name=re.compile(r"^Online")).click()
+    expect(page.get_by_role("button", name="Session details: Alpha worker")).to_be_visible()
+    expect(page.get_by_role("button", name="Session details: Beta worker")).to_be_visible()
+    for _ in range(50):
+        if board_sockets and watch_frames:
+            break
+        page.wait_for_timeout(50)
+    assert board_sockets and watch_frames
+
+    network_log.clear()
+
+    # 1. Watched WS event patches in place: 0 /v1/sessions list calls, 1 detail call for alpha.
+    alpha["status"] = "running"
+    alpha["updated_at"] = now_sec + 10
+    with page.expect_response(lambda res: "/v1/sessions/alpha?" in res.url):
+        board_sockets[-1].send(json.dumps({"type": "changed", "items": [alpha]}))
+    expect(page.locator('[data-session-id="alpha"]')).to_have_class(
+        re.compile(r"\bstate-running\b")
+    )
+    list_after_watched = [url for url in network_log if url.startswith("/v1/sessions?")]
+    beta_details = [url for url in network_log if url.startswith("/v1/sessions/beta?")]
+    assert list_after_watched == [], (
+        f"Unexpected list calls on watched WS change: {list_after_watched}"
+    )
+    assert beta_details == [], f"Unexpected detail refetch for unchanged session: {beta_details}"
+
+    # 2. Unlisted discovery WS event issues one active-only delta call with updated_after.
+    network_log.clear()
+    sessions_state.append(gamma)
+    with page.expect_response(
+        lambda res: (
+            urlparse(res.url).path == "/v1/sessions"
+            and "updated_after=" in urlparse(res.url).query
+        )
+    ):
+        board_sockets[-1].send(json.dumps({"type": "changed", "items": [gamma]}))
+    expect(page.get_by_role("button", name="Session details: Gamma discovered")).to_be_visible()
+    list_after_discovery = [url for url in network_log if url.startswith("/v1/sessions?")]
+    assert len(list_after_discovery) == 1, (
+        f"Expected 1 delta list call, got: {list_after_discovery}"
+    )
+    delta_query = parse_qs(urlparse("https://example.test" + list_after_discovery[0]).query)
+    assert "updated_after" in delta_query
+    assert "archived_only" not in delta_query
+    unchanged_details = [
+        url for url in network_log if url.startswith(("/v1/sessions/alpha?", "/v1/sessions/beta?"))
+    ]
+    assert unchanged_details == [], (
+        f"Unexpected detail refetch for unchanged sessions during discovery: {unchanged_details}"
+    )

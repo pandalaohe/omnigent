@@ -2186,7 +2186,11 @@ async def test_preferences_api_validates_and_merges_the_task_board_namespace(
 ) -> None:
     transport = httpx.ASGITransport(app=_preferences_app(db_uri, tmp_path))
     headers = {"x-test-user": "board@example.test"}
-    initial = {"hostAliases": {"host-1": "desk"}, "pins": {"tasks": ["task-1"], "groups": []}}
+    initial = {
+        "hostAliases": {"host-1": "desk"},
+        "pins": {"tasks": ["task-1"], "groups": []},
+        "pinnedQuota": ["account-1"],
+    }
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         saved = await client.put(
             "/v1/me/preferences",
@@ -2196,12 +2200,29 @@ async def test_preferences_api_validates_and_merges_the_task_board_namespace(
         assert saved.status_code == 200, saved.text
         patch_url = "/v1/me/preferences/task_board"
         updated = await client.patch(
-            patch_url, headers=headers, json={"value": {"replyTier": True}}
+            patch_url,
+            headers=headers,
+            json={"value": {"replyTier": True, "defaultView": "overview"}},
         )
         assert updated.status_code == 200, updated.text
+        # The account order replaces the old pins; saving it clears them.
+        ordered = await client.patch(
+            patch_url,
+            headers=headers,
+            json={"value": {"quotaOrder": ["account-2", "account-1"], "pinnedQuota": []}},
+        )
+        assert ordered.status_code == 200, ordered.text
+        doc_filter = {"id": "design", "name": "Designs", "suffix": "_design.md html"}
+        saved = await client.patch(
+            patch_url,
+            headers=headers,
+            json={"value": {"docFilters": [doc_filter], "askPrefixes": ["Need input:"]}},
+        )
+        assert saved.status_code == 200, saved.text
         # Unknown fields and nested keys are rejected, including on partial PATCH.
         for invalid in (
             {"replyTier": "yes"},
+            {"defaultView": "unknown"},
             {"maxUnits": 0},
             {"doneDays": True},
             {"lodStation": True},
@@ -2218,6 +2239,13 @@ async def test_preferences_api_validates_and_merges_the_task_board_namespace(
             {"savedFilters": [{"id": "filter", "name": "Example", "filters": {"project": False}}]},
             {"routeScope": 123},
             {"pins": {"other": ["task-1"]}},
+            {"quotaOrder": [1]},
+            {"askPrefixes": [""]},
+            {"askPrefixes": ["x" * 81]},
+            {"quotaOrder": [f"account-{index}" for index in range(65)]},
+            {"docFilters": [{"id": "d", "name": "D", "kind": "video"}]},
+            {"docFilters": [{"id": "d", "name": "D", "extra": True}]},
+            {"docFilters": [{"id": f"d{index}", "name": "D"} for index in range(21)]},
         ):
             rejected = await client.patch(patch_url, headers=headers, json={"value": invalid})
             assert rejected.status_code == 422, rejected.text
@@ -2225,6 +2253,11 @@ async def test_preferences_api_validates_and_merges_the_task_board_namespace(
         assert account.json()["preferences"]["settings"]["task_board"] == {
             **initial,
             "replyTier": True,
+            "defaultView": "overview",
+            "quotaOrder": ["account-2", "account-1"],
+            "pinnedQuota": [],
+            "docFilters": [doc_filter],
+            "askPrefixes": ["Need input:"],
         }
         other = await client.get("/v1/me", headers={"x-test-user": "other@example.test"})
         assert other.json()["preferences"] is None

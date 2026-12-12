@@ -25,7 +25,8 @@ import {
 import type { SourceCache } from "./taskBoardSnapshotData";
 import { boardColors } from "./taskBoardVisual";
 
-export type RouteState = NonNullable<TaskDisplay["state"]>;
+/** Shelved is a lifecycle state set only by an explicit marker, never by a session ending. */
+export type RouteState = NonNullable<TaskDisplay["state"]> | "shelved";
 /** A card runs only while a session works on it: a running source session or an open work span. */
 export const routeLive = (task: BoardTask) =>
   !!task["omnigent.ai:sourceDisplay"]?.sessions?.some((session) => session.status === "running") ||
@@ -34,11 +35,15 @@ export function routeState(task: BoardTask): RouteState {
   const progress = taskProgress(task);
   if (progress === "completed" || progress === "cancelled") return "done";
   if (progress === "failed") return "failed";
-  const supplied = task["omnigent.ai:sourceDisplay"]?.state;
-  // A source may call a card running; without live work behind it the card is open and idle.
-  if (supplied) return supplied === "running" && !routeLive(task) ? "held" : supplied;
+  if (task.keywords?.shelved) return "shelved";
   if (task["omnigent.ai:waiting"])
     return task["omnigent.ai:waiting"].on === "user" ? "user" : "blocked";
+  const supplied = task["omnigent.ai:sourceDisplay"]?.state;
+  // A source may call a card running; without live work behind it the card is open and idle.
+  // Live work behind the card decides running versus idle, whatever the source last said.
+  if (supplied === "running" || (supplied === "held" && progress === "in-process"))
+    return routeLive(task) ? "running" : "held";
+  if (supplied) return supplied;
   if (progress === "in-process") return routeLive(task) ? "running" : "held";
   return "queued";
 }
@@ -61,29 +66,79 @@ export function routeMoment(task: BoardTask, now: number): number | undefined {
 
 export function routeActivityMoment(task: BoardTask): number | undefined {
   const display = task["omnigent.ai:sourceDisplay"];
-  const supplied = [
+  const moments = (values: (string | null | undefined)[]) =>
+    values.flatMap((value) =>
+      value && Number.isFinite(Date.parse(value)) ? [Date.parse(value)] : [],
+    );
+  // The source's own activity time wins over the task's edit time; every linked
+  // session's work span and the progress change count either way.
+  const reported = moments([
     display?.historyState?.end ?? display?.historyState?.last,
     display?.lastActivity,
-    task.progressUpdated,
-    task["omnigent.ai:closedSeen"],
-  ].flatMap((value) => (value && Number.isFinite(Date.parse(value)) ? [Date.parse(value)] : []));
-  if (supplied.length) return Math.max(...supplied);
-  const fallback = task.updated ?? task.created;
-  return fallback && Number.isFinite(Date.parse(fallback)) ? Date.parse(fallback) : undefined;
+  ]);
+  const found = [
+    ...(reported.length ? reported : moments([task.updated ?? task.created])),
+    ...moments([
+      task.progressUpdated,
+      task["omnigent.ai:closedSeen"],
+      ...(task["omnigent.ai:workedBy"] ?? []).map((span) => span.to ?? span.from),
+    ]),
+  ];
+  return found.length ? Math.max(...found) : undefined;
 }
 export interface MapGroup {
   id: string;
   source: string;
   name: string;
+  rawName?: string;
+  nativeProjectId?: string | null;
+  nativeSeriesId?: string;
   badge: string;
   color: string;
   tasks: BoardTask[];
+}
+
+export const STALLED_THRESHOLD_MS = 72 * HOUR;
+export const FUTURE_PLANNED_WINDOW_MS = 12 * HOUR;
+
+function safeTaskLocalTime(value: string, zone?: string): number {
+  try {
+    return taskLocalTime(value, zone);
+  } catch {
+    return Date.parse(value);
+  }
+}
+
+/** Earliest future start/due timestamp (in the task's timeZone) for an open non-shelved task. */
+export function taskPlannedMoment(task: BoardTask, now: number): number | undefined {
+  if (!isOpenTask(task) || task.keywords?.shelved) return undefined;
+  const candidates: number[] = [];
+  for (const raw of [task.start, task.due]) {
+    if (!raw) continue;
+    const moment = safeTaskLocalTime(raw, task.timeZone);
+    if (Number.isFinite(moment) && moment > now) candidates.push(moment);
+  }
+  return candidates.length ? Math.min(...candidates) : undefined;
+}
+
+/** Overlay marker: true when an open non-shelved task has a future start or due time. */
+export function isTaskScheduled(task: BoardTask, now: number): boolean {
+  return taskPlannedMoment(task, now) !== undefined;
+}
+
+/** In-progress with no live session and no activity for more than 72 hours. */
+export function isTaskStalled(task: BoardTask, now: number): boolean {
+  if (routeState(task) !== "held") return false;
+  const activity = routeActivityMoment(task);
+  return activity !== undefined && now - activity > STALLED_THRESHOLD_MS;
 }
 
 export const routeStates = [
   "waiting",
   "failed",
   "running",
+  "idle",
+  "stalled",
   "blocked",
   "ready",
   "queued",
@@ -99,9 +154,12 @@ export const routeWindows = [
 ] as const;
 export const unassignedRouteValue = "-";
 
-export function boardRouteState(task: BoardTask): (typeof routeStates)[number] {
+export function boardRouteState(task: BoardTask, now?: number): (typeof routeStates)[number] {
   const state = routeState(task);
-  return state === "user" ? "waiting" : state === "held" ? "shelved" : state;
+  // In progress with nobody working is still in progress: idle (or stalled after 72h), never shelved.
+  if (state === "user") return "waiting";
+  if (state === "held") return now !== undefined && isTaskStalled(task, now) ? "stalled" : "idle";
+  return state;
 }
 
 export function doneVisible(tasks: BoardTask[], now: number, doneDays: number, doneMin: number) {
@@ -176,8 +234,9 @@ export function routeEntries(
         .sort((a, b) => b.at - a.at);
       const latest = links[0];
       const project =
-        (task["omnigent.ai:source"] === "native" ? task["omnigent.ai:group"]?.id : undefined) ??
-        latest?.session?.project_id ??
+        task["omnigent.ai:project"] ||
+        (task["omnigent.ai:source"] === "native" ? task["omnigent.ai:group"]?.id : undefined) ||
+        latest?.session?.project_id ||
         links.find((link) => link.session?.project_id)?.session?.project_id;
       const reportedHost = latest?.host ?? "";
       const host = latest?.session?.host_id || hostIds.get(reportedHost) || reportedHost;
@@ -218,7 +277,7 @@ export function matchesRouteFilters(
     (!filters.group || entry.group.id === filters.group) &&
     (!filters.host || (entry.host || unassignedRouteValue) === filters.host) &&
     (!filters.agent || entry.agent === filters.agent) &&
-    (!filters.state || boardRouteState(entry.task) === filters.state) &&
+    (!filters.state || boardRouteState(entry.task, now) === filters.state) &&
     (!window || (entry.at !== undefined && entry.at >= now - window.duration && entry.at <= now))
   );
 }
@@ -226,6 +285,8 @@ export function matchesRouteFilters(
 export interface RouteLane {
   id: string;
   label: string;
+  fullLabel?: string;
+  nativeSeries?: { projectId: string | null; seriesId: string };
   order: number;
   entries: RouteEntry[];
 }
@@ -244,6 +305,7 @@ export function routeLanes(
   pins: RoutePins,
   sort: string | undefined,
   starByRef?: ReadonlyMap<string, number>,
+  now?: number,
 ): RouteLane[] {
   const lanes = new Map<string, RouteLane>();
   for (const entry of entries) {
@@ -273,12 +335,26 @@ export function routeLanes(
                 ? labels.undated
                 : labels.day(day)
               : group.name || labels.defaultGroup;
-      lane = { id, label, order: day ?? -Infinity, entries: [] };
+      lane = {
+        id,
+        label,
+        ...(mode === "group" && group.rawName ? { fullLabel: group.rawName } : {}),
+        ...(mode === "group" && group.nativeSeriesId
+          ? {
+              nativeSeries: {
+                projectId: group.nativeProjectId ?? null,
+                seriesId: group.nativeSeriesId,
+              },
+            }
+          : {}),
+        order: day ?? -Infinity,
+        entries: [],
+      };
       lanes.set(id, lane);
     }
     lane.entries.push(entry);
   }
-  const rank = ({ task }: RouteEntry) => routeStates.indexOf(boardRouteState(task));
+  const rank = ({ task }: RouteEntry) => routeStates.indexOf(boardRouteState(task, now));
   const starRank = ({ task }: RouteEntry) => {
     if (!starByRef) return 1;
     const star = starByRef.get(`${task["omnigent.ai:source"]}/${task.uid}`) ?? 0;
@@ -314,23 +390,28 @@ export function mapGroups(
     const source = task["omnigent.ai:source"],
       identity = task["omnigent.ai:sourceDisplay"]?.identity,
       groupId = identity?.groupId ?? task["omnigent.ai:group"]?.id ?? "",
-      id = JSON.stringify([source, groupId]);
+      nativeProject = source === "native" ? (task["omnigent.ai:project"] ?? null) : null,
+      isNativeSeries = source === "native" && Boolean(groupId) && groupId !== (nativeProject ?? ""),
+      id = isNativeSeries
+        ? JSON.stringify([source, nativeProject ?? "", groupId])
+        : JSON.stringify([source, groupId]);
     if (!keyed.has(id)) {
       const supplied = caches[source]?.display.groups?.find((group) => group.id === groupId);
-      let name = (
+      const rawName = (
         supplied?.label ??
         identity?.groupLabel ??
         task["omnigent.ai:group"]?.name ??
         groupId
-      )
-        .split(/[—:：;；,，(（]/)[0]
-        .trim();
-      if (name.toLocaleLowerCase().startsWith(source.toLocaleLowerCase()))
+      ).trim();
+      let name = isNativeSeries ? rawName : rawName.split(/[—:：;；,，(（]/)[0].trim();
+      if (!isNativeSeries && name.toLocaleLowerCase().startsWith(source.toLocaleLowerCase()))
         name = name.slice(source.length).trim() || name;
       keyed.set(id, {
         id,
         source,
         name,
+        ...(rawName ? { rawName } : {}),
+        ...(isNativeSeries ? { nativeProjectId: nativeProject, nativeSeriesId: groupId } : {}),
         badge: supplied?.badge ?? identity?.groupBadge ?? groupId,
         color: "",
         tasks: [],
@@ -370,8 +451,8 @@ export function mapGroups(
     );
   });
   for (const group of colorOrder) {
-    const id = JSON.parse(group.id)[1] as string,
-      seed = `${group.source}/${id}`;
+    const parsedId = JSON.parse(group.id) as string[],
+      seed = parsedId.join("/");
     let hash = 0;
     for (let i = 0; i < seed.length; i++) hash = (hash * 31 + seed.charCodeAt(i)) >>> 0;
     const taken = used.get(group.source) ?? new Set<number>();
@@ -1076,9 +1157,17 @@ export function placeMapLabels(
     node.hub
       ? 0
       : (node.tasks.length === 1
-          ? { running: 1, user: 2, failed: 3, ready: 4, held: 5, done: 5, queued: 6, blocked: 6 }[
-              routeState(node.tasks[0])
-            ]
+          ? {
+              running: 1,
+              user: 2,
+              failed: 3,
+              ready: 4,
+              held: 5,
+              done: 5,
+              queued: 6,
+              blocked: 6,
+              shelved: 7,
+            }[routeState(node.tasks[0])]
           : 7) + (node.tasks.length > 1 ? 1 : 0);
   [...labelled]
     .sort((a, b) => rank(a) - rank(b) || b.x - a.x)

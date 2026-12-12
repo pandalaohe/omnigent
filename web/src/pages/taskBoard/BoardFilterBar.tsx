@@ -1,12 +1,14 @@
 import { useRef, type ReactNode } from "react";
 import { Combobox, COMBOBOX_OPTION_THRESHOLD } from "@/components/ui/combobox";
-import { useSearchParams } from "@/lib/routing";
+import { useLocation, useNavigate } from "@/lib/routing";
 import { useBoardKeyboard } from "./boardKeyboard";
+import { boardTabEntryKey } from "./taskBoardLayers";
 import { t } from "./taskBoardText";
 
 export const boardFilterFields = [
   "project",
   "group",
+  "parent",
   "state",
   "host",
   "agent",
@@ -26,8 +28,12 @@ export interface SavedBoardFilter {
 const EMPTY_SAVED_FILTERS: SavedBoardFilter[] = [];
 
 export function readBoardFilters(params: URLSearchParams): BoardFilters {
+  const hasProject = Boolean(params.get("project"));
   return Object.fromEntries(
     boardFilterFields.flatMap((key) => {
+      if (key === "group" && hasProject && params.has("group")) {
+        return [["group", params.get("group") ?? ""]];
+      }
       const value = params.get(key);
       return value ? [[key, value]] : [];
     }),
@@ -38,18 +44,40 @@ export function writeBoardFilters(params: URLSearchParams, filters: BoardFilters
   const next = new URLSearchParams(params);
   for (const key of boardFilterFields) {
     const value = filters[key];
-    if (value) next.set(key, value);
-    else next.delete(key);
+    if (key === "group" && value === "" && filters.project) {
+      next.set(key, "");
+    } else if (value) {
+      next.set(key, value);
+    } else {
+      next.delete(key);
+    }
   }
   return next;
 }
 
-export function useBoardFilters() {
-  const [params, setParams] = useSearchParams();
+export function useBoardFilters(savedFilters?: Map<string, BoardFilters>) {
+  const location = useLocation();
+  const navigate = useNavigate();
+  const params = new URLSearchParams(location.search);
+  const localFilters = useRef(new Map<string, BoardFilters>());
+  const memory = savedFilters ?? localFilters.current;
+  const tabKey = boardTabEntryKey(location);
+  const filters = memory.get(tabKey) ?? readBoardFilters(params);
   return {
-    filters: readBoardFilters(params),
-    onFilterChange: (filters: BoardFilters) =>
-      setParams(writeBoardFilters(params, filters), { replace: true }),
+    filters,
+    search: writeBoardFilters(params, filters).toString(),
+    onFilterChange: (nextFilters: BoardFilters) => {
+      memory.set(tabKey, nextFilters);
+      if (memory.size > 100) memory.delete(memory.keys().next().value!);
+      navigate(
+        {
+          pathname: location.pathname,
+          hash: location.hash,
+          search: writeBoardFilters(params, nextFilters).toString(),
+        },
+        { replace: true, state: { ...location.state, taskBoardTabKey: tabKey } },
+      );
+    },
   };
 }
 
@@ -59,7 +87,7 @@ export function BoardFilterBar({
   options,
   savedFilters = EMPTY_SAVED_FILTERS,
   extra,
-}: ReturnType<typeof useBoardFilters> & {
+}: Pick<ReturnType<typeof useBoardFilters>, "filters" | "onFilterChange"> & {
   options: BoardFilterOptions;
   savedFilters?: SavedBoardFilter[];
   extra?: ReactNode;

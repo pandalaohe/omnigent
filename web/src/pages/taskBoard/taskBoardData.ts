@@ -12,6 +12,7 @@ export interface BoardTask {
   progress?: TaskProgress;
   created?: string;
   updated?: string;
+  sequence?: number;
   progressUpdated?: string;
   start?: string;
   due?: string;
@@ -25,14 +26,21 @@ export interface BoardTask {
   keywords?: Record<string, boolean>;
   recurrenceRules?: unknown[];
   "omnigent.ai:source": string;
+  "omnigent.ai:project"?: string;
+  "omnigent.ai:sourceGeneration"?: string;
   "omnigent.ai:key"?: string;
-  "omnigent.ai:group"?: { id: string; name?: string };
+  "omnigent.ai:group"?: { id: string; name?: string; description?: string };
   "omnigent.ai:next"?: string;
   "omnigent.ai:actions"?: unknown;
   "omnigent.ai:sourceState"?: string;
   "omnigent.ai:resolution"?: string;
   "omnigent.ai:relatedTargets"?: Record<string, { source: string; uid: string }>;
   "omnigent.ai:unresolved"?: string[];
+  /** Item read only: progress and close time of each resolved relation. */
+  "omnigent.ai:relationStates"?: Record<string, { progress: string; closed?: string }>;
+  /** Reported checklist; on a closed task, the list as it stood at close. */
+  "omnigent.ai:checklist"?: { state: string; text: string }[];
+  "omnigent.ai:groupId"?: string;
   "omnigent.ai:closedSeen"?: string;
   "omnigent.ai:gone"?: string | boolean | { at: string };
   "omnigent.ai:waiting"?: { on: string; note?: string; since?: string };
@@ -48,6 +56,15 @@ export interface BoardTask {
   relatedTo?: Record<string, { relation: Record<string, boolean> }>;
   links?: Record<string, { href: string; rel?: string; title?: string }>;
 }
+export interface TaskHistoryChecklistItem {
+  id?: string | null;
+  text: string;
+  done?: boolean;
+  state?: string;
+  actor?: string | null;
+  at?: number | null;
+  evidence?: string | null;
+}
 export interface TaskHistory {
   id: string;
   time: string;
@@ -58,6 +75,7 @@ export interface TaskHistory {
   field?: string;
   from?: string;
   to?: string;
+  checklist?: TaskHistoryChecklistItem[];
 }
 export interface TaskSource {
   snapshot?: SourcePin;
@@ -221,11 +239,12 @@ export async function readTaskBoard(
   return { tasks, sources: [...rows.values()], changedThrough };
 }
 
-export function useTaskBoardData() {
+export function useTaskBoardData(enabled = true) {
   const cadence = useBoardCadence();
   const client = useQueryClient();
   return useQuery({
     queryKey: ["taskBoard", "list"],
+    enabled,
     queryFn: () =>
       readTaskBoard(client.getQueryData<BoardData>(["taskBoard", "list"]), Date.now(), (data) =>
         client.setQueryData(["taskBoard", "list"], data),

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Callable, Coroutine
 from dataclasses import asdict
 from datetime import UTC, datetime
@@ -11,20 +12,53 @@ from typing import Any, Literal
 from fastapi import APIRouter, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.responses import JSONResponse, Response
 
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._origin import require_trusted_origin
+from omnigent.server.task_board.files import read_docs_today
+from omnigent.server.task_board.follows import (
+    delete_task_board_follow,
+    dismiss_task_board_follow_notice,
+    read_task_board_follows,
+    upsert_task_board_follow,
+)
 from omnigent.server.task_board.models import (
     SOURCE_ID_RE,
     ReportError,
+    normalize_worked_by_session,
     parse_report,
     reject_reserved_source,
     utc_text,
     utc_timestamp,
 )
-from omnigent.stores.task_board_store import HistoryQuery, ItemQuery, TaskBoardStore
+from omnigent.server.task_board.overview import read_task_board_overview
+from omnigent.server.task_board.tree import read_task_board_tree
+from omnigent.stores.task_board_store import (
+    SEARCH_TEXT_LIMIT,
+    HistoryQuery,
+    ItemQuery,
+    SearchQuery,
+    SessionTaskQuery,
+    TaskBoardStore,
+)
+from omnigent.stores.usage_project_rollup_store import UsageProjectRollupStore
+
+
+def _query_day(value: str | None, path: str) -> str | None:
+    if value is None:
+        return None
+    if len(value) != 10 or not value.isascii():
+        raise ReportError("bad_value", path, "Invalid date; expected YYYY-MM-DD")
+    try:
+        parsed = datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=UTC)
+    except ValueError:
+        raise ReportError("bad_value", path, "Invalid date; expected YYYY-MM-DD") from None
+    if parsed.date().isoformat() != value:
+        raise ReportError("bad_value", path, "Invalid date; expected YYYY-MM-DD")
+    return value
 
 
 def _query_time(value: str | None, path: str) -> str | None:
@@ -43,6 +77,29 @@ def _query_time(value: str | None, path: str) -> str | None:
         return value
     except ValueError:
         raise ReportError("bad_value", path, "Invalid query time") from None
+
+
+class _SourceProjectPatch(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    project_id: str | None = Field(min_length=1, max_length=64)
+
+
+class _TaskRef(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    source: str = Field(min_length=1, max_length=64)
+    uid: str = Field(min_length=1, max_length=255)
+
+
+class _TaskLookup(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    refs: list[_TaskRef] = Field(max_length=50)
+
+
+class _FollowUpsert(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    scope_kind: Literal["project", "series"]
+    scope_id: str = Field(max_length=160)
+    keep_until_new: bool = False
 
 
 class _TaskBoardRoute(APIRoute):
@@ -85,12 +142,14 @@ def create_task_board_router(
     *,
     auth_provider: AuthProvider | None,
     native_attention: bool = True,
+    project_usage_store: UsageProjectRollupStore | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/me/tasks", route_class=_TaskBoardRoute)
 
     @router.put("/sources/{source_id}")
     async def report_tasks(source_id: str, request: Request) -> JSONResponse:
-        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        project_owner = require_user(request, auth_provider)
+        owner = project_owner or RESERVED_USER_LOCAL
         require_trusted_origin(request)
         reject_reserved_source(source_id)
         if SOURCE_ID_RE.fullmatch(source_id) is None:
@@ -110,7 +169,9 @@ def create_task_board_router(
                 bytes(body), request.headers.get("content-type", ""), store.limits
             )
             before_write_ts = datetime.now(UTC).timestamp()
-            outcome = await asyncio.to_thread(store.write, owner, source_id, report)
+            outcome = await asyncio.to_thread(
+                store.write, owner, source_id, report, project_owner=project_owner
+            )
         except ReportError as error:
             if error.status in {413, 422}:
                 try:
@@ -158,9 +219,12 @@ def create_task_board_router(
         request: Request,
         source: str | None = None,
         group: str | None = None,
+        project: str | None = Query(default=None, max_length=72),
+        order: Literal["default", "closed", "scope"] = "default",
         state: Literal["open", "closed", "all"] = "all",
         closed_after: str | None = None,
         closed_before: str | None = None,
+        planned_before: str | None = None,
         changed_after: str | None = None,
         snapshot: str | None = None,
         source_generation: str | None = None,
@@ -174,9 +238,12 @@ def create_task_board_router(
         query = ItemQuery(
             source=source,
             group=group,
+            project=project,
+            order=order,
             state=state,
             closed_after=_query_time(closed_after, "closed_after"),
             closed_before=_query_time(closed_before, "closed_before"),
+            planned_before=_query_time(planned_before, "planned_before"),
             changed_after=_query_time(changed_after, "changed_after"),
             read_at=started,
             snapshot=snapshot,
@@ -220,6 +287,42 @@ def create_task_board_router(
             raise ReportError("not_found", "uid", "Task not found", status=404)
         return JSONResponse(item, headers={"Cache-Control": "no-store"})
 
+    @router.get("/by-session")
+    async def read_tasks_by_session(
+        request: Request,
+        session: str = Query(min_length=1, max_length=128),
+        include_gone: Literal["0", "1"] = "0",
+        cursor: str | None = Query(default=None, max_length=4096),
+        limit: int = Query(default=20, ge=1, le=100),
+    ) -> JSONResponse:
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        normalized = normalize_worked_by_session(session)
+        if not normalized:
+            raise ReportError("bad_value", "session", "Invalid session id")
+        entries, next_cursor = await asyncio.to_thread(
+            store.list_tasks_by_session,
+            owner,
+            SessionTaskQuery(
+                session=normalized,
+                include_gone=include_gone == "1",
+                cursor=cursor,
+                limit=limit,
+            ),
+        )
+        payload: dict[str, Any] = {"session": normalized, "entries": entries}
+        if next_cursor is not None:
+            payload["cursor"] = next_cursor
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @router.post("/lookup")
+    async def lookup_tasks(request: Request, body: _TaskLookup) -> JSONResponse:
+        """Summaries of up to 50 tasks a card shows as relations, read by primary key."""
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        entries = await asyncio.to_thread(
+            store.lookup_items, owner, [(ref.source, ref.uid) for ref in body.refs]
+        )
+        return JSONResponse({"entries": entries}, headers={"Cache-Control": "no-store"})
+
     @router.get("/history")
     async def read_history(
         request: Request,
@@ -258,28 +361,213 @@ def create_task_board_router(
             payload["cursor"] = next_cursor
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
-    @router.get("/closed-counts")
-    async def read_closed_counts(
+    @router.get("/counts")
+    async def read_counts(
         request: Request,
-        snapshot: str | None = None,
-        source_generation: str | None = None,
+        project: str | None = Query(default=None, max_length=72),
         from_: str | None = Query(default=None, alias="from"),
         to: str | None = None,
-        offset: int = Query(default=0, ge=-1439, le=1439),
-        source: str | None = None,
     ) -> JSONResponse:
         owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
-        days = await asyncio.to_thread(
-            store.closed_counts,
+        payload = await asyncio.to_thread(
+            store.read_counts,
             owner,
+            project=project,
             after=_query_time(from_, "from"),
             before=_query_time(to, "to"),
-            offset=offset,
-            source=source,
-            snapshot=snapshot,
-            source_generation=source_generation,
         )
-        return JSONResponse({"days": days}, headers={"Cache-Control": "no-store"})
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @router.get("/overview")
+    async def read_overview(
+        request: Request,
+        project: str | None = Query(default=None, max_length=72),
+        group: str | None = Query(default=None, max_length=64),
+        now_limit: int = Query(default=50, ge=1, le=200),
+        since: str | None = None,
+    ) -> JSONResponse:
+        project_owner = require_user(request, auth_provider)
+        owner = project_owner or RESERVED_USER_LOCAL
+        since_text = _query_time(since, "since")
+        from omnigent.server import session_live_state
+
+        liveness_store = getattr(request.app.state, "session_liveness_store", None)
+        now = time.time()
+
+        def read() -> dict[str, Any]:
+            online_hosts = (
+                session_live_state.online_liveness_hosts(
+                    getattr(request.app.state, "host_store", None)
+                )
+                if liveness_store is not None
+                else set()
+            )
+            payload = read_task_board_overview(
+                store,
+                owner,
+                project=project,
+                group=group if project is not None else None,
+                project_owner=project_owner,
+                include_unowned_projects=(owner == RESERVED_USER_LOCAL),
+                now=now,
+                now_limit=now_limit,
+                liveness_store=liveness_store,
+                online_hosts=online_hosts,
+            )
+            if liveness_store is not None:
+                payload["sessions"] = liveness_store.overview(owner, online_hosts, now=now)
+            return payload
+
+        payload = await asyncio.to_thread(read)
+        if since_text is not None:
+            # Files changed since the caller's local midnight, for the Overview block.
+            payload["docs_today"] = await asyncio.to_thread(
+                read_docs_today, store, owner, utc_timestamp(since_text)
+            )
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @router.get("/tree")
+    async def read_tree(
+        request: Request,
+        project: str | None = Query(default=None, max_length=72),
+        group: str | None = Query(default=None, max_length=64),
+    ) -> JSONResponse:
+        project_owner = require_user(request, auth_provider)
+        owner = project_owner or RESERVED_USER_LOCAL
+        from omnigent.server import session_live_state
+
+        liveness_store = getattr(request.app.state, "session_liveness_store", None)
+        payload = await asyncio.to_thread(
+            read_task_board_tree,
+            store,
+            owner,
+            project=project,
+            group=group,
+            project_owner=project_owner,
+            include_unowned_projects=(owner == RESERVED_USER_LOCAL),
+            liveness_store=liveness_store,
+            online_hosts=(
+                await asyncio.to_thread(
+                    session_live_state.online_liveness_hosts,
+                    getattr(request.app.state, "host_store", None),
+                )
+                if liveness_store is not None
+                else ()
+            ),
+        )
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @router.get("/follows")
+    async def read_follows(request: Request) -> JSONResponse:
+        project_owner = require_user(request, auth_provider)
+        owner = project_owner or RESERVED_USER_LOCAL
+        payload = await asyncio.to_thread(
+            read_task_board_follows,
+            store,
+            owner,
+            project_owner=project_owner,
+            include_unowned_projects=(owner == RESERVED_USER_LOCAL),
+        )
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @router.put("/follows")
+    async def put_follow(request: Request, body: _FollowUpsert) -> JSONResponse:
+        project_owner = require_user(request, auth_provider)
+        owner = project_owner or RESERVED_USER_LOCAL
+        require_trusted_origin(request)
+        payload = await asyncio.to_thread(
+            upsert_task_board_follow,
+            store,
+            owner,
+            body.scope_kind,
+            body.scope_id,
+            keep_until_new=body.keep_until_new,
+            project_owner=project_owner,
+            include_unowned_projects=(owner == RESERVED_USER_LOCAL),
+        )
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @router.delete("/follows", status_code=204)
+    async def delete_follow(
+        request: Request,
+        scope_kind: Literal["project", "series"] | None = None,
+        scope_id: str | None = Query(default=None, max_length=160),
+        notice_id: str | None = Query(default=None, max_length=128),
+    ) -> Response:
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        require_trusted_origin(request)
+        has_scope = scope_kind is not None or scope_id is not None
+        has_notice = notice_id is not None
+        if has_notice == has_scope:
+            raise ReportError(
+                "bad_value",
+                "scope_id",
+                "Supply either (scope_kind, scope_id) or notice_id",
+            )
+        if has_notice:
+            assert notice_id is not None
+            await asyncio.to_thread(dismiss_task_board_follow_notice, store, owner, notice_id)
+        else:
+            if scope_kind is None or scope_id is None:
+                raise ReportError(
+                    "bad_value",
+                    "scope_id",
+                    "Both scope_kind and scope_id are required",
+                )
+            await asyncio.to_thread(delete_task_board_follow, store, owner, scope_kind, scope_id)
+        return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+    @router.get("/search")
+    async def search_tasks(
+        request: Request,
+        q: str | None = Query(default=None, max_length=SEARCH_TEXT_LIMIT),
+        project: str | None = Query(default=None, max_length=72),
+        series: str | None = Query(default=None, max_length=64),
+        state: Literal["closed", "done", "cancelled", "open"] = "closed",
+        from_: str | None = Query(default=None, alias="from"),
+        to: str | None = None,
+        host: str | None = Query(default=None, max_length=128),
+        agent: str | None = Query(default=None, max_length=128),
+        sort: Literal["relevance", "end", "key", "project"] | None = None,
+        dir: Literal["asc", "desc"] | None = None,
+        cursor: str | None = Query(default=None, max_length=4096),
+        limit: int = Query(default=20, ge=1, le=50),
+    ) -> JSONResponse:
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        entries, next_cursor = await asyncio.to_thread(
+            store.search_items,
+            owner,
+            SearchQuery(
+                text=q,
+                project=project,
+                series=series,
+                state=state,
+                after=_query_time(from_, "from"),
+                before=_query_time(to, "to"),
+                host=host,
+                agent=agent,
+                sort=sort,
+                direction=dir,
+                cursor=cursor,
+                limit=limit,
+            ),
+        )
+        payload: dict[str, Any] = {"entries": entries, "more": next_cursor is not None}
+        if next_cursor is not None:
+            payload["cursor"] = next_cursor
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @router.get("/search/options")
+    async def read_search_options(request: Request) -> JSONResponse:
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        options = await asyncio.to_thread(store.read_search_options, owner)
+        return JSONResponse(options, headers={"Cache-Control": "no-store"})
+
+    @router.get("/summary")
+    async def read_summary(request: Request) -> JSONResponse:
+        owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+        summary = await asyncio.to_thread(store.read_project_summary, owner)
+        return JSONResponse(summary, headers={"Cache-Control": "no-store"})
 
     @router.get("/sources/{source_id}/display")
     async def read_display(
@@ -316,6 +604,32 @@ def create_task_board_router(
         )
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
+    @router.patch("/sources/{source_id}")
+    async def patch_source(
+        source_id: str, request: Request, body: _SourceProjectPatch
+    ) -> JSONResponse:
+        project_owner = require_user(request, auth_provider)
+        owner = project_owner or RESERVED_USER_LOCAL
+        require_trusted_origin(request)
+        reject_reserved_source(source_id)
+        if SOURCE_ID_RE.fullmatch(source_id) is None:
+            raise ReportError("bad_value", "source_id", "Invalid source id")
+        project_id = body.project_id
+        if project_id is not None:
+            project_store = getattr(request.app.state, "project_store", None)
+            if project_store is None:
+                raise ReportError("not_found", "project_id", "Project not found", status=404)
+            project = await asyncio.to_thread(project_store.get, project_id, user_id=project_owner)
+            if project is None:
+                raise ReportError("not_found", "project_id", "Project not found", status=404)
+            project_id = project.id
+        updated = await asyncio.to_thread(
+            store.assign_source_project, owner, source_id, project_id
+        )
+        if updated is None:
+            raise ReportError("not_found", "source_id", "Source not found", status=404)
+        return JSONResponse(updated, headers={"Cache-Control": "no-store"})
+
     @router.delete("/sources/{source_id}", status_code=204)
     async def delete_source(source_id: str, request: Request) -> Response:
         owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
@@ -335,6 +649,35 @@ def create_task_board_router(
         owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
         sources = await asyncio.to_thread(store.list_sources, owner, source=source)
         return JSONResponse({"sources": sources}, headers={"Cache-Control": "no-store"})
+
+    if project_usage_store is not None:
+
+        @router.get("/project-usage")
+        async def read_project_usage(
+            request: Request,
+            project: str | None = Query(default=None, max_length=64),
+            from_: str | None = Query(default=None, alias="from"),
+            to: str | None = None,
+            limit: int = Query(default=1000, ge=1, le=5000),
+        ) -> JSONResponse:
+            owner = require_user(request, auth_provider) or RESERVED_USER_LOCAL
+            from_day = _query_day(from_, "from")
+            to_day = _query_day(to, "to")
+            summaries, truncated = await asyncio.to_thread(
+                project_usage_store.summarize_by_project,
+                owner,
+                project_id=project,
+                from_day=from_day,
+                to_day=to_day,
+                limit=limit,
+            )
+            return JSONResponse(
+                {
+                    "projects": [asdict(summary) for summary in summaries],
+                    "truncated": truncated,
+                },
+                headers={"Cache-Control": "no-store"},
+            )
 
     if native_attention:
         from omnigent.server.routes.task_attention import add_task_attention_routes

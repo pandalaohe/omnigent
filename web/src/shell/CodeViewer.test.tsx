@@ -2107,6 +2107,21 @@ describe("CodeViewer refresh failures", () => {
     expect(container.textContent).toContain("Error loading file: 404 Not Found");
   });
 
+  it("offers an explicit Retry button when initial file load fails with 404", () => {
+    const refetch = vi.fn();
+    renderQuery({
+      data: undefined,
+      isLoading: false,
+      isError: true,
+      isLoadingError: true,
+      isSuccess: false,
+      error: Object.assign(new Error("404 Not Found"), { status: 404 }),
+      refetch,
+    } as unknown as ReturnType<typeof useFileContent>);
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(refetch).toHaveBeenCalledOnce();
+  });
+
   it("renders LargeTextViewer without mounting Monaco when largeText is provided", () => {
     const onOpenInEditor = vi.fn();
     render(

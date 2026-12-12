@@ -134,8 +134,10 @@ def _revoke_durable_authority(session: Session, user_id: str, *, now: int) -> No
     # The hourly usage rows are this user's alone; nothing else reads them and
     # a re-registered account must not inherit the old one's hours.
     from omnigent.stores.usage_evidence_store import UsageEvidenceStore
+    from omnigent.stores.usage_project_rollup_store import UsageProjectRollupStore
 
     UsageEvidenceStore.delete_in_session(session, user_id)
+    UsageProjectRollupStore.delete_owner_in_session(session, user_id)
     session.execute(
         delete(SqlUsageHour).where(
             SqlUsageHour.workspace_id == workspace_id,

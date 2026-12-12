@@ -161,6 +161,7 @@ _EXTERNAL_SESSION_STATUS_VALUES: frozenset[str] = frozenset(
 # Work that outlives the ended turn (a background shell, a Codex goal running
 # between turns). Sidebar-only: it publishes no status edge.
 _EXTERNAL_BACKGROUND_WORK_TYPE: str = "external_background_work"
+_PENDING_WORK_TYPE = "pending_work"
 
 
 _EXTERNAL_STATUS_ASSISTANT_SCAN_LIMIT: int = 1000
@@ -710,6 +711,7 @@ _RUNNER_SESSION_EVENT_TYPES: frozenset[str] = frozenset(
         _EXTERNAL_ELICITATION_RESOLVED_TYPE,
         _EXTERNAL_SESSION_STATUS_TYPE,
         _EXTERNAL_BACKGROUND_WORK_TYPE,
+        _PENDING_WORK_TYPE,
         _SUBAGENT_STATUS_TYPE,
         _EXTERNAL_SESSION_USAGE_TYPE,
         _EXTERNAL_PULL_REQUESTS_TYPE,

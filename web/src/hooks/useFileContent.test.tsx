@@ -1,4 +1,9 @@
-import { focusManager, QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  focusManager,
+  onlineManager,
+  QueryClient,
+  QueryClientProvider,
+} from "@tanstack/react-query";
 import { act, cleanup, render, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
@@ -871,7 +876,7 @@ describe("useFileContent on-screen refresh", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it("re-checks less often while refreshes fail, e.g. after the file is deleted", async () => {
+  it("re-checks less often while refreshes fail transiently", async () => {
     render(
       <Wrap>
         <ScreenProbe visible />
@@ -879,7 +884,11 @@ describe("useFileContent on-screen refresh", () => {
     );
     await vi.advanceTimersByTimeAsync(0);
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    fetchMock.mockResolvedValue({ ok: false, status: 404, statusText: "Not Found" } as Response);
+    fetchMock.mockResolvedValue({
+      ok: false,
+      status: 500,
+      statusText: "Internal Server Error",
+    } as Response);
     await vi.advanceTimersByTimeAsync(FILE_CONTENT_POLL_MS);
     expect(fetchMock).toHaveBeenCalledTimes(2);
 
@@ -893,6 +902,59 @@ describe("useFileContent on-screen refresh", () => {
     await vi.advanceTimersByTimeAsync(FILE_CONTENT_POLL_MS);
     expect(fetchMock).toHaveBeenCalledTimes(afterRecovery + 1);
   });
+
+  it.each([
+    [404, "Not Found"],
+    [410, "Gone"],
+  ])(
+    "stops polling and focus refetches after %d and resumes on explicit reopen",
+    async (status, statusText) => {
+      const StableWrap = stableWrap(
+        new QueryClient({ defaultOptions: { queries: { retry: false } } }),
+      );
+      const view = (visible: boolean) => (
+        <StableWrap>
+          <ScreenProbe visible={visible} />
+        </StableWrap>
+      );
+      const { rerender } = render(view(true));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      // File disappears: the refresh hits 404/410 and polling must stop completely.
+      fetchMock.mockResolvedValue({ ok: false, status, statusText } as Response);
+      await vi.advanceTimersByTimeAsync(FILE_CONTENT_POLL_MS);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      // No further polling across multiple 30 s windows, no refetch on window focus or reconnect.
+      await vi.advanceTimersByTimeAsync(FILE_CONTENT_FAILING_POLL_MS * 3);
+      act(() => focusManager.setFocused(false));
+      act(() => focusManager.setFocused(true));
+      act(() => onlineManager.setOnline(false));
+      act(() => onlineManager.setOnline(true));
+      await vi.advanceTimersByTimeAsync(FILE_CONTENT_FAILING_POLL_MS);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      // Runner/host offline → online recovery must not auto-refetch a gone (404/410) file.
+      onlineMock.mockReturnValue(false);
+      hostOnlineMock.mockReturnValue(false);
+      rerender(view(true));
+      onlineMock.mockReturnValue(true);
+      hostOnlineMock.mockReturnValue(true);
+      rerender(view(true));
+      await vi.advanceTimersByTimeAsync(FILE_CONTENT_FAILING_POLL_MS);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      // Explicit reopen (hidden → shown) re-checks once and resumes normal polling on 200.
+      fetchMock.mockResolvedValue(jsonResponse(textFile("restored")));
+      rerender(view(false));
+      rerender(view(true));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      await vi.advanceTimersByTimeAsync(FILE_CONTENT_POLL_MS);
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+    },
+  );
 
   it("pauses in a hidden browser tab and catches up when the tab returns", async () => {
     render(
@@ -1365,6 +1427,82 @@ describe("useBinaryFilePreview", () => {
         await vi.advanceTimersByTimeAsync(FILE_CONTENT_POLL_MS * 3);
       });
       expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops polling a pollable binary preview after 404 and resumes on explicit reopen", async () => {
+    vi.useFakeTimers();
+    try {
+      onlineMock.mockReturnValue(true);
+      hostOnlineMock.mockReturnValue(true);
+      stubChatStore({ conversationId: "conv_svg_gone", sessionStatus: "idle" });
+      const svg = new TextEncoder().encode("<svg><circle r='1'/></svg>");
+      fetchMock
+        .mockResolvedValueOnce(
+          streamResponse([svg], {
+            "content-type": "image/svg+xml",
+            "content-length": String(svg.byteLength),
+          }).response,
+        )
+        .mockResolvedValue({ ok: false, status: 404, statusText: "Not Found" } as Response);
+
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const { rerender } = renderHook(
+        ({ visible }: { visible: boolean }) =>
+          useBinaryFilePreview("conv_svg_gone", "icons/logo.svg", { visible }),
+        { wrapper: stableWrap(qc), initialProps: { visible: true } },
+      );
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(FILE_CONTENT_POLL_MS);
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      // Must stop polling completely after 404 (not keep polling every 30s / 60s or on reconnect).
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(FILE_CONTENT_FAILING_POLL_MS * 3);
+      });
+      act(() => focusManager.setFocused(false));
+      act(() => focusManager.setFocused(true));
+      act(() => onlineManager.setOnline(false));
+      act(() => onlineManager.setOnline(true));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(FILE_CONTENT_FAILING_POLL_MS);
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      // Runner/host offline → online recovery must not auto-refetch a gone (404) binary preview.
+      onlineMock.mockReturnValue(false);
+      hostOnlineMock.mockReturnValue(false);
+      rerender({ visible: true });
+      onlineMock.mockReturnValue(true);
+      hostOnlineMock.mockReturnValue(true);
+      rerender({ visible: true });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(FILE_CONTENT_FAILING_POLL_MS);
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+
+      // Explicit reopen fetches again and resumes polling when the file returns.
+      fetchMock.mockResolvedValue(
+        streamResponse([svg], {
+          "content-type": "image/svg+xml",
+          "content-length": String(svg.byteLength),
+        }).response,
+      );
+      rerender({ visible: false });
+      rerender({ visible: true });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(3);
     } finally {
       vi.useRealTimers();
     }

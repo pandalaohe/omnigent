@@ -955,8 +955,14 @@ def test_get_conversations_empty_input_skips_query(
 def test_get_session_activity(
     conversation_store: SqlAlchemyConversationStore,
     cost: float | None,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Each known id maps to its update time and live status; unknown ids are omitted."""
+    from omnigent.server import session_live_state
+
+    # An app built by an earlier test leaves liveness wired; its background refresh of
+    # these writes would run on this engine inside the counted read.
+    monkeypatch.setattr(session_live_state, "_liveness_store", None)
     a = conversation_store.create_conversation(title="alpha")
     b = conversation_store.create_conversation(title="beta")
     conversation_store.set_session_live_status(a.id, "waiting")

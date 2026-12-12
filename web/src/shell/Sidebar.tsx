@@ -31,7 +31,7 @@ import { GridSidebar } from "@/grid/GridWorkspace";
 import { GridDropTargets, SPLIT_EDGES, type GridDropTarget } from "@/grid/GridDropTargets";
 import { gridSessionIds, splitGrid } from "@/grid/gridLayout";
 import { getCurrentUserId } from "@/lib/identity";
-import { withBasePath } from "@/lib/basePath";
+import { stripBasePath, withBasePath } from "@/lib/basePath";
 import { sessionIdAtPath } from "@/lib/sessionRoutes";
 import { switchSessionBeforeNavigate } from "@/lib/warmSessionSwitch";
 import { PinCapacityContext, SidebarConfigContext } from "@/lib/sidebarConfig";
@@ -768,6 +768,7 @@ const SIDEBAR_FILTER_EMPTY: Record<SidebarTab, string> = {
 interface SidebarProps {
   open: boolean;
   onClose: () => void;
+  replaceOverlayOnNavigate?: boolean;
   /**
    * Pin a peeking sidebar fully open (the in-sidebar toggle shown while
    * peeking). Optional (defaults to a no-op) so the sidebar renders standalone
@@ -1097,6 +1098,7 @@ function isPlainPrimaryClick(event: MouseEvent<HTMLElement>): boolean {
 function SidebarImpl({
   open,
   onClose,
+  replaceOverlayOnNavigate,
   onOpen,
   dragProgress = null,
   onOpenSearch,
@@ -1376,6 +1378,12 @@ function SidebarImpl({
   // mobile. Stable identity (useStableCallback) so it doesn't defeat the row memo.
   const onNavClick = useStableCallback((e: MouseEvent<HTMLAnchorElement>) => {
     if (!isPlainPrimaryClick(e)) return;
+    if (replaceOverlayOnNavigate && e.currentTarget.origin === window.location.origin) {
+      const { pathname, search, hash } = e.currentTarget;
+      e.preventDefault();
+      navigate({ pathname: stripBasePath(pathname), search, hash }, { replace: true });
+      return;
+    }
     if (isMobileViewport() && !isSideBySideSidebarViewport()) onClose();
   });
   // onOpen is optional (the sidebar renders standalone in tests), so fall back to

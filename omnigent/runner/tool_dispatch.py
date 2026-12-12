@@ -12626,12 +12626,22 @@ async def _execute_schedule(
             }
             if "ref" in args:
                 body["ref"] = args["ref"]
+            if "reminder_action" in args:
+                body["action"] = args["reminder_action"]
+            if "channel" in args:
+                body["channel"] = args["channel"]
+            if "confirm_after_minutes" in args:
+                body["confirm_after_minutes"] = args["confirm_after_minutes"]
             response = await client.post(
                 "/v1/me/schedule/reminders", json=body, headers=headers, timeout=30
             )
         elif action == "update":
             rid = str(args["id"])
-            body = {key: value for key, value in args.items() if key not in {"action", "id"}}
+            body = {}
+            for key, value in args.items():
+                if key in {"action", "id"}:
+                    continue
+                body["action" if key == "reminder_action" else key] = value
             response = await client.patch(
                 "/v1/me/schedule/reminders",
                 params={"id": rid},
@@ -12648,6 +12658,11 @@ async def _execute_schedule(
             body = {"target": args["target"]} if "target" in args else {}
             response = await client.post(
                 "/v1/me/schedule/suggest", json=body, headers=headers, timeout=30
+            )
+        elif action == "receipt":
+            body = {key: value for key, value in args.items() if key != "action"}
+            response = await client.post(
+                "/v1/me/schedule/reminders/receipt", json=body, headers=headers, timeout=30
             )
         else:
             raw_ids = args["ids"]

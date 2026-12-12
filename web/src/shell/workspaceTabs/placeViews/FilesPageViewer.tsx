@@ -1,7 +1,7 @@
 // A file in a workspace Files tab: text in the CodeMirror editor, which saves as it goes,
 // and Markdown (rich preview and edit), images, PDFs, 3D models and binaries in the app's viewer.
 
-import { FileDiffIcon } from "lucide-react";
+import { AlertTriangleIcon, FileDiffIcon } from "lucide-react";
 import {
   type ComponentProps,
   type ReactNode,
@@ -26,7 +26,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { type Comment, useComments } from "@/hooks/useComments";
 import { useComparisonFileDiff } from "@/hooks/useComparisonFileDiff";
-import { useFileContent, useLargeTextPreview } from "@/hooks/useFileContent";
+import { isFileGoneError, useFileContent, useLargeTextPreview } from "@/hooks/useFileContent";
 import { isVideoFile } from "@/lib/video";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -212,6 +212,7 @@ export function FilesPageViewer({
         message={file.error.message}
         breadcrumbs={breadcrumbs}
         toggle={toolbarTrailing}
+        onRetry={() => void file.refetch?.()}
       />
     );
   }
@@ -281,20 +282,47 @@ export function FilesPageViewer({
           <Spinner aria-label={`Loading ${path}`} />
         </div>
       ) : (
-        <TextFile
-          conversationId={conversationId}
-          path={path}
-          content={text}
-          truncated={file.data.truncated === true}
-          settled={!file.isFetching}
-          position={position}
-          registerLeaveGuard={registerLeaveGuard}
-          searchOpen={searchOpen}
-          searchFocusNonce={searchFocusNonce}
-          onSearchOpenChange={setSearchOpen}
-          onSaveStatusChange={setSaveStatus}
-          onOpenComment={onOpenComment}
-        />
+        <>
+          {file.isRefetchError && (
+            <div
+              role="status"
+              className="flex shrink-0 items-center justify-between gap-2 border-b border-border bg-warning/10 px-4 py-1.5 text-sm text-foreground"
+            >
+              <div className="flex items-center gap-2">
+                <AlertTriangleIcon className="size-3.5 shrink-0 text-warning" />
+                <span>
+                  Couldn&apos;t refresh this file (
+                  {file.error instanceof Error ? file.error.message : String(file.error)}). Showing
+                  the last loaded version.
+                </span>
+              </div>
+              {isFileGoneError(file.error) && (
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void file.refetch?.()}
+                >
+                  Retry
+                </Button>
+              )}
+            </div>
+          )}
+          <TextFile
+            conversationId={conversationId}
+            path={path}
+            content={text}
+            truncated={file.data.truncated === true}
+            settled={!file.isFetching}
+            position={position}
+            registerLeaveGuard={registerLeaveGuard}
+            searchOpen={searchOpen}
+            searchFocusNonce={searchFocusNonce}
+            onSearchOpenChange={setSearchOpen}
+            onSaveStatusChange={setSaveStatus}
+            onOpenComment={onOpenComment}
+          />
+        </>
       )}
     </FilesPage>
   );
@@ -342,12 +370,14 @@ function UnreadableFile({
   message,
   breadcrumbs,
   toggle,
+  onRetry,
 }: {
   viewer: AppViewerProps;
   message: string;
   /** The page's own toolbar row, which the app's viewer would otherwise draw. */
   breadcrumbs: ReactNode;
   toggle: ReactNode;
+  onRetry?: () => void;
 }) {
   const comparisonDiff = useComparisonFileDiff(viewer.conversationId, viewer.path);
   if (comparisonDiff.base === "comparison" && comparisonDiff.deleted) {
@@ -355,9 +385,16 @@ function UnreadableFile({
   }
   return (
     <FilesPage breadcrumbs={breadcrumbs} trailing={null} toggle={toggle}>
-      <p role="alert" className="p-3 text-ui text-destructive">
-        Couldn’t open {viewer.path}: {message}
-      </p>
+      <div role="alert" className="flex flex-col items-start gap-2 p-3 text-ui text-destructive">
+        <p>
+          Couldn’t open {viewer.path}: {message}
+        </p>
+        {onRetry && (
+          <Button type="button" variant="outline" size="sm" onClick={onRetry}>
+            Retry
+          </Button>
+        )}
+      </div>
     </FilesPage>
   );
 }

@@ -6,7 +6,7 @@ import pytest
 
 from omnigent.server.task_board.models import Report, ReportError
 from omnigent.stores.task_board_snapshots import digest
-from omnigent.stores.task_board_store import HistoryQuery, ItemQuery, TaskBoardStore
+from omnigent.stores.task_board_store import HistoryQuery, ItemQuery, SearchQuery, TaskBoardStore
 
 STAMP = "2026-11-12T04:00:00Z"
 
@@ -130,7 +130,6 @@ def test_staging_guards_all_reads_and_writers_and_publish_retry(db_uri):
         lambda: store.list_items("owner", ItemQuery(source="example")),
         lambda: store.get_item("owner", "example", "a"),
         lambda: store.list_history("owner", HistoryQuery(source="example")),
-        lambda: store.closed_counts("owner", after=None, before=None, offset=0, source="example"),
         lambda: store.read_display(
             "owner",
             "example",
@@ -149,7 +148,7 @@ def test_staging_guards_all_reads_and_writers_and_publish_retry(db_uri):
         assert error.value.code == "snapshot_updating"
     assert store.list_items("owner", ItemQuery()) == ([], None)
     assert store.list_history("owner", HistoryQuery()) == ([], None)
-    assert store.closed_counts("owner", after=None, before=None, offset=0, source=None) == []
+    assert store.search_items("owner", SearchQuery(state="open")) == ([], None)
     with pytest.raises(ReportError) as error:
         store.write("owner", "example", Report([task("c")]))
     assert error.value.code == "snapshot_required"
@@ -408,6 +407,10 @@ def test_unfiltered_reads_skip_staging_and_snapshot_sources(db_uri):
 
     items, _ = store.list_items("owner", ItemQuery())
     assert {row["uid"] for row in items} == {"legacy-1", "pub-1"}
+    looked = store.lookup_items(
+        "owner", [("legacy", "legacy-1"), ("published", "pub-1"), ("staging", "stg-1")]
+    )
+    assert {row["uid"] for row in looked} == {"legacy-1", "pub-1"}
     committed, partial = store.read_committed("owner")
     assert {row["uid"] for row in committed} == {"legacy-1", "pub-1"}
     assert partial == ["staging"]
@@ -415,8 +418,8 @@ def test_unfiltered_reads_skip_staging_and_snapshot_sources(db_uri):
     assert [row["uid"] for row in changed] == ["legacy-1"]
     history, _ = store.list_history("owner", HistoryQuery())
     assert {row["id"] for row in history} == {"h-legacy", "h-pub"}
-    counts = store.closed_counts("owner", after=None, before=None, offset=0, source=None)
-    assert {row["source"]: row["closed"] for row in counts} == {"legacy": 1, "published": 1}
+    closed, _ = store.search_items("owner", SearchQuery())
+    assert sorted(row["omnigent.ai:source"] for row in closed) == ["legacy", "published"]
 
     with pytest.raises(ReportError) as error:
         store.list_items("owner", ItemQuery(source="published", changed_after=STAMP))
@@ -476,7 +479,7 @@ def test_shadow_snapshot_source_lifecycle_and_cutover(db_uri):
     assert [src["id"] for src in store.list_sources("owner")] == ["primary"]
     assert [row["uid"] for row in store.list_items("owner", ItemQuery())[0]] == ["primary-1"]
     assert [row["id"] for row in store.list_history("owner", HistoryQuery())[0]] == []
-    assert store.closed_counts("owner", after=None, before=None, offset=0, source=None) == []
+    assert store.search_items("owner", SearchQuery()) == ([], None)
     assert [row["uid"] for row in store.list_items("owner", ItemQuery(source="secondary"))[0]] == [
         "shadow-1"
     ]
@@ -522,9 +525,10 @@ def test_shadow_snapshot_source_lifecycle_and_cutover(db_uri):
         "shadow-1",
     }
     assert [row["id"] for row in store.list_history("owner", HistoryQuery())[0]] == ["h-shadow"]
-    assert store.closed_counts("owner", after=None, before=None, offset=0, source=None) == [
-        {"day": "2026-11-12", "source": "secondary", "closed": 1}
-    ]
+    assert [
+        (row["omnigent.ai:source"], row["uid"])
+        for row in store.search_items("owner", SearchQuery())[0]
+    ] == [("secondary", "shadow-1")]
 
     # A legacy shadow source can transition to snapshots on initial begin (sourceGeneration=None).
     legacy_group = {

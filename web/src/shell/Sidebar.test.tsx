@@ -49,7 +49,7 @@ import { useEffect } from "react";
 import { GridSessionsProvider } from "@/grid/GridSessionsContext";
 import * as readStateHooks from "@/hooks/useUnseenConversations";
 import { getOmnigentServerIdentity } from "@/lib/host";
-import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
 import { ARIA_MOD_KEY, MOD_KEY, SHIFT_KEY } from "@/components/KeyboardShortcut";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { Conversation } from "@/hooks/useConversations";
@@ -326,6 +326,7 @@ function renderSidebar(
   extensions: ExtensionCatalogItem[] = [],
   onClose = vi.fn(),
   config: SidebarConfig = sidebarConfig,
+  overlay?: { basename: string },
 ) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const tree = () => (
@@ -334,8 +335,14 @@ function renderSidebar(
         <SidebarDataProvider config={config}>
           <ExtensionCatalogProvider extensions={extensions}>
             <TooltipProvider>
-              <MemoryRouter initialEntries={[initialEntry]}>
-                <Sidebar open={open} onClose={onClose} onOpenSearch={onOpenSearch} />
+              <MemoryRouter initialEntries={[initialEntry]} basename={overlay?.basename}>
+                <Sidebar
+                  open={open}
+                  onClose={onClose}
+                  onOpenSearch={onOpenSearch}
+                  replaceOverlayOnNavigate={Boolean(overlay)}
+                />
+                {overlay && <SidebarRouteProbe />}
               </MemoryRouter>
             </TooltipProvider>
           </ExtensionCatalogProvider>
@@ -346,6 +353,19 @@ function renderSidebar(
   const result = render(tree());
   // Re-render the same tree, as a query does when the hook mocks return new data.
   return { ...result, queryClient: qc, refresh: () => result.rerender(tree()) };
+}
+
+function SidebarRouteProbe() {
+  const { pathname } = useLocation();
+  const navigate = useNavigate();
+  return (
+    <>
+      <output aria-label="Sidebar route">{pathname}</output>
+      <button type="button" onClick={() => navigate(-1)}>
+        Back a route
+      </button>
+    </>
+  );
 }
 
 // Session scope lives in the Sessions heading's filter menu; pick an option to
@@ -460,6 +480,31 @@ it("shows the task board entry only when deployment and user switches are on", (
   view.unmount();
   renderSidebar(true, "/", undefined, { ...info, task_board_enabled: false });
   expect(screen.queryByTestId("task-board-nav")).toBeNull();
+});
+
+it("replaces the phone board menu entry without doubling the router basename", () => {
+  const previous = window.__OMNIGENT_BASE_PATH__;
+  window.__OMNIGENT_BASE_PATH__ = "/mount";
+  onTestFinished(() => {
+    window.__OMNIGENT_BASE_PATH__ = previous;
+  });
+  mockConversations([]);
+  renderSidebar(
+    true,
+    "/mount/task-board",
+    undefined,
+    { ...FALLBACK_SERVER_INFO, task_board_enabled: true },
+    [],
+    vi.fn(),
+    sidebarConfig,
+    { basename: "/mount" },
+  );
+  const inbox = screen.getByRole("link", { name: "Inbox" });
+  expect(inbox).toHaveAttribute("href", "/mount/inbox");
+  fireEvent.click(inbox);
+  expect(screen.getByRole("status", { name: "Sidebar route" })).toHaveTextContent(/^\/inbox$/);
+  fireEvent.click(screen.getByRole("button", { name: "Back a route" }));
+  expect(screen.getByRole("status", { name: "Sidebar route" })).toHaveTextContent(/^\/inbox$/);
 });
 
 const TEST_EXTENSION: ExtensionCatalogItem = {

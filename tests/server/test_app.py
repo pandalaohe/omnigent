@@ -631,7 +631,7 @@ async def test_task_board_deployment_gate_and_info(
         assert (await client.get("/v1/me/tasks")).status_code == (200 if enabled else 404)
         assert (await client.get("/v1/me/tasks/sources")).status_code == (200 if enabled else 404)
         if not enabled:
-            for suffix in ("/item", "/history", "/closed-counts"):
+            for suffix in ("/item", "/history", "/counts", "/search"):
                 assert (await client.get("/v1/me/tasks" + suffix)).status_code == 404
             assert (await client.put("/v1/me/tasks/sources/example", json={})).status_code == 404
             assert (await client.delete("/v1/me/tasks/sources/example")).status_code == 404
@@ -3363,7 +3363,9 @@ def _attach_live_connection(
     async def _noop_async(*_a: object, **_k: object) -> None:
         return None
 
-    connection = types.SimpleNamespace(generation=1, runner_id=runner_id, close_code=None)
+    connection = types.SimpleNamespace(
+        generation=1, runner_id=runner_id, close_code=None, connected_at=1_000.0
+    )
     monkeypatch.setattr(app.state.tunnel_registry, "get", lambda _rid: connection)
     monkeypatch.setattr(sessions_routes, "_ensure_runner_relay", lambda *a, **k: None)
     monkeypatch.setattr(sessions_routes, "prefetch_session_routing_catalogs", lambda *a, **k: None)

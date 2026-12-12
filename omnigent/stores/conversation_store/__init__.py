@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import PurePosixPath, PureWindowsPath
-from typing import TYPE_CHECKING, Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Literal, TypedDict, TypeVar
 
 from omnigent.entities import (
     Agent,
@@ -44,6 +44,9 @@ class ConversationSearchHit(ConversationItem):
 
 if TYPE_CHECKING:
     from omnigent.db.account_authority import AccountAuthority
+    from omnigent.stores.usage_project_rollup_store import UsageProjectRollupStore
+
+_UsageUpdateResult = TypeVar("_UsageUpdateResult")
 
 # Label set on a fork of a session that had a working directory, or a
 # runner-bound native session whose working-directory metadata was lost.
@@ -1155,6 +1158,8 @@ class ConversationStore(ABC):
     paginated listing, appending items, full-text search,
     updates, and deletion.
     """
+
+    project_usage_store: "UsageProjectRollupStore | None" = None
 
     def list_pending_inputs_page(
         self,
@@ -3062,6 +3067,40 @@ class ConversationStore(ABC):
         :returns: The updated ``session_usage`` dict after the increment.
         """
         ...
+
+    def increment_session_usage_with_project(
+        self,
+        conversation_id: str,
+        delta: dict[str, Any],
+    ) -> tuple[dict[str, Any], str | None]:
+        """Increment ``session_usage`` and return the conversation's own ``project_id``.
+
+        Row-level transactional atomicity is provided by
+        :class:`SqlAlchemyConversationStore`; this default fallback is for
+        in-memory test doubles only.
+        """
+        updated = self.increment_session_usage(conversation_id, delta)
+        conv = self.get_conversation(conversation_id)
+        return updated, (conv.project_id if conv is not None else None)
+
+    def update_session_usage_atomic(
+        self,
+        conversation_id: str,
+        updater: Callable[[dict[str, Any]], tuple[dict[str, Any], _UsageUpdateResult]],
+    ) -> tuple[dict[str, Any], str | None, _UsageUpdateResult] | None:
+        """Transform ``session_usage`` and return the conversation's own ``project_id``.
+
+        Row-level transactional atomicity (``SELECT ... FOR UPDATE`` /
+        ``BEGIN IMMEDIATE``) is provided by :class:`SqlAlchemyConversationStore`;
+        this default fallback is for in-memory test doubles only.
+        """
+        conv = self.get_conversation(conversation_id)
+        if conv is None:
+            return None
+        current = dict(conv.session_usage) if conv.session_usage else {}
+        updated, extra = updater(current)
+        self.set_session_usage(conversation_id, updated)
+        return updated, conv.project_id, extra
 
     @abstractmethod
     def add_daily_cost(self, user_id: str, day_utc: str, delta_usd: float) -> None:

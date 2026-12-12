@@ -48,6 +48,7 @@ from omnigent.entities.subagent_retry import InputExecutionClaim
 from omnigent.inner.native_attachments import reject_authored_framework_notices
 from omnigent.onboarding.sandboxes.profiles import SandboxProfileSummary
 from omnigent.server.session_reply_state import ReplyState
+from omnigent.session_liveness import SessionLiveness, StoredState
 
 # ── Shared ──────────────────────────────────────────────────────
 
@@ -4472,6 +4473,23 @@ class SessionJournalInputRequested(BaseModel):
     elicitation_id: str
 
 
+class SessionLivenessBackground(BaseModel):
+    shells: int
+    async_calls: int
+    sub_agents: int
+    queued_inputs: int
+    unknown: bool
+
+
+class StoppedSessionTask(BaseModel):
+    source: str
+    uid: str
+    key: str | None
+    title: str
+    waitingNote: str | None
+    waitingSince: str | None
+
+
 class SessionListItem(BaseModel):
     """
     Lightweight session summary for ``GET /v1/sessions`` list responses.
@@ -4638,6 +4656,13 @@ class SessionListItem(BaseModel):
     status: Literal["idle", "running", "waiting", "failed"]
     reply_state: ReplyState | None = None
     foreground_status: Literal["idle", "running", "failed"]
+    state: StoredState | None = None
+    idle_since: float | None = None
+    next_wake_at: float | None = None
+    liveness: SessionLiveness | None = None
+    possibly_stuck: bool | None = None
+    background: SessionLivenessBackground | None = None
+    linked_task: StoppedSessionTask | None = None
     background_activity_count: int = Field(ge=0)
     goal_state: Literal["active", "paused"] | None = None
     created_at: int
@@ -4699,6 +4724,11 @@ class SessionPageBoundary(BaseModel):
     id: str
     created_at: int
     updated_at: int
+
+
+class StoppedSessionList(BaseModel):
+    items: list[SessionListItem]
+    next_cursor: str | None
 
 
 class SessionList(BaseModel):

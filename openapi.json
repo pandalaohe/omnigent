@@ -3237,6 +3237,11 @@
       "ChecklistAdd": {
         "additionalProperties": false,
         "properties": {
+          "done": {
+            "default": false,
+            "title": "Done",
+            "type": "boolean"
+          },
           "text": {
             "maxLength": 300,
             "minLength": 1,
@@ -9711,6 +9716,17 @@
             ],
             "title": "Description"
           },
+          "due": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Due"
+          },
           "group": {
             "anyOf": [
               {
@@ -9722,6 +9738,18 @@
               }
             ],
             "title": "Group"
+          },
+          "key": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Key"
           },
           "keywords": {
             "anyOf": [
@@ -9775,6 +9803,18 @@
             ],
             "title": "Progress"
           },
+          "project": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project"
+          },
           "relatedTo": {
             "anyOf": [
               {
@@ -9786,6 +9826,40 @@
               }
             ],
             "title": "Relatedto"
+          },
+          "series": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Series"
+          },
+          "start": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Start"
+          },
+          "timeZone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timezone"
           },
           "title": {
             "anyOf": [
@@ -9884,6 +9958,17 @@
             ],
             "title": "Description"
           },
+          "due": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Due"
+          },
           "expected_sequence": {
             "anyOf": [
               {
@@ -9908,6 +9993,18 @@
               }
             ],
             "title": "Group"
+          },
+          "key": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Key"
           },
           "keywords": {
             "anyOf": [
@@ -9961,6 +10058,18 @@
             ],
             "title": "Progress"
           },
+          "project": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project"
+          },
           "relatedTo": {
             "anyOf": [
               {
@@ -9972,6 +10081,40 @@
               }
             ],
             "title": "Relatedto"
+          },
+          "series": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Series"
+          },
+          "start": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Start"
+          },
+          "timeZone": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Timezone"
           },
           "title": {
             "anyOf": [
@@ -10013,6 +10156,41 @@
           "reasoningEffort"
         ],
         "title": "NativeReasoningEffortOption",
+        "type": "object"
+      },
+      "NativeSeriesRename": {
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Name",
+            "type": "string"
+          },
+          "project": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project"
+          },
+          "series_id": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Series Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "series_id",
+          "name"
+        ],
+        "title": "NativeSeriesRename",
         "type": "object"
       },
       "NativeToolData": {
@@ -12999,6 +13177,54 @@
       "ReminderCreateBody": {
         "additionalProperties": false,
         "properties": {
+          "action": {
+            "anyOf": [
+              {
+                "enum": [
+                  "review_close",
+                  "continue_next",
+                  "answer_question",
+                  "check_checklist",
+                  "custom"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Action"
+          },
+          "channel": {
+            "anyOf": [
+              {
+                "enum": [
+                  "session_queue",
+                  "inbox",
+                  "daily_digest"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Channel"
+          },
+          "confirm_after_minutes": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "maximum": 10080.0,
+                "minimum": 15.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confirm After Minutes"
+          },
           "ref": {
             "anyOf": [
               {
@@ -13040,6 +13266,24 @@
       "ReminderPatchBody": {
         "additionalProperties": false,
         "properties": {
+          "action": {
+            "anyOf": [
+              {
+                "enum": [
+                  "review_close",
+                  "continue_next",
+                  "answer_question",
+                  "check_checklist",
+                  "custom"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Action"
+          },
           "active": {
             "anyOf": [
               {
@@ -13050,6 +13294,36 @@
               }
             ],
             "title": "Active"
+          },
+          "channel": {
+            "anyOf": [
+              {
+                "enum": [
+                  "session_queue",
+                  "inbox",
+                  "daily_digest"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Channel"
+          },
+          "confirm_after_minutes": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "maximum": 10080.0,
+                "minimum": 15.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Confirm After Minutes"
           },
           "ref": {
             "anyOf": [
@@ -13103,6 +13377,92 @@
           }
         },
         "title": "ReminderPatchBody",
+        "type": "object"
+      },
+      "ReminderReceiptBody": {
+        "additionalProperties": false,
+        "properties": {
+          "delivery_id": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Delivery Id"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Note"
+          },
+          "reminder_id": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reminder Id"
+          },
+          "snooze_minutes": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "maximum": 10080.0,
+                "minimum": 15.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Snooze Minutes"
+          },
+          "snooze_until": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Snooze Until"
+          },
+          "status": {
+            "enum": [
+              "seen",
+              "done",
+              "snoozed"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status"
+        ],
+        "title": "ReminderReceiptBody",
         "type": "object"
       },
       "ReplaceCliRetentionPolicyRequest": {
@@ -18624,6 +18984,16 @@
             ],
             "title": "Archived At"
           },
+          "background": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SessionLivenessBackground"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "background_activity_count": {
             "description": "Number of active direct sub-agents plus background shells owned by this session. `0` means none are known.",
             "format": "int64",
@@ -18782,6 +19152,18 @@
             "title": "Id",
             "type": "string"
           },
+          "idle_since": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Idle Since"
+          },
           "keep_warm": {
             "anyOf": [
               {
@@ -18812,6 +19194,52 @@
             ],
             "description": "Single-line excerpt of the session's newest visible message. Present only when the list request passes `include_preview=true`.",
             "title": "Last Message Preview"
+          },
+          "linked_task": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/StoppedSessionTask"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "liveness": {
+            "anyOf": [
+              {
+                "enum": [
+                  "archived",
+                  "inbox",
+                  "parent_wait",
+                  "running",
+                  "children",
+                  "failed",
+                  "background",
+                  "timer",
+                  "settling",
+                  "stopped",
+                  "offline"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Liveness"
+          },
+          "next_wake_at": {
+            "anyOf": [
+              {
+                "format": "double",
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Wake At"
           },
           "owner": {
             "anyOf": [
@@ -18889,6 +19317,17 @@
             ],
             "description": "The requesting user's numeric permission level on this session: `1` = read, `2` = edit, `3` = manage. `None` when permissions are disabled.",
             "title": "Permission Level"
+          },
+          "possibly_stuck": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Possibly Stuck"
           },
           "project_id": {
             "anyOf": [
@@ -19011,6 +19450,27 @@
             ],
             "description": "Whether the requesting user owns this session and has granted access to another user (the public link alone doesn't count). `None` when the requester isn't the owner or permissions are disabled, so the grant list never leaks to non-owners.",
             "title": "Shared With Others"
+          },
+          "state": {
+            "anyOf": [
+              {
+                "enum": [
+                  "archived",
+                  "inbox",
+                  "parent_wait",
+                  "running",
+                  "children",
+                  "failed",
+                  "background",
+                  "idle"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "State"
           },
           "status": {
             "description": "Derived session lifecycle status.",
@@ -19187,6 +19647,43 @@
           "live"
         ],
         "title": "SessionLiveMCPServers",
+        "type": "object"
+      },
+      "SessionLivenessBackground": {
+        "properties": {
+          "async_calls": {
+            "format": "int64",
+            "title": "Async Calls",
+            "type": "integer"
+          },
+          "queued_inputs": {
+            "format": "int64",
+            "title": "Queued Inputs",
+            "type": "integer"
+          },
+          "shells": {
+            "format": "int64",
+            "title": "Shells",
+            "type": "integer"
+          },
+          "sub_agents": {
+            "format": "int64",
+            "title": "Sub Agents",
+            "type": "integer"
+          },
+          "unknown": {
+            "title": "Unknown",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "shells",
+          "async_calls",
+          "sub_agents",
+          "queued_inputs",
+          "unknown"
+        ],
+        "title": "SessionLivenessBackground",
         "type": "object"
       },
       "SessionManagedHostRequest": {
@@ -23903,6 +24400,93 @@
           }
         },
         "title": "StartupInputOptions",
+        "type": "object"
+      },
+      "StoppedSessionList": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/SessionListItem"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "title": "StoppedSessionList",
+        "type": "object"
+      },
+      "StoppedSessionTask": {
+        "properties": {
+          "key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Key"
+          },
+          "source": {
+            "title": "Source",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "uid": {
+            "title": "Uid",
+            "type": "string"
+          },
+          "waitingNote": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Waitingnote"
+          },
+          "waitingSince": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Waitingsince"
+          }
+        },
+        "required": [
+          "source",
+          "uid",
+          "key",
+          "title",
+          "waitingNote",
+          "waitingSince"
+        ],
+        "title": "StoppedSessionTask",
         "type": "object"
       },
       "StoreHarnessCredentialRequest": {
@@ -29252,6 +29836,35 @@
         "title": "WriteOutcome",
         "type": "object"
       },
+      "_FollowUpsert": {
+        "additionalProperties": false,
+        "properties": {
+          "keep_until_new": {
+            "default": false,
+            "title": "Keep Until New",
+            "type": "boolean"
+          },
+          "scope_id": {
+            "maxLength": 160,
+            "title": "Scope Id",
+            "type": "string"
+          },
+          "scope_kind": {
+            "enum": [
+              "project",
+              "series"
+            ],
+            "title": "Scope Kind",
+            "type": "string"
+          }
+        },
+        "required": [
+          "scope_kind",
+          "scope_id"
+        ],
+        "title": "_FollowUpsert",
+        "type": "object"
+      },
       "_HarnessPatch": {
         "additionalProperties": false,
         "properties": {
@@ -29539,6 +30152,70 @@
           "expected_revision"
         ],
         "title": "_SettingsPatch",
+        "type": "object"
+      },
+      "_SourceProjectPatch": {
+        "additionalProperties": false,
+        "properties": {
+          "project_id": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project Id"
+          }
+        },
+        "required": [
+          "project_id"
+        ],
+        "title": "_SourceProjectPatch",
+        "type": "object"
+      },
+      "_TaskLookup": {
+        "additionalProperties": false,
+        "properties": {
+          "refs": {
+            "items": {
+              "$ref": "#/components/schemas/_TaskRef"
+            },
+            "maxItems": 50,
+            "title": "Refs",
+            "type": "array"
+          }
+        },
+        "required": [
+          "refs"
+        ],
+        "title": "_TaskLookup",
+        "type": "object"
+      },
+      "_TaskRef": {
+        "additionalProperties": false,
+        "properties": {
+          "source": {
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Source",
+            "type": "string"
+          },
+          "uid": {
+            "maxLength": 255,
+            "minLength": 1,
+            "title": "Uid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "source",
+          "uid"
+        ],
+        "title": "_TaskRef",
         "type": "object"
       }
     },
@@ -32585,6 +33262,74 @@
         ]
       }
     },
+    "/v1/hosts/{host_id}/file-state": {
+      "get": {
+        "description": "Say whether a file is there, removed but in Git, or gone.\n\n**Returns:** The host's answer with `object: \"host.file_state\"`.\n\n**Raises**\n\n- `HTTPException` \u2014 404 host missing, 403 not the owner, 400 bad path, 409 host offline or too old to answer, 504 no answer in time.",
+        "operationId": "get_host_file_state_v1_hosts__host_id__file_state_get",
+        "parameters": [
+          {
+            "description": "Host identifier, e.g. `\"host_a1b2c3d4\"`.",
+            "in": "path",
+            "name": "host_id",
+            "required": true,
+            "schema": {
+              "title": "Host Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Absolute (or `~`-prefixed) path on the host, e.g. `\"/opt/work/notes/plan.md\"`.",
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "minLength": 1,
+              "title": "Path",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Also return the file's (or last committed version's) content.",
+            "in": "query",
+            "name": "content",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Content",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Host File State V1 Hosts  Host Id  File State Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Host File State",
+        "tags": [
+          "hosts"
+        ]
+      }
+    },
     "/v1/hosts/{host_id}/filesystem": {
       "get": {
         "description": "List the contents of the host daemon's home directory.\n\nEmpty trailing path \u2192 forward `~` to the host (the host\nexpands against its own process owner). Used by the\nWeb UI's directory picker to show the \"root\" view.\n\n**Returns:** `{\"object\": \"list\", \"data\": [...], \"has_more\": bool}` mirroring the existing session-scoped filesystem endpoint shape.\n\n**Raises**\n\n- `HTTPException` \u2014 404 if host not found, 403 if not owned by caller, 409 if host is offline, 504 on host timeout, 502 on host I/O failure.",
@@ -35606,6 +36351,42 @@
         "summary": "Create Reminder"
       }
     },
+    "/v1/me/schedule/reminders/receipt": {
+      "post": {
+        "operationId": "record_reminder_receipt_v1_me_schedule_reminders_receipt_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReminderReceiptBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Record Reminder Receipt"
+      }
+    },
     "/v1/me/schedule/suggest": {
       "post": {
         "operationId": "suggest_schedule_merges_v1_me_schedule_suggest_post",
@@ -36047,6 +36828,79 @@
         ]
       }
     },
+    "/v1/me/sessions": {
+      "get": {
+        "description": "List the caller's stopped sessions, including failed sessions and children.",
+        "operationId": "list_stopped_sessions_v1_me_sessions_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "liveness",
+            "required": true,
+            "schema": {
+              "const": "stopped",
+              "title": "Liveness",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 96,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StoppedSessionList"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Stopped Sessions",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
     "/v1/me/sound-alerts/claim": {
       "post": {
         "description": "Claim one sound alert and deliver it to exactly one device.\n\nEvery client that detects the same transition calls this; the first\nclaim wins. The server picks one of the owner's registered ringer\nconnections (see `omnigent.server.sound_alerts`) and pushes the\nalert to it \u2014 the chosen device plays, not necessarily the caller.\n\n**Parameters**\n\n- `body` \u2014 Alert identity, session, and transition level.\n\n**Returns:** `{\"delivered\": bool}` \u2014 whether a device accepted it.",
@@ -36131,6 +36985,38 @@
           },
           {
             "in": "query",
+            "name": "project",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 72,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project"
+            }
+          },
+          {
+            "in": "query",
+            "name": "order",
+            "required": false,
+            "schema": {
+              "default": "default",
+              "enum": [
+                "default",
+                "closed",
+                "scope"
+              ],
+              "title": "Order",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
             "name": "state",
             "required": false,
             "schema": {
@@ -36174,6 +37060,22 @@
                 }
               ],
               "title": "Closed Before"
+            }
+          },
+          {
+            "in": "query",
+            "name": "planned_before",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Planned Before"
             }
           },
           {
@@ -36661,40 +37563,107 @@
         "summary": "Set Attention"
       }
     },
-    "/v1/me/tasks/closed-counts": {
+    "/v1/me/tasks/by-session": {
       "get": {
-        "operationId": "read_closed_counts_v1_me_tasks_closed_counts_get",
+        "operationId": "read_tasks_by_session_v1_me_tasks_by_session_get",
         "parameters": [
           {
             "in": "query",
-            "name": "snapshot",
-            "required": false,
+            "name": "session",
+            "required": true,
             "schema": {
-              "anyOf": [
-                {
-                  "type": "string"
-                },
-                {
-                  "type": "null"
-                }
-              ],
-              "title": "Snapshot"
+              "maxLength": 128,
+              "minLength": 1,
+              "title": "Session",
+              "type": "string"
             }
           },
           {
             "in": "query",
-            "name": "source_generation",
+            "name": "include_gone",
+            "required": false,
+            "schema": {
+              "default": "0",
+              "enum": [
+                "0",
+                "1"
+              ],
+              "title": "Include Gone",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
             "required": false,
             "schema": {
               "anyOf": [
                 {
+                  "maxLength": 4096,
                   "type": "string"
                 },
                 {
                   "type": "null"
                 }
               ],
-              "title": "Source Generation"
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Read Tasks By Session"
+      }
+    },
+    "/v1/me/tasks/counts": {
+      "get": {
+        "operationId": "read_counts_v1_me_tasks_counts_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 72,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project"
             }
           },
           {
@@ -36728,22 +37697,174 @@
               ],
               "title": "To"
             }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
           },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Read Counts"
+      }
+    },
+    "/v1/me/tasks/files": {
+      "get": {
+        "description": "One task's files (\u2264 200); `within` keeps those inside that scope's search window.",
+        "operationId": "read_files_v1_me_tasks_files_get",
+        "parameters": [
           {
             "in": "query",
-            "name": "offset",
-            "required": false,
+            "name": "source_id",
+            "required": true,
             "schema": {
-              "default": 0,
-              "maximum": 1439,
-              "minimum": -1439,
-              "title": "Offset",
-              "type": "integer"
+              "maxLength": 64,
+              "minLength": 1,
+              "title": "Source Id",
+              "type": "string"
             }
           },
           {
             "in": "query",
-            "name": "source",
+            "name": "uid",
+            "required": true,
+            "schema": {
+              "maxLength": 255,
+              "minLength": 1,
+              "title": "Uid",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "within",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "all",
+                    "project",
+                    "series"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Within"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 72,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project"
+            }
+          },
+          {
+            "in": "query",
+            "name": "group",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Group"
+            }
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Q"
+            }
+          },
+          {
+            "in": "query",
+            "name": "suffix",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Suffix"
+            }
+          },
+          {
+            "in": "query",
+            "name": "kind",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "all",
+                    "html",
+                    "md",
+                    "image",
+                    "pdf",
+                    "other"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Kind"
+            }
+          },
+          {
+            "in": "query",
+            "name": "since",
             "required": false,
             "schema": {
               "anyOf": [
@@ -36754,7 +37875,21 @@
                   "type": "null"
                 }
               ],
-              "title": "Source"
+              "title": "Since"
+            }
+          },
+          {
+            "in": "query",
+            "name": "order",
+            "required": false,
+            "schema": {
+              "default": "modified",
+              "enum": [
+                "modified",
+                "name"
+              ],
+              "title": "Order",
+              "type": "string"
             }
           }
         ],
@@ -36778,7 +37913,403 @@
             "description": "Validation Error"
           }
         },
-        "summary": "Read Closed Counts"
+        "summary": "Read Files"
+      }
+    },
+    "/v1/me/tasks/files/tasks": {
+      "get": {
+        "description": "Tasks of the scope with matching files (newest 2,000 files searched), one branch.",
+        "operationId": "read_tasks_v1_me_tasks_files_tasks_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "scope",
+            "required": false,
+            "schema": {
+              "default": "all",
+              "enum": [
+                "all",
+                "project",
+                "series"
+              ],
+              "title": "Scope",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 72,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project"
+            }
+          },
+          {
+            "in": "query",
+            "name": "group",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Group"
+            }
+          },
+          {
+            "in": "query",
+            "name": "closed",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Closed",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Q"
+            }
+          },
+          {
+            "in": "query",
+            "name": "suffix",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Suffix"
+            }
+          },
+          {
+            "in": "query",
+            "name": "kind",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "all",
+                    "html",
+                    "md",
+                    "image",
+                    "pdf",
+                    "other"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Kind"
+            }
+          },
+          {
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Since"
+            }
+          },
+          {
+            "in": "query",
+            "name": "focus_source",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Focus Source"
+            }
+          },
+          {
+            "in": "query",
+            "name": "focus_uid",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 255,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Focus Uid"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 4096,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Read Tasks"
+      }
+    },
+    "/v1/me/tasks/files/tree": {
+      "get": {
+        "description": "Projects with file counts per host, or (`project`) that project's series.",
+        "operationId": "read_tree_v1_me_tasks_files_tree_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 72,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Read Tree"
+      }
+    },
+    "/v1/me/tasks/follows": {
+      "delete": {
+        "operationId": "delete_follow_v1_me_tasks_follows_delete",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "scope_kind",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "project",
+                    "series"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Scope Kind"
+            }
+          },
+          {
+            "in": "query",
+            "name": "scope_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 160,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Scope Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "notice_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Notice Id"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Follow"
+      },
+      "get": {
+        "operationId": "read_follows_v1_me_tasks_follows_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Read Follows"
+      },
+      "put": {
+        "operationId": "put_follow_v1_me_tasks_follows_put",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_FollowUpsert"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Put Follow"
       }
     },
     "/v1/me/tasks/history": {
@@ -37028,6 +38559,43 @@
         "summary": "Read Item"
       }
     },
+    "/v1/me/tasks/lookup": {
+      "post": {
+        "description": "Summaries of up to 50 tasks a card shows as relations, read by primary key.",
+        "operationId": "lookup_tasks_v1_me_tasks_lookup_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_TaskLookup"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Lookup Tasks"
+      }
+    },
     "/v1/me/tasks/native": {
       "patch": {
         "operationId": "patch_native_v1_me_tasks_native_patch",
@@ -37264,6 +38832,473 @@
         "summary": "Reopen Native"
       }
     },
+    "/v1/me/tasks/native/series": {
+      "patch": {
+        "operationId": "rename_native_series_v1_me_tasks_native_series_patch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NativeSeriesRename"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Rename Native Series V1 Me Tasks Native Series Patch",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Rename Native Series"
+      }
+    },
+    "/v1/me/tasks/overview": {
+      "get": {
+        "operationId": "read_overview_v1_me_tasks_overview_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 72,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project"
+            }
+          },
+          {
+            "in": "query",
+            "name": "group",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Group"
+            }
+          },
+          {
+            "in": "query",
+            "name": "now_limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Now Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "since",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Since"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Read Overview"
+      }
+    },
+    "/v1/me/tasks/project-usage": {
+      "get": {
+        "operationId": "read_project_usage_v1_me_tasks_project_usage_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project"
+            }
+          },
+          {
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "From"
+            }
+          },
+          {
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "To"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 1000,
+              "maximum": 5000,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Read Project Usage"
+      }
+    },
+    "/v1/me/tasks/search": {
+      "get": {
+        "operationId": "search_tasks_v1_me_tasks_search_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Q"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 72,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project"
+            }
+          },
+          {
+            "in": "query",
+            "name": "series",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Series"
+            }
+          },
+          {
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "default": "closed",
+              "enum": [
+                "closed",
+                "done",
+                "cancelled",
+                "open"
+              ],
+              "title": "State",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "From"
+            }
+          },
+          {
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "To"
+            }
+          },
+          {
+            "in": "query",
+            "name": "host",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Host"
+            }
+          },
+          {
+            "in": "query",
+            "name": "agent",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 128,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Agent"
+            }
+          },
+          {
+            "in": "query",
+            "name": "sort",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "relevance",
+                    "end",
+                    "key",
+                    "project"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Sort"
+            }
+          },
+          {
+            "in": "query",
+            "name": "dir",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "asc",
+                    "desc"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Dir"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 4096,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Search Tasks"
+      }
+    },
+    "/v1/me/tasks/search/options": {
+      "get": {
+        "operationId": "read_search_options_v1_me_tasks_search_options_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Read Search Options"
+      }
+    },
     "/v1/me/tasks/sources": {
       "get": {
         "operationId": "read_sources_v1_me_tasks_sources_get",
@@ -37338,6 +39373,51 @@
           }
         },
         "summary": "Delete Source"
+      },
+      "patch": {
+        "operationId": "patch_source_v1_me_tasks_sources__source_id__patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "source_id",
+            "required": true,
+            "schema": {
+              "title": "Source Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/_SourceProjectPatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Patch Source"
       },
       "put": {
         "operationId": "report_tasks_v1_me_tasks_sources__source_id__put",
@@ -37520,6 +39600,84 @@
           }
         },
         "summary": "Read Display"
+      }
+    },
+    "/v1/me/tasks/summary": {
+      "get": {
+        "operationId": "read_summary_v1_me_tasks_summary_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Read Summary"
+      }
+    },
+    "/v1/me/tasks/tree": {
+      "get": {
+        "operationId": "read_tree_v1_me_tasks_tree_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "project",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 72,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project"
+            }
+          },
+          {
+            "in": "query",
+            "name": "group",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Group"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Read Tree"
       }
     },
     "/v1/me/usage": {

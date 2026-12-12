@@ -52,6 +52,7 @@ import {
   useSearchParams,
 } from "@/lib/routing";
 import { useDesktopCommand } from "@/lib/desktopCommands";
+import { isTaskBoardSidebarEntry } from "@/pages/taskBoard/taskBoardLayers";
 import { CANVAS_CONVERSATION_MIN_WIDTH } from "@/canvas/CanvasWorkspace";
 import { isCanvasPathname } from "@/canvas/canvasNavigation";
 import { useCanvasSidebar } from "@/canvas/useCanvasSidebar";
@@ -665,6 +666,7 @@ function AppShellImpl() {
   const headerConversationId = useWarmSwitchConversationId(conversationId);
   const location = useLocation();
   const navigateTo = useNavigate();
+  const taskBoardSidebar = isTaskBoardSidebarEntry(location.state);
   const rebasePath = useRebasePath();
   const serverInfo = useServerInfo();
   const canvasMode =
@@ -2831,9 +2833,23 @@ function AppShellImpl() {
   // frequent re-renders (chatStore status churn during a bind). Inline
   // callbacks would give it fresh props each time and defeat the memo.
   const handleSidebarClose = useCallback(() => {
+    if (taskBoardSidebar) {
+      navigateTo(-1);
+      return;
+    }
     if (!sidebarPeek) setSidebarOpenFromControl(false);
     setSidebarPeek(false);
-  }, [sidebarPeek, setSidebarOpenFromControl]);
+  }, [sidebarPeek, setSidebarOpenFromControl, taskBoardSidebar, navigateTo]);
+  useEffect(() => {
+    if (!taskBoardSidebar) return;
+    const close = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented) return;
+      event.preventDefault();
+      handleSidebarClose();
+    };
+    window.addEventListener("keydown", close);
+    return () => window.removeEventListener("keydown", close);
+  }, [handleSidebarClose, taskBoardSidebar]);
   const handleSidebarOpen = useCallback(
     (peek = false) => {
       if (!peek) setSidebarOpenFromControl(true);
@@ -4395,7 +4411,8 @@ function AppShellImpl() {
           "<thread> — <host>" label here collided with the header's action
           cluster on a narrow window. The strip stays pure drag surface. */}
             <Sidebar
-              open={sidebarOpen}
+              open={sidebarOpen || (mobileViewport && taskBoardSidebar)}
+              replaceOverlayOnNavigate={mobileViewport && taskBoardSidebar}
               onOpen={handleSidebarOpen}
               peek={sidebarPeek}
               dragProgress={sidebarDragProgress}

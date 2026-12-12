@@ -29,7 +29,7 @@ from collections.abc import (
     Sequence,
 )
 from dataclasses import dataclass
-from datetime import UTC
+from datetime import UTC, datetime
 from functools import partial
 from pathlib import PurePath
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, cast
@@ -417,6 +417,7 @@ from omnigent.stores.usage_hours_store import (
     record_turn_usage,
     usage_hours_recorder,
 )
+from omnigent.stores.usage_project_rollup_store import UsageProjectRollupStore
 from omnigent.util.cost_plan import (
     COST_CONTROL_LABEL_NAMESPACE,
     reserved_cost_control_keys,
@@ -1706,6 +1707,7 @@ def _store_background_task_tally(
     else:
         _session_background_task_count_cache.pop(session_id, None)
         _session_background_tasks_cache.pop(session_id, None)
+    session_live_state.note_shell_count(session_id, count)
 
 
 def _set_background_tasks(
@@ -3415,6 +3417,179 @@ def _record_usage_hours(
         _logger.warning("usage_hours attribution failed; continuing the turn", exc_info=True)
 
 
+def _project_usage_owner_authority(
+    conv: Conversation | None,
+    conversation_store: ConversationStore,
+    *,
+    root_id: str | None = None,
+) -> Any | None:
+    """Resolve the owner-level authority for per-project usage attribution.
+
+    Requires an explicit owner grant (never a lower-level share grant) on the
+    session or, for sub-agents without their own owner grant, on its live root.
+    """
+    if conv is None:
+        return None
+    owner = conversation_store.get_session_owner_authority(conv.id, owner_only=True)
+    effective_root = root_id if root_id is not None else conv.root_conversation_id
+    if owner is None and effective_root and effective_root != conv.id:
+        owner = conversation_store.get_session_owner_authority(effective_root, owner_only=True)
+    return owner
+
+
+def _resolve_live_child_root_and_project(
+    conv: Conversation,
+    conversation_store: ConversationStore,
+    committed_project_id: str | None,
+) -> tuple[str | None, str]:
+    """Resolve the live root id and project id at the failure-isolated rollup boundary.
+
+    Top-level sessions use the ``project_id`` captured under the usage write lock
+    with zero additional reads. Child sessions re-read their current root so a
+    committed succession updates both inherited project and owner attribution.
+    """
+    is_child = conv.parent_conversation_id is not None or (
+        bool(conv.root_conversation_id) and conv.root_conversation_id != conv.id
+    )
+    if not is_child:
+        return conv.root_conversation_id, committed_project_id or ""
+    live_conv = conversation_store.get_conversation(conv.id)
+    live_root_id = (
+        live_conv.root_conversation_id if live_conv is not None else conv.root_conversation_id
+    )
+    own_project = (
+        committed_project_id
+        if committed_project_id
+        else (live_conv.project_id if live_conv is not None else conv.project_id)
+    )
+    if own_project:
+        return live_root_id, own_project
+    if live_root_id and live_root_id != conv.id:
+        root = conversation_store.get_conversation(live_root_id)
+        if root is not None and root.project_id:
+            return live_root_id, root.project_id
+    return live_root_id, ""
+
+
+def _project_usage_target(
+    conv: Conversation,
+    conversation_store: ConversationStore,
+    project_id: str | None,
+) -> tuple[str, Any, str] | None:
+    """Resolve ``(owner_id, generation, project_id)`` for a per-project rollup write.
+
+    :returns: ``None`` when the session has no owning account and the server is
+        not in local single-user mode.
+    """
+    live_root_id, resolved_project = _resolve_live_child_root_and_project(
+        conv, conversation_store, project_id
+    )
+    owner = _project_usage_owner_authority(conv, conversation_store, root_id=live_root_id)
+    if owner is not None:
+        return owner.user_id, owner.generation, resolved_project
+    from omnigent.server.auth import RESERVED_USER_LOCAL, local_single_user_enabled
+
+    if not local_single_user_enabled():
+        return None
+    return RESERVED_USER_LOCAL, None, resolved_project
+
+
+def _record_project_usage(
+    conv: Conversation | None,
+    conversation_store: ConversationStore,
+    *,
+    model: str | None,
+    growth: TokenGrowth,
+    cost_usd: float,
+    priced: bool,
+    project_id: str | None = None,
+    project_usage_store: UsageProjectRollupStore | None = None,
+) -> None:
+    """Add one turn's usage delta to the per-project daily rollup table.
+
+    Never raises into the turn: recording usage is bookkeeping, and a store
+    or attribution-lookup failure must not fail the request that produced the usage.
+    """
+    if conv is None:
+        return
+    if not (growth.any() or growth.total_tokens) and (not priced or cost_usd <= 0):
+        return
+    try:
+        store = (
+            project_usage_store
+            if project_usage_store is not None
+            else conversation_store.project_usage_store
+        )
+        if store is None:
+            return
+        target = _project_usage_target(conv, conversation_store, project_id)
+        if target is None:
+            return
+        owner_id, generation, resolved_project = target
+        from omnigent.db.account_authority import target_account_scope
+
+        with target_account_scope(owner_id, generation):
+            store.add_growth(
+                owner=owner_id,
+                project_id=resolved_project,
+                model=model or "",
+                session_id=conv.id,
+                growth=growth,
+                cost_usd=cost_usd,
+                priced=priced,
+            )
+    except Exception:  # noqa: BLE001 — bookkeeping must never fail the turn
+        _logger.warning(
+            "usage_project_days attribution failed; continuing the turn", exc_info=True
+        )
+
+
+def _record_project_active_time(
+    session_id: str,
+    seconds: int,
+    conversation_store: ConversationStore,
+    *,
+    ended_at: float | None = None,
+    project_usage_store: UsageProjectRollupStore | None = None,
+) -> None:
+    """Add one finished turn's running time to its project's day in the usage rollup.
+
+    The turn counts on the UTC day it ended. Never raises: running time is
+    bookkeeping and must not fail the status edge that reported it.
+
+    :param session_id: Session whose running period just ended.
+    :param seconds: Length of the running period.
+    :param conversation_store: Store used to resolve the session's project and owner.
+    :param ended_at: Epoch seconds the period ended; defaults to now.
+    :param project_usage_store: Rollup store; defaults to the conversation store's.
+    """
+    if seconds <= 0:
+        return
+    try:
+        store = (
+            project_usage_store
+            if project_usage_store is not None
+            else conversation_store.project_usage_store
+        )
+        if store is None:
+            return
+        conv = conversation_store.get_conversation(session_id)
+        if conv is None:
+            return
+        target = _project_usage_target(conv, conversation_store, conv.project_id)
+        if target is None:
+            return
+        owner_id, generation, resolved_project = target
+        end = ended_at if ended_at is not None else time.time()
+        day = datetime.fromtimestamp(end, tz=UTC).date().isoformat()
+        from omnigent.db.account_authority import target_account_scope
+
+        with target_account_scope(owner_id, generation):
+            store.add_active_seconds(owner_id, resolved_project, day, int(seconds))
+    except Exception:  # noqa: BLE001 — bookkeeping must never fail the status edge
+        _logger.warning("usage_project_days running time failed; continuing", exc_info=True)
+
+
 def _record_native_hours(
     conv: Conversation | None,
     conversation_store: ConversationStore,
@@ -3427,6 +3602,7 @@ def _record_native_hours(
     price_ref: str | None = None,
     tokens_by_model_reported: bool,
     token_growth_by_model: Mapping[str, TokenGrowth],
+    project_id: str | None = None,
 ) -> None:
     """Record one native report's growth as hourly rows.
 
@@ -3480,6 +3656,15 @@ def _record_native_hours(
                 priced=True,
                 price_ref=price_ref,
             )
+            _record_project_usage(
+                conv,
+                conversation_store,
+                model=token_model,
+                growth=growth,
+                cost_usd=cost_growth if carries_cost else 0.0,
+                priced=True,
+                project_id=project_id,
+            )
         if priced and cost_growth > 0 and not attributed:
             # The active model has no token growth of its own this report, so
             # the cost needs a row: a model switch mid-run, or a statusLine
@@ -3492,6 +3677,15 @@ def _record_native_hours(
                 cost_usd=cost_growth,
                 priced=True,
                 price_ref=price_ref,
+            )
+            _record_project_usage(
+                conv,
+                conversation_store,
+                model=active or None,
+                growth=TokenGrowth(),
+                cost_usd=cost_growth,
+                priced=True,
+                project_id=project_id,
             )
         return
     growth = TokenGrowth(
@@ -3523,6 +3717,15 @@ def _record_native_hours(
         cost_usd=cost_growth,
         priced=priced,
         price_ref=price_ref,
+    )
+    _record_project_usage(
+        conv,
+        conversation_store,
+        model=model,
+        growth=growth,
+        cost_usd=cost_growth,
+        priced=priced,
+        project_id=project_id,
     )
 
 
@@ -7119,7 +7322,18 @@ def _note_running_edge(session_id: str, previous_status: str | None, status: str
     :param status: The incoming status.
     """
     if status in ("idle", "failed"):
-        _session_running_since_cache.pop(session_id, None)
+        started = _session_running_since_cache.pop(session_id, None)
+        if started is not None:
+            ended = int(time.time())
+            store = session_live_state.conversation_store()
+            if store is not None and ended > started:
+                session_live_state.submit_bookkeeping(
+                    "project_active_time",
+                    partial(_record_project_active_time, ended_at=float(ended)),
+                    session_id,
+                    ended - started,
+                    store,
+                )
         return
     if status not in ("running", "waiting") or previous_status in ("running", "waiting"):
         return
@@ -7431,6 +7645,7 @@ def reconcile_orphaned_running_status(
     )
     if not conversation_store.settle_orphaned_live_status(session_id, stale_before):
         return False
+    session_live_state.note_liveness_edge(session_id)
     if interrupted is not None and host_session_recoverer is not None:
         host_session_recoverer.record_interruption(interrupted)
         if host_session_recoverer.enabled(interrupted.host_id):
@@ -17610,6 +17825,7 @@ __all__ = [
     "_read_upload_capped",
     "_record_daily_cost",
     "_record_native_hours",
+    "_record_project_usage",
     "_record_usage_hours",
     "_recorded_token_total",
     "_registered_runner_id",

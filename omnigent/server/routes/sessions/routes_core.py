@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import dataclasses
 import json
+import math
 import re
 import secrets
 import time
@@ -276,6 +277,7 @@ from omnigent.server.routes._sessions.helpers import (
     _get_runner_client,
     _grant_default_public,
     _is_codex_native_subagent,
+    _last_task_error_from_labels,
     _latest_assistant_tail,
     _latest_message_preview,
     _live_settings_change,
@@ -402,6 +404,7 @@ from omnigent.server.schemas import (
     SessionRewindAttachment,
     SessionRewindRequest,
     SessionRewindResponse,
+    StoppedSessionList,
     SupersessionReason,
     UpdateSessionRequest,
 )
@@ -4321,6 +4324,7 @@ def register_core_routes(
                             LEVEL_OWNER,
                         )
                     resp.permission_level = grant.level
+                session_live_state.note_liveness_edge(resp.id)
                 if launching_task is not None and conv is not None and source is not None:
                     from omnigent.server.scheduled.run_sharing import share_launched_session
 
@@ -6240,6 +6244,7 @@ def register_core_routes(
         expand_families: bool = False,
         include_archived: bool = False,
         archived_only: bool = False,
+        liveness_hosts: set[str] | None = None,
     ) -> dict[str, Any]:
         """
         Decorate one store page into sidebar session rows.
@@ -6333,6 +6338,13 @@ def register_core_routes(
 
         reads = await asyncio.to_thread(_read_enrichment)
         page, page_boundary, family_info = reads.page, reads.page_boundary, reads.family_info
+        if liveness_hosts is None and any(
+            conv.host_id is not None and conv.task_board_liveness is not None for conv in page.data
+        ):
+            liveness_hosts = await asyncio.to_thread(
+                session_live_state.online_liveness_hosts,
+                getattr(request.app.state, "host_store", None),
+            )
         user_is_admin = reads.user_is_admin
         items: list[SessionListItem] = []
         for batch in reads.batches:
@@ -6426,6 +6438,7 @@ def register_core_routes(
                     keep_warm_harnesses=keep_warm_harnesses,
                     cold_after_by_session=cold_after_by_session,
                     reply_tier_enabled=conv.id in reply_tier_sessions,
+                    liveness_hosts=liveness_hosts,
                 )
                 for conv in list_batch
                 if conv.agent_id is not None
@@ -6755,6 +6768,88 @@ def register_core_routes(
             include_archived=include_archived_param,
             archived_only=archived_only_param,
         )
+
+    @router.get(
+        "/me/sessions", response_model=None, responses={200: {"model": StoppedSessionList}}
+    )
+    async def list_stopped_sessions(
+        request: Request,
+        liveness: Literal["stopped"],
+        cursor: str | None = Query(default=None, max_length=96),
+        limit: int = Query(default=50, ge=1, le=50),
+    ) -> dict[str, Any]:
+        """List the caller's stopped sessions, including failed sessions and children."""
+        user_id = _require_user(request, auth_provider)
+        store = getattr(request.app.state, "session_liveness_store", None)
+        if store is None:
+            raise HTTPException(404, "Session liveness is unavailable")
+        boundary: tuple[float, str] | None = None
+        if cursor is not None:
+            try:
+                stamp, session_id = cursor.split("/", 1)
+                timestamp = float(stamp)
+                if not math.isfinite(timestamp) or len(session_id) != 32:
+                    raise ValueError("invalid cursor")
+                boundary = timestamp, uuid_to_bytes(session_id).hex()
+            except ValueError:
+                raise OmnigentError(
+                    "Invalid stopped-session cursor", code=ErrorCode.INVALID_INPUT
+                ) from None
+        now = time.time()
+        hosts = await asyncio.to_thread(
+            session_live_state.online_liveness_hosts,
+            getattr(request.app.state, "host_store", None),
+        )
+        rows = await asyncio.to_thread(
+            store.stopped_ids,
+            user_id or RESERVED_USER_LOCAL,
+            hosts,
+            now=now,
+            limit=limit + 1,
+            cursor=boundary,
+        )
+        ids = [session_id for session_id, _ in rows[:limit]]
+
+        def read_page() -> PagedList[Conversation]:
+            conversations = conversation_store.get_conversations(ids)
+            return PagedList(data=[conversations[sid] for sid in ids if sid in conversations])
+
+        page = await _session_list_page(
+            request,
+            read_page,
+            user_id=user_id,
+            include_preview=False,
+            include_side_chats=True,
+            liveness_hosts=hosts,
+        )
+        board_store = getattr(request.app.state, "task_board_store", None)
+        task_notes = (
+            await asyncio.to_thread(
+                board_store.latest_open_task_by_session, user_id or RESERVED_USER_LOCAL, ids
+            )
+            if board_store is not None
+            else {}
+        )
+        messages = await _latest_message_items_for([item["id"] for item in page["data"]])
+        for item in page["data"]:
+            item["linked_task"] = task_notes.get(item["id"])
+            error = (
+                _last_task_error_from_labels(item.get("labels", {}))
+                if item.get("liveness") == "failed"
+                else None
+            )
+            preview = (
+                error["message"]
+                if error is not None
+                else _latest_assistant_tail(messages.get(item["id"], []))
+            )
+            if preview:
+                item["last_message_preview"] = preview
+        next_cursor = None
+        if len(rows) > limit:
+            last_id, last_stamp = rows[limit - 1]
+            next_cursor = f"{last_stamp}/{last_id}"
+        return {"items": page["data"], "next_cursor": next_cursor}
 
     # ── GET /me/recent-sessions ─────────────────────────────────
 
@@ -7179,6 +7274,15 @@ def register_core_routes(
         keep_warm_harnesses = _keep_warm_harnesses_for(convs, harnesses_by_id)
         cold_after_by_session = await _cold_after_by_session_for(convs, app_state)
         reply_tier_sessions = await _reply_tier_sessions_for(convs, perms_by_conv, app_state)
+        liveness_hosts = (
+            await asyncio.to_thread(
+                session_live_state.online_liveness_hosts, getattr(app_state, "host_store", None)
+            )
+            if any(
+                conv.host_id is not None and conv.task_board_liveness is not None for conv in convs
+            )
+            else None
+        )
         items = [
             _build_session_list_item(
                 conv,
@@ -7201,6 +7305,7 @@ def register_core_routes(
                 pull_request=pull_requests.get(conv.id, (None, None))[0],
                 pull_requests_synced=pull_requests.get(conv.id, (None, None))[1],
                 reply_tier_enabled=conv.id in reply_tier_sessions,
+                liveness_hosts=liveness_hosts,
             )
             for conv in convs
         ]
@@ -11621,6 +11726,8 @@ def register_core_routes(
         if permission_store is not None and user_id is not None and not continue_source:
             await asyncio.to_thread(permission_store.ensure_user, user_id)
             await asyncio.to_thread(permission_store.grant, user_id, new_conv.id, LEVEL_OWNER)
+        if not continue_source:
+            session_live_state.note_liveness_edge(new_conv.id)
         from omnigent.server.managed_hosts import read_managed_repo_workspaces
 
         # Provision in the background with the caller's credentials. Use explicit
@@ -12494,6 +12601,7 @@ def register_core_routes(
                             f"This session was deleted or changed hands during {command}.",
                             code=ErrorCode.CONFLICT,
                         ) from exc
+                    session_live_state.note_liveness_edge(fork.id)
                     if host_bound:
                         assert source.host_id is not None
                         # The fork was born on the host under its row lock, so a

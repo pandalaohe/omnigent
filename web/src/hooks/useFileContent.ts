@@ -5,7 +5,8 @@
 // Binary files that cannot be decoded as UTF-8 have `encoding: "base64"`.
 // The query is disabled when either `conversationId` or `path` is null/undefined.
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
+import { Code, ConnectError } from "@connectrpc/connect";
 import { replaceEqualDeep, useQuery, useQueryClient } from "@tanstack/react-query";
 import { withBasePath } from "@/lib/basePath";
 import { isDatabricksWorkspace, isHostRoutingEnabled, resolveMediaUrl } from "@/lib/host";
@@ -16,6 +17,7 @@ import { readFileViaWorkspaceApi } from "@/lib/workspaceApi";
 import { isAndroidShell, isIOSShell } from "@/lib/nativeBridge";
 import { isTempConvId } from "@/lib/tempConversationId";
 import {
+  errorHttpStatus,
   isPollingBackoffStatus,
   RECOVERABLE_POLL_BACKOFF_MS,
   useAuthPollingRecovery,
@@ -825,24 +827,35 @@ export const FILE_CONTENT_POLL_MS = 2_000;
 /** Larger files refresh only when shown again: every poll downloads the whole file. */
 export const FILE_CONTENT_POLL_MAX_BYTES = 256 * 1024;
 
-/** While refreshes keep failing (e.g. the file was deleted), re-check this often. */
+/** While refreshes keep failing transiently, re-check this often. */
 export const FILE_CONTENT_FAILING_POLL_MS = 30_000;
+
+/** True when a file read failed because the file no longer exists (404 / 410 / NotFound). */
+export function isFileGoneError(error: unknown): boolean {
+  const status = errorHttpStatus(error);
+  if (status === 404 || status === 410) return true;
+  return error instanceof ConnectError && error.code === Code.NotFound;
+}
 
 /**
  * Decide how often to re-read an on-screen file.
  *
  * Polls only UTF-8 files up to :data:`FILE_CONTENT_POLL_MAX_BYTES`. Binary
- * previews and large (including truncated) files are skipped.
+ * previews, large (including truncated) files, and missing files (404 / 410)
+ * are skipped until reopened.
  *
  * :param data: The last successful response, or undefined before the first load.
  * :param failing: True when the latest refresh failed after its retries.
+ * :param error: Optional latest query error used to stop polling gone files.
  * :returns: The interval in milliseconds, or ``false`` to not poll.
  */
 export function fileContentPollInterval(
   data: FileContentResponse | undefined,
   failing: boolean,
+  error?: unknown,
 ): number | false {
   if (data?.encoding !== "utf-8" || data.bytes > FILE_CONTENT_POLL_MAX_BYTES) return false;
+  if (failing && isFileGoneError(error)) return false;
   return failing ? FILE_CONTENT_FAILING_POLL_MS : FILE_CONTENT_POLL_MS;
 }
 
@@ -874,8 +887,10 @@ export function fileContentQuery(serverId: string, path: string, sshTarget?: str
 export function binaryPreviewPollInterval(
   data: BinaryPreviewResponse | undefined,
   failing: boolean,
+  error?: unknown,
 ): number | false {
   if (!data?.pollable || data.bytes > FILE_CONTENT_POLL_MAX_BYTES) return false;
+  if (failing && isFileGoneError(error)) return false;
   return failing ? FILE_CONTENT_FAILING_POLL_MS : FILE_CONTENT_POLL_MS;
 }
 
@@ -923,26 +938,24 @@ export function useFileContent(
     !!serverId && !!path && serveable !== false,
   );
   const queryClient = useQueryClient();
+  const targetKey = serverId && path ? `${serverId}\0${path}` : null;
+  const [goneKey, setGoneKey] = useState<string | null>(null);
+  const gonePaused = targetKey !== null && goneKey === targetKey;
 
-  const prevRef = useRef<{ id: string | undefined; active: boolean; visible: boolean }>({
-    id: serverId,
-    active: sessionActive,
-    visible,
-  });
-  useEffect(() => {
-    const sameSession = prevRef.current.id === serverId;
-    const justWentIdle = sameSession && prevRef.current.active && !sessionActive;
-    // A hidden viewer doesn't poll, so catch up as soon as it is shown again.
-    const justShown = visible && !prevRef.current.visible;
-    prevRef.current = { id: serverId, active: sessionActive, visible };
-    if ((justWentIdle || justShown) && serverId && path) {
-      void queryClient.invalidateQueries({
-        queryKey: ["file-content", serverId, path],
-      });
-    }
-  }, [serverId, path, sessionActive, visible, queryClient]);
+  const defaultRetry = queryClient.getDefaultOptions().queries?.retry;
+  const retryOption =
+    options.retry !== undefined
+      ? options.retry
+      : defaultRetry === false
+        ? false
+        : (failureCount: number, error: Error) => {
+            if (isFileGoneError(error)) return false;
+            if (typeof defaultRetry === "function") return defaultRetry(failureCount, error);
+            const maxRetries = typeof defaultRetry === "number" ? defaultRetry : 3;
+            return failureCount < maxRetries;
+          };
 
-  return useQuery({
+  const query = useQuery({
     ...fileContentQuery(serverId ?? "", path ?? "", options.sshTarget),
     queryFn: async ({ signal }) => {
       await fileWritesSettled(serverId!, path!);
@@ -960,34 +973,78 @@ export function useFileContent(
       const cached = state?.status === "success" ? state.data : undefined;
       return fetchFileContentConditional(serverId!, path!, { signal, cached });
     },
-    enabled: !!serverId && !!path && serveable !== false,
+    enabled: !!serverId && !!path && serveable !== false && !gonePaused,
     refetchInterval:
       visible && !authPaused
-        ? (query) => {
+        ? (q) => {
             const baseInterval = fileContentPollInterval(
-              query.state.data,
-              query.state.status === "error",
+              q.state.data,
+              q.state.status === "error",
+              q.state.error,
             );
             if (baseInterval === false) return false;
-            // Deleted-file 404 keeps FILE_CONTENT_FAILING_POLL_MS (30 s); 409/offline back off to 60 s.
+            // Missing files (404/410) stop polling above; 409/offline back off to 60 s.
             if (
-              query.state.error instanceof RunnerOfflineError ||
-              isPollingBackoffStatus(query.state.error, [409])
+              q.state.error instanceof RunnerOfflineError ||
+              isPollingBackoffStatus(q.state.error, [409])
             ) {
               return Math.max(baseInterval, RECOVERABLE_POLL_BACKOFF_MS);
             }
             return baseInterval;
           }
         : false,
-    // Catch up as soon as the browser tab returns, even within staleTime.
-    refetchOnWindowFocus: visible && !authPaused ? "always" : false,
+    // Catch up as soon as the browser tab returns, unless the file is gone (404/410).
+    refetchOnWindowFocus:
+      visible && !authPaused ? (q) => (isFileGoneError(q.state.error) ? false : "always") : false,
+    refetchOnReconnect: (q) => !isFileGoneError(q.state.error),
     structuralSharing: (oldData, newData) => {
       const shared = replaceEqualDeep(oldData, newData);
       propagateResponseEtag(oldData, newData, shared);
       return shared;
     },
-    ...(options.retry === undefined ? {} : { retry: options.retry }),
+    retry: retryOption,
   });
+
+  useEffect(() => {
+    if (!targetKey) {
+      setGoneKey(null);
+      return;
+    }
+    if (query.fetchStatus === "idle" && query.isError && isFileGoneError(query.error)) {
+      setGoneKey(targetKey);
+    } else if (query.isSuccess) {
+      setGoneKey((prev) => (prev === targetKey ? null : prev));
+    }
+  }, [targetKey, query.fetchStatus, query.isError, query.isSuccess, query.error]);
+
+  const refetchRef = useRef(query.refetch);
+  refetchRef.current = query.refetch;
+  const prevRef = useRef<{ id: string | undefined; active: boolean; visible: boolean }>({
+    id: serverId,
+    active: sessionActive,
+    visible,
+  });
+  useEffect(() => {
+    const sameSession = prevRef.current.id === serverId;
+    const justWentIdle = sameSession && prevRef.current.active && !sessionActive;
+    // A hidden viewer doesn't poll, so catch up as soon as it is shown again.
+    const justShown = visible && !prevRef.current.visible;
+    prevRef.current = { id: serverId, active: sessionActive, visible };
+    if ((justWentIdle || justShown) && serverId && path) {
+      const stateError = queryClient.getQueryState(["file-content", serverId, path])?.error;
+      if (isFileGoneError(stateError)) {
+        if (!justShown) return;
+        setGoneKey(null);
+        if (serveable !== false) void refetchRef.current();
+        return;
+      }
+      void queryClient.invalidateQueries({
+        queryKey: ["file-content", serverId, path],
+      });
+    }
+  }, [serverId, path, sessionActive, visible, serveable, queryClient]);
+
+  return query;
 }
 
 /**
@@ -1021,30 +1078,16 @@ export function useBinaryFilePreview(
     !!serverId && !!path && serveable !== false,
   );
   const queryClient = useQueryClient();
-
-  const prevRef = useRef<{ id: string | undefined; active: boolean; visible: boolean }>({
-    id: serverId,
-    active: sessionActive,
-    visible,
-  });
-  useEffect(() => {
-    const sameSession = prevRef.current.id === serverId;
-    const justWentIdle = sameSession && prevRef.current.active && !sessionActive;
-    const justShown = visible && !prevRef.current.visible;
-    prevRef.current = { id: serverId, active: sessionActive, visible };
-    if ((justWentIdle || justShown) && serverId && path) {
-      void queryClient.invalidateQueries({
-        queryKey: ["file-binary-preview", serverId, path],
-      });
-    }
-  }, [serverId, path, sessionActive, visible, queryClient]);
+  const targetKey = serverId && path ? `${serverId}\0${path}` : null;
+  const [goneKey, setGoneKey] = useState<string | null>(null);
+  const gonePaused = targetKey !== null && goneKey === targetKey;
 
   const defaultRetry = queryClient.getDefaultOptions().queries?.retry;
   const retryOption =
     options.retry === false || defaultRetry === false
       ? false
       : (failureCount: number, error: Error) => {
-          if (error instanceof FilePreviewTooLargeError) return false;
+          if (error instanceof FilePreviewTooLargeError || isFileGoneError(error)) return false;
           if (typeof defaultRetry === "function") return defaultRetry(failureCount, error);
           const maxRetries = typeof defaultRetry === "number" ? defaultRetry : 3;
           return failureCount < maxRetries;
@@ -1089,7 +1132,7 @@ export function useBinaryFilePreview(
     return result;
   };
 
-  return useQuery({
+  const query = useQuery({
     queryKey: ["file-binary-preview", serverId, path],
     queryFn: async ({ signal }): Promise<BinaryPreviewResponse> => {
       await fileWritesSettled(serverId!, path!);
@@ -1115,27 +1158,30 @@ export function useBinaryFilePreview(
         throw error;
       }
     },
-    enabled: !!serverId && !!path && serveable !== false,
+    enabled: !!serverId && !!path && serveable !== false && !gonePaused,
     staleTime: 5_000,
     gcTime: BINARY_PREVIEW_GC_MS,
     refetchInterval:
       visible && !authPaused
-        ? (query) => {
+        ? (q) => {
             const baseInterval = binaryPreviewPollInterval(
-              query.state.data,
-              query.state.status === "error",
+              q.state.data,
+              q.state.status === "error",
+              q.state.error,
             );
             if (baseInterval === false) return false;
             if (
-              query.state.error instanceof RunnerOfflineError ||
-              isPollingBackoffStatus(query.state.error)
+              q.state.error instanceof RunnerOfflineError ||
+              isPollingBackoffStatus(q.state.error, [409])
             ) {
               return Math.max(baseInterval, RECOVERABLE_POLL_BACKOFF_MS);
             }
             return baseInterval;
           }
         : false,
-    refetchOnWindowFocus: visible && !authPaused ? "always" : false,
+    refetchOnWindowFocus:
+      visible && !authPaused ? (q) => (isFileGoneError(q.state.error) ? false : "always") : false,
+    refetchOnReconnect: (q) => !isFileGoneError(q.state.error),
     retry: retryOption,
     structuralSharing: (oldData, newData) => {
       const prev = oldData as BinaryPreviewResponse | undefined;
@@ -1157,6 +1203,46 @@ export function useBinaryFilePreview(
       return newData;
     },
   });
+
+  useEffect(() => {
+    if (!targetKey) {
+      setGoneKey(null);
+      return;
+    }
+    if (query.fetchStatus === "idle" && query.isError && isFileGoneError(query.error)) {
+      setGoneKey(targetKey);
+    } else if (query.isSuccess) {
+      setGoneKey((prev) => (prev === targetKey ? null : prev));
+    }
+  }, [targetKey, query.fetchStatus, query.isError, query.isSuccess, query.error]);
+
+  const refetchRef = useRef(query.refetch);
+  refetchRef.current = query.refetch;
+  const prevRef = useRef<{ id: string | undefined; active: boolean; visible: boolean }>({
+    id: serverId,
+    active: sessionActive,
+    visible,
+  });
+  useEffect(() => {
+    const sameSession = prevRef.current.id === serverId;
+    const justWentIdle = sameSession && prevRef.current.active && !sessionActive;
+    const justShown = visible && !prevRef.current.visible;
+    prevRef.current = { id: serverId, active: sessionActive, visible };
+    if ((justWentIdle || justShown) && serverId && path) {
+      const stateError = queryClient.getQueryState(["file-binary-preview", serverId, path])?.error;
+      if (isFileGoneError(stateError)) {
+        if (!justShown) return;
+        setGoneKey(null);
+        if (serveable !== false) void refetchRef.current();
+        return;
+      }
+      void queryClient.invalidateQueries({
+        queryKey: ["file-binary-preview", serverId, path],
+      });
+    }
+  }, [serverId, path, sessionActive, visible, serveable, queryClient]);
+
+  return query;
 }
 
 export type { LargeTextFirstScreen, TextRangeProbeResult };

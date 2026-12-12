@@ -36,6 +36,8 @@ export interface PanelSizePreferences {
   filesTreeWidthPx?: number;
   /** Width for the docked file list beside an open file in the right panel. */
   dockedFileTreeWidthPx?: number;
+  taskBoardTreeWidthPx?: number;
+  taskBoardDocsTreeWidthPx?: number;
   /** The Files tree's share of the page it's docked in, between 0 and 1. */
   filesTreeShare?: number;
   /** The share of a session's Changes review that its file tree takes. */
@@ -56,6 +58,8 @@ const WIDTH_KEYS = [
   "pullRequestListWidthPx",
   "filesTreeWidthPx",
   "dockedFileTreeWidthPx",
+  "taskBoardTreeWidthPx",
+  "taskBoardDocsTreeWidthPx",
 ] as const satisfies readonly (keyof PanelSizePreferences)[];
 
 const SHARE_KEYS = [

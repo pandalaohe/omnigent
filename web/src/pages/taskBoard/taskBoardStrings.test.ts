@@ -167,7 +167,7 @@ it("builds the production bundle without and with a complete override.json and c
               focus: [],
               aliases: {},
               hiddenSources: [],
-              pinnedQuota: [],
+              quotaOrder: [],
             },
             update: () => true,
           }),
