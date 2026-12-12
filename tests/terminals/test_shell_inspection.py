@@ -278,12 +278,12 @@ def test_a_shell_command_that_resolves_to_nothing_is_unknown() -> None:
 
 
 def test_reads_the_file_a_real_process_runs(tmp_path) -> None:
-    # A copy of ``sleep`` named bash runs a different file than the bash the command finds.
+    # A copy of the interpreter named bash runs a different file than the bash the command
+    # finds. A copy of a system binary can't stand in: the macOS kernel kills a copy of a
+    # platform binary (``/bin/sleep``) before it can be inspected.
     copy = tmp_path / "bash"
-    sleep = shutil.which("sleep")
-    assert sleep is not None
-    shutil.copy(sleep, copy)
-    process = subprocess.Popen([str(copy), "30"])
+    shutil.copy(sys.executable, copy)
+    process = subprocess.Popen([str(copy), "-c", "import time; time.sleep(30)"])
     try:
         running = shell_inspection.process_file_identity(process.pid)
         assert running is not None
@@ -427,11 +427,12 @@ def test_rebuilds_an_answer_from_the_expected_fields_only(
     assert set(rebuilt.to_dict()) == {"state", "foreground", "background_jobs"}
 
 
-# A stand-in tmux server: it starts a real ``sh`` waiting on its input, its only pane, and
-# prints that shell's pid.
+# A stand-in tmux server: it starts a real ``bash`` waiting on its input, its only pane,
+# and prints that shell's pid. Not ``sh``: on macOS that is a shim which execs ``bash``, so
+# the kernel's path for the pane names a different file than the configured command.
 _SERVER = (
     "import subprocess, sys; "
-    "shell = subprocess.Popen(['sh'], stdin=subprocess.PIPE); "
+    "shell = subprocess.Popen(['bash'], stdin=subprocess.PIPE); "
     "print(shell.pid, flush=True); sys.stdin.read(); shell.kill(); shell.wait()"
 )
 
@@ -460,7 +461,7 @@ def _fake_tmux(pids: str) -> list[str]:
 async def test_reads_a_real_process_table_for_the_pane(pane_process: tuple[int, int]) -> None:
     server, pane = pane_process
     tmux = _fake_tmux(f"{server} {pane}")
-    assert await read_pane_shell(tmux, "main", "sh") == ShellInspection(ShellState.IDLE)
+    assert await read_pane_shell(tmux, "main", "bash") == ShellInspection(ShellState.IDLE)
     # The same childless process read as another configured program can't be called idle.
     assert await read_pane_shell(tmux, "main", "vim") == UNKNOWN
 
@@ -471,7 +472,7 @@ async def test_a_pane_that_is_not_the_tmux_servers_child_is_unknown(
 ) -> None:
     # Same pane, but tmux claims another server: as if the pid had been reused.
     tmux = _fake_tmux(f"1 {pane_process[1]}")
-    assert await read_pane_shell(tmux, "main", "sh") == UNKNOWN
+    assert await read_pane_shell(tmux, "main", "bash") == UNKNOWN
 
 
 @pytest.mark.asyncio
@@ -800,3 +801,42 @@ async def test_ps_is_never_asked_for_arguments_or_the_environment(
     assert await read_pane_shell(["tmux"], "main", "bash") == ShellInspection(ShellState.IDLE)
     # Exactly these arguments: no `-E` environment, no `args` or `command` column.
     assert calls[-1][1:] == ["-e", "-o", PS_COLUMNS]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path_unset", [True, False], ids=["unset", "restricted"])
+async def test_system_ps_fallback_does_not_change_the_shell_search(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, path_unset: bool
+) -> None:
+    system_bin = tmp_path / "system"
+    system_bin.mkdir()
+    ps = system_bin / "ps"
+    bash = system_bin / "bash"
+    for executable in (ps, bash):
+        executable.touch(mode=0o755)
+    monkeypatch.setattr(os, "defpath", str(system_bin))
+    if path_unset:
+        monkeypatch.delenv("PATH", raising=False)
+        path = ""
+        command = str(bash)
+        expected = IDLE
+    else:
+        path = str(tmp_path)
+        monkeypatch.setenv("PATH", path)
+        command = "bash"
+        expected = UNKNOWN
+
+    calls: list[tuple[str, str]] = []
+
+    async def fake_run(argv: list[str], search_path: str) -> str:
+        calls.append((argv[0], search_path))
+        if argv[0] == "tmux":
+            return f"{TMUX} {PANE}\n"
+        return PLAIN_IDLE
+
+    shell_stat = bash.stat()
+    shell_identity = (shell_stat.st_dev, shell_stat.st_ino)
+    monkeypatch.setattr(shell_inspection, "_run", fake_run)
+    monkeypatch.setattr(shell_inspection, "process_file_identity", lambda pid: shell_identity)
+    assert await read_pane_shell(["tmux"], "main", command) == expected
+    assert calls == [("tmux", path), (str(ps), path)]

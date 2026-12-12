@@ -4301,7 +4301,11 @@ def register_core_routes(
                             conv, request, suppress_recovery_turn=True
                         )
                         try:
-                            await _rc.post("/v1/sessions", json=init_body, timeout=10.0)
+                            await _rc.post(
+                                "/v1/sessions",
+                                json=await with_session_instructions(init_body, conv),
+                                timeout=10.0,
+                            )
                         except (httpx.HTTPError, ConnectionError):
                             _logger.warning(
                                 "Failed to notify runner about session %s",
@@ -4951,6 +4955,7 @@ def register_core_routes(
                 parent_session_id=parsed_metadata.parent_session_id,
                 warnings=calling_warnings,
                 apply_model_map=parsed_metadata.host_type != "managed",
+                host_from_parent=parsed_metadata.host_id is None and parent_conv is not None,
             )
             bundle_calling_permission = resolution.permission
             mapped_notes = [
@@ -5446,6 +5451,9 @@ def register_core_routes(
                         if created_conversation is not None:
                             notify_body = await _session_init_notify_body(
                                 created_conversation, request
+                            )
+                            notify_body = await with_session_instructions(
+                                notify_body, created_conversation
                             )
                     except Exception:
                         _logger.warning(

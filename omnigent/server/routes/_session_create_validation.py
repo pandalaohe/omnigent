@@ -251,6 +251,7 @@ async def resolve_create_calling(
     apply_model_map: bool = True,
     routing_requested: bool = False,
     apply_project_modes: bool = True,
+    host_from_parent: bool = False,
 ) -> CallingResolution:
     """Resolve one create's agent / model / effort from a request's stores.
 
@@ -294,6 +295,7 @@ async def resolve_create_calling(
         apply_model_map=apply_model_map,
         routing_requested=routing_requested,
         apply_project_modes=apply_project_modes,
+        host_from_parent=host_from_parent,
     )
 
 
@@ -317,6 +319,7 @@ async def resolve_create_calling_stores(
     apply_model_map: bool = True,
     routing_requested: bool = False,
     apply_project_modes: bool = True,
+    host_from_parent: bool = False,
 ) -> CallingResolution:
     """Resolve one create's agent / model / effort through the shared chain.
 
@@ -345,6 +348,10 @@ async def resolve_create_calling_stores(
         table, or ``None``.
     :param catalog_store: Cached host model catalogs for the offered check,
         or ``None``.
+    :param host_from_parent: Whether *host_id* is the parent session's host
+        rather than one the request named. A caller who may not read that host
+        gets no catalog and no readiness, instead of a refusal: a session's
+        read grant does not carry its host's telemetry.
     :returns: The resolved calling triple.
     :raises OmnigentError: ``INVALID_INPUT`` for any refused default.
     """
@@ -359,7 +366,11 @@ async def resolve_create_calling_stores(
                 resolve_host_owner, user_id=user_id, host_id=host_id, host_store=host_store
             )
         except HTTPException as exc:
-            if exc.status_code != 404:
+            # A host this caller cannot read is unknown to this resolution: no
+            # catalog and no readiness, so nothing of its owner's leaks into the
+            # create. Only the parent-derived host degrades; a host the request
+            # itself names stays a refusal, since the create is reaching for it.
+            if exc.status_code != 404 and not (host_from_parent and exc.status_code == 403):
                 raise
 
     def get_agent(agent_id: str) -> Any | None:
@@ -699,7 +710,8 @@ async def resolve_project_session_create(
             if project is not None
             else (parent_project if parent_project is not None else calling_project)
         )
-        calling_host_id = updates.get("host_id", getattr(body, "host_id", None)) or parent_host_id
+        named_host_id = updates.get("host_id", getattr(body, "host_id", None))
+        calling_host_id = named_host_id or parent_host_id
         explicit = body.model_dump()
         explicit.update(identity_updates)
         calling_explicit_fields = set(explicit_fields) | (set(identity_updates) & _CALLING_FIELDS)
@@ -725,6 +737,7 @@ async def resolve_project_session_create(
             apply_model_map=apply_model_map,
             routing_requested=routing_requested,
             apply_project_modes=apply_project_modes,
+            host_from_parent=named_host_id is None and parent_host_id is not None,
         )
         if (
             "agent_id" not in fields_set
