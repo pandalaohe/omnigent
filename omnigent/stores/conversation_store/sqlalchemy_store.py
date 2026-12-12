@@ -189,6 +189,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX,
+    SCHEDULED_TASK_PLACEMENT_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SIDE_CHAT_COPY_ID_PREFIX_LEN,
     SIDE_CHAT_LABEL_KEY,
@@ -282,7 +283,11 @@ from omnigent.stores.session_journal_store import (
     fork_journal_entry_id,
     reserve_fork_journal,
 )
-from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, title_without_closed_marker
+from omnigent.util.session_lifecycle import (
+    CLOSED_LABEL_KEY,
+    is_session_closed,
+    title_without_closed_marker,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -2199,6 +2204,21 @@ class SqlAlchemyConversationStore(ConversationStore):
                                 raise ConversationArchiveClosingError(
                                     f"ancestor conversation {locked_ancestor_id!r} is archived"
                                 )
+                            if prepared_labels.get(
+                                SCHEDULED_TASK_PLACEMENT_LABEL_KEY
+                            ) == "under_lead" and (
+                                ancestor.archived
+                                or ancestor.parent_conversation_id is not None
+                                or is_session_closed(
+                                    _fetch_labels(
+                                        ap_sess, locked_ancestor_id, keys=(CLOSED_LABEL_KEY,)
+                                    ),
+                                    ancestor.title,
+                                )
+                            ):
+                                raise ConversationArchiveClosingError(
+                                    "scheduled run's lead is no longer open"
+                                )
                             if ancestor.cancel_fenced_generation is not None:
                                 raise ConversationSubtreeCancelError(
                                     f"ancestor conversation {locked_ancestor_id!r} "
@@ -2848,7 +2868,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         return result
 
     def count_counted_children(self, parent_conversation_id: str) -> int:
-        """Count unarchived direct children without a named sub-agent binding."""
+        """Count unarchived, unnamed direct children outside scheduled extra slots."""
         with self._conv_session("count_counted_children") as ap_sess:
             ids = (
                 ap_sess.execute(
@@ -2856,6 +2876,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                         SqlConversation.workspace_id == current_workspace_id(),
                         SqlConversation.parent_conversation_id == parent_conversation_id,
                         SqlConversation.archived.is_(False),
+                        ~select(SqlConversationLabel.conversation_id)
+                        .where(
+                            SqlConversationLabel.workspace_id == SqlConversation.workspace_id,
+                            SqlConversationLabel.conversation_id == SqlConversation.id,
+                            SqlConversationLabel.key == SCHEDULED_TASK_PLACEMENT_LABEL_KEY,
+                            SqlConversationLabel.value == "under_lead",
+                        )
+                        .exists(),
                     )
                 )
                 .scalars()
@@ -8529,6 +8557,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         title: str | None = None,
         exclude_labels: Mapping[str, Sequence[str]] | None = None,
         touched_label_key: str | None = None,
+        project_id: str | None = None,
+        has_children: bool = False,
     ) -> PagedList[Conversation]:
         """
         List conversations with cursor-based pagination.
@@ -8648,12 +8678,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         # are filtered directly on the AP query below. The only filters that
         # still require Omnigent-side data are the permission scopes, plus the
         # host filter. shared_only (accessible − owned) is a permission scope too.
+        filter_metadata = host_id is not None or live_only or project_id is not None
         needs_meta_filter = (
-            (accessible_by is not None)
-            or (owned_by is not None)
-            or (host_id is not None)
-            or live_only
-            or shared_only
+            (accessible_by is not None) or (owned_by is not None) or filter_metadata or shared_only
         )
         if shared_only and accessible_by is None:
             raise ValueError("shared_only=True requires accessible_by to be set")
@@ -8674,6 +8701,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         ]
         if host_id is not None:
             metadata_conditions.append(SqlConversationMetadata.host_id == host_id)
+        if project_id is not None:
+            metadata_conditions.append(SqlConversationMetadata.project_id == project_id)
         if live_only:
             metadata_conditions.append(
                 or_(
@@ -8735,7 +8764,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                         for candidate in (accessible_set, owned_set)
                         if candidate is not None
                     ]
-                if host_id is not None or live_only:
+                if filter_metadata:
                     qualifying_sets.append(
                         set(
                             meta_sess.execute(
@@ -8831,7 +8860,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 stmt = stmt.where(SqlConversation.id.in_(qualifying_ids))
 
             if acl_pushdown:
-                if host_id is not None or live_only:
+                if filter_metadata:
                     stmt = stmt.where(
                         select(SqlConversationMetadata.id)
                         .where(
@@ -8887,6 +8916,16 @@ class SqlAlchemyConversationStore(ConversationStore):
                 stmt = stmt.where(SqlConversation.parent_conversation_id.is_not(None))
             elif kind_requires_parent is False:
                 stmt = stmt.where(SqlConversation.parent_conversation_id.is_(None))
+            if has_children:
+                child = aliased(SqlConversation)
+                stmt = stmt.where(
+                    select(child.id)
+                    .where(
+                        child.workspace_id == SqlConversation.workspace_id,
+                        child.parent_conversation_id == SqlConversation.id,
+                    )
+                    .exists()
+                )
 
             # archived lives on the AP conversations table, so exclude it inline
             # (no metadata prefetch, no post-fetch filtering).

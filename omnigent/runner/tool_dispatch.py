@@ -10115,6 +10115,7 @@ _SCHEDULED_TASK_CREATE_FIELDS = (
     "overlap_mode",
     "mcp_services",
     "session_mode",
+    "run_placement",
     "session_id",
     "workspace",
     "host_id",
@@ -10139,6 +10140,7 @@ _SCHEDULED_TASK_UPDATE_FIELDS = (
     "max_retries",
     "overlap_mode",
     "session_mode",
+    "run_placement",
     "session_id",
     "workspace",
     "host_id",
@@ -10158,6 +10160,11 @@ _RETRIES_TURNED_OFF = (
 # Optional fields an older server forbids, the ``/v1/info`` flag that admits
 # them, and how to retry without them.
 _SCHEDULED_TASK_GATED_FIELDS = (
+    (
+        ("run_placement",),
+        "scheduled_task_run_placement",
+        "does not support run_placement; omit it to use the server's existing placement",
+    ),
     (
         ("session_mode", "session_id"),
         "scheduled_task_session_modes",

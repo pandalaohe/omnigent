@@ -617,6 +617,7 @@ def drop_server_secret_labels(labels: dict[str, str]) -> dict[str, str]:
 
 # Server-owned origin, retained when a schedule's run history is deleted.
 SCHEDULED_TASK_ORIGIN_LABEL_KEY = "omnigent.scheduled_task_origin"
+SCHEDULED_TASK_PLACEMENT_LABEL_KEY = "omnigent.scheduled_task_placement"
 SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY = "omnigent.scheduled_task_worktree_source_sha256"
 # Server-owned: the automation run this session serves, set before each run's
 # prompt is sent. Journal entries the session records are attributed to it.
@@ -743,6 +744,7 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     CREATED_BY_SESSION_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
+    SCHEDULED_TASK_PLACEMENT_LABEL_KEY,
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     ARCHIVED_AT_LABEL_KEY,
     # A fork of an automation's copy isn't what the automation runs from.
@@ -1557,7 +1559,7 @@ class ConversationStore(ABC):
         ...
 
     def count_counted_children(self, parent_conversation_id: str) -> int:
-        """Count open, unnamed direct children of one session.
+        """Count open, unnamed direct children outside scheduled extra slots.
 
         This fallback keeps alternate store implementations compatible.
         """
@@ -1565,7 +1567,10 @@ class ConversationStore(ABC):
             parent_conversation_id, []
         )
         return sum(
-            child is not None and not child.archived and child.sub_agent_name is None
+            child is not None
+            and not child.archived
+            and child.sub_agent_name is None
+            and child.labels.get(SCHEDULED_TASK_PLACEMENT_LABEL_KEY) != "under_lead"
             for child in self.get_conversations(ids).values()
         )
 
@@ -1804,6 +1809,8 @@ class ConversationStore(ABC):
         title: str | None = None,
         exclude_labels: Mapping[str, Sequence[str]] | None = None,
         touched_label_key: str | None = None,
+        project_id: str | None = None,
+        has_children: bool = False,
     ) -> PagedList[Conversation]:
         """
         List conversations with cursor-based pagination.
@@ -1950,6 +1957,8 @@ class ConversationStore(ABC):
             raised when ``accessible_by``/``owned_by`` is set and that user
             has no grant on the cursor conversation, so a cursor can't
             reveal where an ungranted session sorts.
+        :param project_id: Require exact first-class project membership.
+        :param has_children: Require at least one direct child, including archived children.
         :raises ValueError: If ``touched_label_key`` is set together with
             ``after`` or ``before``.
         """

@@ -322,6 +322,8 @@ export interface ServerInfo {
    * Session control there. Fails to ``false``.
    */
   scheduled_task_session_modes?: boolean;
+  /** Scheduled tasks accept an explicit run placement. */
+  scheduled_task_run_placement?: boolean;
   /** Scheduled tasks accept `mcp_services`; older servers reject it. */
   scheduled_task_mcp_services?: boolean;
   /**
@@ -738,6 +740,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   session_mute: false,
   project_mute: false,
   scheduled_task_session_modes: false,
+  scheduled_task_run_placement: false,
   session_create_permission_modes: false,
   session_create_workflow_id: false,
   scheduled_task_mcp_services: false,
@@ -984,6 +987,7 @@ async function fetchServerInfo(): Promise<ServerInfo | null> {
       session_mute: data.session_mute === true,
       project_mute: data.project_mute === true,
       scheduled_task_session_modes: data.scheduled_task_session_modes === true,
+      scheduled_task_run_placement: data.scheduled_task_run_placement === true,
       session_create_permission_modes: data.session_create_permission_modes === true,
       session_create_workflow_id: data.session_create_workflow_id === true,
       scheduled_task_mcp_services: data.scheduled_task_mcp_services === true,

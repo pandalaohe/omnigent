@@ -54,6 +54,15 @@ _WORKFLOW_DETAILS_DESC = (
 )
 
 # The retry count, the same in the create and update schemas.
+_RUN_PLACEMENT_PROPERTY = {
+    "type": "string",
+    "enum": ["separate", "under_lead"],
+    "description": (
+        "Optional. 'separate' opens independent sessions. 'under_lead' places new "
+        "connected-host runs under the project's eligible lead when available."
+    ),
+}
+
 _MAX_RETRIES_PROPERTY: dict[str, Any] = {
     "type": "integer",
     "minimum": 0,
@@ -228,6 +237,7 @@ class SysScheduledTaskCreateTool(Tool):
                                 "workflow run gets its own session."
                             ),
                         },
+                        "run_placement": _RUN_PLACEMENT_PROPERTY,
                         "session_id": {
                             "type": "string",
                             "description": (
@@ -452,6 +462,7 @@ class SysScheduledTaskUpdateTool(Tool):
                                 "saved workflow needs 'new'."
                             ),
                         },
+                        "run_placement": _RUN_PLACEMENT_PROPERTY,
                         "session_id": {
                             "type": ["string", "null"],
                             "description": (
