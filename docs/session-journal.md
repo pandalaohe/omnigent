@@ -311,6 +311,13 @@ ID. A run of an automation that starts from a session copies the session's
 history but not its journal, so the run plans its own work. See
 [Automations](AUTOMATIONS.md).
 
+A run starts its tasks from nothing done only for a session whose plan it began:
+a session a run created takes its first plan inside that run, and a plan that
+names a saved workflow starts a run of it. A session that planned before any run
+served it keeps its plan's progress, statuses and done marks while a run serves
+it, so running an automation in a session that keeps its own plan never resets
+its tasks.
+
 ## Tasks
 
 A session's work shows as one list of **tasks**, in two places that always

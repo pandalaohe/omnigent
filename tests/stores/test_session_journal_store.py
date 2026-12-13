@@ -913,7 +913,7 @@ def test_an_automation_runs_start_plan_is_its_first(
     if encrypted:
         journal = _SealedJournal(journal.storage_location)
     other_run = "1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f"
-    journal.append(SESSION, "plan", _plan("old"), idempotency_key="k0")
+    # The run began this session's plan, so each run below starts fresh progress.
     content = {
         "name": "The plan",
         "steps": [
@@ -1023,6 +1023,87 @@ def test_an_automation_runs_start_plan_is_its_first(
     assert len(journal.list_entries(SESSION, kind="plan_status").entries) == 2
 
 
+def test_each_run_of_a_saved_workflow_starts_fresh_progress(
+    journal: SessionJournalStore,
+) -> None:
+    workflow_id = "a" * 32
+    other_run = "1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f"
+    content = {"name": "Triage", "steps": [{"id": "read", "name": "Read"}]}
+    first = journal.append(
+        SESSION,
+        "plan",
+        content,
+        idempotency_key="k0",
+        workflow_id=workflow_id,
+        scheduled_task_run_id=RUN,
+    ).entry
+    journal.append(
+        SESSION,
+        "status",
+        {"status": "done", "text": "read the queue"},
+        idempotency_key="read-done",
+        step="read",
+        scheduled_task_run_id=RUN,
+    )
+    # The next run brings the workflow's plan again, so it starts from nothing done.
+    second = journal.append(
+        SESSION,
+        "plan",
+        content,
+        idempotency_key="k1",
+        workflow_id=workflow_id,
+        scheduled_task_run_id=other_run,
+    ).entry
+    assert [
+        entry.content["status"]
+        for entry in journal.list_entries(SESSION, kind="plan_status").entries
+    ] == ["started", "started"]
+    assert journal.plan_step_statuses([first])[0]["read"].content["status"] == "done"
+    assert journal.plan_step_statuses([second]) == [{}]
+    assert journal.is_current_run(SESSION, second.id, other_run)
+    assert not journal.is_current_run(SESSION, first.id, RUN)
+
+
+def test_a_sessions_own_plan_keeps_its_progress_while_a_run_serves_it(
+    journal: SessionJournalStore,
+) -> None:
+    # The session's owner planned and finished a step before any run served it.
+    journal.append(SESSION, "plan", _plan("baseline", "goal"), idempotency_key="k0")
+    journal.append(
+        SESSION,
+        "status",
+        {"status": "done", "text": "p95 430 ms"},
+        idempotency_key="baseline-done",
+        step="baseline",
+    )
+    # A scheduled run serves the session, which restates its plan inside the run.
+    journal.append(
+        SESSION,
+        "plan",
+        _plan("baseline", "goal"),
+        idempotency_key="k1",
+        scheduled_task_run_id=RUN,
+    )
+    journal.append(
+        SESSION,
+        "status",
+        {"status": "done", "text": "PR merged"},
+        idempotency_key="goal-done",
+        step="goal",
+        scheduled_task_run_id=RUN,
+    )
+    # The run is over; the session replans, keeping both steps and adding one.
+    replanned = journal.append(
+        SESSION, "plan", _plan("baseline", "goal", "opt"), idempotency_key="k2"
+    ).entry
+    assert journal.list_entries(SESSION, kind="plan_status").entries == []
+    statuses = journal.plan_step_statuses([replanned])[0]
+    assert {step: entry.content["status"] for step, entry in statuses.items()} == {
+        "baseline": "done",
+        "goal": "done",
+    }
+
+
 class _SealedJournal(SessionJournalStore):
     """A deployment that encrypts journal content with a key service, one call per batch."""
 
@@ -1101,30 +1182,35 @@ def test_a_full_journal_refuses_new_entries_but_returns_retried_ones(
     assert _note(journal, "k1").created is False
     assert [entry.position for entry in journal.list_entries(SESSION).entries] == [0, 1, 2]
     # A continued occurrence needs room for its boundary, copied plan and status.
+    other_run = "1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f"
     monkeypatch.setattr(session_journal_store, "JOURNAL_MAX_ENTRIES", 5)
+    journal.append(OTHER, "plan", _plan("a"), idempotency_key="k0", scheduled_task_run_id=RUN)
+    journal.append(
+        OTHER, "note", {"body": "note k1"}, idempotency_key="k1", scheduled_task_run_id=RUN
+    )
     with pytest.raises(JournalFullError):
         journal.append(
-            SESSION,
+            OTHER,
             "status",
             {"status": "started"},
             idempotency_key="next-run",
-            scheduled_task_run_id=RUN,
+            scheduled_task_run_id=other_run,
         )
-    assert [entry.position for entry in journal.list_entries(SESSION).entries] == [0, 1, 2]
+    assert [entry.position for entry in journal.list_entries(OTHER).entries] == [0, 1, 2]
     monkeypatch.setattr(session_journal_store, "JOURNAL_MAX_ENTRIES", 6)
     next_run = journal.append(
-        SESSION,
+        OTHER,
         "status",
         {"status": "started"},
         idempotency_key="next-run",
-        scheduled_task_run_id=RUN,
+        scheduled_task_run_id=other_run,
     )
     retry = journal.append(
-        SESSION,
+        OTHER,
         "status",
         {"status": "started"},
         idempotency_key="next-run",
-        scheduled_task_run_id=RUN,
+        scheduled_task_run_id=other_run,
     )
     assert next_run.entry.position == 5
     assert retry.entry == next_run.entry and not retry.created

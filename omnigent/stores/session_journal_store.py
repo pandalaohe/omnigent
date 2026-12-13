@@ -323,6 +323,20 @@ class SessionJournalStore:
         ).scalar_one_or_none()
 
     @staticmethod
+    def _owns_its_plan(session: Session, conversation_id: str) -> bool:
+        """Whether the session planned before any run served it.
+
+        A session's first plan written with no run and no saved workflow is the
+        session's own: a run serving it continues that plan and its replans keep
+        the marks of the steps they keep. A session a run created takes its first
+        plan inside that run, so each run starts fresh progress.
+        """
+        first = SessionJournalStore._oldest_kind_row(session, conversation_id, _PLAN_KIND)
+        return (
+            first is not None and first.scheduled_task_run_id is None and first.workflow_id is None
+        )
+
+    @staticmethod
     def _default_step(steps: list[dict[str, Any]] | None) -> str:
         """The step a status names when it names none: the only step of a one-step plan.
 
@@ -427,7 +441,8 @@ class SessionJournalStore:
             names the only step of a one-step plan; a plan never has one.
         :param scheduled_task_run_id: The automation run the session is serving.
             Its first write starts fresh progress, copying the current plan if
-            the write isn't itself a plan.
+            the write isn't itself a plan. A session that planned before any run
+            keeps its plan's progress, so a run serving it starts nothing.
         :param workflow_id: The saved workflow a plan starts a run of, e.g.
             ``"0123…cdef"``. Only a plan names one; a status or note takes the
             current plan's.
@@ -490,7 +505,10 @@ class SessionJournalStore:
             boundary = self._newest_kind_row(session, conversation_id, _PLAN_STATUS_KIND)
             starts_run = (kind == "plan" or previous is not None) and (
                 (kind == "plan" and workflow_id is not None and start_run)
-                or (boundary.scheduled_task_run_id if boundary else None) != scheduled_task_run_id
+                or (
+                    (boundary.scheduled_task_run_id if boundary else None) != scheduled_task_run_id
+                    and not self._owns_its_plan(session, conversation_id)
+                )
             )
             previous_content = (
                 self._entries([previous])[0].content
