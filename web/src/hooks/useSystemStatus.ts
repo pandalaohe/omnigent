@@ -48,6 +48,21 @@ export interface SystemResourceGpu {
   vram_total_mb: number;
 }
 
+type StatusText = string | Partial<Record<"en" | "zh-CN", string>>;
+
+export interface StatusPresentation {
+  label: StatusText;
+  state: "ok" | "warn" | "alert";
+  metrics: {
+    label: StatusText;
+    value: number;
+    unit: "count" | "%" | "s" | "B" | "B/s" | "GiB" | "MiB";
+  }[];
+  detail?: StatusText;
+  action?: StatusText;
+  since?: string;
+}
+
 /** One generic opaque status entry from ``run/host-status.d/<writer>.json``. */
 export interface SystemHostStatusEntry {
   writer: string;
@@ -56,6 +71,7 @@ export interface SystemHostStatusEntry {
   reason: string | null;
   since: string | null;
   expires_at: string;
+  presentation?: StatusPresentation | null;
 }
 
 /** Whole-machine rolling CPU percentages (10 s and 60 s). */

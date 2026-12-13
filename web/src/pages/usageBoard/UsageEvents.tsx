@@ -1,3 +1,4 @@
+import { statusDuration, statusText as text } from "@/lib/statusFormat";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, Info, Unplug, CircleAlert } from "lucide-react";
@@ -191,10 +192,12 @@ function EventRow({ event }: { event: UsageEvent }) {
           {String(event.data?.host ?? event.account ?? event.source)} · {label}
           {duration !== null ? (
             <span className="ml-2 text-muted-foreground">
-              {t("eventRecovered", {
-                minutes: Math.floor(duration / 60),
-                seconds: duration % 60,
-              })}
+              {duration >= 3600
+                ? text("Recovered · ", "已恢复 · ") + statusDuration(duration)
+                : t("eventRecovered", {
+                    minutes: Math.floor(duration / 60),
+                    seconds: duration % 60,
+                  })}
             </span>
           ) : null}
         </p>

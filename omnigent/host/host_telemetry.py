@@ -28,9 +28,10 @@ from collections import deque
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, Literal
 
 import psutil
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from omnigent.host.load_level import MAX_READING_AGE_S
 from omnigent.host.memory_pressure import (
@@ -77,6 +78,30 @@ class GpuSnapshot:
     vram_total_mb: float
 
 
+type _Label = Annotated[str, Field(min_length=1, max_length=64, pattern=r"^[^\x00-\x1f\x7f]+$")]
+type _Detail = Annotated[str, Field(min_length=1, max_length=160, pattern=r"^[^\x00-\x1f\x7f]+$")]
+type _Localized[T] = T | Annotated[dict[Literal["en", "zh-CN"], T], Field(min_length=1)]
+
+
+class _StatusMetric(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", str_strip_whitespace=True)
+
+    label: _Localized[_Label]
+    value: int | float = Field(allow_inf_nan=False, ge=0, le=2**53 - 1)
+    unit: Literal["count", "%", "s", "B", "B/s", "MiB", "GiB"]
+
+
+class _StatusPresentation(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid", str_strip_whitespace=True)
+
+    label: _Localized[_Label]
+    state: Literal["ok", "warn", "alert"]
+    metrics: list[_StatusMetric] = Field(max_length=8)
+    detail: _Localized[_Detail] | None = None
+    action: _Localized[_Detail] | None = None
+    since: str | None = Field(default=None, max_length=64)
+
+
 @dataclass(frozen=True)
 class StatusHookEntry:
     """One validated, unexpired entry from ``<data dir>/run/host-status.d/<writer>.json``."""
@@ -87,6 +112,7 @@ class StatusHookEntry:
     reason: str | None
     since: str | None
     expires_at: str
+    presentation: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -768,6 +794,15 @@ def validate_status_hook_dict(writer: str, raw: object, *, now: float) -> Status
         since_iso, since_ts = _parse_aware_iso(since_val)
         if since_iso is None or since_ts is None:
             return None
+    # A malformed optional display hint cannot invalidate a legacy status or change its age.
+    presentation = None
+    if raw.get("presentation") is not None:
+        try:
+            display = _StatusPresentation.model_validate(raw["presentation"])
+            if display.since is None or display.since == since_iso:
+                presentation = display.model_dump(exclude_none=True)
+        except ValidationError:
+            pass
     return StatusHookEntry(
         writer=writer,
         label=label,
@@ -775,6 +810,7 @@ def validate_status_hook_dict(writer: str, raw: object, *, now: float) -> Status
         reason=reason,
         since=since_iso,
         expires_at=expires_raw,
+        presentation=presentation,
     )
 
 

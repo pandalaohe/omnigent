@@ -453,7 +453,7 @@ describe("SystemStatusPage", () => {
     const runnerRow = within(tree).getByText("runner").closest("tr");
     expect(runnerRow).not.toBeNull();
     expect(within(runnerRow as HTMLElement).getByText("16.0%")).toBeInTheDocument();
-    expect(within(runnerRow as HTMLElement).getByText("310 MB")).toBeInTheDocument();
+    expect(within(runnerRow as HTMLElement).getByText("310 MiB")).toBeInTheDocument();
 
     const harnessRow = within(tree).getByText("harness").closest("tr");
     expect(harnessRow).toHaveAttribute("data-depth", "1");
@@ -639,7 +639,8 @@ describe("SystemStatusPage", () => {
     renderPage();
 
     const serverCard = screen.getByTestId("system-status-server-card");
-    expect(within(serverCard).getByText("1.1 of 32 cores · one core's limit")).toBeInTheDocument();
+    expect(within(serverCard).getByText("1.1 / 32 cores")).toBeInTheDocument();
+    expect(within(serverCard).getByText("Near one core's limit")).toBeVisible();
     expect(within(serverCard).queryByTestId("system-status-server-verdict")).toBeNull();
     expect(within(serverCard).queryByText("Event-loop delay")).toBeNull();
   });
@@ -754,7 +755,8 @@ describe("SystemStatusPage host load", () => {
       },
     });
     const busiest = within(row).getByTestId("host-load-busiest");
-    expect(busiest).toHaveTextContent("Busiest process node 99% of one core · at its limit");
+    expect(busiest).toHaveTextContent("Busiest process node 99% of one core");
+    expect(busiest).toHaveTextContent("Near one core's limit");
     expect(busiest).toHaveAttribute("data-saturated", "true");
   });
 
@@ -1209,7 +1211,7 @@ describe("SystemStatusPage chart and panel entry", () => {
 
     const card = within(screen.getByTestId("system-status-server-card"));
     expect(card.getByText("3.4%")).toBeInTheDocument();
-    expect(card.getByText("1.1 of 32 cores · one core's limit")).toBeInTheDocument();
+    expect(card.getByText("1.1 / 32 cores")).toBeInTheDocument();
     expect(card.getByText("32 cores")).toBeInTheDocument();
     // A stored 110% point is about 4% of the distance from zero to the 85% line.
     const chart = card.getByRole("img", { name: /Server CPU.*Alert line 85%/ });
@@ -1286,10 +1288,10 @@ describe("SystemStatusPage measured CPU, GPU, idle, and status hooks", () => {
     expect(within(card).getByText("94.2%")).toBeInTheDocument();
     expect(within(card).getByText("60s avg 88.5%")).toBeInTheDocument();
     expect(within(card).getByText("65.6%")).toBeInTheDocument();
-    expect(within(card).getByText("21 MB / 32 MB")).toBeInTheDocument();
+    expect(within(card).getByText("21 MiB / 32 MiB")).toBeInTheDocument();
     expect(within(card).getByText("GPU")).toBeInTheDocument();
     expect(within(card).getByText("22%")).toBeInTheDocument();
-    expect(within(card).getByText("VRAM 4.5 / 24.0 GB")).toBeInTheDocument();
+    expect(within(card).getByText("VRAM 4.5 / 24.0 GiB")).toBeInTheDocument();
     expect(within(card).getByText("User idle")).toBeInTheDocument();
     expect(within(card).getByText("3 min")).toBeInTheDocument();
 
@@ -1375,6 +1377,39 @@ describe("SystemStatusPage measured CPU, GPU, idle, and status hooks", () => {
       { cpu_load_lines: { hosts: { host_1: null } } },
       expect.anything(),
     );
+  });
+
+  it("prefers typed measurements and keeps advisory text and the original in a disclosure", () => {
+    const view = viewWithLoad({
+      status_entries: [
+        {
+          writer: "probe",
+          label: "check_state",
+          value: "ok",
+          reason: "raw=1",
+          since: null,
+          expires_at: new Date(Date.now() + 60000).toISOString(),
+          presentation: {
+            label: { en: "Heartbeat", "zh-CN": "心跳" },
+            state: "alert",
+            metrics: [
+              { label: "Delay", value: 211, unit: "s" },
+              { label: "Free", value: 5368709120, unit: "B" },
+            ],
+            action: "Check <script>worker</script>",
+          },
+        },
+      ],
+    });
+    mocks.status.current = { data: view, isLoading: false, isError: false, error: null };
+    renderPage();
+    const block = within(screen.getByTestId("host-status-entry-probe"));
+    for (const value of ["Heartbeat", "Alert", "3 min 31 s", "5.0 GiB"])
+      expect(block.getByText(value)).toBeVisible();
+    expect(block.getByText("raw=1")).not.toBeVisible();
+    fireEvent.click(block.getByText("View details"));
+    expect(block.getByText("raw=1")).toBeVisible();
+    expect(block.getByText(/Check <script>/)).toBeVisible();
   });
 
   it("renders status hook text literally without HTML interpretation", () => {
@@ -1700,15 +1735,28 @@ describe("SystemStatusPage server machine view and status entries", () => {
     const card = within(screen.getByTestId("system-status-server-card"));
     expect(card.getByTestId("freshness")).toHaveTextContent("Updated 4 s ago");
     expect(card.getByText("64.2%")).toBeInTheDocument();
-    expect(card.getByText("Process 1.2 of 32 cores · one core's limit")).toBeInTheDocument();
-    expect(card.getByText("10 GB free")).toBeInTheDocument();
-    expect(card.getByText("of 32 GB · process RSS 410 MB")).toBeInTheDocument();
-    expect(card.getByText("3.0 GB / 4.0 GB")).toBeInTheDocument();
-    expect(card.getByText("2.0 KB/s out")).toBeInTheDocument();
-    expect(card.getByText("Warn")).toBeInTheDocument();
-    expect(card.getByText("PSI 60s some 14.5% · full 1.2%")).toBeInTheDocument();
-    expect(card.getByText("0.50 / core")).toBeInTheDocument();
-    expect(card.getByText("16.0 across 32 cores")).toBeInTheDocument();
+    for (const label of [
+      "1.2 / 32 cores",
+      "Near one core's limit",
+      "10 GiB",
+      "32 GiB",
+      "Process RSS",
+      "410 MiB",
+      "3.0 GiB",
+      "4.0 GiB",
+      "2.0 KiB/s",
+      "Warn",
+      "Some stalled",
+      "14.5%",
+      "All stalled",
+      "1.2%",
+      "Last 60 seconds",
+      "0.50 / core",
+      "Total load",
+      "16.0",
+    ]) {
+      expect(card.getByText(label)).toBeVisible();
+    }
 
     const chart = card.getByRole("img", { name: /Server CPU.*Alert line 85%/ });
     expect(chart.querySelector("polyline")).toHaveAttribute("points", "50.00,50.00");
