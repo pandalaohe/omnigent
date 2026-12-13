@@ -4711,3 +4711,84 @@ def test_tasks_tab_rendering_layout(
     ).to_be_visible()
     assert_layout(panel, f"tasks-tab-paused-{width}", shots)
     page.screenshot(path=str(shots / f"tasks-tab-paused-{width}.png"), full_page=False)
+
+    # Bind the original question to this wait, never merely to the repeated step name.
+    chat.emit(
+        {
+            "event": "response.elicitation_request",
+            "data": {
+                "elicitation_id": "review-card",
+                "params": {
+                    "mode": "form",
+                    "phase": "workflow_request_input",
+                    "message": "Pick the rollout window",
+                    "journal_step": "review",
+                    "journal_entry_id": "j2",
+                    "ask_user_question": {
+                        "questions": [
+                            {
+                                "question": "Which window works?",
+                                "options": [
+                                    {"label": "Tonight", "description": ""},
+                                    {"label": "Tomorrow", "description": ""},
+                                ],
+                            }
+                        ]
+                    },
+                },
+            },
+        }
+    )
+    first = panel.get_by_test_id("tasks-row").first
+    expect(first).to_have_attribute("data-step-id", "review")
+    first.get_by_test_id("tasks-row-show-in-chat").click()
+    card = page.locator('[data-elicitation-id="review-card"]')
+    expect(card).to_have_attribute("data-task-wait", "Needs your action")
+    expect(card).to_be_focused()
+    expect(card).to_be_in_viewport()
+    expect(drawer).to_have_attribute("data-state", "open" if width >= 768 else "closed")
+    drawer.evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
+    page.screenshot(path=str(shots / f"tasks-wait-{width}.png"))
+
+    def append(entry: dict) -> None:
+        chat.emit(
+            {
+                "event": "session.journal.appended",
+                "data": {"conversation_id": sid, "entry": entry},
+            }
+        )
+
+    extra = [
+        {"id": f"check-{n}", "name": f"Check {n}", "depends_on": [], "goal": None}
+        for n in range(52)
+    ]
+    append(
+        {
+            **entries[0],
+            "id": "revision",
+            "position": 6,
+            "content": {
+                **entries[0]["content"],
+                "version": 2,
+                "steps": [*entries[0]["content"]["steps"], *extra],
+            },
+        }
+    )
+    for index, step in enumerate(extra, 7):
+        append({**entries[1], "id": f"j{index}", "position": index, "step": step["id"]})
+    expect(preview).to_contain_text("Unfinished 7")
+    if width < 768:
+        preview.click()
+        expect(drawer).to_have_attribute("data-state", "open")
+        drawer.evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
+    expect(panel.get_by_test_id("tasks-summary")).to_have_text("Unfinished 7")
+    expect(panel.get_by_test_id("tasks-row")).to_have_count(7)
+    folded = panel.get_by_role("button", name="Completed (53)")
+    expect(folded).to_have_attribute("aria-expanded", "false")
+    assert_layout(panel, f"tasks-long-{width}", shots)
+    page.screenshot(path=str(shots / f"tasks-long-{width}.png"))
+    folded.click()
+    expect(panel.get_by_test_id("tasks-row")).to_have_count(60)
+    expect(panel.get_by_test_id("tasks-row").nth(7)).to_have_attribute("data-step-id", "fetch")
+    folded.click()
+    expect(panel.get_by_test_id("tasks-row")).to_have_count(7)

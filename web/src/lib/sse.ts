@@ -1395,6 +1395,9 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
         !Array.isArray(askUserQuestionRaw)
           ? (askUserQuestionRaw as Record<string, unknown>)
           : null,
+      ...(typeof p.journal_entry_id === "string" && p.journal_entry_id
+        ? { journalEntryId: p.journal_entry_id }
+        : {}),
       ...(typeof p.journal_step === "string" && p.journal_step
         ? { journalStep: p.journal_step }
         : {}),

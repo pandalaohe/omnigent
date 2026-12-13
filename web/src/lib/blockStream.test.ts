@@ -2144,9 +2144,12 @@ describe("BlockStream — elicitation", () => {
       return reduce([event]).find((b): b is ElicitationBlock => b.type === "elicitation");
     };
 
-    expect(card({ phase: "workflow_request_input", journal_step: "deploy" })).toMatchObject({
+    expect(
+      card({ phase: "workflow_request_input", journal_step: "deploy", journal_entry_id: "wait-2" }),
+    ).toMatchObject({
       phase: "workflow_request_input",
       journalStep: "deploy",
+      journalEntryId: "wait-2",
     });
     expect(card({ phase: "workflow_request_input" })).not.toHaveProperty("journalStep");
   });

@@ -23,6 +23,7 @@ import {
   NEW_TAB_DIVIDER_ROOM,
   NewTabButton,
   PINNED_TAB_WIDTH,
+  PINNED_TASK_COUNT_WIDTH,
   StripDivider,
   StripTab,
   StripTabMenu,
@@ -194,6 +195,7 @@ import {
 import { WORKSPACE_TEXT_SEARCH_COPY } from "@/lib/workspaceTextSearchCopy";
 import { SessionDescendantRuns } from "@/components/workflows/WorkflowRunRow";
 import { TasksPanel } from "../TasksPanel";
+import { TASK_COUNT_COLOR, useTaskCount } from "@/hooks/useTaskCount";
 import { WORKSPACE_PANEL_TABS } from "../workspacePanelTabs";
 
 export interface WorkspaceTabsPanelProps {
@@ -498,8 +500,18 @@ function WorkspaceTabsPanelImpl({
   // Every strip entry but a pinned one shares one width, and a split shows as one entry.
   // Pinned tabs keep their icon's width and stay put while they all fit their share of the
   // strip; past it, they scroll.
-  const pinnedCount = sidebarTabs.filter(isPinnedTab).length;
-  const pinnedNaturalWidth = pinnedCount === 0 ? 0 : pinnedCount * (PINNED_TAB_WIDTH + TAB_GAP) + 1;
+  const taskCount = useTaskCount(conversationId);
+  const pinnedTabs = sidebarTabs.filter(isPinnedTab);
+  const pinnedCount = pinnedTabs.length;
+  const pinnedNaturalWidth = pinnedTabs.reduce(
+    (sum, tab) =>
+      sum +
+      TAB_GAP +
+      (!isUnknownTab(tab) && tab.place.kind === "tasks" && taskCount
+        ? PINNED_TASK_COUNT_WIDTH
+        : PINNED_TAB_WIDTH),
+    pinnedCount ? 1 : 0,
+  );
   const pinsStayPutIn = (areaWidth: number) =>
     pinnedNaturalWidth <= pinnedTabsMaxWidth(areaWidth, NEW_TAB_BUTTON_ROOM);
   const stripWidth = useTabStripWidth(
@@ -765,6 +777,15 @@ function WorkspaceTabsPanelImpl({
       // A session file tab's place among the changes; a range lists other files.
       changedFiles: place.kind === "changes" && !place.range ? orderedChangedPaths : undefined,
     });
+    if (place.kind === "tasks" && taskCount) {
+      return {
+        label: taskCount,
+        labelClass: TASK_COUNT_COLOR,
+        tooltip: taskCount,
+        icon: PLACE_ICONS[title.icon],
+        connecting: false,
+      };
+    }
     const reviewsEveryFile =
       place.kind === "changes" && (place.path === undefined || (!place.range && !place.fileTab));
     const countBadge =

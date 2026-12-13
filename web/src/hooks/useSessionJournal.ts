@@ -127,6 +127,8 @@ export async function catchUpSessionJournal(
 }
 
 export interface SessionJournalView {
+  /** Safe to reconcile wait anchors only after all dependent reads settle. */
+  hydrated?: boolean;
   /** Position order, oldest first. */
   entries: JournalEntry[];
   isLoading: boolean;
@@ -302,6 +304,12 @@ export function useSessionJournal(
     (readBoundary ? runBoundary.error : null);
   return {
     entries: error ? [] : entries,
+    hydrated:
+      active &&
+      query.isSuccess &&
+      !query.isFetching &&
+      (!olderExist || planAndStatuses.isSuccess) &&
+      (!readBoundary || runBoundary.isSuccess),
     isLoading:
       active &&
       (query.isPending ||

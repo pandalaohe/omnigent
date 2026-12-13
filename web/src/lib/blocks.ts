@@ -255,6 +255,7 @@ export interface ResponseStartBlock {
  */
 export interface UserMessageBlock {
   type: "user_message";
+  workflowReceipt?: { entryId: string; elicitationId: string };
   ctx: BlockContext;
   /** Same shape as `MessageItem.content` from the items API. */
   content: MessageContentBlock[];
@@ -801,6 +802,8 @@ export interface ElicitationBlock {
   askUserQuestion?: Record<string, unknown> | null;
   /** For a workflow question, the ID of the plan step it's about. */
   journalStep?: string;
+  /** Exact journal wait, unique across retries of the same step. */
+  journalEntryId?: string;
   /**
    * Full ExitPlanMode tool_input (untruncated) — present when the
    * gated tool is Claude's built-in ExitPlanMode. ApprovalCard
@@ -948,7 +951,9 @@ export function pendingWorkflowQuestions(
   sessionId: string | null,
 ): [string, string][] {
   return blocks.flatMap((block): [string, string][] => {
-    if (block.type !== "elicitation" || block.status !== "pending") return [];
+    if (block.type !== "elicitation" || block.status !== "pending" || block.journalEntryId)
+      return [];
+    // Entry-bound questions use the exact wait join, never this legacy step-only fallback.
     const step = workflowQuestionStep(block, sessionId);
     return step === null ? [] : [[step, block.elicitationId]];
   });

@@ -985,6 +985,7 @@ function renderItem(
           key={key}
           data-testid="assistant-text-section"
           data-find-item-id={item.itemId ?? undefined}
+          data-message-id={item.itemId ?? undefined}
           className={cn("min-w-0", followsText && "mt-2")}
         >
           <FilePathAwareMessageResponse

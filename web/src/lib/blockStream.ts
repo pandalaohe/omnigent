@@ -977,6 +977,7 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
         response: null,
         askUserQuestion: event.askUserQuestion,
         ...(event.journalStep ? { journalStep: event.journalStep } : {}),
+        ...(event.journalEntryId ? { journalEntryId: event.journalEntryId } : {}),
         exitPlanMode: event.exitPlanMode,
         fileEdit: event.fileEdit,
         codexCommand: event.codexCommand,

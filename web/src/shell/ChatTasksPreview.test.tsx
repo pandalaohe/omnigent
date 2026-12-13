@@ -53,6 +53,26 @@ describe("ChatTasksPreview", () => {
     expect(useSessionTasksActions.getState().tasksTabToOpen).toBe("c");
   });
 
+  it("shows only the unfinished count for long plans, including failed steps", () => {
+    const steps = Array.from({ length: 60 }, (_, i): [string] => [`check-${i}`]);
+    const plan = journalPlan(0, ...steps);
+    const statuses = steps.map(([step], index) =>
+      journalEntry(index + 1, {
+        kind: "status",
+        step,
+        content: { status: index === 0 ? "failed" : "done" },
+      }),
+    );
+    const tasks = () =>
+      view([], { plan, native: false, progress: stepProgress(planSteps(plan), statuses, false) });
+    const { rerender } = render(<ChatTasksPreview conversationId="c" tasks={tasks()} />);
+    expect(screen.getByTestId("tasks-preview")).toHaveTextContent("TasksUnfinished 1");
+    expect(screen.getByTestId("tasks-preview")).not.toHaveTextContent("60");
+    statuses[0]!.content.status = "done";
+    rerender(<ChatTasksPreview conversationId="c" tasks={tasks()} />);
+    expect(screen.getByTestId("tasks-preview")).toHaveAccessibleName("Unfinished 0");
+  });
+
   it("counts a failed task as finished, and says one failed", () => {
     const plan = journalPlan(0, ["measure"], ["pool"]);
     const statuses = [

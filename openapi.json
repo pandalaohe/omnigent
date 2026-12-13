@@ -9641,6 +9641,20 @@
             ],
             "title": "Web Stable Id"
           },
+          "workflow_receipt": {
+            "anyOf": [
+              {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Workflow Receipt"
+          },
           "workflow_run_id": {
             "anyOf": [
               {

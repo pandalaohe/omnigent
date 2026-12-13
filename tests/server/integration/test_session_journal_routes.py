@@ -18,6 +18,7 @@ import sqlalchemy as sa
 from fastapi import FastAPI
 
 from omnigent.db.db_models import SqlSessionJournalEntry
+from omnigent.entities import MessageData, NewConversationItem
 from omnigent.entities.workflow_questions import workflow_answer_input_id, workflow_elicitation_id
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
@@ -1047,6 +1048,7 @@ async def test_a_workflow_question_marks_its_task_and_returns_the_answer(
     # The task waits for the user, its status the question.
     entry = published[-1]["entry"]
     assert entry["step"] == "deploy"
+    assert params["journal_entry_id"] == entry["id"]
     plan = session_journal_store.SessionJournalStore(db_uri).current_plan(session_id)
     assert plan is not None
     assert entry["content"] == {
@@ -1061,6 +1063,7 @@ async def test_a_workflow_question_marks_its_task_and_returns_the_answer(
         await asyncio.sleep(0.01)
     assert await asking == {
         "answered": True,
+        "recheck_of": entry["id"],
         "answers": [{"question": "Approve the deploy to prod?", "answer": "Approve"}],
     }
 
@@ -1287,6 +1290,91 @@ async def test_a_retried_workflow_question_reuses_its_status_and_question(
     # Only the session's own runner asks.
     refused = await client.post(url, json=body, headers=_headers())
     assert refused.status_code == 403, refused.text
+
+
+async def test_a_manual_wait_and_its_recheck_round_trip(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    session_id = _session(db_uri)
+    url = f"/v1/sessions/{session_id}/journal"
+    plan = await client.post(
+        url, json=_write("plan", _ONE_TASK_PLAN, "plan"), headers=_runner(session_id)
+    )
+    assert plan.status_code == 200, plan.text
+    conversations = SqlAlchemyConversationStore(db_uri)
+    instruction = NewConversationItem(
+        type="message",
+        response_id="preview-response",
+        data=MessageData(
+            role="assistant",
+            agent="agent",
+            content=[{"type": "text", "text": "Check the preview"}],
+        ),
+    )
+    [foreign] = conversations.append(_session(db_uri), [instruction])
+    invalid = await client.post(
+        url,
+        json=_write(
+            "status",
+            {
+                "status": "needs_input",
+                "text": "Check the preview",
+                "user_action": "manual_receipt",
+                "message_id": foreign.id,
+            },
+            "other",
+            step="deploy",
+        ),
+        headers=_runner(session_id),
+    )
+    assert invalid.status_code == 400 and "visible message" in invalid.text
+    [message] = conversations.append(session_id, [instruction])
+    wait = await client.post(
+        url,
+        json=_write(
+            "status",
+            {
+                "status": "needs_input",
+                "text": "Release the deploy in VPS",
+                "user_action": "manual_receipt",
+                "message_id": message.id,
+            },
+            "wait",
+            step="deploy",
+        ),
+        headers=_runner(session_id),
+    )
+    assert wait.status_code == 200, wait.text
+    wait_entry = wait.json()
+    assert wait_entry["content"]["user_action"] == "manual_receipt"
+    assert wait_entry["content"]["message_id"] == message.id
+
+    # A recheck records the result on the current wait and is retry-safe.
+    recheck = _write(
+        "status",
+        {"status": "done", "text": "Released", "recheck_of": wait_entry["id"]},
+        "recheck",
+        step="deploy",
+    )
+    result = await client.post(url, json=recheck, headers=_runner(session_id))
+    assert result.status_code == 200, result.text
+    assert result.json()["content"]["recheck_of"] == wait_entry["id"]
+    retry = await client.post(url, json=recheck, headers=_runner(session_id))
+    assert retry.status_code == 200 and retry.json() == result.json()
+
+    # A settled wait cannot take a different result.
+    stale = await client.post(
+        url,
+        json=_write(
+            "status",
+            {"status": "started", "recheck_of": wait_entry["id"]},
+            "recheck-again",
+            step="deploy",
+        ),
+        headers=_runner(session_id),
+    )
+    assert stale.status_code == 400, stale.text
+    assert "no longer current" in stale.text
 
 
 async def test_the_workflow_tools_save_and_load_through_the_real_routes(
