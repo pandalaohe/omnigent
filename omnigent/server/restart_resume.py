@@ -52,12 +52,12 @@ MAX_RESTART_RESUME_ATTEMPTS = 3
 
 @dataclass(frozen=True)
 class RestartResume:
-    """One pending resume, bound to the runner that was interrupted."""
+    """One pending resume, bound to the host whose restart interrupted it."""
 
-    runner_id: str
+    host_id: str
     interrupted_at: int
     attempts: int = 0
-    last_error: str | None = None
+    runner_id: str | None = None
 
     @property
     def recovery_id(self) -> str:
@@ -67,8 +67,8 @@ class RestartResume:
     def expired(self, now: int) -> bool:
         return now - self.interrupted_at > MAX_RESTART_RESUME_AGE_S
 
-    def failed_attempt(self, error: str) -> RestartResume:
-        return replace(self, attempts=self.attempts + 1, last_error=error[:120])
+    def failed_attempt(self) -> RestartResume:
+        return replace(self, attempts=self.attempts + 1)
 
     def exhausted(self) -> bool:
         return self.attempts >= MAX_RESTART_RESUME_ATTEMPTS
@@ -76,10 +76,10 @@ class RestartResume:
     def dump(self) -> str:
         return json.dumps(
             {
-                "runner_id": self.runner_id,
+                "host_id": self.host_id,
                 "interrupted_at": self.interrupted_at,
                 "attempts": self.attempts,
-                "last_error": self.last_error,
+                "runner_id": self.runner_id,
             }
         )
 
@@ -90,29 +90,34 @@ class RestartResume:
         try:
             data = json.loads(raw)
             return cls(
-                runner_id=str(data["runner_id"]),
+                host_id=str(data["host_id"]),
                 interrupted_at=int(data["interrupted_at"]),
                 attempts=int(data.get("attempts") or 0),
-                last_error=data.get("last_error") or None,
+                runner_id=data.get("runner_id") or None,
             )
         except (TypeError, ValueError, KeyError):
             # A user or an older server may have written this key: ignore it.
             return None
 
 
-def restart_resume_pending(conv: Conversation, *, now: int | None = None) -> RestartResume | None:
+def restart_resume_pending(
+    conv: Conversation, *, host_id: str | None = None, now: int | None = None
+) -> RestartResume | None:
     """
-    Return the pending resume this session's own runner may still perform.
+    Return the pending resume this session may still perform on its host.
 
-    A marker for another runner id, a closed or archived session, an expired
-    episode and an exhausted attempt budget all read as "nothing pending".
+    A restart replaces the runner, so the episode is matched by host, not by
+    the runner id that happened to be interrupted. A closed or archived
+    session, an expired episode and an exhausted attempt budget all read as
+    "nothing pending".
 
     :param conv: Session row, with ``labels`` and ``runner_id``.
+    :param host_id: The session's effective host, when the caller resolved one.
     :param now: Epoch seconds for the age check, default: the wall clock.
     :returns: The pending resume, or ``None``.
     """
     resume = RestartResume.parse((conv.labels or {}).get(RESTART_RESUME_LABEL))
-    if resume is None or conv.runner_id != resume.runner_id:
+    if resume is None or (host_id or conv.host_id) != resume.host_id:
         return None
     if conv.archived or is_session_closed(conv.labels, conv.title):
         return None
@@ -125,7 +130,7 @@ def mark_restart_resume(
     store: ConversationStore,
     conv: Conversation,
     *,
-    runner_id: str | None = None,
+    host_id: str | None = None,
     interrupted_at: int | None = None,
 ) -> RestartResume | None:
     """
@@ -139,32 +144,40 @@ def mark_restart_resume(
         ``get_session_recovery``. The host-session-recovery ledger owns a
         session with its own recovery episode, so it is left alone.
     :param conv: Session row observed mid-turn.
-    :param runner_id: Interrupted runner, default: ``conv.runner_id``.
+    :param host_id: Effective host, default: ``conv.host_id``.
     :param interrupted_at: Epoch seconds of the observation.
     :returns: The stored marker, or ``None`` when nothing was written.
     """
-    runner = runner_id or conv.runner_id
-    if runner is None or conv.archived or is_session_closed(conv.labels, conv.title):
+    host = host_id or conv.host_id
+    if host is None or conv.archived or is_session_closed(conv.labels, conv.title):
         return None
     existing = RestartResume.parse((conv.labels or {}).get(RESTART_RESUME_LABEL))
-    if existing is not None and existing.runner_id == runner:
+    if existing is not None and existing.host_id == host:
         return existing
     if conv.parent_conversation_id is None:
-        # The opt-in host recovery ledger resumes this session durably.
+        # The opt-in host recovery ledger owns an episode it can still resume.
         try:
-            if store.get_session_recovery(conv.id) is not None:
-                return None
+            recovery = store.get_session_recovery(conv.id)
         except Exception:  # a ledger read failure keeps the safer duplicate
             _logger.warning("Could not read recovery ledger for %s", conv.id, exc_info=True)
+        else:
+            if recovery is not None and recovery.phase in {
+                "active",
+                "pending",
+                "launching",
+                "dispatching",
+                "submitted",
+            }:
+                return None
     resume = RestartResume(
-        runner_id=runner,
+        host_id=host,
         interrupted_at=interrupted_at if interrupted_at is not None else now_epoch(),
+        runner_id=conv.runner_id,
     )
     store.set_labels(conv.id, {RESTART_RESUME_LABEL: resume.dump()})
     _logger.info(
-        "Session %s was mid-turn when runner %s went away; it will resume on reconnect",
+        "Session %s was mid-turn when its runner went away; it will resume on reconnect",
         conv.id,
-        runner,
     )
     return resume
 
@@ -182,7 +195,7 @@ def note_restart_resume_failure(
     if current != resume:
         # Another replica or a newer interruption owns the marker now.
         return
-    failed = resume.failed_attempt(resume.last_error or "initialization failed")
+    failed = resume.failed_attempt()
     if failed.exhausted():
         store.set_labels(session_id, {RESTART_RESUME_LABEL: ""})
         return

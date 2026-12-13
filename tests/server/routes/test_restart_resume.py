@@ -16,6 +16,8 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 
 _RUNNER = "runner-restart"
 _OTHER_RUNNER = "runner-other"
+_HOST = "a" * 32
+_OTHER_HOST = "b" * 32
 
 
 @pytest.fixture
@@ -28,7 +30,9 @@ def store(db_uri: str) -> Iterator[SqlAlchemyConversationStore]:
 
 
 def _session(store: SqlAlchemyConversationStore, status: str, **kwargs: object) -> Conversation:
-    conv = store.create_conversation(**kwargs)  # type: ignore[arg-type]
+    conv = store.create_conversation(  # type: ignore[arg-type]
+        host_id=_HOST, workspace="/tmp/ws", **kwargs
+    )
     store.set_runner_id(conv.id, _RUNNER)
     store.set_session_live_status(conv.id, status)
     sessions._session_status_cache[conv.id] = status
@@ -43,17 +47,27 @@ def _reload(store: SqlAlchemyConversationStore, conv: Conversation) -> Conversat
     return fresh
 
 
-def test_mark_products_a_pending_resume_for_the_interrupted_runner(
+def _stored(
+    store: SqlAlchemyConversationStore, conv: Conversation
+) -> restart_resume.RestartResume:
+    stored = restart_resume.RestartResume.parse(
+        (_reload(store, conv).labels or {}).get(restart_resume.RESTART_RESUME_LABEL)
+    )
+    assert stored is not None
+    return stored
+
+
+def test_mark_products_a_pending_resume_for_the_interrupted_host(
     store: SqlAlchemyConversationStore,
 ) -> None:
     conv = _session(store, "running")
 
     marked = restart_resume.mark_restart_resume(store, conv)
 
-    assert marked is not None and marked.runner_id == _RUNNER
+    assert marked is not None and marked.host_id == _HOST
     pending = restart_resume.restart_resume_pending(_reload(store, conv))
     assert pending is not None
-    assert pending.runner_id == _RUNNER
+    assert pending.interrupted_at == marked.interrupted_at
     assert pending.attempts == 0
 
 
@@ -65,13 +79,17 @@ def test_mark_is_idempotent_within_one_episode(store: SqlAlchemyConversationStor
     assert second == first
 
 
-def test_pending_requires_the_same_runner(store: SqlAlchemyConversationStore) -> None:
+def test_a_restart_replaces_the_runner_but_keeps_the_episode(
+    store: SqlAlchemyConversationStore,
+) -> None:
     conv = _session(store, "running")
     assert restart_resume.mark_restart_resume(store, conv) is not None
 
-    assert restart_resume.restart_resume_pending(_reload(store, conv), now=now_epoch())
+    # A host restart launches replacement runners; the session rebinds.
     store.replace_runner_id(conv.id, _OTHER_RUNNER, expected_runner_id=_RUNNER)
-    assert restart_resume.restart_resume_pending(_reload(store, conv)) is None
+    assert restart_resume.restart_resume_pending(_reload(store, conv)) is not None
+
+    assert restart_resume.restart_resume_pending(_reload(store, conv), host_id=_OTHER_HOST) is None
 
 
 def test_pending_expires_and_never_exhausts_the_budget(
@@ -90,7 +108,7 @@ def test_pending_expires_and_never_exhausts_the_budget(
     )
 
     exhausted = restart_resume.RestartResume(
-        runner_id=_RUNNER,
+        host_id=_HOST,
         interrupted_at=resume.interrupted_at,
         attempts=restart_resume.MAX_RESTART_RESUME_ATTEMPTS,
     )
@@ -117,11 +135,30 @@ def test_a_root_the_host_recovery_ledger_owns_is_left_alone(
     store.replace_session_recovery(
         conv.id,
         None,
-        SessionRecovery(host_id="host-1", runner_id=_RUNNER, interrupted_at=now_epoch()),
+        SessionRecovery(host_id=_HOST, runner_id=_RUNNER, interrupted_at=now_epoch()),
     )
 
     assert restart_resume.mark_restart_resume(store, conv) is None
     assert restart_resume.restart_resume_pending(_reload(store, conv)) is None
+
+    # A settled ledger episode no longer owns the session.
+    from dataclasses import replace
+
+    current = store.get_session_recovery(conv.id)
+    assert current is not None
+    store.replace_session_recovery(conv.id, current, replace(current, phase="stopped"))
+    assert restart_resume.mark_restart_resume(store, _reload(store, conv)) is not None
+
+
+def test_a_session_without_a_host_gets_no_marker(
+    store: SqlAlchemyConversationStore,
+) -> None:
+    conv = _session(store, "running")
+    # A child inherits its host, so the caller resolves it before marking.
+    child = store.create_conversation(kind="sub_agent", parent_conversation_id=conv.id)
+    store.set_runner_id(child.id, _RUNNER)
+    store.set_session_live_status(child.id, "running")
+    assert restart_resume.mark_restart_resume(store, _reload(store, child)) is None
 
 
 async def test_disconnect_records_only_a_mid_turn_session(
@@ -149,23 +186,24 @@ async def test_disconnect_records_only_a_mid_turn_session(
 
 async def test_clear_consumes_the_marker(store: SqlAlchemyConversationStore) -> None:
     conv = _session(store, "running")
-    assert restart_resume.mark_restart_resume(store, conv) is not None
-    restart_resume.clear_restart_resume(store, conv.id)
+    resume = restart_resume.mark_restart_resume(store, conv)
+    assert resume is not None
+    restart_resume.clear_restart_resume(store, conv.id, expected=resume)
     assert restart_resume.restart_resume_pending(_reload(store, conv)) is None
 
 
-async def test_failure_keeps_the_marker_until_the_budget_runs_out(
+def test_failure_keeps_the_marker_until_the_budget_runs_out(
     store: SqlAlchemyConversationStore,
 ) -> None:
     conv = _session(store, "running")
     resume = restart_resume.mark_restart_resume(store, conv)
     assert resume is not None
-    for _ in range(restart_resume.MAX_RESTART_RESUME_ATTEMPTS):
+    for attempt in range(1, restart_resume.MAX_RESTART_RESUME_ATTEMPTS):
         restart_resume.note_restart_resume_failure(store, conv.id, resume)
-        updated = restart_resume.restart_resume_pending(_reload(store, conv))
-        if updated is None:
-            break
-        resume = updated
+        resume = restart_resume.restart_resume_pending(_reload(store, conv))
+        assert resume is not None, "a retryable failure must keep the marker"
+        assert resume.attempts == attempt
+    restart_resume.note_restart_resume_failure(store, conv.id, resume)
     assert restart_resume.restart_resume_pending(_reload(store, conv)) is None
 
 
@@ -176,20 +214,16 @@ def test_a_stale_failure_or_clear_cannot_clobber_a_newer_episode(
     first = restart_resume.mark_restart_resume(store, conv)
     assert first is not None
 
-    # The session moved to a replacement runner and was interrupted again.
-    store.replace_runner_id(conv.id, _OTHER_RUNNER, expected_runner_id=_RUNNER)
-    second = restart_resume.mark_restart_resume(
-        store, _reload(store, conv), interrupted_at=first.interrupted_at + 60
+    # A replacement interruption owns the marker now.
+    second = restart_resume.RestartResume(
+        host_id=_HOST, interrupted_at=first.interrupted_at + 60, runner_id=_OTHER_RUNNER
     )
-    assert second is not None and second.runner_id == _OTHER_RUNNER
+    store.set_labels(conv.id, {restart_resume.RESTART_RESUME_LABEL: second.dump()})
 
     restart_resume.note_restart_resume_failure(store, conv.id, first)
     restart_resume.clear_restart_resume(store, conv.id, expected=first)
 
-    stored = restart_resume.RestartResume.parse(
-        (_reload(store, conv).labels or {}).get(restart_resume.RESTART_RESUME_LABEL)
-    )
-    assert stored == second
+    assert _stored(store, conv) == second
 
 
 def test_clear_without_an_expectation_consumes_whatever_is_stored(

@@ -7850,7 +7850,7 @@ def create_app(
         # Sessions whose turn a host restart interrupted; resumed once below.
         from omnigent.server.restart_resume import restart_resume_pending
 
-        resumables: list[tuple[Conversation, httpx.AsyncClient]] = []
+        resumables: list[tuple[Conversation, httpx.AsyncClient, str]] = []
         store_slots = asyncio.Semaphore(RECOVERY_STORE_CONCURRENCY)
         for _, candidates in groupby(convs, key=is_independent):
             # Awaited reads let attachment yield between batches, even for native mirrors.
@@ -7914,8 +7914,13 @@ def create_app(
                             roots.append((conv, routed.client))
                         else:
                             prefetch_session_routing_catalogs(conv.id, conv, routed.client)
-                        if restart_resume_pending(conv) is not None:
-                            resumables.append((conv, routed.client))
+                        pending_resume = restart_resume_pending(
+                            conv, host_id=_tree_host_id(conv.id)
+                        )
+                        # A parent-owned mirror rides its parent's runtime and is
+                        # restarted with the parent's tree, never alone.
+                        if pending_resume is not None and not is_parent_owned_subagent(conv):
+                            resumables.append((conv, routed.client, pending_resume.host_id))
                         # A crash can leave a persisted count absent from the live index.
                         session_live_state.reconcile_pending_count(
                             conv.id, conv.pending_elicitation_count, runner_id=runner_id
@@ -8143,7 +8148,9 @@ def create_app(
                     else:
                         _logger.exception("Failed to re-assign session %s on reconnect", conv.id)
 
-        async def resume_restart(conv: Conversation, client: httpx.AsyncClient) -> None:
+        async def resume_restart(
+            conv: Conversation, client: httpx.AsyncClient, host_id: str
+        ) -> None:
             """Continue one turn a host restart interrupted, once per episode."""
             from omnigent.server.restart_resume import (
                 RESTART_RESUME_PROMPT,
@@ -8158,7 +8165,11 @@ def create_app(
                     if tunnel_registry.get(runner_id) is not connection:
                         return
                     fresh = await asyncio.to_thread(conversation_store.get_conversation, conv.id)
-                    resume = restart_resume_pending(fresh) if fresh is not None else None
+                    resume = (
+                        restart_resume_pending(fresh, host_id=host_id)
+                        if fresh is not None
+                        else None
+                    )
                     if fresh is None or resume is None or not _restorable(fresh):
                         return
                     if fresh.pending_elicitation_count:
@@ -8208,14 +8219,14 @@ def create_app(
                     except Exception:  # noqa: BLE001 - retry bookkeeping is best-effort
                         _logger.warning("Could not update resume marker for %s", conv.id)
 
-        # Resume interrupted turns before root recovery: their markers are consumed
-        # first, so a tree restore below never repeats a turn already continued.
-        if resumables:
-            await asyncio.gather(*(resume_restart(conv, client) for conv, client in resumables))
-
-        # A hung initialization delays only its own tree. Root and child tasks
-        # share the store budget and are cancelled with this connection.
+        # A hung initialization delays only its own tree. Root, child and
+        # restart-resume tasks share the store budget and are cancelled with
+        # this connection.
         async with asyncio.TaskGroup() as recoveries:
+            for conv, client, host_id in resumables:
+                recoveries.create_task(
+                    resume_restart(conv, client, host_id), name=f"resume-restart-{conv.id}"
+                )
             root_tasks = [
                 recoveries.create_task(recover_root(conv, client), name=f"recover-root-{conv.id}")
                 for conv, client in roots

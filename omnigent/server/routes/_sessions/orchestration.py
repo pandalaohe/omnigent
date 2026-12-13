@@ -14926,19 +14926,16 @@ async def _runner_disconnect_requires_failure(
             **shutdown_state.disconnect_attributes(runner_id),
         ),
     )
-    if (
-        live in _MID_TURN_STATUSES
-        and decision not in ("intentional_stop", "handed_off")
-        and isinstance(conv, Conversation)
-    ):
+    if decision == "failed_mid_turn" and isinstance(conv, Conversation):
         # A host restart killed the runner mid-turn. Remember it durably so the
         # reconnect resumes this turn once, without a user message.
         from omnigent.server.restart_resume import mark_restart_resume
 
         try:
-            await asyncio.to_thread(
-                mark_restart_resume, conversation_store, conv, runner_id=runner_id
-            )
+            host_id = conv.host_id
+            if host_id is None:
+                host_id = await asyncio.to_thread(effective_host_id, conversation_store, conv)
+            await asyncio.to_thread(mark_restart_resume, conversation_store, conv, host_id=host_id)
         except Exception:  # noqa: BLE001 - losing the resume must not lose the failure
             _logger.warning(
                 "Could not record restart resume for session=%s",
