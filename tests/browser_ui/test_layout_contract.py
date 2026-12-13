@@ -1657,6 +1657,19 @@ def test_layout_probe_checks_text_on_an_intentional_hit_area(page: Page, output_
     assert 'button "More actions" ↔ text "Open a session"' in str(outcome.value)
 
 
+def _inside_card(control: Any, card: dict[str, float]) -> bool:
+    """Whether *control* sits horizontally inside *card* (no phone overflow)."""
+    return bool(
+        control.evaluate(
+            """(element, box) => {
+                const row = element.getBoundingClientRect();
+                return row.left >= box.x - 1 && row.right <= box.x + box.width + 1;
+            }""",
+            card,
+        )
+    )
+
+
 @pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
 @pytest.mark.parametrize("section", _SETTINGS)
 def test_settings_layout(
@@ -1949,23 +1962,11 @@ def test_settings_layout(
             control.scroll_into_view_if_needed()
             box = control.bounding_box()
             assert box is not None
-            assert control.evaluate(
-                """([element, card]) => {
-                    const row = element.getBoundingClientRect();
-                    return row.left >= card.x - 1 && row.right <= card.x + card.width + 1;
-                }""",
-                [card],
-            ), f"{name} leaves the session archive card"
+            assert _inside_card(control, card), f"{name} leaves the session archive card"
         for name in ("Save idle windows", "Preview idle archive"):
             control = auto.get_by_role("button", name=name)
             control.scroll_into_view_if_needed()
-            assert control.evaluate(
-                """([element, card]) => {
-                    const row = element.getBoundingClientRect();
-                    return row.left >= card.x - 1 && row.right <= card.x + card.width + 1;
-                }""",
-                [card],
-            ), f"{name} leaves the session archive card"
+            assert _inside_card(control, card), f"{name} leaves the session archive card"
         auto.scroll_into_view_if_needed()
         page.screenshot(path=str(Path(output_path) / f"session-auto-archive-{width}.png"))
     assert_layout(main, f"settings-{section}", Path(output_path))

@@ -75,6 +75,11 @@ def _assert_no_full_scan(engine, plan: str) -> None:
                 assert "USING" in line, f"heap scan without an index: {line}"
     elif engine.dialect.name == "mysql":
         assert '"type": "ALL"' not in plan, plan
+        # A workspace ``ref`` plus a filesort reads and sorts every row of the
+        # workspace per page. An equality on the boolean column is what lets
+        # MySQL keep walking this index in ``updated_at`` order instead.
+        assert '"using_filesort": false' in plan, plan
+        assert '"key": "ix_conversations_archived_updated"' in plan, plan
     else:
         assert "Seq Scan on conversations" not in plan, plan
         assert "full scan" not in plan.lower(), plan
@@ -86,8 +91,9 @@ def test_db_idle_scans_stay_index_seeks(db_uri: str) -> None:
     Upstream reverted its first auto-archive attempt (#17285 -> #17501) for
     per-replica full-table scans and a backfill. The table here holds far more
     fresh rows than idle ones, so a plan that walks it (heap scan, ``type: ALL``,
-    plain ``SCAN``) makes the hourly sweep's cost follow the table instead of its
-    candidates, and this test fails on the shape of the plan. Workspace
+    plain ``SCAN``, or a workspace ref with a filesort) makes the hourly sweep's
+    cost follow the table instead of its candidates, and this test fails on the
+    shape of the plan. Workspace
     discovery is not on this path: the sweeper caches it and refreshes daily
     (tests/server/test_session_auto_archive.py).
     """

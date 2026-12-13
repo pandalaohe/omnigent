@@ -3708,7 +3708,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                 literal(False),
             ).where(
                 SqlConversation.workspace_id == current_workspace_id(),
-                SqlConversation.archived.is_(False),
+                # A plain ``=`` keeps ``archived`` an index equality: MySQL reads
+                # ``archived IS false`` as a filter over the whole workspace
+                # partition and sorts every page, which loses the ordered seek.
+                SqlConversation.archived == literal(False),
                 SqlConversation.updated_at < updated_before,
                 SqlConversation.parent_conversation_id.is_(None)
                 if tier == "top_level"

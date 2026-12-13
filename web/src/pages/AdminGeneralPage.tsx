@@ -656,70 +656,76 @@ export function AdminGeneralPage() {
               {autoArchiveAvailable && (
                 <SettingsItem entry={SESSION_ARCHIVE_AUTO_ENTRY} className="flex flex-col gap-4">
                   <div className="flex flex-col gap-3 md:flex-row-reverse md:items-start md:gap-6">
-                    <div className="flex flex-wrap shrink-0 items-center gap-2">
-                      <Input
-                        {...settingsControlProps(SESSION_ARCHIVE_AUTO_ENTRY, "top-days")}
-                        type="number"
-                        min={0}
-                        max={maxAutoDays}
-                        step={1}
-                        inputMode="numeric"
-                        value={autoTopValue}
-                        onChange={(event) => {
-                          setDraftAutoTopDays(event.target.value);
-                          setAutoError(null);
-                          setAutoSaved(false);
-                        }}
-                        disabled={updateAutoArchiveDays.isPending}
-                        className="w-20"
-                      />
-                      <span className="text-sm text-muted-foreground">top-level days</span>
-                      <Input
-                        {...settingsControlProps(SESSION_ARCHIVE_AUTO_ENTRY, "child-days")}
-                        type="number"
-                        min={0}
-                        max={maxAutoDays}
-                        step={1}
-                        inputMode="numeric"
-                        value={autoChildValue}
-                        onChange={(event) => {
-                          setDraftAutoChildDays(event.target.value);
-                          setAutoError(null);
-                          setAutoSaved(false);
-                        }}
-                        disabled={updateAutoArchiveDays.isPending}
-                        className="w-20"
-                      />
-                      <span className="text-sm text-muted-foreground">child days</span>
-                      <Button
-                        {...settingsControlProps(SESSION_ARCHIVE_AUTO_ENTRY, "save")}
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        onClick={saveAutoArchiveDays}
-                        disabled={updateAutoArchiveDays.isPending || !isAutoDirty}
-                      >
-                        Save idle windows
-                      </Button>
-                      <Button
-                        {...settingsControlProps(SESSION_ARCHIVE_AUTO_ENTRY, "preview")}
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        onClick={handlePreviewAutoArchive}
-                        disabled={previewAutoArchive.isPending}
-                      >
-                        {previewAutoArchive.isPending ? "Checking..." : "Preview idle archive"}
-                      </Button>
-                      {autoSaved && (
-                        <span
-                          role="status"
-                          className="inline-flex items-center gap-1 text-sm text-muted-foreground"
+                    <div className="flex flex-col gap-2 md:w-56 md:shrink-0">
+                      <div className="flex items-center gap-2">
+                        <Input
+                          {...settingsControlProps(SESSION_ARCHIVE_AUTO_ENTRY, "top-days")}
+                          type="number"
+                          min={0}
+                          max={maxAutoDays}
+                          step={1}
+                          inputMode="numeric"
+                          value={autoTopValue}
+                          onChange={(event) => {
+                            setDraftAutoTopDays(event.target.value);
+                            setAutoError(null);
+                            setAutoSaved(false);
+                          }}
+                          disabled={updateAutoArchiveDays.isPending}
+                          className="w-20"
+                        />
+                        <span className="text-sm text-muted-foreground">top-level days</span>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <Input
+                          {...settingsControlProps(SESSION_ARCHIVE_AUTO_ENTRY, "child-days")}
+                          type="number"
+                          min={0}
+                          max={maxAutoDays}
+                          step={1}
+                          inputMode="numeric"
+                          value={autoChildValue}
+                          onChange={(event) => {
+                            setDraftAutoChildDays(event.target.value);
+                            setAutoError(null);
+                            setAutoSaved(false);
+                          }}
+                          disabled={updateAutoArchiveDays.isPending}
+                          className="w-20"
+                        />
+                        <span className="text-sm text-muted-foreground">child days</span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button
+                          {...settingsControlProps(SESSION_ARCHIVE_AUTO_ENTRY, "save")}
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={saveAutoArchiveDays}
+                          disabled={updateAutoArchiveDays.isPending || !isAutoDirty}
                         >
-                          <CheckIcon className="h-3.5 w-3.5" />
-                          Saved
-                        </span>
-                      )}
+                          Save idle windows
+                        </Button>
+                        <Button
+                          {...settingsControlProps(SESSION_ARCHIVE_AUTO_ENTRY, "preview")}
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={handlePreviewAutoArchive}
+                          disabled={previewAutoArchive.isPending}
+                        >
+                          {previewAutoArchive.isPending ? "Checking..." : "Preview idle archive"}
+                        </Button>
+                        {autoSaved && (
+                          <span
+                            role="status"
+                            className="inline-flex items-center gap-1 text-sm text-muted-foreground"
+                          >
+                            <CheckIcon className="h-3.5 w-3.5" />
+                            Saved
+                          </span>
+                        )}
+                      </div>
                     </div>
                     <div className="min-w-0 flex-1 md:pt-1">
                       <SettingsEntryLabel entry={SESSION_ARCHIVE_AUTO_ENTRY} />
