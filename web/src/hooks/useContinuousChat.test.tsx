@@ -61,6 +61,7 @@ it("resolves a single segment once, then catches up two rotations without replac
   await waitFor(() => expect(result.current.activeId).toBe("c"));
   expect(result.current.location.pathname).toBe("/c/a");
   expect(result.current.location.search).toBe("?file=notes.txt&fullscreen=1");
+  expect(useChatStore.getState().continuousRoute).toEqual({ openedId: "a", activeId: "c" });
   expect(useChatStore.getState().redirectToConversationId).toBeNull();
 });
 it("never follows an unreadable hint", async () => {
@@ -69,6 +70,7 @@ it("never follows an unreadable hint", async () => {
   act(() => useChatStore.setState({ redirectToConversationId: "private" }));
   await waitFor(() => expect(result.current.chat?.boundary).toBe("unavailable"));
   expect(result.current.activeId).toBe("a");
+  expect(useChatStore.getState().continuousRoute).toBeNull();
   expect(result.current.location.pathname).toBe("/c/a");
 });
 it("retains the confirmed tail across a failed reconnect and a metadata-only update", async () => {
@@ -111,6 +113,7 @@ it("uses the original redirect path without fetching lineage when disabled", () 
   act(() => useChatStore.setState({ redirectToConversationId: "b" }));
   expect(result.current.location.pathname).toBe("/c/b");
   expect(result.current.chat).toBeNull();
+  expect(useChatStore.getState().continuousRoute).toBeNull();
   expect(read).not.toHaveBeenCalled();
 });
 it("responds to a saved preference change and focus", async () => {
@@ -128,4 +131,5 @@ it("responds to a saved preference change and focus", async () => {
     window.dispatchEvent(new Event(SESSION_COLLAB_CHANGED_EVENT));
   });
   expect(result.current.chat).toBeNull();
+  expect(useChatStore.getState().continuousRoute).toBeNull();
 });

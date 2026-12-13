@@ -1474,6 +1474,8 @@ export interface AppChatState {
    * the old conversation renders the persisted notice instead.
    */
   redirectToConversationId: string | null;
+  /** The sidebar follows a verified successor even while the address names an earlier segment. */
+  continuousRoute: { openedId: string; activeId: string } | null;
   /**
    * The prompt `/rewind` returned for its new session's composer. The
    * composer can open before the rewind responds (the stream redirect may win),
@@ -2849,6 +2851,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   codexPermissionReadbacks: {},
   conversationId: null,
   redirectToConversationId: null,
+  continuousRoute: null,
   rewindPrefill: null,
   blocks: [],
   loadedItemIds: [],

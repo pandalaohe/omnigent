@@ -3363,7 +3363,12 @@ function ConversationList({
   const draftIds = useSessionDraftIds(statusView);
   const startingId = useStartingConversationId(statusView);
   const mutedProjects = useMutedProjects();
-  const { conversationId: activeId } = useParams<{ conversationId: string }>();
+  const { conversationId: openedId } = useParams<{ conversationId: string }>();
+  const activeId = useChatStore((s) =>
+    s.continuousRoute && s.continuousRoute.openedId === openedId
+      ? s.continuousRoute.activeId
+      : openedId,
+  );
   const activeRouteKey = activeId ?? "";
   const activeSessionHydrating = useChatStore((s) => {
     if (!activeId || isTempConvId(activeId)) return false;

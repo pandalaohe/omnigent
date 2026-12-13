@@ -47,6 +47,16 @@ export function useContinuousChat(openedId: string | undefined) {
   latest.current = activeId;
 
   useEffect(() => {
+    if (!openedId || !activeId || openedId === activeId) return;
+    const route = { openedId, activeId };
+    useChatStore.setState({ continuousRoute: route });
+    return () => {
+      if (useChatStore.getState().continuousRoute === route)
+        useChatStore.setState({ continuousRoute: null });
+    };
+  }, [openedId, activeId]);
+
+  useEffect(() => {
     if (!eligible || !openedId) {
       setResolved(null);
       return;
