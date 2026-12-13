@@ -51405,6 +51405,16 @@
           },
           {
             "in": "query",
+            "name": "archived_only",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Archived Only",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
             "name": "visibility",
             "required": false,
             "schema": {
@@ -51496,6 +51506,21 @@
                 }
               ],
               "title": "Before"
+            }
+          },
+          {
+            "in": "query",
+            "name": "date_field",
+            "required": false,
+            "schema": {
+              "default": "updated_at",
+              "enum": [
+                "updated_at",
+                "created_at",
+                "archived_at"
+              ],
+              "title": "Date Field",
+              "type": "string"
             }
           },
           {

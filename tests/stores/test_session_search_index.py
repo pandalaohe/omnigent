@@ -524,3 +524,220 @@ def test_multi_dialect_five_field_parity_acl_and_literal_fallback(db_uri: str) -
             .where(SqlSessionPermission.conversation_id == s_digest)
         ).scalar_one()
         assert perm_cnt == 2
+
+
+def test_legacy_append_stale_worker_idle_plan_acl_and_sqlite_cap(tmp_path: Path) -> None:
+    """RED regressions for Findings 5, 8, 9, 10."""
+    from datetime import UTC, datetime
+
+    from omnigent.db.db_models import SqlSessionPermission, SqlUser
+    from omnigent.stores.conversation_store.search_index import STORAGE_TIER_HOT
+
+    uri = f"sqlite:///{tmp_path / 'review_store_fixes.db'}"
+    store = SqlAlchemyConversationStore(uri)
+    perms = SqlAlchemyPermissionStore(uri)
+    engine = get_or_create_engine(uri)
+    ws_id = current_workspace_id()
+
+    try:
+        with engine.begin() as conn:
+            for uid in ("alice@example.com", "bob@example.com"):
+                conn.execute(sa.insert(SqlUser).values(workspace_id=ws_id, id=uid, is_admin=False))
+
+        # Finding 8a: Existing conversation lacking search index row gets a new append ->
+        # must NOT falsely set digest_version=1 from the append batch alone; backfill finishes it.
+        legacy = store.create_conversation(title="Legacy session")
+        perms.grant("alice@example.com", legacy.id, LEVEL_OWNER)
+        store.append(
+            legacy.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    status="completed",
+                    response_id="resp_old",
+                    data={
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "legacyalpha"}],
+                    },
+                )
+            ],
+        )
+        with engine.begin() as conn:
+            conn.execute(
+                sa.delete(SqlSessionSearchIndex).where(
+                    SqlSessionSearchIndex.workspace_id == ws_id,
+                    SqlSessionSearchIndex.session_id == legacy.id,
+                )
+            )
+        store.append(
+            legacy.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    status="completed",
+                    response_id="resp_new",
+                    data={
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "appendbeta"}],
+                    },
+                )
+            ],
+        )
+        with engine.connect() as conn:
+            idx_row = conn.execute(
+                select(SqlSessionSearchIndex).where(
+                    SqlSessionSearchIndex.workspace_id == ws_id,
+                    SqlSessionSearchIndex.session_id == legacy.id,
+                )
+            ).first()
+            assert idx_row is not None
+            assert idx_row.digest_version == 0
+            assert idx_row.digest_dirty is True
+        assert store.search_index.count_unindexed(ws_id) == 1
+        assert store.search_index.backfill_batch(limit=10, workspace_id=ws_id) == 1
+        with engine.connect() as conn:
+            idx_row = conn.execute(
+                select(SqlSessionSearchIndex).where(
+                    SqlSessionSearchIndex.workspace_id == ws_id,
+                    SqlSessionSearchIndex.session_id == legacy.id,
+                )
+            ).first()
+            assert idx_row is not None
+            assert idx_row.digest_version == 1
+            assert idx_row.item_count == 2
+            assert "legacyalpha" in idx_row.digest_text
+            assert "appendbeta" in idx_row.digest_text
+
+        # Finding 8b: Slower refresh worker must NOT overwrite a newer indexed_position digest.
+        concurrent = store.create_conversation(title="Concurrent refresh")
+        perms.grant("alice@example.com", concurrent.id, LEVEL_OWNER)
+        store.append(
+            concurrent.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    status="completed",
+                    response_id="r0",
+                    data={
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "firstturn"}],
+                    },
+                ),
+            ],
+        )
+        store.append(
+            concurrent.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    status="completed",
+                    response_id="r1",
+                    data={
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "secondturn"}],
+                    },
+                ),
+            ],
+        )
+        orig_compute = store.search_index._compute_digest_for_session_in_tx
+
+        def _slow_compute(*args: object, **kwargs: object) -> tuple[str, str, int]:
+            # Simulate newer refresh landing at higher indexed_position before slow worker commits.
+            with engine.begin() as conn:
+                conn.execute(
+                    sa.update(SqlSessionSearchIndex)
+                    .where(
+                        SqlSessionSearchIndex.workspace_id == ws_id,
+                        SqlSessionSearchIndex.session_id == concurrent.id,
+                    )
+                    .values(
+                        digest_text="User: newer_digest_winner",
+                        body_tokens="newer_digest_winner",
+                        indexed_position=99,
+                        latest_visible_position=99,
+                        digest_dirty=False,
+                        digest_version=1,
+                    )
+                )
+            return orig_compute(*args, **kwargs)  # type: ignore[arg-type]
+
+        with patch.object(
+            store.search_index, "_compute_digest_for_session_in_tx", side_effect=_slow_compute
+        ):
+            store.search_index.refresh_dirty_batch(limit=10, workspace_id=ws_id)
+        with engine.connect() as conn:
+            row = conn.execute(
+                select(SqlSessionSearchIndex).where(
+                    SqlSessionSearchIndex.workspace_id == ws_id,
+                    SqlSessionSearchIndex.session_id == concurrent.id,
+                )
+            ).first()
+            assert row is not None
+            assert row.digest_text == "User: newer_digest_winner"
+
+        # Finding 9: Idle SQLite worker query uses ix_session_search_dirty partial index.
+        with engine.connect() as conn:
+            plan_rows = conn.execute(
+                sa.text(
+                    "EXPLAIN QUERY PLAN "
+                    "SELECT workspace_id, session_id FROM session_search_index "
+                    f"WHERE digest_dirty = 1 AND storage_tier = {STORAGE_TIER_HOT} "
+                    "ORDER BY updated_at ASC LIMIT 50"
+                )
+            ).all()
+            plan_text = " ".join(str(r[-1]) for r in plan_rows)
+            assert "ix_session_search_dirty" in plan_text
+
+        # Finding 5: Revoking hot SqlSessionPermission denies mine/all search for hot rows.
+        with engine.begin() as conn:
+            conn.execute(
+                sa.delete(SqlSessionPermission).where(
+                    SqlSessionPermission.workspace_id == ws_id,
+                    SqlSessionPermission.conversation_id == concurrent.id,
+                    SqlSessionPermission.user_id == "alice@example.com",
+                )
+            )
+        assert (
+            store.search_index.search(
+                ws_id, query="newer_digest_winner", caller="alice@example.com", visibility="mine"
+            ).hits
+            == []
+        )
+        assert (
+            store.search_index.search(
+                ws_id, query="newer_digest_winner", caller="alice@example.com", visibility="all"
+            ).hits
+            == []
+        )
+
+        # Finding 10: 550 noise matches in workspace 99 cannot crowd out caller hit in workspace 0.
+        now_ts = int(datetime(2026, 12, 10, 12, 0, tzinfo=UTC).timestamp())
+        noise_rows = [
+            {
+                "workspace_id": 99,
+                "session_id": f"{i + 1:032x}",
+                "root_id": f"{i + 1:032x}",
+                "kind": 1,
+                "owner_id": "other",
+                "title": f"crowdedtopic #{i}",
+                "created_at": now_ts,
+                "updated_at": now_ts + i,
+                "storage_tier": STORAGE_TIER_HOT,
+                "digest_version": 1,
+                "digest_text": "crowdedtopic",
+                "title_tokens": "crowdedtopic",
+                "meta_tokens": "",
+                "body_tokens": "crowdedtopic",
+            }
+            for i in range(550)
+        ]
+        with engine.begin() as conn:
+            conn.execute(sa.insert(SqlSessionSearchIndex), noise_rows)
+        alice_hit = store.create_conversation(title="My crowdedtopic needle")
+        perms.grant("alice@example.com", alice_hit.id, LEVEL_OWNER)
+        res = store.search_index.search(
+            ws_id, query="crowdedtopic", caller="alice@example.com", visibility="mine", limit=10
+        )
+        assert [h.session_id for h in res.hits] == [alice_hit.id]
+    finally:
+        clear_engine_cache()

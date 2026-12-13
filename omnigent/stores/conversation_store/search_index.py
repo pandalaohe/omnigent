@@ -21,7 +21,19 @@ from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from sqlalchemy import and_, case, delete, func, inspect, literal_column, or_, select, text, update
+from sqlalchemy import (
+    and_,
+    case,
+    delete,
+    func,
+    inspect,
+    literal_column,
+    or_,
+    select,
+    table,
+    text,
+    update,
+)
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -37,6 +49,7 @@ from omnigent.db.db_models import (
     SqlProject,
     SqlSessionPermission,
     SqlSessionSearchIndex,
+    SqlUser,
 )
 from omnigent.db.enum_codecs import encode_conversation_kind, encode_item_type
 from omnigent.db.utils import _is_hidden_archive_message_text, is_postgresql_family, now_epoch
@@ -63,6 +76,8 @@ LAST_SCAN_LIMIT = 100
 REFRESHER_BATCH_LIMIT = 50
 REFRESHER_INTERVAL_S = 30.0
 BACKFILL_BATCH_LIMIT = 200
+_MAX_SEARCH_OFFSET = 500
+_MAX_SEARCH_CANDIDATES = 1000
 
 _OPENING_INTENT_MAX_CHARS = 600
 _LATEST_USER_MAX_CHARS = 250
@@ -693,7 +708,19 @@ class SessionSearchStore:
         """
         if not self.enabled:
             return
-        conv = session.get(SqlConversation, (workspace_id, session_id))
+        dialect = session.bind.dialect.name if session.bind is not None else "sqlite"
+        if dialect == "sqlite":
+            conv = session.get(SqlConversation, (workspace_id, session_id))
+        else:
+            # Lock the conversation row so concurrent delete_ap cannot interleave.
+            conv = session.scalars(
+                select(SqlConversation)
+                .where(
+                    SqlConversation.workspace_id == workspace_id,
+                    SqlConversation.id == session_id,
+                )
+                .with_for_update()
+            ).first()
         if conv is None:
             return
         meta = session.get(SqlConversationMetadata, (workspace_id, session_id))
@@ -875,12 +902,30 @@ class SessionSearchStore:
             values["updated_at"] = updated_at
 
         if max_visible_position is not None:
+            is_fresh_session = False
             if (
                 prev_count == 0
                 and digest_version == 0
                 and indexed_pos < 0
                 and initial_visible_messages
             ):
+                # Do not mark legacy unindexed conversations digest_version=1 from
+                # a single new append batch; let backfill compute full history.
+                has_prior = (
+                    session.execute(
+                        select(SqlConversationItem.id)
+                        .where(
+                            SqlConversationItem.workspace_id == workspace_id,
+                            SqlConversationItem.conversation_id == session_id,
+                        )
+                        .offset(item_delta)
+                        .limit(1)
+                    ).first()
+                    is not None
+                )
+                is_fresh_session = not has_prior
+
+            if is_fresh_session:
                 digest = build_session_digest(
                     initial_visible_messages,
                     branch=git_branch,
@@ -971,9 +1016,10 @@ class SessionSearchStore:
                 SqlSessionSearchIndex.workspace_id,
                 SqlSessionSearchIndex.session_id,
                 SqlSessionSearchIndex.latest_visible_position,
+                SqlSessionSearchIndex.indexed_position,
                 SqlSessionSearchIndex.git_branch,
             ).where(
-                SqlSessionSearchIndex.digest_dirty.is_(True),
+                SqlSessionSearchIndex.digest_dirty == True,  # noqa: E712 - matches partial index
                 SqlSessionSearchIndex.storage_tier == STORAGE_TIER_HOT,
             )
             if workspace_id is not None:
@@ -985,7 +1031,7 @@ class SessionSearchStore:
             return 0
 
         refreshed = 0
-        for ws_id, sid, snap_vis_pos, git_branch in dirty_rows:
+        for ws_id, sid, snap_vis_pos, prev_indexed_pos, git_branch in dirty_rows:
             with self._store._session("session_search_read_bounds") as read_sess:
                 digest, body_tokens, max_pos = self._compute_digest_for_session_in_tx(
                     read_sess, ws_id, sid, git_branch=git_branch
@@ -998,25 +1044,40 @@ class SessionSearchStore:
                     if dialect == "sqlite"
                     else func.greatest(SqlSessionSearchIndex.indexed_position, captured_pos)
                 )
-                write_sess.execute(
-                    update(SqlSessionSearchIndex)
-                    .where(
-                        SqlSessionSearchIndex.workspace_id == ws_id,
-                        SqlSessionSearchIndex.session_id == sid,
-                        SqlSessionSearchIndex.storage_tier == STORAGE_TIER_HOT,
-                    )
-                    .values(
-                        digest_text=digest,
-                        body_tokens=body_tokens,
-                        digest_version=1,
-                        indexed_position=indexed_expr,
-                        digest_dirty=case(
-                            (SqlSessionSearchIndex.latest_visible_position > captured_pos, True),
-                            else_=False,
-                        ),
-                    )
+                res = cast(
+                    Any,
+                    write_sess.execute(
+                        update(SqlSessionSearchIndex)
+                        .where(
+                            SqlSessionSearchIndex.workspace_id == ws_id,
+                            SqlSessionSearchIndex.session_id == sid,
+                            SqlSessionSearchIndex.storage_tier == STORAGE_TIER_HOT,
+                            SqlSessionSearchIndex.indexed_position <= captured_pos,
+                            or_(
+                                SqlSessionSearchIndex.indexed_position < captured_pos,
+                                and_(
+                                    SqlSessionSearchIndex.indexed_position == prev_indexed_pos,
+                                    SqlSessionSearchIndex.digest_dirty == True,  # noqa: E712
+                                ),
+                            ),
+                        )
+                        .values(
+                            digest_text=digest,
+                            body_tokens=body_tokens,
+                            digest_version=1,
+                            indexed_position=indexed_expr,
+                            digest_dirty=case(
+                                (
+                                    SqlSessionSearchIndex.latest_visible_position > captured_pos,
+                                    True,
+                                ),
+                                else_=False,
+                            ),
+                        )
+                    ),
                 )
-                refreshed += 1
+                if res.rowcount:
+                    refreshed += int(res.rowcount)
         return refreshed
 
     def backfill_batch(
@@ -1170,18 +1231,37 @@ class SessionSearchStore:
             )
         )
 
-    def reconcile_cold_rows(self, workspace_id: int, live_cold_root_ids: frozenset[str]) -> int:
-        """Retire cold index rows whose root packs no longer exist on a verified ready archive."""
+    def reconcile_cold_rows(
+        self,
+        workspace_id: int,
+        live_cold_members: frozenset[tuple[str, str]],
+        *,
+        max_packed_at: int | None = None,
+    ) -> int:
+        """Retire cold index rows whose member/month packs no longer exist on disk."""
         if not self.enabled:
             return 0
         with self._store._session_immediate("session_search_reconcile_cold") as sess:
             cold_rows = sess.execute(
-                select(SqlSessionSearchIndex.session_id, SqlSessionSearchIndex.root_id).where(
+                select(
+                    SqlSessionSearchIndex.session_id,
+                    SqlSessionSearchIndex.archive_month,
+                    SqlSessionSearchIndex.packed_at,
+                ).where(
                     SqlSessionSearchIndex.workspace_id == workspace_id,
                     SqlSessionSearchIndex.storage_tier == STORAGE_TIER_COLD,
                 )
             ).all()
-            to_retire = [sid for sid, root_id in cold_rows if root_id not in live_cold_root_ids]
+            to_retire = [
+                sid
+                for sid, archive_month, packed_at in cold_rows
+                if not (
+                    max_packed_at is not None
+                    and packed_at is not None
+                    and packed_at > max_packed_at
+                )
+                and (archive_month is None or (sid, archive_month) not in live_cold_members)
+            ]
             if not to_retire:
                 return 0
             retired = 0
@@ -1212,6 +1292,10 @@ class SessionSearchStore:
         if not self.enabled:
             raise SplitDbSearchUnavailableError("search_index_unavailable_split_db")
         with self._store._conv_session("session_search_cold_detail") as sess:
+            if not is_admin and owner_id is not None:
+                user_row = sess.get(SqlUser, (workspace_id, owner_id))
+                if user_row is not None and user_row.deleted_at is not None:
+                    return None
             stmt = select(SqlSessionSearchIndex).where(
                 SqlSessionSearchIndex.workspace_id == workspace_id,
                 SqlSessionSearchIndex.storage_tier == STORAGE_TIER_COLD,
@@ -1253,6 +1337,7 @@ class SessionSearchStore:
         scope: Literal["index", "title", "hot_content"] = "index",
         tier: Literal["all", "hot", "cold"] = "all",
         include_archived: bool = True,
+        archived_only: bool = False,
         visibility: Literal["mine", "shared", "all"] = "mine",
         caller: str | None = None,
         project: str | None = None,
@@ -1260,6 +1345,7 @@ class SessionSearchStore:
         host_id: str | None = None,
         after: int | None = None,
         before: int | None = None,
+        date_field: Literal["updated_at", "created_at", "archived_at"] = "updated_at",
         sort: Literal["relevance", "recent"] = "relevance",
         limit: int = 10,
         cursor: str | None = None,
@@ -1283,12 +1369,14 @@ class SessionSearchStore:
             scope=scope,
             tier=tier,
             include_archived=include_archived,
+            archived_only=archived_only,
             visibility=effective_visibility,
             project=project,
             agent_name=agent_name,
             host_id=host_id,
             after=after,
             before=before,
+            date_field=date_field,
             sort=sort,
         )
 
@@ -1298,6 +1386,7 @@ class SessionSearchStore:
                 query=normalized_query,
                 tier=tier,
                 include_archived=include_archived,
+                archived_only=archived_only,
                 visibility=effective_visibility,
                 caller=caller,
                 project=project,
@@ -1305,6 +1394,7 @@ class SessionSearchStore:
                 host_id=host_id,
                 after=after,
                 before=before,
+                date_field=date_field,
                 sort=sort,
                 limit=limit,
                 offset=offset,
@@ -1318,6 +1408,7 @@ class SessionSearchStore:
             scope=scope,
             tier=tier,
             include_archived=include_archived,
+            archived_only=archived_only,
             visibility=effective_visibility,
             caller=caller,
             project=project,
@@ -1325,6 +1416,7 @@ class SessionSearchStore:
             host_id=host_id,
             after=after,
             before=before,
+            date_field=date_field,
             sort=sort,
             limit=limit,
             offset=offset,
@@ -1339,6 +1431,7 @@ class SessionSearchStore:
         scope: Literal["index", "title"],
         tier: Literal["all", "hot", "cold"],
         include_archived: bool,
+        archived_only: bool,
         visibility: Literal["mine", "shared", "all"],
         caller: str | None,
         project: str | None,
@@ -1346,6 +1439,7 @@ class SessionSearchStore:
         host_id: str | None,
         after: int | None,
         before: int | None,
+        date_field: Literal["updated_at", "created_at", "archived_at"],
         sort: Literal["relevance", "recent"],
         limit: int,
         offset: int,
@@ -1354,12 +1448,32 @@ class SessionSearchStore:
         """Execute native FTS or literal LIKE fallback over ``session_search_index``."""
         with self._store._conv_session("session_search_index_query") as sess:
             dialect = sess.bind.dialect.name if sess.bind is not None else "sqlite"
+            if caller is not None:
+                caller_row = sess.get(SqlUser, (workspace_id, caller))
+                if caller_row is not None and caller_row.deleted_at is not None:
+                    return SessionSearchPage(
+                        hits=[],
+                        total_returned=0,
+                        has_more=False,
+                        next_cursor=None,
+                        search_mode="native_fts",
+                        cold_included=(tier != "hot"),
+                        hot_content_bounded_after=None,
+                        timed_out=False,
+                    )
             filters: list[Any] = [SqlSessionSearchIndex.workspace_id == workspace_id]
             if tier == "hot":
                 filters.append(SqlSessionSearchIndex.storage_tier == STORAGE_TIER_HOT)
             elif tier == "cold":
                 filters.append(SqlSessionSearchIndex.storage_tier == STORAGE_TIER_COLD)
-            if not include_archived:
+            if archived_only:
+                filters.append(
+                    or_(
+                        SqlSessionSearchIndex.archived_at.is_not(None),
+                        SqlSessionSearchIndex.storage_tier == STORAGE_TIER_COLD,
+                    )
+                )
+            elif not include_archived:
                 filters.append(SqlSessionSearchIndex.archived_at.is_(None))
             if project is not None:
                 if project == "":
@@ -1370,12 +1484,29 @@ class SessionSearchStore:
                 filters.append(SqlSessionSearchIndex.agent_name == agent_name)
             if host_id is not None:
                 filters.append(SqlSessionSearchIndex.host_id == host_id)
+            date_col = (
+                SqlSessionSearchIndex.created_at
+                if date_field == "created_at"
+                else SqlSessionSearchIndex.archived_at
+                if date_field == "archived_at"
+                else SqlSessionSearchIndex.updated_at
+            )
             if after is not None:
-                filters.append(SqlSessionSearchIndex.updated_at >= after)
+                filters.append(date_col >= after)
             if before is not None:
-                filters.append(SqlSessionSearchIndex.updated_at < before)
+                filters.append(date_col < before)
 
             if caller is not None:
+                owner_perm_exists = (
+                    select(SqlSessionPermission.conversation_id)
+                    .where(
+                        SqlSessionPermission.workspace_id == SqlSessionSearchIndex.workspace_id,
+                        SqlSessionPermission.conversation_id == SqlSessionSearchIndex.session_id,
+                        SqlSessionPermission.user_id == caller,
+                        SqlSessionPermission.level >= LEVEL_OWNER,
+                    )
+                    .exists()
+                )
                 shared_exists = (
                     select(SqlSessionPermission.conversation_id)
                     .where(
@@ -1387,6 +1518,12 @@ class SessionSearchStore:
                 )
                 if visibility == "mine":
                     filters.append(SqlSessionSearchIndex.owner_id == caller)
+                    filters.append(
+                        or_(
+                            SqlSessionSearchIndex.storage_tier == STORAGE_TIER_COLD,
+                            owner_perm_exists,
+                        )
+                    )
                 elif visibility == "shared":
                     filters.append(SqlSessionSearchIndex.storage_tier == STORAGE_TIER_HOT)
                     filters.append(
@@ -1399,7 +1536,10 @@ class SessionSearchStore:
                 else:
                     filters.append(
                         or_(
-                            SqlSessionSearchIndex.owner_id == caller,
+                            and_(
+                                SqlSessionSearchIndex.storage_tier == STORAGE_TIER_COLD,
+                                SqlSessionSearchIndex.owner_id == caller,
+                            ),
                             and_(
                                 SqlSessionSearchIndex.storage_tier == STORAGE_TIER_HOT,
                                 shared_exists,
@@ -1429,7 +1569,7 @@ class SessionSearchStore:
                 else:
                     mysql_bool_query = " ".join(mysql_bool_terms)
 
-            candidate_cap = max(500, offset + limit + 50)
+            candidate_cap = min(max(500, offset + limit + 50), _MAX_SEARCH_CANDIDATES)
             rows: list[SqlSessionSearchIndex]
             search_mode: Literal["native_fts", "index_like_fallback"]
 
@@ -1465,63 +1605,65 @@ class SessionSearchStore:
                 search_mode = "native_fts"
                 if dialect in {"sqlite", "cloudflare_d1"}:
                     fts_expr = _sqlite_fts5_expr(fts_terms, scope=scope)
-                    fts_stmt = text(
-                        "SELECT rowid FROM session_search_index_fts "
-                        "WHERE session_search_index_fts MATCH :fts_expr "
-                        "ORDER BY bm25(session_search_index_fts, 3.0, 2.0, 1.0) "
-                        "LIMIT :fts_cap"
-                    ).bindparams(fts_expr=fts_expr, fts_cap=candidate_cap)
-                    matched_ids = [r[0] for r in sess.execute(fts_stmt).all()]
-                    if not matched_ids:
-                        rows = []
+                    joined_from = SqlSessionSearchIndex.__table__.join(
+                        table("session_search_index_fts"),
+                        text("session_search_index.rowid = session_search_index_fts.rowid"),
+                    )
+                    order_cols: tuple[Any, ...]
+                    if sort == "recent":
+                        order_cols = (
+                            SqlSessionSearchIndex.updated_at.desc(),
+                            SqlSessionSearchIndex.session_id.asc(),
+                        )
                     else:
-                        filters.append(
-                            literal_column("session_search_index.rowid").in_(matched_ids)
+                        order_cols = (
+                            literal_column("bm25(session_search_index_fts, 3.0, 2.0, 1.0)"),
+                            SqlSessionSearchIndex.updated_at.desc(),
+                            SqlSessionSearchIndex.session_id.asc(),
                         )
-                        rows = list(
-                            sess.scalars(
-                                select(SqlSessionSearchIndex)
-                                .where(*filters)
-                                .order_by(
-                                    SqlSessionSearchIndex.updated_at.desc(),
-                                    SqlSessionSearchIndex.session_id.asc(),
-                                )
-                                .limit(candidate_cap)
-                            ).all()
+                    fts_query = (
+                        select(SqlSessionSearchIndex)
+                        .select_from(joined_from)
+                        .where(
+                            text("session_search_index_fts MATCH :fts_expr"),
+                            *filters,
                         )
+                        .params(fts_expr=fts_expr)
+                        .order_by(*order_cols)
+                        .limit(candidate_cap)
+                    )
+                    rows = list(sess.scalars(fts_query).all())
                 elif is_postgresql_family(dialect):
                     # Use literal 'simple' regconfig in SQL because SQLAlchemy's
                     # func.to_tsvector/plainto_tsquery emit ::REGCONFIG bind casts,
                     # which CockroachDB 23.2 rejects (type "regconfig" does not exist).
                     if scope == "title":
-                        filters.append(
-                            text(
-                                "to_tsvector('simple', COALESCE(title_tokens, '')) "
-                                "@@ plainto_tsquery('simple', :pg_q)"
-                            )
-                        )
+                        tsv_expr = "to_tsvector('simple', COALESCE(title_tokens, ''))"
                     else:
-                        filters.append(text("search_tsv @@ plainto_tsquery('simple', :pg_q)"))
+                        tsv_expr = "search_tsv"
+                    filters.append(text(f"{tsv_expr} @@ plainto_tsquery('simple', :pg_q)"))
                     stmt = (
                         select(SqlSessionSearchIndex)
                         .where(*filters)
                         .params(pg_q=" ".join(fts_terms))
                     )
-                    rows = list(
-                        sess.scalars(
-                            stmt.order_by(
-                                SqlSessionSearchIndex.updated_at.desc(),
-                                SqlSessionSearchIndex.session_id.asc(),
-                            ).limit(candidate_cap)
-                        ).all()
-                    )
+                    pg_order: tuple[Any, ...]
+                    if sort == "recent":
+                        pg_order = (
+                            SqlSessionSearchIndex.updated_at.desc(),
+                            SqlSessionSearchIndex.session_id.asc(),
+                        )
+                    else:
+                        pg_order = (
+                            text(f"ts_rank({tsv_expr}, plainto_tsquery('simple', :pg_q)) DESC"),
+                            SqlSessionSearchIndex.updated_at.desc(),
+                            SqlSessionSearchIndex.session_id.asc(),
+                        )
+                    rows = list(sess.scalars(stmt.order_by(*pg_order).limit(candidate_cap)).all())
                 elif dialect == "mysql":
                     cols_sql = "title" if scope == "title" else "title, meta_text, digest_text"
-                    filters.append(
-                        text(f"MATCH ({cols_sql}) AGAINST (:mysql_q IN BOOLEAN MODE)").bindparams(
-                            mysql_q=mysql_bool_query
-                        )
-                    )
+                    match_expr = f"MATCH ({cols_sql}) AGAINST (:mysql_q IN BOOLEAN MODE)"
+                    filters.append(text(match_expr).bindparams(mysql_q=mysql_bool_query))
                     for extra_tok in mysql_extra_terms:
                         extra_pat = _slash_like_pattern(extra_tok)
                         if scope == "title":
@@ -1542,14 +1684,23 @@ class SessionSearchStore:
                                     ),
                                 )
                             )
+                    mysql_order: tuple[Any, ...]
+                    if sort == "recent":
+                        mysql_order = (
+                            SqlSessionSearchIndex.updated_at.desc(),
+                            SqlSessionSearchIndex.session_id.asc(),
+                        )
+                    else:
+                        mysql_order = (
+                            text(f"{match_expr} DESC").bindparams(mysql_q=mysql_bool_query),
+                            SqlSessionSearchIndex.updated_at.desc(),
+                            SqlSessionSearchIndex.session_id.asc(),
+                        )
                     raw_rows = list(
                         sess.scalars(
                             select(SqlSessionSearchIndex)
                             .where(*filters)
-                            .order_by(
-                                SqlSessionSearchIndex.updated_at.desc(),
-                                SqlSessionSearchIndex.session_id.asc(),
-                            )
+                            .order_by(*mysql_order)
                             .limit(candidate_cap)
                         ).all()
                     )
@@ -1611,12 +1762,14 @@ class SessionSearchStore:
                 scope=scope,
                 tier=tier,
                 include_archived=include_archived,
+                archived_only=archived_only,
                 visibility=visibility,
                 project=project,
                 agent_name=agent_name,
                 host_id=host_id,
                 after=after,
                 before=before,
+                date_field=date_field,
                 sort=sort,
                 offset=offset + limit,
             )
@@ -1641,6 +1794,7 @@ class SessionSearchStore:
         query: str,
         tier: Literal["all", "hot", "cold"],
         include_archived: bool,
+        archived_only: bool,
         visibility: Literal["mine", "shared", "all"],
         caller: str | None,
         project: str | None,
@@ -1648,6 +1802,7 @@ class SessionSearchStore:
         host_id: str | None,
         after: int | None,
         before: int | None,
+        date_field: Literal["updated_at", "created_at", "archived_at"],
         sort: Literal["relevance", "recent"],
         limit: int,
         offset: int,
@@ -1682,35 +1837,76 @@ class SessionSearchStore:
 
         same_db = self._store._conv_engine is self._store._engine
         acl_ids: set[str] | None = None
+        matching_agent_ids: list[str] | None = None
         meta_by_id: dict[str, tuple[str | None, str | None, str | None, str | None]] = {}
         with self._store._session("hot_content_search_meta") as meta_sess:
-            meta_stmt = (
-                select(
-                    SqlConversationMetadata.id,
-                    SqlConversationMetadata.host_id,
-                    SqlConversationMetadata.git_branch,
-                    SqlProject.name,
+            if caller is not None:
+                caller_row = meta_sess.get(SqlUser, (workspace_id, caller))
+                if caller_row is not None and caller_row.deleted_at is not None:
+                    return SessionSearchPage(
+                        hits=[],
+                        total_returned=0,
+                        has_more=False,
+                        next_cursor=None,
+                        search_mode="hot_content",
+                        cold_included=False,
+                        hot_content_bounded_after=bounded_after,
+                        timed_out=False,
+                    )
+
+            if agent_name is not None:
+                matching_agent_ids = list(
+                    meta_sess.scalars(
+                        select(SqlAgent.id).where(
+                            SqlAgent.workspace_id == workspace_id,
+                            SqlAgent.name == agent_name,
+                        )
+                    ).all()
                 )
-                .outerjoin(
-                    SqlProject,
-                    and_(
-                        SqlProject.workspace_id == SqlConversationMetadata.workspace_id,
-                        SqlProject.id == SqlConversationMetadata.project_id,
-                    ),
+                if not matching_agent_ids:
+                    return SessionSearchPage(
+                        hits=[],
+                        total_returned=0,
+                        has_more=False,
+                        next_cursor=None,
+                        search_mode="hot_content",
+                        cold_included=False,
+                        hot_content_bounded_after=bounded_after,
+                        timed_out=False,
+                    )
+
+            if host_id is not None or project is not None:
+                meta_stmt = (
+                    select(
+                        SqlConversationMetadata.id,
+                        SqlConversationMetadata.host_id,
+                        SqlConversationMetadata.git_branch,
+                        SqlProject.name,
+                    )
+                    .outerjoin(
+                        SqlProject,
+                        and_(
+                            SqlProject.workspace_id == SqlConversationMetadata.workspace_id,
+                            SqlProject.id == SqlConversationMetadata.project_id,
+                        ),
+                    )
+                    .where(SqlConversationMetadata.workspace_id == workspace_id)
                 )
-                .where(SqlConversationMetadata.workspace_id == workspace_id)
-            )
-            if host_id is not None:
-                meta_stmt = meta_stmt.where(SqlConversationMetadata.host_id == host_id)
-            if project is not None and same_db:
+                if host_id is not None:
+                    meta_stmt = meta_stmt.where(SqlConversationMetadata.host_id == host_id)
+                if project is not None:
+                    if project == "":
+                        meta_stmt = meta_stmt.where(SqlConversationMetadata.project_id.is_(None))
+                    else:
+                        meta_stmt = meta_stmt.where(SqlProject.name == project)
+                for cid, hid, branch, pname in meta_sess.execute(meta_stmt).all():
+                    meta_by_id[cid] = (hid, branch, pname, None)
                 if project == "":
-                    meta_stmt = meta_stmt.where(SqlConversationMetadata.project_id.is_(None))
+                    # Unfiled sessions may also lack metadata rows unless project label was used.
+                    project_filter_ids = set(meta_by_id)
                 else:
-                    meta_stmt = meta_stmt.where(SqlProject.name == project)
-            for cid, hid, branch, pname in meta_sess.execute(meta_stmt).all():
-                meta_by_id[cid] = (hid, branch, pname, None)
-            if host_id is not None or (project is not None and same_db and project != ""):
-                acl_ids = set(meta_by_id)
+                    project_filter_ids = set(meta_by_id)
+                acl_ids = project_filter_ids
 
             if caller is not None and not same_db:
                 perm_rows = meta_sess.execute(
@@ -1751,25 +1947,28 @@ class SessionSearchStore:
                         text(f"SET LOCAL statement_timeout = {int(_SEARCH_STATEMENT_TIMEOUT_MS)}")
                     )
 
-                conditions: list[Any] = [
-                    SqlConversation.workspace_id == workspace_id,
-                    SqlConversation.updated_at >= effective_after,
-                ]
+                conv_date_col = (
+                    SqlConversation.created_at
+                    if date_field == "created_at"
+                    else SqlConversation.archived_at
+                    if date_field == "archived_at"
+                    else SqlConversation.updated_at
+                )
+                conditions: list[Any] = [SqlConversation.workspace_id == workspace_id]
+                if after is None:
+                    conditions.append(SqlConversation.updated_at >= effective_after)
+                else:
+                    conditions.append(conv_date_col >= effective_after)
                 if before is not None:
-                    conditions.append(SqlConversation.updated_at < before)
-                if not include_archived:
+                    conditions.append(conv_date_col < before)
+                if archived_only:
+                    conditions.append(SqlConversation.archived.is_(True))
+                elif not include_archived:
                     conditions.append(SqlConversation.archived.is_(False))
                 if acl_ids is not None:
                     conditions.append(SqlConversation.id.in_(sorted(acl_ids)))
-                if agent_name is not None:
-                    conditions.append(
-                        SqlConversation.agent_id.in_(
-                            select(SqlAgent.id).where(
-                                SqlAgent.workspace_id == workspace_id,
-                                SqlAgent.name == agent_name,
-                            )
-                        )
-                    )
+                if matching_agent_ids is not None:
+                    conditions.append(SqlConversation.agent_id.in_(matching_agent_ids))
                 if same_db and caller is not None:
                     if visibility == "mine":
                         conditions.append(
@@ -1837,34 +2036,58 @@ class SessionSearchStore:
                     ).all()
                 )
 
+                has_more = len(convs) > offset + limit
+                sliced = convs[offset : offset + limit]
                 snippets_by_id: dict[str, str] = {}
-                if convs:
-                    for conv in convs[: offset + limit]:
-                        matched_text = sess.execute(
-                            select(SqlConversationItem.search_text)
-                            .where(
-                                SqlConversationItem.workspace_id == workspace_id,
-                                SqlConversationItem.conversation_id == conv.id,
-                                _visible_search_match_predicate(pattern, dialect),
-                            )
-                            .order_by(SqlConversationItem.position.desc())
-                            .limit(1)
-                        ).scalar_one_or_none()
-                        if matched_text:
-                            snippets_by_id[conv.id] = _extract_snippet(
-                                matched_text, [query.lower()]
-                            )
+                for conv in sliced:
+                    matched_text = sess.execute(
+                        select(SqlConversationItem.search_text)
+                        .where(
+                            SqlConversationItem.workspace_id == workspace_id,
+                            SqlConversationItem.conversation_id == conv.id,
+                            _visible_search_match_predicate(pattern, dialect),
+                        )
+                        .order_by(SqlConversationItem.position.desc())
+                        .limit(1)
+                    ).scalar_one_or_none()
+                    if matched_text:
+                        snippets_by_id[conv.id] = _extract_snippet(matched_text, [query.lower()])
 
                 agent_names: dict[str, str] = {}
-                agent_ids = {c.agent_id for c in convs if c.agent_id}
-                if agent_ids and same_db:
-                    for aid, aname in sess.execute(
-                        select(SqlAgent.id, SqlAgent.name).where(
-                            SqlAgent.workspace_id == workspace_id,
-                            SqlAgent.id.in_(sorted(agent_ids)),
-                        )
-                    ).all():
-                        agent_names[aid] = aname
+                agent_ids = {c.agent_id for c in sliced if c.agent_id}
+                missing_meta_ids = [c.id for c in sliced if c.id not in meta_by_id]
+                if agent_ids or missing_meta_ids:
+                    with self._store._session("hot_content_search_page_meta") as page_meta_sess:
+                        if agent_ids:
+                            for aid, aname in page_meta_sess.execute(
+                                select(SqlAgent.id, SqlAgent.name).where(
+                                    SqlAgent.workspace_id == workspace_id,
+                                    SqlAgent.id.in_(sorted(agent_ids)),
+                                )
+                            ).all():
+                                agent_names[aid] = aname
+                        if missing_meta_ids:
+                            for cid, hid, branch, pname in page_meta_sess.execute(
+                                select(
+                                    SqlConversationMetadata.id,
+                                    SqlConversationMetadata.host_id,
+                                    SqlConversationMetadata.git_branch,
+                                    SqlProject.name,
+                                )
+                                .outerjoin(
+                                    SqlProject,
+                                    and_(
+                                        SqlProject.workspace_id
+                                        == SqlConversationMetadata.workspace_id,
+                                        SqlProject.id == SqlConversationMetadata.project_id,
+                                    ),
+                                )
+                                .where(
+                                    SqlConversationMetadata.workspace_id == workspace_id,
+                                    SqlConversationMetadata.id.in_(missing_meta_ids),
+                                )
+                            ).all():
+                                meta_by_id[cid] = (hid, branch, pname, None)
         except DBAPIError as exc:
             if _is_statement_timeout_error(exc):
                 return SessionSearchPage(
@@ -1883,8 +2106,6 @@ class SessionSearchStore:
                 )
             raise
 
-        has_more = len(convs) > offset + limit
-        sliced = convs[offset : offset + limit]
         hits: list[SessionSearchHit] = []
         for conv in sliced:
             hid, branch, pname, _ = meta_by_id.get(conv.id, (None, None, None, None))
@@ -1917,12 +2138,14 @@ class SessionSearchStore:
                 scope="hot_content",
                 tier=tier,
                 include_archived=include_archived,
+                archived_only=archived_only,
                 visibility=visibility,
                 project=project,
                 agent_name=agent_name,
                 host_id=host_id,
                 after=after,
                 before=before,
+                date_field=date_field,
                 sort=sort,
                 offset=offset + limit,
             )
@@ -2069,7 +2292,8 @@ def _dialect_fts_ready(sess: Session, dialect: str) -> bool:
         return row is not None
     if is_postgresql_family(dialect):
         cols = {c["name"] for c in inspector.get_columns("session_search_index")}
-        return "search_tsv" in cols
+        idx_names = {idx["name"] for idx in inspector.get_indexes("session_search_index")}
+        return "search_tsv" in cols and "ix_session_search_tsv" in idx_names
     if dialect == "mysql":
         idx_names = {idx["name"] for idx in inspector.get_indexes("session_search_index")}
         return "ix_session_search_index_ft" in idx_names
@@ -2167,12 +2391,14 @@ def _cursor_fingerprint(
     scope: str,
     tier: str,
     include_archived: bool,
+    archived_only: bool = False,
     visibility: str,
     project: str | None,
     agent_name: str | None,
     host_id: str | None,
     after: int | None,
     before: int | None,
+    date_field: str = "updated_at",
     sort: str,
 ) -> str:
     payload = json.dumps(
@@ -2181,12 +2407,14 @@ def _cursor_fingerprint(
             scope,
             tier,
             include_archived,
+            archived_only,
             visibility,
             project,
             agent_name,
             host_id,
             after,
             before,
+            date_field,
             sort,
         ],
         sort_keys=True,
@@ -2210,8 +2438,8 @@ def _decode_search_cursor(cursor: str | None, **kwargs: Any) -> int:
         if obj.get("fp") != _cursor_fingerprint(**kwargs):
             raise SessionSearchCursorError("Search cursor does not match query filters")
         offset = int(obj["o"])
-        if offset < 0:
-            raise SessionSearchCursorError("Invalid search cursor offset")
+        if offset < 0 or offset > _MAX_SEARCH_OFFSET:
+            raise SessionSearchCursorError("Search pagination offset out of bounds")
         return offset
     except SessionSearchCursorError:
         raise

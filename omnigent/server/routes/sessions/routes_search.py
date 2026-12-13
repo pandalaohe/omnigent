@@ -87,6 +87,10 @@ class ColdSessionDetailResponse(BaseModel):
     member_count: int = 1
 
 
+_MIN_DB_EPOCH = -2_147_483_648
+_MAX_DB_EPOCH = 2_147_483_647
+
+
 def _parse_epoch_param(raw: str | None, *, name: str) -> int | None:
     if raw is None:
         return None
@@ -94,18 +98,25 @@ def _parse_epoch_param(raw: str | None, *, name: str) -> int | None:
     if not stripped:
         return None
     if stripped.lstrip("-").isdigit():
-        return int(stripped)
-    iso = stripped[:-1] + "+00:00" if stripped.endswith("Z") else stripped
-    try:
-        dt = datetime.fromisoformat(iso)
-    except ValueError as exc:
+        val = int(stripped)
+    else:
+        iso = stripped[:-1] + "+00:00" if stripped.endswith("Z") else stripped
+        try:
+            dt = datetime.fromisoformat(iso)
+        except ValueError as exc:
+            raise OmnigentError(
+                f"Invalid {name} timestamp or ISO date: {raw!r}",
+                code=ErrorCode.INVALID_INPUT,
+            ) from exc
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        val = int(dt.timestamp())
+    if val < _MIN_DB_EPOCH or val > _MAX_DB_EPOCH:
         raise OmnigentError(
-            f"Invalid {name} timestamp or ISO date: {raw!r}",
+            f"Out-of-range {name} timestamp: {raw!r}",
             code=ErrorCode.INVALID_INPUT,
-        ) from exc
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
-    return int(dt.timestamp())
+        )
+    return val
 
 
 def _split_db_response() -> JSONResponse:
@@ -139,12 +150,16 @@ def register_search_routes(
         scope: Literal["index", "hot_content", "title"] = Query(default="index"),
         tier: Literal["all", "hot", "cold"] = Query(default="all"),
         include_archived: bool = Query(default=True),
+        archived_only: bool = Query(default=False),
         visibility: Literal["mine", "shared", "all"] = Query(default="mine"),
         project: str | None = Query(default=None),
         agent_name: str | None = Query(default=None),
         host_id: str | None = Query(default=None),
         after: str | None = Query(default=None),
         before: str | None = Query(default=None),
+        date_field: Literal["updated_at", "created_at", "archived_at"] = Query(
+            default="updated_at"
+        ),
         sort: Literal["relevance", "recent"] = Query(default="relevance"),
         limit: int = Query(default=10, ge=1, le=50),
         cursor: str | None = Query(default=None),
@@ -167,6 +182,7 @@ def register_search_routes(
                 scope=scope,
                 tier=tier,
                 include_archived=include_archived,
+                archived_only=archived_only,
                 visibility=visibility,
                 caller=user_id,
                 project=project,
@@ -174,6 +190,7 @@ def register_search_routes(
                 host_id=host_id,
                 after=after_epoch,
                 before=before_epoch,
+                date_field=date_field,
                 sort=sort,
                 limit=limit,
                 cursor=cursor,

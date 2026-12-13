@@ -37,6 +37,7 @@ from omnigent.db.db_models import (
     SqlProject,
     SqlScheduledTask,
     SqlSessionPermission,
+    SqlSessionSearchIndex,
     SqlUsageAccountRelation,
     SqlUsageHour,
     SqlUsagePriceOverride,
@@ -638,6 +639,14 @@ class SqlAlchemyAccountStore:
                     SqlSessionPermission.workspace_id == current_workspace_id(),
                     SqlSessionPermission.user_id == user_id,
                 )
+            )
+            session.execute(
+                update(SqlSessionSearchIndex)
+                .where(
+                    SqlSessionSearchIndex.workspace_id == current_workspace_id(),
+                    SqlSessionSearchIndex.owner_id == user_id,
+                )
+                .values(owner_id=None)
             )
             _revoke_durable_authority(session, user_id, now=int(time.time()))
             session.execute(

@@ -8,6 +8,7 @@ import shutil
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import httpx
 import pytest
@@ -1865,4 +1866,133 @@ async def test_reconcile_index_endpoint_ready_vs_blocked(
                 select(SqlSessionSearchIndex).where(SqlSessionSearchIndex.session_id == "a" * 32)
             ).first()
             is None
+        )
+
+
+async def test_manual_delete_atomic_single_snapshot_and_reconcile_generation(
+    env: SimpleNamespace, client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """RED regressions for Findings 3, 6, 7."""
+    from omnigent.db.db_models import SqlSessionSearchIndex
+    from omnigent.server.session_archive_tables import RetentionDeleteGuard, RetentionGuardError
+
+    env.archive.initialize()
+
+    # Finding 6: Manual delete removes colocated search index row atomically inside delete_ap.
+    c_manual = env.store.create_conversation(title="Atomic manual delete")
+    env.store.search_index.upsert_metadata(0, c_manual.id)
+    from contextlib import suppress
+
+    with (
+        suppress(RuntimeError),
+        patch(
+            "omnigent.stores.conversation_store.sqlalchemy_store.SqlAlchemyConversationStore._delete_session_journals",
+            side_effect=RuntimeError("simulated post-ap step"),
+        ),
+    ):
+        await env.store.delete_conversation(c_manual.id)
+    with env.engine.connect() as conn:
+        assert (
+            conn.execute(
+                select(SqlSessionSearchIndex).where(
+                    SqlSessionSearchIndex.session_id == c_manual.id
+                )
+            ).first()
+            is None
+        )
+
+    # Finding 3: Guarded deletion requiring snapshot fails closed when snapshot is omitted.
+    root, child = _make_tree(
+        env,
+        title="Guard snapshot req",
+        activity_ts=_utc(2026, 9, 10),
+        archived_ts=_utc(2026, 9, 11),
+    )
+    rows = env.archive.extract_tree_rows(0, root, [child, root])
+    record = env.archive.write_pack(0, rows, packed_at=_utc(2026, 12, 7))
+    norm_child = normalize_root_id(child)
+    bad_guard = RetentionDeleteGuard(
+        root_id=root,
+        expected_subtree_ids=frozenset({norm_child}),
+        remaining_member_ids=(child, root),
+        expected_fences=dict(record.member_fences),
+        expected_archived_at=_utc(2026, 9, 11),
+        cutoff=day_cutoff_epoch(60, now=_utc(2026, 12, 7)),
+        expected_owned_digest=record.member_owned_digests[norm_child],
+        packed_row_hashes=record.packed_row_hashes,
+        io_lock_factory=env.archive.io_lock,
+        member_index_snapshot=None,
+        require_search_index_snapshot=True,
+    )
+    with pytest.raises(RetentionGuardError):
+        await env.store.delete_conversation(child, retention_guard=bad_guard)
+
+    # Finding 7a: Per-member reconcile retires member missing its pack even if root stays.
+    norm_root = normalize_root_id(root)
+    with env.engine.begin() as conn:
+        conn.execute(
+            update(SqlSessionSearchIndex)
+            .where(
+                SqlSessionSearchIndex.workspace_id == 0,
+                SqlSessionSearchIndex.session_id == norm_root,
+            )
+            .values(
+                storage_tier=2,
+                archive_month="2026-09",
+                packed_at=_utc(2026, 12, 7),
+                digest_version=1,
+            )
+        )
+        conn.execute(
+            insert(SqlSessionSearchIndex).values(
+                workspace_id=0,
+                session_id="b" * 32,
+                root_id=norm_root,
+                title="Orphan member sharing root_id",
+                created_at=_utc(2026, 9, 10),
+                updated_at=_utc(2026, 9, 11),
+                archived_at=_utc(2026, 9, 11),
+                storage_tier=2,
+                archive_month="2026-09",
+                packed_at=_utc(2026, 12, 7),
+                digest_text="orphan member",
+                title_tokens="orphan member",
+                meta_tokens="",
+                body_tokens="orphan member",
+                digest_version=1,
+            )
+        )
+    ok_resp = await client.post("/v1/session-archive/reconcile-index")
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["retired_count"] == 1
+    with env.engine.connect() as conn:
+        assert (
+            conn.execute(
+                select(SqlSessionSearchIndex).where(SqlSessionSearchIndex.session_id == norm_root)
+            ).first()
+            is not None
+        )
+        assert (
+            conn.execute(
+                select(SqlSessionSearchIndex).where(SqlSessionSearchIndex.session_id == "b" * 32)
+            ).first()
+            is None
+        )
+
+    # Finding 7b: Unreadable manifest fails closed and retains surviving cold rows.
+    manifest_path = env.archive_dir / "w0" / "2026-09" / "manifest.jsonl"
+    assert manifest_path.exists()
+    monkeypatch.setattr(
+        "omnigent.server.session_archive._open_nofollow",
+        lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.EACCES, "unreadable manifest")),
+    )
+    fail_resp = await client.post("/v1/session-archive/reconcile-index")
+    assert fail_resp.status_code == 409
+    assert fail_resp.json()["status"] == "blocked"
+    with env.engine.connect() as conn:
+        assert (
+            conn.execute(
+                select(SqlSessionSearchIndex).where(SqlSessionSearchIndex.session_id == norm_root)
+            ).first()
+            is not None
         )

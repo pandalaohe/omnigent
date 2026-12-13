@@ -2586,72 +2586,8 @@ class SysSessionSearchTool(Tool):
         }
 
     def invoke(self, arguments: str, ctx: ToolContext) -> str:
-        """In-process fallback returning search results from the workspace store."""
-        del ctx
-        parsed = _parse_session_args(
-            arguments,
-            required=("query",),
-            tool_name=SysSessionSearchTool.name(),
-        )
-        if isinstance(parsed, str):
-            return parsed
-        from omnigent.db.db_models import current_workspace_id
-        from omnigent.runtime import get_conversation_store
-
-        conv_store = get_conversation_store()
-        search_store = getattr(conv_store, "search_index", None)
-        if search_store is None or not getattr(search_store, "enabled", False):
-            return json.dumps(
-                {
-                    "error": "search_index_unavailable_split_db",
-                    "results": [],
-                    "total_returned": 0,
-                    "has_more": False,
-                }
-            )
-        page = search_store.search(
-            current_workspace_id(),
-            query=str(parsed["query"]),
-            scope=parsed.get("scope", "index"),
-            tier=parsed.get("tier", "all"),
-            include_archived=parsed.get("include_archived", True),
-            visibility=parsed.get("visibility", "mine"),
-            project=parsed.get("project"),
-            agent_name=parsed.get("agent_name"),
-            host_id=parsed.get("host_id"),
-            sort=parsed.get("sort", "relevance"),
-            limit=int(parsed.get("limit", 10)),
-            cursor=parsed.get("cursor"),
-        )
+        """Fail closed: cross-session search runs through the authenticated runner/REST path."""
+        del arguments, ctx
         return json.dumps(
-            {
-                "results": [
-                    {
-                        "session_id": h.session_id,
-                        "root_id": h.root_id,
-                        "title": h.title,
-                        "storage_tier": h.storage_tier,
-                        "archived": h.archived,
-                        "archive_month": h.archive_month,
-                        "project": h.project,
-                        "agent_name": h.agent_name,
-                        "git_branch": h.git_branch,
-                        "created_at": h.created_at,
-                        "updated_at": h.updated_at,
-                        "archived_at": h.archived_at,
-                        "score": h.score,
-                        "snippet": h.snippet,
-                        "next_action": h.next_action,
-                    }
-                    for h in page.hits
-                ],
-                "total_returned": page.total_returned,
-                "has_more": page.has_more,
-                "next_cursor": page.next_cursor,
-                "search_mode": page.search_mode,
-                "cold_included": page.cold_included,
-                "hot_content_bounded_after": page.hot_content_bounded_after,
-                "timed_out": page.timed_out,
-                "hint": page.hint,
-            }
+            {"error": "sys_session_search requires an authenticated session/REST context"}
         )

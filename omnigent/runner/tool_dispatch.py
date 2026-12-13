@@ -14227,16 +14227,16 @@ async def _session_get_history_via_rest(
 _SESSION_SEARCH_MAX_BYTES = 30_000
 
 
-def _cap_session_search_json(
+def _fit_session_search_payload(
     payload: _JsonObject, *, max_bytes: int = _SESSION_SEARCH_MAX_BYTES
-) -> str:
-    """Serialize ``sys_session_search`` JSON while enforcing a 30,000 UTF-8 byte ceiling."""
+) -> tuple[str, int, bool]:
+    """Fit ``sys_session_search`` JSON to *max_bytes*, reporting kept count and drop flag."""
     encoded = json.dumps(payload, ensure_ascii=False)
-    if len(encoded.encode("utf-8")) <= max_bytes:
-        return encoded
-
     raw_results = payload.get("results")
     results = list(raw_results) if isinstance(raw_results, list) else []
+    if len(encoded.encode("utf-8")) <= max_bytes:
+        return encoded, len(results), False
+
     for item in results:
         if (
             isinstance(item, dict)
@@ -14246,14 +14246,14 @@ def _cap_session_search_json(
             item["digest_text"] = item["digest_text"][:239] + "…"
     encoded = json.dumps({**payload, "results": results}, ensure_ascii=False)
     if len(encoded.encode("utf-8")) <= max_bytes:
-        return encoded
+        return encoded, len(results), False
 
     for item in results:
         if isinstance(item, dict):
             item.pop("digest_text", None)
     encoded = json.dumps({**payload, "results": results}, ensure_ascii=False)
     if len(encoded.encode("utf-8")) <= max_bytes:
-        return encoded
+        return encoded, len(results), False
 
     trimmed = list(results)
     while len(trimmed) > 1:
@@ -14266,7 +14266,7 @@ def _cap_session_search_json(
         }
         encoded = json.dumps(candidate, ensure_ascii=False)
         if len(encoded.encode("utf-8")) <= max_bytes:
-            return encoded
+            return encoded, len(trimmed), True
 
     if trimmed and isinstance(trimmed[0], dict):
         single = dict(trimmed[0])
@@ -14284,14 +14284,19 @@ def _cap_session_search_json(
             snip = snip[: max(0, len(snip) // 2 - 1)]
         single["snippet"] = snip
         trimmed = [single]
-    return json.dumps(
-        {
-            **payload,
-            "results": trimmed,
-            "total_returned": len(trimmed),
-            "has_more": bool(payload.get("has_more")) or len(trimmed) < len(results),
-        },
-        ensure_ascii=False,
+    dropped = len(trimmed) < len(results)
+    return (
+        json.dumps(
+            {
+                **payload,
+                "results": trimmed,
+                "total_returned": len(trimmed),
+                "has_more": bool(payload.get("has_more")) or dropped,
+            },
+            ensure_ascii=False,
+        ),
+        len(trimmed),
+        dropped,
     )
 
 
@@ -14335,7 +14340,7 @@ async def _session_search_via_rest(
             {"error": "sys_session_search 'limit' must be an integer between 1 and 50"}
         )
 
-    params: dict[str, str | int | bool] = {
+    base_params: dict[str, str | int | bool] = {
         "query": query,
         "scope": scope,
         "tier": tier,
@@ -14347,64 +14352,77 @@ async def _session_search_via_rest(
     for key in ("project", "agent_name", "host_id", "after", "before", "cursor"):
         val = args.get(key)
         if val is not None:
-            params[key] = str(val)
+            base_params[key] = str(val)
 
-    try:
-        resp = await server_client.get("/v1/sessions/search", params=params, timeout=30.0)
-    except Exception as exc:  # noqa: BLE001
-        return json.dumps({"error": f"sys_session_search failed: {exc}"})
-
-    if resp.status_code in (401, 403):
-        return json.dumps({"error": "access_denied"})
-    if resp.status_code == 501:
-        try:
-            err_body = resp.json()
-        except ValueError:
-            err_body = {}
-        return json.dumps(
-            {
-                "error": (err_body.get("error") or {}).get(
-                    "code", "search_index_unavailable_split_db"
-                ),
-                "message": (err_body.get("error") or {}).get(
-                    "message",
-                    "Search index is unavailable on split databases; "
-                    "use scope='hot_content' or sys_session_list.",
-                ),
-            }
-        )
-    if resp.status_code != 200:
-        return json.dumps({"error": f"sys_session_search returned {resp.status_code}"})
-
-    body = resp.json()
     base_url = str(server_client.base_url).rstrip("/")
     include_base = is_absolute_http_url(base_url)
-    results_out: list[_JsonObject] = []
-    for raw_hit in body.get("results") or []:
-        if not isinstance(raw_hit, dict):
-            continue
-        hit = dict(raw_hit)
-        if not hit.get("url") and include_base:
-            sid = str(hit.get("session_id") or "")
-            rid = str(hit.get("root_id") or sid)
-            if hit.get("storage_tier") == "cold":
-                hit["url"] = cold_archive_url(base_url, hit.get("archive_month"), rid)
-            elif sid:
-                hit["url"] = conversation_url(base_url, sid)
-        results_out.append(hit)
 
-    payload = {
-        "results": results_out,
-        "total_returned": len(results_out),
-        "has_more": bool(body.get("has_more", False)),
-        "next_cursor": body.get("next_cursor"),
-        "search_mode": body.get("search_mode"),
-        "cold_included": bool(body.get("cold_included", False)),
-        "hot_content_bounded_after": body.get("hot_content_bounded_after"),
-        "timed_out": bool(body.get("timed_out", False)),
-        "hint": body.get("hint"),
-    }
-    return _cap_session_search_json(payload)
+    def _build_payload(body: _JsonObject) -> _JsonObject:
+        results_out: list[_JsonObject] = []
+        raw_results = body.get("results")
+        for raw_hit in raw_results if isinstance(raw_results, list) else ():
+            if not isinstance(raw_hit, dict):
+                continue
+            hit = dict(raw_hit)
+            if not hit.get("url") and include_base:
+                sid = str(hit.get("session_id") or "")
+                rid = str(hit.get("root_id") or sid)
+                if hit.get("storage_tier") == "cold":
+                    hit["url"] = cold_archive_url(base_url, hit.get("archive_month"), rid)
+                elif sid:
+                    hit["url"] = conversation_url(base_url, sid)
+            results_out.append(hit)
+        return {
+            "results": results_out,
+            "total_returned": len(results_out),
+            "has_more": bool(body.get("has_more", False)),
+            "next_cursor": body.get("next_cursor"),
+            "search_mode": body.get("search_mode"),
+            "cold_included": bool(body.get("cold_included", False)),
+            "hot_content_bounded_after": body.get("hot_content_bounded_after"),
+            "timed_out": bool(body.get("timed_out", False)),
+            "hint": body.get("hint"),
+        }
+
+    req_limit = limit
+    for _ in range(4):
+        params = dict(base_params)
+        params["limit"] = req_limit
+        try:
+            resp = await server_client.get("/v1/sessions/search", params=params, timeout=30.0)
+        except Exception as exc:  # noqa: BLE001
+            return json.dumps({"error": f"sys_session_search failed: {exc}"})
+
+        if resp.status_code in (401, 403):
+            return json.dumps({"error": "access_denied"})
+        if resp.status_code == 501:
+            try:
+                err_body = resp.json()
+            except ValueError:
+                err_body = {}
+            return json.dumps(
+                {
+                    "error": (err_body.get("error") or {}).get(
+                        "code", "search_index_unavailable_split_db"
+                    ),
+                    "message": (err_body.get("error") or {}).get(
+                        "message",
+                        "Search index is unavailable on split databases; "
+                        "use scope='hot_content' or sys_session_list.",
+                    ),
+                }
+            )
+        if resp.status_code != 200:
+            return json.dumps({"error": f"sys_session_search returned {resp.status_code}"})
+
+        payload = _build_payload(resp.json())
+        encoded, kept, dropped = _fit_session_search_payload(payload)
+        if not dropped or kept < 1 or kept >= req_limit:
+            return encoded
+        # Refetch at the kept page size so the server issues a matching next_cursor.
+        req_limit = kept
+
+    return encoded
 
 
 async def _fetch_close_target(

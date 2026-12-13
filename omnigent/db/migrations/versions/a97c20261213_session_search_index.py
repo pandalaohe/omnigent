@@ -97,7 +97,7 @@ def upgrade() -> None:
             op.create_index(
                 "ix_session_search_dirty",
                 _TABLE,
-                ["workspace_id", "digest_dirty", "updated_at"],
+                ["digest_dirty", "storage_tier", "updated_at", "workspace_id"],
                 postgresql_where=sa.text("digest_dirty = true"),
                 sqlite_where=sa.text("digest_dirty = 1"),
             )

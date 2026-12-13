@@ -7,10 +7,14 @@ CockroachDB, SQLite/D1, and MySQL all end up with identical search structures.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from typing import Any
 
 from sqlalchemy import inspect, text
+from sqlalchemy.exc import OperationalError
+
+_logger = logging.getLogger(__name__)
 
 _TABLE = "session_search_index"
 _FTS5_TABLE = "session_search_index_fts"
@@ -70,13 +74,21 @@ def ensure_session_search_fts(
         return
 
     if dialect in _SQLITE_FTS_DIALECTS:
-        connection.execute(
-            text(
-                f"CREATE VIRTUAL TABLE IF NOT EXISTS {_FTS5_TABLE} USING fts5("
-                "title_tokens, meta_tokens, body_tokens, "
-                f"content='{_TABLE}', content_rowid='rowid', tokenize='unicode61')"
+        try:
+            connection.execute(
+                text(
+                    f"CREATE VIRTUAL TABLE IF NOT EXISTS {_FTS5_TABLE} USING fts5("
+                    "title_tokens, meta_tokens, body_tokens, "
+                    f"content='{_TABLE}', content_rowid='rowid', tokenize='unicode61')"
+                )
             )
-        )
+        except OperationalError as exc:
+            if "fts5" in str(exc).lower() or "no such module" in str(exc).lower():
+                _logger.warning(
+                    "SQLite FTS5 unavailable (%s); falling back to index LIKE search", exc
+                )
+                return
+            raise
         connection.execute(
             text(
                 f"CREATE TRIGGER IF NOT EXISTS session_search_index_ai "

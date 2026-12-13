@@ -475,3 +475,204 @@ async def test_sys_session_search_registration_dispatch_and_30kb_cap(
             assert parsed["results"][0]["url"].startswith("http://127.0.0.1:6767/c/")
     finally:
         clear_engine_cache()
+
+
+async def test_mcp_cursor_refetch_invoke_and_route_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regressions for Findings 1, 2, 12, 13 (MCP cursor, invoke, epoch, archived_only)."""
+    from omnigent.tools.base import ToolContext
+
+    db_uri = f"sqlite:///{tmp_path / 'mcp_cursor.db'}"
+    try:
+        ctx = _build_test_app(db_uri, tmp_path, monkeypatch)
+
+        # Finding 1: In-process invoke() must never bypass caller ACLs with caller=None.
+        secret_conv = ctx.store.create_conversation(title="Secret private alpha")
+        ctx.perms.grant("bob@example.com", secret_conv.id, LEVEL_OWNER)
+        direct_out = json.loads(
+            SysSessionSearchTool().invoke(
+                json.dumps({"query": "Secret", "visibility": "mine"}),
+                ToolContext(task_id="t-1", agent_id="ag-1", conversation_id="conv-x"),
+            )
+        )
+        assert "error" in direct_out and not direct_out.get("results")
+
+        # Seed 28 sessions whose digests force 30 KB trimming inside _session_search_via_rest.
+        first_conv_id: str | None = None
+        for i in range(28):
+            c = ctx.store.create_conversation(title=f"Pageprobe topic {i:02d}")
+            if first_conv_id is None:
+                first_conv_id = c.id
+            ctx.perms.grant("alice@example.com", c.id, LEVEL_OWNER)
+            ctx.store.append(
+                c.id,
+                [
+                    NewConversationItem(
+                        type="message",
+                        status="completed",
+                        response_id=f"r_pg_{i}",
+                        data={
+                            "role": "user",
+                            "content": [
+                                {"type": "input_text", "text": f"pageprobe {'数据内容' * 450}"}
+                            ],
+                        },
+                    )
+                ],
+            )
+        assert first_conv_id is not None
+        with ctx.engine.begin() as conn:
+            conn.execute(
+                update(SqlConversation)
+                .where(SqlConversation.id == first_conv_id)
+                .values(archived=True, archived_at=_utc(2026, 12, 1))
+            )
+        ctx.store.search_index.upsert_metadata(0, first_conv_id)
+        ctx.store.search_index.refresh_dirty_batch(limit=100)
+
+        alice_client = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=ctx.app_for_user("alice@example.com")),
+            base_url="http://127.0.0.1:6767",
+        )
+        async with alice_client as runner_client:
+            # Finding 2: Paging page 1 -> page 2 via next_cursor must NOT skip trimmed hits.
+            seen_ids: list[str] = []
+            cursor: str | None = None
+            for _ in range(8):
+                payload_args: dict[str, object] = {"query": "pageprobe", "limit": 28}
+                if cursor is not None:
+                    payload_args["cursor"] = cursor
+                raw = await _execute_session_query_tool(
+                    "sys_session_search",
+                    json.dumps(payload_args),
+                    conversation_id="conv-caller",
+                    server_client=runner_client,
+                )
+                assert len(raw.encode("utf-8")) <= 30_000
+                page = json.loads(raw)
+                assert not page.get("error")
+                seen_ids.extend(hit["session_id"] for hit in page["results"])
+                cursor = page.get("next_cursor")
+                if not page["has_more"]:
+                    break
+            assert len(seen_ids) == 28 and len(set(seen_ids)) == 28
+
+            # Finding 12: archived_only=true excludes unarchived active sessions.
+            arch_resp = await runner_client.get(
+                "/v1/sessions/search",
+                params={"query": "pageprobe", "archived_only": "true", "limit": 50},
+            )
+            assert arch_resp.status_code == 200
+            assert arch_resp.json()["total_returned"] == 1
+            assert all(hit["archived"] is True for hit in arch_resp.json()["results"])
+
+            # Finding 13: Out-of-range epoch & huge offset cursor return 400 instead of DB 500.
+            bad_epoch = await runner_client.get(
+                "/v1/sessions/search",
+                params={"query": "pageprobe", "after": "999999999999999"},
+            )
+            assert bad_epoch.status_code == 400
+
+            import base64
+
+            from omnigent.stores.conversation_store.search_index import _cursor_fingerprint
+
+            fp = _cursor_fingerprint(
+                query="pageprobe",
+                scope="index",
+                tier="all",
+                include_archived=True,
+                visibility="mine",
+                project=None,
+                agent_name=None,
+                host_id=None,
+                after=None,
+                before=None,
+                sort="relevance",
+            )
+            huge_cursor = (
+                base64.urlsafe_b64encode(json.dumps({"v": 1, "fp": fp, "o": 5000}).encode())
+                .decode()
+                .rstrip("=")
+            )
+            bad_cursor = await runner_client.get(
+                "/v1/sessions/search",
+                params={"query": "pageprobe", "cursor": huge_cursor},
+            )
+            assert bad_cursor.status_code == 400
+    finally:
+        clear_engine_cache()
+
+
+async def test_deleted_and_reregistered_account_loses_cold_and_restored_ownership(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Regression for Finding 5: deleted account cold ownership is revoked on reuse and restore."""
+    from omnigent.server.accounts_store import SqlAlchemyAccountStore
+
+    db_uri = f"sqlite:///{tmp_path / 'acct_revoke.db'}"
+    try:
+        ctx = _build_test_app(db_uri, tmp_path, monkeypatch)
+        accounts = SqlAlchemyAccountStore(db_uri)
+        accounts.create_user_with_password("dana@example.com", "OldPass123!", is_admin=False)
+
+        conv = ctx.store.create_conversation(title="Dana cold vault note")
+        ctx.perms.grant("dana@example.com", conv.id, LEVEL_OWNER)
+        ctx.store.append(
+            conv.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    status="completed",
+                    response_id="r_cold_1",
+                    data={
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "danavaultsecret"}],
+                    },
+                )
+            ],
+        )
+        with get_or_create_engine(db_uri).begin() as conn:
+            conn.execute(
+                update(SqlConversation)
+                .where(SqlConversation.id == conv.id)
+                .values(
+                    archived=True,
+                    archived_at=_utc(2026, 9, 10),
+                    updated_at=_utc(2026, 9, 10),
+                )
+            )
+        ctx.store.search_index.upsert_metadata(0, conv.id)
+        ctx.store.search_index.refresh_dirty_batch(limit=20)
+        summary = await ctx.job.sweep_once(now=_utc(2026, 12, 7))
+        assert summary.trees_deleted == 1
+
+        # Delete dana and re-register the same username dana@example.com.
+        assert accounts.delete_user("dana@example.com") is True
+        accounts.create_user_with_password("dana@example.com", "NewPass123!", is_admin=False)
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=ctx.app_for_user("dana@example.com")),
+            base_url="http://test",
+        ) as new_dana:
+            search_resp = await new_dana.get(
+                "/v1/sessions/search",
+                params={"query": "danavaultsecret", "visibility": "all"},
+            )
+            assert search_resp.status_code == 200
+            assert search_resp.json()["results"] == []
+
+            cold_resp = await new_dana.get(f"/v1/sessions/cold/{normalize_root_id(conv.id)}")
+            assert cold_resp.status_code == 404
+
+            # Restore pack as admin; re-registered dana must NOT regain ownership or search hits.
+            ctx.archive.restore_tree(0, conv.id)
+            after_restore = await new_dana.get(
+                "/v1/sessions/search",
+                params={"query": "danavaultsecret", "visibility": "all"},
+            )
+            assert after_restore.status_code == 200
+            assert after_restore.json()["results"] == []
+    finally:
+        clear_engine_cache()

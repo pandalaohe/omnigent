@@ -259,7 +259,7 @@ describe("ArchiveLibraryRail", () => {
     expect(screen.queryByText(/antigravity-native-ui|hermes-native-ui|pi-rpc/)).toBeNull();
   });
 
-  it("renders Cold badge and archive_month chip for cold search hits", async () => {
+  it("renders Cold badge and archive_month chip for cold search hits and hides live actions", async () => {
     useArchivedMock.mockReturnValue({
       data: {
         data: [
@@ -274,6 +274,7 @@ describe("ArchiveLibraryRail", () => {
         first_id: "conv-cold",
         last_id: "conv-cold",
         has_more: false,
+        coldSearchUnavailable: true,
       },
       isLoading: false,
       isFetching: false,
@@ -283,5 +284,8 @@ describe("ArchiveLibraryRail", () => {
 
     expect(await screen.findByText("Cold")).toBeInTheDocument();
     expect(screen.getByText("2026-09")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Unarchive session" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Delete archived session" })).toBeNull();
+    expect(screen.getByText(/cold search unavailable/i)).toBeInTheDocument();
   });
 });

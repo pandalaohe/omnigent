@@ -544,6 +544,13 @@ class SessionRetention:
                 return deleted_ids, "fence_mismatch"
             # Deletion leases follow task completion, even on failure.
             norm_sid = normalize_root_id(session_id)
+            search_index = getattr(self._store, "search_index", None)
+            index_enabled = bool(
+                search_index is not None and getattr(search_index, "enabled", False)
+            )
+            member_snapshot = record.member_index_snapshots.get(norm_sid)
+            if index_enabled and member_snapshot is None:
+                return deleted_ids, "missing_index_snapshot"
             guard = RetentionDeleteGuard(
                 root_id=root_id,
                 expected_subtree_ids=frozenset({norm_sid}),
@@ -554,7 +561,8 @@ class SessionRetention:
                 expected_owned_digest=record.member_owned_digests.get(norm_sid, ""),
                 packed_row_hashes=record.packed_row_hashes,
                 io_lock_factory=archive.io_lock,
-                member_index_snapshots=dict(record.member_index_snapshots),
+                member_index_snapshot=member_snapshot,
+                require_search_index_snapshot=index_enabled,
             )
             try:
                 delete_fn: Any = self._delete_session

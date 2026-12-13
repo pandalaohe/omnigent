@@ -5185,9 +5185,10 @@ class SqlSessionSearchIndex(OmnigentBase):
         ),
         Index(
             "ix_session_search_dirty",
-            "workspace_id",
             "digest_dirty",
+            "storage_tier",
             "updated_at",
+            "workspace_id",
             postgresql_where=text("digest_dirty = true"),
             sqlite_where=text("digest_dirty = 1"),
         ),

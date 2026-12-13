@@ -358,11 +358,16 @@ export function ArchiveLibraryRail({
           agentOptions={agentOptions}
           onChange={changeView}
         />
-        <div className="flex h-6 shrink-0 items-center border-b px-2 text-sm text-muted-foreground">
+        <div className="flex min-h-6 shrink-0 items-center justify-between gap-2 border-b px-2 text-sm text-muted-foreground">
           <span>
             {archived.length} sessions
             {view.searchScope === "content" && debouncedQuery ? " · content matches" : ""}
           </span>
+          {archivedQuery.data?.coldSearchUnavailable && (
+            <span className="truncate text-[11px] text-amber-600 dark:text-amber-400">
+              Cold search unavailable (hot sessions only)
+            </span>
+          )}
         </div>
         <div
           ref={listRef}
@@ -457,73 +462,81 @@ export function ArchiveLibraryRail({
                         : ""}
                     </span>
                   </button>
-                  <div className="hidden shrink-0 items-center pr-1 md:flex">
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <span className="inline-flex">
+                  {conversation.storage_tier !== "cold" && (
+                    <>
+                      <div className="hidden shrink-0 items-center pr-1 md:flex">
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <span className="inline-flex">
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon-sm"
+                                className="max-md:size-11"
+                                aria-label="Unarchive session"
+                                disabled={busy}
+                                onClick={() =>
+                                  archive.mutate({ id: conversation.id, archived: false })
+                                }
+                              >
+                                <ArchiveRestoreIcon className="size-4" />
+                              </Button>
+                            </span>
+                          </TooltipTrigger>
+                          <TooltipContent>Unarchive</TooltipContent>
+                        </Tooltip>
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <span className="inline-flex">
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon-sm"
+                                className="max-md:size-11"
+                                aria-label="Delete archived session"
+                                disabled={busy}
+                                onClick={() => setDeleteTarget(conversation)}
+                              >
+                                <Trash2Icon className="size-4 text-destructive" />
+                              </Button>
+                            </span>
+                          </TooltipTrigger>
+                          <TooltipContent>Delete permanently</TooltipContent>
+                        </Tooltip>
+                      </div>
+                      <DropdownMenu>
+                        <DropdownMenuTrigger asChild>
                           <Button
                             type="button"
                             variant="ghost"
                             size="icon-sm"
-                            className="max-md:size-11"
-                            aria-label="Unarchive session"
+                            className="mr-1 size-11 shrink-0 md:hidden"
+                            aria-label="Archived session actions"
                             disabled={busy}
-                            onClick={() => archive.mutate({ id: conversation.id, archived: false })}
+                          >
+                            <EllipsisVerticalIcon className="size-4" />
+                          </Button>
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end">
+                          <DropdownMenuItem
+                            onSelect={() =>
+                              archive.mutate({ id: conversation.id, archived: false })
+                            }
                           >
                             <ArchiveRestoreIcon className="size-4" />
-                          </Button>
-                        </span>
-                      </TooltipTrigger>
-                      <TooltipContent>Unarchive</TooltipContent>
-                    </Tooltip>
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <span className="inline-flex">
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="icon-sm"
-                            className="max-md:size-11"
-                            aria-label="Delete archived session"
-                            disabled={busy}
-                            onClick={() => setDeleteTarget(conversation)}
+                            Unarchive
+                          </DropdownMenuItem>
+                          <DropdownMenuItem
+                            variant="destructive"
+                            onSelect={() => setDeleteTarget(conversation)}
                           >
-                            <Trash2Icon className="size-4 text-destructive" />
-                          </Button>
-                        </span>
-                      </TooltipTrigger>
-                      <TooltipContent>Delete permanently</TooltipContent>
-                    </Tooltip>
-                  </div>
-                  <DropdownMenu>
-                    <DropdownMenuTrigger asChild>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon-sm"
-                        className="mr-1 size-11 shrink-0 md:hidden"
-                        aria-label="Archived session actions"
-                        disabled={busy}
-                      >
-                        <EllipsisVerticalIcon className="size-4" />
-                      </Button>
-                    </DropdownMenuTrigger>
-                    <DropdownMenuContent align="end">
-                      <DropdownMenuItem
-                        onSelect={() => archive.mutate({ id: conversation.id, archived: false })}
-                      >
-                        <ArchiveRestoreIcon className="size-4" />
-                        Unarchive
-                      </DropdownMenuItem>
-                      <DropdownMenuItem
-                        variant="destructive"
-                        onSelect={() => setDeleteTarget(conversation)}
-                      >
-                        <Trash2Icon className="size-4" />
-                        Delete this session
-                      </DropdownMenuItem>
-                    </DropdownMenuContent>
-                  </DropdownMenu>
+                            <Trash2Icon className="size-4" />
+                            Delete this session
+                          </DropdownMenuItem>
+                        </DropdownMenuContent>
+                      </DropdownMenu>
+                    </>
+                  )}
                 </div>
               );
             })

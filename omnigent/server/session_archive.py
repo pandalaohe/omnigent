@@ -45,6 +45,8 @@ from omnigent.db.db_models import (
     SqlConversation,
     SqlPreference,
     SqlProject,
+    SqlSessionSearchIndex,
+    SqlUser,
     Uuid16,
     uuid_to_bytes,
     workspace_scope,
@@ -58,6 +60,7 @@ from omnigent.db.utils import (
     now_epoch,
 )
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.server.auth import LEVEL_OWNER
 from omnigent.server.session_archive_tables import (
     PACKED_TABLE_ORDER,
     SESSION_TABLES,
@@ -1368,11 +1371,6 @@ class ColdArchive:
         with self._publish_lock():
             self._append_event_locked(record, kind, detail)
 
-    def load_pack_digests(self, record: PackRecord) -> tuple[dict[str, str], frozenset[str]]:
-        """Compute owned-row digests and packed row hashes from a verified pack file."""
-        digests, row_hashes, _snapshots = self.load_pack_digests_and_snapshots(record)
-        return digests, row_hashes
-
     def load_pack_digests_and_snapshots(
         self, record: PackRecord
     ) -> tuple[dict[str, str], frozenset[str], dict[str, Any]]:
@@ -1432,10 +1430,10 @@ class ColdArchive:
         return digests, row_hashes, snapshots
 
     def reconcile_search_index(self, workspace_id: int) -> dict[str, Any]:
-        """Retire cold ``session_search_index`` rows whose pack files are gone on disk.
+        """Retire cold ``session_search_index`` rows whose member/month packs are gone on disk.
 
         Strictly requires ``self.state().status == "ready"`` (verified archive marker UUID)
-        so an unmounted or wrong disk can never wipe cold index rows.
+        and fails closed if any month directory or manifest cannot be read safely.
         """
         current_state = self.state()
         if current_state.status != "ready":
@@ -1445,25 +1443,60 @@ class ColdArchive:
                 "detail": current_state.detail,
                 "retired_count": 0,
             }
+        live_cold_members: set[tuple[str, str]] = set()
         live_roots: set[str] = set()
-        for month, month_dir in self._iter_month_dirs(workspace_id):
-            for rec in self._read_manifest_records(workspace_id, month, month_dir):
-                if rec.path.is_symlink() or not rec.path.is_file():
-                    continue
-                if rec.status in ("deleted", "interrupted", "packed", "restored"):
-                    live_roots.add(rec.root_id)
-        retired = self._store.search_index.reconcile_cold_rows(workspace_id, frozenset(live_roots))
+        scan_started_at = now_epoch()
+        try:
+            with self._publish_lock():
+                for month, month_dir in self._iter_month_dirs(workspace_id, strict_errors=True):
+                    for rec in self._read_manifest_records(
+                        workspace_id, month, month_dir, strict_errors=True
+                    ):
+                        if rec.path.is_symlink() or not rec.path.is_file():
+                            continue
+                        if rec.status in ("deleted", "interrupted", "packed", "restored"):
+                            live_roots.add(rec.root_id)
+                            for mid in rec.member_ids:
+                                live_cold_members.add((normalize_root_id(mid), rec.month))
+        except (OSError, ColdArchiveError) as exc:
+            return {
+                "status": "blocked",
+                "reason": "manifest_read_error",
+                "detail": str(exc),
+                "retired_count": 0,
+            }
+        retired = self._store.search_index.reconcile_cold_rows(
+            workspace_id,
+            frozenset(live_cold_members),
+            max_packed_at=scan_started_at,
+        )
         return {
             "status": "ok",
             "retired_count": retired,
             "live_root_count": len(live_roots),
         }
 
-    def _iter_month_dirs(self, workspace_id: int) -> list[tuple[str, Path]]:
+    def _iter_month_dirs(
+        self, workspace_id: int, *, strict_errors: bool = False
+    ) -> list[tuple[str, Path]]:
+        if self._root is None:
+            if strict_errors:
+                raise ColdArchiveError("session_archive_dir is unset")
+            return []
+        root_resolved = self._root.resolve()
+        raw_ws_dir = self._root / f"w{workspace_id}"
+        if not os.path.lexists(raw_ws_dir):
+            return []
         ws_dir = self._safe_ws_dir(workspace_id)
         if ws_dir is None:
+            if strict_errors:
+                raise ColdArchiveError("Archive workspace directory missing or unsafe")
             return []
         ws_resolved = ws_dir.resolve()
+        if not ws_resolved.is_relative_to(root_resolved):
+            if strict_errors:
+                raise ColdArchiveError("Archive workspace directory escapes archive root")
+            return []
         found: list[tuple[str, Path]] = []
         for entry in ws_dir.iterdir():
             if entry.is_symlink() or not entry.is_dir():
@@ -1477,21 +1510,38 @@ class ColdArchive:
         return found
 
     def _read_manifest_records(
-        self, workspace_id: int, month: str, month_dir: Path
+        self,
+        workspace_id: int,
+        month: str,
+        month_dir: Path,
+        *,
+        strict_errors: bool = False,
     ) -> list[PackRecord]:
         ws_dir = self._safe_ws_dir(workspace_id)
         if ws_dir is None:
+            if strict_errors:
+                raise ColdArchiveError("Archive workspace directory missing or unsafe")
             return []
         ws_resolved = ws_dir.resolve()
         if month_dir.is_symlink() or not month_dir.is_dir():
+            if strict_errors:
+                raise ColdArchiveError(f"Month directory {month_dir} is invalid")
             return []
         month_resolved = month_dir.resolve()
         if not month_resolved.is_relative_to(ws_resolved):
+            if strict_errors:
+                raise ColdArchiveError(f"Month directory {month_dir} escapes workspace root")
             return []
         manifest_path = month_dir / MANIFEST_FILENAME
+        if not os.path.lexists(manifest_path):
+            return []
         if manifest_path.is_symlink() or not manifest_path.is_file():
+            if strict_errors:
+                raise ColdArchiveError(f"Manifest {manifest_path} is a symlink or non-file")
             return []
         if not manifest_path.resolve().is_relative_to(month_resolved):
+            if strict_errors:
+                raise ColdArchiveError(f"Manifest {manifest_path} escapes month directory")
             return []
         by_gen: dict[str, dict[str, Any]] = {}
         order: list[str] = []
@@ -1499,7 +1549,9 @@ class ColdArchive:
             rfd = _open_nofollow(manifest_path, os.O_RDONLY)
             with os.fdopen(rfd, "rb") as handle:
                 raw_bytes = handle.read()
-        except (OSError, ColdArchiveError):
+        except (OSError, ColdArchiveError) as exc:
+            if strict_errors:
+                raise ColdArchiveError(f"Failed reading manifest {manifest_path}: {exc}") from exc
             return []
         for raw_line in raw_bytes.split(b"\n"):
             stripped = raw_line.strip(b" \t\r")
@@ -1912,6 +1964,37 @@ class ColdArchive:
                         code=ErrorCode.CONFLICT,
                     )
                 skipped_live_members = sorted(live_now)
+                existing_cold_owners: dict[str, str | None] = {
+                    normalize_root_id(sid): oid
+                    for sid, oid in session.execute(
+                        select(
+                            SqlSessionSearchIndex.session_id,
+                            SqlSessionSearchIndex.owner_id,
+                        ).where(
+                            SqlSessionSearchIndex.workspace_id == workspace_id,
+                            SqlSessionSearchIndex.session_id.in_(sorted(to_restore_now)),
+                        )
+                    ).all()
+                }
+                perm_uids = sorted(
+                    {
+                        str(row_dict.get("user_id"))
+                        for _rec, typed_rows, _blobs in parsed_generations
+                        for row_dict in typed_rows.get("session_permissions") or ()
+                        if row_dict.get("user_id")
+                    }
+                )
+                deleted_users: set[str] = set()
+                if perm_uids:
+                    deleted_users = set(
+                        session.scalars(
+                            select(SqlUser.id).where(
+                                SqlUser.workspace_id == workspace_id,
+                                SqlUser.id.in_(perm_uids),
+                                SqlUser.deleted_at.is_not(None),
+                            )
+                        ).all()
+                    )
 
                 for rec, typed_rows, _blobs in parsed_generations:
                     supplied_now = {
@@ -1943,6 +2026,20 @@ class ColdArchive:
                             ).first()
                             if exists is not None:
                                 continue
+                            if table_name == "session_permissions":
+                                perm_uid = str(row_to_insert.get("user_id") or "")
+                                perm_sid = normalize_root_id(
+                                    str(row_to_insert.get("conversation_id") or "")
+                                )
+                                perm_level = int(row_to_insert.get("level") or 0)
+                                if perm_uid in deleted_users:
+                                    continue
+                                if (
+                                    perm_level >= LEVEL_OWNER
+                                    and perm_sid in existing_cold_owners
+                                    and existing_cold_owners[perm_sid] is None
+                                ):
+                                    continue
                             if table_name == "conversations":
                                 sid = normalize_root_id(str(row_to_insert["id"]))
                                 row_to_insert["deletion_claim_token"] = None

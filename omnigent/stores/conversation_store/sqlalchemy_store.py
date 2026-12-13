@@ -14197,6 +14197,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 expected_owned_counts=verified_counts,
                 allowed_row_hashes=allowed_hashes,
             )
+            if self._conv_engine is self._engine and retention_guard is None:
+                self.search_index.delete_sessions_in_tx(ap_sess, workspace_id, subtree_ids)
             cleaned_omnigent_atomically = False
             if retention_guard is not None and verified_counts is not None:
                 # Capture host_ids BEFORE deleting omnigent_conversation_metadata so
@@ -14325,11 +14327,15 @@ class SqlAlchemyConversationStore(ConversationStore):
                     for host in ap_hosts:
                         delete_unused_host_in_session(ap_sess, host)
 
-                if retention_guard.member_index_snapshots:
-                    for sid in subtree_ids:
-                        snap = retention_guard.member_index_snapshots.get(uuid_to_bytes(sid).hex())
-                        if snap is not None:
-                            self.search_index.mark_member_cold_in_tx(ap_sess, snap)
+                if retention_guard.member_index_snapshot is not None:
+                    self.search_index.mark_member_cold_in_tx(
+                        ap_sess, retention_guard.member_index_snapshot
+                    )
+                elif retention_guard.require_search_index_snapshot and self.search_index.enabled:
+                    raise RetentionGuardError(
+                        "missing_index_snapshot",
+                        "Cold search index snapshot missing for guarded retention delete",
+                    )
 
                 cleaned_omnigent_atomically = True
             return subtree_ids, retained_tasks, cleaned_omnigent_atomically
