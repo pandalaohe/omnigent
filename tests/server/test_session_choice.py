@@ -4350,7 +4350,7 @@ def test_cxrouter_live_route_meters_on_official_and_falls_back_to_krill():
         balanced_settings,
         "debug",
         bal_req,
-        {"krill": krill_ok, "codex-pro": official_low, "claude": claude_ok},
+        {"krill": krill_ok, "codex-pro": official_low, "claude:claude-sonnet": claude_ok},
         {},
         {},
         {},
@@ -4361,14 +4361,18 @@ def test_cxrouter_live_route_meters_on_official_and_falls_back_to_krill():
     assert (prefers_claude.outcome, prefers_claude.link.agent_id, prefers_claude.pool) == (
         "pick",
         "claude",
-        "claude",
+        "claude:claude-sonnet",
     )
 
     prefers_official = choose(
         balanced_settings,
         "debug",
         bal_req,
-        {"krill": krill_low_reading, "codex-pro": official_ok, "claude": claude_tight},
+        {
+            "krill": krill_low_reading,
+            "codex-pro": official_ok,
+            "claude:claude-sonnet": claude_tight,
+        },
         {},
         {},
         {},
@@ -4388,7 +4392,7 @@ def test_unmetered_non_codex_link_keeps_link_max_running_over_derived_pool_cap()
         {
             "defaultWorkType": "work",
             "workTypes": [{"id": "work", "label": "Work", "ifFull": "queue"}],
-            "limits": {"claude": {"maxRunning": 3}},
+            "limits": {"claude:claude-sonnet": {"maxRunning": 3}},
             "hosts": {
                 "host-a": {
                     "work": [
@@ -4414,9 +4418,50 @@ def test_unmetered_non_codex_link_keeps_link_max_running_over_derived_pool_cap()
         products={"claude-agent": "claude"},
         harnesses={"claude-agent": "claude-code"},
     )
-    held = choose(settings, "work", req, {}, {"claude": ("child-1",)}, {}, {}, {}, now=NOW)
+    held = choose(
+        settings,
+        "work",
+        req,
+        {},
+        {"claude:claude-sonnet": ("child-1",)},
+        {},
+        {},
+        {},
+        now=NOW,
+    )
     assert held.outcome == "hold"
     assert [(s.why, s.running) for s in held.skipped] == [("busy", ("child-1",))]
+
+
+def test_pool_of_session_keeps_admitted_live_pool_after_slot_marker_cleared():
+    import json
+
+    settings = parse_session_choice(
+        {"codexRoutePools": {"cxrouter": "krill", "official": "codex-pro"}}
+    )
+    # Runner live-status reporting strips SLOT_LABEL; the recorded admission pool remains
+    # authoritative for the admitted model while changing model_override still re-derives.
+    running_conv = Conversation(
+        id="child-live",
+        created_at=NOW,
+        updated_at=NOW,
+        root_conversation_id="child-live",
+        model_override="cxrouter/gpt-6.2-sol",
+        reported_model="gpt-6.2-sol",
+        labels={
+            CHOICE_LABEL: json.dumps(
+                {
+                    "outcome": "pick",
+                    "pool": "codex-pro",
+                    "poolRoute": '["host-a", "codex-native", "codex-pro"]',
+                    "model": "cxrouter/gpt-6.2-sol",
+                }
+            )
+        },
+    )
+    assert pool_of_session(running_conv, settings, product="codex") == "codex-pro"
+    switched = running_conv.model_copy(update={"model_override": "cxrouter/gpt-5.4"})
+    assert pool_of_session(switched, settings, product="codex") == "krill"
 
 
 def test_drain_lock_continuing_on_fallback_refreshes_pool_and_route():
@@ -4474,7 +4519,7 @@ def test_drain_lock_continuing_on_fallback_refreshes_pool_and_route():
             **raw,
             "limits": {
                 **raw["limits"],
-                "claude": {"reserve": {"mode": "total", "window": "7d", "pct": 10}},
+                "claude:claude-opus": {"reserve": {"mode": "total", "window": "7d", "pct": 10}},
             },
         }
     )
@@ -4528,7 +4573,7 @@ def test_drain_lock_continuing_on_fallback_refreshes_pool_and_route():
         settings_with_claude,
         "debug",
         req,
-        {"claude": claude_low, "codex-pro": official_ok, "krill": krill_ok},
+        {"claude:claude-opus": claude_low, "codex-pro": official_ok, "krill": krill_ok},
         {},
         {},
         {},
@@ -4547,7 +4592,7 @@ def test_drain_lock_continuing_on_fallback_refreshes_pool_and_route():
         settings_with_claude,
         "debug",
         req,
-        {"claude": claude_low, "codex-pro": official_reserved, "krill": krill_ok},
+        {"claude:claude-opus": claude_low, "codex-pro": official_reserved, "krill": krill_ok},
         {},
         {},
         {},

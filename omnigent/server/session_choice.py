@@ -117,6 +117,7 @@ class _DocumentModel(BaseModel):
 class Link(_DocumentModel):
     _model_resolution: ModelResolution | None = PrivateAttr(default=None)
     _bound_pool: str | None = PrivateAttr(default=None)
+    _bound_raw_pool: str | None = PrivateAttr(default=None)
     _bound_routes: tuple[str, ...] = PrivateAttr(default=())
     agent_id: Annotated[StrictStr, Field(alias="agent", min_length=1)]
     model: StrictStr | None = None
@@ -946,6 +947,8 @@ def cxrouter_pool_candidates(
     """
     product = request.products.get(link.agent_id, link.agent_id)
     configured_pool = pool_of(settings, link, product, request.provider_groups)
+    if link._bound_pool is not None:
+        return ((configured_pool, link._bound_raw_pool or link._bound_pool),)
     saved = link._model_resolution.saved if link._model_resolution else link.model
     configured_raw = pool_of(settings, link.model_copy(update={"model": saved}), product)
     configured = (configured_pool, configured_raw)
@@ -1015,9 +1018,16 @@ def pool_of_session(
     record = decode_json_labels(session.labels, CHOICE_LABEL)
     saved_pool = record.get("pool") if isinstance(record, dict) else None
     saved_model = record.get("model") if isinstance(record, dict) else None
+    saved_outcome = record.get("outcome") if isinstance(record, dict) else None
+    saved_route = record.get("poolRoute") if isinstance(record, dict) else None
+    admitted = (
+        session.labels.get(SLOT_LABEL, "").startswith(("queued@", "admitted@", "releasing@"))
+        or (isinstance(saved_route, str) and bool(saved_route))
+        or saved_outcome == "pick"
+    )
     if (
         isinstance(saved_pool, str)
-        and session.labels.get(SLOT_LABEL, "").startswith(("queued@", "admitted@", "releasing@"))
+        and admitted
         and (session.model_override is None or session.model_override == saved_model)
     ):
         return canonical_pool(saved_pool, groups or {})
@@ -1491,6 +1501,7 @@ def candidate_lines(
         )
         readings = readings.for_routes(routes)
     configured_pool = pool_of(settings, link, product, request.provider_groups)
+    effective_raw = raw_pool_override if raw_pool_override is not None else link._bound_raw_pool
     limits = [
         _pool_limits_for(
             settings,
@@ -1500,11 +1511,11 @@ def candidate_lines(
             pool=pool
             if pool_override is not None
             and (
-                raw_pool_override is not None
+                effective_raw is not None
                 or canonical_pool(pool_override, request.provider_groups) != configured_pool
             )
             else None,
-            raw_pool=raw_pool_override,
+            raw_pool=effective_raw,
         )
     ]
     if settings.schema_version == 2:
@@ -1552,13 +1563,14 @@ def _legacy_max_running(
         pool_override is not None
         and canonical_pool(pool_override, groups or {}) != configured_pool
     )
+    effective_raw = raw_pool_override if raw_pool_override is not None else link._bound_raw_pool
     legacy = _pool_limits_for(
         settings,
         link,
         product,
         groups or {},
-        pool=pool_override if (overridden_pool or raw_pool_override is not None) else None,
-        raw_pool=raw_pool_override,
+        pool=pool_override if (overridden_pool or effective_raw is not None) else None,
+        raw_pool=effective_raw,
     )
     cap = legacy.max_running if link.meter else link.max_running
     if (
@@ -2078,6 +2090,7 @@ def evaluate_candidate_limits(
     user_named=False,
     cooldowns: Mapping[str, float] | None = None,
     include_admission_and_cooldown: bool = False,
+    check_running: bool = True,
     pool_caps: Mapping[str, int] | None = None,
 ) -> tuple[Skipped | None, str, str | None, tuple[tuple[TileLimits, TileLine], ...]]:
     link = _candidate_link(settings, link, request)
@@ -2093,6 +2106,7 @@ def evaluate_candidate_limits(
         now,
         user_named=user_named,
         include_admission_and_cooldown=include_admission_and_cooldown,
+        check_running=check_running,
         pool_caps=pool_caps,
     )
 

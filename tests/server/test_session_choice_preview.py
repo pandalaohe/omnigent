@@ -1657,12 +1657,16 @@ async def test_cxrouter_live_route_diagnostics_and_candidate_preview_name_judged
     assert notice_fb.json()["pool"] == "krill"
     assert "warn" in (notice_fb.json()["notice"] or "")
 
-    # 3. Default work type reserve-exempt on official -> v1 /notice stays on codex-pro.
+    # 3. Default work type reserve-exempt on official -> schema v1 /notice stays on codex-pro
+    # and resolves control model mappings before enumerating candidate pools.
     from omnigent.models.model_reference import provider_groups
     from omnigent.server.session_choice import state_for
 
     exempt_doc = (await env.client.get(URL)).json()
     exempt_settings = exempt_doc["settings"]
+    exempt_settings["schemaVersion"] = 1
+    exempt_settings["defaultWorkType"] = "debug"
+    exempt_settings["limitRules"] = []
     exempt_settings["limits"]["codex-pro"]["reserveExempt"] = ["debug"]
     save_exempt = await env.client.put(
         URL,
@@ -1677,21 +1681,64 @@ async def test_cxrouter_live_route_diagnostics_and_candidate_preview_name_judged
     assert notice_exempt.json()["pool"] == "codex-pro"
     assert "7d" in (notice_exempt.json()["notice"] or "")
 
-    # 4. Cooldown keeps skipped[].pool on codex-pro; aliased limits match legacyChecks & lines.
+    orig_read_controls = env.prefs.read_agent_controls
+    monkeypatch.setattr(
+        env.prefs,
+        "read_agent_controls",
+        lambda *_args: (
+            {
+                "version": 1,
+                "agents": {
+                    "codex-native": {
+                        "model": {"map": {"krill/gpt-6.2-sol": "cxrouter/gpt-6.2-sol"}}
+                    }
+                },
+            },
+            False,
+        ),
+    )
+    notice_mapped = await env.client.get(
+        URL + "/notice",
+        params={"host_id": HOST, "agent_id": env.agent, "model": "krill/gpt-6.2-sol"},
+    )
+    assert notice_mapped.status_code == 200, notice_mapped.text
+    assert notice_mapped.json()["pool"] == "codex-pro"
+    monkeypatch.setattr(env.prefs, "read_agent_controls", orig_read_controls)
+
+    # 4. Cooldown keeps skipped[].pool canonical; aliased raw limits match legacyChecks & lines.
     groups = provider_groups([("codex-pro", "official-alias")])
     monkeypatch.setattr(
         "omnigent.server.session_choice_runtime.read_provider_groups", lambda *a: groups
     )
-    state_for(env.app).cooldowns[(OWNER, "codex-pro")] = now + 300
+    service.report_account(
+        OWNER,
+        "codex:codex-pro",
+        usage_report(
+            account_product="codex",
+            observed_at=now + 2,
+            windows=[
+                {
+                    "id": "7d",
+                    "kind": "weekly",
+                    "percent_used": 90.0,
+                    "window_minutes": 7 * 1440,
+                    "resets_at": now + 86400,
+                }
+            ],
+        ),
+        now=now + 2,
+    )
+    state_for(env.app).cooldowns[(OWNER, "codex:codex-pro")] = now + 300
     alias_doc = (await env.client.get(URL)).json()
     alias_settings = alias_doc["settings"]
-    alias_settings["codexRoutePools"] = {"cxrouter": "krill", "official": "official-alias"}
+    alias_settings["schemaVersion"] = 2
+    alias_settings["codexRoutePools"] = {"cxrouter": "krill", "official": "codex:official-alias"}
     alias_settings["limits"] = {
-        "official-alias": {
+        "codex:official-alias": {
             "reserve": {"mode": "daily", "window": "7d", "pct": 30},
             "reserveExempt": ["debug"],
         },
-        "codex-pro": {"reserve": {"mode": "total", "window": "7d", "pct": 1}},
+        "codex:codex-pro": {"reserve": {"mode": "total", "window": "7d", "pct": 1}},
         "krill": {"reserve": {"mode": "total", "window": "card", "pct": 4}},
     }
     save_alias = await env.client.put(
@@ -1699,11 +1746,11 @@ async def test_cxrouter_live_route_diagnostics_and_candidate_preview_name_judged
         json={"settings": alias_settings, "expected_revision": alias_doc["revision"]},
     )
     assert save_alias.status_code == 200, save_alias.text
-    # With 10% left and 1 day remaining, official-alias daily pct=30% is warn (exempt -> cooldown),
-    # whereas canonical codex-pro total pct=1% would report ok.
+    # At 10% left and 1 day left, codex:official-alias daily pct=30% warns (exempt -> cooldown),
+    # whereas canonical codex:codex-pro total pct=1% would report ok.
     scoped_cooled = await env.client.get(URL, params={"target_host": HOST, "profile": "debug"})
     assert scoped_cooled.status_code == 200, scoped_cooled.text
     cooled_skipped = scoped_cooled.json()["selection"]["skipped"][0]
-    assert (cooled_skipped["why"], cooled_skipped["pool"]) == ("cooldown", "codex-pro")
+    assert (cooled_skipped["why"], cooled_skipped["pool"]) == ("cooldown", "codex:codex-pro")
     assert cooled_skipped["legacyChecks"]["limits"]["reserve"]["pct"] == 30
     assert cooled_skipped["lines"][0]["state"] == "warn"

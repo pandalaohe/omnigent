@@ -378,11 +378,12 @@ def create_session_choice_router(
         from omnigent.server.session_choice import (
             Link,
             WorkType,
-            _evaluate_candidate_limits,
             _pool_limits_for,
+            evaluate_candidate_limits,
             pool_limits,
             pool_of_session,
             resolve_work_type,
+            resolved_link,
         )
         from omnigent.server.session_choice_preview import read_preview_settings
         from omnigent.server.session_choice_runtime import context_request, inputs
@@ -421,7 +422,19 @@ def create_session_choice_router(
         if not active_on(settings, host_id):
             return {"notice": None}
         context = await context_request(
-            request.app, owner, host_id, settings, None, preview=True, load_controls=True
+            request.app,
+            owner,
+            host_id,
+            settings,
+            None,
+            preview=True,
+            load_controls=True,
+            additional_agents=(agent_id,),
+        )
+        resolved = (
+            resolved_link(settings, Link(agent=agent_id, model=model), context)
+            if model is not None
+            else Link(agent=agent_id, model=None)
         )
         session = Conversation(
             id="",
@@ -429,7 +442,7 @@ def create_session_choice_router(
             updated_at=0,
             root_conversation_id="",
             agent_id=agent_id,
-            model_override=model,
+            model_override=resolved.model,
         )
         pool = await asyncio.to_thread(
             pool_of_session,
@@ -448,18 +461,16 @@ def create_session_choice_router(
             if settings.work_types
             else (WorkType(id="work", label="Work"), ())
         )
-        _, pool, raw_pool, lines = _evaluate_candidate_limits(
+        _, pool, raw_pool, lines = evaluate_candidate_limits(
             settings,
             work,
-            Link(agent=agent_id, model=model, meter=pool),
+            Link(agent=agent_id, model=resolved.model, meter=pool),
             context,
             readings,
             {},
             floors,
-            {},
             now,
             check_running=False,
-            include_admission_and_cooldown=False,
         )
         reading = readings.get(pool)
         limits, line = (
