@@ -247,6 +247,7 @@ from omnigent.server.server_config import (
     RESTRICT_TO_AGENT_NAMES_KEY,
     PickerCuration,
 )
+from omnigent.server.session_auto_archive import SessionAutoArchive
 from omnigent.server.session_collab import session_peer_enabled
 from omnigent.server.session_instructions import register_session_instructions_provider
 from omnigent.server.session_retention import SessionRetention
@@ -3474,6 +3475,10 @@ def create_app(
         if session_retention is not None:
             await session_retention.start()
 
+        session_auto_archive = getattr(app_inst.state, "session_auto_archive", None)
+        if session_auto_archive is not None:
+            await session_auto_archive.start()
+
         peer_sweeper = getattr(app_inst.state, "peer_sweeper", None)
         if peer_sweeper is not None:
             await peer_sweeper.start(app_inst)
@@ -3634,6 +3639,8 @@ def create_app(
             await attachment_archive_cleanup.shutdown()
             if session_retention is not None:
                 await session_retention.shutdown()
+            if session_auto_archive is not None:
+                await session_auto_archive.shutdown()
             metrics_publish_task.cancel()
             with suppress(asyncio.CancelledError):
                 await metrics_publish_task
@@ -6889,9 +6896,14 @@ def create_app(
             artifact_store=artifact_store,
         )
         app.state.session_retention = session_retention
+        # Idle auto-archive shares the cold-archive admin surface: it is the
+        # backstop that moves sessions nobody archived into the archivable set.
+        session_auto_archive = SessionAutoArchive(conversation_store, data_dir=resolve_data_dir)
+        app.state.session_auto_archive = session_auto_archive
         app.include_router(
             create_session_archive_router(
                 session_retention,
+                auto_archive=session_auto_archive,
                 auth_provider=auth_provider,
                 permission_store=permission_store,
             ),

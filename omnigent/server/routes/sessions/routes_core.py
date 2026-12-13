@@ -231,6 +231,7 @@ from omnigent.server.routes._session_create_validation import (
 from omnigent.server.routes._sessions.common import (
     _ARCHIVE_EXEMPT_SINCE_LABEL_KEY,
     _ARCHIVE_REASON_HOST_OFFLINE,
+    _ARCHIVE_REASON_IDLE_AUTO_ARCHIVE,
     _ARCHIVE_REASON_LABEL_KEY,
     _ARCHIVED_BY_LABEL_KEY,
     _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY,
@@ -1603,6 +1604,16 @@ async def apply_session_archive_transition(
                         session_id,
                         {_ARCHIVE_EXEMPT_SINCE_LABEL_KEY: str(exempt_host.updated_at)},
                     )
+            # An idle auto-archive left its provenance behind; a restored row
+            # must not keep reading as auto-archived. The transition above
+            # already moved updated_at, so the row gets a fresh full window.
+            if updated.labels.get(_ARCHIVE_REASON_LABEL_KEY) == _ARCHIVE_REASON_IDLE_AUTO_ARCHIVE:
+                await asyncio.to_thread(
+                    conversation_store.delete_label, session_id, _ARCHIVE_REASON_LABEL_KEY
+                )
+                await asyncio.to_thread(
+                    conversation_store.delete_label, session_id, _ARCHIVED_BY_LABEL_KEY
+                )
     return update_result
 
 
