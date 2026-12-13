@@ -1943,11 +1943,6 @@ def create_scheduled_tasks_router(
             conversation_store=conversation_store,
             permission_store=permission_store,
         )
-        if cloned_from is None and body.run_placement == "under_lead":
-            raise OmnigentError(
-                "run_placement 'under_lead' is not supported",
-                code=ErrorCode.INVALID_INPUT,
-            )
         # Older runners used source_session_id only as a project prefill hint.
         # Normalize their authenticated caller stamp before validating history-copy semantics.
         if (
@@ -2010,6 +2005,20 @@ def create_scheduled_tasks_router(
         # A reminder runs where its session does, so one in a sandbox wakes that sandbox.
         joined_sandbox = await _reminder_session_sandbox(request, body, owner)
         execution_target = "managed_sandbox" if joined_sandbox else body.execution_target
+        if body.run_placement == "under_lead":
+            conflict = run_placement_ineligible_field(
+                project_id=project_id,
+                session_mode=body.session_mode,
+                execution_target=execution_target,
+                kind=body.kind,
+                source_session_id=body.source_session_id,
+                agent_id=body.agent_id,
+            )
+            if conflict is not None:
+                raise OmnigentError(
+                    f"run_placement 'under_lead' is incompatible with {conflict}",
+                    code=ErrorCode.INVALID_INPUT,
+                )
         (
             agent,
             workspace,
@@ -2814,11 +2823,6 @@ def create_scheduled_tasks_router(
             request, stored.session_id, stored.project_id, rrule=stored.rrule
         )
         _refuse_timer(stored)
-        if body.run_placement == "under_lead":
-            raise OmnigentError(
-                "run_placement 'under_lead' is not supported",
-                code=ErrorCode.INVALID_INPUT,
-            )
         _reject_proactive_agent(body.agent_id)
         existing = without_legacy_sandbox_workspace(stored)
         legacy_workspace = existing.workspace != stored.workspace

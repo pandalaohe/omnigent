@@ -451,6 +451,7 @@ class ServerInfoResponse(BaseModel):
     # Scheduled tasks accept ``session_mode`` and ``session_id``; older servers
     # reject them.
     scheduled_task_session_modes: bool = True
+    scheduled_task_run_placement: bool = True
     # Explicit null timezone requests the owner's recorded default; omission stays UTC.
     scheduled_task_default_timezone: bool = True
     # Scheduled tasks accept ``source_session_id``: each run starts from a copy
@@ -3745,6 +3746,26 @@ def create_app(
     # diagnostics can verify that the production app wires the route
     # and WSTunnelTransport to the same session registry.
     app.state.peer_message_store = peer_message_store
+    if scheduled_task_store is not None and peer_message_store is not None:
+        from omnigent.server.scheduled.lead_notice import queue_lead_notice
+        from omnigent.stores.peer_message_store.sqlalchemy_store import SqlAlchemyPeerMessageStore
+        from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
+            SqlAlchemyScheduledTaskStore,
+        )
+
+        if (
+            resolved_feature_flags.enabled(Feature.SESSION_PEER_MESSAGING)
+            and isinstance(scheduled_task_store, SqlAlchemyScheduledTaskStore)
+            and isinstance(peer_message_store, SqlAlchemyPeerMessageStore)
+            and scheduled_task_store.storage_location == peer_message_store.storage_location
+        ):
+            scheduled_task_store.run_completion_hook = partial(
+                queue_lead_notice,
+                conversations=conversation_store,
+                permissions=permission_store,
+                preferences=user_preferences_store,
+                peers=peer_message_store,
+            )
     app.state.runner_exit_reports = runner_exit_reports
     app.state.tunnel_registry = tunnel_registry
     app.state.runner_router = runner_router

@@ -4233,6 +4233,113 @@ describe("shouldGuardDialogDismiss (backdrop click closes; dropdown-dismiss guar
   });
 });
 
+describe("CreateScheduledTaskDialog run placement", () => {
+  const projects = [{ id: "ops", name: "Operations", icon: null }];
+  const info = {
+    scheduled_task_projects: true,
+    scheduled_task_session_modes: true,
+    scheduled_task_run_placement: true,
+  };
+
+  beforeEach(() => {
+    vi.mocked(useProjects).mockReturnValue({
+      data: projects,
+      isSuccess: true,
+    } as ReturnType<typeof useProjects>);
+  });
+
+  function openPlacement() {
+    closeTopLevelPopovers();
+    fireEvent.keyDown(screen.getByTestId("task-run-placement-trigger"), { key: "Enter" });
+  }
+
+  it("creates a task under the project's lead when selected", async () => {
+    render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        currentProjectName="Operations"
+        initialName="Morning brief"
+        initialPrompt="Summarize activity."
+      />,
+      { info },
+    );
+    expect(screen.getByText("Each run opens as its own session.")).toBeVisible();
+    openPlacement();
+    fireEvent.click(
+      screen.getByRole("menuitemradio", { name: "Under the project's lead session" }),
+    );
+    expect(screen.getByText(/With no eligible lead, it opens on its own/)).toBeVisible();
+    const submit = screen.getByTestId("create-scheduled-task-submit");
+    await waitFor(() => expect(submit).toBeEnabled());
+    fireEvent.click(submit);
+    await waitFor(() =>
+      expect(mutateAsync).toHaveBeenCalledWith(
+        expect.objectContaining({ runPlacement: "under_lead", projectId: "ops" }),
+      ),
+    );
+  });
+
+  it("saves separate when an under-lead task switches to one continued session", async () => {
+    render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        editingTask={scheduledTask({ projectId: "ops", runPlacement: "under_lead" })}
+      />,
+      { info },
+    );
+    expect(screen.getByTestId("task-run-placement-trigger")).toHaveTextContent("lead session");
+    closeTopLevelPopovers();
+    fireEvent.keyDown(screen.getByTestId("task-session-mode-trigger"), { key: "Enter" });
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "Continue one session" }));
+    expect(screen.queryByTestId("task-run-placement-field")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    expect(updateMutateAsync.mock.calls[0][0].input).toMatchObject({
+      sessionMode: "continue",
+      runPlacement: "separate",
+    });
+  });
+
+  it.each([
+    ["no project", { projectId: null }],
+    ["managed sandbox", { executionTarget: "managed_sandbox" }],
+    ["source history", { sourceSessionId: "source-session" }],
+    ["library agent", { agentId: "ca_library" }],
+  ] satisfies [string, Partial<ScheduledTasksApiModule.ScheduledTask>][])(
+    "hides the row for %s",
+    (_reason, overrides) => {
+      render(
+        <MemoryRouter>
+          <CreateScheduledTaskDialog
+            open
+            onOpenChange={vi.fn()}
+            editingTask={scheduledTask({ projectId: "ops", ...overrides })}
+          />
+        </MemoryRouter>,
+        { info: { ...info, managed_sandboxes_enabled: true } },
+      );
+      expect(screen.queryByTestId("task-run-placement-field")).not.toBeInTheDocument();
+    },
+  );
+
+  it("omits the field on an older server", async () => {
+    render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        editingTask={scheduledTask({ projectId: "ops" })}
+      />,
+      { info: { ...info, scheduled_task_run_placement: false } },
+    );
+    expect(screen.queryByTestId("task-run-placement-field")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    expect(updateMutateAsync.mock.calls[0][0].input).not.toHaveProperty("runPlacement");
+  });
+});
+
 describe("CreateScheduledTaskDialog session mode", () => {
   function renderWithSessionModes(
     editingTask?: ScheduledTasksApiModule.ScheduledTask,

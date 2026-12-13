@@ -336,7 +336,12 @@ def _fail_stale_run(run: SqlScheduledTaskRun, now: int) -> None:
     run.error = f"scheduled run did not reach a terminal state within {STALE_RUN_MAX_AGE_SECONDS}s"
 
 
-def _fail_stale_runs(session: Session, task: SqlScheduledTask, running_since: int) -> None:
+def _fail_stale_runs(
+    session: Session,
+    task: SqlScheduledTask,
+    running_since: int,
+    queue_completion: Callable[[Session, SqlScheduledTask | None, SqlScheduledTaskRun], None],
+) -> None:
     """Fail a page of the task's stale ``running`` runs, so the overlap check reads past them.
 
     The caller holds the task lock.
@@ -355,6 +360,7 @@ def _fail_stale_runs(session: Session, task: SqlScheduledTask, running_since: in
     for run in page:
         if _began(run) <= running_since:
             _fail_stale_run(run, timestamp)
+            queue_completion(session, task, run)
 
 
 def _has_unfinished_run(
@@ -828,6 +834,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         """
         super().__init__(storage_location)
         self._dispatch_enabled = False
+        self.run_completion_hook: (
+            Callable[[Session, ScheduledTaskRun, str, str | None], None] | None
+        ) = None
         self._trigger_poll_seconds: int | None = None
         self._engine = get_or_create_engine(storage_location)
         self._conversation_session_immediate = (
@@ -850,6 +859,17 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         )
 
     # ── Scheduled tasks ──────────────────────────────────────────
+
+    def _queue_run_completion(
+        self, session: Session, task: SqlScheduledTask | None, run: SqlScheduledTaskRun
+    ) -> None:
+        if (
+            self.run_completion_hook is not None
+            and task is not None
+            and run.conversation_id is not None
+            and run.status in _FINISHED_RUN_STATUSES
+        ):
+            self.run_completion_hook(session, _run_to_entity(run), task.name, task.user_id)
 
     def _write_with_target_lock(
         self,
@@ -1873,6 +1893,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                     # Apply the read-time backstop under the row lock; the next
                     # sweep removes the failed record like any other finished run.
                     _fail_stale_run(run, timestamp)
+                    self._queue_run_completion(session, task, run)
                 elif run.trigger_key is None or run.status not in _UNFINISHED_CLAIM_STATUSES:
                     session.delete(run)
             return cursor
@@ -1978,12 +1999,18 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
 
         def write(session: Session) -> ScheduledTaskRun:
             outcome, detail, code = status, error, error_code
-            if archived_target is not None:
+            task = None
+            if archived_target is not None or (
+                self.run_completion_hook is not None
+                and conversation_id is not None
+                and status in ("succeeded", "failed", "skipped")
+            ):
                 task = session.get(
                     SqlScheduledTask,
                     (current_workspace_id(), scheduled_task_id),
                     with_for_update=True,
                 )
+            if archived_target is not None:
                 outcome, detail, code = _archived_target_outcome(task, archived_target, error)
             row = SqlScheduledTaskRun(
                 id=run_id,
@@ -1998,6 +2025,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             )
             session.add(row)
             session.flush()
+            self._queue_run_completion(session, task, row)
             return _run_to_entity(row)
 
         return self._write_with_target_lock(
@@ -2254,6 +2282,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             row.error = error
             row.error_code = error_code
             result = _run_to_entity(row)
+            self._queue_run_completion(session, task, row)
             _purge_finished_deleted_task(session, task, row)
             return result
 
@@ -2291,7 +2320,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 SqlScheduledTask, (workspace_id, scheduled_task_id), with_for_update=True
             )
             if task is not None:
-                _fail_stale_runs(session, task, running_since)
+                _fail_stale_runs(session, task, running_since, self._queue_run_completion)
             # Still unknown past this page: unfinished for now, and the next check goes on.
             return (
                 _has_unfinished_run(session, workspace_id, scheduled_task_id, running_since)
@@ -2771,7 +2800,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 unfinished = _has_unfinished_run(session, row.workspace_id, row.id, running_since)
                 if unfinished is None:
                     # Stale runs may hide a newer one: clear a page and decide on a later poll.
-                    _fail_stale_runs(session, row, running_since)
+                    _fail_stale_runs(session, row, running_since, self._queue_run_completion)
                 if unfinished is not False:
                     # A run started after the scheduler looked, such as a retry another
                     # replica claimed, or the check can't tell yet.
@@ -2836,7 +2865,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 unfinished = _has_unfinished_run(session, row.workspace_id, row.id, running_since)
                 if unfinished is None:
                     # Stale runs may hide a newer one: clear a page and decide on a later poll.
-                    _fail_stale_runs(session, row, running_since)
+                    _fail_stale_runs(session, row, running_since, self._queue_run_completion)
                 if not unfinished:
                     # No run is known to be going; a later poll starts this occurrence.
                     return None
@@ -3017,7 +3046,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                     )
                     if unfinished is None:
                         # Stale runs may hide a newer one: clear a page, decide on a later poll.
-                        _fail_stale_runs(session, task, running_since)
+                        _fail_stale_runs(session, task, running_since, self._queue_run_completion)
                     if unfinished is not False:
                         # A run started since the scheduler looked, such as a retry on
                         # another replica, or the check can't tell yet.
@@ -3165,6 +3194,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             row.error = detail
             row.error_code = code
             result = _run_to_entity(row)
+            self._queue_run_completion(session, task, row)
             if retryable and status == "failed" and task is not None:
                 _schedule_retry(session, task, row, timestamp)
             if (

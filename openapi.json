@@ -15425,6 +15425,11 @@
             "title": "Scheduled Task Retries",
             "type": "boolean"
           },
+          "scheduled_task_run_placement": {
+            "default": true,
+            "title": "Scheduled Task Run Placement",
+            "type": "boolean"
+          },
           "scheduled_task_run_pull_requests": {
             "default": false,
             "title": "Scheduled Task Run Pull Requests",

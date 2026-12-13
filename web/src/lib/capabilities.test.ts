@@ -389,6 +389,11 @@ describe("resolveServerInfo scheduled_task_session_modes", () => {
   });
 });
 
+it.each([true, false, undefined])("parses run placement support (%s)", async (advertised) => {
+  const parsed = await probe({ scheduled_task_run_placement: advertised });
+  expect(parsed.scheduled_task_run_placement).toBe(advertised === true);
+});
+
 describe("resolveServerInfo archive_worktree_cleanup", () => {
   it("reads the advertised capability", async () => {
     expect((await probe({ archive_worktree_cleanup: true })).archive_worktree_cleanup).toBe(true);

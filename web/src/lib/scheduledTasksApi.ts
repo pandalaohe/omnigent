@@ -37,6 +37,7 @@ export type ScheduledTaskExecutionTarget = "connected_host" | "managed_sandbox";
 
 /** Whether each run starts a new session or continues one. */
 export type ScheduledTaskSessionMode = "new" | "continue";
+export type ScheduledTaskRunPlacement = "separate" | "under_lead";
 
 /** The caller's role on a task: its owner, or someone it is shared with, who may only read it. */
 export type ScheduledTaskViewerRole = "owner" | "viewer";
@@ -87,6 +88,7 @@ export interface ScheduledTask {
   mcpServices: string[];
   /** `"continue"` sends every run's prompt into `sessionId` instead of a new session. */
   sessionMode: ScheduledTaskSessionMode;
+  runPlacement?: ScheduledTaskRunPlacement;
   /** The session a `"continue"` task sends to; `null` until its first run creates one. */
   sessionId: string | null;
   /** Host directory or sandbox repository URL; null uses the target default. */
@@ -241,6 +243,7 @@ export interface CreateScheduledTaskInput {
   mcpServices?: string[];
   /** `"continue"` keeps one session across runs; omit for a new session per run. */
   sessionMode?: ScheduledTaskSessionMode;
+  runPlacement?: ScheduledTaskRunPlacement;
   /** Host directory (requires hostId), or a repository URL for a sandbox. */
   workspace?: string | null;
   baseBranch?: string | null;
@@ -293,6 +296,7 @@ export interface UpdateScheduledTaskInput {
   /** Replaces the MCP services; `[]` clears them. */
   mcpServices?: string[];
   sessionMode?: ScheduledTaskSessionMode;
+  runPlacement?: ScheduledTaskRunPlacement;
   /** `null` makes a `"continue"` task's next run start the session later runs continue. */
   sessionId?: string | null;
   /** Host directory or sandbox repository; null restores a sandbox provider's default. */
@@ -337,6 +341,7 @@ interface ScheduledTaskWire {
   overlap_mode?: ScheduledTaskOverlapMode;
   mcp_services?: string[];
   session_mode?: ScheduledTaskSessionMode;
+  run_placement?: ScheduledTaskRunPlacement;
   session_id?: string | null;
   workspace: string | null;
   base_branch?: string | null;
@@ -442,6 +447,7 @@ function taskFromWire(wire: ScheduledTaskWire): ScheduledTask {
     overlapMode: wire.overlap_mode ?? "allow",
     mcpServices: wire.mcp_services ?? [],
     sessionMode: wire.session_mode ?? "new",
+    runPlacement: wire.run_placement ?? "separate",
     sessionId: wire.session_id ?? null,
     workspace: wire.workspace,
     baseBranch: wire.base_branch ?? null,
@@ -752,6 +758,7 @@ export async function createScheduledTask(input: CreateScheduledTaskInput): Prom
   }
   if (input.mcpServices?.length) body.mcp_services = input.mcpServices;
   if (input.sessionMode !== undefined) body.session_mode = input.sessionMode;
+  if (input.runPlacement !== undefined) body.run_placement = input.runPlacement;
   if (input.baseBranch !== undefined) body.base_branch = input.baseBranch;
   if (input.workspace != null) body.workspace = input.workspace;
   if (input.hostId != null) body.host_id = input.hostId;
@@ -825,6 +832,7 @@ export async function updateScheduledTask(
   if (input.overlapMode !== undefined) body.overlap_mode = input.overlapMode;
   if (input.mcpServices !== undefined) body.mcp_services = input.mcpServices;
   if (input.sessionMode !== undefined) body.session_mode = input.sessionMode;
+  if (input.runPlacement !== undefined) body.run_placement = input.runPlacement;
   if (input.baseBranch !== undefined) body.base_branch = input.baseBranch;
   if (input.sessionId !== undefined) body.session_id = input.sessionId;
   if (input.workspace !== undefined) body.workspace = input.workspace;
