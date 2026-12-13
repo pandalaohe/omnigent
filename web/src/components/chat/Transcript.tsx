@@ -836,7 +836,12 @@ function TranscriptImpl({
           {history.prefix.length > 0 ? (
             <button
               type="button"
-              className="absolute bottom-4 left-1/2 z-10 -translate-x-1/2 rounded-full border bg-background px-3 py-1.5 text-sm shadow-sm hover:bg-muted"
+              className={cn(
+                "absolute left-1/2 z-10 -translate-x-1/2 rounded-full border bg-background px-3 py-1.5 text-sm shadow-sm hover:bg-muted",
+                isMobileViewport
+                  ? "bottom-[calc(var(--session-composer-height,0px)+1rem)]"
+                  : "bottom-4",
+              )}
               onClick={history.latest}
             >
               Back to latest
