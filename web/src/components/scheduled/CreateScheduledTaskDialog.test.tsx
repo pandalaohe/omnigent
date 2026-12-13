@@ -12,6 +12,7 @@ import type * as ScheduledTasksApiModule from "@/lib/scheduledTasksApi";
 import type * as UseConversationsModule from "@/hooks/useConversations";
 
 import React from "react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
 import {
   act,
@@ -4253,8 +4254,18 @@ describe("CreateScheduledTaskDialog run placement", () => {
     fireEvent.keyDown(screen.getByTestId("task-run-placement-trigger"), { key: "Enter" });
   }
 
+  function renderPlacement(
+    ui: React.ReactElement,
+    infoOverrides: Partial<typeof SERVER_INFO_OFFLINE_FALLBACK> = info,
+  ) {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    return render(<QueryClientProvider client={client}>{ui}</QueryClientProvider>, {
+      info: infoOverrides,
+    });
+  }
+
   it("creates a task under the project's lead when selected", async () => {
-    render(
+    renderPlacement(
       <CreateScheduledTaskDialog
         open
         onOpenChange={vi.fn()}
@@ -4262,7 +4273,6 @@ describe("CreateScheduledTaskDialog run placement", () => {
         initialName="Morning brief"
         initialPrompt="Summarize activity."
       />,
-      { info },
     );
     expect(screen.getByText("Each run opens as its own session.")).toBeVisible();
     openPlacement();
@@ -4281,13 +4291,12 @@ describe("CreateScheduledTaskDialog run placement", () => {
   });
 
   it("saves separate when an under-lead task switches to one continued session", async () => {
-    render(
+    renderPlacement(
       <CreateScheduledTaskDialog
         open
         onOpenChange={vi.fn()}
         editingTask={scheduledTask({ projectId: "ops", runPlacement: "under_lead" })}
       />,
-      { info },
     );
     expect(screen.getByTestId("task-run-placement-trigger")).toHaveTextContent("lead session");
     closeTopLevelPopovers();
@@ -4310,7 +4319,7 @@ describe("CreateScheduledTaskDialog run placement", () => {
   ] satisfies [string, Partial<ScheduledTasksApiModule.ScheduledTask>][])(
     "hides the row for %s",
     (_reason, overrides) => {
-      render(
+      renderPlacement(
         <MemoryRouter>
           <CreateScheduledTaskDialog
             open
@@ -4318,20 +4327,20 @@ describe("CreateScheduledTaskDialog run placement", () => {
             editingTask={scheduledTask({ projectId: "ops", ...overrides })}
           />
         </MemoryRouter>,
-        { info: { ...info, managed_sandboxes_enabled: true } },
+        { ...info, managed_sandboxes_enabled: true },
       );
       expect(screen.queryByTestId("task-run-placement-field")).not.toBeInTheDocument();
     },
   );
 
   it("omits the field on an older server", async () => {
-    render(
+    renderPlacement(
       <CreateScheduledTaskDialog
         open
         onOpenChange={vi.fn()}
         editingTask={scheduledTask({ projectId: "ops" })}
       />,
-      { info: { ...info, scheduled_task_run_placement: false } },
+      { ...info, scheduled_task_run_placement: false },
     );
     expect(screen.queryByTestId("task-run-placement-field")).not.toBeInTheDocument();
     fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));

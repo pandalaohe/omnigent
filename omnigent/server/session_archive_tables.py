@@ -223,6 +223,11 @@ SESSION_TABLES: dict[str, TableRule] = {
         disposition="reference",
         base="omnigent",
     ),
+    "scheduled_run_lead_notices": TableRule(
+        selectors=("conversation_id",),
+        disposition="reference",
+        base="omnigent",
+    ),
     "workflows": TableRule(
         selectors=("planning_session_id",),
         disposition="reference",

@@ -48,4 +48,8 @@ def downgrade() -> None:
     notices = sa.table(_TABLE, sa.column("run_id"))
     if connection.execute(sa.select(notices.c.run_id).limit(1)).first() is not None:
         raise RuntimeError("Scheduled run notices are pending; retain the queue until it drains.")
+
+    from omnigent.db.migrations.versions import a96c20261212_join_batch70_heads as previous_head
+
+    previous_head.downgrade()
     op.drop_table(_TABLE)
