@@ -1,12 +1,18 @@
 from __future__ import annotations
 
+import asyncio
 import time
 from datetime import UTC, datetime
+from threading import Event
 from unittest.mock import AsyncMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
+from sqlalchemy import func, insert, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
+from uvicorn import Config
+from uvicorn.lifespan.on import LifespanOn
 
 from omnigent.db.db_models import SqlConversation, SqlConversationMetadata, SqlHost
 from omnigent.db.enum_codecs import encode_host_status
@@ -17,6 +23,7 @@ from omnigent.runner.app import create_runner_app
 from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.runner.resource_registry import SessionResourceRegistry
 from omnigent.server import session_live_state
+from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.task_board.models import utc_text
 from omnigent.session_liveness import Liveness, derive_liveness, stored_state
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -34,6 +41,108 @@ from tests.server.integration.test_sessions_endpoints import _create_session
 from tests.server.test_task_board_overview import _group, _parse, _task
 
 NOW = 100_000.0
+
+
+@pytest.fixture
+def session_history(db_uri):
+    archive_count = 13_500
+    session_count = 15_000
+    ids = [UUID(int=i + 1).hex for i in range(session_count)]
+    agent_id = uuid4().hex
+    with Session(get_or_create_engine(db_uri)) as db, db.begin():
+        db.execute(
+            insert(SqlConversation),
+            [
+                {
+                    "id": session_id,
+                    "root_conversation_id": session_id,
+                    "agent_id": agent_id,
+                    "archived": index < archive_count,
+                    "created_at": int(NOW) - 500,
+                    "updated_at": int(NOW) - 500,
+                }
+                for index, session_id in enumerate(ids)
+            ],
+        )
+        db.execute(insert(SqlConversationMetadata), [{"id": session_id} for session_id in ids])
+    return ids[archive_count]
+
+
+async def test_application_startup_precedes_session_liveness_seed(
+    app, db_uri, session_history, monkeypatch
+):
+    store = app.state.session_liveness_store
+    release, refreshed = Event(), Event()
+    entered = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    refresh = store.refresh
+    seed = store.seed_existing_sessions
+    seed_archived = store._seed_archived_rows
+    seed_attempts = 0
+
+    def wait_before_seed(**kwargs):
+        nonlocal seed_attempts
+        seed_attempts += 1
+        loop.call_soon_threadsafe(entered.set)
+        assert release.wait(30)
+        if seed_attempts == 1:
+            raise OperationalError(None, None, RuntimeError("transient database error"))
+        seed(**kwargs)
+
+    def record_refresh(session_id, **kwargs):
+        result = refresh(session_id, **kwargs)
+        if session_id == session_history:
+            refreshed.set()
+        return result
+
+    def measure_archived_seed(archived):
+        start = time.perf_counter()
+        seed_archived(archived)
+        print(f"Archived liveness backfill finished in {time.perf_counter() - start:.3f} s")
+
+    monkeypatch.setattr(store, "seed_existing_sessions", wait_before_seed)
+    monkeypatch.setattr(store, "_seed_archived_rows", measure_archived_seed)
+    monkeypatch.setattr(store, "refresh", record_refresh)
+    lifespan = LifespanOn(Config(app, lifespan="on", log_config=None))
+
+    async def startup():
+        start = time.perf_counter()
+        await lifespan.startup()
+        return time.perf_counter() - start
+
+    startup_task = asyncio.create_task(startup())
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=30)
+        assert startup_task.done(), "the liveness backfill must start after ASGI readiness"
+        seconds = startup_task.result()
+        assert not lifespan.should_exit
+        print(
+            f"Application startup complete in {seconds:.3f} s with 15,000 sessions (90% archived)"
+        )
+        assert store.get_many(RESERVED_USER_LOCAL, [session_history], (), now=NOW) == {}
+        release.set()
+        assert await asyncio.to_thread(refreshed.wait, 30)
+        assert seed_attempts == 2
+        with Session(get_or_create_engine(db_uri)) as db:
+            assert (
+                db.scalar(
+                    select(func.count())
+                    .select_from(SqlConversationMetadata)
+                    .where(
+                        SqlConversationMetadata.liveness_archived.is_(True),
+                        SqlConversationMetadata.liveness_seeded.is_(True),
+                    )
+                )
+                == 13_500
+            )
+        assert store.get_many(RESERVED_USER_LOCAL, [session_history], (), now=NOW) == {
+            session_history: "stopped"
+        }
+    finally:
+        release.set()
+        await startup_task
+        await lifespan.shutdown()
+    assert not lifespan.should_exit
 
 
 @pytest.mark.parametrize(

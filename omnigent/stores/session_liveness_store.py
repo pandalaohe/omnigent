@@ -7,11 +7,13 @@ from collections import Counter, defaultdict
 from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from itertools import batched
+from threading import Event
 from typing import cast
 from uuid import UUID
 
-from sqlalchemy import and_, case, exists, func, or_, select
+from sqlalchemy import and_, case, exists, func, literal, or_, select, tuple_, union_all, update
 from sqlalchemy.orm import Session
+from sqlalchemy.sql.selectable import FromClause
 
 from omnigent.db.db_models import (
     SqlAttentionReminder,
@@ -387,9 +389,65 @@ class SessionLivenessStore:
                 )
         return cleared
 
-    def seed_existing_sessions(self) -> None:
+    def _seed_archived_rows(self, archived: FromClause) -> None:
+        grants = SqlSessionPermission
+        owner = (
+            select(func.min(grants.user_id))
+            .where(
+                grants.workspace_id == archived.c.workspace_id,
+                grants.conversation_id == archived.c.root_conversation_id,
+                grants.level == LEVEL_OWNER,
+            )
+            .correlate(archived)
+            .scalar_subquery()
+        )
+        statement = (
+            update(SessionRow)
+            .where(
+                SessionRow.liveness_seeded.is_(False),
+                SessionRow.workspace_id == archived.c.workspace_id,
+                SessionRow.id == archived.c.id,
+            )
+            .values(
+                liveness_seeded=True,
+                liveness_archived=True,
+                liveness_state="archived",
+                liveness_root_id=archived.c.root_conversation_id,
+                liveness_owner_id=func.coalesce(owner, RESERVED_USER_LOCAL),
+                liveness_last_activity=archived.c.updated_at,
+                idle_since=None,
+                next_wake_at=None,
+                child_idle_until=None,
+                child_next_wake_at=None,
+            )
+            .execution_options(synchronize_session=False)
+        )
+
+        def write(session: Session) -> None:
+            session.execute(statement)
+
+        run_write_transaction(self._writes, "seed_archived_session_liveness", write)
+
+    def seed_existing_sessions(self, *, stop: Event | None = None) -> None:
         """Finish initializing upgraded rows, including split session databases."""
-        while True:
+        conv = SqlConversation
+        archived = select(
+            conv.workspace_id, conv.id, conv.root_conversation_id, conv.updated_at
+        ).where(conv.archived.is_(True), conv.agent_id.is_not(None))
+        split = self._conversations._conv_engine is not self._conversations._engine
+        mysql = self._writes.engine.dialect.name == "mysql"
+
+        def source_id(value: str):
+            # MySQL interprets bare UNION parameters as text. Decode the UUID
+            # in SQL so the derived columns stay binary.
+            return func.unhex(value) if mysql else literal(value, conv.id.type)
+
+        if stop is not None and stop.is_set():
+            return
+        if not split:
+            self._seed_archived_rows(archived.subquery())
+
+        while stop is None or not stop.is_set():
             with self._conversations._session("unseeded_liveness_sessions") as session:
                 pending = session.execute(
                     select(SessionRow.workspace_id, SessionRow.id)
@@ -399,7 +457,33 @@ class SessionLivenessStore:
                 ).all()
             if not pending:
                 return
+            archived_keys = set()
+            if split:
+                # The two planes cannot join across engines. Transfer only the
+                # archived inputs for this bounded metadata batch.
+                with self._conversations._conv_session("unseeded_archived_sessions") as session:
+                    archived_rows = session.execute(
+                        archived.where(tuple_(conv.workspace_id, conv.id).in_(pending))
+                    ).all()
+                if archived_rows:
+                    archived_keys = {(row.workspace_id, row.id) for row in archived_rows}
+                    sources = [
+                        select(
+                            literal(row.workspace_id, conv.workspace_id.type).label(
+                                "workspace_id"
+                            ),
+                            source_id(row.id).label("id"),
+                            source_id(row.root_conversation_id).label("root_conversation_id"),
+                            literal(row.updated_at, conv.updated_at.type).label("updated_at"),
+                        )
+                        for row in archived_rows
+                    ]
+                    self._seed_archived_rows(union_all(*sources).subquery())
             for workspace, session_id in pending:
+                if stop is not None and stop.is_set():
+                    return
+                if (workspace, session_id) in archived_keys:
+                    continue
                 with workspace_scope(workspace):
                     self.refresh(session_id, seed=True)
 
