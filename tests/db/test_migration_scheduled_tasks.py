@@ -25,6 +25,7 @@ import pytest
 import sqlalchemy as sa
 from alembic import command
 from alembic.config import Config
+from alembic.operations import Operations
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from alembic.util.exc import CommandError
@@ -2379,5 +2380,48 @@ def test_run_placement_migration_resumes_after_sqlite_interruption_and_partial_d
             if c.get("name")
         }
         assert "ck_scheduled_tasks_run_placement" in checks
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("offline", [False, True], ids=["pending", "offline"])
+def test_run_lead_notice_downgrade_preserves_pending_intent(offline: bool) -> None:
+    from omnigent.db.db_models import SqlScheduledRunLeadNotice
+    from omnigent.db.migrations.versions import (
+        a97c20261213_add_scheduled_run_lead_notices as migration,
+    )
+
+    if offline:
+        context = MigrationContext.configure(dialect_name="sqlite", opts={"as_sql": True})
+        with Operations.context(context), pytest.raises(RuntimeError, match="online"):
+            migration.downgrade()
+        return
+
+    table = SqlScheduledRunLeadNotice.__table__
+    engine = sa.create_engine("sqlite://")
+    try:
+        with (
+            engine.begin() as connection,
+            Operations.context(MigrationContext.configure(connection)),
+        ):
+            migration.upgrade()
+            connection.execute(
+                table.insert().values(
+                    workspace_id=0,
+                    run_id=uuid4().hex,
+                    scheduled_task_id=uuid4().hex,
+                    conversation_id=uuid4().hex,
+                    task_name="Send the run result",
+                    status=3,
+                    queued_at=100,
+                    attempt_after=100,
+                )
+            )
+            with pytest.raises(RuntimeError, match="pending"):
+                migration.downgrade()
+            assert connection.scalar(sa.select(sa.func.count()).select_from(table)) == 1
+            connection.execute(table.delete())
+            migration.downgrade()
+            assert not sa.inspect(connection).has_table(table.name)
     finally:
         engine.dispose()

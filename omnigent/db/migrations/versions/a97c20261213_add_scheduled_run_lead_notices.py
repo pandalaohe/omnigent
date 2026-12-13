@@ -40,5 +40,12 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    if op.get_context().as_sql or sa.inspect(op.get_bind()).has_table(_TABLE):
-        op.drop_table(_TABLE)
+    if op.get_context().as_sql:
+        raise RuntimeError("Use an online downgrade to check for pending scheduled run notices.")
+    connection = op.get_bind()
+    if not sa.inspect(connection).has_table(_TABLE):
+        return
+    notices = sa.table(_TABLE, sa.column("run_id"))
+    if connection.execute(sa.select(notices.c.run_id).limit(1)).first() is not None:
+        raise RuntimeError("Scheduled run notices are pending; retain the queue until it drains.")
+    op.drop_table(_TABLE)
