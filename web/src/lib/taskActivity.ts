@@ -32,7 +32,7 @@ export type TaskActivity =
       removed: string[];
     };
 
-const STATUSES: readonly string[] = ["started", "done", "needs_input", "failed"];
+const STATUSES: readonly string[] = ["started", "queued", "done", "needs_input", "failed"];
 const CHANGES: readonly string[] = ["made", "replaced", "renamed", "updated", "cleared"];
 // Past this many names, a plan line counts them instead.
 const NAMES_IN_A_LINE = 3;
@@ -86,10 +86,11 @@ export function showsTaskActivity(activity: TaskActivity, workflowsEnabled: bool
   return workflowsEnabled || (activity.kind === "task" && activity.native);
 }
 
-/** How a task marker leads: "Started", "Completed", … */
+/** How a task marker leads: "Started", "Queued", "Completed", … */
 export function taskMarkerLabel(status: StepStatus): string {
   return {
     started: "Started",
+    queued: "Queued",
     done: "Completed",
     failed: "Failed",
     needs_input: `${WAITING_FOR_YOU} on`,

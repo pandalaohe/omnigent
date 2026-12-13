@@ -94,7 +94,12 @@ export function TaskActivityMessage({ activity }: { activity: TaskActivity }) {
     }
     content = (
       <>
-        <span className={cn(activity.status === "needs_input" && "text-brand-accent")}>
+        <span
+          className={cn(
+            activity.status === "needs_input" && "text-brand-accent",
+            activity.status === "queued" && "text-amber-600 dark:text-amber-400",
+          )}
+        >
           {label}
         </span>{" "}
         {name}

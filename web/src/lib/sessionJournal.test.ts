@@ -205,12 +205,24 @@ describe("stepProgress", () => {
     expect(isRestart(failed, [first])).toBe(false);
     expect(isRestart(status(3, "a", "started"), [first, failed])).toBe(true);
     expect(isRestart(status(4, "b", "started"), [first, failed])).toBe(false);
-    // Starting again after waiting for the user or a stop resumes the attempt.
+    // Starting again after waiting for the user, a queued pause, or a stop resumes the attempt.
     expect(isRestart(status(3, "a", "started"), [first, status(2, "a", "needs_input")])).toBe(
       false,
     );
+    expect(isRestart(status(3, "a", "started"), [first, status(2, "a", "queued")])).toBe(false);
     expect(isRestart(status(3, "a", "started"), [first])).toBe(false);
     expect(isRestart(status(3, "a", "started"), [first, status(2, "a", "done")])).toBe(true);
+    // Retrying through a queued step after done or failed is still a restart.
+    expect(isRestart(status(4, "a", "started"), [first, failed, status(3, "a", "queued")])).toBe(
+      true,
+    );
+    expect(
+      isRestart(status(4, "a", "started"), [
+        first,
+        status(2, "a", "done"),
+        status(3, "a", "queued"),
+      ]),
+    ).toBe(true);
   });
 
   it("waits for the user on needs_input, or while a prompt waits on a running task", () => {
@@ -235,6 +247,7 @@ describe("stepProgress", () => {
       ready: 1,
       running: 0,
       stopped: 1,
+      queued: 0,
       needs_input: 0,
       done: 2,
       failed: 0,
@@ -510,8 +523,21 @@ describe("pausedLabel", () => {
     );
   });
 
-  it("says nothing once only tasks waiting for the user are left", () => {
+  it("says nothing once only tasks waiting for the user or queued are left", () => {
     expect(label([chain, status(1, "a", "done"), status(2, "b", "needs_input")])).toBeNull();
+    expect(
+      label([
+        chain,
+        status(1, "a", "done"),
+        status(2, "b", "queued", { content: { status: "queued", text: "Wait for slot" } }),
+      ]),
+    ).toBeNull();
+    expect(
+      label([
+        chain,
+        status(1, "a", "queued", { content: { status: "queued", text: "Wait for slot" } }),
+      ]),
+    ).toBeNull();
     expect(label([chain, status(1, "a", "done"), status(2, "b", "done")])).toBeNull();
   });
 
@@ -669,6 +695,24 @@ describe("taskPreviewText", () => {
     const failed = stepProgress(planSteps(plan(0, ["a"])), [status(1, "a", "failed")], false);
     expect(taskPreviewText(failed)).toBe("Finished, 1 failed");
     expect(taskPreviewLead(failed)).toEqual({ state: "failed", blocked: false });
+    // A queued step ranks after needs_input, running and stopped, and before ready.
+    const queued = stepProgress(
+      planSteps(plan(0, ["hold"], ["next"])),
+      [status(1, "hold", "queued", { content: { status: "queued", text: "Wait for slot" } })],
+      false,
+    );
+    expect(taskPreviewText(queued)).toBe("Queued: hold");
+    expect(taskPreviewLead(queued)).toEqual({ state: "queued", blocked: false });
+    const stoppedBeforeQueued = stepProgress(
+      planSteps(plan(0, ["work"], ["hold"])),
+      [
+        status(1, "work", "started"),
+        status(2, "hold", "queued", { content: { status: "queued", text: "Wait for slot" } }),
+      ],
+      false,
+    );
+    expect(taskPreviewText(stoppedBeforeQueued)).toBe("Paused: work");
+    expect(taskPreviewLead(stoppedBeforeQueued)).toEqual({ state: "stopped", blocked: false });
   });
 
   it("names the failure when only tasks that can't start because of it are left", () => {

@@ -110,6 +110,14 @@ describe("taskActionMessage", () => {
     );
   });
 
+  it("asks to recheck why a queued task is held without sending Run or resume boilerplate", () => {
+    const message = taskActionMessage("recheck", "Release batch 71");
+    expect(message).toBe(
+      'Recheck why "Release batch 71" is queued. Start only once all holds have cleared and any required approval is on record. Otherwise keep it queued and say what still holds it.',
+    );
+    expect(message).not.toContain("Resume or restart");
+  });
+
   it.each(["run", "continue", "retry", "proceed"] as const)(
     "%s restores the workers needed for the remaining work",
     (action) => {

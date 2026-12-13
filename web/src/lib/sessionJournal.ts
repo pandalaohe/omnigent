@@ -9,9 +9,9 @@ import { relativeTime } from "@/lib/relativeTime";
 export type JournalEntryKind =
   "status" | "note" | "dispatch" | "dispatch_result" | "plan" | "plan_status";
 
-export type StepStatus = "started" | "done" | "needs_input" | "failed";
+export type StepStatus = "started" | "queued" | "done" | "needs_input" | "failed";
 
-const STEP_STATUSES: readonly string[] = ["started", "done", "needs_input", "failed"];
+const STEP_STATUSES: readonly string[] = ["started", "queued", "done", "needs_input", "failed"];
 
 /** What a task waiting for the user says, in pink. */
 export const WAITING_FOR_YOU = "Waiting for you";
@@ -175,7 +175,9 @@ export function stepStatusLabel(
     const ago = relativeTime(createdAtSeconds * 1000, nowMs);
     return ago === "now" ? "Started just now" : `Started ${ago} ago`;
   }
-  return { done: "Completed", needs_input: WAITING_FOR_YOU, failed: "Failed" }[status];
+  return { queued: "Queued", done: "Completed", needs_input: WAITING_FOR_YOU, failed: "Failed" }[
+    status
+  ];
 }
 
 /** Whether *entry* is the session's first plan, which the agent writes when it starts a workflow. */
@@ -245,7 +247,7 @@ export function planWorkflowId(entries: readonly JournalEntry[]): string | null 
  * with a question or permission prompt waiting for an answer.
  */
 export type StepState =
-  "waiting" | "ready" | "running" | "stopped" | "needs_input" | "done" | "failed";
+  "waiting" | "ready" | "running" | "stopped" | "queued" | "needs_input" | "done" | "failed";
 
 /** One task, a plan step or an item of the agent's own task list, and where it stands. */
 export interface StepProgress {
@@ -279,11 +281,17 @@ function attemptStart(statuses: readonly JournalEntry[]): JournalEntry | null {
 
 /**
  * Whether a status restarts its step: a start after the step was done or
- * failed. A start after waiting, a block or an earlier start resumes it.
+ * failed. A start after waiting, a block, a queued pause or an earlier start
+ * resumes it.
  */
 export function isRestart(entry: JournalEntry, earlier: readonly JournalEntry[]): boolean {
   if (statusOf(entry) !== "started") return false;
-  const previous = earlier.findLast((other) => other.step === entry.step && statusOf(other));
+  // A queued pause between a terminal status and a retry stays part of the retry check.
+  const previous = earlier.findLast((other) => {
+    if (other.step !== entry.step) return false;
+    const status = statusOf(other);
+    return status !== null && status !== "queued";
+  });
   const status = previous ? statusOf(previous) : null;
   return status === "done" || status === "failed";
 }
@@ -384,6 +392,7 @@ export function planTally(progress: readonly StepProgress[]): Record<StepState, 
     ready: 0,
     running: 0,
     stopped: 0,
+    queued: 0,
     needs_input: 0,
     done: 0,
     failed: 0,
@@ -562,7 +571,7 @@ export function taskPreviewLead(
   if (!livePrompt && isPlanComplete(progress, planRevision)) {
     return { state: finishedState, blocked: false };
   }
-  const order: StepState[] = ["needs_input", "running", "stopped", "ready", "waiting"];
+  const order: StepState[] = ["needs_input", "running", "stopped", "queued", "ready", "waiting"];
   for (const state of order) {
     const item = progress.find((candidate) => candidate.state === state);
     if (!item) continue;
@@ -594,13 +603,14 @@ export function taskPreviewText(
     (item) => item.state === "needs_input" && item.status && statusOf(item.status) === "started",
   );
   if (!livePrompt && isPlanComplete(progress, planRevision)) return finished;
-  const order: StepState[] = ["needs_input", "running", "stopped", "ready", "waiting"];
+  const order: StepState[] = ["needs_input", "running", "stopped", "queued", "ready", "waiting"];
   for (const state of order) {
     const item = progress.find((candidate) => candidate.state === state);
     if (!item) continue;
     if (state === "needs_input") return `${WAITING_FOR_YOU}: ${item.step.name}`;
     if (state === "running") return item.activeForm ?? item.step.name;
     if (state === "stopped") return `Paused: ${item.step.name}`;
+    if (state === "queued") return `Queued: ${item.step.name}`;
     if (state === "waiting") {
       // Nothing else can run, so name the failure that holds the rest up.
       const failedId = failedUpstream(progress).get(item.step.id)?.[0];

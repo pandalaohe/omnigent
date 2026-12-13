@@ -29856,6 +29856,13 @@
             "title": "Needs Input",
             "type": "integer"
           },
+          "queued": {
+            "default": 0,
+            "description": "Steps queued for their turn.",
+            "format": "int64",
+            "title": "Queued",
+            "type": "integer"
+          },
           "started": {
             "default": 0,
             "description": "Steps in progress.",

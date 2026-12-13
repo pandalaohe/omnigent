@@ -110,6 +110,7 @@ _WRITE_ATTEMPTS = 3
 _RETRYABLE_STATUSES = frozenset({502, 503, 504})
 _STATUS_GLYPHS = {
     "started": "▶",
+    "queued": "⏳",
     "done": "✅",
     "needs_input": "✋",
     "failed": "❌",

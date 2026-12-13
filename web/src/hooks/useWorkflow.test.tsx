@@ -294,6 +294,19 @@ describe("useWorkflowRuns runs below a run", () => {
         descendantRunsActive: false,
       }),
     ]);
+    expect(run?.progress.queued).toBe(0);
+  });
+
+  it("maps progress.queued from the API response", async () => {
+    vi.mocked(authenticatedFetch).mockResolvedValueOnce(
+      Response.json({
+        data: [{ ...RUNNING_RUN, progress: { ...RUNNING_RUN.progress, queued: 2 } }],
+        next_cursor: null,
+      }),
+    );
+    const { result } = renderRuns("workflow");
+    await act(() => vi.advanceTimersByTimeAsync(1));
+    expect(result.current.data?.pages[0]?.runs[0]?.progress.queued).toBe(2);
   });
 
   it("continues a run's descendant runs from its cursor once enabled", async () => {

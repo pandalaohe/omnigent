@@ -28,7 +28,7 @@ write hidden checkpoints; copied references point to the fork's own entries.
 | Kind     | Written by | Fields                                                                       |
 | -------- | ---------- | ---------------------------------------------------------------------------- |
 | `plan`   | agent      | `name`, `steps` (the whole graph), `version` (set by Omnigent), `source`     |
-| `status` | agent      | `status` (`started`, `done`, `needs_input` or `failed`) and `text`, for one step |
+| `status` | agent      | `status` (`started`, `queued`, `done`, `needs_input` or `failed`) and `text`, for one step |
 | `note`   | agent      | `body`: Markdown whose first line is the summary                             |
 
 The newest `plan` entry is the session's current plan; earlier ones stay as
@@ -41,6 +41,13 @@ The newest status for a step is its current one:
 
 - `started`: the agent has begun the step itself. It shows as Running while the
   session is working, and as "Started 3h ago" once it's idle.
+- `queued`: the step's prerequisites are done, but the agent holds it for a
+  named reason (such as a free slot, a time window, another session, or the user
+  later). `text` is required and states what it waits for. Re-check queued steps
+  on each wake and write their next status. A gate the user cannot act on yet
+  is `queued`, never `needs_input`; an unattended run may queue on a slot, time
+  or session, but never on the user. It shows as Queued in amber without
+  making an idle list runnable.
 - `done`: the step achieved its goal. Only `done` lets later steps start, so a
   step stays `started` while something a later step needs is still on its way,
   such as a PR another session will open. The agent says what it waits for and
@@ -328,7 +335,7 @@ steps in the order it works on them.
 
 In the Tasks tab, the plan's name heads the list (the chat preview shows it on
 hover), and each task appears once, in order, with its state (not started,
-ready, running, stopped, waiting for you, done or failed), its newest
+ready, running, paused, queued, waiting for you, completed or failed), its newest
 result, and how long it has run while it runs. A done or failed task shows when
 it finished, stamped the way chat messages are ("8:56 PM" today, "Nov 11,
 8:56 PM" earlier). A started task is running while the session's turn, a
@@ -382,7 +389,7 @@ their name and state.
 ### Tasks in the chat
 
 The chat marks where each task starts and ends, in the same form as a
-sub-agent's start and end: "Started", "Completed", "Failed" or "Waiting for
+sub-agent's start and end: "Started", "Queued", "Completed", "Failed" or "Waiting for
 you on", then the task's name. Each plan the agent writes adds one
 line too, such as "Made a plan: Cut GET /orders p95 by 20% · 5 tasks" or
 "Updated the plan: added Pre-warm the pool, removed Overlap the check". Tasks
@@ -537,7 +544,7 @@ Journal events carry these dimensions:
 Plan events additionally carry `previous_plan_id`, `plan_change`, `step_keys`
 and `previous_step_keys` (JSON arrays). `plan_change` is `made`, `replaced`, `updated`,
 `renamed`, `association_changed`, or `unchanged`. Status events carry `step_key`,
-the zero-based `step_index`, `status` (`started`, `done`, `failed`, `needs_input`),
+the zero-based `step_index`, `status` (`started`, `queued`, `done`, `failed`, `needs_input`),
 and `plan_elapsed_seconds`. Each step key contains only the persisted plan ID
 and zero-based step index. For each current step, `previous_step_keys` gives its
 key in the preceding plan, or null for a new step; this preserves lineage across

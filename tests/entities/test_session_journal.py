@@ -45,11 +45,15 @@ def test_status_text_is_required_except_for_started() -> None:
         "status": "done",
         "text": "PR #13102 merged",
     }
+    assert normalize_status("queued", text="Waiting for  a child slot") == {
+        "status": "queued",
+        "text": "Waiting for a child slot",
+    }
     assert normalize_status("needs_input", text="Approve the deploy to prod?") == {
         "status": "needs_input",
         "text": "Approve the deploy to prod?",
     }
-    for status in ("done", "needs_input", "failed"):
+    for status in ("queued", "done", "needs_input", "failed"):
         with pytest.raises(InvalidJournalEntryError, match=f"text is required for a {status}"):
             normalize_status(status)
 

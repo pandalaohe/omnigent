@@ -1950,7 +1950,7 @@ describe("runs of a saved workflow", () => {
     expect(within(row).getByTestId("run-open")).toHaveAttribute("href", "/c/c_9");
     const segments = within(row).getAllByTestId("tasks-progress-segment");
     expect(segments.map((segment) => segment.getAttribute("aria-label"))).toEqual([
-      "Task 1, Explore: Done",
+      "Task 1, Explore: Completed",
       "Task 2, Fix: Ready",
     ]);
     // Its session went idle with Fix still to do, so the row can continue the plan.
@@ -1993,7 +1993,7 @@ describe("runs of a saved workflow", () => {
       expect(within(row).getByRole("button", { name: "Stop" })).toBeInTheDocument();
       expect(within(row).getAllByTestId("tasks-progress-segment")[1]).toHaveAttribute(
         "aria-label",
-        "Task 2, Fix: Running",
+        "Task 2, Fix: In progress",
       );
       fireEvent.click(within(row).getByTestId("run-graph-button"));
       expect(screen.getByTestId("workflow-graph-overlay")).toHaveTextContent("fix:running");

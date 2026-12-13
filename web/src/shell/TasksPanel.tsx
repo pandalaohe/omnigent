@@ -19,6 +19,7 @@ import {
   CircleHelpIcon,
   CirclePauseIcon,
   CirclePlayIcon,
+  ClockIcon,
   CornerDownRightIcon,
   EllipsisIcon,
   ListChecksIcon,
@@ -106,6 +107,7 @@ export const STATE_LABELS: Record<StepState, string> = {
   ready: "Ready",
   running: "In progress",
   stopped: "Paused",
+  queued: "Queued",
   needs_input: WAITING_FOR_YOU,
   done: "Completed",
   failed: "Failed",
@@ -135,6 +137,12 @@ export const STATE_LEGEND_ITEMS: readonly StateLegendItem[] = [
     state: "needs_input",
     label: STATE_LABELS.needs_input,
     description: "Needs your answer or action now",
+  },
+  {
+    key: "queued",
+    state: "queued",
+    label: STATE_LABELS.queued,
+    description: "Prerequisites are done; held until its turn or condition clears",
   },
   {
     key: "ready",
@@ -180,6 +188,7 @@ export const SEGMENT_COLORS: Record<StepState, string> = {
   ready: "bg-session-active/25",
   running: "bg-session-active animate-pulse motion-reduce:animate-none",
   stopped: "bg-status-gray",
+  queued: "bg-amber-500",
   needs_input: "bg-brand-accent",
   done: "bg-success",
   failed: "bg-destructive",
@@ -276,6 +285,12 @@ export function StepGlyph({
           <CirclePauseIcon className="size-[17px]" strokeWidth={2.25} />
         </span>
       );
+    case "queued":
+      return (
+        <span {...a11y} className={cn(shape, "text-amber-600 dark:text-amber-400")}>
+          <ClockIcon className="size-[17px]" strokeWidth={2.25} />
+        </span>
+      );
     case "waiting":
       return (
         <span {...a11y} className={cn(shape, "text-muted-foreground")}>
@@ -350,6 +365,8 @@ function stepDetail(
       if (text) return `${started} · ${text}`;
       return `${started}, nobody working`;
     }
+    case "queued":
+      return text ?? STATE_LABELS.queued;
     case "failed":
       return text ?? item.activeForm ?? STATE_LABELS.failed;
     case "done":
@@ -396,6 +413,7 @@ function StepMeta({ item }: { item: StepProgress }) {
 
 const ENTRY_LABELS: Record<StepStatus, string> = {
   started: "Started",
+  queued: "Queued",
   done: "Completed",
   needs_input: WAITING_FOR_YOU,
   failed: "Failed",
@@ -403,6 +421,7 @@ const ENTRY_LABELS: Record<StepStatus, string> = {
 
 const ENTRY_DOT_COLORS: Record<StepStatus, string> = {
   started: "bg-session-active",
+  queued: "bg-amber-500",
   done: "bg-success",
   needs_input: "bg-brand-accent",
   failed: "bg-destructive",
@@ -500,12 +519,14 @@ const MENU_ACTION_LABELS: Record<MenuAction, string> = {
   continue: "Continue",
   proceed: "Continue",
   retry: "Retry",
+  recheck: "Start now",
   stop: "Stop",
 };
 
 const TASK_ACTION_FOR_STATE: Partial<Record<StepState, TaskAction>> = {
   ready: "run",
   stopped: "continue",
+  queued: "recheck",
   needs_input: "proceed",
   failed: "retry",
 };
@@ -741,6 +762,7 @@ function StepRow({
 const STATUS_LINE_COLORS: Partial<Record<StepState, string>> = {
   ready: "text-session-active",
   running: "text-session-active",
+  queued: "text-amber-600 dark:text-amber-400",
   failed: "text-destructive",
 };
 
@@ -773,6 +795,8 @@ function statusLine(
       return status
         ? `Paused · ${stepStatusLabel("started", startedAt ?? status.created_at, false).toLowerCase()}`
         : "Paused";
+    case "queued":
+      return ended ? `Queued · ${ended}` : "Queued";
     case "done":
       return ended ? `Completed · ${ended}` : "Completed";
     case "failed":
@@ -1193,6 +1217,11 @@ function TasksHeader({
       state: "running" as const,
       className: "text-session-active",
       text: (count: number) => `${count} in progress`,
+    },
+    {
+      state: "queued" as const,
+      className: "text-amber-600 dark:text-amber-400",
+      text: (count: number) => `${count} queued`,
     },
     {
       state: "failed" as const,

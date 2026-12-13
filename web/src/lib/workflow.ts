@@ -82,11 +82,12 @@ export function savedWorkflowMessage(
 
 /**
  * What a task's ⋯ menu asks of the agent: run a ready task, continue a stopped
- * one, go ahead with one waiting for you (`proceed`), or retry a failed one.
+ * one, recheck a queued one, go ahead with one waiting for you (`proceed`), or
+ * retry a failed one.
  */
-export type TaskAction = "run" | "continue" | "proceed" | "retry";
+export type TaskAction = "run" | "continue" | "proceed" | "retry" | "recheck";
 
-const TASK_ACTION_VERBS: Record<Exclude<TaskAction, "proceed">, string> = {
+const TASK_ACTION_VERBS: Record<Exclude<TaskAction, "proceed" | "recheck">, string> = {
   run: "Run",
   continue: "Continue",
   retry: "Retry",
@@ -103,6 +104,9 @@ const RESUME_WORKFLOW_WORK =
  * @returns e.g. `Run the task "Share the review files", then go on with the rest of the plan.`
  */
 export function taskActionMessage(action: TaskAction, taskName: string): string {
+  if (action === "recheck") {
+    return `Recheck why "${taskName}" is queued. Start only once all holds have cleared and any required approval is on record. Otherwise keep it queued and say what still holds it.`;
+  }
   const request =
     action === "proceed"
       ? `It's fine to continue the task "${taskName}". Mark it started and go ahead with it (or mark it done if its work is already done), then go on with the rest of the plan.`

@@ -90,7 +90,8 @@ so nothing in the run may wait for a person:
   does not grant missing approvals or override decisions reserved for the user.
 - Choose reversible defaults within that authorization, and record what you
   chose and why in the step's status. Don't use `sys_workflow_request_input`,
-  and write no `needs_input`.
+  write no `needs_input`, and never queue on the user (queued steps may wait on
+  a slot, time window or another session).
 - Apply "Before asking or declaring a blocker" before writing `failed` for
   missing input or approval. Being unattended, uncertainty or a worker's
   question is not itself a failure. Resolve decisions within the authorized
@@ -253,7 +254,8 @@ When the user asks to review the plan before the work starts:
 - Keep going while any step is ready or started. Don't end your turn until
   everything left is done, failed, waiting for the user, running in another
   session, or waits on one of those, unless the user or your instructions say
-  to stop sooner.
+  to stop sooner. A queued step counts as waiting; keep the progress timer
+  while one waits on a slot, a time or another session.
 - When a step meets "Before asking or declaring a blocker", first finish the
   ready steps that don't depend on the answer, since asking pauses your turn.
   Then ask with `sys_workflow_request_input`: the step, and everything you need
@@ -284,9 +286,10 @@ When the user asks to review the plan before the work starts:
 - Write `failed` when a step's own work failed. State the cause and what would
   allow a future retry. Don't mark blocked dependents done or remove required
   dependencies to pretend the workflow completed; report what remains blocked.
-- When you resume, check your `needs_input` steps, the steps running in other
-  sessions and the steps waiting for something on its way first, and write a
-  new status for any that can go ahead.
+- When you resume, check your `needs_input` and `queued` steps, the steps
+  running in other sessions and the steps waiting for something on its way
+  first, and write a new status for any that can go ahead (or keep a `queued`
+  step queued with a fresh reason).
 - Replan with `sys_journal_write_plan` whenever the goal grows or changes. Keep
   step IDs stable across replans, so finished steps keep their status; give a
   step a new ID only when its work changes. Keep the plan's name while the
@@ -320,9 +323,11 @@ restarting.
   Read the journal, check the work you wait on, such as CI, jobs and nested
   agents, and go on with any step that can proceed. If nothing changed, end
   your turn without a reply. A firing during your turn needs nothing.
-- Cancel it with `sys_timer_cancel` when every step left is done, failed or
-  waiting for the user, and when the run is stopped. The user's answer or
-  Continue starts your next turn, and you set it again then.
+- Cancel it with `sys_timer_cancel` when every step left is done, failed,
+  waiting for the user (or queued only on the user), and when the run is
+  stopped; keep it while any queued step waits on a slot, a time or another
+  session. The user's answer or Continue starts your next turn, and you set it
+  again then.
 - `durable: false` in its result means the timer is kept only in this runner's
   memory, for example in a sub-agent or side chat, and is lost if the runner
   restarts. Keep it anyway: it still brings you back while the runner runs.

@@ -78,6 +78,23 @@ def test_tool_schemas_are_valid_json_schema(tool: type) -> None:
     jsonschema.Draft202012Validator.check_schema(schema["function"]["parameters"])
 
 
+def test_write_status_tool_advertises_and_formats_queued_status() -> None:
+    from omnigent.runner.journal_tools import _line
+    from omnigent.tools.builtins.journal import SysJournalWriteStatusTool
+
+    schema = SysJournalWriteStatusTool().get_schema()["function"]
+    assert "queued" in schema["parameters"]["properties"]["status"]["enum"]
+    assert "'queued' when its prerequisites are done" in schema["description"]
+    assert "an unattended run never queues on the user" in schema["description"]
+    entry = {
+        **_ENTRY,
+        "kind": "status",
+        "step": "deploy",
+        "content": {"status": "queued", "text": "Waiting for child slot"},
+    }
+    assert _line(entry, {}).endswith("· status [deploy] ⏳ queued: Waiting for child slot")
+
+
 def _client(handler) -> httpx.AsyncClient:
     return httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://server.test")
 

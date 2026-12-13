@@ -1639,6 +1639,7 @@ describe("TasksPanel", () => {
     for (const label of [
       "In progress",
       "Waiting for you",
+      "Queued",
       "Ready",
       "Not started",
       "Paused",
@@ -1751,5 +1752,49 @@ describe("TasksPanel", () => {
     renderPanel();
     expect(screen.getByText("No tasks yet")).toBeInTheDocument();
     expect(screen.queryByTestId("tasks-row")).toBeNull();
+  });
+
+  it("renders a queued step with Clock glyph, amber color, summary count, no play button on idle, and Start now recheck", async () => {
+    const taskAction = vi.fn();
+    const withdraw = registerTaskAction("conv", taskAction);
+    try {
+      showJournal([
+        journalPlan(0, ["hold"], ["after", ["hold"]]),
+        status(1, "hold", "queued", "Waiting for child slot"),
+      ]);
+      setSession({ sessionStatus: "idle" });
+      renderPanel();
+
+      const [hold, after] = screen.getAllByTestId("tasks-row");
+      expect(hold).toHaveAttribute("data-state", "queued");
+      const glyph = within(hold).getByRole("img", { name: "Queued" });
+      expect(glyph).toHaveClass("text-amber-600");
+      expect(glyph.querySelector("svg.lucide-clock")).not.toBeNull();
+      expect(within(hold).getByText("Waiting for child slot")).toBeInTheDocument();
+      expect(within(after).getByText("Waiting for hold to finish")).toBeInTheDocument();
+
+      expect(screen.getByTestId("tasks-summary")).toHaveTextContent("0 / 2 completed");
+      expect(screen.getByText("1 queued")).toBeInTheDocument();
+      expect(screen.queryByTestId("tasks-paused")).toBeNull();
+      expect(screen.queryByTestId("plan-continue")).toBeNull();
+
+      // Clicking the queued row opens its chat marker.
+      expect(within(hold).getByTestId("tasks-row-show-in-chat")).toBeInTheDocument();
+
+      // Hover card shows Queued and the hold reason.
+      fireEvent.focus(screen.getAllByTestId("tasks-progress-segment")[0]);
+      const card = await screen.findByTestId("tasks-progress-card");
+      expect(card).toHaveTextContent(/Queued ·/);
+      expect(card).toHaveTextContent("Waiting for child slot");
+
+      // The ⋯ menu offers Start now and sends recheck (not Run).
+      fireEvent.pointerDown(within(hold).getByTestId("tasks-row-menu"), { button: 0 });
+      const startNow = await screen.findByTestId("tasks-row-recheck");
+      expect(startNow).toHaveTextContent("Start now");
+      fireEvent.click(startNow);
+      expect(taskAction).toHaveBeenCalledWith("recheck", "hold");
+    } finally {
+      withdraw();
+    }
   });
 });

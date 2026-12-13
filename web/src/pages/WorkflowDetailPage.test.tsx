@@ -1449,7 +1449,7 @@ describe("WorkflowDetailPage", () => {
     const row = screen.getByTestId("workflow-run");
     const segments = within(row).getAllByTestId("tasks-progress-segment");
     expect(segments.map((segment) => segment.getAttribute("aria-label"))).toEqual([
-      "Task 1, Explore the failures: Done",
+      "Task 1, Explore the failures: Completed",
       "Task 2, Fix the test: Ready",
     ]);
     fireEvent.click(segments[1]!);
@@ -1590,7 +1590,7 @@ describe("WorkflowDetailPage", () => {
     expect(within(row).getByRole("button", { name: "Stop" })).toBeInTheDocument();
     expect(within(row).getAllByTestId("tasks-progress-segment")[0]).toHaveAttribute(
       "aria-label",
-      "Task 1, Explore the failures: Running",
+      "Task 1, Explore the failures: In progress",
     );
     fireEvent.click(screen.getByRole("button", { name: "View Fix the upload test on the graph" }));
     expect(screen.getByTestId("workflow-graph-overlay")).toHaveTextContent("explore:running");
