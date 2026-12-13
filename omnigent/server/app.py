@@ -3766,6 +3766,9 @@ def create_app(
                 preferences=user_preferences_store,
                 peers=peer_message_store,
             )
+            app.state.enqueue_scheduled_lead_notices = (
+                scheduled_task_store.drain_run_completion_notices
+            )
     app.state.runner_exit_reports = runner_exit_reports
     app.state.tunnel_registry = tunnel_registry
     app.state.runner_router = runner_router

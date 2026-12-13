@@ -42,6 +42,7 @@ from omnigent.db.db_models import (
     SqlConversationMetadata,
     SqlHost,
     SqlPreference,
+    SqlScheduledRunLeadNotice,
     SqlScheduledTask,
     SqlScheduledTaskRun,
     SqlScheduledTaskShare,
@@ -834,9 +835,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         """
         super().__init__(storage_location)
         self._dispatch_enabled = False
-        self.run_completion_hook: (
-            Callable[[Session, ScheduledTaskRun, str, str | None], None] | None
-        ) = None
+        self.run_completion_hook: Callable[[Session, SqlScheduledRunLeadNotice], None] | None = (
+            None
+        )
         self._trigger_poll_seconds: int | None = None
         self._engine = get_or_create_engine(storage_location)
         self._conversation_session_immediate = (
@@ -869,7 +870,64 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
             and run.conversation_id is not None
             and run.status in _FINISHED_RUN_STATUSES
         ):
-            self.run_completion_hook(session, _run_to_entity(run), task.name, task.user_id)
+            queued_at = now_epoch()
+            session.add(
+                SqlScheduledRunLeadNotice(
+                    workspace_id=current_workspace_id(),
+                    run_id=run.id,
+                    scheduled_task_id=run.scheduled_task_id,
+                    conversation_id=run.conversation_id,
+                    task_name=task.name,
+                    task_owner=task.user_id,
+                    status=run.status,
+                    error_code=run.error_code,
+                    queued_at=queued_at,
+                    attempt_after=queued_at,
+                )
+            )
+
+    def drain_run_completion_notices(self, now: int) -> None:
+        """Admit due notices, retaining failures for a subsequent sweep."""
+        hook = self.run_completion_hook
+        if hook is None:
+            return
+        notice = SqlScheduledRunLeadNotice
+        with self._session("list_due_run_completion_notices") as session:
+            due = session.execute(
+                select(notice.workspace_id, notice.run_id)
+                .where(notice.attempt_after <= now)
+                .order_by(notice.attempt_after, notice.workspace_id, notice.run_id)
+                .limit(32)
+            ).all()
+
+        def deliver(session: Session, workspace_id: int, run_id: str) -> None:
+            pending = session.get(notice, (workspace_id, run_id), with_for_update=True)
+            if pending is not None and pending.attempt_after <= now:
+                hook(session, pending)
+                session.delete(pending)
+
+        for workspace_id, run_id in due:
+            with workspace_scope(workspace_id):
+                try:
+                    run_write_transaction(
+                        self._session_immediate,
+                        "admit_run_completion_notice",
+                        lambda session, workspace_id=workspace_id, run_id=run_id: deliver(
+                            session, workspace_id, run_id
+                        ),
+                    )
+                except Exception:
+                    _logger.warning("Scheduled run notice will retry: %s", run_id, exc_info=True)
+                    with self._session_immediate("defer_run_completion_notice") as session:
+                        session.execute(
+                            update(notice)
+                            .where(
+                                notice.workspace_id == workspace_id,
+                                notice.run_id == run_id,
+                                notice.attempt_after <= now,
+                            )
+                            .values(attempt_after=now + 60)
+                        )
 
     def _write_with_target_lock(
         self,

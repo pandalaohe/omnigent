@@ -1,0 +1,44 @@
+"""Add the durable queue for scheduled run lead notices."""
+
+from collections.abc import Sequence
+
+import sqlalchemy as sa
+from alembic import op
+
+from omnigent.db.db_models import Uuid16
+
+revision: str = "a97c20261213"
+down_revision: str | None = "a96c20261212"
+branch_labels: str | Sequence[str] | None = None
+depends_on: str | Sequence[str] | None = None
+
+_TABLE = "scheduled_run_lead_notices"
+_INDEX = "ix_scheduled_run_lead_notices_due"
+
+
+def upgrade() -> None:
+    offline = op.get_context().as_sql
+    if offline or not sa.inspect(op.get_bind()).has_table(_TABLE):
+        op.create_table(
+            _TABLE,
+            sa.Column("workspace_id", sa.BigInteger(), nullable=False),
+            sa.Column("run_id", Uuid16(), nullable=False),
+            sa.Column("scheduled_task_id", Uuid16(), nullable=False),
+            sa.Column("conversation_id", Uuid16(), nullable=False),
+            sa.Column("task_name", sa.String(256), nullable=False),
+            sa.Column("task_owner", sa.String(128), nullable=True),
+            sa.Column("status", sa.SmallInteger(), nullable=False),
+            sa.Column("error_code", sa.String(64), nullable=True),
+            sa.Column("queued_at", sa.BigInteger(), nullable=False),
+            sa.Column("attempt_after", sa.BigInteger(), nullable=False),
+            sa.PrimaryKeyConstraint("workspace_id", "run_id"),
+        )
+    if offline or _INDEX not in {
+        index["name"] for index in sa.inspect(op.get_bind()).get_indexes(_TABLE)
+    }:
+        op.create_index(_INDEX, _TABLE, ["attempt_after", "workspace_id", "run_id"])
+
+
+def downgrade() -> None:
+    if op.get_context().as_sql or sa.inspect(op.get_bind()).has_table(_TABLE):
+        op.drop_table(_TABLE)

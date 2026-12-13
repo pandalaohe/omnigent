@@ -2402,6 +2402,9 @@ def register_peer_routes(
             deliver=_deliver,
             sdk_capable=_sdk_capable,
             post_event_impl=post_event_impl,
+            enqueue_scheduled_lead_notices=getattr(
+                app_state, "enqueue_scheduled_lead_notices", None
+            ),
         )
 
     from omnigent.server.child_keep_warm import ChildKeepWarmSweeper

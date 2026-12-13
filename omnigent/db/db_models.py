@@ -3318,6 +3318,32 @@ class SqlScheduledTaskRun(OmnigentBase):
     )
 
 
+class SqlScheduledRunLeadNotice(OmnigentBase):
+    """Completion notice awaiting validation and admission to the peer queue."""
+
+    __tablename__ = "scheduled_run_lead_notices"
+
+    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    run_id: Mapped[str] = mapped_column(Uuid16, primary_key=True)
+    scheduled_task_id: Mapped[str] = mapped_column(Uuid16, nullable=False)
+    conversation_id: Mapped[str] = mapped_column(Uuid16, nullable=False)
+    task_name: Mapped[str] = mapped_column(String(256), nullable=False)
+    task_owner: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    status: Mapped[int] = mapped_column(SmallInteger, nullable=False)
+    error_code: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    queued_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    attempt_after: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        Index(
+            "ix_scheduled_run_lead_notices_due",
+            "attempt_after",
+            "workspace_id",
+            "run_id",
+        ),
+    )
+
+
 class SqlProjectRepository(OmnigentBase):
     """
     SQLAlchemy model for the ``project_repositories`` table.

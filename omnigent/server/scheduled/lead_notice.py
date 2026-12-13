@@ -1,11 +1,11 @@
-"""Queue completion notices with the run's terminal state."""
+"""Admit pending scheduled run notices to the peer queue."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 from uuid import NAMESPACE_URL, uuid5
 
-from omnigent.db.utils import now_epoch
+from omnigent.db.enum_codecs import decode_scheduled_task_run_status
 from omnigent.entities import SessionPeerMessage
 from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
 from omnigent.server.user_preferences_store import read_collab_settings
@@ -19,7 +19,7 @@ from omnigent.util.session_lifecycle import is_session_closed
 if TYPE_CHECKING:
     from sqlalchemy.orm import Session
 
-    from omnigent.entities import ScheduledTaskRun
+    from omnigent.db.db_models import SqlScheduledRunLeadNotice
     from omnigent.server.user_preferences_store import SqlAlchemyUserPreferencesStore
     from omnigent.stores.conversation_store import ConversationStore
     from omnigent.stores.peer_message_store.sqlalchemy_store import SqlAlchemyPeerMessageStore
@@ -28,9 +28,7 @@ if TYPE_CHECKING:
 
 def queue_lead_notice(
     session: Session,
-    run: ScheduledTaskRun,
-    task_name: str,
-    task_owner: str | None,
+    notice: SqlScheduledRunLeadNotice,
     *,
     conversations: ConversationStore,
     permissions: PermissionStore | None,
@@ -38,15 +36,13 @@ def queue_lead_notice(
     peers: SqlAlchemyPeerMessageStore,
 ) -> None:
     """Insert one peer record for a finished scheduled child of an open lead."""
-    if run.conversation_id is None:
-        return
-    child = conversations.get_conversation(run.conversation_id)
+    child = conversations.get_conversation(notice.conversation_id)
     if (
         child is None
         or child.parent_conversation_id is None
         or child.labels.get(SCHEDULED_TASK_PLACEMENT_LABEL_KEY) != "under_lead"
-        or child.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY) != run.scheduled_task_id
-        or child.labels.get(SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY) != run.id
+        or child.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY) != notice.scheduled_task_id
+        or child.labels.get(SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY) != notice.run_id
     ):
         return
     lead = conversations.get_conversation(child.parent_conversation_id)
@@ -57,7 +53,7 @@ def queue_lead_notice(
         or is_session_closed(lead.labels, lead.title)
     ):
         return
-    owner = task_owner or RESERVED_USER_LOCAL
+    owner = notice.task_owner or RESERVED_USER_LOCAL
     if permissions is not None:
         for conversation in (lead, child):
             grant = permissions.get_direct(owner, conversation.id)
@@ -67,11 +63,11 @@ def queue_lead_notice(
     if not settings.enabled:
         return
 
-    peer_id = uuid5(NAMESPACE_URL, f"omnigent:scheduled-run-finished:{run.id}").hex
-    status = f"{run.status}: {run.error_code}" if run.error_code else run.status
-    name = " ".join(task_name.split())
-    now = now_epoch()
-    not_before = now + 60
+    peer_id = uuid5(NAMESPACE_URL, f"omnigent:scheduled-run-finished:{notice.run_id}").hex
+    status = decode_scheduled_task_run_status(notice.status)
+    outcome = f"{status}: {notice.error_code}" if notice.error_code else status
+    name = " ".join(notice.task_name.split())
+    not_before = notice.queued_at + 60
     peers.enqueue_in_transaction(
         session,
         SessionPeerMessage(
@@ -79,10 +75,10 @@ def queue_lead_notice(
             ref=peer_id,
             sender_session_id=child.id,
             receiver_session_id=lead.id,
-            text=f'[automation run finished] Automation "{name}" {status} in this child session. '
+            text=f'[automation run finished] Automation "{name}" {outcome} in this child session. '
             "Read its result here.",
             state="pending",
-            created_at=now,
+            created_at=notice.queued_at,
             not_before=not_before,
             expires_at=not_before + settings.undelivered_ttl_s,
         ),

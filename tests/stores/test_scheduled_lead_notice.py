@@ -1,5 +1,6 @@
 """Check that every terminal path durably enqueues a scheduled child's notice."""
 
+import asyncio
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -7,6 +8,8 @@ from uuid import uuid4
 
 import pytest
 
+from omnigent.db.utils import now_epoch
+from omnigent.server import session_live_state
 from omnigent.server.peer_sweeper import PeerSweeper
 from omnigent.server.scheduled.lead_notice import queue_lead_notice
 from omnigent.server.scheduled.run_reconciler import (
@@ -107,22 +110,32 @@ async def test_run_completion_writes_one_peer_for_its_lead(db_uri, finish, monke
         assert not peers.list_for_session(lead.id)
         if finish == "stale":
             [run] = force_fail_stale_runs(schedule, [running], now=100 + STALE_RUN_MAX_AGE_SECONDS)
-        else:
-            if finish == "turn":
-                with monkeypatch.context() as failure:
+        elif finish == "turn":
+            monkeypatch.setattr(session_live_state, "_scheduled_task_store", schedule)
+            with monkeypatch.context() as failure:
 
-                    def fail_enqueue(*_):
-                        raise RuntimeError("injected peer write failure")
+                def fail_enqueue(*_):
+                    raise RuntimeError("injected peer write failure")
 
-                    failure.setattr(peers, "enqueue_in_transaction", fail_enqueue)
-                    with pytest.raises(RuntimeError, match="injected peer write failure"):
-                        schedule.update_run(run_id, status="succeeded", finished_at=120)
-                assert schedule.get_run(run_id).status == "running"
+                failure.setattr(peers, "enqueue_in_transaction", fail_enqueue)
+                session_live_state.persist_scheduled_run_completion(
+                    child.id, "succeeded", turn_completed=True
+                )
+                await asyncio.wrap_future(session_live_state.submit("test_barrier", lambda: None))
+                run = schedule.get_run(run_id)
+                assert run is not None and run.status == "succeeded"
+                attempted_at = now_epoch()
+                schedule.drain_run_completion_notices(attempted_at)
                 assert not peers.list_for_session(lead.id)
+            schedule.drain_run_completion_notices(attempted_at + 59)
+            assert not peers.list_for_session(lead.id)
+            schedule.drain_run_completion_notices(attempted_at + 60)
+        else:
             run = schedule.update_run(run_id, status="succeeded", finished_at=120)
             assert run is not None
 
     assert schedule.update_run(run_id, status="failed", finished_at=121) is None
+    schedule.drain_run_completion_notices(now_epoch() + 60)
     if finish == "archived":
         assert not peers.list_for_session(lead.id)
         return
