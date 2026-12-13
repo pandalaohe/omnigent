@@ -2853,8 +2853,8 @@ def _insert_run_session(
                 reason = "no_lead"
                 owner = task.user_id or RESERVED_USER_LOCAL
                 permission_store = deps.permission_store
-                # A succession may commit after resolution while the child insert waits on
-                # the parent's lock. Re-run placement once against the new project state.
+                # A succession may commit after resolution. Re-run placement once
+                # against the current project state if the lead disappears or closes.
                 for _ in range(2):
                     candidate = resolve_lead_session(
                         store,
@@ -2863,11 +2863,13 @@ def _insert_run_session(
                         project_id=project_id,
                         prefer_host=task.host_id,
                     )
-                    lead = store.get_conversation(candidate.id) if candidate is not None else None
+                    if candidate is None:
+                        break
+                    lead = store.get_conversation(candidate.id)
                     if lead is None or not lead_is_eligible(
                         lead, permission_store, owner=owner, project_id=project_id
                     ):
-                        break
+                        continue
                     run_id = labels[SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY]
                     try:
                         return create(
@@ -2875,14 +2877,13 @@ def _insert_run_session(
                             {**labels, SCHEDULED_TASK_PLACEMENT_LABEL_KEY: "under_lead"},
                             lead.id,
                         )
-                    except SessionSupersededError:
-                        continue
                     except (
                         ConversationArchiveClosingError,
                         ConversationNotFoundError,
                         ConversationSubtreeCancelError,
+                        SessionSupersededError,
                     ):
-                        break
+                        continue
         labels = {**labels, SCHEDULED_TASK_PLACEMENT_LABEL_KEY: f"separate:{reason}"}
     return create(title, labels)
 

@@ -3566,7 +3566,16 @@ async def _fire_once(deps: FireDeps) -> list[Any]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "case", ["full_cap", "separate", "shared", "no_lead", "lead_archived", "lead_rotated"]
+    "case",
+    [
+        "full_cap",
+        "separate",
+        "shared",
+        "no_lead",
+        "lead_archived",
+        "lead_rotated",
+        "lead_rotated_before_reload",
+    ],
 )
 async def test_scheduled_run_placement(case, db_uri, monkeypatch):
     projects = SqlAlchemyProjectStore(db_uri)
@@ -3602,12 +3611,26 @@ async def test_scheduled_run_placement(case, db_uri, monkeypatch):
     real_permissions.grant(RESERVED_USER_LOCAL, lead.id, LEVEL_OWNER)
     permissions.grant(RESERVED_USER_LOCAL, lead.id, LEVEL_OWNER)
     successor = None
-    if case == "lead_rotated":
+    if case in {"lead_rotated", "lead_rotated_before_reload"}:
         successor = conversations.create_conversation(
             project_id=project.id, host_id=host_id, workspace="/opt/work/omnigent/fork/test"
         )
         real_permissions.grant(RESERVED_USER_LOCAL, successor.id, LEVEL_OWNER)
         permissions.grant(RESERVED_USER_LOCAL, successor.id, LEVEL_OWNER)
+
+    if case == "lead_rotated_before_reload":
+        from omnigent.server.scheduled import lead_session
+
+        resolve = lead_session.resolve_lead_session
+
+        def rotate_before_reload(*args, **kwargs):
+            selected = resolve(*args, **kwargs)
+            if selected is not None and selected.id == lead.id:
+                conversations.reassign_live_children(lead.id, successor.id, uuid.uuid4().hex)
+            return selected
+
+        monkeypatch.setattr(lead_session, "resolve_lead_session", rotate_before_reload)
+    elif case == "lead_rotated":
         insert = conversations.create_conversation
 
         def rotate_before_inserting(**kwargs):
