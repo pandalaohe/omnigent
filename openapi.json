@@ -42018,9 +42018,16 @@
                                           "type": "string"
                                         },
                                         "reason": {
-                                          "const": "agrouter-exhausted",
-                                          "title": "Reason",
-                                          "type": "string"
+                                          "anyOf": [
+                                            {
+                                              "const": "agrouter-exhausted",
+                                              "type": "string"
+                                            },
+                                            {
+                                              "type": "null"
+                                            }
+                                          ],
+                                          "title": "Reason"
                                         },
                                         "retryAt": {
                                           "anyOf": [
@@ -42044,7 +42051,6 @@
                                         "host",
                                         "pool",
                                         "admission",
-                                        "reason",
                                         "observedAt",
                                         "validUntil",
                                         "retryAt"
@@ -43911,9 +43917,16 @@
                                       "type": "string"
                                     },
                                     "reason": {
-                                      "const": "agrouter-exhausted",
-                                      "title": "Reason",
-                                      "type": "string"
+                                      "anyOf": [
+                                        {
+                                          "const": "agrouter-exhausted",
+                                          "type": "string"
+                                        },
+                                        {
+                                          "type": "null"
+                                        }
+                                      ],
+                                      "title": "Reason"
                                     },
                                     "retryAt": {
                                       "anyOf": [
@@ -43937,7 +43950,6 @@
                                     "host",
                                     "pool",
                                     "admission",
-                                    "reason",
                                     "observedAt",
                                     "validUntil",
                                     "retryAt"

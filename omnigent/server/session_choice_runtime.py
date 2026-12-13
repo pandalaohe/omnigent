@@ -709,7 +709,7 @@ async def record_quota_exhaustion(
         if refusal is not None
         and refusal.clears_at is not None
         and 0 < refusal.clears_at - now <= 366 * 86400
-        else quota_reset_at(message, now, _check_router=False)
+        else quota_reset_at(message, now)
     )
     record = choice_record(session)
     pool = record.get("pool") if record else None
