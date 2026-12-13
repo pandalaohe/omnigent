@@ -46,6 +46,12 @@ describe("readTaskActivity", () => {
       "e0",
     );
     expect(readTaskActivity(made)).toMatchObject({ kind: "plan", change: "made", tasks: 3 });
+    const cleared = marker(
+      "session.journal.plan",
+      { change: "cleared", name: "Ship it", tasks: 0, added: [], removed: ["a"], entry_id: "e9" },
+      "e9",
+    );
+    expect(readTaskActivity(cleared)).toMatchObject({ kind: "plan", change: "cleared", tasks: 0 });
     expect(readTaskActivity(marker("session.journal.task", { status: "running" }))).toBeNull();
     const subagent = {
       type: "resource_event",
@@ -87,6 +93,7 @@ describe("planChangeText", () => {
       "Updated the plan: added 6 tasks",
     );
     expect(planChangeText(plan({}))).toBe("Updated the plan");
+    expect(planChangeText(plan({ change: "cleared", tasks: 0 }))).toBe("Cleared the plan");
   });
 
   it("leads a marker with what happened to the task", () => {

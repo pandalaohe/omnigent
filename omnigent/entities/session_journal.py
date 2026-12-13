@@ -143,6 +143,7 @@ class JournalAppend:
 
     entry: JournalEntry
     created: bool
+    cleared_todos: bool = False
 
 
 @dataclass(frozen=True)
@@ -307,6 +308,18 @@ def _check_acyclic(steps: list[dict[str, Any]]) -> None:
         )
 
 
+def is_cleared_plan(content: Mapping[str, Any] | None) -> bool:
+    """Whether *content* is an explicit clear revision that leaves no active plan."""
+    return isinstance(content, Mapping) and content.get("cleared") is True
+
+
+def normalize_cleared_plan(*, source: str = "agent") -> dict[str, Any]:
+    """Build the stored content for an explicit session-plan clear."""
+    if source != "agent":
+        raise InvalidJournalEntryError("only an agent plan can be cleared")
+    return {"name": "", "source": "agent", "steps": [], "cleared": True}
+
+
 def normalize_plan(
     steps: object, *, name: object, source: str = "agent", description: object = None
 ) -> dict[str, Any]:
@@ -377,7 +390,18 @@ def normalize_content(kind: str, content: Mapping[str, Any]) -> dict[str, Any]:
             raise InvalidJournalEntryError("a note has exactly one field, body")
         return normalize_note(content["body"])
     if kind == "plan":
-        unknown = set(content) - {"name", "source", "steps", "description"}
+        if "clear" in content or "cleared" in content:
+            if "cleared" in content:
+                raise InvalidJournalEntryError("use clear=true to clear the current plan")
+            clear = content.get("clear")
+            if not isinstance(clear, bool):
+                raise InvalidJournalEntryError("clear must be a boolean")
+            if clear:
+                unknown = set(content) - {"clear", "source"}
+                if unknown:
+                    raise InvalidJournalEntryError("clearing a plan takes only clear=true")
+                return normalize_cleared_plan(source=content.get("source", "agent"))
+        unknown = set(content) - {"name", "source", "steps", "description", "clear"}
         if unknown:
             raise InvalidJournalEntryError(f"unknown plan fields: {', '.join(sorted(unknown))}")
         return normalize_plan(
