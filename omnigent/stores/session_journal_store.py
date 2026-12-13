@@ -323,19 +323,25 @@ class SessionJournalStore:
             _using(statement, "ix_session_journal_entries_kind")
         ).scalar_one_or_none()
 
-    @staticmethod
-    def _owns_its_plan(session: Session, conversation_id: str) -> bool:
+    def _owns_its_plan(self, session: Session, conversation_id: str) -> bool:
         """Whether the session planned before any run served it.
 
-        A session's first plan written with no run and no saved workflow is the
-        session's own: a run serving it continues that plan and its replans keep
-        the marks of the steps they keep. A session a run created takes its first
-        plan inside that run, so each run starts fresh progress.
+        A session's first non-cleared plan written with no run and no saved
+        workflow is the session's own: a run serving it continues that plan and
+        its replans keep the marks of the steps they keep. Leading ``clear``
+        entries don't claim ownership; a session whose first real plan is
+        written by a run starts fresh progress on each run.
         """
-        first = SessionJournalStore._oldest_kind_row(session, conversation_id, _PLAN_KIND)
-        return (
-            first is not None and first.scheduled_task_run_id is None and first.workflow_id is None
-        )
+        after_position: int | None = None
+        while True:
+            first = self._oldest_kind_row(
+                session, conversation_id, _PLAN_KIND, after_position=after_position
+            )
+            if first is None:
+                return False
+            if not is_cleared_plan(self._entries([first])[0].content):
+                return first.scheduled_task_run_id is None and first.workflow_id is None
+            after_position = first.position
 
     @staticmethod
     def _run_end_row(
@@ -552,9 +558,28 @@ class SessionJournalStore:
                     _PLAN_KIND,
                     after_position=None if boundary is None else boundary.position,
                 )
-                if previous.workflow_id is not None or (
-                    run_origin is not None and run_origin.workflow_id is not None
-                ):
+                active_origin = (
+                    run_origin is not None
+                    and run_origin.workflow_id is not None
+                    and self._run_end_row(
+                        session,
+                        conversation_id,
+                        position=run_origin.position,
+                        run_id=run_origin.scheduled_task_run_id,
+                    )
+                    is None
+                )
+                active_previous = (
+                    previous.workflow_id is not None
+                    and self._run_end_row(
+                        session,
+                        conversation_id,
+                        position=previous.position,
+                        run_id=previous.scheduled_task_run_id,
+                    )
+                    is None
+                )
+                if active_previous or active_origin:
                     raise InvalidJournalEntryError("cannot clear a saved workflow run")
             if require_plan_id is not None:
                 if not has_active_plan or previous is None or previous_content is None:

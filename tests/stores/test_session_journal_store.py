@@ -1410,3 +1410,86 @@ def test_explicit_plan_clear_atomically_resets_persisted_native_todos(
     assert [t["content"] for t in conversations.get_conversation(SESSION).session_todos] == [
         "Fresh native todo"
     ]
+
+
+def test_leading_clear_does_not_claim_plan_ownership_for_scheduled_runs(
+    journal: SessionJournalStore,
+) -> None:
+    # An interactive clear before any real plan must not suppress fresh boundaries
+    # for later scheduled occurrences.
+    journal.append(SESSION, "plan", {"clear": True}, idempotency_key="initial-clear")
+    steps = [{"id": "a", "name": "A"}, {"id": "b", "name": "B", "depends_on": ["a"]}]
+    journal.append(
+        SESSION,
+        "plan",
+        {"name": "Scheduled", "steps": steps},
+        idempotency_key="run-a-plan",
+        scheduled_task_run_id=RUN,
+    )
+    journal.append(
+        SESSION,
+        "status",
+        {"status": "done", "text": "a done"},
+        idempotency_key="run-a-done-a",
+        step="a",
+        scheduled_task_run_id=RUN,
+    )
+    # A second scheduled occurrence must start fresh and reject queueing `b`
+    # before completing `a` in its own run.
+    other_run = "9" * 32
+    with pytest.raises(StepNotReadyError) as exc_info:
+        journal.append(
+            SESSION,
+            "status",
+            {"status": "queued", "text": "queue b"},
+            idempotency_key="run-b-queue-b",
+            step="b",
+            scheduled_task_run_id=other_run,
+        )
+    assert exc_info.value.waiting == ["a"]
+
+
+def test_ended_saved_workflow_does_not_block_clearing_replacement_plan(
+    journal: SessionJournalStore,
+) -> None:
+    # Session owns its plan, runs a saved workflow interactively, and still cannot
+    # clear while that workflow run (including an interactive replan) is active.
+    journal.append(SESSION, "plan", _plan("baseline"), idempotency_key="own-0")
+    journal.append(
+        SESSION,
+        "plan",
+        {"name": "Workflow", "steps": [{"id": "w1", "name": "W1"}]},
+        idempotency_key="wf-start",
+        workflow_id=WORKFLOW,
+    )
+    journal.append(
+        SESSION,
+        "plan",
+        {
+            "name": "Workflow replan",
+            "steps": [{"id": "w1", "name": "W1"}, {"id": "w2", "name": "W2"}],
+        },
+        idempotency_key="wf-replan",
+    )
+    with pytest.raises(InvalidJournalEntryError, match="cannot clear a saved workflow run"):
+        journal.append(SESSION, "plan", {"clear": True}, idempotency_key="clear-during-wf")
+
+    # Once a scheduled occurrence replaces the graph with an unrelated plan, the
+    # saved workflow run has ended and clearing the replacement plan succeeds.
+    journal.append(
+        SESSION,
+        "plan",
+        {"name": "Replacement", "steps": [{"id": "r1", "name": "R1"}]},
+        idempotency_key="run-replace",
+        scheduled_task_run_id=RUN,
+    )
+    assert journal.current_workflow_run(SESSION) is None
+    cleared = journal.append(
+        SESSION,
+        "plan",
+        {"clear": True},
+        idempotency_key="clear-replacement",
+    )
+    assert cleared.created is True
+    assert cleared.entry.content["cleared"] is True
+    assert cleared.entry.content["steps"] == []
