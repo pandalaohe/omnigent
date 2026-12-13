@@ -24,7 +24,7 @@ from collections.abc import Mapping, Sequence
 from itertools import batched
 from typing import Any, TypeVar
 
-from sqlalchemy import Select, delete, or_, select, tuple_, update
+from sqlalchemy import Select, delete, func, or_, select, tuple_, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -762,20 +762,33 @@ class SessionJournalStore:
     def run_latest_plans(self, plans: Sequence[JournalEntry]) -> list[JournalEntry]:
         """Each run's latest plan before the next run starts, in input order.
 
-        One indexed lookup per run keeps replans while isolating later runs.
-        The starting entries still identify the runs and guard their actions.
+        One indexed lookup per run keeps replans while isolating later runs. The
+        starting entries still identify the runs and guard their actions, and the
+        run's end bounds the plan in the same statement, so a run that starts
+        meanwhile can't put its own plan in an earlier run's row.
         """
         entries = SqlSessionJournalEntry
         rows: list[SqlSessionJournalEntry | None] = []
         with self._session("read_run_latest_plans") as session:
             for plan in plans:
-                end = self._run_end_row(
-                    session,
-                    plan.conversation_id,
-                    position=plan.position,
-                    run_id=plan.scheduled_task_run_id,
+                end_of_run = (
+                    _using(
+                        select(func.min(entries.position)).where(
+                            entries.workspace_id == current_workspace_id(),
+                            entries.conversation_id == plan.conversation_id,
+                            entries.position > plan.position,
+                            or_(
+                                entries.kind == _PLAN_STATUS_KIND,
+                                entries.scheduled_task_run_id.is_distinct_from(
+                                    plan.scheduled_task_run_id
+                                ),
+                            ),
+                        ),
+                        "PRIMARY",
+                    )
+                    .correlate(None)
+                    .scalar_subquery()
                 )
-                end_position = end.position if end is not None else JOURNAL_MAX_ENTRIES
                 row = session.execute(
                     _using(
                         select(entries)
@@ -785,7 +798,7 @@ class SessionJournalStore:
                             entries.conversation_id == plan.conversation_id,
                             entries.kind == _PLAN_KIND,
                             entries.position >= plan.position,
-                            entries.position < end_position,
+                            entries.position < func.coalesce(end_of_run, JOURNAL_MAX_ENTRIES),
                         )
                         .order_by(entries.position.desc())
                         .limit(1),

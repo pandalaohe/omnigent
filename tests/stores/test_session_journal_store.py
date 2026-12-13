@@ -1142,18 +1142,16 @@ def test_a_runs_history_ends_where_the_next_occurrence_starts(
     journal.append(
         SESSION,
         "status",
-        {"status": "done", "text": "shipped"},
-        idempotency_key="ship-done",
-        step="ship",
+        {"status": "started", "text": "shipped"},
+        idempotency_key="goal-restarted",
+        step="goal",
         scheduled_task_run_id=other_run,
     )
     assert journal.run_latest_plans([first]) == [replanned]
-    assert {
-        step: entry.content["status"]
-        for step, entry in journal.plan_step_statuses([replanned])[0].items()
-    } == {"goal": "done"}
+    previous = journal.plan_step_statuses([replanned])[0]["goal"]
+    assert (previous.content["status"], previous.content["text"]) == ("done", "PR merged")
     assert journal.run_latest_plans([later]) == [later]
-    assert journal.plan_step_statuses([later])[0]["ship"].content["status"] == "done"
+    assert journal.plan_step_statuses([later])[0]["goal"].content["status"] == "started"
 
 
 def test_a_run_that_another_run_served_stops_being_current(
