@@ -11,6 +11,8 @@ from omnigent.entities import Conversation
 from omnigent.server import restart_resume
 from omnigent.server.routes import sessions
 from omnigent.server.routes._sessions import orchestration
+from omnigent.server.routes._sessions.common import _RelayStatusSnapshot
+from omnigent.server.routes._sessions.helpers import _reject_server_reserved_label_seed
 from omnigent.session_recovery import SessionRecovery
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
@@ -233,3 +235,32 @@ def test_clear_without_an_expectation_consumes_whatever_is_stored(
     assert restart_resume.mark_restart_resume(store, conv) is not None
     restart_resume.clear_restart_resume(store, conv.id)
     assert restart_resume.restart_resume_pending(_reload(store, conv)) is None
+
+
+async def test_a_warm_relay_snapshot_still_records_the_interruption(
+    store: SqlAlchemyConversationStore,
+) -> None:
+    conv = _session(store, "running")
+    snapshot = _RelayStatusSnapshot(
+        live_status="running",
+        kind="default",
+        parent_conversation_id=None,
+        runner_id=_RUNNER,
+        host_id=_HOST,
+        updated_at=now_epoch(),
+    )
+
+    assert await orchestration._runner_disconnect_requires_failure(
+        conv.id,
+        store,
+        origin="runner_disconnected_mid_turn",
+        snapshot=snapshot,
+    )
+    assert restart_resume.restart_resume_pending(_reload(store, conv)) is not None
+
+
+def test_a_client_cannot_write_the_restart_resume_marker() -> None:
+    from omnigent.errors import OmnigentError
+
+    with pytest.raises(OmnigentError):
+        _reject_server_reserved_label_seed({restart_resume.RESTART_RESUME_LABEL: "{}"})

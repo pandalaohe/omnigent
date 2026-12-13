@@ -8183,10 +8183,6 @@ def create_app(
                             clear_restart_resume, conversation_store, fresh.id, expected=resume
                         )
                         return
-                    # Consume first: one dispatch per episode, even across replicas.
-                    await asyncio.to_thread(
-                        clear_restart_resume, conversation_store, fresh.id, expected=resume
-                    )
                     response = await runner_session_initializer.initialize(
                         fresh,
                         client,
@@ -8199,6 +8195,11 @@ def create_app(
                         trigger="host_restart_resume",
                     )
                     response.raise_for_status()
+                    # Consume only after a successful dispatch: a failed attempt
+                    # keeps the marker for the next connect (bounded by attempts).
+                    await asyncio.to_thread(
+                        clear_restart_resume, conversation_store, fresh.id, expected=resume
+                    )
                     _logger.info(
                         "Resumed session %s after its host restarted (recovery=%s)",
                         fresh.id,
