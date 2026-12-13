@@ -1,5 +1,6 @@
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  ArchiveRestoreIcon,
   ArrowDownIcon,
   ArrowDownToLineIcon,
   ArrowLeftIcon,
@@ -39,6 +40,10 @@ import { cn } from "@/lib/utils";
 import { BubbleView, collectBubbleMarkdown } from "@/pages/ChatPage";
 import { TurnRail, type Turn } from "@/pages/TurnRail";
 import type { Conversation } from "@/hooks/useConversations";
+import { useIsAdmin } from "@/hooks/useIsAdmin";
+import { isSingleUserMode } from "@/lib/capabilities";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { coldSessionRoute, useRestoreSessionArchiveTree } from "@/lib/sessionArchiveApi";
 import { ARCHIVE_TRANSCRIPT_ENTRY } from "@/pages/settings/search/catalog/archived";
 import { settingsControlProps } from "@/pages/settings/search/settingsControl";
 
@@ -132,6 +137,12 @@ export function ArchiveTranscriptViewer({
 }: ArchiveTranscriptViewerProps) {
   const navigate = useNavigate();
   const rebasePath = useRebasePath();
+  const queryClient = useQueryClient();
+  const isAdmin = useIsAdmin();
+  const serverInfo = useServerInfo();
+  const canManageCold = (serverInfo !== "loading" && isSingleUserMode(serverInfo)) || isAdmin;
+  const restoreColdTree = useRestoreSessionArchiveTree();
+  const [coldRestoreError, setColdRestoreError] = useState<string | null>(null);
   const transcriptRef = useRef<HTMLDivElement>(null);
   const [copied, setCopied] = useState<string | null>(null);
   const [selectedQuote, setSelectedQuote] = useState<SelectedQuote | null>(null);
@@ -146,6 +157,7 @@ export function ArchiveTranscriptViewer({
   const requestedFocusItemId = conversation?.search_match?.item_id ?? null;
   const [showMatchWindow, setShowMatchWindow] = useState(requestedFocusItemId !== null);
   const sessionId = conversation?.id ?? null;
+  const isCold = conversation?.storage_tier === "cold";
 
   useEffect(() => {
     const timeout = window.setTimeout(() => setDebouncedSessionSearch(sessionSearch.trim()), 200);
@@ -155,7 +167,7 @@ export function ArchiveTranscriptViewer({
   const sessionSearchQuery = useQuery({
     queryKey: ["archive-transcript-search", sessionId, debouncedSessionSearch],
     queryFn: () => searchSessionItems(sessionId as string, debouncedSessionSearch),
-    enabled: sessionId !== null && debouncedSessionSearch.length > 0,
+    enabled: sessionId !== null && !isCold && debouncedSessionSearch.length > 0,
     staleTime: 60_000,
     retry: false,
   });
@@ -170,6 +182,7 @@ export function ArchiveTranscriptViewer({
   useEffect(() => {
     setSelectedQuote(null);
     setCopied(null);
+    setColdRestoreError(null);
     setSessionSearch("");
     setDebouncedSessionSearch("");
     setMatchIndex(0);
@@ -184,7 +197,7 @@ export function ArchiveTranscriptViewer({
   const focusedQuery = useQuery({
     queryKey: ["archive-transcript-window", sessionId, focusItemId],
     queryFn: () => fetchSessionItemsWindow(sessionId as string, focusItemId as string),
-    enabled: sessionId !== null && focusItemId !== null,
+    enabled: sessionId !== null && !isCold && focusItemId !== null,
     staleTime: 60_000,
     retry: false,
   });
@@ -197,7 +210,7 @@ export function ArchiveTranscriptViewer({
       }),
     initialPageParam: undefined as string | undefined,
     getNextPageParam: (page) => (page.hasMore && page.items[0]?.id ? page.items[0].id : undefined),
-    enabled: sessionId !== null && focusItemId === null,
+    enabled: sessionId !== null && !isCold && focusItemId === null,
     staleTime: 60_000,
     retry: false,
   });
@@ -354,6 +367,96 @@ export function ArchiveTranscriptViewer({
         <p className="max-w-xs text-center text-sm text-muted-foreground">
           Select an archived session to read its conversation.
         </p>
+      </div>
+    );
+  }
+
+  if (conversation.storage_tier === "cold") {
+    const coldRootId = conversation.root_id ?? conversation.id;
+    const coldRoute = coldSessionRoute(conversation.archive_month, coldRootId);
+    const projectLabel = conversation.labels?.omni_project;
+    return (
+      <div
+        data-testid="archive-cold-preview"
+        className={cn("flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto p-6", className)}
+      >
+        <div className="mx-auto w-full max-w-2xl space-y-4">
+          {onBack && (
+            <Button type="button" variant="ghost" size="sm" onClick={onBack} className="-ml-2">
+              <ArrowLeftIcon className="mr-1.5 size-4" />
+              Back to archived list
+            </Button>
+          )}
+          <div className="space-y-2 rounded-lg border border-border bg-card p-5">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-base font-semibold text-foreground">
+                {conversation.title?.trim() || "Untitled session"}
+              </h2>
+              <span className="inline-flex items-center rounded border border-border bg-muted px-1.5 py-0.5 text-xs font-medium text-muted-foreground">
+                Cold
+              </span>
+              {conversation.archive_month && (
+                <span className="inline-flex items-center rounded bg-muted px-1.5 py-0.5 font-mono text-xs text-muted-foreground">
+                  {conversation.archive_month}
+                </span>
+              )}
+              {projectLabel && (
+                <span className="inline-flex items-center rounded bg-muted px-1.5 py-0.5 text-xs text-muted-foreground">
+                  {projectLabel}
+                </span>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-x-3 gap-y-1 text-xs text-muted-foreground">
+              <span className="font-mono">Root {coldRootId}</span>
+              {conversation.agent_name && <span>Agent {conversation.agent_name}</span>}
+              {conversation.archived_at && (
+                <span>
+                  Archived {new Date(conversation.archived_at * 1000).toISOString().slice(0, 10)}
+                </span>
+              )}
+            </div>
+            <div className="rounded-md border border-border bg-muted/30 p-3 text-sm whitespace-pre-wrap text-foreground">
+              {conversation.digest_text || conversation.snippet || "No indexed summary recorded."}
+            </div>
+            {coldRestoreError && (
+              <p role="alert" className="text-xs text-destructive">
+                {coldRestoreError}
+              </p>
+            )}
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              {canManageCold ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={restoreColdTree.isPending}
+                  onClick={() => {
+                    setColdRestoreError(null);
+                    restoreColdTree.mutate(coldRootId, {
+                      onSuccess: () => {
+                        void queryClient.invalidateQueries({
+                          queryKey: ["archived-conversations"],
+                        });
+                        navigate(`/c/${conversation.id}`);
+                      },
+                      onError: (err) => setColdRestoreError(err.message),
+                    });
+                  }}
+                >
+                  <ArchiveRestoreIcon className="mr-1.5 size-4" />
+                  {restoreColdTree.isPending ? "Restoring..." : "Restore tree"}
+                </Button>
+              ) : (
+                <p className="text-xs text-muted-foreground">
+                  Archived to cold storage — ask a workspace admin to restore full transcript.
+                </p>
+              )}
+              <Button type="button" size="sm" variant="outline" onClick={() => navigate(coldRoute)}>
+                <ExternalLinkIcon className="mr-1.5 size-4" />
+                Open in Cold Archive
+              </Button>
+            </div>
+          </div>
+        </div>
       </div>
     );
   }

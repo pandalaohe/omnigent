@@ -298,6 +298,7 @@ _EXEC_COMMAND = {
 _READ_NO_PATH = frozenset(
     (
         "sys_session_list",
+        "sys_session_search",
         "sys_session_get_info",
         "sys_session_get_history",
         "sys_session_get_startup_observation_v1",

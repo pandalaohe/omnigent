@@ -344,3 +344,183 @@ def test_split_db_disables_search_index_writes(tmp_path: Path) -> None:
         assert count == 0
     finally:
         clear_engine_cache()
+
+
+def test_multi_dialect_five_field_parity_acl_and_literal_fallback(db_uri: str) -> None:
+    """Verify 5-field FTS parity, weighted ranking, CJK bigrams, literals, and ACL on any DB."""
+    from datetime import UTC, datetime
+
+    from omnigent.db.db_models import SqlProject, SqlSessionPermission
+    from omnigent.server.auth import LEVEL_READ
+
+    store = SqlAlchemyConversationStore(db_uri)
+    perms = SqlAlchemyPermissionStore(db_uri)
+    assert store.search_index.enabled is True
+    ws_id = current_workspace_id()
+    engine = get_or_create_engine(db_uri)
+
+    # Create users + project owned by alice and 5 sessions matching ``orchid`` via each field.
+    from omnigent.db.db_models import SqlUser
+
+    proj_id = "11111111111111111111111111111111"
+    with engine.begin() as conn:
+        for uid in ("alice@example.com", "bob@example.com"):
+            if conn.execute(select(SqlUser.id).where(SqlUser.id == uid)).first() is None:
+                conn.execute(sa.insert(SqlUser).values(workspace_id=ws_id, id=uid, is_admin=False))
+        now_ts = int(datetime(2026, 12, 10, 12, 0, tzinfo=UTC).timestamp())
+        conn.execute(
+            sa.insert(SqlProject).values(
+                workspace_id=ws_id,
+                id=proj_id,
+                user_id="alice@example.com",
+                name="orchid-project",
+                created_at=now_ts,
+                updated_at=now_ts,
+            )
+        )
+
+    def _mk(title: str, *, owner: str = "alice@example.com") -> str:
+        c = store.create_conversation(title=title)
+        perms.grant(owner, c.id, LEVEL_OWNER)
+        return c.id
+
+    s_title = _mk("Orchid architecture review")
+    s_project = _mk("Sprint kickoff")
+    s_branch = _mk("Branch sync")
+    s_label = _mk("Label triage")
+    s_digest = _mk("General discussion")
+    s_cjk = _mk("归档会话检索 冷存测试")
+    s_bob = _mk("Orchid secret bob", owner="bob@example.com")
+
+    with engine.begin() as conn:
+        from omnigent.db.db_models import SqlConversationMetadata
+
+        for sid in (s_title, s_project, s_branch, s_label, s_digest, s_cjk, s_bob):
+            conn.execute(
+                sa.update(SqlConversationMetadata)
+                .where(
+                    SqlConversationMetadata.workspace_id == ws_id,
+                    SqlConversationMetadata.id == sid,
+                )
+                .values(
+                    host_id="33" * 16,
+                    workspace="/opt/work/omnigent/fork/wt",
+                    liveness_root_id=sid,
+                )
+            )
+        conn.execute(
+            sa.update(SqlConversationMetadata)
+            .where(
+                SqlConversationMetadata.workspace_id == ws_id,
+                SqlConversationMetadata.id == s_project,
+            )
+            .values(project_id=proj_id)
+        )
+        conn.execute(
+            sa.update(SqlConversationMetadata)
+            .where(
+                SqlConversationMetadata.workspace_id == ws_id,
+                SqlConversationMetadata.id == s_branch,
+            )
+            .values(git_branch="feature/orchid-branch")
+        )
+
+    store.search_index.upsert_metadata(ws_id, s_project)
+    store.search_index.upsert_metadata(ws_id, s_branch)
+    store.set_labels(s_label, {"topic": "orchid-label", "path": "50%_raw\\dir"})
+    store.append(
+        s_digest,
+        [
+            NewConversationItem(
+                type="message",
+                status="completed",
+                response_id="resp_1",
+                data={
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "Investigate orchid latency spike"}
+                    ],
+                },
+            )
+        ],
+    )
+    store.append(
+        s_cjk,
+        [
+            NewConversationItem(
+                type="message",
+                status="completed",
+                response_id="resp_cjk",
+                data={
+                    "role": "assistant",
+                    "agent": "codex",
+                    "content": [
+                        {"type": "output_text", "text": "在冷存前完成 26SLM-013 索引验证"}
+                    ],
+                },
+            )
+        ],
+    )
+    # Refresh digests cleanly.
+    store.search_index.refresh_dirty_batch(limit=50, workspace_id=ws_id)
+
+    # Share s_digest (live hot) with bob@example.com for shared visibility test.
+    perms.grant("bob@example.com", s_digest, LEVEL_READ)
+
+    # 1. All 5 fields match under scope="index", title ranks above metadata above digest.
+    page = store.search_index.search(
+        ws_id, query="orchid", scope="index", visibility="mine", caller="alice@example.com"
+    )
+    assert page.search_mode == "native_fts"
+    hit_ids = [h.session_id for h in page.hits]
+    assert set(hit_ids) == {s_title, s_project, s_branch, s_label, s_digest}
+    assert s_bob not in hit_ids
+    assert hit_ids[0] == s_title
+
+    # 2. scope="title" returns ONLY title match.
+    title_only = store.search_index.search(
+        ws_id, query="orchid", scope="title", visibility="mine", caller="alice@example.com"
+    )
+    assert [h.session_id for h in title_only.hits] == [s_title]
+
+    # 3. 2-char CJK + mixed CJK & identifier search works cleanly across dialects.
+    cjk_hits = store.search_index.search(
+        ws_id, query="冷存", scope="index", visibility="mine", caller="alice@example.com"
+    )
+    assert [h.session_id for h in cjk_hits.hits] == [s_cjk]
+    mixed_hits = store.search_index.search(
+        ws_id, query="冷存 26SLM-013", scope="index", visibility="mine", caller="alice@example.com"
+    )
+    assert [h.session_id for h in mixed_hits.hits] == [s_cjk]
+
+    # 4. Literal wildcards / slashes / 1-char CJK route to index_like_fallback safely.
+    lit_pct = store.search_index.search(
+        ws_id, query="50%_raw", scope="index", visibility="mine", caller="alice@example.com"
+    )
+    assert lit_pct.search_mode == "index_like_fallback"
+    assert [h.session_id for h in lit_pct.hits] == [s_label]
+
+    lit_1char = store.search_index.search(
+        ws_id, query="冷", scope="index", visibility="mine", caller="alice@example.com"
+    )
+    assert lit_1char.search_mode == "index_like_fallback"
+    assert [h.session_id for h in lit_1char.hits] == [s_cjk]
+
+    # 5. Shared visibility sees only shared hot sessions, not bob's own or unshared alice rows.
+    bob_shared = store.search_index.search(
+        ws_id, query="orchid", scope="index", visibility="shared", caller="bob@example.com"
+    )
+    assert [h.session_id for h in bob_shared.hits] == [s_digest]
+    bob_all = store.search_index.search(
+        ws_id, query="orchid", scope="index", visibility="all", caller="bob@example.com"
+    )
+    assert {h.session_id for h in bob_all.hits} == {s_bob, s_digest}
+
+    # Verify SqlSessionPermission count stayed intact for s_digest.
+    with engine.connect() as conn:
+        perm_cnt = conn.execute(
+            select(sa.func.count())
+            .select_from(SqlSessionPermission)
+            .where(SqlSessionPermission.conversation_id == s_digest)
+        ).scalar_one()
+        assert perm_cnt == 2

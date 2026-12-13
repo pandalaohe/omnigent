@@ -2464,3 +2464,194 @@ def _parse_session_args(
                 {"error": f"{tool_name} missing required field: {field_name}"},
             )
     return args
+
+
+class SysSessionSearchTool(Tool):
+    """
+    Search sessions across active, archived, and cold-stored summaries.
+
+    Runner-dispatched over ``GET /v1/sessions/search``; skips runner-online
+    RPCs and caps formatted JSON output at 30,000 UTF-8 bytes.
+    """
+
+    @classmethod
+    def name(cls) -> str:
+        """:returns: ``"sys_session_search"``."""
+        return "sys_session_search"
+
+    @classmethod
+    def description(cls) -> str:
+        """:returns: Human-readable description of the tool."""
+        return (
+            "Search sessions you own or have access to across active, archived, and "
+            "cold-stored summaries before scanning sys_session_list. "
+            "Defaults to scope='index' (title, project/branch/labels metadata, and "
+            "bounded summary) and tier='all' (hot + cold). Use scope='title' for titles "
+            "only, or scope='hot_content' for live message substring search bounded to the "
+            "recent hot window. Read cold hit summaries/snippets before asking an admin to "
+            "restore full history. Cite sessions by title and url (or full session_id)."
+        )
+
+    def get_schema(self) -> dict[str, Any]:
+        """Return the OpenAI-format tool schema for ``sys_session_search``."""
+        return {
+            "type": "function",
+            "function": {
+                "name": SysSessionSearchTool.name(),
+                "description": SysSessionSearchTool.description(),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 500,
+                            "description": "Search query (1-500 chars; Chinese or English).",
+                        },
+                        "scope": {
+                            "type": "string",
+                            "enum": ["index", "title", "hot_content"],
+                            "description": (
+                                "'index' (default): search title, metadata, and digest "
+                                "across hot and cold sessions. 'title': titles only. "
+                                "'hot_content': substring search over live message bodies."
+                            ),
+                        },
+                        "tier": {
+                            "type": "string",
+                            "enum": ["all", "hot", "cold"],
+                            "description": (
+                                "'all' (default), 'hot' (live DB only), or 'cold' "
+                                "(cold-archived index rows only)."
+                            ),
+                        },
+                        "include_archived": {
+                            "type": "boolean",
+                            "description": "Include archived sessions (default true).",
+                        },
+                        "visibility": {
+                            "type": "string",
+                            "enum": ["mine", "shared", "all"],
+                            "description": (
+                                "'mine' (default): owned hot + cold. 'shared': shared live "
+                                "sessions. 'all': both."
+                            ),
+                        },
+                        "project": {
+                            "type": "string",
+                            "description": "Optional project name filter ('' for unfiled).",
+                        },
+                        "agent_name": {
+                            "type": "string",
+                            "description": "Optional agent name filter.",
+                        },
+                        "host_id": {
+                            "type": "string",
+                            "description": "Optional host id filter.",
+                        },
+                        "after": {
+                            "type": "string",
+                            "description": (
+                                "Optional lower bound on updated_at (Unix seconds or ISO date)."
+                            ),
+                        },
+                        "before": {
+                            "type": "string",
+                            "description": (
+                                "Optional exclusive upper bound on updated_at "
+                                "(Unix seconds or ISO date)."
+                            ),
+                        },
+                        "sort": {
+                            "type": "string",
+                            "enum": ["relevance", "recent"],
+                            "description": "'relevance' (default) or 'recent'.",
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 50,
+                            "description": "Max hits to return (1-50; default 10).",
+                        },
+                        "cursor": {
+                            "type": "string",
+                            "maxLength": 40000,
+                            "description": "Continuation cursor from next_cursor.",
+                        },
+                    },
+                    "required": ["query"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+
+    def invoke(self, arguments: str, ctx: ToolContext) -> str:
+        """In-process fallback returning search results from the workspace store."""
+        del ctx
+        parsed = _parse_session_args(
+            arguments,
+            required=("query",),
+            tool_name=SysSessionSearchTool.name(),
+        )
+        if isinstance(parsed, str):
+            return parsed
+        from omnigent.db.db_models import current_workspace_id
+        from omnigent.runtime import get_conversation_store
+
+        conv_store = get_conversation_store()
+        search_store = getattr(conv_store, "search_index", None)
+        if search_store is None or not getattr(search_store, "enabled", False):
+            return json.dumps(
+                {
+                    "error": "search_index_unavailable_split_db",
+                    "results": [],
+                    "total_returned": 0,
+                    "has_more": False,
+                }
+            )
+        page = search_store.search(
+            current_workspace_id(),
+            query=str(parsed["query"]),
+            scope=parsed.get("scope", "index"),
+            tier=parsed.get("tier", "all"),
+            include_archived=parsed.get("include_archived", True),
+            visibility=parsed.get("visibility", "mine"),
+            project=parsed.get("project"),
+            agent_name=parsed.get("agent_name"),
+            host_id=parsed.get("host_id"),
+            sort=parsed.get("sort", "relevance"),
+            limit=int(parsed.get("limit", 10)),
+            cursor=parsed.get("cursor"),
+        )
+        return json.dumps(
+            {
+                "results": [
+                    {
+                        "session_id": h.session_id,
+                        "root_id": h.root_id,
+                        "title": h.title,
+                        "storage_tier": h.storage_tier,
+                        "archived": h.archived,
+                        "archive_month": h.archive_month,
+                        "project": h.project,
+                        "agent_name": h.agent_name,
+                        "git_branch": h.git_branch,
+                        "created_at": h.created_at,
+                        "updated_at": h.updated_at,
+                        "archived_at": h.archived_at,
+                        "score": h.score,
+                        "snippet": h.snippet,
+                        "next_action": h.next_action,
+                    }
+                    for h in page.hits
+                ],
+                "total_returned": page.total_returned,
+                "has_more": page.has_more,
+                "next_cursor": page.next_cursor,
+                "search_mode": page.search_mode,
+                "cold_included": page.cold_included,
+                "hot_content_bounded_after": page.hot_content_bounded_after,
+                "timed_out": page.timed_out,
+                "hint": page.hint,
+            }
+        )

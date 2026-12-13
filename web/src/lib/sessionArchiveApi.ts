@@ -105,6 +105,32 @@ export interface SessionArchiveRestoreResult {
   upgraded_from_revision: string | null;
 }
 
+export interface ColdSessionDetail {
+  object: "cold_session_detail";
+  session_id: string;
+  root_id: string;
+  title: string;
+  archive_month: string | null;
+  project: string | null;
+  agent_name: string | null;
+  host_id: string | null;
+  git_branch: string | null;
+  labels_text: string;
+  digest_text: string;
+  created_at: number;
+  updated_at: number;
+  archived_at: number | null;
+  packed_at: number | null;
+  member_count: number;
+}
+
+export function coldSessionRoute(archiveMonth: string | null | undefined, rootId: string): string {
+  const params = new URLSearchParams();
+  if (archiveMonth) params.set("month", archiveMonth);
+  params.set("root", rootId);
+  return `/settings/cold-archive?${params.toString()}`;
+}
+
 const SESSION_ARCHIVE_QUERY_KEY = ["session-archive"] as const;
 const sessionArchiveMonthKey = (month: string) => ["session-archive", "month", month] as const;
 
@@ -167,6 +193,22 @@ export async function restoreSessionArchiveTree(
   });
   if (!res.ok) throw new Error(await readErrorMessage(res));
   return (await res.json()) as SessionArchiveRestoreResult;
+}
+
+export async function fetchColdSessionDetail(rootId: string): Promise<ColdSessionDetail> {
+  const res = await authenticatedFetch(`/v1/sessions/cold/${encodeURIComponent(rootId)}`);
+  if (!res.ok) throw new Error(await readErrorMessage(res));
+  return (await res.json()) as ColdSessionDetail;
+}
+
+export function useColdSessionDetail(rootId: string | null, enabled = true) {
+  return useQuery({
+    queryKey: ["session-archive", "cold-detail", rootId ?? "none"],
+    queryFn: () => fetchColdSessionDetail(rootId!),
+    enabled: enabled && Boolean(rootId),
+    staleTime: 10_000,
+    retry: false,
+  });
 }
 
 export function useSessionArchive({ enabled = true }: { enabled?: boolean } = {}) {

@@ -82,6 +82,7 @@ _AGY_TOOL_PRIORITY_TIERS: tuple[_CatalogTier, ...] = (
         (
             "sys_session_send",
             "sys_session_list",
+            "sys_session_search",
             "sys_session_get_info",
             "sys_session_get_history",
             "sys_session_create",

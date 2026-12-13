@@ -10,6 +10,8 @@ writes and background refreshes so two databases never drift silently.
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import json
 import logging
 import re
@@ -19,10 +21,11 @@ from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from sqlalchemy import case, delete, func, select, update
+from sqlalchemy import and_, case, delete, func, inspect, literal_column, or_, select, text, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session
 
 from omnigent.db.db_models import (
@@ -36,7 +39,7 @@ from omnigent.db.db_models import (
     SqlSessionSearchIndex,
 )
 from omnigent.db.enum_codecs import encode_conversation_kind, encode_item_type
-from omnigent.db.utils import _is_hidden_archive_message_text
+from omnigent.db.utils import _is_hidden_archive_message_text, is_postgresql_family, now_epoch
 from omnigent.server.auth import LEVEL_OWNER, RESERVED_USER_LOCAL
 from omnigent.stores.conversation_store import PROJECT_LABEL_KEY
 
@@ -1196,6 +1199,1027 @@ class SessionSearchStore:
                 )
                 retired += int(res.rowcount or 0)
             return retired
+
+    def get_cold_session_detail(
+        self,
+        workspace_id: int,
+        root_id: str,
+        *,
+        owner_id: str | None,
+        is_admin: bool = False,
+    ) -> ColdSessionDetail | None:
+        """Return preserved index metadata and digest for a cold root visible to the caller."""
+        if not self.enabled:
+            raise SplitDbSearchUnavailableError("search_index_unavailable_split_db")
+        with self._store._conv_session("session_search_cold_detail") as sess:
+            stmt = select(SqlSessionSearchIndex).where(
+                SqlSessionSearchIndex.workspace_id == workspace_id,
+                SqlSessionSearchIndex.storage_tier == STORAGE_TIER_COLD,
+                or_(
+                    SqlSessionSearchIndex.session_id == root_id,
+                    SqlSessionSearchIndex.root_id == root_id,
+                ),
+            )
+            if not is_admin and owner_id is not None:
+                stmt = stmt.where(SqlSessionSearchIndex.owner_id == owner_id)
+            rows = list(sess.scalars(stmt).all())
+            if not rows:
+                return None
+            # Prefer the root row itself; fall back to the newest cold member row.
+            chosen = next((r for r in rows if r.session_id == r.root_id), rows[0])
+            return ColdSessionDetail(
+                session_id=chosen.session_id,
+                root_id=chosen.root_id,
+                title=chosen.title,
+                archive_month=chosen.archive_month,
+                project=chosen.project_name,
+                agent_name=chosen.agent_name,
+                host_id=chosen.host_id,
+                git_branch=chosen.git_branch,
+                labels_text=chosen.labels_text,
+                digest_text=chosen.digest_text,
+                created_at=chosen.created_at,
+                updated_at=chosen.updated_at,
+                archived_at=chosen.archived_at,
+                packed_at=chosen.packed_at,
+                member_count=len(rows),
+            )
+
+    def search(
+        self,
+        workspace_id: int,
+        *,
+        query: str,
+        scope: Literal["index", "title", "hot_content"] = "index",
+        tier: Literal["all", "hot", "cold"] = "all",
+        include_archived: bool = True,
+        visibility: Literal["mine", "shared", "all"] = "mine",
+        caller: str | None = None,
+        project: str | None = None,
+        agent_name: str | None = None,
+        host_id: str | None = None,
+        after: int | None = None,
+        before: int | None = None,
+        sort: Literal["relevance", "recent"] = "relevance",
+        limit: int = 10,
+        cursor: str | None = None,
+        retention_days: int = 0,
+        now: int | None = None,
+    ) -> SessionSearchPage:
+        """Search hot + cold session index or live ``hot_content`` with ACL enforcement."""
+        normalized_query = query.strip()
+        if not normalized_query:
+            raise ValueError("query must not be empty")
+        if scope in ("index", "title") and not self.enabled:
+            raise SplitDbSearchUnavailableError("search_index_unavailable_split_db")
+
+        effective_visibility = (
+            "all" if caller is None and visibility in ("mine", "shared") else visibility
+        )
+        current_ts = now_epoch() if now is None else now
+        offset = _decode_search_cursor(
+            cursor,
+            query=normalized_query,
+            scope=scope,
+            tier=tier,
+            include_archived=include_archived,
+            visibility=effective_visibility,
+            project=project,
+            agent_name=agent_name,
+            host_id=host_id,
+            after=after,
+            before=before,
+            sort=sort,
+        )
+
+        if scope == "hot_content":
+            return self._search_hot_content(
+                workspace_id,
+                query=normalized_query,
+                tier=tier,
+                include_archived=include_archived,
+                visibility=effective_visibility,
+                caller=caller,
+                project=project,
+                agent_name=agent_name,
+                host_id=host_id,
+                after=after,
+                before=before,
+                sort=sort,
+                limit=limit,
+                offset=offset,
+                retention_days=retention_days,
+                current_ts=current_ts,
+            )
+
+        return self._search_index_table(
+            workspace_id,
+            query=normalized_query,
+            scope=scope,
+            tier=tier,
+            include_archived=include_archived,
+            visibility=effective_visibility,
+            caller=caller,
+            project=project,
+            agent_name=agent_name,
+            host_id=host_id,
+            after=after,
+            before=before,
+            sort=sort,
+            limit=limit,
+            offset=offset,
+            current_ts=current_ts,
+        )
+
+    def _search_index_table(
+        self,
+        workspace_id: int,
+        *,
+        query: str,
+        scope: Literal["index", "title"],
+        tier: Literal["all", "hot", "cold"],
+        include_archived: bool,
+        visibility: Literal["mine", "shared", "all"],
+        caller: str | None,
+        project: str | None,
+        agent_name: str | None,
+        host_id: str | None,
+        after: int | None,
+        before: int | None,
+        sort: Literal["relevance", "recent"],
+        limit: int,
+        offset: int,
+        current_ts: int,
+    ) -> SessionSearchPage:
+        """Execute native FTS or literal LIKE fallback over ``session_search_index``."""
+        with self._store._conv_session("session_search_index_query") as sess:
+            dialect = sess.bind.dialect.name if sess.bind is not None else "sqlite"
+            filters: list[Any] = [SqlSessionSearchIndex.workspace_id == workspace_id]
+            if tier == "hot":
+                filters.append(SqlSessionSearchIndex.storage_tier == STORAGE_TIER_HOT)
+            elif tier == "cold":
+                filters.append(SqlSessionSearchIndex.storage_tier == STORAGE_TIER_COLD)
+            if not include_archived:
+                filters.append(SqlSessionSearchIndex.archived_at.is_(None))
+            if project is not None:
+                if project == "":
+                    filters.append(SqlSessionSearchIndex.project_name.is_(None))
+                else:
+                    filters.append(SqlSessionSearchIndex.project_name == project)
+            if agent_name is not None:
+                filters.append(SqlSessionSearchIndex.agent_name == agent_name)
+            if host_id is not None:
+                filters.append(SqlSessionSearchIndex.host_id == host_id)
+            if after is not None:
+                filters.append(SqlSessionSearchIndex.updated_at >= after)
+            if before is not None:
+                filters.append(SqlSessionSearchIndex.updated_at < before)
+
+            if caller is not None:
+                shared_exists = (
+                    select(SqlSessionPermission.conversation_id)
+                    .where(
+                        SqlSessionPermission.workspace_id == SqlSessionSearchIndex.workspace_id,
+                        SqlSessionPermission.conversation_id == SqlSessionSearchIndex.session_id,
+                        SqlSessionPermission.user_id == caller,
+                    )
+                    .exists()
+                )
+                if visibility == "mine":
+                    filters.append(SqlSessionSearchIndex.owner_id == caller)
+                elif visibility == "shared":
+                    filters.append(SqlSessionSearchIndex.storage_tier == STORAGE_TIER_HOT)
+                    filters.append(
+                        or_(
+                            SqlSessionSearchIndex.owner_id.is_(None),
+                            SqlSessionSearchIndex.owner_id != caller,
+                        )
+                    )
+                    filters.append(shared_exists)
+                else:
+                    filters.append(
+                        or_(
+                            SqlSessionSearchIndex.owner_id == caller,
+                            and_(
+                                SqlSessionSearchIndex.storage_tier == STORAGE_TIER_HOT,
+                                shared_exists,
+                            ),
+                        )
+                    )
+
+            fts_terms = extract_query_fts_terms(query)
+            use_literal = classify_search_query(query) == "literal" or not _dialect_fts_ready(
+                sess, dialect
+            )
+            mysql_extra_terms: list[str] = []
+            mysql_bool_query = ""
+            if not use_literal and dialect == "mysql":
+                mysql_bool_terms: list[str] = []
+                for term in fts_terms:
+                    if len(term) >= 2 and term not in _MYSQL_STOPWORDS:
+                        clean_tok = _MYSQL_QUOTE_RE.sub("", term)
+                        if len(clean_tok) >= 2:
+                            mysql_bool_terms.append(f'+"{clean_tok}"')
+                        else:
+                            mysql_extra_terms.append(term)
+                    else:
+                        mysql_extra_terms.append(term)
+                if not mysql_bool_terms:
+                    use_literal = True
+                else:
+                    mysql_bool_query = " ".join(mysql_bool_terms)
+
+            candidate_cap = max(500, offset + limit + 50)
+            rows: list[SqlSessionSearchIndex]
+            search_mode: Literal["native_fts", "index_like_fallback"]
+
+            if use_literal:
+                search_mode = "index_like_fallback"
+                pattern = _slash_like_pattern(query)
+                if scope == "title":
+                    filters.append(
+                        func.lower(SqlSessionSearchIndex.title).like(pattern, escape="/")
+                    )
+                else:
+                    filters.append(
+                        or_(
+                            func.lower(SqlSessionSearchIndex.title).like(pattern, escape="/"),
+                            func.lower(SqlSessionSearchIndex.meta_text).like(pattern, escape="/"),
+                            func.lower(SqlSessionSearchIndex.digest_text).like(
+                                pattern, escape="/"
+                            ),
+                        )
+                    )
+                rows = list(
+                    sess.scalars(
+                        select(SqlSessionSearchIndex)
+                        .where(*filters)
+                        .order_by(
+                            SqlSessionSearchIndex.updated_at.desc(),
+                            SqlSessionSearchIndex.session_id.asc(),
+                        )
+                        .limit(candidate_cap)
+                    ).all()
+                )
+            else:
+                search_mode = "native_fts"
+                if dialect in {"sqlite", "cloudflare_d1"}:
+                    fts_expr = _sqlite_fts5_expr(fts_terms, scope=scope)
+                    fts_stmt = text(
+                        "SELECT rowid FROM session_search_index_fts "
+                        "WHERE session_search_index_fts MATCH :fts_expr "
+                        "ORDER BY bm25(session_search_index_fts, 3.0, 2.0, 1.0) "
+                        "LIMIT :fts_cap"
+                    ).bindparams(fts_expr=fts_expr, fts_cap=candidate_cap)
+                    matched_ids = [r[0] for r in sess.execute(fts_stmt).all()]
+                    if not matched_ids:
+                        rows = []
+                    else:
+                        filters.append(
+                            literal_column("session_search_index.rowid").in_(matched_ids)
+                        )
+                        rows = list(
+                            sess.scalars(
+                                select(SqlSessionSearchIndex)
+                                .where(*filters)
+                                .order_by(
+                                    SqlSessionSearchIndex.updated_at.desc(),
+                                    SqlSessionSearchIndex.session_id.asc(),
+                                )
+                                .limit(candidate_cap)
+                            ).all()
+                        )
+                elif is_postgresql_family(dialect):
+                    tsq = func.plainto_tsquery("simple", " ".join(fts_terms))
+                    if scope == "title":
+                        title_vec = func.to_tsvector(
+                            "simple", func.coalesce(SqlSessionSearchIndex.title_tokens, "")
+                        )
+                        filters.append(title_vec.op("@@")(tsq))
+                    else:
+                        filters.append(text("search_tsv @@ plainto_tsquery('simple', :pg_q)"))
+                    stmt = select(SqlSessionSearchIndex).where(*filters)
+                    if scope != "title":
+                        stmt = stmt.params(pg_q=" ".join(fts_terms))
+                    rows = list(
+                        sess.scalars(
+                            stmt.order_by(
+                                SqlSessionSearchIndex.updated_at.desc(),
+                                SqlSessionSearchIndex.session_id.asc(),
+                            ).limit(candidate_cap)
+                        ).all()
+                    )
+                elif dialect == "mysql":
+                    cols_sql = "title" if scope == "title" else "title, meta_text, digest_text"
+                    filters.append(
+                        text(f"MATCH ({cols_sql}) AGAINST (:mysql_q IN BOOLEAN MODE)").bindparams(
+                            mysql_q=mysql_bool_query
+                        )
+                    )
+                    for extra_tok in mysql_extra_terms:
+                        extra_pat = _slash_like_pattern(extra_tok)
+                        if scope == "title":
+                            filters.append(
+                                func.lower(SqlSessionSearchIndex.title).like(extra_pat, escape="/")
+                            )
+                        else:
+                            filters.append(
+                                or_(
+                                    func.lower(SqlSessionSearchIndex.title).like(
+                                        extra_pat, escape="/"
+                                    ),
+                                    func.lower(SqlSessionSearchIndex.meta_text).like(
+                                        extra_pat, escape="/"
+                                    ),
+                                    func.lower(SqlSessionSearchIndex.digest_text).like(
+                                        extra_pat, escape="/"
+                                    ),
+                                )
+                            )
+                    raw_rows = list(
+                        sess.scalars(
+                            select(SqlSessionSearchIndex)
+                            .where(*filters)
+                            .order_by(
+                                SqlSessionSearchIndex.updated_at.desc(),
+                                SqlSessionSearchIndex.session_id.asc(),
+                            )
+                            .limit(candidate_cap)
+                        ).all()
+                    )
+                    rows = [
+                        r for r in raw_rows if _row_matches_terms_exact(r, fts_terms, scope=scope)
+                    ]
+                else:
+                    search_mode = "index_like_fallback"
+                    pattern = _slash_like_pattern(query)
+                    filters.append(
+                        func.lower(SqlSessionSearchIndex.title).like(pattern, escape="/")
+                    )
+                    rows = list(sess.scalars(select(SqlSessionSearchIndex).where(*filters)).all())
+
+        scored: list[tuple[float, int, str, SessionSearchHit]] = []
+        match_terms = [query.lower()] if use_literal else fts_terms
+        for row in rows:
+            score, snippet = _score_and_snippet(
+                row,
+                terms=match_terms,
+                scope=scope,
+                now_ts=current_ts,
+            )
+            hit = SessionSearchHit(
+                session_id=row.session_id,
+                root_id=row.root_id,
+                title=row.title,
+                storage_tier="cold" if row.storage_tier == STORAGE_TIER_COLD else "hot",
+                archived=row.archived_at is not None or row.storage_tier == STORAGE_TIER_COLD,
+                archive_month=row.archive_month,
+                project=row.project_name,
+                agent_name=row.agent_name,
+                host_id=row.host_id,
+                git_branch=row.git_branch,
+                created_at=row.created_at,
+                updated_at=row.updated_at,
+                archived_at=row.archived_at,
+                digest_text=row.digest_text,
+                score=score,
+                snippet=snippet,
+                next_action=(
+                    "read_digest_or_restore_cold"
+                    if row.storage_tier == STORAGE_TIER_COLD
+                    else "open_or_history"
+                ),
+            )
+            scored.append((score, row.updated_at, row.session_id, hit))
+
+        if sort == "recent":
+            scored.sort(key=lambda item: (-item[1], item[2]))
+        else:
+            scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
+
+        page_items = [item[3] for item in scored[offset : offset + limit]]
+        has_more = len(scored) > offset + limit
+        next_cursor = (
+            _encode_search_cursor(
+                query=query,
+                scope=scope,
+                tier=tier,
+                include_archived=include_archived,
+                visibility=visibility,
+                project=project,
+                agent_name=agent_name,
+                host_id=host_id,
+                after=after,
+                before=before,
+                sort=sort,
+                offset=offset + limit,
+            )
+            if has_more
+            else None
+        )
+        return SessionSearchPage(
+            hits=page_items,
+            total_returned=len(page_items),
+            has_more=has_more,
+            next_cursor=next_cursor,
+            search_mode=search_mode,
+            cold_included=(tier != "hot"),
+            hot_content_bounded_after=None,
+            timed_out=False,
+        )
+
+    def _search_hot_content(
+        self,
+        workspace_id: int,
+        *,
+        query: str,
+        tier: Literal["all", "hot", "cold"],
+        include_archived: bool,
+        visibility: Literal["mine", "shared", "all"],
+        caller: str | None,
+        project: str | None,
+        agent_name: str | None,
+        host_id: str | None,
+        after: int | None,
+        before: int | None,
+        sort: Literal["relevance", "recent"],
+        limit: int,
+        offset: int,
+        retention_days: int,
+        current_ts: int,
+    ) -> SessionSearchPage:
+        """Bounded live substring search over ``conversation_items`` (15 s timeout-safe)."""
+        bounded_after: int | None = None
+        if after is None:
+            bounded_after = current_ts - max(retention_days, 30) * 86400
+            effective_after = bounded_after
+        else:
+            effective_after = after
+
+        if tier == "cold":
+            return SessionSearchPage(
+                hits=[],
+                total_returned=0,
+                has_more=False,
+                next_cursor=None,
+                search_mode="hot_content",
+                cold_included=False,
+                hot_content_bounded_after=bounded_after,
+                timed_out=False,
+            )
+
+        from omnigent.stores.conversation_store.sqlalchemy_store import (
+            _SEARCH_STATEMENT_TIMEOUT_MS,
+            _literal_like_pattern,
+            _visible_search_match_predicate,
+        )
+
+        same_db = self._store._conv_engine is self._store._engine
+        acl_ids: set[str] | None = None
+        meta_by_id: dict[str, tuple[str | None, str | None, str | None, str | None]] = {}
+        with self._store._session("hot_content_search_meta") as meta_sess:
+            meta_stmt = (
+                select(
+                    SqlConversationMetadata.id,
+                    SqlConversationMetadata.host_id,
+                    SqlConversationMetadata.git_branch,
+                    SqlProject.name,
+                )
+                .outerjoin(
+                    SqlProject,
+                    and_(
+                        SqlProject.workspace_id == SqlConversationMetadata.workspace_id,
+                        SqlProject.id == SqlConversationMetadata.project_id,
+                    ),
+                )
+                .where(SqlConversationMetadata.workspace_id == workspace_id)
+            )
+            if host_id is not None:
+                meta_stmt = meta_stmt.where(SqlConversationMetadata.host_id == host_id)
+            if project is not None and same_db:
+                if project == "":
+                    meta_stmt = meta_stmt.where(SqlConversationMetadata.project_id.is_(None))
+                else:
+                    meta_stmt = meta_stmt.where(SqlProject.name == project)
+            for cid, hid, branch, pname in meta_sess.execute(meta_stmt).all():
+                meta_by_id[cid] = (hid, branch, pname, None)
+            if host_id is not None or (project is not None and same_db and project != ""):
+                acl_ids = set(meta_by_id)
+
+            if caller is not None and not same_db:
+                perm_rows = meta_sess.execute(
+                    select(
+                        SqlSessionPermission.conversation_id,
+                        SqlSessionPermission.level,
+                    ).where(
+                        SqlSessionPermission.workspace_id == workspace_id,
+                        SqlSessionPermission.user_id == caller,
+                    )
+                ).all()
+                if visibility == "mine":
+                    perm_ids = {cid for cid, lvl in perm_rows if lvl >= LEVEL_OWNER}
+                elif visibility == "shared":
+                    perm_ids = {cid for cid, lvl in perm_rows if lvl < LEVEL_OWNER}
+                else:
+                    perm_ids = {cid for cid, _ in perm_rows}
+                acl_ids = perm_ids if acl_ids is None else acl_ids & perm_ids
+
+        if acl_ids is not None and not acl_ids:
+            return SessionSearchPage(
+                hits=[],
+                total_returned=0,
+                has_more=False,
+                next_cursor=None,
+                search_mode="hot_content",
+                cold_included=False,
+                hot_content_bounded_after=bounded_after,
+                timed_out=False,
+            )
+
+        pattern = _literal_like_pattern(query)
+        try:
+            with self._store._conv_session("hot_content_search_query") as sess:
+                dialect = sess.bind.dialect.name if sess.bind is not None else "sqlite"
+                if is_postgresql_family(dialect):
+                    sess.execute(
+                        text(f"SET LOCAL statement_timeout = {int(_SEARCH_STATEMENT_TIMEOUT_MS)}")
+                    )
+
+                conditions: list[Any] = [
+                    SqlConversation.workspace_id == workspace_id,
+                    SqlConversation.updated_at >= effective_after,
+                ]
+                if before is not None:
+                    conditions.append(SqlConversation.updated_at < before)
+                if not include_archived:
+                    conditions.append(SqlConversation.archived.is_(False))
+                if acl_ids is not None:
+                    conditions.append(SqlConversation.id.in_(sorted(acl_ids)))
+                if agent_name is not None:
+                    conditions.append(
+                        SqlConversation.agent_id.in_(
+                            select(SqlAgent.id).where(
+                                SqlAgent.workspace_id == workspace_id,
+                                SqlAgent.name == agent_name,
+                            )
+                        )
+                    )
+                if same_db and caller is not None:
+                    if visibility == "mine":
+                        conditions.append(
+                            select(SqlSessionPermission.conversation_id)
+                            .where(
+                                SqlSessionPermission.workspace_id == SqlConversation.workspace_id,
+                                SqlSessionPermission.conversation_id == SqlConversation.id,
+                                SqlSessionPermission.user_id == caller,
+                                SqlSessionPermission.level >= LEVEL_OWNER,
+                            )
+                            .exists()
+                        )
+                    elif visibility == "shared":
+                        conditions.append(
+                            select(SqlSessionPermission.conversation_id)
+                            .where(
+                                SqlSessionPermission.workspace_id == SqlConversation.workspace_id,
+                                SqlSessionPermission.conversation_id == SqlConversation.id,
+                                SqlSessionPermission.user_id == caller,
+                            )
+                            .exists()
+                        )
+                        conditions.append(
+                            ~select(SqlSessionPermission.conversation_id)
+                            .where(
+                                SqlSessionPermission.workspace_id == SqlConversation.workspace_id,
+                                SqlSessionPermission.conversation_id == SqlConversation.id,
+                                SqlSessionPermission.user_id == caller,
+                                SqlSessionPermission.level >= LEVEL_OWNER,
+                            )
+                            .exists()
+                        )
+                    else:
+                        conditions.append(
+                            select(SqlSessionPermission.conversation_id)
+                            .where(
+                                SqlSessionPermission.workspace_id == SqlConversation.workspace_id,
+                                SqlSessionPermission.conversation_id == SqlConversation.id,
+                                SqlSessionPermission.user_id == caller,
+                            )
+                            .exists()
+                        )
+
+                item_exists = (
+                    select(SqlConversationItem.id)
+                    .where(
+                        SqlConversationItem.workspace_id == SqlConversation.workspace_id,
+                        SqlConversationItem.conversation_id == SqlConversation.id,
+                        _visible_search_match_predicate(pattern, dialect),
+                    )
+                    .correlate(SqlConversation)
+                    .exists()
+                )
+                conditions.append(item_exists)
+
+                convs = list(
+                    sess.scalars(
+                        select(SqlConversation)
+                        .where(*conditions)
+                        .order_by(
+                            SqlConversation.updated_at.desc(),
+                            SqlConversation.id.asc(),
+                        )
+                        .limit(offset + limit + 1)
+                    ).all()
+                )
+
+                snippets_by_id: dict[str, str] = {}
+                if convs:
+                    for conv in convs[: offset + limit]:
+                        matched_text = sess.execute(
+                            select(SqlConversationItem.search_text)
+                            .where(
+                                SqlConversationItem.workspace_id == workspace_id,
+                                SqlConversationItem.conversation_id == conv.id,
+                                _visible_search_match_predicate(pattern, dialect),
+                            )
+                            .order_by(SqlConversationItem.position.desc())
+                            .limit(1)
+                        ).scalar_one_or_none()
+                        if matched_text:
+                            snippets_by_id[conv.id] = _extract_snippet(
+                                matched_text, [query.lower()]
+                            )
+
+                agent_names: dict[str, str] = {}
+                agent_ids = {c.agent_id for c in convs if c.agent_id}
+                if agent_ids and same_db:
+                    for aid, aname in sess.execute(
+                        select(SqlAgent.id, SqlAgent.name).where(
+                            SqlAgent.workspace_id == workspace_id,
+                            SqlAgent.id.in_(sorted(agent_ids)),
+                        )
+                    ).all():
+                        agent_names[aid] = aname
+        except DBAPIError as exc:
+            if _is_statement_timeout_error(exc):
+                return SessionSearchPage(
+                    hits=[],
+                    total_returned=0,
+                    has_more=False,
+                    next_cursor=None,
+                    search_mode="hot_content",
+                    cold_included=False,
+                    hot_content_bounded_after=bounded_after,
+                    timed_out=True,
+                    hint=(
+                        "Hot-content search timed out. Narrow `after`/`project` or use "
+                        "scope='index' for fast indexed search across hot and cold sessions."
+                    ),
+                )
+            raise
+
+        has_more = len(convs) > offset + limit
+        sliced = convs[offset : offset + limit]
+        hits: list[SessionSearchHit] = []
+        for conv in sliced:
+            hid, branch, pname, _ = meta_by_id.get(conv.id, (None, None, None, None))
+            age_days = max(0.0, (current_ts - conv.updated_at) / 86400.0)
+            score = round(1.0 / (1.0 + age_days / 30.0), 4)
+            hits.append(
+                SessionSearchHit(
+                    session_id=conv.id,
+                    root_id=conv.root_conversation_id,
+                    title=conv.title,
+                    storage_tier="hot",
+                    archived=bool(conv.archived),
+                    archive_month=None,
+                    project=pname,
+                    agent_name=agent_names.get(conv.agent_id or ""),
+                    host_id=hid,
+                    git_branch=branch,
+                    created_at=conv.created_at,
+                    updated_at=conv.updated_at,
+                    archived_at=conv.archived_at,
+                    digest_text="",
+                    score=score,
+                    snippet=snippets_by_id.get(conv.id, ""),
+                    next_action="open_or_history",
+                )
+            )
+        next_cursor = (
+            _encode_search_cursor(
+                query=query,
+                scope="hot_content",
+                tier=tier,
+                include_archived=include_archived,
+                visibility=visibility,
+                project=project,
+                agent_name=agent_name,
+                host_id=host_id,
+                after=after,
+                before=before,
+                sort=sort,
+                offset=offset + limit,
+            )
+            if has_more
+            else None
+        )
+        return SessionSearchPage(
+            hits=hits,
+            total_returned=len(hits),
+            has_more=has_more,
+            next_cursor=next_cursor,
+            search_mode="hot_content",
+            cold_included=False,
+            hot_content_bounded_after=bounded_after,
+            timed_out=False,
+        )
+
+
+_MYSQL_QUOTE_RE = re.compile(r'["+\-><()~*@]+')
+# Built-in InnoDB default stopwords that MySQL skips in FULLTEXT boolean queries.
+_MYSQL_STOPWORDS = frozenset(
+    {
+        "a",
+        "about",
+        "an",
+        "are",
+        "as",
+        "at",
+        "be",
+        "by",
+        "com",
+        "de",
+        "en",
+        "for",
+        "from",
+        "how",
+        "i",
+        "in",
+        "is",
+        "it",
+        "la",
+        "of",
+        "on",
+        "or",
+        "that",
+        "the",
+        "this",
+        "to",
+        "was",
+        "what",
+        "when",
+        "where",
+        "who",
+        "will",
+        "with",
+        "und",
+        "www",
+    }
+)
+
+
+class SplitDbSearchUnavailableError(RuntimeError):
+    """Raised when ``session_search_index`` is disabled on split conversation DBs."""
+
+
+class SessionSearchCursorError(ValueError):
+    """Raised when a search continuation cursor is malformed or mismatched."""
+
+
+@dataclass(frozen=True)
+class ColdSessionDetail:
+    """Preserved cold-archive index detail rendered at ``/settings/cold-archive``."""
+
+    session_id: str
+    root_id: str
+    title: str
+    archive_month: str | None
+    project: str | None
+    agent_name: str | None
+    host_id: str | None
+    git_branch: str | None
+    labels_text: str
+    digest_text: str
+    created_at: int
+    updated_at: int
+    archived_at: int | None
+    packed_at: int | None
+    member_count: int
+
+
+@dataclass(frozen=True)
+class SessionSearchHit:
+    """Normalized search result row before HTTP/MCP URL decoration."""
+
+    session_id: str
+    root_id: str
+    title: str
+    storage_tier: Literal["hot", "cold"]
+    archived: bool
+    archive_month: str | None
+    project: str | None
+    agent_name: str | None
+    host_id: str | None
+    git_branch: str | None
+    created_at: int
+    updated_at: int
+    archived_at: int | None
+    digest_text: str
+    score: float
+    snippet: str
+    next_action: Literal["open_or_history", "read_digest_or_restore_cold"]
+
+
+@dataclass(frozen=True)
+class SessionSearchPage:
+    """Paginated response returned by ``SessionSearchStore.search``."""
+
+    hits: list[SessionSearchHit]
+    total_returned: int
+    has_more: bool
+    next_cursor: str | None
+    search_mode: Literal["native_fts", "index_like_fallback", "hot_content"]
+    cold_included: bool
+    hot_content_bounded_after: int | None
+    timed_out: bool
+    hint: str | None = None
+
+
+def _slash_like_pattern(value: str) -> str:
+    escaped = value.lower().replace("/", "//").replace("%", "/%").replace("_", "/_")
+    return f"%{escaped}%"
+
+
+def _dialect_fts_ready(sess: Session, dialect: str) -> bool:
+    conn = sess.connection()
+    inspector = inspect(conn)
+    if dialect in {"sqlite", "cloudflare_d1"}:
+        row = sess.execute(
+            text(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+                "AND name = 'session_search_index_fts'"
+            )
+        ).first()
+        return row is not None
+    if is_postgresql_family(dialect):
+        cols = {c["name"] for c in inspector.get_columns("session_search_index")}
+        return "search_tsv" in cols
+    if dialect == "mysql":
+        idx_names = {idx["name"] for idx in inspector.get_indexes("session_search_index")}
+        return "ix_session_search_index_ft" in idx_names
+    return False
+
+
+def _sqlite_fts5_expr(terms: Sequence[str], *, scope: Literal["index", "title"]) -> str:
+    quoted = ['"' + term.replace('"', '""') + '"' for term in terms]
+    joined = " ".join(quoted)
+    if scope == "title":
+        return f"title_tokens : ({joined})"
+    return f"{{title_tokens meta_tokens body_tokens}} : ({joined})"
+
+
+def _row_matches_terms_exact(
+    row: SqlSessionSearchIndex,
+    terms: Sequence[str],
+    *,
+    scope: Literal["index", "title"],
+) -> bool:
+    hay = (
+        row.title_tokens
+        if scope == "title"
+        else f"{row.title_tokens} {row.meta_tokens} {row.body_tokens}"
+    )
+    tok_set = set(hay.split())
+    raw_hay = (
+        row.title.lower()
+        if scope == "title"
+        else f"{row.title} {row.meta_text} {row.digest_text}".lower()
+    )
+    return all(term in tok_set or term in raw_hay for term in terms)
+
+
+def _count_term_hits(raw: str, tok_str: str, terms: Sequence[str]) -> int:
+    raw_low = raw.lower()
+    toks = set(tok_str.split())
+    hits = 0
+    for term in terms:
+        if term in toks or term in raw_low:
+            hits += 1
+    return hits
+
+
+def _extract_snippet(text_value: str, terms: Sequence[str], *, max_chars: int = 300) -> str:
+    clean = _collapse_ws(text_value)
+    if not clean:
+        return ""
+    if len(clean) <= max_chars:
+        return clean
+    low = clean.lower()
+    first_pos = -1
+    for term in terms:
+        pos = low.find(term.lower())
+        if pos != -1 and (first_pos == -1 or pos < first_pos):
+            first_pos = pos
+    if first_pos <= 60:
+        return clean[: max_chars - 1].rstrip() + "…"
+    start = max(0, first_pos - 60)
+    end = min(len(clean), start + max_chars - 2)
+    prefix = "…" if start > 0 else ""
+    suffix = "…" if end < len(clean) else ""
+    return f"{prefix}{clean[start:end].strip()}{suffix}"[:max_chars]
+
+
+def _score_and_snippet(
+    row: SqlSessionSearchIndex,
+    *,
+    terms: Sequence[str],
+    scope: Literal["index", "title"],
+    now_ts: int,
+) -> tuple[float, str]:
+    t_hits = _count_term_hits(row.title, row.title_tokens, terms)
+    if scope == "title":
+        raw_weight = 3.0 * max(1, t_hits)
+        snippet = _extract_snippet(row.digest_text or row.meta_text or row.title, terms)
+    else:
+        m_hits = _count_term_hits(row.meta_text, row.meta_tokens, terms)
+        d_hits = _count_term_hits(row.digest_text, row.body_tokens, terms)
+        raw_weight = max(1.0, 3.0 * t_hits + 2.0 * m_hits + 1.0 * d_hits)
+        if d_hits > 0 and row.digest_text:
+            snippet = _extract_snippet(row.digest_text, terms)
+        elif m_hits > 0 and row.meta_text:
+            snippet = _extract_snippet(row.meta_text, terms)
+        else:
+            snippet = _extract_snippet(row.digest_text or row.meta_text or row.title, terms)
+    age_days = max(0.0, (now_ts - row.updated_at) / 86400.0)
+    score = round(raw_weight / (1.0 + age_days / 30.0), 4)
+    return score, snippet
+
+
+def _cursor_fingerprint(
+    *,
+    query: str,
+    scope: str,
+    tier: str,
+    include_archived: bool,
+    visibility: str,
+    project: str | None,
+    agent_name: str | None,
+    host_id: str | None,
+    after: int | None,
+    before: int | None,
+    sort: str,
+) -> str:
+    payload = json.dumps(
+        [
+            query,
+            scope,
+            tier,
+            include_archived,
+            visibility,
+            project,
+            agent_name,
+            host_id,
+            after,
+            before,
+            sort,
+        ],
+        sort_keys=True,
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:16]
+
+
+def _encode_search_cursor(*, offset: int, **kwargs: Any) -> str:
+    data = json.dumps({"v": 1, "fp": _cursor_fingerprint(**kwargs), "o": offset}).encode("utf-8")
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def _decode_search_cursor(cursor: str | None, **kwargs: Any) -> int:
+    if cursor is None:
+        return 0
+    try:
+        padded = cursor + "=" * (-len(cursor) % 4)
+        obj = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+        if not isinstance(obj, dict) or obj.get("v") != 1:
+            raise SessionSearchCursorError("Invalid search cursor")
+        if obj.get("fp") != _cursor_fingerprint(**kwargs):
+            raise SessionSearchCursorError("Search cursor does not match query filters")
+        offset = int(obj["o"])
+        if offset < 0:
+            raise SessionSearchCursorError("Invalid search cursor offset")
+        return offset
+    except SessionSearchCursorError:
+        raise
+    except Exception as exc:
+        raise SessionSearchCursorError("Malformed search cursor") from exc
+
+
+def _is_statement_timeout_error(exc: DBAPIError) -> bool:
+    orig = getattr(exc, "orig", None)
+    sqlstate = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+    if sqlstate == "57014":
+        return True
+    msg = f"{orig or ''} {exc}".lower()
+    return "statement timeout" in msg or "canceling statement due to statement timeout" in msg
 
 
 class SessionSearchRefresher:

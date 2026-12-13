@@ -419,6 +419,16 @@ export function ArchiveLibraryRail({
                       <span className="min-w-0 flex-1 truncate text-xs font-medium">
                         {conversationDisplayLabel(conversation)}
                       </span>
+                      {conversation.storage_tier === "cold" && (
+                        <span className="shrink-0 rounded border border-border bg-muted px-1 text-[10px] font-medium text-muted-foreground">
+                          Cold
+                        </span>
+                      )}
+                      {conversation.storage_tier === "cold" && conversation.archive_month && (
+                        <span className="shrink-0 rounded bg-muted px-1 font-mono text-[10px] text-muted-foreground">
+                          {conversation.archive_month}
+                        </span>
+                      )}
                       {projectName && (
                         <span className="max-w-24 shrink-0 truncate rounded bg-muted px-1 text-sm text-muted-foreground">
                           {projectName}

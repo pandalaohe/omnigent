@@ -565,6 +565,7 @@ _SESSION_QUERY_TOOLS = frozenset(
     {
         "sys_session_get_history",
         "sys_session_list",
+        "sys_session_search",
         "sys_session_close",
         "sys_session_get_info",
         "sys_session_get_startup_observation_v1",
@@ -11117,6 +11118,8 @@ async def _execute_session_query_tool(
             continued=continued,
             archived=archived,
         )
+    if tool_name == "sys_session_search":
+        return await _session_search_via_rest(args, server_client)
     if tool_name == "sys_session_get_history":
         return await _session_get_history_via_rest(args, server_client)
     if tool_name == "sys_session_get_startup_observation_v1":
@@ -14219,6 +14222,189 @@ async def _session_get_history_via_rest(
         pending_items=pending_items,
         has_more=has_more,
     )
+
+
+_SESSION_SEARCH_MAX_BYTES = 30_000
+
+
+def _cap_session_search_json(
+    payload: _JsonObject, *, max_bytes: int = _SESSION_SEARCH_MAX_BYTES
+) -> str:
+    """Serialize ``sys_session_search`` JSON while enforcing a 30,000 UTF-8 byte ceiling."""
+    encoded = json.dumps(payload, ensure_ascii=False)
+    if len(encoded.encode("utf-8")) <= max_bytes:
+        return encoded
+
+    raw_results = payload.get("results")
+    results = list(raw_results) if isinstance(raw_results, list) else []
+    for item in results:
+        if (
+            isinstance(item, dict)
+            and isinstance(item.get("digest_text"), str)
+            and len(item["digest_text"]) > 240
+        ):
+            item["digest_text"] = item["digest_text"][:239] + "…"
+    encoded = json.dumps({**payload, "results": results}, ensure_ascii=False)
+    if len(encoded.encode("utf-8")) <= max_bytes:
+        return encoded
+
+    for item in results:
+        if isinstance(item, dict):
+            item.pop("digest_text", None)
+    encoded = json.dumps({**payload, "results": results}, ensure_ascii=False)
+    if len(encoded.encode("utf-8")) <= max_bytes:
+        return encoded
+
+    trimmed = list(results)
+    while len(trimmed) > 1:
+        trimmed.pop()
+        candidate = {
+            **payload,
+            "results": trimmed,
+            "total_returned": len(trimmed),
+            "has_more": True,
+        }
+        encoded = json.dumps(candidate, ensure_ascii=False)
+        if len(encoded.encode("utf-8")) <= max_bytes:
+            return encoded
+
+    if trimmed and isinstance(trimmed[0], dict):
+        single = dict(trimmed[0])
+        snip = str(single.get("snippet") or "")
+        while (
+            snip
+            and len(
+                json.dumps(
+                    {**payload, "results": [{**single, "snippet": snip}], "total_returned": 1},
+                    ensure_ascii=False,
+                ).encode("utf-8")
+            )
+            > max_bytes
+        ):
+            snip = snip[: max(0, len(snip) // 2 - 1)]
+        single["snippet"] = snip
+        trimmed = [single]
+    return json.dumps(
+        {
+            **payload,
+            "results": trimmed,
+            "total_returned": len(trimmed),
+            "has_more": bool(payload.get("has_more")) or len(trimmed) < len(results),
+        },
+        ensure_ascii=False,
+    )
+
+
+async def _session_search_via_rest(
+    args: _JsonObject,
+    server_client: httpx.AsyncClient,
+) -> str:
+    """Runner-local handler for ``sys_session_search`` proxying ``GET /v1/sessions/search``."""
+    from omnigent.conversation_browser import (
+        cold_archive_url,
+        conversation_url,
+        is_absolute_http_url,
+    )
+
+    query = args.get("query")
+    if not isinstance(query, str) or not query.strip():
+        return json.dumps({"error": "sys_session_search requires a non-empty 'query' string"})
+    if len(query) > 500:
+        return json.dumps({"error": "sys_session_search 'query' must be at most 500 characters"})
+
+    scope = args.get("scope", "index")
+    if scope not in ("index", "title", "hot_content"):
+        return json.dumps(
+            {"error": "sys_session_search 'scope' must be index, title, or hot_content"}
+        )
+    tier = args.get("tier", "all")
+    if tier not in ("all", "hot", "cold"):
+        return json.dumps({"error": "sys_session_search 'tier' must be all, hot, or cold"})
+    visibility = args.get("visibility", "mine")
+    if visibility not in ("mine", "shared", "all"):
+        return json.dumps(
+            {"error": "sys_session_search 'visibility' must be mine, shared, or all"}
+        )
+    sort = args.get("sort", "relevance")
+    if sort not in ("relevance", "recent"):
+        return json.dumps({"error": "sys_session_search 'sort' must be relevance or recent"})
+
+    limit = args.get("limit", 10)
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 50:
+        return json.dumps(
+            {"error": "sys_session_search 'limit' must be an integer between 1 and 50"}
+        )
+
+    params: dict[str, str | int | bool] = {
+        "query": query,
+        "scope": scope,
+        "tier": tier,
+        "include_archived": "true" if args.get("include_archived", True) is not False else "false",
+        "visibility": visibility,
+        "sort": sort,
+        "limit": limit,
+    }
+    for key in ("project", "agent_name", "host_id", "after", "before", "cursor"):
+        val = args.get(key)
+        if val is not None:
+            params[key] = str(val)
+
+    try:
+        resp = await server_client.get("/v1/sessions/search", params=params, timeout=30.0)
+    except Exception as exc:  # noqa: BLE001
+        return json.dumps({"error": f"sys_session_search failed: {exc}"})
+
+    if resp.status_code in (401, 403):
+        return json.dumps({"error": "access_denied"})
+    if resp.status_code == 501:
+        try:
+            err_body = resp.json()
+        except ValueError:
+            err_body = {}
+        return json.dumps(
+            {
+                "error": (err_body.get("error") or {}).get(
+                    "code", "search_index_unavailable_split_db"
+                ),
+                "message": (err_body.get("error") or {}).get(
+                    "message",
+                    "Search index is unavailable on split databases; "
+                    "use scope='hot_content' or sys_session_list.",
+                ),
+            }
+        )
+    if resp.status_code != 200:
+        return json.dumps({"error": f"sys_session_search returned {resp.status_code}"})
+
+    body = resp.json()
+    base_url = str(server_client.base_url).rstrip("/")
+    include_base = is_absolute_http_url(base_url)
+    results_out: list[_JsonObject] = []
+    for raw_hit in body.get("results") or []:
+        if not isinstance(raw_hit, dict):
+            continue
+        hit = dict(raw_hit)
+        if not hit.get("url") and include_base:
+            sid = str(hit.get("session_id") or "")
+            rid = str(hit.get("root_id") or sid)
+            if hit.get("storage_tier") == "cold":
+                hit["url"] = cold_archive_url(base_url, hit.get("archive_month"), rid)
+            elif sid:
+                hit["url"] = conversation_url(base_url, sid)
+        results_out.append(hit)
+
+    payload = {
+        "results": results_out,
+        "total_returned": len(results_out),
+        "has_more": bool(body.get("has_more", False)),
+        "next_cursor": body.get("next_cursor"),
+        "search_mode": body.get("search_mode"),
+        "cold_included": bool(body.get("cold_included", False)),
+        "hot_content_bounded_after": body.get("hot_content_bounded_after"),
+        "timed_out": bool(body.get("timed_out", False)),
+        "hint": body.get("hint"),
+    }
+    return _cap_session_search_json(payload)
 
 
 async def _fetch_close_target(

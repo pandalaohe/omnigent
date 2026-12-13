@@ -258,4 +258,30 @@ describe("ArchiveLibraryRail", () => {
     expect(screen.getByText(/Windows · Pi/)).toBeInTheDocument();
     expect(screen.queryByText(/antigravity-native-ui|hermes-native-ui|pi-rpc/)).toBeNull();
   });
+
+  it("renders Cold badge and archive_month chip for cold search hits", async () => {
+    useArchivedMock.mockReturnValue({
+      data: {
+        data: [
+          {
+            ...archiveConversation("conv-cold", "Packed cold tree"),
+            storage_tier: "cold",
+            archive_month: "2026-09",
+            root_id: "conv-cold",
+            digest_text: "Preserved digest summary",
+          },
+        ],
+        first_id: "conv-cold",
+        last_id: "conv-cold",
+        has_more: false,
+      },
+      isLoading: false,
+      isFetching: false,
+    } as ReturnType<typeof useArchivedConversations>);
+
+    renderRail();
+
+    expect(await screen.findByText("Cold")).toBeInTheDocument();
+    expect(screen.getByText("2026-09")).toBeInTheDocument();
+  });
 });

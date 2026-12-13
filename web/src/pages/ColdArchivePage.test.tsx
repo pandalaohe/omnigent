@@ -170,4 +170,56 @@ describe("ColdArchivePage", () => {
       screen.getByText("You don't have permission to browse or restore cold archives."),
     ).toBeInTheDocument();
   });
+
+  it("renders read-only cold detail digest and notice for non-admin owners with ?root=", async () => {
+    mocks.isAdmin = false;
+    mocks.singleUser = false;
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    vi.mocked(authenticatedFetch).mockImplementation(async (input) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/v1/sessions/cold/11111111111111111111111111111111") {
+        return jsonResponse({
+          object: "cold_session_detail",
+          session_id: "11111111111111111111111111111111",
+          root_id: "11111111111111111111111111111111",
+          title: "Cold research digest",
+          archive_month: "2026-09",
+          project: "infra-core",
+          agent_name: "codex",
+          host_id: "host-tmb",
+          git_branch: "feature/slm013",
+          labels_text: "",
+          digest_text: "Opening: check 60-day cold archive window",
+          created_at: 1758240000,
+          updated_at: 1758326400,
+          archived_at: 1758412800,
+          packed_at: 1796600000,
+          member_count: 1,
+        });
+      }
+      return jsonResponse({ error: { message: "unexpected" } }, 404);
+    });
+
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter
+          initialEntries={[
+            "/settings/cold-archive?month=2026-09&root=11111111111111111111111111111111",
+          ]}
+        >
+          <ColdArchivePage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText("Cold research digest")).toBeInTheDocument();
+    expect(screen.getByText(/Opening: check 60-day cold archive window/)).toBeInTheDocument();
+    expect(screen.getByText("2026-09")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /Archived to cold storage — ask a workspace admin to restore full transcript/,
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Restore tree" })).toBeNull();
+  });
 });
