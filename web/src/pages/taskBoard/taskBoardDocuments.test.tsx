@@ -799,6 +799,7 @@ describe("S18b TaskBoardDocuments", () => {
         onRetryHosts={vi.fn()}
         stopped={{
           rows: [],
+          history: [],
           count: 0,
           now: Date.now(),
           loading: false,

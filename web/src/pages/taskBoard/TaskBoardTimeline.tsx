@@ -1,7 +1,11 @@
 import { CalendarClockIcon, CheckIcon, ClockIcon, PlayIcon } from "lucide-react";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import * as PopoverPrimitive from "radix-ui/popover";
-import { useQueryClient } from "@tanstack/react-query";
+import { useEffect, useState, useRef } from "react";
+import { TaskBoardRouteMap } from "./TaskBoardRouteMap";
+import type { BoardSession } from "./taskBoardNative";
+import type { TaskSource } from "./taskBoardData";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { boardExitProps } from "@/lib/boardFrame";
 import { Link } from "@/lib/routing";
 import {
@@ -15,7 +19,7 @@ import {
 } from "./taskBoardOverviewData";
 import { HOUR } from "./taskBoardRouteData";
 import { useTaskBoardTree } from "./taskBoardTreeData";
-import { useBoardReadScope } from "./taskBoardRead";
+import { readBoardJson, useBoardReadScope } from "./taskBoardRead";
 import { formatDate, formatNumber, t } from "./taskBoardText";
 
 export interface TimelineTarget {
@@ -120,6 +124,139 @@ function BucketPopoverList({
           </ul>
         </div>
       )}
+    </div>
+  );
+}
+
+function MissingDates({ ids }: { ids: string[] }) {
+  const scope = useBoardReadScope();
+  const [visible, setVisible] = useState<"peek" | "pinned" | null>(null);
+  const close = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const cancel = () => clearTimeout(close.current);
+  useEffect(() => () => clearTimeout(close.current), []);
+  const peek = () => {
+    cancel();
+    setVisible((value) => value ?? "peek");
+  };
+  const hide = () => {
+    cancel();
+    close.current = setTimeout(() => setVisible((value) => (value === "peek" ? null : value)), 160);
+  };
+  const sources = useQuery({
+    queryKey: ["taskBoard", "sourceNames", scope],
+    queryFn: ({ signal }) =>
+      readBoardJson<{ sources: TaskSource[] }>("/v1/me/tasks/sources", signal),
+    enabled: visible !== null && ids.length > 0,
+    staleTime: 60_000,
+    retry: false,
+  });
+  if (!ids.length) return null;
+  const names = new Map(sources.data?.sources?.map((source) => [source.id, source.name]));
+  const caption = t("overview.timeline.missingDates", { count: ids.length });
+  return (
+    <Popover
+      open={visible !== null}
+      onOpenChange={(open) => {
+        cancel();
+        setVisible((current) => (open || current === "peek" ? "pinned" : null));
+      }}
+    >
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          className="tb-tl-source"
+          onPointerEnter={(event) => {
+            if (event.pointerType === "mouse") peek();
+          }}
+          onPointerLeave={hide}
+          onFocus={(event) => {
+            if (event.currentTarget.matches(":focus-visible")) peek();
+          }}
+          onBlur={hide}
+        >
+          {caption}
+        </button>
+      </PopoverTrigger>
+      <PopoverContent
+        align="start"
+        aria-label={caption}
+        className="max-h-[52dvh] max-w-[90vw] overflow-auto"
+        onOpenAutoFocus={(event) => event.preventDefault()}
+        onCloseAutoFocus={(event) => event.preventDefault()}
+        onEscapeKeyDown={() => setVisible(null)}
+        onInteractOutside={() => setVisible(null)}
+        onPointerEnter={cancel}
+        onPointerLeave={hide}
+      >
+        <strong>{caption}</strong>
+        <ul className="grid gap-1.5 text-sm wrap-anywhere">
+          {ids.map((id) => (
+            <li key={id} title={id}>
+              {names.get(id) || id}
+            </li>
+          ))}
+        </ul>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+function RouteSchedule({
+  timeline,
+  onSelectTask,
+}: {
+  timeline: OverviewTimeline;
+  onSelectTask: (item: TimelineTarget) => void;
+}) {
+  const now = Date.parse(timeline.now);
+  return (
+    <div className="tb-tl-route-footer">
+      {timeline.future12h.count > 0 && (
+        <section className="tb-tl-plan-row">
+          <h3>
+            <CalendarClockIcon size={16} />
+            {t("overview.timeline.next12")}
+          </h3>
+          {timeline.future12h.items.map((item) => (
+            <LaterChip
+              key={JSON.stringify([item.source, item.uid])}
+              item={item}
+              now={now}
+              onSelectTask={onSelectTask}
+            />
+          ))}
+        </section>
+      )}
+      <div className="tb-tl-legend">
+        <MissingDates ids={timeline.sourcesWithoutPlanned} />
+        {(
+          [
+            ["earlier", t("overview.timeline.earlierTitle")],
+            ["later", t("overview.timeline.later")],
+            ["unplannedTodo", t("overview.timeline.unplannedTitle")],
+          ] as const
+        ).map(([key, label]) => {
+          const list = timeline[key];
+          return (
+            list.count > 0 && (
+              <Popover key={key}>
+                <PopoverTrigger asChild>
+                  <button type="button" className="tb-ov-link">
+                    {label} · {list.count}
+                  </button>
+                </PopoverTrigger>
+                <PopoverContent className="max-h-[60dvh] max-w-[90vw] overflow-auto">
+                  <BucketPopoverList
+                    startedHeading={label}
+                    startedItems={list.items}
+                    onSelectTask={onSelectTask}
+                  />
+                </PopoverContent>
+              </Popover>
+            )
+          );
+        })}
+      </div>
     </div>
   );
 }
@@ -432,13 +569,6 @@ export function TaskBoardTimeline({
             ))}
             <span className="tb-tl-tick-end">{t("overview.timeline.plus12h")}</span>
           </div>
-          {sourcesWithoutPlanned.length > 0 && (
-            <p className="tb-tl-no-planned-note">
-              {t("overview.timeline.sourcesNoPlanned", {
-                sources: sourcesWithoutPlanned.join(", "),
-              })}
-            </p>
-          )}
         </div>
 
         {hasLater && (
@@ -648,13 +778,6 @@ export function TaskBoardTimeline({
               <li className="tb-ov-empty">{t("overview.timeline.futureEmpty")}</li>
             )}
           </ul>
-          {sourcesWithoutPlanned.length > 0 && (
-            <p className="tb-tl-no-planned-note tb-tl-list-pad">
-              {t("overview.timeline.sourcesNoPlanned", {
-                sources: sourcesWithoutPlanned.join(", "),
-              })}
-            </p>
-          )}
         </div>
 
         {hasLater && (
@@ -678,6 +801,7 @@ export function TaskBoardTimeline({
       </div>
 
       <div className="tb-tl-legend">
+        <MissingDates ids={sourcesWithoutPlanned} />
         <span className="tb-tl-leg-done">
           <CheckIcon className="size-3.5" aria-hidden="true" />
           {t("overview.timeline.legendDone")}
@@ -713,6 +837,8 @@ export function TaskBoardTimeline({
 }
 
 export function TaskBoardTimelinePage({
+  sessions,
+  hiddenSources,
   timeline,
   overview,
   scopeTitle,
@@ -724,6 +850,8 @@ export function TaskBoardTimelinePage({
   onScopeChange,
   onSelectTask,
 }: {
+  sessions: BoardSession[];
+  hiddenSources: string[];
   timeline: OverviewTimeline | null;
   overview?: OverviewResponse;
   scopeTitle?: string | null;
@@ -780,7 +908,7 @@ export function TaskBoardTimelinePage({
           <ClockIcon className="size-4" aria-hidden="true" />
           {heading}
         </h2>
-        <span className="tb-ov-muted tb-ov-hide-sm">{t("overview.timeline.wideHint")}</span>
+        <span className="tb-ov-muted tb-ov-hide-sm">{t("overview.timeline.connections")}</span>
         <select
           className="tb-filter-control"
           aria-label={t("overview.timeline.project")}
@@ -821,7 +949,19 @@ export function TaskBoardTimelinePage({
       <div className="tb-ov-sect">
         <div className="tb-ov-sect-body">
           {timeline ? (
-            <TaskBoardTimeline timeline={timeline} mode="wide" onSelectTask={onSelectTask} />
+            <div className="tb-tl">
+              <TaskBoardRouteMap
+                key={JSON.stringify([project, series])}
+                sessions={sessions}
+                hiddenSources={hiddenSources}
+                projects={projects}
+                now={Date.parse(timeline.now) || Date.now()}
+                project={project}
+                series={series}
+                onSelectTask={onSelectTask}
+              />
+              <RouteSchedule timeline={timeline} onSelectTask={onSelectTask} />
+            </div>
           ) : loading ? (
             <div className="py-10 text-center">
               <span className="tb-ov-muted">{t("board.loading")}</span>

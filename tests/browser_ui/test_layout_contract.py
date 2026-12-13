@@ -386,6 +386,7 @@ def test_task_board_status_and_detail_layout(
     continue_requests: list[str] = []
     stopped_session = {
         "id": "stopped-review",
+        "reply_state": "needs_reply",
         "title": "Stopped retry review",
         "status": "idle",
         "foreground_status": "idle",
@@ -422,7 +423,13 @@ def test_task_board_status_and_detail_layout(
                     }
                 ]
                 if "archived_only=true" in request.url
-                else [stopped_session]
+                else [
+                    {
+                        key: value
+                        for key, value in stopped_session.items()
+                        if key not in ("linked_task", "last_message_preview")
+                    }
+                ]
             ),
             "has_more": False,
             "last_id": None,
@@ -599,16 +606,14 @@ def test_task_board_status_and_detail_layout(
         path=str(Path(output_path) / f"task-board-timeline-{width}.png"), full_page=True
     )
     tl_page.get_by_role("button", name=re.compile("ENG-20|Deploy staging batch")).first.click()
-    side_tl = page.get_by_role("complementary", name="Selected item details")
+    side_tl = page.get_by_role("dialog", name="Selected item details")
     expect(side_tl).to_be_visible()
     assert "#tab=tl" in page.url
     details_box = side_tl.bounding_box()
     assert details_box
-    assert abs(details_box["y"] + details_box["height"] - height) <= 1, details_box
-    if width > 760:
-        header_box = page.locator(".tb-page-header").bounding_box()
-        assert header_box
-        assert details_box["y"] >= header_box["y"] + header_box["height"] - 1
+    assert details_box["y"] >= 0 and details_box["y"] + details_box["height"] <= height + 1
+    assert details_box["x"] >= 0 and details_box["x"] + details_box["width"] <= width + 1
+    assert side_tl.evaluate("el => el.scrollWidth <= el.clientWidth + 1")
     side_tl.get_by_role("button", name="Close details panel", exact=True).click()
     assert "#tab=tl" in page.url
     expect(page.get_by_role("radio", name="Timeline", exact=True)).to_be_checked()

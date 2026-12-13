@@ -232,13 +232,19 @@ export function TaskBoardOverview({
     timer: 0,
     stuck: 0,
   };
-  const projects = new Map(counts?.by_project.map((item) => [item.project ?? "", item]));
+  const projects = new Map(
+    counts?.by_project.map((item) => [item.project ?? "", { ...item, stopped: 0 }]),
+  );
+  for (const row of stopped.rows) {
+    const project = projects.get(row.project_id ?? "");
+    if (project) project.stopped++;
+  }
   const kpis = [
     {
       id: "stopped",
       label: t("stopped.title"),
       value: stopped.count,
-      sub: t("stopped.tileSub", { count: counts?.failed ?? 0 }),
+      sub: t("stopped.attention"),
       tone: "stop",
       Icon: SquareIcon,
       onClick: () => {
