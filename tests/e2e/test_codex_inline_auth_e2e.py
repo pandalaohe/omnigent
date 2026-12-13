@@ -15,11 +15,98 @@ import pytest
 
 from omnigent.harnesses.codex_native.app_server import resolve_native_codex_launch
 from omnigent.inner.codex_harness import _build_codex_executor
-from omnigent.inner.executor import ExecutorError, TurnComplete
+from omnigent.inner.executor import ExecutorConfig, ExecutorError, TurnComplete
 from omnigent.runtime.workflow import _build_codex_spawn_env
 from omnigent.spec.types import AgentSpec, ApiKeyAuth, ExecutorSpec
+from tests.e2e._codex_loopback_resume import LoopbackResponsesProvider
 from tests.e2e._harness_probes import cli_unavailable_reason
 from tests.e2e.test_codex_gateway_stale_bearer_e2e import FRESH_TOKEN, _FakeGateway
+
+
+@pytest.mark.posix_only
+@pytest.mark.timeout(90)
+@pytest.mark.parametrize("selection", ["launch", "turn", "default"])
+async def test_sdk_model_selection_reaches_subscription_endpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selection: str
+) -> None:
+    reason = cli_unavailable_reason("codex")
+    if reason is not None:
+        pytest.skip(f"requires a runnable 'codex' CLI; {reason}")
+
+    source_home = tmp_path / "codex-home"
+    source_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(source_home))
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
+    monkeypatch.setenv("no_proxy", "127.0.0.1,localhost")
+
+    default_model = "relay/default-model"
+    selected_model = "relay/selected-model"
+    expected_model = default_model if selection == "default" else selected_model
+    gateway = LoopbackResponsesProvider()
+    thread = threading.Thread(target=gateway.serve_forever, daemon=True)
+    thread.start()
+    try:
+        source_config = source_home / "config.toml"
+        original = (
+            f'model = "{default_model}"\n'
+            f'openai_base_url = "{gateway.base_url}"\n'
+            "analytics.enabled = false\n"
+        )
+        source_config.write_text(original)
+        (source_home / "auth.json").write_text('{"OPENAI_API_KEY": "test-only-credential"}')
+        (tmp_path / "config.yaml").write_text(
+            "providers:\n"
+            "  subscription:\n"
+            "    kind: subscription\n"
+            "    cli: codex\n"
+            "    default: true\n"
+        )
+        spec = AgentSpec(
+            spec_version=1,
+            name="relay-probe",
+            instructions="Say hello.",
+            skills_filter="none",
+            executor=ExecutorSpec(
+                type="omnigent",
+                config={"harness": "codex", "web_search": False},
+                model=selected_model if selection == "launch" else None,
+            ),
+        )
+        env = _build_codex_spawn_env(spec, cwd=tmp_path)
+        assert env["HARNESS_CODEX_MODEL_PROVIDER"] == "openai"
+        assert "HARNESS_CODEX_GATEWAY" not in env
+        for key, value in env.items():
+            monkeypatch.setenv(key, value)
+        executor = _build_codex_executor()
+        try:
+            events = [
+                event
+                async for event in executor.run_turn(
+                    [{"role": "user", "content": "hello?", "session_id": "relay-probe"}],
+                    [],
+                    spec.instructions,
+                    ExecutorConfig(model=selected_model if selection == "turn" else None),
+                )
+            ]
+            assert not [event for event in events if isinstance(event, ExecutorError)]
+            assert any(isinstance(event, TurnComplete) for event in events)
+            assert {request["model"] for request in gateway.requests} == {expected_model}
+            assert (
+                executor._session_states["relay-probe"].app_session._thread_model == expected_model
+            )
+            private_home = executor._session_states["relay-probe"].app_session._codex_home_dir
+            assert (
+                tomllib.loads((private_home / "config.toml").read_text())["model"]
+                == expected_model
+            )
+        finally:
+            await executor.close()
+        assert source_config.read_text() == original
+    finally:
+        gateway.shutdown()
+        gateway.server_close()
+        thread.join(timeout=5)
 
 
 @pytest.mark.posix_only

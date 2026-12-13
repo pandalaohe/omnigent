@@ -2871,6 +2871,18 @@ def _write_codex_config(
     return True
 
 
+@config_writer("config_path", required=True)
+def _pin_sdk_config_model(config_path: Path, model: str) -> None:
+    """Seed the private config with the same model used to start the thread."""
+    import tomlkit
+
+    existing = config_path.read_text(encoding="utf-8") if config_path.exists() else None
+    document = tomlkit.parse(existing) if existing is not None else tomlkit.document()
+    if document.get("model") != model:
+        document["model"] = model
+        write_config(config_path, tomlkit.dumps(document), expected=existing)
+
+
 @config_writer("config_path", busy=False)
 def set_codex_model_catalog_path(
     config_path: Path,
@@ -3847,6 +3859,7 @@ class _CodexAppServerSession:
         self._signer_factory = signer_factory
         self._provider_auth_authority = provider_auth_authority
         self._thread_model_provider = thread_model_provider
+        self._pinned_model: str | None = None
         self._signer: ModelSignerSession | None = None
         self._signer_readiness: SignerReadiness | None = None
         self._signer_watch_task: asyncio.Task[None] | None = None
@@ -4162,6 +4175,10 @@ class _CodexAppServerSession:
                     f"sqlite_home={json.dumps(str(self._codex_home_dir))}",
                     "features.memories=false",
                 ]
+            )
+        elif self._pinned_model is not None:
+            await asyncio.to_thread(
+                _pin_sdk_config_model, self._codex_home_dir / "config.toml", self._pinned_model
             )
         if router_bridge_dir is not None:
             write_codex_router_hooks_file(
@@ -7683,6 +7700,7 @@ class CodexExecutor(Executor):
             app_session._usage_session_id = session_key
             app_session._context_inventory = self._context_inventory
             app_session._launch_prepared = state.codex_path is not None
+            app_session._pinned_model = signature[0]
         state.app_session = app_session
         state.signature = signature
         return app_session
@@ -7708,10 +7726,10 @@ class CodexExecutor(Executor):
             _codex_binary_identity(state.codex_path),
             _codex_binary_identity(runtime_path),
         )
-        # Per-request selection wins over the spec default. Native aliases on
-        # CLI-config providers still defer to the CLI's configured model.
+        # A subscription may pin OpenAI without changing the selected model.
+        # Native aliases on custom CLI-config providers defer to their CLI model.
         model = cfg.model or self._model_override
-        if self._model_provider_override is not None:
+        if self._model_provider_override not in (None, "openai"):
             if not (
                 model is not None
                 and is_databricks_model_id(model)
