@@ -617,7 +617,13 @@ export function ChatPage() {
   const rebasePath = useRebasePath();
   const openedId = useWarmSwitchConversationId(urlConvId);
   const warmSwitchPending = openedId !== urlConvId;
-  const { activeId: effectiveConvId, chat: openChat, redirect } = useContinuousChat(openedId);
+  const pageServerInfo = useServerInfo();
+  // The startup shell can remount the route when server capabilities settle.
+  // Resolve succession only on the settled route, without delaying its own snapshot.
+  const { chat: openChat, redirect } = useContinuousChat(
+    pageServerInfo === "loading" ? undefined : openedId,
+  );
+  const effectiveConvId = openChat?.activeId ?? openedId;
   const [sessionUi, setSessionUi] = useState({ conversationId: effectiveConvId, key: 0 });
   if (sessionUi.conversationId !== effectiveConvId) {
     // Session creation promotes the same draft; every other switch starts fresh local UI.
@@ -648,7 +654,6 @@ export function ChatPage() {
   // filling the screen hides the conversation, so its new messages stay new.
   // That holds from the start: a URL naming the space hides the conversation until the side
   // panel shows the space or finds it can't (then the conversation shows and is read).
-  const pageServerInfo = useServerInfo();
   const spacesMaybeOn = pageServerInfo === "loading" || isFeatureEnabled(pageServerInfo, "spaces");
   const urlSpace = spacesMaybeOn ? new URLSearchParams(search).get(SPACE_FULL_SCREEN_PARAM) : null;
   const spaceCoversChat = useSpaceRailRequest((state) =>
