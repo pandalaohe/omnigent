@@ -152,3 +152,61 @@ def test_session_search_index_dialect_fts_present(db_uri: str) -> None:
         assert "session_search_index_fts" in inspector.get_table_names()
     elif dialect == "mysql":
         assert {"ix_session_search_index_ft", "ix_session_search_index_title"} <= idx_names
+
+
+def test_session_search_index_downgrade_preflights_pending_lead_notices(tmp_path: Path) -> None:
+    """Deeper downgrade crossing a97c refuses before dropping search schema; 1-step still works."""
+    import pytest
+
+    from omnigent.db.db_models import SqlScheduledRunLeadNotice
+
+    db_file = tmp_path / "search_preflight.db"
+    uri = f"sqlite:///{db_file}"
+    cfg = _build_alembic_config(uri)
+    command.upgrade(cfg, _NEW_REVISION)
+    engine = get_or_create_engine(uri)
+    try:
+        with engine.begin() as conn:
+            conn.execute(
+                sa.insert(SqlScheduledRunLeadNotice.__table__).values(
+                    workspace_id=0,
+                    run_id="01" * 16,
+                    scheduled_task_id="02" * 16,
+                    conversation_id="03" * 16,
+                    task_name="nightly",
+                    task_owner="owner",
+                    status=1,
+                    error_code=None,
+                    queued_at=100,
+                    attempt_after=200,
+                )
+            )
+
+        with pytest.raises(RuntimeError, match="Scheduled run notices are pending"):
+            command.downgrade(cfg, "a96c20261212")
+
+        inspector = sa.inspect(engine)
+        assert "session_search_index" in inspector.get_table_names()
+        assert "session_search_index_fts" in inspector.get_table_names()
+        with engine.connect() as conn:
+            ver = conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
+            assert ver == _NEW_REVISION
+            notice_count = conn.execute(
+                sa.text("SELECT count(*) FROM scheduled_run_lead_notices")
+            ).scalar_one()
+            assert notice_count == 1
+
+        # One-step downgrade to a97c keeps scheduled_run_lead_notices intact, so it succeeds.
+        command.downgrade(cfg, _PRE_REVISION)
+        inspector = sa.inspect(engine)
+        assert "session_search_index" not in inspector.get_table_names()
+        assert "session_search_index_fts" not in inspector.get_table_names()
+        with engine.connect() as conn:
+            ver = conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
+            assert ver == _PRE_REVISION
+            notice_count = conn.execute(
+                sa.text("SELECT count(*) FROM scheduled_run_lead_notices")
+            ).scalar_one()
+            assert notice_count == 1
+    finally:
+        clear_engine_cache()

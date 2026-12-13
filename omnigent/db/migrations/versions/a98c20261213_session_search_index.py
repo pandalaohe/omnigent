@@ -11,7 +11,7 @@ from omnigent.db.migrations.versions.a82c20261207_drop_legacy_session_todos_colu
     flush_cockroachdb_schema_change,
     sqlite_ddl_savepoint,
 )
-from omnigent.db.migrations.versions.a95m20261209_add_task_board_attention_mark import (
+from omnigent.db.migrations.versions.a97c20261213_add_scheduled_run_lead_notices import (
     preflight_deeper_downgrade,
 )
 from omnigent.db.session_search_ddl import drop_session_search_fts, ensure_session_search_fts
