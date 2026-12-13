@@ -33,7 +33,7 @@ import {
   useInitializeSessionArchive,
   usePreviewSessionArchive,
   useSessionArchive,
-  useUpdateSessionArchiveMonths,
+  useUpdateSessionArchiveDays,
   type SessionArchiveEffectiveState,
   type SessionArchivePreview,
 } from "@/lib/sessionArchiveApi";
@@ -49,7 +49,7 @@ import { SettingsEntryLabel, SettingsItem } from "@/pages/settings/search/Settin
 
 const BYTES_PER_MB = 1024 * 1024;
 const MAX_ATTACHMENT_LIMIT_MB = 102_400;
-const MAX_RETENTION_MONTHS = 120;
+const MAX_RETENTION_DAYS = 3650;
 
 function archiveStateMeta(state: SessionArchiveEffectiveState): {
   label: string;
@@ -133,14 +133,14 @@ export function AdminGeneralPage() {
     isLoading: sessionArchiveLoading,
   } = useSessionArchive({ enabled: canManage && sessionArchiveAvailable });
   const setSharing = useSetSharing();
-  const updateRetentionMonths = useUpdateSessionArchiveMonths();
+  const updateRetentionDays = useUpdateSessionArchiveDays();
   const initializeArchive = useInitializeSessionArchive();
   const previewArchive = usePreviewSessionArchive();
   const [destinationError, setDestinationError] = useState<string | null>(null);
   const [draftLimitMb, setDraftLimitMb] = useState<string | null>(null);
   const [limitError, setLimitError] = useState<string | null>(null);
   const [limitSaved, setLimitSaved] = useState(false);
-  const [draftRetentionMonths, setDraftRetentionMonths] = useState<string | null>(null);
+  const [draftRetentionDays, setDraftRetentionDays] = useState<string | null>(null);
   const [archiveError, setArchiveError] = useState<string | null>(null);
   const [archiveSaved, setArchiveSaved] = useState(false);
   const [archivePreview, setArchivePreview] = useState<SessionArchivePreview | null>(null);
@@ -160,31 +160,31 @@ export function AdminGeneralPage() {
     attachmentsConfigurable &&
     sharing !== undefined &&
     sharing.attachment_max_file_bytes_editable !== undefined;
-  const serverRetentionMonths =
-    sessionArchive !== undefined ? String(sessionArchive.retention_months) : "0";
-  const retentionValue = draftRetentionMonths ?? serverRetentionMonths;
+  const serverRetentionDays =
+    sessionArchive !== undefined ? String(sessionArchive.retention_days) : "0";
+  const retentionValue = draftRetentionDays ?? serverRetentionDays;
   const isRetentionDirty =
-    draftRetentionMonths !== null && draftRetentionMonths.trim() !== serverRetentionMonths;
-  const maxRetentionMonths = sessionArchive?.retention_months_max ?? MAX_RETENTION_MONTHS;
+    draftRetentionDays !== null && draftRetentionDays.trim() !== serverRetentionDays;
+  const maxRetentionDays = sessionArchive?.retention_days_max ?? MAX_RETENTION_DAYS;
 
-  function saveRetentionMonths() {
-    if (!sessionArchive || updateRetentionMonths.isPending || !isRetentionDirty) return;
+  function saveRetentionDays() {
+    if (!sessionArchive || updateRetentionDays.isPending || !isRetentionDirty) return;
     const trimmed = retentionValue.trim();
     if (!/^\d+$/.test(trimmed)) {
-      setArchiveError("Enter a whole number of months (0 to disable).");
+      setArchiveError("Enter a whole number of days (0 to disable).");
       return;
     }
-    const months = Number.parseInt(trimmed, 10);
-    if (!Number.isSafeInteger(months) || months < 0 || months > maxRetentionMonths) {
-      setArchiveError(`Enter a window between 0 and ${maxRetentionMonths} months.`);
+    const days = Number.parseInt(trimmed, 10);
+    if (!Number.isSafeInteger(days) || days < 0 || days > maxRetentionDays) {
+      setArchiveError(`Enter a window between 0 and ${maxRetentionDays} days.`);
       return;
     }
     setArchiveError(null);
     setArchiveSaved(false);
     setArchivePreview(null);
-    updateRetentionMonths.mutate(months, {
+    updateRetentionDays.mutate(days, {
       onSuccess: () => {
-        setDraftRetentionMonths(null);
+        setDraftRetentionDays(null);
         setArchiveSaved(true);
       },
       onError: (error) => setArchiveError(error.message),
@@ -396,32 +396,32 @@ export function AdminGeneralPage() {
                       {...settingsControlProps(SESSION_ARCHIVE_RETENTION_ENTRY)}
                       type="number"
                       min={0}
-                      max={maxRetentionMonths}
+                      max={maxRetentionDays}
                       step={1}
                       inputMode="numeric"
                       value={retentionValue}
                       onChange={(event) => {
-                        setDraftRetentionMonths(event.target.value);
+                        setDraftRetentionDays(event.target.value);
                         setArchiveError(null);
                         setArchiveSaved(false);
                       }}
                       onKeyDown={(event) => {
                         if (event.key === "Enter") {
                           event.preventDefault();
-                          saveRetentionMonths();
+                          saveRetentionDays();
                         }
                       }}
-                      disabled={updateRetentionMonths.isPending}
+                      disabled={updateRetentionDays.isPending}
                       className="w-24"
                     />
-                    <span className="text-sm text-muted-foreground">months</span>
+                    <span className="text-sm text-muted-foreground">days</span>
                     <Button
                       {...settingsControlProps(SESSION_ARCHIVE_RETENTION_ENTRY, "save")}
                       type="button"
                       size="sm"
                       variant="outline"
-                      onClick={saveRetentionMonths}
-                      disabled={updateRetentionMonths.isPending || !isRetentionDirty}
+                      onClick={saveRetentionDays}
+                      disabled={updateRetentionDays.isPending || !isRetentionDirty}
                     >
                       Save
                     </Button>

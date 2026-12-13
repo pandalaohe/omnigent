@@ -22,7 +22,7 @@ import tempfile
 import threading
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO, Any, Literal, cast
@@ -41,8 +41,10 @@ from sqlalchemy.types import JSON as SQLAlchemyJSON
 from omnigent.db.bounded_binary import BoundedBinary
 from omnigent.db.compression import CompressedText
 from omnigent.db.db_models import (
+    SqlAgent,
     SqlConversation,
     SqlPreference,
+    SqlProject,
     Uuid16,
     uuid_to_bytes,
     workspace_scope,
@@ -128,6 +130,7 @@ class TreeRows:
     expected_table_counts: dict[str, int] = field(default_factory=dict)
     member_owned_digests: dict[str, str] = field(default_factory=dict)
     packed_row_hashes: frozenset[str] = field(default_factory=frozenset)
+    member_index_snapshots: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -156,6 +159,7 @@ class PackRecord:
     surviving_member_ids: tuple[str, ...] = ()
     member_owned_digests: dict[str, str] = field(default_factory=dict)
     packed_row_hashes: frozenset[str] = field(default_factory=frozenset)
+    member_index_snapshots: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -201,15 +205,12 @@ class RestoreResult:
     upgraded_from_revision: str | None = None
 
 
-def month_cutoff_epoch(months: int, *, now: int | None = None) -> int:
-    """Return 00:00 UTC on the first day of ``(current UTC month - months)``."""
-    if months < 0:
-        raise ValueError("months must be non-negative")
+def day_cutoff_epoch(days: int, *, now: int | None = None) -> int:
+    """Return rolling UTC epoch ``now - days * 86400``."""
+    if days < 0:
+        raise ValueError("days must be non-negative")
     ts = now_epoch() if now is None else now
-    dt = datetime.fromtimestamp(ts, tz=UTC)
-    total_months = dt.year * 12 + (dt.month - 1) - months
-    year, month0 = divmod(total_months, 12)
-    return int(datetime(year, month0 + 1, 1, tzinfo=UTC).timestamp())
+    return ts - days * 86400
 
 
 def month_key_for_epoch(epoch: int) -> str:
@@ -965,6 +966,54 @@ class ColdArchive:
             last_activity = max(int(row.get("updated_at") or 0) for row in conv_by_id.values())
             archived_at = int(root_row.get("archived_at") or last_activity)
 
+            project_ids = sorted(
+                {
+                    normalize_root_id(str(row["project_id"]))
+                    for row in raw_rows_by_table.get("omnigent_conversation_metadata", ())
+                    if row.get("project_id")
+                }
+            )
+            project_names: dict[str, str] = {}
+            if project_ids:
+                for pid, pname in session.execute(
+                    select(SqlProject.id, SqlProject.name).where(
+                        SqlProject.workspace_id == workspace_id,
+                        SqlProject.id.in_(project_ids),
+                    )
+                ):
+                    project_names[normalize_root_id(str(pid))] = str(pname)
+            agent_ids = sorted(
+                {
+                    normalize_root_id(str(row["agent_id"]))
+                    for row in raw_rows_by_table.get("conversations", ())
+                    if row.get("agent_id")
+                }
+            )
+            agent_names: dict[str, str] = {}
+            if agent_ids:
+                for aid, aname in session.execute(
+                    select(SqlAgent.id, SqlAgent.name).where(
+                        SqlAgent.workspace_id == workspace_id,
+                        SqlAgent.id.in_(agent_ids),
+                    )
+                ):
+                    agent_names[normalize_root_id(str(aid))] = str(aname)
+
+        from omnigent.stores.conversation_store.search_index import (
+            build_member_index_snapshots_from_raw_rows,
+        )
+
+        member_index_snapshots = build_member_index_snapshots_from_raw_rows(
+            workspace_id,
+            raw_rows_by_table,
+            ordered_members,
+            archive_month=month_key_for_epoch(last_activity),
+            packed_at=0,
+            decode_batch=self._store._decode_item_data_batch,
+            project_names=project_names,
+            agent_names=agent_names,
+        )
+
         member_owned_digests, packed_row_hashes = compute_digests_from_table_rows(
             raw_rows_by_table, ordered_members
         )
@@ -1003,6 +1052,7 @@ class ColdArchive:
             expected_table_counts=expected_table_counts,
             member_owned_digests=member_owned_digests,
             packed_row_hashes=packed_row_hashes,
+            member_index_snapshots=member_index_snapshots,
         )
 
     def _safe_ws_dir(self, workspace_id: int) -> Path | None:
@@ -1202,6 +1252,10 @@ class ColdArchive:
                     status="packed",
                     member_owned_digests=dict(rows.member_owned_digests),
                     packed_row_hashes=rows.packed_row_hashes,
+                    member_index_snapshots={
+                        sid: replace(snap, archive_month=month, packed_at=now_ts)
+                        for sid, snap in rows.member_index_snapshots.items()
+                    },
                 )
                 self._append_event_locked(record, "packed", {})
                 return record
@@ -1316,10 +1370,94 @@ class ColdArchive:
 
     def load_pack_digests(self, record: PackRecord) -> tuple[dict[str, str], frozenset[str]]:
         """Compute owned-row digests and packed row hashes from a verified pack file."""
+        digests, row_hashes, _snapshots = self.load_pack_digests_and_snapshots(record)
+        return digests, row_hashes
+
+    def load_pack_digests_and_snapshots(
+        self, record: PackRecord
+    ) -> tuple[dict[str, str], frozenset[str], dict[str, Any]]:
+        """Compute owned-row digests, row hashes, and search index snapshots from a pack file."""
         _header, raw_rows, _blobs, _trailer = _parse_pack_file(
             record.path, expected_sha256=record.sha256
         )
-        return compute_digests_from_table_rows(raw_rows, record.member_ids)
+        digests, row_hashes = compute_digests_from_table_rows(raw_rows, record.member_ids)
+        project_ids = sorted(
+            {
+                normalize_root_id(str(row["project_id"]))
+                for row in raw_rows.get("omnigent_conversation_metadata", ())
+                if row.get("project_id")
+            }
+        )
+        agent_ids = sorted(
+            {
+                normalize_root_id(str(row["agent_id"]))
+                for row in raw_rows.get("conversations", ())
+                if row.get("agent_id")
+            }
+        )
+        project_names: dict[str, str] = {}
+        agent_names: dict[str, str] = {}
+        if project_ids or agent_ids:
+            with self._session_maker("cold_archive_pack_snapshot_names") as sess:
+                if project_ids:
+                    for pid, pname in sess.execute(
+                        select(SqlProject.id, SqlProject.name).where(
+                            SqlProject.workspace_id == record.workspace_id,
+                            SqlProject.id.in_(project_ids),
+                        )
+                    ):
+                        project_names[normalize_root_id(str(pid))] = str(pname)
+                if agent_ids:
+                    for aid, aname in sess.execute(
+                        select(SqlAgent.id, SqlAgent.name).where(
+                            SqlAgent.workspace_id == record.workspace_id,
+                            SqlAgent.id.in_(agent_ids),
+                        )
+                    ):
+                        agent_names[normalize_root_id(str(aid))] = str(aname)
+        from omnigent.stores.conversation_store.search_index import (
+            build_member_index_snapshots_from_raw_rows,
+        )
+
+        snapshots = build_member_index_snapshots_from_raw_rows(
+            record.workspace_id,
+            raw_rows,
+            record.member_ids,
+            archive_month=record.month,
+            packed_at=record.packed_at,
+            decode_batch=self._store._decode_item_data_batch,
+            project_names=project_names,
+            agent_names=agent_names,
+        )
+        return digests, row_hashes, snapshots
+
+    def reconcile_search_index(self, workspace_id: int) -> dict[str, Any]:
+        """Retire cold ``session_search_index`` rows whose pack files are gone on disk.
+
+        Strictly requires ``self.state().status == "ready"`` (verified archive marker UUID)
+        so an unmounted or wrong disk can never wipe cold index rows.
+        """
+        current_state = self.state()
+        if current_state.status != "ready":
+            return {
+                "status": "blocked",
+                "reason": current_state.reason,
+                "detail": current_state.detail,
+                "retired_count": 0,
+            }
+        live_roots: set[str] = set()
+        for month, month_dir in self._iter_month_dirs(workspace_id):
+            for rec in self._read_manifest_records(workspace_id, month, month_dir):
+                if rec.path.is_symlink() or not rec.path.is_file():
+                    continue
+                if rec.status in ("deleted", "interrupted", "packed", "restored"):
+                    live_roots.add(rec.root_id)
+        retired = self._store.search_index.reconcile_cold_rows(workspace_id, frozenset(live_roots))
+        return {
+            "status": "ok",
+            "retired_count": retired,
+            "live_root_count": len(live_roots),
+        }
 
     def _iter_month_dirs(self, workspace_id: int) -> list[tuple[str, Path]]:
         ws_dir = self._safe_ws_dir(workspace_id)
@@ -1833,6 +1971,19 @@ class ColdArchive:
                                     )
                 if fts_rows:
                     insert_fts_bulk(session, fts_rows)
+                if inserted_members:
+                    session.flush()
+                    restored_convs = list(
+                        session.scalars(
+                            select(SqlConversation).where(
+                                SqlConversation.workspace_id == workspace_id,
+                                SqlConversation.id.in_(inserted_members),
+                            )
+                        ).all()
+                    )
+                    self._store.search_index.mark_members_hot_in_tx(
+                        session, workspace_id, restored_convs
+                    )
 
         used_gens = [rec.generation for rec, _, _ in parsed_generations]
         latest_record = selected_gens[0]

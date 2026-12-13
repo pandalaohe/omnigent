@@ -11314,7 +11314,7 @@
       "PreviewSessionArchiveRequest": {
         "description": "Optional body for `POST /v1/session-archive/preview`.",
         "properties": {
-          "months": {
+          "days": {
             "anyOf": [
               {
                 "format": "int64",
@@ -11324,8 +11324,8 @@
                 "type": "null"
               }
             ],
-            "description": "Optional override month window for a dry preview.",
-            "title": "Months"
+            "description": "Optional override rolling day window for a dry preview.",
+            "title": "Days"
           }
         },
         "title": "PreviewSessionArchiveRequest",
@@ -23724,15 +23724,15 @@
       "SetSessionArchiveRequest": {
         "description": "Body for `PUT /v1/session-archive`.",
         "properties": {
-          "retention_months": {
-            "description": "Whole UTC months to retain in the live database besides the current month (0 disables).",
+          "retention_days": {
+            "description": "Rolling days to retain archived sessions in the live database before packing to cold storage (0 disables).",
             "format": "int64",
-            "title": "Retention Months",
+            "title": "Retention Days",
             "type": "integer"
           }
         },
         "required": [
-          "retention_months"
+          "retention_days"
         ],
         "title": "SetSessionArchiveRequest",
         "type": "object"
@@ -49672,7 +49672,7 @@
         ]
       },
       "put": {
-        "description": "Update the admin override for whole UTC retention months (0 = off).",
+        "description": "Update the admin override for rolling retention days (0 = off).",
         "operationId": "put_session_archive_v1_session_archive_put",
         "requestBody": {
           "content": {
@@ -49829,6 +49829,28 @@
           }
         },
         "summary": "Preview Session Archive",
+        "tags": [
+          "session_archive"
+        ]
+      }
+    },
+    "/v1/session-archive/reconcile-index": {
+      "post": {
+        "description": "Retire cold search index rows whose pack folders no longer exist on disk.",
+        "operationId": "reconcile_session_archive_index_v1_session_archive_reconcile_index_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Reconcile Session Archive Index V1 Session Archive Reconcile Index Post"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Reconcile Session Archive Index",
         "tags": [
           "session_archive"
         ]

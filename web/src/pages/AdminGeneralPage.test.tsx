@@ -9,7 +9,7 @@ import {
   useInitializeSessionArchive,
   usePreviewSessionArchive,
   useSessionArchive,
-  useUpdateSessionArchiveMonths,
+  useUpdateSessionArchiveDays,
 } from "@/lib/sessionArchiveApi";
 import { AdminGeneralPage } from "./AdminGeneralPage";
 
@@ -42,7 +42,7 @@ vi.mock("@/lib/sessionArchiveApi", async (importOriginal) => {
   return {
     ...actual,
     useSessionArchive: vi.fn(),
-    useUpdateSessionArchiveMonths: vi.fn(),
+    useUpdateSessionArchiveDays: vi.fn(),
     useInitializeSessionArchive: vi.fn(),
     usePreviewSessionArchive: vi.fn(),
   };
@@ -62,7 +62,7 @@ vi.mock("@/components/ProactiveAgentSettingControl", () => ({
   ),
 }));
 const mutate = vi.fn();
-const mutateMonths = vi.fn();
+const mutateDays = vi.fn();
 const mutateInit = vi.fn();
 const mutatePreview = vi.fn();
 
@@ -101,8 +101,8 @@ beforeEach(() => {
   } as never);
   vi.mocked(useSetSharing).mockReturnValue({ mutate, isPending: false } as never);
   vi.mocked(useSessionArchive).mockReturnValue({ data: undefined, isLoading: false } as never);
-  vi.mocked(useUpdateSessionArchiveMonths).mockReturnValue({
-    mutate: mutateMonths,
+  vi.mocked(useUpdateSessionArchiveDays).mockReturnValue({
+    mutate: mutateDays,
     isPending: false,
   } as never);
   vi.mocked(useInitializeSessionArchive).mockReturnValue({
@@ -280,10 +280,10 @@ describe("AdminGeneralPage", () => {
       data: {
         object: "session_archive",
         archive_dir: "/opt/work/omnigent/cold",
-        retention_months: 2,
-        retention_months_config_default: 2,
-        retention_months_override: null,
-        retention_months_max: 120,
+        retention_days: 60,
+        retention_days_config_default: 60,
+        retention_days_override: null,
+        retention_days_max: 3650,
         dry_run: true,
         state: "blocked",
         folder_ready: false,
@@ -308,11 +308,11 @@ describe("AdminGeneralPage", () => {
       },
       isLoading: false,
     } as never);
-    mutateMonths.mockImplementationOnce((_val, { onSuccess }) => onSuccess());
+    mutateDays.mockImplementationOnce((_val, { onSuccess }) => onSuccess());
     mutatePreview.mockImplementationOnce((_val, { onSuccess }) =>
       onSuccess({
         workspace_id: 0,
-        months: 3,
+        days: 90,
         cutoff: 1788220800,
         cutoff_iso: "2026-09-01T00:00:00Z",
         tree_count: 4,
@@ -331,10 +331,10 @@ describe("AdminGeneralPage", () => {
     expect(mutateInit).toHaveBeenCalledTimes(1);
 
     const input = screen.getByRole("spinbutton", { name: "Cold archive retention" });
-    expect(input).toHaveValue(2);
-    fireEvent.change(input, { target: { value: "3" } });
+    expect(input).toHaveValue(60);
+    fireEvent.change(input, { target: { value: "90" } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
-    expect(mutateMonths).toHaveBeenCalledWith(3, expect.anything());
+    expect(mutateDays).toHaveBeenCalledWith(90, expect.anything());
 
     fireEvent.click(screen.getByRole("button", { name: "Preview" }));
     expect(screen.getByTestId("session-archive-preview-result")).toHaveTextContent(
