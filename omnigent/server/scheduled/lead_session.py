@@ -7,6 +7,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
+    SUCCEEDED_BY_LABEL_KEY,
     ConversationStore,
 )
 from omnigent.stores.permission_store import PermissionStore
@@ -28,6 +29,7 @@ def lead_is_eligible(
         or lead.labels.get(SIDE_CHAT_LABEL_KEY) == "1"
         or SIDE_CHAT_SOURCE_LABEL_KEY in lead.labels
         or SCHEDULED_TASK_ORIGIN_LABEL_KEY in lead.labels
+        or SUCCEEDED_BY_LABEL_KEY in lead.labels
     ):
         return False
     if permission_store is None:
@@ -61,7 +63,7 @@ def resolve_lead_session(
                     limit=50,
                     after=after,
                     project_id=project_id,
-                    has_children=True,
+                    has_child_history=True,
                     owned_by=owner if permission_store is not None else None,
                     host_id=host_id,
                     sort_by="updated_at",

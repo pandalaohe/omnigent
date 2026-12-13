@@ -3010,7 +3010,7 @@ class SqlScheduledTask(OmnigentBase):
         run is still going: start anyway (1, the default), be skipped (2) or
         wait in a queue (3).
     :param run_placement: Where each new run starts — ``separate`` (1) or
-        ``under_lead`` (2). ``None`` reads as ``separate``.
+        ``under_lead`` (2). ``None`` uses the default placement for the task's configuration.
     :param created_at: Unix epoch seconds at row creation.
     :param updated_at: Unix epoch seconds of the last write, or ``None`` if the
         row has never been updated.

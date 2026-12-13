@@ -4791,11 +4791,11 @@ def test_inbox_failures_never_list_timers(store: SqlAlchemyScheduledTaskStore) -
     assert last_cursor is None
 
 
-def test_run_placement_defaults_to_separate_and_round_trips(
+def test_run_placement_defaults_to_project_lead_and_round_trips(
     store: SqlAlchemyScheduledTaskStore,
     db_uri: str,
 ) -> None:
-    """``run_placement`` defaults to ``separate``, round-trips, and NULL reads as ``separate``."""
+    """A legacy NULL follows the project lead while a stored choice round-trips."""
     defaulted = store.create(
         scheduled_task_id=_uid("rp_default"),
         name="default",
@@ -4804,8 +4804,9 @@ def test_run_placement_defaults_to_separate_and_round_trips(
         user_id="u",
         agent_id=_uid("ag"),
         timezone="UTC",
+        project_id=_uid("proj"),
     )
-    assert defaulted.run_placement == "separate"
+    assert defaulted.run_placement is None and defaulted.prefers_project_lead
     under_lead = store.create(
         scheduled_task_id=_uid("rp_lead"),
         name="under lead",
@@ -4842,22 +4843,23 @@ def test_run_placement_defaults_to_separate_and_round_trips(
             timezone="UTC",
             run_placement="under_lead",
         )
-    # A NULL column (legacy/unbackfilled row) decodes as "separate".
+    # Exercise the read of a pre-feature row separately from the create.
     engine = get_or_create_engine(db_uri)
     with engine.begin() as conn:
         conn.execute(
             sa.text("UPDATE scheduled_tasks SET run_placement = NULL WHERE id = :id"),
-            {"id": uuid_to_bytes(_uid("rp_default"))},
+            {"id": uuid_to_bytes(under_lead.id)},
         )
-    null_row = store.get(_uid("rp_default"))
-    assert null_row is not None and null_row.run_placement == "separate"
+    null_row = store.get(under_lead.id)
+    assert null_row is not None and null_row.run_placement is None
+    assert null_row.prefers_project_lead
 
 
-def test_update_run_placement_noop_on_null_and_implicit_reset(
+def test_update_run_placement_sets_separate_on_null_and_resets_ineligible_placement(
     store: SqlAlchemyScheduledTaskStore,
     db_uri: str,
 ) -> None:
-    """Updating NULL to ``separate`` is a no-op; ineligible edits reset ``under_lead``."""
+    """Setting separate persists an opt-out; ineligible edits reset ``under_lead``."""
     legacy = store.create(
         scheduled_task_id=_uid("rp_legacy"),
         name="legacy",
@@ -4873,10 +4875,13 @@ def test_update_run_placement_noop_on_null_and_implicit_reset(
             sa.text("UPDATE scheduled_tasks SET run_placement = NULL WHERE id = :id"),
             {"id": uuid_to_bytes(legacy.id)},
         )
-    noop = store.update(legacy.id, run_placement="separate")
-    assert noop is not None and noop.run_placement == "separate" and noop.updated_at is None
+    opted_out = store.update(legacy.id, run_placement="separate")
+    assert opted_out is not None and opted_out.run_placement == "separate"
+    assert opted_out.updated_at is not None
+    moved = store.update(legacy.id, project_id=_uid("some_project"))
+    assert moved is not None and not moved.prefers_project_lead
     with pytest.raises(OmnigentError, match="project_id"):
-        store.update(legacy.id, run_placement="under_lead")
+        store.update(legacy.id, project_id=None, run_placement="under_lead")
 
     for suffix, patch in (
         ("cont", {"session_mode": "continue"}),

@@ -5619,13 +5619,20 @@
             "type": "string"
           },
           "run_placement": {
-            "default": "separate",
-            "enum": [
-              "separate",
-              "under_lead"
+            "anyOf": [
+              {
+                "enum": [
+                  "separate",
+                  "under_lead"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
             ],
-            "title": "Run Placement",
-            "type": "string"
+            "description": "Omit to use the project's lead when the automation is eligible.",
+            "title": "Run Placement"
           },
           "session_id": {
             "anyOf": [

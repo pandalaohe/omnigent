@@ -114,6 +114,7 @@ from omnigent.server.scheduled.harness_settings import (
     validate_scheduled_permission_mode,
     validate_scheduled_permission_support,
 )
+from omnigent.server.scheduled.lead_session import resolve_lead_session
 from omnigent.server.scheduled.rrule import (
     RRuleSearchError,
     RRuleValidationError,
@@ -121,7 +122,7 @@ from omnigent.server.scheduled.rrule import (
     validate_rrule,
 )
 from omnigent.server.scheduled.run_reconciler import force_fail_stale_runs
-from omnigent.server.scheduled.run_sharing import delete_task_grants
+from omnigent.server.scheduled.run_sharing import delete_task_grants, run_would_be_shared
 from omnigent.server.scheduled.run_stats import (
     DEFAULT_RUN_STATS_DAYS,
     MAX_RUN_STATS_DAYS,
@@ -190,7 +191,7 @@ from omnigent.util.session_lifecycle import is_session_closed
 from omnigent.util.uuid import normalize_uuid
 
 _logger = logging.getLogger(__name__)
-_RUN_MODEL_PREVIEW_TIMEOUT_S = 2.0
+_RUN_PREVIEW_TIMEOUT_S = 2.0
 
 # Execution targets a task may run on. ``connected_host`` pins/resolves the
 # owner's own machine; ``managed_sandbox`` provisions a FRESH server-managed
@@ -320,8 +321,10 @@ class CreateScheduledTaskRequest(BaseModel):
     # given, else the session the first run creates. A prompt that runs a saved
     # workflow needs "new" (see ``workflow_session_reuse_error``).
     session_mode: Literal["new", "continue"] = "new"
-    # Whether each run opens as its own session or under the project's lead session.
-    run_placement: Literal["separate", "under_lead"] = "separate"
+    run_placement: Literal["separate", "under_lead"] | None = Field(
+        default=None,
+        description="Omit to use the project's lead when the automation is eligible.",
+    )
     session_id: str | None = Field(default=None, min_length=1)
     # Unpinned connected-host tasks resolve an online host and its home at fire time.
     # Omission or null selects the default; empty strings are invalid.
@@ -589,7 +592,7 @@ def _to_response(
         "max_retries": task.max_retries,
         "overlap_mode": task.overlap_mode,
         "session_mode": task.session_mode,
-        "run_placement": task.run_placement,
+        "run_placement": task.run_placement or "under_lead",
         "session_id": task.session_id,
         "source_session_id": task.source_session_id,
         "workflow_id": workflow_id,
@@ -847,17 +850,8 @@ def _clone_request(task: ScheduledTask) -> CreateScheduledTaskRequest:
             "session_mode": "continue" if task.session_mode == "continue" else "new",
             "run_placement": (
                 task.run_placement
-                if task.run_placement == "under_lead"
-                and run_placement_ineligible_field(
-                    project_id=task.project_id,
-                    session_mode=task.session_mode,
-                    execution_target=task.execution_target,
-                    kind=task.kind,
-                    source_session_id=task.source_session_id,
-                    agent_id=task.agent_id,
-                )
-                is None
-                else "separate"
+                if task.lead_placement_conflict is None or task.run_placement == "separate"
+                else None
             ),
             "workspace": task.workspace,
             "base_branch": task.base_branch,
@@ -1826,7 +1820,7 @@ def create_scheduled_tasks_router(
         try:
             # The task is already saved. Bound the read so a slow store never withholds
             # the successful mutation receipt and prompts the caller to create it again.
-            async with asyncio.timeout(_RUN_MODEL_PREVIEW_TIMEOUT_S):
+            async with asyncio.timeout(_RUN_PREVIEW_TIMEOUT_S):
                 if task.continues_session:
                     session = await _require_continuable(request, task)
                     model = (
@@ -1877,6 +1871,47 @@ def create_scheduled_tasks_router(
         model = resolution.model or (evidence.model if evidence else None)
         source = resolution.sources["model"] if model is not None else "host_default"
         return {"model": model or resolution.catalog_default, "host_id": host_id, "source": source}
+
+    async def _run_placement_warnings(request: Request, task: ScheduledTask) -> list[str]:
+        project_id = task.project_id
+        if project_id is None or task.kind != "automation" or task.continues_session:
+            return []
+
+        def opens_separately_from_lead() -> bool:
+            if task.prefers_project_lead and not run_would_be_shared(
+                task,
+                permission_store,
+                request.app.state,
+                getattr(request.app.state, "host_registry", None),
+            ):
+                return False
+            return (
+                resolve_lead_session(
+                    conversation_store,
+                    permission_store,
+                    owner=task.user_id or RESERVED_USER_LOCAL,
+                    project_id=project_id,
+                    prefer_host=task.host_id,
+                )
+                is not None
+            )
+
+        try:
+            async with asyncio.timeout(_RUN_PREVIEW_TIMEOUT_S):
+                if await asyncio.to_thread(opens_separately_from_lead):
+                    return [
+                        "This automation will open a separate session even though "
+                        "the project has a lead session."
+                    ]
+        except Exception:
+            _logger.warning("scheduled task %s placement preview failed", task.id, exc_info=True)
+        return []
+
+    async def _mutation_previews(request: Request, task: ScheduledTask) -> dict[str, Any]:
+        model, warnings = await asyncio.gather(
+            _model_for_run(request, task), _run_placement_warnings(request, task)
+        )
+        return {"model_for_run": model, **({"warnings": warnings} if warnings else {})}
 
     @router.post("/scheduled-tasks/{scheduled_task_id}/clone")
     async def clone_scheduled_task(
@@ -2224,7 +2259,7 @@ def create_scheduled_tasks_router(
             shareable=scheduled_task_shareable(permission_store, task.id),
             hide_trigger_rrule=_hides_trigger_rrule(request),
             next_run_at=_next_run_at(task, request),
-        ) | {"model_for_run": await _model_for_run(request, task)}
+        ) | await _mutation_previews(request, task)
 
     @router.put("/scheduled-tasks/default-timezone")
     async def set_default_timezone(
@@ -3198,7 +3233,7 @@ def create_scheduled_tasks_router(
             hide_trigger_rrule=_hides_trigger_rrule(request),
             last_run_status=latest_status.get(updated.id),
             next_run_at=_next_run_at(updated, request),
-        ) | {"model_for_run": await _model_for_run(request, updated)}
+        ) | await _mutation_previews(request, updated)
 
     @router.delete("/scheduled-tasks/{scheduled_task_id}")
     async def delete_scheduled_task(

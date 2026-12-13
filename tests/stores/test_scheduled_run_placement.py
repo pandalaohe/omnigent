@@ -57,3 +57,22 @@ def test_lead_listing_does_not_limit_before_filtering(db_uri, tmp_path, split):
     store.update_conversation(regular.id, archived=True)
     assert store.count_counted_children(preferred.id) == 0
     assert not store.get_conversation(scheduled.id).archived
+
+
+def test_lead_survives_repeated_handover_without_live_children(db_uri):
+    store = SqlAlchemyConversationStore(db_uri)
+    project = SqlAlchemyProjectStore(db_uri).create(uuid4().hex, "Ops", None)
+    first = store.create_conversation(project_id=project.id)
+    child = store.create_conversation(parent_conversation_id=first.id, kind="sub_agent")
+    store.update_conversation(child.id, archived=True)
+
+    # One rotation leaves only archived children behind. The next has no child rows at all.
+    successor = store.create_conversation(project_id=project.id)
+    store.reassign_live_children(first.id, successor.id, uuid4().hex, allow_empty=True)
+    final = store.create_conversation(project_id=project.id)
+    store.reassign_live_children(successor.id, final.id, uuid4().hex, allow_empty=True)
+
+    lead = resolve_lead_session(
+        store, None, owner="local", project_id=project.id, prefer_host=None
+    )
+    assert lead is not None and lead.id == final.id

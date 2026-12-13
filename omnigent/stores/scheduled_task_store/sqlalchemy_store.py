@@ -669,7 +669,7 @@ def _to_entity(row: SqlScheduledTask) -> ScheduledTask:
         run_placement=(
             decode_scheduled_task_run_placement(row.run_placement)
             if row.run_placement is not None
-            else "separate"
+            else None
         ),
         session_id=row.session_id,
         source_session_id=row.source_session_id,
@@ -978,12 +978,16 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         delegation_ref: str | None = None,
         first_run_at: int | None = None,
         kind: str = "automation",
-        run_placement: str = "separate",
+        run_placement: str | None = None,
         schedule_anchor: int | None = None,
     ) -> ScheduledTask:
         """Insert a new scheduled task with a required recurring ``rrule``."""
         encoded_kind = encode_scheduled_task_kind(kind)
-        encoded_run_placement = encode_scheduled_task_run_placement(run_placement)
+        encoded_run_placement = (
+            encode_scheduled_task_run_placement(run_placement)
+            if run_placement is not None
+            else None
+        )
         if run_placement == "under_lead":
             conflict = run_placement_ineligible_field(
                 project_id=project_id,
@@ -1545,12 +1549,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                     changed = True
             if run_placement is not None:
                 encoded_placement = encode_scheduled_task_run_placement(run_placement)
-                current_placement = (
-                    decode_scheduled_task_run_placement(row.run_placement)
-                    if row.run_placement is not None
-                    else "separate"
-                )
-                if run_placement != current_placement:
+                if encoded_placement != row.run_placement:
                     row.run_placement = encoded_placement
                     changed = True
             if row.kind == encode_scheduled_task_kind("reminder") and not fits_reminder(

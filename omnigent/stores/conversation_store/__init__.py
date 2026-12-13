@@ -446,6 +446,7 @@ CONTINUED_TO_LABEL_KEY = "omnigent.continued_to"
 # from any create body instead of letting a copy read as a fresh fact.
 SUCCEEDED_BY_LABEL_KEY = "omnigent.succeeded_by"
 SUCCEEDS_LABEL_KEY = "omnigent.succeeds"
+SUCCESSION_PARENT_HISTORY_LABEL_KEY = "omnigent.succession_parent_history"
 HANDOVER_ITEM_LABEL_KEY = "omnigent.handover_item"
 ROTATE_REQUESTED_LABEL_KEY = "omnigent.rotate_requested"
 ROTATION_SUCCESSOR_LABEL_KEY = "omnigent.rotation_successor"
@@ -478,6 +479,7 @@ SUCCESSION_OPERATION_LABEL_KEYS = frozenset(
     {
         SUCCEEDED_BY_LABEL_KEY,
         SUCCEEDS_LABEL_KEY,
+        SUCCESSION_PARENT_HISTORY_LABEL_KEY,
         HANDOVER_ITEM_LABEL_KEY,
         ROTATE_REQUESTED_LABEL_KEY,
         ROTATION_SUCCESSOR_LABEL_KEY,
@@ -1810,7 +1812,7 @@ class ConversationStore(ABC):
         exclude_labels: Mapping[str, Sequence[str]] | None = None,
         touched_label_key: str | None = None,
         project_id: str | None = None,
-        has_children: bool = False,
+        has_child_history: bool = False,
     ) -> PagedList[Conversation]:
         """
         List conversations with cursor-based pagination.
@@ -1958,7 +1960,8 @@ class ConversationStore(ABC):
             has no grant on the cursor conversation, so a cursor can't
             reveal where an ungranted session sorts.
         :param project_id: Require exact first-class project membership.
-        :param has_children: Require at least one direct child, including archived children.
+        :param has_child_history: Require a direct child (including archived children)
+            or a predecessor that had children.
         :raises ValueError: If ``touched_label_key`` is set together with
             ``after`` or ``before``.
         """

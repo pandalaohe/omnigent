@@ -59,7 +59,8 @@ _RUN_PLACEMENT_PROPERTY = {
     "enum": ["separate", "under_lead"],
     "description": (
         "Optional. 'separate' opens independent sessions. 'under_lead' places new "
-        "connected-host runs under the project's eligible lead when available."
+        "connected-host runs under the project's eligible lead when available. For a new "
+        "automation, omitting this field uses the lead when eligible."
     ),
 }
 

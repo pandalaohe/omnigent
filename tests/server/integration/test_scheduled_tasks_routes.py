@@ -10472,11 +10472,20 @@ async def test_uncertain_loop_activation_is_reported_and_can_be_stopped(
     assert tasks.get(timer_id) is None
 
 
-async def test_run_placement_defaults_to_separate_and_accepts_eligible_under_lead(
+async def test_run_placement_defaults_to_lead_and_warns_when_saving_separate(
     auth_client: httpx.AsyncClient, db_uri: str
 ) -> None:
     _make_user(db_uri)
     project_id = await _make_project(auth_client, "alpha")
+    conversations = SqlAlchemyConversationStore(db_uri)
+    lead_id = _seed_session_in_project(
+        db_uri,
+        uuid4().hex,
+        builtin_agent_id(CLAUDE_NATIVE_AGENT_NAME),
+        project_id,
+        "alice@example.com",
+    )
+    conversations.create_conversation(parent_conversation_id=lead_id, kind="sub_agent")
 
     created = await auth_client.post(
         "/v1/scheduled-tasks",
@@ -10484,7 +10493,8 @@ async def test_run_placement_defaults_to_separate_and_accepts_eligible_under_lea
         headers=_headers(),
     )
     assert created.status_code == 200, created.text
-    assert created.json()["run_placement"] == "separate"
+    assert created.json()["run_placement"] == "under_lead"
+    assert "warnings" not in created.json()
     task_id = created.json()["id"]
 
     explicit_sep = await auth_client.post(
@@ -10494,12 +10504,18 @@ async def test_run_placement_defaults_to_separate_and_accepts_eligible_under_lea
     )
     assert explicit_sep.status_code == 200, explicit_sep.text
     assert explicit_sep.json()["run_placement"] == "separate"
+    assert explicit_sep.json()["warnings"] == [
+        "This automation will open a separate session even though the project has a lead session."
+    ]
 
     got = await auth_client.get(f"/v1/scheduled-tasks/{task_id}", headers=_headers())
-    assert got.status_code == 200 and got.json()["run_placement"] == "separate"
+    assert got.status_code == 200 and got.json()["run_placement"] == "under_lead"
     listed = await auth_client.get("/v1/scheduled-tasks", headers=_headers())
     assert listed.status_code == 200
-    assert all(item["run_placement"] == "separate" for item in listed.json()["scheduled_tasks"])
+    assert {item["run_placement"] for item in listed.json()["scheduled_tasks"]} == {
+        "under_lead",
+        "separate",
+    }
 
     rejected_create = await auth_client.post(
         "/v1/scheduled-tasks",
@@ -10538,6 +10554,19 @@ async def test_run_placement_defaults_to_separate_and_accepts_eligible_under_lea
         headers=_headers(),
     )
     assert null_patch.status_code == 200 and null_patch.json()["run_placement"] == "under_lead"
+    assert "warnings" not in null_patch.json()
+
+    switched = await auth_client.patch(
+        f"/v1/scheduled-tasks/{task_id}", json={"run_placement": "separate"}, headers=_headers()
+    )
+    assert switched.status_code == 200, switched.text
+    assert switched.json()["warnings"] == explicit_sep.json()["warnings"]
+    conversations.update_conversation(lead_id, archived=True)
+    renamed = await auth_client.patch(
+        f"/v1/scheduled-tasks/{task_id}", json={"name": "no lead"}, headers=_headers()
+    )
+    assert renamed.status_code == 200, renamed.text
+    assert "warnings" not in renamed.json()
 
     # A null-only PATCH on a stored under_lead task whose project was cleared is a no-op.
     cleared_id = uuid.uuid4().hex
@@ -10570,7 +10599,7 @@ async def test_run_placement_defaults_to_separate_and_accepts_eligible_under_lea
     assert edited.status_code == 200 and edited.json()["run_placement"] == "separate"
 
 
-async def test_null_run_placement_row_reads_as_separate(
+async def test_legacy_null_run_placement_row_follows_the_project_lead(
     auth_client: httpx.AsyncClient, db_uri: str
 ) -> None:
     import sqlalchemy as sa
@@ -10579,8 +10608,11 @@ async def test_null_run_placement_row_reads_as_separate(
     from omnigent.db.utils import get_or_create_engine
 
     _make_user(db_uri)
+    project_id = await _make_project(auth_client, "legacy")
     created = await auth_client.post(
-        "/v1/scheduled-tasks", json=_create_body(), headers=_headers()
+        "/v1/scheduled-tasks",
+        json=_create_body(project_id=project_id, run_placement="separate"),
+        headers=_headers(),
     )
     assert created.status_code == 200, created.text
     task_id = created.json()["id"]
@@ -10591,7 +10623,7 @@ async def test_null_run_placement_row_reads_as_separate(
             {"id": uuid_to_bytes(task_id)},
         )
     got = await auth_client.get(f"/v1/scheduled-tasks/{task_id}", headers=_headers())
-    assert got.status_code == 200 and got.json()["run_placement"] == "separate"
+    assert got.status_code == 200 and got.json()["run_placement"] == "under_lead"
 
 
 async def test_patch_to_continue_resets_stored_under_lead(
