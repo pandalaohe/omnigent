@@ -333,7 +333,11 @@ def test_split_database_startup_seeds_existing_timers_and_children(db_uri, tmp_p
     parent = conversations.create_conversation(agent_id=agent)
     child = conversations.create_conversation(agent_id=agent, parent_conversation_id=parent.id)
     scheduled = conversations.create_conversation(agent_id=agent)
-    archived = {conversations.create_conversation(agent_id=agent).id for _ in range(2)}
+    # UUIDs can contain bytes that are invalid as text in the metadata DB.
+    archived = {
+        conversations.create_conversation(agent_id=agent, conversation_id="ff" * 15 + suffix).id
+        for suffix in ("01", "02")
+    }
     with conversations._conv_session("archive_test_fixture") as db:
         db.execute(
             update(SqlConversation).where(SqlConversation.id.in_(archived)).values(archived=True)

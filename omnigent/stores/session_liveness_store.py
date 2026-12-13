@@ -434,6 +434,13 @@ class SessionLivenessStore:
             conv.workspace_id, conv.id, conv.root_conversation_id, conv.updated_at
         ).where(conv.archived.is_(True), conv.agent_id.is_not(None))
         split = self._conversations._conv_engine is not self._conversations._engine
+        mysql = self._writes.engine.dialect.name == "mysql"
+
+        def source_id(value: str):
+            # MySQL interprets bare UNION parameters as text. Decode the UUID
+            # in SQL so the derived columns stay binary.
+            return func.unhex(value) if mysql else literal(value, conv.id.type)
+
         if stop is not None and stop.is_set():
             return
         if not split:
@@ -464,10 +471,8 @@ class SessionLivenessStore:
                             literal(row.workspace_id, conv.workspace_id.type).label(
                                 "workspace_id"
                             ),
-                            literal(row.id, conv.id.type).label("id"),
-                            literal(
-                                row.root_conversation_id, conv.root_conversation_id.type
-                            ).label("root_conversation_id"),
+                            source_id(row.id).label("id"),
+                            source_id(row.root_conversation_id).label("root_conversation_id"),
                             literal(row.updated_at, conv.updated_at.type).label("updated_at"),
                         )
                         for row in archived_rows
