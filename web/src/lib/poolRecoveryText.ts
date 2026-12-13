@@ -31,18 +31,31 @@ function normalizePool(pool: unknown): string | null {
   return trimmed;
 }
 
+const MAX_REPRESENTABLE_EPOCH = 1e11;
+
+function isValidEpochSeconds(value: number): boolean {
+  if (!Number.isFinite(value) || value <= 0 || value >= MAX_REPRESENTABLE_EPOCH) {
+    return false;
+  }
+  return !Number.isNaN(new Date(value * 1000).getTime());
+}
+
 function parseTimestampValue(value: unknown): number | null {
-  if (typeof value === "number" && Number.isFinite(value) && value > 0) {
-    return value;
+  if (typeof value === "number") {
+    return isValidEpochSeconds(value) ? value : null;
   }
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   if (!trimmed || trimmed === "-") return null;
   const asNum = Number(trimmed);
-  if (Number.isFinite(asNum) && asNum > 0) return asNum;
+  if (Number.isFinite(asNum)) {
+    return isValidEpochSeconds(asNum) ? asNum : null;
+  }
   const normalized = trimmed.endsWith(" UTC") ? `${trimmed.slice(0, -4).trim()}Z` : trimmed;
   const ms = Date.parse(normalized);
-  return Number.isFinite(ms) && ms > 0 ? ms / 1000 : null;
+  if (!Number.isFinite(ms)) return null;
+  const secs = ms / 1000;
+  return isValidEpochSeconds(secs) ? secs : null;
 }
 
 export function formatPoolQuotaRecoveryText({
@@ -55,7 +68,7 @@ export function formatPoolQuotaRecoveryText({
   const cleanPool = normalizePool(pool);
   const account = recoveryAccount?.trim() || null;
   const when =
-    clearsAt != null && Number.isFinite(clearsAt) && clearsAt > 0
+    clearsAt != null && isValidEpochSeconds(clearsAt)
       ? formatLocalRecoveryTime(clearsAt)
       : localTimeText?.trim() || null;
 
@@ -75,7 +88,7 @@ export function formatPoolQuotaRecoveryText({
 }
 
 const BACKEND_FORMATTED_RE =
-  /^Pool\s+(?:([a-z0-9._-]+)\s+)?quota is used up;\s*(?:recovers\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})(?:\s+\(([^)]+)\))?|recovery time unavailable)\.?$/i;
+  /^Pool\s+(?:([a-z0-9._-]+)\s+)?quota is used up;\s*(?:recovers\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})(?:\s+\((?:(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?Z)(?:,\s*([^)]+))?|([^)]+))\))?|recovery time unavailable)\.?$/i;
 
 const AGROUTER_POOL_RE =
   /agrouter:\s*(?:[a-z0-9_-]+\/)?([a-z0-9._-]+)(?:\s*\(model\s+[^)]+\))?:\s*(?:[a-z0-9._+-]+\s+)?quota used up/i;
@@ -97,10 +110,13 @@ export function sanitizeRouterRefusalMessage(
 
   const formattedMatch = BACKEND_FORMATTED_RE.exec(trimmed);
   if (formattedMatch) {
+    const utcTime = formattedMatch[3] ? parseTimestampValue(formattedMatch[3]) : null;
+    const account = formattedMatch[4] ?? formattedMatch[5] ?? null;
     return formatPoolQuotaRecoveryText({
       pool: formattedMatch[1] ?? null,
-      localTimeText: formattedMatch[2] ?? null,
-      recoveryAccount: formattedMatch[3] ?? null,
+      clearsAt: utcTime,
+      localTimeText: utcTime ? null : (formattedMatch[2] ?? null),
+      recoveryAccount: account,
       lang,
     });
   }
@@ -118,32 +134,52 @@ export function sanitizeRouterRefusalMessage(
           ? (errorObj.refusal as Record<string, unknown>)
           : null;
       const source = refusalObj ?? errorObj;
-      if (
-        refusalObj ||
-        "earliest_candidate" in source ||
-        "quota_windows" in source ||
-        "blockers" in source ||
-        "clears_at_local" in source
-      ) {
+      const blockers = Array.isArray(source.blockers) ? source.blockers : [];
+      const blockerHasQuota = blockers.some((item) => {
+        if (!item || typeof item !== "object") return false;
+        const b = item as Record<string, unknown>;
+        const br = String(b.reason ?? "").toLowerCase();
+        return (
+          (Array.isArray(b.quota_windows) && b.quota_windows.length > 0) ||
+          br.includes("quota") ||
+          br.includes("exhausted")
+        );
+      });
+      const reasonLower =
+        `${String(source.reason ?? "")} ${String(errorObj.code ?? "")}`.toLowerCase();
+      const msgLower = String(source.message ?? errorObj.message ?? "").toLowerCase();
+      const hasQuotaSignal =
+        (Array.isArray(source.quota_windows) && source.quota_windows.length > 0) ||
+        blockerHasQuota ||
+        reasonLower.includes("quota") ||
+        reasonLower.includes("exhausted") ||
+        msgLower.includes("quota") ||
+        msgLower.includes("exhausted") ||
+        msgLower.includes("agrouter:") ||
+        msgLower.includes("no ag account ready");
+
+      if (hasQuotaSignal) {
         let clearsAt =
           parseTimestampValue(source.clears_at) ?? parseTimestampValue(errorObj.clears_at);
-        let earliestAccount =
-          typeof source.earliest_candidate === "string" && source.earliest_candidate.trim()
-            ? source.earliest_candidate.trim()
-            : null;
-        if (clearsAt == null && Array.isArray(source.blockers)) {
-          for (const item of source.blockers) {
-            if (!item || typeof item !== "object") continue;
-            const b = item as Record<string, unknown>;
-            const ts = parseTimestampValue(b.clears_at);
-            if (ts != null && (clearsAt == null || ts < clearsAt)) {
-              clearsAt = ts;
-              if (!earliestAccount && typeof b.candidate === "string" && b.candidate.trim()) {
-                earliestAccount = b.candidate.trim();
-              }
-            }
+        let earliestBlockerTs: number | null = null;
+        let earliestBlockerCand: string | null = null;
+        for (const item of blockers) {
+          if (!item || typeof item !== "object") continue;
+          const b = item as Record<string, unknown>;
+          const ts = parseTimestampValue(b.clears_at);
+          if (ts != null && (earliestBlockerTs == null || ts < earliestBlockerTs)) {
+            earliestBlockerTs = ts;
+            earliestBlockerCand =
+              typeof b.candidate === "string" && b.candidate.trim() ? b.candidate.trim() : null;
           }
         }
+        if (clearsAt == null) {
+          clearsAt = earliestBlockerTs;
+        }
+        const earliestAccount =
+          typeof source.earliest_candidate === "string" && source.earliest_candidate.trim()
+            ? source.earliest_candidate.trim()
+            : earliestBlockerCand;
         return formatPoolQuotaRecoveryText({
           pool: typeof source.pool === "string" ? source.pool : null,
           clearsAt,
@@ -152,6 +188,7 @@ export function sanitizeRouterRefusalMessage(
           lang,
         });
       }
+      return null;
     } catch {
       // Fall through to text matchers for truncated or non-JSON text.
     }

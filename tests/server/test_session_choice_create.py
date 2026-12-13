@@ -6298,20 +6298,23 @@ async def test_pool_admission_ready_ignores_reason_and_unavailable_surfaces_reco
 ):
     from omnigent.server.auth import UnifiedAuthProvider
     from omnigent.server.routes.agent_quota import create_agent_quota_router
+    from omnigent.server.routes.session_choice import create_session_choice_router
     from omnigent.server.session_choice import parse_session_choice
     from omnigent.server.session_choice_preview import candidate_preview
 
     env = choice_env
     clock = [time.time()]
     monkeypatch.setattr(time, "time", lambda: clock[0])
+    provider = UnifiedAuthProvider(source="header")
     router = create_agent_quota_router(
         env.app.state.agent_quota_service,
-        auth_provider=UnifiedAuthProvider(source="header"),
+        auth_provider=provider,
         host_store=env.app.state.host_store,
     )
     app = FastAPI()
     app.state = env.app.state
     app.include_router(router, prefix="/v1")
+    app.include_router(create_session_choice_router(env.prefs, provider), prefix="/v1")
 
     retry_claude = clock[0] + 7200
     retry_gemini = clock[0] + 10800
@@ -6400,7 +6403,9 @@ async def test_pool_admission_ready_ignores_reason_and_unavailable_surfaces_reco
         )
         assert null_res.status_code == 204, null_res.text
 
-    choice_state = (await env.client.get(CHOICE_URL)).json()
+        choice_resp = await report_client.get(CHOICE_URL)
+        assert choice_resp.status_code == 200, choice_resp.text
+        choice_state = choice_resp.json()
     by_pool = {item["pool"]: item for item in choice_state["poolAdmission"]}
     assert by_pool["gemini"]["admission"] == "ready"
     assert by_pool["gemini"]["reason"] is None
@@ -6449,6 +6454,7 @@ async def test_pool_admission_ready_ignores_reason_and_unavailable_surfaces_reco
     assert expected_claude_local in named_detail["reason"]
 
     # When both pools are unavailable, ask 409 carries earliest recovery (claude-gpt < gemini).
+    clock[0] += 1
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as report_client:
@@ -6576,3 +6582,37 @@ async def test_child_turn_router_refusal_records_recovery_and_hides_forbid_text(
     recovered = await create(env)
     assert recovered.status_code == 201, recovered.text
     assert recovered.json()["session_choice"]["pool"] == "pool-0"
+    env.store.update_conversation(recovered.json()["id"], archived=True)
+
+    # Once ready's valid_until expires, the retired refusal stays retired.
+    clock[0] += 1200
+    still_recovered = await create(env)
+    assert still_recovered.status_code == 201, still_recovered.text
+    assert still_recovered.json()["session_choice"]["pool"] == "pool-0"
+    env.store.update_conversation(still_recovered.json()["id"], archived=True)
+    env.store.update_conversation(second.json()["id"], archived=True)
+    env.store.update_conversation(child_id, archived=True)
+
+    # Legacy forbid:7d triggers a router-backed cooldown that also blocks named agent creates
+    # and is NOT cleared by a prior unrelated cooldown check.
+    forbid_event = {
+        "type": "external_session_status",
+        "data": {
+            "status": "failed",
+            "response_id": "router-forbid-1",
+            "output": "agrouter: no AG account ready (acc-1:forbid:7d)",
+            "error_code": "executor_error",
+        },
+    }
+    res_forbid = await env.client.post(f"/v1/sessions/{child_id}/events", json=forbid_event)
+    assert res_forbid.status_code == 202, res_forbid.text
+
+    named_cooldown = await create(
+        env,
+        agent_id=env.agents[0]["id"],
+        model_override="test-model",
+        choice_reason="need pool-0 specifically",
+    )
+    assert named_cooldown.status_code == 409, named_cooldown.text
+    assert named_cooldown.json()["detail"]["code"] == "cooldown"
+    assert "forbid:7d" not in named_cooldown.json()["detail"]["reason"]

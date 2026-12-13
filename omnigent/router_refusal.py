@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -10,6 +11,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 ROUTER_QUOTA_EXHAUSTED_CODE = "router_quota_exhausted"
+_MAX_REPRESENTABLE_EPOCH = 1e11
 
 _RELAY_MARKER_RE = re.compile(
     r"\[codex-relay-refused:(?P<relay_code>[^\s\]]+)"
@@ -29,7 +31,9 @@ _EARLIEST_RECOVERY_RE = re.compile(
 )
 _FORMATTED_RECOVERY_RE = re.compile(
     r"^Pool\s+(?:(?P<pool>[a-z0-9._-]+)\s+)?quota is used up;\s*"
-    r"(?:recovers\s+(?P<local_time>\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})(?:\s+\((?P<candidate>[^)]+)\))?"
+    r"(?:recovers\s+(?P<local_time>\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})"
+    r"(?:\s+\((?:(?P<utc_time>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?Z)"
+    r"(?:,\s*(?P<utc_cand>[^)]+))?|(?P<candidate>[^)]+))\))?"
     r"|recovery time unavailable)\.?$",
     re.IGNORECASE,
 )
@@ -56,13 +60,22 @@ class RouterRefusalInfo:
     earliest_candidate: str | None = None
 
 
+def _valid_epoch(ts: float) -> float | None:
+    if not math.isfinite(ts) or ts <= 0 or ts >= _MAX_REPRESENTABLE_EPOCH:
+        return None
+    try:
+        datetime.fromtimestamp(ts, tz=UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
+    return ts
+
+
 def parse_timestamp(value: Any) -> float | None:
     """Parse an epoch number or timestamp string into a UTC UNIX timestamp."""
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, int | float):
-        ts = float(value)
-        return ts if ts > 0 else None
+        return _valid_epoch(float(value))
     if not isinstance(value, str):
         return None
     text = value.strip()
@@ -77,14 +90,14 @@ def parse_timestamp(value: Any) -> float | None:
     except ValueError:
         numeric = None
     if numeric is not None:
-        return numeric if numeric > 0 else None
+        return _valid_epoch(numeric)
     try:
         parsed = datetime.fromisoformat(text)
     except ValueError:
         return None
     if parsed.tzinfo is None:
         parsed = parsed.astimezone()
-    return parsed.astimezone(UTC).timestamp()
+    return _valid_epoch(parsed.astimezone(UTC).timestamp())
 
 
 def format_local_recovery(clears_at: float) -> str:
@@ -102,10 +115,12 @@ def format_pool_recovery_message(
     """Render a plain-words recovery summary for logs, 409 responses, and error details."""
     del quota_windows
     subject = f"Pool {pool} quota is used up" if pool else "Pool quota is used up"
-    if clears_at is not None and clears_at > 0:
-        when = format_local_recovery(clears_at)
-        who = f" ({earliest_candidate})" if earliest_candidate else ""
-        return f"{subject}; recovers {when}{who}."
+    valid_ts = _valid_epoch(clears_at) if clears_at is not None else None
+    if valid_ts is not None:
+        when = format_local_recovery(valid_ts)
+        utc_iso = datetime.fromtimestamp(valid_ts, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        detail = f"{utc_iso}, {earliest_candidate}" if earliest_candidate else utc_iso
+        return f"{subject}; recovers {when} ({detail})."
     return f"{subject}; recovery time unavailable."
 
 
@@ -169,22 +184,53 @@ def _parse_json_refusal(text: str, *, now: float | None = None) -> RouterRefusal
             if isinstance(windows_raw, list)
             else ()
         )
-        blocker_times: list[float] = []
-        blocker_candidate: str | None = None
         blockers_raw = source.get("blockers")
+        blocker_reasons = (
+            " ".join(
+                str(entry.get("reason") or "") for entry in blockers_raw if isinstance(entry, dict)
+            ).lower()
+            if isinstance(blockers_raw, list)
+            else ""
+        )
+        blocker_has_windows = isinstance(blockers_raw, list) and any(
+            isinstance(entry, dict) and bool(entry.get("quota_windows")) for entry in blockers_raw
+        )
+        reason_text = f"{source.get('reason') or ''} {error.get('code') or ''}".lower()
+        msg_lower = str(nested_msg).lower()
+        has_quota_signal = (
+            bool(windows)
+            or blocker_has_windows
+            or "quota" in reason_text
+            or "exhausted" in reason_text
+            or "quota" in blocker_reasons
+            or "exhausted" in blocker_reasons
+            or "quota" in msg_lower
+            or "exhausted" in msg_lower
+            or "agrouter:" in msg_lower
+            or "no ag account ready" in msg_lower
+        )
+        if not has_quota_signal:
+            continue
+
+        earliest_blocker: tuple[float, str | None] | None = None
         if isinstance(blockers_raw, list):
             for entry in blockers_raw:
                 if not isinstance(entry, dict):
                     continue
                 b_ts = parse_timestamp(entry.get("clears_at"))
                 if b_ts is not None:
-                    blocker_times.append(b_ts)
-                    if blocker_candidate is None and isinstance(entry.get("candidate"), str):
-                        blocker_candidate = entry["candidate"].strip() or None
+                    raw_cand = entry.get("candidate")
+                    cand = (
+                        raw_cand.strip()
+                        if isinstance(raw_cand, str) and raw_cand.strip()
+                        else None
+                    )
+                    if earliest_blocker is None or b_ts < earliest_blocker[0]:
+                        earliest_blocker = (b_ts, cand)
         clears_at = (
             parse_timestamp(source.get("clears_at"))
             or parse_timestamp(error.get("clears_at"))
-            or (min(blocker_times) if blocker_times else None)
+            or (earliest_blocker[0] if earliest_blocker is not None else None)
         )
         if clears_at is None and isinstance(nested_msg, str):
             clears_at = _clears_from_marker(nested_msg, now=now)
@@ -192,7 +238,7 @@ def _parse_json_refusal(text: str, *, now: float | None = None) -> RouterRefusal
             source.get("earliest_candidate").strip()
             if isinstance(source.get("earliest_candidate"), str)
             and source.get("earliest_candidate").strip()
-            else blocker_candidate
+            else (earliest_blocker[1] if earliest_blocker is not None else None)
         )
         raw_local = source.get("clears_at_local")
         clears_at_local = (
@@ -248,12 +294,15 @@ def parse_router_refusal(text: str, *, now: float | None = None) -> RouterRefusa
     formatted = _FORMATTED_RECOVERY_RE.match(stripped)
     if formatted is not None:
         local_time = formatted.group("local_time")
+        utc_time = formatted.group("utc_time")
+        cand = formatted.group("utc_cand") or formatted.group("candidate")
+        raw_ts = utc_time or local_time
         return RouterRefusalInfo(
             pool=_normalize_pool_name(formatted.group("pool")),
             reason="quota_exhausted",
-            clears_at=parse_timestamp(local_time) if local_time else None,
+            clears_at=parse_timestamp(raw_ts) if raw_ts else None,
             clears_at_local=local_time,
-            earliest_candidate=formatted.group("candidate"),
+            earliest_candidate=cand.strip() if cand else None,
         )
 
     lowered = stripped.lower()

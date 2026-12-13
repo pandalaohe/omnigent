@@ -1341,7 +1341,11 @@ def _response_failed_payload(
     input_identity: Mapping[str, object] | None = None,
 ) -> _JsonObject:
     """Build a failure envelope with required error fields and a legacy mirror."""
-    failure_error = {**_normalize_turn_error(error), **error}
+    normalized = _normalize_turn_error(error)
+    failure_error = {**normalized, **error}
+    if normalized.get("code") == ROUTER_QUOTA_EXHAUSTED_CODE:
+        failure_error["code"] = normalized["code"]
+        failure_error["message"] = normalized["message"]
     payload: _JsonObject = {
         "type": "response.failed",
         "source": source,

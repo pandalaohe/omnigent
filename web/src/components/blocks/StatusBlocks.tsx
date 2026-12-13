@@ -185,6 +185,14 @@ function sessionRotationFailedHeadline(rawMessage: string): string {
 }
 
 function errorHeadline(error: RenderErrorDetails): string {
+  const sanitized =
+    sanitizeRouterRefusalMessage(error.message) ??
+    (error.cause ? sanitizeRouterRefusalMessage(error.cause) : null);
+  if (error.code === ROUTER_QUOTA_EXHAUSTED_CODE || sanitized !== null) {
+    return (
+      sanitized ?? FAILURE_CODE_DESCRIPTIONS[ROUTER_QUOTA_EXHAUSTED_CODE] ?? "Something went wrong"
+    );
+  }
   if (error.title) return error.title;
   if (error.code === SESSION_ROTATION_FAILED_CODE) {
     return sessionRotationFailedHeadline(error.message);
@@ -236,10 +244,15 @@ function linkify(text: string): ReactNode[] {
 }
 
 function relatedErrorText(error: RenderErrorDetails): string {
+  const sanitized =
+    sanitizeRouterRefusalMessage(error.message) ??
+    (error.cause ? sanitizeRouterRefusalMessage(error.cause) : null);
+  const cleanCause = sanitized && error.cause ? sanitized : error.cause;
+  const cleanMessage = sanitized ?? error.message ?? error.code;
   const parts = [
-    error.cause,
+    cleanCause,
     error.remediation ? `Try this: ${error.remediation}` : undefined,
-    error.message || error.code,
+    cleanMessage,
   ].filter((part): part is string => Boolean(part));
   return parts.filter((part, index) => parts.indexOf(part) === index).join("\n\n");
 }

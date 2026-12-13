@@ -11814,13 +11814,44 @@ async def _session_info_item(
         "compact_used_fraction": _session_info_context_fraction(
             context_tokens, auto_compact_token_limit
         ),
-        "last_error": snap.get("last_task_error"),
+        "last_error": _sanitize_last_task_error(snap.get("last_task_error")),
     }
     if include_host_readiness:
         item["configured_harnesses"] = _configured_harnesses(host)
     if include_usage:
         item["usage"] = _session_usage_projection(snap)
     return item
+
+
+def _sanitize_last_task_error(raw_error: object) -> object:
+    """Project raw router quota refusals in stored ``last_task_error`` dicts."""
+    if not isinstance(raw_error, Mapping):
+        return raw_error
+    code = raw_error.get("code")
+    message = raw_error.get("message")
+    if not isinstance(code, str) or not isinstance(message, str):
+        return raw_error
+    from omnigent.router_refusal import (
+        ROUTER_QUOTA_EXHAUSTED_CODE,
+        format_router_refusal_message,
+    )
+    from omnigent.runner.launch_failure import (
+        classify_native_turn_error,
+        turn_error_display_message,
+    )
+
+    classified = classify_native_turn_error(code, message)
+    if classified != ROUTER_QUOTA_EXHAUSTED_CODE:
+        return raw_error
+    projected = dict(raw_error)
+    clean_message = turn_error_display_message(classified, message)
+    projected["code"] = classified
+    projected["message"] = clean_message
+    for key in ("title", "cause"):
+        val = projected.get(key)
+        if isinstance(val, str) and format_router_refusal_message(val) is not None:
+            projected[key] = clean_message
+    return projected
 
 
 def _omnigent_error_message(resp: httpx.Response) -> str | None:

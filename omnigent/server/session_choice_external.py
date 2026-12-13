@@ -6,7 +6,7 @@ import json
 import math
 import re
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Annotated
@@ -33,7 +33,14 @@ HeaderToken = Annotated[StrictStr, Field(min_length=1, max_length=128, pattern=r
 class PoolAdmissionState:
     """Short-lived observations indexed by authenticated owner and routing host."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        on_record: (
+            Callable[[str, tuple[PoolAdmissionObservation, ...], float], None] | None
+        ) = None,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._on_record = on_record
         self._observations: TTLCache[tuple[str, str], dict[str, PoolAdmissionObservation]] = (
             TTLCache(
                 maxsize=4096,
@@ -44,28 +51,34 @@ class PoolAdmissionState:
     def record(
         self, owner: str, observations: tuple[PoolAdmissionObservation, ...], now: float
     ) -> None:
-        for observation in observations:
-            key = (owner, observation.host)
-            by_pool = self._observations.get(key, {})
-            current = by_pool.get(observation.pool)
-            if observation.observed_at.timestamp() + POOL_ADMISSION_MAX_AGE_SECONDS > now and (
-                current is None or observation.observed_at > current.observed_at
-            ):
-                # Keep the latest ready observation until older unavailable reports age out.
-                self._observations[key] = {**by_pool, observation.pool: observation}
+        accepted: list[PoolAdmissionObservation] = []
+        with self._lock:
+            for observation in observations:
+                key = (owner, observation.host)
+                by_pool = self._observations.get(key, {})
+                current = by_pool.get(observation.pool)
+                if observation.observed_at.timestamp() + POOL_ADMISSION_MAX_AGE_SECONDS > now and (
+                    current is None or observation.observed_at > current.observed_at
+                ):
+                    # Keep the latest ready observation until older unavailable reports age out.
+                    self._observations[key] = {**by_pool, observation.pool: observation}
+                    accepted.append(observation)
+        if accepted and self._on_record is not None:
+            self._on_record(owner, tuple(accepted), now)
 
     def active(
         self, owner: str, now: float, *, host: str | None = None
     ) -> list[PoolAdmissionObservation]:
-        if host is None:
-            matches = (
-                observation
-                for (report_owner, _), reports in self._observations.items()
-                if report_owner == owner
-                for observation in reports.values()
-            )
-        else:
-            matches = iter(self._observations.get((owner, host), {}).values())
+        with self._lock:
+            if host is None:
+                matches = [
+                    observation
+                    for (report_owner, _), reports in list(self._observations.items())
+                    if report_owner == owner
+                    for observation in reports.values()
+                ]
+            else:
+                matches = list(self._observations.get((owner, host), {}).values())
         return [
             observation for observation in matches if observation.valid_until.timestamp() > now
         ]

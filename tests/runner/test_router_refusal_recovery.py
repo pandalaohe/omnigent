@@ -168,3 +168,82 @@ def test_describe_failure_code_includes_router_quota_exhausted() -> None:
     desc = describe_failure_code("router_quota_exhausted")
     assert desc is not None
     assert "quota" in desc.lower()
+
+
+def test_router_refusal_guards_overflow_and_busy() -> None:
+    from omnigent.router_refusal import parse_router_refusal
+    from omnigent.runner.app import _response_failed_payload
+    from omnigent.runner.tool_dispatch import _sanitize_last_task_error
+    from omnigent.server.routes._sessions.helpers import (
+        _LAST_TASK_ERROR_CODE_LABEL_KEY,
+        _LAST_TASK_ERROR_MESSAGE_LABEL_KEY,
+        _last_task_error_from_labels,
+    )
+
+    overflow_payload = {
+        "error": {
+            "code": "quota_exhausted",
+            "clears_at": "1e100",
+            "refusal": {"pool": "claude-gpt", "quota_windows": ["7d"], "clears_at": "1e100"},
+        }
+    }
+    rendered_overflow = turn_error_display_message(
+        "router_quota_exhausted", json.dumps(overflow_payload)
+    )
+    assert "recovery time unavailable" in rendered_overflow.lower()
+
+    unsorted = {
+        "error": {
+            "code": "quota_exhausted",
+            "refusal": {
+                "pool": "claude-gpt",
+                "quota_windows": ["7d"],
+                "blockers": [
+                    {"candidate": "later-acc", "clears_at": _iso(1797479203.0)},
+                    {"candidate": "earlier-acc", "clears_at": _iso(1797392803.0)},
+                ],
+            },
+        }
+    }
+    parsed_unsorted = parse_router_refusal(json.dumps(unsorted))
+    assert parsed_unsorted is not None
+    assert parsed_unsorted.clears_at == pytest.approx(1797392803.0)
+    assert parsed_unsorted.earliest_candidate == "earlier-acc"
+
+    busy_non_quota = {
+        "error": {
+            "code": "busy",
+            "message": "pool busy",
+            "refusal": {
+                "pool": "claude-gpt",
+                "reason": "busy",
+                "clears_at": _iso(1797392803.0),
+                "earliest_candidate": "acc-busy",
+                "blockers": [{"candidate": "acc-busy", "reason": "busy"}],
+            },
+        }
+    }
+    assert parse_router_refusal(json.dumps(busy_non_quota)) is None
+    assert classify_native_turn_error("codex_turn_error", json.dumps(busy_non_quota)) == (
+        "codex_turn_error"
+    )
+
+    raw_forbid = "agrouter: no AG account ready (acc-1:forbid:7d)"
+    failed_payload = _response_failed_payload({"code": "executor_error", "message": raw_forbid})
+    assert failed_payload["error"]["code"] == "router_quota_exhausted"
+    assert "forbid:7d" not in failed_payload["error"]["message"]
+
+    projected = _last_task_error_from_labels(
+        {
+            _LAST_TASK_ERROR_CODE_LABEL_KEY: "executor_error",
+            _LAST_TASK_ERROR_MESSAGE_LABEL_KEY: raw_forbid,
+        }
+    )
+    assert projected is not None
+    assert projected["code"] == "router_quota_exhausted"
+    assert "forbid:7d" not in projected["message"]
+
+    sanitized_snap = _sanitize_last_task_error({"code": "executor_error", "message": raw_forbid})
+    assert sanitized_snap is not None
+    assert sanitized_snap["code"] == "router_quota_exhausted"
+    assert "forbid:7d" not in sanitized_snap["message"]

@@ -2320,20 +2320,8 @@ def _filter_link(
         return Skipped(link, "model_unavailable")
     if _launcher_refuses(settings, link, request):
         return Skipped(link, "launcher_not_ready")
-    if (valid_until := request.pool_admission_blocks.get(pool, 0)) > now:
-        refusal = request.pool_refusals.get(pool)
-        retry_at = request.pool_admission_retry_at.get(pool)
-        if retry_at is None and refusal is not None:
-            retry_at = refusal.clears_at
-        account = refusal.earliest_candidate if refusal is not None else None
-        return _pool_recovery_skip(
-            "pool_unavailable",
-            link,
-            pool,
-            until=valid_until,
-            clears_at=retry_at,
-            earliest_candidate=account,
-        )
+    if request.pool_admission_blocks.get(pool, 0) > now:
+        return pool_block_skip(link, pool, request, cooldowns, now)
     caller_level = _ability(settings, request.caller_product, request.caller_model, request)
     level = _ability(settings, product, link.model, request)
     if caller_level is not None and level is not None and level < caller_level:
@@ -2356,18 +2344,10 @@ def _filter_link(
     )
     if failure is not None:
         return failure
+    if (router_skip := pool_block_skip(link, pool, request, cooldowns, now)) is not None:
+        return router_skip
     until = _pool_cooldown(pool, request, cooldowns)
     if until > now:
-        if (refusal := request.pool_refusals.get(pool)) is not None:
-            display_pool = refusal.pool or pool
-            return _pool_recovery_skip(
-                "cooldown",
-                link,
-                display_pool,
-                until=until,
-                clears_at=refusal.clears_at,
-                earliest_candidate=refusal.earliest_candidate,
-            )
         return Skipped(link, "cooldown", until)
     return None
 
@@ -2406,6 +2386,44 @@ def link_closed(
         or _pool_cooldown(pool, request, cooldowns) > now
         or _quota_failure(settings, work_type, link, request, readings, floor_off, now) is not None
     )
+
+
+def pool_block_skip(
+    link: Link,
+    pool: str | None,
+    request: ChoiceRequest,
+    cooldowns: Mapping[str, float],
+    now: float,
+) -> Skipped | None:
+    """Return a structured skip when pool admission or a router cooldown blocks *pool*."""
+    if not pool:
+        return None
+    if (valid_until := request.pool_admission_blocks.get(pool, 0)) > now:
+        refusal = request.pool_refusals.get(pool)
+        retry_at = request.pool_admission_retry_at.get(pool)
+        if retry_at is None and refusal is not None:
+            retry_at = refusal.clears_at
+        account = refusal.earliest_candidate if refusal is not None else None
+        return _pool_recovery_skip(
+            "pool_unavailable",
+            link,
+            pool,
+            until=valid_until,
+            clears_at=retry_at,
+            earliest_candidate=account,
+        )
+    until = _pool_cooldown(pool, request, cooldowns)
+    if until > now and (refusal := request.pool_refusals.get(pool)) is not None:
+        display_pool = refusal.pool or pool
+        return _pool_recovery_skip(
+            "cooldown",
+            link,
+            display_pool,
+            until=until,
+            clears_at=refusal.clears_at,
+            earliest_candidate=refusal.earliest_candidate,
+        )
+    return None
 
 
 @dataclass(frozen=True)
@@ -2840,6 +2858,10 @@ class EffectiveQuotaReadings(dict):
 @dataclass(frozen=True)
 class StoredRouterRefusal:
     info: RouterRefusalInfo
+    host: str | None
+    pool_key: str
+    source: Literal["exhausted", "cooldown"]
+    source_until: float
     observed_at: float
     expires_at: float
 
@@ -2853,7 +2875,7 @@ class ChoiceState:
         self.capacity_rejections: set[tuple[str, str]] = set()
         self.exhausted: dict[tuple[str, str], float] = {}
         self.quota_rejections: set[tuple[str, str]] = set()
-        self.router_refusals: dict[tuple[str, str], StoredRouterRefusal] = {}
+        self.router_refusals: dict[tuple[str, str, str], StoredRouterRefusal] = {}
         self.pending_drain_closures: dict[
             str, list[tuple[tuple[str, str] | None, Callable[[DrainLock], bool]]]
         ] = {}
@@ -2862,7 +2884,7 @@ class ChoiceState:
         self.provider_recoveries: dict[tuple[str, str, str], float] = {}
         self.tiers: dict[tuple[str, str, str, int], tuple[Row, ...]] = {}
         self.external_admission = ExternalAdmissionState()
-        self.pool_admission = PoolAdmissionState()
+        self.pool_admission = PoolAdmissionState(on_record=self.observe_pool_admission)
 
     def record_router_refusal(
         self,
@@ -2870,10 +2892,13 @@ class ChoiceState:
         pool: str,
         info: RouterRefusalInfo,
         *,
+        host: str | None = None,
+        source: Literal["exhausted", "cooldown"] = "cooldown",
+        source_until: float | None = None,
         observed_at: float,
         expires_at: float,
     ) -> None:
-        key = (owner, pool)
+        key = (owner, host or "", pool)
         existing = self.router_refusals.get(key)
         merged_clears = (
             info.clears_at
@@ -2896,49 +2921,52 @@ class ChoiceState:
             or (existing.info.clears_at_local if existing is not None else None),
             earliest_candidate=merged_account,
         )
+        effective_until = source_until if source_until is not None else expires_at
         self.router_refusals[key] = StoredRouterRefusal(
             info=merged,
+            host=host,
+            pool_key=pool,
+            source=source,
+            source_until=effective_until,
             observed_at=max(observed_at, existing.observed_at if existing is not None else 0.0),
             expires_at=max(expires_at, existing.expires_at if existing is not None else 0.0),
         )
 
-    def _ready_admission_times(
+    def observe_pool_admission(
         self,
         owner: str,
+        observations: tuple[Any, ...],
         now: float,
-        *,
-        host: str | None = None,
-        groups: ProviderGroups | None = None,
-    ) -> dict[str, float]:
-        times: dict[str, float] = {}
-        for observation in self.pool_admission.active(owner, now, host=host):
+    ) -> None:
+        del now
+        for observation in observations:
             if observation.admission != "ready":
                 continue
-            observed = observation.observed_at.timestamp()
-            canonical = canonical_pool(observation.pool, groups or {})
-            for name in (observation.pool, canonical):
-                times[name] = max(times.get(name, 0.0), observed)
-        return times
-
-    def _is_refusal_cleared(
-        self,
-        pool: str,
-        stored: StoredRouterRefusal,
-        ready_times: Mapping[str, float],
-        groups: ProviderGroups | None,
-    ) -> bool:
-        if not ready_times:
-            return False
-        canonical = canonical_pool(pool, groups or {})
-        reported = stored.info.pool or ""
-        reported_canonical = canonical_pool(reported, groups or {}) if reported else ""
-        ready_at = max(
-            ready_times.get(pool, 0.0),
-            ready_times.get(canonical, 0.0),
-            ready_times.get(reported, 0.0),
-            ready_times.get(reported_canonical, 0.0),
-        )
-        return ready_at >= stored.observed_at
+            ready_ts = observation.observed_at.timestamp()
+            obs_host = observation.host
+            obs_pool = observation.pool
+            for key, stored in list(self.router_refusals.items()):
+                user, ref_host, ref_pool = key
+                if user != owner:
+                    continue
+                if ref_host and ref_host != obs_host:
+                    continue
+                if obs_pool not in {ref_pool, stored.pool_key, stored.info.pool}:
+                    continue
+                if ready_ts < stored.observed_at:
+                    continue
+                self.router_refusals.pop(key, None)
+                state_key = (owner, stored.pool_key)
+                if (
+                    stored.source == "exhausted"
+                    and self.exhausted.get(state_key) == stored.source_until
+                ):
+                    self.exhausted.pop(state_key, None)
+                elif (
+                    stored.source == "cooldown"
+                    and self.cooldowns.get(state_key) == stored.source_until
+                ):
+                    self.cooldowns.pop(state_key, None)
 
     def active_router_refusals(
         self,
@@ -2948,12 +2976,11 @@ class ChoiceState:
         host: str | None = None,
         groups: ProviderGroups | None = None,
     ) -> dict[str, RouterRefusalInfo]:
-        ready_times = self._ready_admission_times(owner, now, host=host, groups=groups)
         active: dict[str, RouterRefusalInfo] = {}
-        for (user, pool), stored in tuple(self.router_refusals.items()):
+        for (user, ref_host, pool), stored in tuple(self.router_refusals.items()):
             if user != owner or stored.expires_at <= now:
                 continue
-            if self._is_refusal_cleared(pool, stored, ready_times, groups):
+            if host is not None and ref_host and ref_host != host:
                 continue
             active[canonical_pool(pool, groups or {})] = stored.info
         return active
@@ -2966,16 +2993,12 @@ class ChoiceState:
         host: str | None = None,
         groups: ProviderGroups | None = None,
     ) -> dict[str, float]:
-        ready_times = self._ready_admission_times(owner, now, host=host, groups=groups)
-        active: dict[str, float] = {}
-        for (user, pool), until in self.cooldowns.items():
-            if user != owner or until <= now:
-                continue
-            stored = self.router_refusals.get((user, pool))
-            if stored is not None and self._is_refusal_cleared(pool, stored, ready_times, groups):
-                continue
-            active[pool] = until
-        return active
+        del host, groups
+        return {
+            pool: until
+            for (user, pool), until in list(self.cooldowns.items())
+            if user == owner and until > now
+        }
 
     def quota_readings(
         self,
@@ -2997,12 +3020,7 @@ class ChoiceState:
         }
         result = EffectiveQuotaReadings(readings, self, owner, now, groups)
         exhausted: dict[tuple[str, str], float] = {}
-        ready_times = self._ready_admission_times(owner, now, groups=groups)
         for (user, key), until in tuple(self.exhausted.items()):
-            stored = self.router_refusals.get((user, key))
-            if stored is not None and user == owner:
-                if self._is_refusal_cleared(key, stored, ready_times, groups):
-                    continue
             identity = (user, canonical_pool(key, groups or {}))
             exhausted[identity] = max(exhausted.get(identity, 0), until)
         for (user, pool), until in exhausted.items():

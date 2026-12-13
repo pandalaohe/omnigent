@@ -62,4 +62,55 @@ describe("poolRecoveryText", () => {
     expect(parsed).toContain("acc-alpha");
     expect(parsed).toContain("恢复");
   });
+
+  it("ignores non-quota refusals, guards overflow timestamps, and pairs earliest blocker", () => {
+    expect(
+      sanitizeRouterRefusalMessage(
+        JSON.stringify({
+          error: {
+            code: "busy",
+            refusal: {
+              pool: "claude-gpt",
+              reason: "busy",
+              clears_at: "2026-12-16T03:46:43Z",
+              earliest_candidate: "acc-busy",
+            },
+          },
+        }),
+        "en",
+      ),
+    ).toBeNull();
+
+    const overflow = sanitizeRouterRefusalMessage(
+      JSON.stringify({
+        error: {
+          code: "quota_exhausted",
+          refusal: { pool: "claude-gpt", quota_windows: ["7d"], clears_at: "1e100" },
+        },
+      }),
+      "en",
+    );
+    expect(overflow).not.toContain("NaN");
+    expect(overflow?.toLowerCase()).toContain("recovery time unavailable");
+
+    const unsorted = sanitizeRouterRefusalMessage(
+      JSON.stringify({
+        error: {
+          code: "quota_exhausted",
+          refusal: {
+            pool: "claude-gpt",
+            quota_windows: ["7d"],
+            blockers: [
+              { candidate: "later-acc", clears_at: "2026-12-17T03:46:43Z" },
+              { candidate: "earlier-acc", clears_at: "2026-12-16T03:46:43Z" },
+            ],
+          },
+        },
+      }),
+      "en",
+    );
+    expect(unsorted).toContain(formatLocalRecoveryTime(Date.UTC(2026, 11, 16, 3, 46, 43) / 1000));
+    expect(unsorted).toContain("earlier-acc");
+    expect(unsorted).not.toContain("later-acc");
+  });
 });
