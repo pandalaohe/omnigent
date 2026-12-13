@@ -2482,15 +2482,7 @@ class SysSessionSearchTool(Tool):
     @classmethod
     def description(cls) -> str:
         """:returns: Human-readable description of the tool."""
-        return (
-            "Search sessions you own or have access to across active, archived, and "
-            "cold-stored summaries before scanning sys_session_list. "
-            "Defaults to scope='index' (title, project/branch/labels metadata, and "
-            "bounded summary) and tier='all' (hot + cold). Use scope='title' for titles "
-            "only, or scope='hot_content' for live message substring search bounded to the "
-            "recent hot window. Read cold hit summaries/snippets before asking an admin to "
-            "restore full history. Cite sessions by title and url (or full session_id)."
-        )
+        return "Search hot/cold sessions (default scope='index', tier='all'); cite title and url."
 
     def get_schema(self) -> dict[str, Any]:
         """Return the OpenAI-format tool schema for ``sys_session_search``."""
@@ -2506,77 +2498,49 @@ class SysSessionSearchTool(Tool):
                             "type": "string",
                             "minLength": 1,
                             "maxLength": 500,
-                            "description": "Search query (1-500 chars; Chinese or English).",
                         },
                         "scope": {
                             "type": "string",
                             "enum": ["index", "title", "hot_content"],
-                            "description": (
-                                "'index' (default): search title, metadata, and digest "
-                                "across hot and cold sessions. 'title': titles only. "
-                                "'hot_content': substring search over live message bodies."
-                            ),
                         },
                         "tier": {
                             "type": "string",
                             "enum": ["all", "hot", "cold"],
-                            "description": (
-                                "'all' (default), 'hot' (live DB only), or 'cold' "
-                                "(cold-archived index rows only)."
-                            ),
                         },
                         "include_archived": {
                             "type": "boolean",
-                            "description": "Include archived sessions (default true).",
                         },
                         "visibility": {
                             "type": "string",
                             "enum": ["mine", "shared", "all"],
-                            "description": (
-                                "'mine' (default): owned hot + cold. 'shared': shared live "
-                                "sessions. 'all': both."
-                            ),
                         },
                         "project": {
                             "type": "string",
-                            "description": "Optional project name filter ('' for unfiled).",
                         },
                         "agent_name": {
                             "type": "string",
-                            "description": "Optional agent name filter.",
                         },
                         "host_id": {
                             "type": "string",
-                            "description": "Optional host id filter.",
                         },
                         "after": {
                             "type": "string",
-                            "description": (
-                                "Optional lower bound on updated_at (Unix seconds or ISO date)."
-                            ),
                         },
                         "before": {
                             "type": "string",
-                            "description": (
-                                "Optional exclusive upper bound on updated_at "
-                                "(Unix seconds or ISO date)."
-                            ),
                         },
                         "sort": {
                             "type": "string",
                             "enum": ["relevance", "recent"],
-                            "description": "'relevance' (default) or 'recent'.",
                         },
                         "limit": {
                             "type": "integer",
                             "minimum": 1,
                             "maximum": 50,
-                            "description": "Max hits to return (1-50; default 10).",
                         },
                         "cursor": {
                             "type": "string",
                             "maxLength": 40000,
-                            "description": "Continuation cursor from next_cursor.",
                         },
                     },
                     "required": ["query"],
