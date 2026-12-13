@@ -4460,7 +4460,7 @@ def test_pool_of_session_keeps_admitted_live_pool_after_slot_marker_cleared():
         },
     )
     assert pool_of_session(running_conv, settings, product="codex") == "codex-pro"
-    switched = running_conv.model_copy(update={"model_override": "cxrouter/gpt-5.4"})
+    switched = replace(running_conv, model_override="cxrouter/gpt-5.4")
     assert pool_of_session(switched, settings, product="codex") == "krill"
 
 

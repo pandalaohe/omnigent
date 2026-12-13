@@ -1833,6 +1833,7 @@ def _evaluate_pool_candidate(
     raw_pool: str | None,
     user_named: bool = False,
     include_admission_and_cooldown: bool = True,
+    include_request_exclude: bool = False,
     check_running: bool = True,
     pool_caps: Mapping[str, int] | None = None,
 ) -> tuple[Skipped | None, tuple[tuple[TileLimits, TileLine], ...]]:
@@ -1840,11 +1841,13 @@ def _evaluate_pool_candidate(
     if include_admission_and_cooldown:
         if (valid_until := request.pool_admission_blocks.get(pool, 0)) > now:
             return Skipped(link, "pool_unavailable", valid_until, pool=pool, raw_pool=raw_pool), ()
-        if pool in {canonical_pool(value, request.provider_groups) for value in request.exclude}:
-            skipped = Skipped(
-                link, "excluded", now + POOL_COOLDOWN_SECONDS, pool=pool, raw_pool=raw_pool
-            )
-            return skipped, ()
+    if include_request_exclude and pool in {
+        canonical_pool(value, request.provider_groups) for value in request.exclude
+    }:
+        skipped = Skipped(
+            link, "excluded", now + POOL_COOLDOWN_SECONDS, pool=pool, raw_pool=raw_pool
+        )
+        return skipped, ()
     limit_link = (
         link.model_copy(update={"max_running": pool_caps[pool]})
         if link.max_running is None and not link.meter and pool_caps and pool in pool_caps
@@ -1940,6 +1943,7 @@ def _evaluate_candidate_limits(
     *,
     user_named: bool = False,
     include_admission_and_cooldown: bool = False,
+    include_request_exclude: bool = False,
     check_running: bool = True,
     candidates: tuple[tuple[str, str | None], ...] | None = None,
     pool_caps: Mapping[str, int] | None = None,
@@ -2025,6 +2029,7 @@ def _evaluate_candidate_limits(
             raw_pool=raw_pool,
             user_named=user_named,
             include_admission_and_cooldown=include_admission_and_cooldown,
+            include_request_exclude=include_request_exclude,
             check_running=check_running,
             pool_caps=pool_caps,
         )
@@ -2693,6 +2698,7 @@ def evaluate_candidate_link(
         now,
         user_named=False,
         include_admission_and_cooldown=True,
+        include_request_exclude=True,
         candidates=candidates,
     )
 
