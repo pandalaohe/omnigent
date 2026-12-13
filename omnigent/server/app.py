@@ -7847,6 +7847,10 @@ def create_app(
         convs.sort(key=lambda conv: not is_independent(conv))
         _logger.info("_on_runner_connect: runner=%s, %d bound session(s)", runner_id, len(convs))
         roots: list[tuple[Conversation, httpx.AsyncClient]] = []
+        # Sessions whose turn a host restart interrupted; resumed once below.
+        from omnigent.server.restart_resume import restart_resume_pending
+
+        resumables: list[tuple[Conversation, httpx.AsyncClient]] = []
         store_slots = asyncio.Semaphore(RECOVERY_STORE_CONCURRENCY)
         for _, candidates in groupby(convs, key=is_independent):
             # Awaited reads let attachment yield between batches, even for native mirrors.
@@ -7910,6 +7914,8 @@ def create_app(
                             roots.append((conv, routed.client))
                         else:
                             prefetch_session_routing_catalogs(conv.id, conv, routed.client)
+                        if restart_resume_pending(conv) is not None:
+                            resumables.append((conv, routed.client))
                         # A crash can leave a persisted count absent from the live index.
                         session_live_state.reconcile_pending_count(
                             conv.id, conv.pending_elicitation_count, runner_id=runner_id
@@ -8136,6 +8142,72 @@ def create_app(
                         )
                     else:
                         _logger.exception("Failed to re-assign session %s on reconnect", conv.id)
+
+        async def resume_restart(conv: Conversation, client: httpx.AsyncClient) -> None:
+            """Continue one turn a host restart interrupted, once per episode."""
+            from omnigent.server.restart_resume import (
+                RESTART_RESUME_PROMPT,
+                clear_restart_resume,
+                note_restart_resume_failure,
+                restart_resume_pending,
+            )
+
+            resume = None
+            with runner_log_scope(conv.id, runner_id):
+                try:
+                    if tunnel_registry.get(runner_id) is not connection:
+                        return
+                    fresh = await asyncio.to_thread(conversation_store.get_conversation, conv.id)
+                    resume = restart_resume_pending(fresh) if fresh is not None else None
+                    if fresh is None or resume is None or not _restorable(fresh):
+                        return
+                    if fresh.pending_elicitation_count:
+                        return
+                    # A queued user input is the newer intent and resumes the turn itself.
+                    queued = await asyncio.to_thread(
+                        conversation_store.list_pending_inputs, fresh.id
+                    )
+                    if any(item.status != "failed" for item in queued):
+                        await asyncio.to_thread(clear_restart_resume, conversation_store, fresh.id)
+                        return
+                    # Consume first: one dispatch per episode, even across replicas.
+                    await asyncio.to_thread(clear_restart_resume, conversation_store, fresh.id)
+                    response = await runner_session_initializer.initialize(
+                        fresh,
+                        client,
+                        timeout=60.0,
+                        generation=connection.generation,
+                        store_slots=store_slots,
+                        resume_interrupted_turn=True,
+                        recovery_id=resume.recovery_id,
+                        recovery_prompt=RESTART_RESUME_PROMPT,
+                        trigger="host_restart_resume",
+                    )
+                    response.raise_for_status()
+                    _logger.info(
+                        "Resumed session %s after its host restarted (recovery=%s)",
+                        fresh.id,
+                        response.json().get("recovery_turn"),
+                    )
+                except Exception:  # one session cannot abort the reconnect
+                    _logger.warning(
+                        "Could not resume session %s after its host restarted",
+                        conv.id,
+                        exc_info=True,
+                    )
+                    if resume is None:
+                        return
+                    try:
+                        await asyncio.to_thread(
+                            note_restart_resume_failure, conversation_store, conv.id, resume
+                        )
+                    except Exception:  # noqa: BLE001 - retry bookkeeping is best-effort
+                        _logger.warning("Could not update resume marker for %s", conv.id)
+
+        # Resume interrupted turns before root recovery: their markers are consumed
+        # first, so a tree restore below never repeats a turn already continued.
+        if resumables:
+            await asyncio.gather(*(resume_restart(conv, client) for conv, client in resumables))
 
         # A hung initialization delays only its own tree. Root and child tasks
         # share the store budget and are cancelled with this connection.

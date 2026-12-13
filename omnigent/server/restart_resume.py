@@ -1,0 +1,185 @@
+"""Resume a turn a host restart interrupted, without waking idle sessions.
+
+A host restart kills every runner on that host mid-turn. The sessions that
+were executing a turn then sit "relaunchable" until someone messages them:
+their transcript ends on a tool output the runner never got to answer.
+
+The server records that fact durably when it observes the runner go away
+(:func:`mark_restart_resume`) and resumes the session once, on the same
+runner id, when the host reconnects (:func:`restart_resume_pending` read by
+the runner-connect handler). Nothing is written for a session that was idle,
+so an idle session is never woken.
+
+The resume rides the existing one-shot continuation contract: a
+``resume_interrupted_turn`` session initialization with a fixed prompt and a
+stable ``recovery_id``. The runner dedupes a recovery id, the marker is
+consumed before the initialization is sent, and a queued user input wins over
+the automatic resume (the message is the newer intent).
+
+Only the server's own observation is stored: an in-flight live status when
+the runner went away. No harness-specific state is read.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
+
+from omnigent.db.utils import now_epoch
+from omnigent.entities import Conversation
+from omnigent.util.session_lifecycle import is_session_closed
+
+if TYPE_CHECKING:
+    from omnigent.stores.conversation_store import ConversationStore
+
+_logger = logging.getLogger(__name__)
+
+# Durable marker; also the label key. Empty string means "no pending resume".
+RESTART_RESUME_LABEL = "omnigent.restart_resume"
+RESTART_RESUME_NOTICE = "[System: session resumed]"
+RESTART_RESUME_PROMPT = (
+    f"{RESTART_RESUME_NOTICE}\n"
+    "The host restarted while your turn was still running. "
+    "Continue the existing task from its current state; "
+    "check any interrupted operation's outcome before repeating it."
+)
+# A host that restarts more often than this is not an interruption to resume.
+MAX_RESTART_RESUME_AGE_S = 86400
+MAX_RESTART_RESUME_ATTEMPTS = 3
+
+
+@dataclass(frozen=True)
+class RestartResume:
+    """One pending resume, bound to the runner that was interrupted."""
+
+    runner_id: str
+    interrupted_at: int
+    attempts: int = 0
+    last_error: str | None = None
+
+    @property
+    def recovery_id(self) -> str:
+        """Stable id so a duplicate dispatch resumes the turn only once."""
+        return f"host-restart-{self.interrupted_at}"
+
+    def expired(self, now: int) -> bool:
+        return now - self.interrupted_at > MAX_RESTART_RESUME_AGE_S
+
+    def failed_attempt(self, error: str) -> RestartResume:
+        return replace(self, attempts=self.attempts + 1, last_error=error[:120])
+
+    def exhausted(self) -> bool:
+        return self.attempts >= MAX_RESTART_RESUME_ATTEMPTS
+
+    def dump(self) -> str:
+        return json.dumps(
+            {
+                "runner_id": self.runner_id,
+                "interrupted_at": self.interrupted_at,
+                "attempts": self.attempts,
+                "last_error": self.last_error,
+            }
+        )
+
+    @classmethod
+    def parse(cls, raw: str | None) -> RestartResume | None:
+        if not raw:
+            return None
+        try:
+            data = json.loads(raw)
+            return cls(
+                runner_id=str(data["runner_id"]),
+                interrupted_at=int(data["interrupted_at"]),
+                attempts=int(data.get("attempts") or 0),
+                last_error=data.get("last_error") or None,
+            )
+        except (TypeError, ValueError, KeyError):
+            # A user or an older server may have written this key: ignore it.
+            return None
+
+
+def restart_resume_pending(conv: Conversation, *, now: int | None = None) -> RestartResume | None:
+    """
+    Return the pending resume this session's own runner may still perform.
+
+    A marker for another runner id, a closed or archived session, an expired
+    episode and an exhausted attempt budget all read as "nothing pending".
+
+    :param conv: Session row, with ``labels`` and ``runner_id``.
+    :param now: Epoch seconds for the age check, default: the wall clock.
+    :returns: The pending resume, or ``None``.
+    """
+    resume = RestartResume.parse((conv.labels or {}).get(RESTART_RESUME_LABEL))
+    if resume is None or conv.runner_id != resume.runner_id:
+        return None
+    if conv.archived or is_session_closed(conv.labels, conv.title):
+        return None
+    if resume.expired(now if now is not None else now_epoch()) or resume.exhausted():
+        return None
+    return resume
+
+
+def mark_restart_resume(
+    store: ConversationStore,
+    conv: Conversation,
+    *,
+    runner_id: str | None = None,
+    interrupted_at: int | None = None,
+) -> RestartResume | None:
+    """
+    Remember that this session's turn was running when its runner went away.
+
+    Idempotent per runner id: a second observation of the same interruption
+    keeps the first episode. A marker written for an older interruption of a
+    different runner is replaced.
+
+    :param store: Conversation store accepting ``set_labels`` /
+        ``get_session_recovery``. The host-session-recovery ledger owns a
+        session with its own recovery episode, so it is left alone.
+    :param conv: Session row observed mid-turn.
+    :param runner_id: Interrupted runner, default: ``conv.runner_id``.
+    :param interrupted_at: Epoch seconds of the observation.
+    :returns: The stored marker, or ``None`` when nothing was written.
+    """
+    runner = runner_id or conv.runner_id
+    if runner is None or conv.archived or is_session_closed(conv.labels, conv.title):
+        return None
+    existing = RestartResume.parse((conv.labels or {}).get(RESTART_RESUME_LABEL))
+    if existing is not None and existing.runner_id == runner:
+        return existing
+    if conv.parent_conversation_id is None:
+        # The opt-in host recovery ledger resumes this session durably.
+        try:
+            if store.get_session_recovery(conv.id) is not None:
+                return None
+        except Exception:  # a ledger read failure keeps the safer duplicate
+            _logger.warning("Could not read recovery ledger for %s", conv.id, exc_info=True)
+    resume = RestartResume(
+        runner_id=runner,
+        interrupted_at=interrupted_at if interrupted_at is not None else now_epoch(),
+    )
+    store.set_labels(conv.id, {RESTART_RESUME_LABEL: resume.dump()})
+    _logger.info(
+        "Session %s was mid-turn when runner %s went away; it will resume on reconnect",
+        conv.id,
+        runner,
+    )
+    return resume
+
+
+def note_restart_resume_failure(
+    store: ConversationStore, session_id: str, resume: RestartResume
+) -> None:
+    """Keep the marker with one more failed attempt, until the budget runs out."""
+    failed = resume.failed_attempt(resume.last_error or "initialization failed")
+    if failed.exhausted():
+        clear_restart_resume(store, session_id)
+        return
+    store.set_labels(session_id, {RESTART_RESUME_LABEL: failed.dump()})
+
+
+def clear_restart_resume(store: ConversationStore, session_id: str) -> None:
+    """Consume the marker; a later runner loss writes a fresh one."""
+    store.set_labels(session_id, {RESTART_RESUME_LABEL: ""})
