@@ -14910,12 +14910,14 @@ def _reject_server_reserved_label_seed(
             code=ErrorCode.INVALID_INPUT,
         )
 
+    from omnigent.server.restart_resume import RESTART_RESUME_LABEL
     from omnigent.stores.conversation_store import ACP_SESSION_ID_HISTORY_LABEL_KEY
 
     for reserved in (
         ACP_SESSION_ID_LABEL_KEY,
         ACP_SESSION_ID_HISTORY_LABEL_KEY,
         AUTO_TITLE_DISABLED_LABEL_KEY,
+        RESTART_RESUME_LABEL,
     ):
         if any(_may_collate_to(key, reserved, prefix=False) for key in labels):
             raise OmnigentError(
