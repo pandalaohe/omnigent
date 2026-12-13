@@ -1814,6 +1814,27 @@ def test_settings_layout(
         },
     )
     browser_contract.json(
+        "/v1/session-archive/auto-archive-preview",
+        method="POST",
+        body={
+            "object": "session_auto_archive_preview",
+            "days": 7,
+            "child_days": 7,
+            "total_count": 12,
+            "top_level_count": 2,
+            "child_count": 10,
+            "scanned_count": 44,
+            "truncated": False,
+            "excluded_counts": {"busy": 3, "scheduled_or_timer": 1},
+            "refreshed_count": 0,
+            "orphaned_under_archived": 4,
+            "candidates": [],
+            "dry_run": True,
+            "state": "dry-run",
+            "ran_at": 1790604800,
+        },
+    )
+    browser_contract.json(
         "/v1/session-archive/months/2026-09",
         {
             "workspace_id": 0,
@@ -1967,6 +1988,14 @@ def test_settings_layout(
             control = auto.get_by_role("button", name=name)
             control.scroll_into_view_if_needed()
             assert _inside_card(control, card), f"{name} leaves the session archive card"
+        # A real preview answer, so the screenshot carries the rendered summary.
+        preview = auto.get_by_role("button", name="Preview idle archive")
+        preview.scroll_into_view_if_needed()
+        preview.click()
+        result = page.get_by_test_id("session-auto-archive-preview-result")
+        result.scroll_into_view_if_needed()
+        expect(result).to_contain_text("Would archive 12 sessions (2 top-level, 10 child).")
+        assert _inside_card(result, card), "the preview summary leaves the card"
         auto.scroll_into_view_if_needed()
         page.screenshot(path=str(Path(output_path) / f"session-auto-archive-{width}.png"))
     assert_layout(main, f"settings-{section}", Path(output_path))
