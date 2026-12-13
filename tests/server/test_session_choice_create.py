@@ -7084,7 +7084,7 @@ async def test_unmetered_claude_release_keeps_inline_max_running_over_derived_po
     owner = RESERVED_USER_LOCAL
     claude_agent = env.agents[0]["id"]
     env.settings["schemaVersion"] = 1
-    env.settings["limitRules"] = []
+    env.settings.pop("limitRules", None)
     env.settings["limits"] = {"claude:test-model": {"maxRunning": 3}}
     env.settings["presets"][0]["links"] = [{"agent": claude_agent, "model": "test-model"}]
     env.settings["hosts"][HOST]["work"] = [
@@ -7227,7 +7227,7 @@ async def test_aliased_limits_persist_for_stop_release_and_single_pool_reasoned_
         "omnigent.server.session_choice_runtime.read_provider_groups", lambda *a: groups
     )
     env.settings["schemaVersion"] = 1
-    env.settings["limitRules"] = []
+    env.settings.pop("limitRules", None)
     # prov-b saved key has maxRunning=1, stopPct=30; canonical prov-a has maxRunning=3, stopPct=1.
     env.settings["limits"] = {
         "claude:prov-b/m1": {

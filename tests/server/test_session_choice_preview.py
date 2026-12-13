@@ -1666,7 +1666,7 @@ async def test_cxrouter_live_route_diagnostics_and_candidate_preview_name_judged
     exempt_settings = exempt_doc["settings"]
     exempt_settings["schemaVersion"] = 1
     exempt_settings["defaultWorkType"] = "debug"
-    exempt_settings["limitRules"] = []
+    exempt_settings.pop("limitRules", None)
     exempt_settings["limits"]["codex-pro"]["reserveExempt"] = ["debug"]
     save_exempt = await env.client.put(
         URL,
@@ -1732,6 +1732,7 @@ async def test_cxrouter_live_route_diagnostics_and_candidate_preview_name_judged
     alias_doc = (await env.client.get(URL)).json()
     alias_settings = alias_doc["settings"]
     alias_settings["schemaVersion"] = 2
+    alias_settings.setdefault("limitRules", [])
     alias_settings["codexRoutePools"] = {"cxrouter": "krill", "official": "codex:official-alias"}
     alias_settings["limits"] = {
         "codex:official-alias": {
