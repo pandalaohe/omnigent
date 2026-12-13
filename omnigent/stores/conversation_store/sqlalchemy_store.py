@@ -3889,6 +3889,17 @@ class SqlAlchemyConversationStore(ConversationStore):
                 bound.update(
                     session_id
                     for session_id in session.scalars(
+                        select(SqlScheduledTask.source_session_id).where(
+                            SqlScheduledTask.workspace_id == workspace_id,
+                            SqlScheduledTask.state.in_(task_states),
+                            SqlScheduledTask.source_session_id.in_(chunk),
+                        )
+                    )
+                    if session_id is not None
+                )
+                bound.update(
+                    session_id
+                    for session_id in session.scalars(
                         select(SqlScheduledTaskRun.conversation_id).where(
                             SqlScheduledTaskRun.workspace_id == workspace_id,
                             SqlScheduledTaskRun.conversation_id.in_(chunk),
@@ -4030,18 +4041,22 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
 
     def _idle_archive_metadata_blocker(
-        self, session: Session, conversation_id: str, now: int
+        self, session: Session, conversation_id: str, now: int, *, lock: bool
     ) -> IdleArchiveOutcome | None:
-        """Live state, pending prompts, wakes and scheduled tasks, read under lock.
+        """Live state, pending prompts, wakes and scheduled tasks.
 
         Metadata and scheduled tasks share the Omnigent database, so one
-        immediate transaction covers them together.
+        transaction covers them together. ``lock`` takes the metadata row lock
+        (the split-database path, whose metadata transaction commits before the
+        conversation one); the unified path reads it without a lock after taking
+        the conversation row lock, which is what the scheduled-task writer takes
+        first — so nothing can commit a bind between the read and the archive.
         """
         workspace_id = current_workspace_id()
         meta = session.get(
             SqlConversationMetadata,
             (workspace_id, conversation_id),
-            with_for_update=self._meta_supports_for_update,
+            with_for_update=self._meta_supports_for_update and lock,
         )
         if meta is not None:
             if (
@@ -4059,25 +4074,35 @@ class SqlAlchemyConversationStore(ConversationStore):
                 meta.liveness_pending_wake_at is not None and meta.liveness_pending_wake_at > now
             ):
                 return "scheduled_or_timer"
-        # Only a ``continue`` task's own target session is a bind: archiving it
-        # would hide the session its next firing writes into. A task's template
-        # source is not one — the fire path copies from a row that may be
-        # archived (its source-session check fails only on a missing or foreign
-        # source), and that predicate has no index on this table.
+        # Two separate lookups, each on its own access path: the ``continue``
+        # target uses ``ix_scheduled_tasks_session_wakes``, and the template
+        # source — which retention would otherwise pack away, pausing the
+        # automation with ``source_session_missing`` on its next fire — is read
+        # over the small active/paused set of the task table, never over the
+        # conversation history.
+        task_states = (
+            encode_scheduled_task_state("active"),
+            encode_scheduled_task_state("paused"),
+        )
         bound = session.execute(
             select(SqlScheduledTask.id)
             .where(
                 SqlScheduledTask.workspace_id == workspace_id,
                 SqlScheduledTask.session_id == conversation_id,
-                SqlScheduledTask.state.in_(
-                    (
-                        encode_scheduled_task_state("active"),
-                        encode_scheduled_task_state("paused"),
-                    )
-                ),
+                SqlScheduledTask.state.in_(task_states),
             )
             .limit(1)
         ).first()
+        if bound is None:
+            bound = session.execute(
+                select(SqlScheduledTask.id)
+                .where(
+                    SqlScheduledTask.workspace_id == workspace_id,
+                    SqlScheduledTask.source_session_id == conversation_id,
+                    SqlScheduledTask.state.in_(task_states),
+                )
+                .limit(1)
+            ).first()
         if bound is not None:
             return "scheduled_or_timer"
         running = session.execute(
@@ -4188,17 +4213,12 @@ class SqlAlchemyConversationStore(ConversationStore):
         workspace_id = current_workspace_id()
 
         def check_metadata(meta_sess: Session) -> IdleArchiveOutcome:
-            blocker = self._idle_archive_metadata_blocker(meta_sess, conversation_id, now_ts)
+            blocker = self._idle_archive_metadata_blocker(
+                meta_sess, conversation_id, now_ts, lock=True
+            )
             return "archived" if blocker is None else blocker
 
         def write(ap_sess: Session) -> tuple[IdleArchiveOutcome, str | None]:
-            if self._conv_engine is self._engine:
-                # Unified database: take the metadata lock first, then the row
-                # lock, matching every other archive writer's order so the two
-                # can never deadlock. The split path already proved this.
-                blocker = self._idle_archive_metadata_blocker(ap_sess, conversation_id, now_ts)
-                if blocker is not None:
-                    return blocker, None
             query = select(SqlConversation).where(
                 SqlConversation.workspace_id == workspace_id,
                 SqlConversation.id == conversation_id,
@@ -4212,13 +4232,24 @@ class SqlAlchemyConversationStore(ConversationStore):
                 return "already_archived", None
             if row.updated_at >= idle_before:
                 return "not_idle", None
-            blocker = self._idle_archive_label_blocker(ap_sess, conversation_id)
-            if blocker is not None:
-                return blocker, None
             if self._idle_archive_prompt_blocker(ap_sess, conversation_id):
                 return "pending_prompt", None
             if self._idle_archive_tree_blocker(ap_sess, conversation_id):
                 return "active_descendant", None
+            if self._conv_engine is self._engine:
+                # Row lock held: anything a writer serialized on it has committed
+                # already, and an unlocked read of the other database sees it.
+                blocker = self._idle_archive_metadata_blocker(
+                    ap_sess, conversation_id, now_ts, lock=False
+                )
+                if blocker is not None:
+                    return blocker, None
+            # Pins and the keep-warm episode are read last: a pin arrives from a
+            # label write that takes no conversation lock, so this is the closest
+            # a reader can get to the write.
+            blocker = self._idle_archive_label_blocker(ap_sess, conversation_id)
+            if blocker is not None:
+                return blocker, None
             self._apply_idle_archive(ap_sess, row, now_ts, labels)
             if self._conv_engine is self._engine and self._task_board_archive_hook is not None:
                 # Same transaction as the ordinary archive: a span close that

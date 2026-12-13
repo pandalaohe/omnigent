@@ -285,7 +285,7 @@ async def test_future_wake_blocks_archive(env: SimpleNamespace, wake_field: str)
 
 
 async def test_scheduled_task_bind_blocks_archive(env: SimpleNamespace) -> None:
-    """A continue-mode target is a bind; a template source is not."""
+    """A continue-mode target and a template source both keep the session."""
     by_session = env.store.create_conversation(title="continue target")
     by_source = env.store.create_conversation(title="template source")
     _idle(env, by_session.id, by_source.id)
@@ -327,11 +327,11 @@ async def test_scheduled_task_bind_blocks_archive(env: SimpleNamespace) -> None:
         env.store.archive_conversation_if_idle(by_session.id, idle_before=_NOW, now=_NOW)
         == "scheduled_or_timer"
     )
-    # Firing copies from the source row without caring about its archived flag,
-    # so archiving a template source breaks nothing and its lookup has no index.
+    # A template source stays live: archiving it would put it in front of cold
+    # retention, and a fire whose source was packed pauses the automation.
     assert (
         env.store.archive_conversation_if_idle(by_source.id, idle_before=_NOW, now=_NOW)
-        == "archived"
+        == "scheduled_or_timer"
     )
 
 
@@ -397,12 +397,54 @@ async def test_active_keep_warm_episode_blocks_archive(env: SimpleNamespace) -> 
         env.store.archive_conversation_if_idle(session.id, idle_before=_NOW, now=_NOW)
         == "keep_warm"
     )
-    # A cold episode is not warming, so it no longer protects.
+    # An episode that already went cold but still has a ping attempt outstanding
+    # is also active work: the attempt can land as a real turn.
+    env.store.set_labels(session.id, {_KEEP_WARM_LABEL_KEY: '{"s":"c","why":"cap","a":"at-1"}'})
+    assert (
+        env.store.archive_conversation_if_idle(session.id, idle_before=_NOW, now=_NOW)
+        == "keep_warm"
+    )
+    # A closed episode with no attempt protects nothing.
     env.store.set_labels(session.id, {_KEEP_WARM_LABEL_KEY: '{"s":"c","why":"cap"}'})
     assert (
         env.store.archive_conversation_if_idle(session.id, idle_before=_NOW, now=_NOW)
         == "archived"
     )
+
+
+async def test_task_board_hook_failure_rolls_the_archive_back(
+    env: SimpleNamespace,
+) -> None:
+    """The work-span close shares the archive transaction, so a failure undoes it."""
+    session = env.store.create_conversation(title="boarded")
+    _idle(env, session.id)
+
+    def explode(_session: object, _rows: object, _now: object) -> int:
+        raise RuntimeError("task board unavailable")
+
+    env.store.set_task_board_archive_hook(explode)  # type: ignore[arg-type]
+    try:
+        with pytest.raises(RuntimeError):
+            env.store.archive_conversation_if_idle(session.id, idle_before=_NOW, now=_NOW)
+    finally:
+        env.store.set_task_board_archive_hook(None)
+
+    conversation = _conversation(env, session.id)
+    assert conversation.archived is False
+    assert _ARCHIVE_REASON_LABEL_KEY not in conversation.labels
+
+
+async def test_local_live_cache_blocks_archive(env: SimpleNamespace) -> None:
+    """A replica's fresher live cache keeps a session the row still calls idle."""
+    session = env.store.create_conversation(title="cached running")
+    _idle(env, session.id)
+    env.job._local_busy = lambda session_id: session_id == session.id
+
+    summary = await env.job.sweep_once(now=_NOW)
+
+    assert summary.archived == 0
+    assert summary.excluded_counts["busy"] == 1
+    assert _conversation(env, session.id).archived is False
 
 
 async def test_unarchived_descendant_blocks_parent(env: SimpleNamespace) -> None:
@@ -640,6 +682,34 @@ async def test_sweep_caps_and_resumes(env: SimpleNamespace) -> None:
     assert all(_conversation(env, session.id).archived for session in sessions)
 
 
+async def test_workspace_discovery_is_cached_between_sweeps(
+    env: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hourly sweeps reuse the recorded workspace list; discovery runs daily."""
+    session = env.store.create_conversation(title="idle")
+    _idle(env, session.id)
+    calls: list[int] = []
+    original = env.store.list_workspace_ids_with_unarchived_before
+
+    def counting(*, updated_before: int) -> list[int]:
+        calls.append(updated_before)
+        return original(updated_before=updated_before)
+
+    monkeypatch.setattr(env.store, "list_workspace_ids_with_unarchived_before", counting)
+
+    await env.job.sweep_once(now=_NOW)
+    assert len(calls) == 1
+    status = json.loads((env.tmp_path / "system-status/session-auto-archive.json").read_text())
+    assert status["workspaces"] == [current_workspace_id()]
+    assert status["workspaces_discovered_at"] == _NOW
+
+    await env.job.sweep_once(now=_NOW + 3_600)
+    assert len(calls) == 1, "an hourly sweep must not rediscover workspaces"
+
+    await env.job.sweep_once(now=_NOW + 86_400)
+    assert len(calls) == 2, "a day-old discovery is refreshed"
+
+
 async def test_sweep_respects_workspace_scope(env: SimpleNamespace, tmp_path: Path) -> None:
     """A workspace's sweep only touches that workspace's sessions."""
     mine = env.store.create_conversation(title="mine")
@@ -795,9 +865,9 @@ async def test_unarchive_clears_auto_archive_provenance(
     assert conversation.archived is False
     assert _ARCHIVE_REASON_LABEL_KEY not in conversation.labels
     assert _ARCHIVED_BY_LABEL_KEY not in conversation.labels
-    # A fresh full window: the next sweep does not immediately re-archive it.
-    # Fresh past the archive stamp: nothing at the sweep's own clock re-archives it.
-    assert conversation.updated_at > _NOW
+    # The unarchive moved the clock past the archive stamp, so an idle sweep at
+    # that same clock finds nothing to do (no wall-clock dependence).
+    assert conversation.updated_at >= _NOW
     assert (
         env.store.archive_conversation_if_idle(session.id, idle_before=_NOW, now=_NOW)
         == "not_idle"

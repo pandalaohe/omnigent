@@ -1861,10 +1861,19 @@ class ColdArchive:
                                     )
                 if fts_rows:
                     insert_fts_bulk(session, fts_rows)
+                # Restoring the root is an unarchive, so its idle clock restarts
+                # from now: the packed timestamp is exactly the age that retired
+                # it, and any idle-window sweep would reclaim it immediately.
+                if normalize_root_id(norm_root) in inserted_members:
+                    session.execute(
+                        update(SqlConversation)
+                        .where(
+                            SqlConversation.workspace_id == workspace_id,
+                            SqlConversation.id == norm_root,
+                        )
+                        .values(updated_at=now_epoch())
+                    )
                 if restored_auto_archive:
-                    # Restoring an idle-archived root is an unarchive: drop the
-                    # provenance and restart its idle clock, or the next sweep
-                    # would immediately archive it again.
                     session.execute(
                         delete(SqlConversationLabel).where(
                             SqlConversationLabel.workspace_id == workspace_id,
@@ -1873,14 +1882,6 @@ class ColdArchive:
                                 (_AUTO_ARCHIVE_REASON_KEY, _AUTO_ARCHIVE_ARCHIVED_BY_KEY)
                             ),
                         )
-                    )
-                    session.execute(
-                        update(SqlConversation)
-                        .where(
-                            SqlConversation.workspace_id == workspace_id,
-                            SqlConversation.id == norm_root,
-                        )
-                        .values(updated_at=now_epoch())
                     )
 
         used_gens = [rec.generation for rec, _, _ in parsed_generations]

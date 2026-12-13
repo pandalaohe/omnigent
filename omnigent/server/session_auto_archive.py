@@ -88,10 +88,6 @@ _logger = logging.getLogger(__name__)
 SECONDS_PER_DAY = 86_400
 FIRST_SWEEP_DELAY_S = 300
 SWEEP_INTERVAL_S = 3_600
-# Bound on the rows one sweep examines, so an all-protected backlog cannot grow
-# the hourly cost past the archive cap. Progress is resumable in the sense that
-# archives shrink the backlog; an untouched backlog re-examines the same rows.
-EXAMINED_CAP = 2_000
 # Most sessions one sweep archives; the rest wait for the next hour.
 SESSION_CAP = 500
 _PAGE_SIZE = 200
@@ -108,6 +104,10 @@ _SAMPLE_CAP = 50
 _YIELD_EVERY = 25
 _YIELD_S = 0.02
 STATUS_FILENAME = "session-auto-archive.json"
+# How long the discovered workspace list is reused. Discovery reads the whole
+# eligible index range to find tenant partitions, so it stays off the hourly
+# path; a workspace that appears later joins within a day.
+WORKSPACE_REFRESH_S = 86_400
 
 # Provenance the sweep stamps so an operator can tell auto-archived rows apart
 # and the unarchive route can clear it.
@@ -160,6 +160,8 @@ class AutoArchiveSummary:
     top_level_cutoff: int | None = None
     child_cutoff: int | None = None
     ran_at: int | None = None
+    workspaces: list[int] = field(default_factory=list)
+    workspaces_discovered_at: int | None = None
     samples: list[dict[str, Any]] = field(default_factory=list)
 
 
@@ -482,14 +484,15 @@ class SessionAutoArchive:
             child_cutoff=child_cutoff,
             ran_at=ran_at,
         )
-        targets = (
-            list(workspace_ids)
-            if workspace_ids is not None
-            else await asyncio.to_thread(
-                self._store.list_workspace_ids_with_unarchived_before,
-                updated_before=max(cutoffs),
+        if workspace_ids is not None:
+            targets = list(workspace_ids)
+            discovered_at = ran_at
+        else:
+            targets, discovered_at = await asyncio.to_thread(
+                self._target_workspaces, ran_at, max(cutoffs)
             )
-        )
+        summary.workspaces = list(targets)
+        summary.workspaces_discovered_at = discovered_at
         for workspace_id in targets:
             # A session whose protection is not "a descendant is still live"
             # cannot become eligible again inside this sweep; skipping it in a
@@ -514,6 +517,38 @@ class SessionAutoArchive:
         await asyncio.to_thread(self._write_summary, summary)
         _logger.info("Idle session auto-archive: %s", asdict(summary))
         return summary
+
+    def _fresh_discovery(self, now: int) -> list[int] | None:
+        """The recorded workspace list while its discovery is still fresh."""
+        last = self.read_last_status()
+        if last is None:
+            return None
+        discovered_at = last.get("workspaces_discovered_at")
+        workspaces = last.get("workspaces")
+        if not isinstance(discovered_at, int) or not isinstance(workspaces, list):
+            return None
+        if now - discovered_at >= WORKSPACE_REFRESH_S:
+            return None
+        return [int(workspace_id) for workspace_id in workspaces]
+
+    def _target_workspaces(self, now: int, updated_before: int) -> tuple[list[int], int]:
+        """Workspaces to sweep, discovering them at most once per refresh window.
+
+        Finding tenant partitions means reading every eligible index entry, so a
+        sweep reuses the recorded list and refreshes it once a day instead of
+        paying that scan every hour.
+
+        :returns: The workspace ids and the discovery stamp to record.
+        """
+        known = self._fresh_discovery(now)
+        if known is not None:
+            last = self.read_last_status() or {}
+            stamp = last.get("workspaces_discovered_at")
+            return known, stamp if isinstance(stamp, int) else now
+        discovered = self._store.list_workspace_ids_with_unarchived_before(
+            updated_before=updated_before
+        )
+        return discovered, now
 
     async def _sweep_tier(
         self,
@@ -558,9 +593,6 @@ class SessionAutoArchive:
                     if candidate.id in settled:
                         continue
                     summary.examined += 1
-                    if summary.examined > EXAMINED_CAP:
-                        summary.capped = True
-                        return
                     if summary.archived + summary.would_archive >= cap:
                         summary.capped = True
                         return
@@ -626,9 +658,6 @@ class SessionAutoArchive:
                 summary.capped = True
                 return
             if dry_run or progressed == 0:
-                return
-            if summary.examined >= EXAMINED_CAP:
-                summary.capped = True
                 return
 
     @staticmethod

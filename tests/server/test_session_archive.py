@@ -189,6 +189,28 @@ async def test_restore_of_an_idle_archived_root_restarts_its_idle_clock(
     assert child_conversation.updated_at == _utc(2026, 9, 20, 10, 0)
 
 
+async def test_restore_of_a_manually_archived_root_also_restarts_its_clock(
+    env: SimpleNamespace,
+) -> None:
+    """Any restore is an unarchive: no packed timestamp can pre-age it."""
+    env.archive.initialize()
+    root, _child = _make_tree(
+        env,
+        title="Manually archived",
+        activity_ts=_utc(2026, 9, 20, 10, 0),
+        archived_ts=_utc(2026, 9, 21, 10, 0),
+    )
+    summary = await env.job.sweep_once(now=_utc(2026, 12, 7, 12, 0))
+    assert summary.trees_deleted == 1 and summary.errors == 0
+
+    env.archive.restore_tree(0, root)
+
+    conversation = env.store.get_conversation(root)
+    assert conversation is not None
+    assert conversation.archived is False
+    assert conversation.updated_at > _utc(2026, 9, 20, 10, 0)
+
+
 # ── Scenario 17: Ownership registry all-tables guard ──────────────────────────
 
 

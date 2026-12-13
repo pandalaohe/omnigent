@@ -81,24 +81,47 @@ def _assert_no_full_scan(engine, plan: str) -> None:
 
 
 def test_db_idle_scans_stay_index_seeks(db_uri: str) -> None:
-    """Both sweep scans must stay index reads, never whole-table walks.
+    """The per-sweep candidate scan must read like the candidate set, not the table.
 
     Upstream reverted its first auto-archive attempt (#17285 -> #17501) for
-    per-replica full-table scans and a backfill; this guards the candidate page
-    and the cross-workspace discovery on every supported backend. The
-    discriminator is the scan *shape*: a plan naming the index could still be a
-    full index walk, and a heap scan never names the index at all.
+    per-replica full-table scans and a backfill. The table here holds far more
+    fresh rows than idle ones, so a plan that walks it (heap scan, ``type: ALL``,
+    plain ``SCAN``) makes the hourly sweep's cost follow the table instead of its
+    candidates, and this test fails on the shape of the plan. Workspace
+    discovery is not on this path: the sweeper caches it and refreshes daily
+    (tests/server/test_session_auto_archive.py).
     """
     store = SqlAlchemyConversationStore(db_uri)
     engine = get_or_create_engine(db_uri)
-    seeded = [store.create_conversation(title=f"idle-{index}") for index in range(300)]
-    _idle(engine, *[session.id for session in seeded])
+    idle = [store.create_conversation(title=f"idle-{index}") for index in range(200)]
+    _idle(engine, *[session.id for session in idle])
+    bulk = [
+        {
+            "workspace_id": current_workspace_id(),
+            "id": f"{index:032x}",
+            "created_at": _NOW - 60,
+            "updated_at": _NOW,
+            "title": f"fresh-{index}",
+            "parent_conversation_id": None,
+            "root_conversation_id": f"{index:032x}",
+            "next_position": 0,
+            "agent_id": None,
+            "session_overrides": None,
+            "archived": False,
+            "archived_at": None,
+            "archive_revision": 0,
+            "archive_locked": False,
+            "cancel_generation": 0,
+        }
+        for index in range(20_000)
+    ]
+    with engine.begin() as connection:
+        connection.execute(insert(SqlConversation), bulk)
     dialect = engine.dialect.name
     statements = {
         "candidates": store._idle_archive_candidates_stmt(
             updated_before=_NOW, tier="top_level", limit=200
         ),
-        "discovery": store._idle_archive_workspaces_stmt(updated_before=_NOW),
     }
     compiled = {
         name: str(stmt.compile(dialect=engine.dialect, compile_kwargs={"literal_binds": True}))

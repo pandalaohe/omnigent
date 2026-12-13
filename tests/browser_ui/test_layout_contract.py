@@ -1938,13 +1938,35 @@ def test_settings_layout(
         expect(fold).to_have_attribute("aria-expanded", "true")
         expect(table.get_by_text("Claude Code", exact=True)).to_be_visible()
     if section == "admin":
-        # The idle auto-archive row sits beside the cold-archive row; its two day
-        # inputs and both buttons must stay inside the card at phone width.
+        # The idle auto-archive row sits beside the cold-archive row: its two day
+        # inputs and both buttons must stay inside the card horizontally at phone
+        # width, and a control below the fold must not fail a viewport check.
         auto = main.get_by_test_id("settings-group-admin-session-archive")
+        card = auto.bounding_box()
+        assert card is not None
         for name in ("Top-level idle days", "Child idle days"):
-            expect(auto.get_by_role("spinbutton", name=name)).to_be_in_viewport(ratio=1)
+            control = auto.get_by_role("spinbutton", name=name)
+            control.scroll_into_view_if_needed()
+            box = control.bounding_box()
+            assert box is not None
+            assert control.evaluate(
+                """([element, card]) => {
+                    const row = element.getBoundingClientRect();
+                    return row.left >= card.x - 1 && row.right <= card.x + card.width + 1;
+                }""",
+                [card],
+            ), f"{name} leaves the session archive card"
         for name in ("Save idle windows", "Preview idle archive"):
-            expect(auto.get_by_role("button", name=name)).to_be_in_viewport(ratio=1)
+            control = auto.get_by_role("button", name=name)
+            control.scroll_into_view_if_needed()
+            assert control.evaluate(
+                """([element, card]) => {
+                    const row = element.getBoundingClientRect();
+                    return row.left >= card.x - 1 && row.right <= card.x + card.width + 1;
+                }""",
+                [card],
+            ), f"{name} leaves the session archive card"
+        auto.scroll_into_view_if_needed()
         page.screenshot(path=str(Path(output_path) / f"session-auto-archive-{width}.png"))
     assert_layout(main, f"settings-{section}", Path(output_path))
     if section == "mcp":
