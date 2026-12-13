@@ -53370,6 +53370,89 @@
         ]
       }
     },
+    "/v1/sessions/{session_id}/lineage": {
+      "get": {
+        "description": "Return the readable succession chain around one session.\n\nThe cursor is exclusive. Pass the returned cursor as both the path\nsession ID and the `cursor` query value for a continuation.",
+        "operationId": "get_session_lineage_v1_sessions__session_id__lineage_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "direction",
+            "required": false,
+            "schema": {
+              "default": "older",
+              "enum": [
+                "older",
+                "newer"
+              ],
+              "title": "Direction",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 20,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Session Lineage",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
     "/v1/sessions/{session_id}/live-mcp-servers": {
       "get": {
         "description": "Report the MCP connections the session's running harness holds.\n\nNever starts a harness; a session whose harness has not started yet\nanswers `live: false` with `reason: \"not_running\"`.",

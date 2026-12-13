@@ -12,6 +12,12 @@ afterEach(() => {
 });
 
 describe("buildMessageDeepLink", () => {
+  it("targets the bubble's segment under the current mount", () => {
+    const url = new URL(buildMessageDeepLink("msg", "https://app.example/embed/c/a?debug=1", "b"));
+    expect(url.pathname).toBe("/embed/c/b");
+    expect(url.searchParams.get("debug")).toBe("1");
+    expect(url.searchParams.get("message")).toBe("msg");
+  });
   it("sets ?message= on the session URL and preserves other params", () => {
     const link = buildMessageDeepLink(
       "msg_abc",

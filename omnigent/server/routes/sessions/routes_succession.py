@@ -83,6 +83,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _is_host_admission_lease_busy,
     _retry_host_admission_lease,
 )
+from omnigent.server.routes.sessions.routes_lineage import register_lineage_routes
 from omnigent.server.schemas import (
     SessionCompactionCountChangedEvent,
     SessionHandoverRequest,
@@ -225,6 +226,13 @@ def register_succession_routes(
     agent_store: AgentStore | None = None,
 ) -> None:
     """Register the handover and succession routes on ``router``."""
+
+    register_lineage_routes(
+        router,
+        conversation_store=conversation_store,
+        auth_provider=auth_provider,
+        permission_store=permission_store,
+    )
 
     def _handover_agent_name(conversation: Conversation) -> str:
         """Name the speaker of the server-authored handover item."""

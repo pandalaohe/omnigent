@@ -9214,6 +9214,9 @@ export async function startStreamPump(
           ignoredNativeMessageIds,
         );
         if (reconnecting) {
+          if (typeof window !== "undefined" && useChatStore.getState().conversationId === id) {
+            window.dispatchEvent(new CustomEvent("session-stream-reconnected", { detail: id }));
+          }
           await missedEventRecovery.backfill(true);
           // reconcileOnReconnect can read a stale "running" when the server
           // just restarted and hasn't reprocessed the turn's completion yet,

@@ -1337,7 +1337,6 @@ async def _phase_publish_done(
     conversation_store: ConversationStore,
 ) -> SessionSuccession:
     """``archived → done``: let viewers follow the rotation and move the children."""
-    _publish_session_superseded(receipt.old_id, receipt.new_id)
     for child_id in receipt.direct_ids:
         child = await asyncio.to_thread(conversation_store.get_conversation, child_id)
         if child is None:
@@ -1356,7 +1355,11 @@ async def _phase_publish_done(
             ).model_dump(),
         )
         _publish_child_status_to_parent(child.id, None)
-    return await _advance(receipt, "done", conversation_store=conversation_store)
+    completed = await _advance(receipt, "done", conversation_store=conversation_store)
+    # A viewer can request lineage as soon as it receives the live hint.
+    if completed.phase == "done":
+        _publish_session_superseded(receipt.old_id, receipt.new_id)
+    return completed
 
 
 async def _runner_groups(

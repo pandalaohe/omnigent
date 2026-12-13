@@ -1,6 +1,8 @@
 {
   "parentSessionsTitle": "Parent sessions",
   "autoRotationLabel": "Auto-rotation",
+  "continuousChatLabel": "Continuous chat across rotation",
+  "continuousChatHint": "Keep the same chat and scroll up to earlier sessions. Turn off to open the new session separately.",
   "autoRotationHint": "When a top-level session's context runs low, it writes a handover note and continues in a new session. Its child sessions move with it. Off keeps today's behaviour.",
   "rotateAfterCompactionsLabel": "Rotate after compactions",
   "rotateAfterCompactionsHint": "Automatic and manual compactions each count once.",

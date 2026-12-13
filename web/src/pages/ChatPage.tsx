@@ -27,6 +27,7 @@ import {
 } from "@/components/chat/editSentMessage";
 import { useLoadedConversation, useLoadedConversationsSelector } from "@/hooks/useSidebarData";
 import { useConversationRedirect } from "@/hooks/useConversationRedirect";
+import { OpenChatContext, useContinuousChat } from "@/hooks/useContinuousChat";
 import { MAIN_CANVAS_ID } from "@/canvas/canvasLayout";
 import { CANVAS_QUERY_PARAM, canvasLocation, isCanvasPathname } from "@/canvas/canvasNavigation";
 import { useSkills } from "@/hooks/useSkills";
@@ -614,8 +615,9 @@ export function ChatPage() {
   const { conversationId: urlConvId } = useParams<{ conversationId: string }>();
   const activeConversationId = useChatStore((s) => s.conversationId);
   const rebasePath = useRebasePath();
-  const effectiveConvId = useWarmSwitchConversationId(urlConvId);
-  const warmSwitchPending = effectiveConvId !== urlConvId;
+  const openedId = useWarmSwitchConversationId(urlConvId);
+  const warmSwitchPending = openedId !== urlConvId;
+  const { activeId: effectiveConvId, chat: openChat, redirect } = useContinuousChat(openedId);
   const [sessionUi, setSessionUi] = useState({ conversationId: effectiveConvId, key: 0 });
   if (sessionUi.conversationId !== effectiveConvId) {
     // Session creation promotes the same draft; every other switch starts fresh local UI.
@@ -654,8 +656,8 @@ export function ChatPage() {
   );
   useMarkConversationSeen(spaceCoversChat ? undefined : sessionConvId, sessionRow?.updated_at);
 
-  // Sync the store's active conversation to the URL. Single source of
-  // truth: URL is what's "current"; store mirrors it. The effect is
+  // The URL identifies the opened segment. The authorized tail owns the
+  // stream and composer. The effect is
   // the minimal unified surface for all URL change paths — sidebar
   // clicks (which also navigate), browser Back/Forward (no handler),
   // initial mount with a deep-linked URL, and the eager URL update
@@ -678,10 +680,10 @@ export function ChatPage() {
       );
       return;
     }
-    void useChatStore.getState().switchTo(urlConvId ?? null);
-  }, [urlConvId, warmSwitchPending, navigate, pathname, search, rebasePath]);
+    void useChatStore.getState().switchTo(effectiveConvId ?? null);
+  }, [urlConvId, effectiveConvId, warmSwitchPending, navigate, pathname, search, rebasePath]);
 
-  useConversationRedirect(effectiveConvId);
+  useConversationRedirect(effectiveConvId, redirect);
 
   // Subscribe to the bits of store state we render. Each is a
   // primitive selector so re-renders fire only when that specific
@@ -1355,7 +1357,15 @@ export function ChatPage() {
   // composer editable so the user can draft the next message during creation,
   // but gate submission until the temp id is promoted below.
   const sendDisabledReason = isTempConvId(effectiveConvId) ? "Starting the session…" : null;
-  const readOnlyReason = readOnlyReasonForSessionLabels(activeSession, activeConv);
+  const advancing =
+    openChat &&
+    openChat.activeId !== openChat.openedId &&
+    (loadingConversation || activeConversationId !== effectiveConvId);
+  const readOnlyReason = advancing
+    ? "Loading the latest session…"
+    : openChat?.boundary
+      ? "The next session is unavailable."
+      : readOnlyReasonForSessionLabels(activeSession, activeConv);
   // Opening an asleep sandbox's session presses Reconnect host for the user. The
   // snapshot's launch stage counts too: the chat store may not have loaded it yet.
   const autoWakeLaunch = sandboxStatus ?? activeSession?.sandboxStatus ?? null;
@@ -1474,8 +1484,9 @@ export function ChatPage() {
       !isTempConvId(activeConversationId);
     // A first message held on screen, such as a handed-off launch's, stays up through the load.
     if (
-      (loadingConversation && !hasPendingInitialMessage) ||
-      (activeConversationId !== effectiveConvId && !promotingTempConversation)
+      !advancing &&
+      ((loadingConversation && !hasPendingInitialMessage) ||
+        (activeConversationId !== effectiveConvId && !promotingTempConversation))
     )
       return <HydratingPlaceholder />;
     if (conversationLoadError) {
@@ -1567,7 +1578,9 @@ export function ChatPage() {
 
   return (
     <SessionSharedContext.Provider value={isSessionShared}>
-      <SessionLayout mainAgent={mainAgent} />
+      <OpenChatContext.Provider value={openChat}>
+        <SessionLayout mainAgent={mainAgent} />
+      </OpenChatContext.Provider>
       <ReconnectSessionDialog
         open={dialogOpen}
         onOpenChange={setDialogOpen}
