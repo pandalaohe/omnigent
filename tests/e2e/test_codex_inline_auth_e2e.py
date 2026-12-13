@@ -35,6 +35,7 @@ async def test_sdk_model_selection_reaches_subscription_endpoint(
 
     source_home = tmp_path / "codex-home"
     source_home.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("CODEX_HOME", str(source_home))
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
     monkeypatch.setenv("NO_PROXY", "127.0.0.1,localhost")
