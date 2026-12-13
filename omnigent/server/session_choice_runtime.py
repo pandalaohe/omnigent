@@ -709,7 +709,7 @@ async def record_quota_exhaustion(
         if refusal is not None
         and refusal.clears_at is not None
         and 0 < refusal.clears_at - now <= 366 * 86400
-        else quota_reset_at(message, now)
+        else quota_reset_at(message, now, _check_router=False)
     )
     record = choice_record(session)
     pool = record.get("pool") if record else None
@@ -718,7 +718,7 @@ async def record_quota_exhaustion(
         reason is None
         and until is None
         and session.parent_conversation_id is not None
-        and (refusal is not None or capacity_refusal(message))
+        and (refusal is not None or capacity_refusal(message, _check_router=False))
     )
     if not capacity and until is None and reason is None:
         return
@@ -745,20 +745,24 @@ async def record_quota_exhaustion(
             if identity not in state.capacity_rejections:
                 key = (owner, pool)
                 expiry = now + POOL_COOLDOWN_SECONDS
-                new_cooldown = max(state.cooldowns.get(key, 0), expiry)
-                state.cooldowns[key] = new_cooldown
-                state.capacity_rejections.add(identity)
                 if refusal is not None:
-                    state.record_router_refusal(
+                    recorded = state.record_router_refusal(
                         owner,
                         pool,
                         refusal,
                         host=session.host_id,
                         source="cooldown",
-                        source_until=new_cooldown,
+                        source_until=expiry,
                         observed_at=now,
                         expires_at=expiry,
                     )
+                    if not recorded:
+                        return
+                else:
+                    new_cooldown = max(state.non_router_cooldowns.get(key, 0.0), expiry)
+                    state.non_router_cooldowns[key] = new_cooldown
+                    state.cooldowns[key] = max(state.cooldowns.get(key, 0.0), new_cooldown)
+                state.capacity_rejections.add(identity)
             return
         # Older forwarders omit turn ids; deduplicate their exact quota rejection.
         identity = (session.id, response_id or hashlib.sha256(message.encode()).hexdigest())
@@ -770,19 +774,23 @@ async def record_quota_exhaustion(
         if reason is None:
             assert until is not None
             key = (owner, pool)
-            new_exhausted = max(state.exhausted.get(key, 0), until)
-            state.exhausted[key] = new_exhausted
             if refusal is not None:
-                state.record_router_refusal(
+                recorded = state.record_router_refusal(
                     owner,
                     pool,
                     refusal,
                     host=session.host_id,
                     source="exhausted",
-                    source_until=new_exhausted,
+                    source_until=until,
                     observed_at=now,
                     expires_at=until,
                 )
+                if not recorded:
+                    return
+            else:
+                new_exhausted = max(state.non_router_exhausted.get(key, 0.0), until)
+                state.non_router_exhausted[key] = new_exhausted
+                state.exhausted[key] = max(state.exhausted.get(key, 0.0), new_exhausted)
             if until > now:
                 await _close_drain_locks(app, owner, receipt=identity, pools=(pool,))
             else:

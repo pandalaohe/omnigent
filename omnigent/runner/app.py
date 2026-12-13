@@ -108,8 +108,8 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_harness,
 )
 from omnigent.router_refusal import (
-    ROUTER_QUOTA_EXHAUSTED_CODE,
     format_router_refusal_message,
+    sanitize_router_error_fields,
 )
 from omnigent.runner import native as _native
 from omnigent.runner import pending_approvals, pr_reports
@@ -1342,10 +1342,9 @@ def _response_failed_payload(
 ) -> _JsonObject:
     """Build a failure envelope with required error fields and a legacy mirror."""
     normalized = _normalize_turn_error(error)
-    failure_error = {**normalized, **error}
-    if normalized.get("code") == ROUTER_QUOTA_EXHAUSTED_CODE:
-        failure_error["code"] = normalized["code"]
-        failure_error["message"] = normalized["message"]
+    failure_error: dict[str, object] = {**normalized, **error}
+    if (sanitized := sanitize_router_error_fields(failure_error)) is not None:
+        failure_error = sanitized
     payload: _JsonObject = {
         "type": "response.failed",
         "source": source,
@@ -2071,17 +2070,9 @@ def _normalize_turn_error(error: Mapping[str, object]) -> dict[str, str]:
             code = raw_code
             break
     if (
-        code
-        in {
-            "native_turn_error",
-            "codex_turn_error",
-            "executor_error",
-            "runner_error",
-            ROUTER_QUOTA_EXHAUSTED_CODE,
-        }
-        and (formatted := format_router_refusal_message(message)) is not None
-    ):
-        return {"code": ROUTER_QUOTA_EXHAUSTED_CODE, "message": formatted}
+        sanitized := sanitize_router_error_fields({**error, "code": code, "message": message})
+    ) is not None:
+        return {"code": str(sanitized["code"]), "message": str(sanitized["message"])}
     return {"code": code, "message": message}
 
 
@@ -9134,7 +9125,12 @@ def create_runner_app(
                     output=None,
                 )
         elif error is not None:
-            wake_message = _sanitize_router_refusal_text(str(error.get("message", "unknown")))
+            sanitized_err = sanitize_router_error_fields(error)
+            wake_message = (
+                str(sanitized_err["message"])
+                if sanitized_err is not None
+                else _sanitize_router_refusal_text(str(error.get("message", "unknown")))
+            )
             _mark_subagent_terminal_and_wake(
                 conv_id,
                 terminal_data=terminal_data,

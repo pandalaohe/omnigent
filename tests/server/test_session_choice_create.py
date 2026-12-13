@@ -6616,3 +6616,50 @@ async def test_child_turn_router_refusal_records_recovery_and_hides_forbid_text(
     assert named_cooldown.status_code == 409, named_cooldown.text
     assert named_cooldown.json()["detail"]["code"] == "cooldown"
     assert "forbid:7d" not in named_cooldown.json()["detail"]["reason"]
+
+    # Pre-existing unrelated longer cooldown on pool-0 is preserved when ready retires
+    # a router cooldown, and an already-expired ready observation never clears router blocks.
+    from omnigent.server.session_choice import state_for
+
+    state = state_for(env.app)
+    owner = RESERVED_USER_LOCAL
+    unrelated_until = clock[0] + 1500
+    state.non_router_cooldowns[(owner, "pool-0")] = unrelated_until
+    state.cooldowns[(owner, "pool-0")] = unrelated_until
+
+    clock[0] += 10
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=quota_app), base_url="http://test"
+    ) as report_client:
+        expired_ready = {
+            "host": HOST,
+            "pool": "claude-gpt",
+            "admission": "ready",
+            "reason": None,
+            "observedAt": datetime.fromtimestamp(clock[0] - 800, tz=UTC).isoformat(),
+            "validUntil": datetime.fromtimestamp(clock[0] - 10, tz=UTC).isoformat(),
+            "retryAt": None,
+        }
+        # Directly observing an expired ready row must NOT retire a live refusal.
+        from omnigent.usage.contract import PoolAdmissionObservation
+
+        expired_obs = PoolAdmissionObservation.model_validate(expired_ready)
+        state.observe_pool_admission(owner, (expired_obs,), clock[0])
+        assert state.active_router_refusals(owner, clock[0], host=HOST)
+        assert state.cooldowns[(owner, "pool-0")] == pytest.approx(unrelated_until)
+        fresh_ready = {
+            "host": HOST,
+            "pool": "claude-gpt",
+            "admission": "ready",
+            "reason": None,
+            "observedAt": datetime.fromtimestamp(clock[0], tz=UTC).isoformat(),
+            "validUntil": datetime.fromtimestamp(clock[0] + 900, tz=UTC).isoformat(),
+            "retryAt": None,
+        }
+        res_fresh = await report_client.put(
+            "/v1/me/usage/accounts/relay-admission",
+            json=pool_admission_report(clock[0], fresh_ready),
+        )
+        assert res_fresh.status_code == 204, res_fresh.text
+    # Router cooldown retired, while unrelated longer cooldown stayed at unrelated_until.
+    assert state.cooldowns[(owner, "pool-0")] == pytest.approx(unrelated_until)

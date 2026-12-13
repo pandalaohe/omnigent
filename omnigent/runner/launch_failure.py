@@ -383,9 +383,9 @@ _CAPACITY_ERROR_FRAGMENTS = (
 _CAPACITY_ERROR_STATUSES = frozenset({"429", "529"})
 
 
-def capacity_refusal(message: str) -> bool:
+def capacity_refusal(message: str, *, _check_router: bool = True) -> bool:
     """Return whether a provider answer reports its pool is out of capacity now."""
-    if parse_router_refusal(message) is not None:
+    if _check_router and parse_router_refusal(message) is not None:
         return True
     lowered = message.lower()
     if any(fragment in lowered for fragment in _CAPACITY_ERROR_FRAGMENTS):

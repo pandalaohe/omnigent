@@ -112,5 +112,46 @@ describe("poolRecoveryText", () => {
     expect(unsorted).toContain(formatLocalRecoveryTime(Date.UTC(2026, 11, 16, 3, 46, 43) / 1000));
     expect(unsorted).toContain("earlier-acc");
     expect(unsorted).not.toContain("later-acc");
+
+    // Browser timezone conversion works for qualified pool names like codex:provider/model,
+    // ignores "agrouter: upstream busy", and omits mismatched blocker accounts.
+    const utcIso = "2026-12-16T03:46:43Z";
+    const expectedLocal = formatLocalRecoveryTime(Date.parse(utcIso) / 1000);
+    const qualified = sanitizeRouterRefusalMessage(
+      `Pool codex:provider/model quota is used up; recovers 2026-12-16 11:46 (${utcIso}, acc-q).`,
+      "zh-CN",
+    );
+    expect(qualified).toContain("codex:provider/model");
+    expect(qualified).toContain(expectedLocal);
+    expect(qualified).toContain("acc-q");
+
+    expect(
+      sanitizeRouterRefusalMessage(
+        JSON.stringify({
+          error: {
+            code: "busy",
+            message: "agrouter: upstream busy",
+            refusal: { pool: "p0", reason: "busy" },
+          },
+        }),
+        "en",
+      ),
+    ).toBeNull();
+
+    const mismatched = sanitizeRouterRefusalMessage(
+      JSON.stringify({
+        error: {
+          code: "quota_exhausted",
+          refusal: {
+            pool: "claude-gpt",
+            quota_windows: ["7d"],
+            clears_at: "2026-12-15T03:46:43Z",
+            blockers: [{ candidate: "later-acc", clears_at: "2026-12-16T03:46:43Z" }],
+          },
+        },
+      }),
+      "en",
+    );
+    expect(mismatched).not.toContain("later-acc");
   });
 });

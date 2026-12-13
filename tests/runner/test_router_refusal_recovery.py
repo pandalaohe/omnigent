@@ -230,8 +230,10 @@ def test_router_refusal_guards_overflow_and_busy() -> None:
 
     raw_forbid = "agrouter: no AG account ready (acc-1:forbid:7d)"
     failed_payload = _response_failed_payload({"code": "executor_error", "message": raw_forbid})
-    assert failed_payload["error"]["code"] == "router_quota_exhausted"
-    assert "forbid:7d" not in failed_payload["error"]["message"]
+    err_obj = failed_payload["error"]
+    assert isinstance(err_obj, dict)
+    assert err_obj["code"] == "router_quota_exhausted"
+    assert "forbid:7d" not in err_obj["message"]
 
     projected = _last_task_error_from_labels(
         {
@@ -244,6 +246,97 @@ def test_router_refusal_guards_overflow_and_busy() -> None:
     assert "forbid:7d" not in projected["message"]
 
     sanitized_snap = _sanitize_last_task_error({"code": "executor_error", "message": raw_forbid})
-    assert sanitized_snap is not None
+    assert isinstance(sanitized_snap, dict)
     assert sanitized_snap["code"] == "router_quota_exhausted"
     assert "forbid:7d" not in sanitized_snap["message"]
+
+
+def test_round2_guards_extreme_timestamps_busy_refusals_and_raw_cause_leaks() -> None:
+    from omnigent.router_refusal import parse_router_refusal
+    from omnigent.runner.app import _response_failed_payload
+    from omnigent.runner.tool_dispatch import _sanitize_last_task_error
+    from omnigent.server.routes._sessions.helpers import (
+        _LAST_TASK_ERROR_CAUSE_LABEL_KEY,
+        _LAST_TASK_ERROR_CODE_LABEL_KEY,
+        _LAST_TASK_ERROR_MESSAGE_LABEL_KEY,
+        _last_task_error_from_labels,
+    )
+
+    # 401-digit integer, 9999-12-31T23:59:59-01:00, and huge retry_after must not raise.
+    huge_int_json = (
+        '{"error":{"code":"quota_exhausted","clears_at":'
+        + ("9" * 401)
+        + ',"refusal":{"pool":"p0","quota_windows":["7d"]}}}'
+    )
+    parsed_huge = parse_router_refusal(huge_int_json)
+    assert parsed_huge is not None and parsed_huge.clears_at is None
+    parsed_max = parse_router_refusal(
+        '{"error":{"code":"quota_exhausted","clears_at":"9999-12-31T23:59:59-01:00","refusal":{"pool":"p0","quota_windows":["7d"]}}}'
+    )
+    assert parsed_max is not None and parsed_max.clears_at is None
+    inf_marker = parse_router_refusal(
+        "[codex-relay-refused:quota_exhausted retry_after=1e309] quota used up", now=1700000000.0
+    )
+    assert inf_marker is not None and inf_marker.clears_at is None
+
+    # Busy refusals with "agrouter: upstream busy" or clears_at alone must NOT match as quota.
+    busy_ag = json.dumps(
+        {
+            "error": {
+                "code": "busy",
+                "message": "agrouter: upstream busy",
+                "refusal": {"pool": "p0", "reason": "busy", "clears_at": _iso(1797392803.0)},
+            }
+        }
+    )
+    assert parse_router_refusal(busy_ag) is None
+    assert (
+        parse_router_refusal("[codex-relay-refused:busy clears_at=2026-12-16T03:46:43Z]") is None
+    )
+
+    # Generic message with raw cause holding forbid:7d must classify and sanitize cause too.
+    raw_forbid = "agrouter: no AG account ready (acc-1:forbid:7d)"
+    failed_payload = _response_failed_payload(
+        {"code": "executor_error", "message": "Turn failed", "cause": raw_forbid}
+    )
+    failed_err = failed_payload["error"]
+    assert isinstance(failed_err, dict)
+    assert failed_err["code"] == "router_quota_exhausted"
+    assert "forbid:7d" not in str(failed_err.get("cause", ""))
+
+    projected = _last_task_error_from_labels(
+        {
+            _LAST_TASK_ERROR_CODE_LABEL_KEY: "executor_error",
+            _LAST_TASK_ERROR_MESSAGE_LABEL_KEY: "Turn failed",
+            _LAST_TASK_ERROR_CAUSE_LABEL_KEY: raw_forbid,
+        }
+    )
+    assert projected is not None
+    assert projected["code"] == "router_quota_exhausted"
+    assert "forbid:7d" not in projected["cause"]
+
+    sanitized_snap = _sanitize_last_task_error(
+        {"code": "executor_error", "message": "Turn failed", "cause": raw_forbid}
+    )
+    assert isinstance(sanitized_snap, dict)
+    assert sanitized_snap["code"] == "router_quota_exhausted"
+    assert "forbid:7d" not in str(sanitized_snap.get("cause", ""))
+
+    # Top-level clears_at differing from earliest blocker must not pair wrong account.
+    mismatched = json.dumps(
+        {
+            "error": {
+                "code": "quota_exhausted",
+                "refusal": {
+                    "pool": "claude-gpt",
+                    "quota_windows": ["7d"],
+                    "clears_at": _iso(1797300000.0),
+                    "blockers": [{"candidate": "acc-later", "clears_at": _iso(1797392803.0)}],
+                },
+            }
+        }
+    )
+    parsed_mismatch = parse_router_refusal(mismatched)
+    assert parsed_mismatch is not None
+    assert parsed_mismatch.clears_at == pytest.approx(1797300000.0)
+    assert parsed_mismatch.earliest_candidate is None

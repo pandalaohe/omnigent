@@ -76,13 +76,15 @@ _QUOTA_PROTECTION_RESET = re.compile(
 )
 
 
-def quota_reset_at(message: str, now: float) -> float | None:
+def quota_reset_at(message: str, now: float, *, _check_router: bool = True) -> float | None:
     """Recognize an explicit provider quota rejection with a bounded reset."""
-    if (refusal := parse_router_refusal(message, now=now)) is not None and (
-        refusal.clears_at is not None
+    if (
+        _check_router
+        and (refusal := parse_router_refusal(message, now=now)) is not None
+        and refusal.clears_at is not None
+        and 0 < refusal.clears_at - now <= 366 * 86400
     ):
-        if 0 < refusal.clears_at - now <= 366 * 86400:
-            return refusal.clears_at
+        return refusal.clears_at
     if message.startswith("[antigravity: ") and message.endswith("]"):
         message = message[len("[antigravity: ") : -1]
     message = re.split(r"terminal output:", message, maxsplit=1, flags=re.IGNORECASE)[0]
@@ -2872,10 +2874,14 @@ class ChoiceState:
     def __init__(self) -> None:
         self.counters: dict[CounterKey, float] = {}
         self.cooldowns: dict[tuple[str, str], float] = {}
+        self.non_router_cooldowns: dict[tuple[str, str], float] = {}
         self.capacity_rejections: set[tuple[str, str]] = set()
         self.exhausted: dict[tuple[str, str], float] = {}
+        self.non_router_exhausted: dict[tuple[str, str], float] = {}
         self.quota_rejections: set[tuple[str, str]] = set()
-        self.router_refusals: dict[tuple[str, str, str], StoredRouterRefusal] = {}
+        self.router_refusals: dict[
+            tuple[str, str, str, Literal["exhausted", "cooldown"]], StoredRouterRefusal
+        ] = {}
         self.pending_drain_closures: dict[
             str, list[tuple[tuple[str, str] | None, Callable[[DrainLock], bool]]]
         ] = {}
@@ -2885,6 +2891,47 @@ class ChoiceState:
         self.tiers: dict[tuple[str, str, str, int], tuple[Row, ...]] = {}
         self.external_admission = ExternalAdmissionState()
         self.pool_admission = PoolAdmissionState(on_record=self.observe_pool_admission)
+
+    def _source_maps(
+        self, source: Literal["exhausted", "cooldown"]
+    ) -> tuple[dict[tuple[str, str], float], dict[tuple[str, str], float]]:
+        if source == "exhausted":
+            return self.exhausted, self.non_router_exhausted
+        return self.cooldowns, self.non_router_cooldowns
+
+    def _snapshot_non_router_floor(
+        self, owner: str, pool: str, source: Literal["exhausted", "cooldown"]
+    ) -> None:
+        target, non_router = self._source_maps(source)
+        state_key = (owner, pool)
+        current = target.get(state_key, 0.0)
+        if current <= 0:
+            return
+        prev_router_max = max(
+            (
+                stored.source_until
+                for (u, _h, ref_pool, ref_source), stored in self.router_refusals.items()
+                if u == owner and ref_pool == pool and ref_source == source
+            ),
+            default=0.0,
+        )
+        if current > prev_router_max and current > non_router.get(state_key, 0.0):
+            non_router[state_key] = current
+
+    def _recompute_router_target(
+        self, owner: str, pool: str, source: Literal["exhausted", "cooldown"]
+    ) -> None:
+        target, non_router = self._source_maps(source)
+        state_key = (owner, pool)
+        best = non_router.get(state_key, 0.0)
+        for (u, _h, ref_pool, ref_source), stored in self.router_refusals.items():
+            if u == owner and ref_pool == pool and ref_source == source:
+                best = max(best, stored.source_until)
+        if best > 0:
+            if target.get(state_key) != best:
+                target[state_key] = best
+        else:
+            target.pop(state_key, None)
 
     def record_router_refusal(
         self,
@@ -2897,8 +2944,17 @@ class ChoiceState:
         source_until: float | None = None,
         observed_at: float,
         expires_at: float,
-    ) -> None:
-        key = (owner, host or "", pool)
+    ) -> bool:
+        for obs in self.pool_admission.active(owner, observed_at, host=host):
+            if (
+                obs.admission == "ready"
+                and (not host or obs.host == host)
+                and obs.pool in {pool, info.pool}
+                and obs.observed_at.timestamp() >= observed_at
+            ):
+                return False
+        self._snapshot_non_router_floor(owner, pool, source)
+        key = (owner, host or "", pool, source)
         existing = self.router_refusals.get(key)
         merged_clears = (
             info.clears_at
@@ -2922,15 +2978,18 @@ class ChoiceState:
             earliest_candidate=merged_account,
         )
         effective_until = source_until if source_until is not None else expires_at
+        prior_until = existing.source_until if existing is not None else 0.0
         self.router_refusals[key] = StoredRouterRefusal(
             info=merged,
             host=host,
             pool_key=pool,
             source=source,
-            source_until=effective_until,
+            source_until=max(effective_until, prior_until),
             observed_at=max(observed_at, existing.observed_at if existing is not None else 0.0),
             expires_at=max(expires_at, existing.expires_at if existing is not None else 0.0),
         )
+        self._recompute_router_target(owner, pool, source)
+        return True
 
     def observe_pool_admission(
         self,
@@ -2938,15 +2997,17 @@ class ChoiceState:
         observations: tuple[Any, ...],
         now: float,
     ) -> None:
-        del now
         for observation in observations:
-            if observation.admission != "ready":
+            if observation.admission != "ready" or observation.valid_until.timestamp() <= now:
                 continue
             ready_ts = observation.observed_at.timestamp()
             obs_host = observation.host
             obs_pool = observation.pool
+            matched: list[
+                tuple[tuple[str, str, str, Literal["exhausted", "cooldown"]], StoredRouterRefusal]
+            ] = []
             for key, stored in list(self.router_refusals.items()):
-                user, ref_host, ref_pool = key
+                user, ref_host, ref_pool, _ref_source = key
                 if user != owner:
                     continue
                 if ref_host and ref_host != obs_host:
@@ -2955,18 +3016,19 @@ class ChoiceState:
                     continue
                 if ready_ts < stored.observed_at:
                     continue
+                matched.append((key, stored))
+            if not matched:
+                continue
+            touched: set[tuple[str, Literal["exhausted", "cooldown"]]] = set()
+            for _, stored in matched:
+                pair = (stored.pool_key, stored.source)
+                if pair not in touched:
+                    self._snapshot_non_router_floor(owner, stored.pool_key, stored.source)
+                    touched.add(pair)
+            for key, _ in matched:
                 self.router_refusals.pop(key, None)
-                state_key = (owner, stored.pool_key)
-                if (
-                    stored.source == "exhausted"
-                    and self.exhausted.get(state_key) == stored.source_until
-                ):
-                    self.exhausted.pop(state_key, None)
-                elif (
-                    stored.source == "cooldown"
-                    and self.cooldowns.get(state_key) == stored.source_until
-                ):
-                    self.cooldowns.pop(state_key, None)
+            for pool_key, source in touched:
+                self._recompute_router_target(owner, pool_key, source)
 
     def active_router_refusals(
         self,
@@ -2977,12 +3039,19 @@ class ChoiceState:
         groups: ProviderGroups | None = None,
     ) -> dict[str, RouterRefusalInfo]:
         active: dict[str, RouterRefusalInfo] = {}
-        for (user, ref_host, pool), stored in tuple(self.router_refusals.items()):
+        for (user, ref_host, pool, _source), stored in sorted(
+            self.router_refusals.items(),
+            key=lambda item: (item[0][3] != "exhausted", -item[1].observed_at),
+        ):
             if user != owner or stored.expires_at <= now:
                 continue
             if host is not None and ref_host and ref_host != host:
                 continue
-            active[canonical_pool(pool, groups or {})] = stored.info
+            canon = canonical_pool(pool, groups or {})
+            if canon not in active or (
+                active[canon].clears_at is None and stored.info.clears_at is not None
+            ):
+                active[canon] = stored.info
         return active
 
     def cooldowns_for(
@@ -3166,16 +3235,23 @@ class ChoiceState:
         if not request.preview:
             self.saved(request.owner, settings)
             self.cooldowns = {key: until for key, until in self.cooldowns.items() if until > now}
+            self.non_router_cooldowns = {
+                key: until for key, until in self.non_router_cooldowns.items() if until > now
+            }
             self.exhausted = {key: until for key, until in self.exhausted.items() if until > now}
+            self.non_router_exhausted = {
+                key: until for key, until in self.non_router_exhausted.items() if until > now
+            }
             self.router_refusals = {
                 key: stored
                 for key, stored in self.router_refusals.items()
                 if stored.expires_at > now
             }
             for pool in request.exclude:
-                self.cooldowns[(request.owner, canonical_pool(pool, request.provider_groups))] = (
-                    now + POOL_COOLDOWN_SECONDS
-                )
+                exclude_key = (request.owner, canonical_pool(pool, request.provider_groups))
+                exclude_until = now + POOL_COOLDOWN_SECONDS
+                self.non_router_cooldowns[exclude_key] = exclude_until
+                self.cooldowns[exclude_key] = exclude_until
         cooldowns = self.cooldowns_for(
             request.owner, now, host=request.host, groups=request.provider_groups
         )

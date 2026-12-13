@@ -11827,31 +11827,10 @@ def _sanitize_last_task_error(raw_error: object) -> object:
     """Project raw router quota refusals in stored ``last_task_error`` dicts."""
     if not isinstance(raw_error, Mapping):
         return raw_error
-    code = raw_error.get("code")
-    message = raw_error.get("message")
-    if not isinstance(code, str) or not isinstance(message, str):
-        return raw_error
-    from omnigent.router_refusal import (
-        ROUTER_QUOTA_EXHAUSTED_CODE,
-        format_router_refusal_message,
-    )
-    from omnigent.runner.launch_failure import (
-        classify_native_turn_error,
-        turn_error_display_message,
-    )
+    from omnigent.router_refusal import sanitize_router_error_fields
 
-    classified = classify_native_turn_error(code, message)
-    if classified != ROUTER_QUOTA_EXHAUSTED_CODE:
-        return raw_error
-    projected = dict(raw_error)
-    clean_message = turn_error_display_message(classified, message)
-    projected["code"] = classified
-    projected["message"] = clean_message
-    for key in ("title", "cause"):
-        val = projected.get(key)
-        if isinstance(val, str) and format_router_refusal_message(val) is not None:
-            projected[key] = clean_message
-    return projected
+    sanitized = sanitize_router_error_fields(raw_error)
+    return sanitized if sanitized is not None else raw_error
 
 
 def _omnigent_error_message(resp: httpx.Response) -> str | None:

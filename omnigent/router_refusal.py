@@ -5,18 +5,28 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
 ROUTER_QUOTA_EXHAUSTED_CODE = "router_quota_exhausted"
+ROUTER_RECLASSIFIABLE_ERROR_CODES = frozenset(
+    {
+        "native_turn_error",
+        "codex_turn_error",
+        "executor_error",
+        "runner_error",
+        "codex_reauth_required",
+        ROUTER_QUOTA_EXHAUSTED_CODE,
+    }
+)
 _MAX_REPRESENTABLE_EPOCH = 1e11
 
 _RELAY_MARKER_RE = re.compile(
     r"\[codex-relay-refused:(?P<relay_code>[^\s\]]+)"
     r"(?:\s+clears_at=(?P<clears_at>[^\s\]]+))?"
-    r"(?:\s+retry_after=(?P<retry_after>\d+(?:\.\d+)?))?\]",
+    r"(?:\s+retry_after=(?P<retry_after>[^\s\]]+))?[^\]]*\]",
     re.IGNORECASE,
 )
 _AGROUTER_POOL_RE = re.compile(
@@ -30,7 +40,7 @@ _EARLIEST_RECOVERY_RE = re.compile(
     re.IGNORECASE,
 )
 _FORMATTED_RECOVERY_RE = re.compile(
-    r"^Pool\s+(?:(?P<pool>[a-z0-9._-]+)\s+)?quota is used up;\s*"
+    r"^Pool\s+(?:(?P<pool>\S+?)\s+)?quota is used up;\s*"
     r"(?:recovers\s+(?P<local_time>\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})"
     r"(?:\s+\((?:(?P<utc_time>\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?Z)"
     r"(?:,\s*(?P<utc_cand>[^)]+))?|(?P<candidate>[^)]+))\))?"
@@ -75,7 +85,11 @@ def parse_timestamp(value: Any) -> float | None:
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, int | float):
-        return _valid_epoch(float(value))
+        try:
+            numeric = float(value)
+        except (OverflowError, ValueError):
+            return None
+        return _valid_epoch(numeric)
     if not isinstance(value, str):
         return None
     text = value.strip()
@@ -93,11 +107,12 @@ def parse_timestamp(value: Any) -> float | None:
         return _valid_epoch(numeric)
     try:
         parsed = datetime.fromisoformat(text)
-    except ValueError:
+        if parsed.tzinfo is None:
+            parsed = parsed.astimezone()
+        epoch = parsed.astimezone(UTC).timestamp()
+    except (OverflowError, OSError, ValueError):
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.astimezone()
-    return _valid_epoch(parsed.astimezone(UTC).timestamp())
+    return _valid_epoch(epoch)
 
 
 def format_local_recovery(clears_at: float) -> str:
@@ -130,7 +145,7 @@ def _normalize_pool_name(pool: Any) -> str | None:
     cleaned = pool.strip()
     if not cleaned:
         return None
-    if "/" in cleaned:
+    if ":" not in cleaned and "/" in cleaned:
         _, _, suffix = cleaned.partition("/")
         cleaned = suffix.strip() or cleaned
     return cleaned
@@ -206,7 +221,6 @@ def _parse_json_refusal(text: str, *, now: float | None = None) -> RouterRefusal
             or "exhausted" in blocker_reasons
             or "quota" in msg_lower
             or "exhausted" in msg_lower
-            or "agrouter:" in msg_lower
             or "no ag account ready" in msg_lower
         )
         if not has_quota_signal:
@@ -227,19 +241,25 @@ def _parse_json_refusal(text: str, *, now: float | None = None) -> RouterRefusal
                     )
                     if earliest_blocker is None or b_ts < earliest_blocker[0]:
                         earliest_blocker = (b_ts, cand)
+        top_clears = parse_timestamp(source.get("clears_at")) or parse_timestamp(
+            error.get("clears_at")
+        )
         clears_at = (
-            parse_timestamp(source.get("clears_at"))
-            or parse_timestamp(error.get("clears_at"))
-            or (earliest_blocker[0] if earliest_blocker is not None else None)
+            top_clears
+            if top_clears is not None
+            else (earliest_blocker[0] if earliest_blocker is not None else None)
         )
         if clears_at is None and isinstance(nested_msg, str):
             clears_at = _clears_from_marker(nested_msg, now=now)
-        earliest_candidate = (
-            source.get("earliest_candidate").strip()
-            if isinstance(source.get("earliest_candidate"), str)
-            and source.get("earliest_candidate").strip()
-            else (earliest_blocker[1] if earliest_blocker is not None else None)
-        )
+        raw_earliest = source.get("earliest_candidate")
+        if isinstance(raw_earliest, str) and raw_earliest.strip():
+            earliest_candidate = raw_earliest.strip()
+        elif earliest_blocker is not None and (
+            top_clears is None or top_clears == earliest_blocker[0]
+        ):
+            earliest_candidate = earliest_blocker[1]
+        else:
+            earliest_candidate = None
         raw_local = source.get("clears_at_local")
         clears_at_local = (
             raw_local.strip() if isinstance(raw_local, str) and raw_local.strip() else None
@@ -271,10 +291,10 @@ def _clears_from_marker(text: str, *, now: float | None = None) -> float | None:
     if retry_after and now is not None:
         try:
             seconds = float(retry_after)
-        except ValueError:
+        except (OverflowError, ValueError):
             seconds = 0.0
-        if seconds > 0:
-            return now + seconds
+        if math.isfinite(seconds) and 0 < seconds <= 366 * 86400:
+            return _valid_epoch(now + seconds)
     return None
 
 
@@ -311,9 +331,7 @@ def parse_router_refusal(text: str, *, now: float | None = None) -> RouterRefusa
         "quota used up for routing" in lowered or "earliest expected recovery:" in lowered
     )
     relay_match = _RELAY_MARKER_RE.search(stripped)
-    has_codex_quota = relay_match is not None and (
-        "quota" in lowered or (relay_match.group("clears_at") not in (None, "-"))
-    )
+    has_codex_quota = relay_match is not None and ("quota" in lowered or "exhausted" in lowered)
     if not (has_ag_text or has_structured_ag or has_codex_quota):
         return None
 
@@ -363,3 +381,33 @@ def format_router_refusal_message(text: str, *, now: float | None = None) -> str
         earliest_candidate=info.earliest_candidate,
         quota_windows=info.quota_windows,
     )
+
+
+def sanitize_router_error_fields(error: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Classify and sanitize router quota refusals across message, cause, and title fields."""
+    raw_code = error.get("code")
+    if not isinstance(raw_code, str) or not raw_code:
+        raw_type = error.get("type")
+        raw_code = raw_type if isinstance(raw_type, str) and raw_type else "runner_error"
+    if raw_code not in ROUTER_RECLASSIFIABLE_ERROR_CODES:
+        return None
+    formatted: str | None = None
+    for key in ("message", "cause", "title"):
+        candidate = error.get(key)
+        if (
+            isinstance(candidate, str)
+            and (formatted := format_router_refusal_message(candidate)) is not None
+        ):
+            break
+    if formatted is None:
+        if raw_code != ROUTER_QUOTA_EXHAUSTED_CODE:
+            return None
+        formatted = format_pool_recovery_message()
+    sanitized = dict(error)
+    sanitized["code"] = ROUTER_QUOTA_EXHAUSTED_CODE
+    sanitized["message"] = formatted
+    for key in ("title", "cause"):
+        value = sanitized.get(key)
+        if isinstance(value, str) and format_router_refusal_message(value) is not None:
+            sanitized[key] = formatted
+    return sanitized

@@ -23,8 +23,8 @@ function normalizePool(pool: unknown): string | null {
   if (typeof pool !== "string") return null;
   const trimmed = pool.trim();
   if (!trimmed) return null;
-  const slash = trimmed.indexOf("/");
-  if (slash >= 0) {
+  if (!trimmed.includes(":") && trimmed.includes("/")) {
+    const slash = trimmed.indexOf("/");
     const tail = trimmed.slice(slash + 1).trim();
     return tail || trimmed;
   }
@@ -88,7 +88,7 @@ export function formatPoolQuotaRecoveryText({
 }
 
 const BACKEND_FORMATTED_RE =
-  /^Pool\s+(?:([a-z0-9._-]+)\s+)?quota is used up;\s*(?:recovers\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})(?:\s+\((?:(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?Z)(?:,\s*([^)]+))?|([^)]+))\))?|recovery time unavailable)\.?$/i;
+  /^Pool\s+(?:(\S+?)\s+)?quota is used up;\s*(?:recovers\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})(?:\s+\((?:(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?Z)(?:,\s*([^)]+))?|([^)]+))\))?|recovery time unavailable)\.?$/i;
 
 const AGROUTER_POOL_RE =
   /agrouter:\s*(?:[a-z0-9_-]+\/)?([a-z0-9._-]+)(?:\s*\(model\s+[^)]+\))?:\s*(?:[a-z0-9._+-]+\s+)?quota used up/i;
@@ -155,11 +155,10 @@ export function sanitizeRouterRefusalMessage(
         reasonLower.includes("exhausted") ||
         msgLower.includes("quota") ||
         msgLower.includes("exhausted") ||
-        msgLower.includes("agrouter:") ||
         msgLower.includes("no ag account ready");
 
       if (hasQuotaSignal) {
-        let clearsAt =
+        const topClearsAt =
           parseTimestampValue(source.clears_at) ?? parseTimestampValue(errorObj.clears_at);
         let earliestBlockerTs: number | null = null;
         let earliestBlockerCand: string | null = null;
@@ -173,13 +172,13 @@ export function sanitizeRouterRefusalMessage(
               typeof b.candidate === "string" && b.candidate.trim() ? b.candidate.trim() : null;
           }
         }
-        if (clearsAt == null) {
-          clearsAt = earliestBlockerTs;
-        }
+        const clearsAt = topClearsAt ?? earliestBlockerTs;
         const earliestAccount =
           typeof source.earliest_candidate === "string" && source.earliest_candidate.trim()
             ? source.earliest_candidate.trim()
-            : earliestBlockerCand;
+            : topClearsAt == null || topClearsAt === earliestBlockerTs
+              ? earliestBlockerCand
+              : null;
         return formatPoolQuotaRecoveryText({
           pool: typeof source.pool === "string" ? source.pool : null,
           clearsAt,
@@ -200,8 +199,7 @@ export function sanitizeRouterRefusalMessage(
     LEGACY_AGROUTER_RE.test(trimmed) ||
     lowered.includes("quota used up for routing") ||
     lowered.includes("earliest expected recovery:") ||
-    (relayMatch != null &&
-      (lowered.includes("quota") || (relayMatch[2] != null && relayMatch[2] !== "-")));
+    (relayMatch != null && (lowered.includes("quota") || lowered.includes("exhausted")));
   if (!isRouterText) return null;
 
   const poolMatch = AGROUTER_POOL_RE.exec(trimmed);
