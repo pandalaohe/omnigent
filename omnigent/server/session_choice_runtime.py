@@ -25,6 +25,7 @@ from omnigent.models.model_reference import (
     canonical_pool_values,
 )
 from omnigent.quota_pace import QuotaTiers
+from omnigent.router_refusal import parse_router_refusal
 from omnigent.runtime.instruction_layers import agent_key_for_harness
 from omnigent.server.agent_quota import QuotaContext
 from omnigent.server.model_resolution import (
@@ -61,6 +62,7 @@ from omnigent.server.session_choice import (
     ordered_links,
     parse_session_choice,
     peek_state_for,
+    pool_block_skip,
     pool_limits,
     pool_of,
     pool_of_session,
@@ -701,7 +703,14 @@ async def record_quota_exhaustion(
     from omnigent.server.session_collab import collab_owner_for
 
     now = time.time()
-    until = quota_reset_at(message, now)
+    refusal = parse_router_refusal(message, now=now)
+    until = (
+        refusal.clears_at
+        if refusal is not None
+        and refusal.clears_at is not None
+        and 0 < refusal.clears_at - now <= 366 * 86400
+        else quota_reset_at(message, now, _check_router=False)
+    )
     record = choice_record(session)
     pool = record.get("pool") if record else None
     reason = provider_billing_refusal(message)
@@ -709,7 +718,7 @@ async def record_quota_exhaustion(
         reason is None
         and until is None
         and session.parent_conversation_id is not None
-        and capacity_refusal(message)
+        and (refusal is not None or capacity_refusal(message, _check_router=False))
     )
     if not capacity and until is None and reason is None:
         return
@@ -735,9 +744,24 @@ async def record_quota_exhaustion(
             )
             if identity not in state.capacity_rejections:
                 key = (owner, pool)
-                state.cooldowns[key] = max(
-                    state.cooldowns.get(key, 0), now + POOL_COOLDOWN_SECONDS
-                )
+                expiry = now + POOL_COOLDOWN_SECONDS
+                if refusal is not None:
+                    recorded = state.record_router_refusal(
+                        owner,
+                        pool,
+                        refusal,
+                        host=session.host_id,
+                        source="cooldown",
+                        source_until=expiry,
+                        observed_at=now,
+                        expires_at=expiry,
+                    )
+                    if not recorded:
+                        return
+                else:
+                    new_cooldown = max(state.non_router_cooldowns.get(key, 0.0), expiry)
+                    state.non_router_cooldowns[key] = new_cooldown
+                    state.cooldowns[key] = max(state.cooldowns.get(key, 0.0), new_cooldown)
                 state.capacity_rejections.add(identity)
             return
         # Older forwarders omit turn ids; deduplicate their exact quota rejection.
@@ -750,7 +774,23 @@ async def record_quota_exhaustion(
         if reason is None:
             assert until is not None
             key = (owner, pool)
-            state.exhausted[key] = max(state.exhausted.get(key, 0), until)
+            if refusal is not None:
+                recorded = state.record_router_refusal(
+                    owner,
+                    pool,
+                    refusal,
+                    host=session.host_id,
+                    source="exhausted",
+                    source_until=until,
+                    observed_at=now,
+                    expires_at=until,
+                )
+                if not recorded:
+                    return
+            else:
+                new_exhausted = max(state.non_router_exhausted.get(key, 0.0), until)
+                state.non_router_exhausted[key] = new_exhausted
+                state.exhausted[key] = max(state.exhausted.get(key, 0.0), new_exhausted)
             if until > now:
                 await _close_drain_locks(app, owner, receipt=identity, pools=(pool,))
             else:
@@ -1385,12 +1425,25 @@ def _context_request(
                 unavailable.add(agent_id)
     groups = read_provider_groups(getattr(app.state, "user_preferences_store", None), owner)
     pool_admission_blocks: dict[str, float] = {}
+    pool_admission_retry_at: dict[str, float] = {}
     for observation in pool_admission:
         if observation.admission == "unavailable":
             pool = canonical_pool(observation.pool, groups)
             pool_admission_blocks[pool] = max(
                 pool_admission_blocks.get(pool, 0), observation.valid_until.timestamp()
             )
+            if observation.retry_at is not None:
+                retry_ts = observation.retry_at.timestamp()
+                existing_retry = pool_admission_retry_at.get(pool)
+                pool_admission_retry_at[pool] = (
+                    retry_ts if existing_retry is None else min(existing_retry, retry_ts)
+                )
+    state = peek_state_for(app)
+    pool_refusals = (
+        state.active_router_refusals(owner, time.time(), host=host, groups=groups)
+        if state is not None
+        else {}
+    )
     prefs_store = getattr(app.state, "user_preferences_store", None)
     controls_doc: Mapping[str, Any] | None = None
     if load_controls and prefs_store is not None and hasattr(prefs_store, "read_agent_controls"):
@@ -1572,6 +1625,8 @@ def _context_request(
         routing_host_unready=frozenset(routing_host_unready),
         launcher_admission=launcher_admission,
         pool_admission_blocks=pool_admission_blocks,
+        pool_admission_retry_at=pool_admission_retry_at,
+        pool_refusals=pool_refusals,
     )
     return replace(
         request,
@@ -2645,6 +2700,11 @@ async def admit_create(
                     now,
                     user_named=body.user_named,
                 )
+            if failure is None and not body.user_named and pool is not None:
+                cooldowns = state.cooldowns_for(
+                    owner, now, host=host, groups=request.provider_groups
+                )
+                failure = pool_block_skip(link, pool, request, cooldowns, now)
             if failure:
                 receipt = await asyncio.to_thread(
                     limit_receipt, app, settings, revision, link, request, running, now
@@ -2665,8 +2725,16 @@ async def admit_create(
                         **(
                             {"reason": PAUSED_REASON, "paused": True}
                             if failure.why == "paused"
+                            else {"reason": failure.message}
+                            if failure.message is not None
                             else {}
                         ),
+                        **(
+                            {"clears_at": failure.clears_at}
+                            if failure.clears_at is not None
+                            else {}
+                        ),
+                        **({"pool": failure.pool} if failure.pool is not None else {}),
                         "running": list(failure.running),
                         "next": choice.payload(),
                         "reset": failure.until,

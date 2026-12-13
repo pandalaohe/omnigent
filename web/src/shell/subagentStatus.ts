@@ -4,6 +4,7 @@
 // classify an agent's activity and color its status dot from here.
 
 import type { ChildSessionInfo } from "@/hooks/useChildSessions";
+import { sanitizeRouterRefusalMessage } from "@/lib/poolRecoveryText";
 
 // Collapsed activity of an agent, shared by the main row (derived from the
 // parent session's snapshot status) and the child rows (derived from
@@ -139,10 +140,12 @@ export function childStatus(child: ChildSessionInfo): AgentStatus {
     };
   }
   if (child.last_task_error) {
+    const clean =
+      sanitizeRouterRefusalMessage(child.last_task_error.message) ?? child.last_task_error.message;
     return {
       activity: "failed",
       label: "Failed",
-      details: firstErrorLine(child.last_task_error.message),
+      details: firstErrorLine(clean),
     };
   }
   if (child.current_task_status === "failed") return { activity: "failed", label: "Failed" };
@@ -175,10 +178,13 @@ export function sessionStatus(
     // the generic failed path so it reads as a quiet grey disconnected dot,
     // not a real failure.
     if (isRunnerDisconnectCode(lastTaskError?.code)) {
+      const clean = lastTaskError
+        ? (sanitizeRouterRefusalMessage(lastTaskError.message) ?? lastTaskError.message)
+        : undefined;
       return {
         activity: "disconnected",
         label: "Disconnected",
-        details: lastTaskError ? firstErrorLine(lastTaskError.message) : undefined,
+        details: clean ? firstErrorLine(clean) : undefined,
       };
     }
     return { activity: "failed", label: "Failed" };

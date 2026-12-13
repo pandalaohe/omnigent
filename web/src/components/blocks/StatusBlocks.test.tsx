@@ -1627,3 +1627,44 @@ describe("ErrorBanner sign-in notice", () => {
     expect(reload).toHaveBeenCalledOnce();
   });
 });
+
+describe("ErrorBanner — router quota exhausted", () => {
+  it("uses neutral tone and surfaces plain recovery wording instead of raw forbid text", () => {
+    render(
+      <ErrorBanner
+        message="agrouter: no AG account ready (acc-1:forbid:7d acc-2:forbid:7d)"
+        source="execution"
+        code="router_quota_exhausted"
+      />,
+    );
+
+    const headline = screen.getByTestId("error-headline");
+    expect(headline).not.toHaveClass("text-destructive");
+    expect(headline.textContent).not.toContain("forbid:7d");
+    expect(headline.textContent).not.toContain("no AG account ready");
+    expect(headline.textContent?.toLowerCase()).toContain("quota is used up");
+  });
+
+  it("sanitizes raw router forbid text inside relatedErrors", () => {
+    render(
+      <ErrorBanner
+        message="agrouter: no AG account ready (acc-1:forbid:7d)"
+        source="execution"
+        code="router_quota_exhausted"
+        relatedErrors={[
+          {
+            itemId: "rel-router-1",
+            message: "agrouter: no AG account ready (acc-2:forbid:7d)",
+            source: "execution",
+            code: "router_quota_exhausted",
+          },
+        ]}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /quota is used up/i }));
+    const relatedNodes = screen.getAllByTestId("related-error-content");
+    expect(relatedNodes[0]?.textContent).not.toContain("forbid:7d");
+    expect(relatedNodes[0]?.textContent?.toLowerCase()).toContain("quota is used up");
+  });
+});

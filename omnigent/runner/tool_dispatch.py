@@ -430,6 +430,8 @@ _KNOWN_CHOICE_409_CODES = frozenset(
         "agent_stopped",
         "agent_reserved",
         "agent_excluded",
+        "pool_unavailable",
+        "cooldown",
         "work_type_required",
         "unknown_work_type",
         "work_type_unavailable",
@@ -11815,13 +11817,23 @@ async def _session_info_item(
         "compact_used_fraction": _session_info_context_fraction(
             context_tokens, auto_compact_token_limit
         ),
-        "last_error": snap.get("last_task_error"),
+        "last_error": _sanitize_last_task_error(snap.get("last_task_error")),
     }
     if include_host_readiness:
         item["configured_harnesses"] = _configured_harnesses(host)
     if include_usage:
         item["usage"] = _session_usage_projection(snap)
     return item
+
+
+def _sanitize_last_task_error(raw_error: object) -> object:
+    """Project raw router quota refusals in stored ``last_task_error`` dicts."""
+    if not isinstance(raw_error, Mapping):
+        return raw_error
+    from omnigent.router_refusal import sanitize_router_error_fields
+
+    sanitized = sanitize_router_error_fields(raw_error)
+    return sanitized if sanitized is not None else raw_error
 
 
 def _omnigent_error_message(resp: httpx.Response) -> str | None:

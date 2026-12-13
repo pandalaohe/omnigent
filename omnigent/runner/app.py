@@ -107,6 +107,10 @@ from omnigent.native.input_diagnostics import input_attributes
 from omnigent.native.native_coding_agents import (
     native_coding_agent_for_harness,
 )
+from omnigent.router_refusal import (
+    format_router_refusal_message,
+    sanitize_router_error_fields,
+)
 from omnigent.runner import native as _native
 from omnigent.runner import pending_approvals, pr_reports
 from omnigent.runner import subagent_work as _subagent_work
@@ -1337,7 +1341,10 @@ def _response_failed_payload(
     input_identity: Mapping[str, object] | None = None,
 ) -> _JsonObject:
     """Build a failure envelope with required error fields and a legacy mirror."""
-    failure_error = {**_normalize_turn_error(error), **error}
+    normalized = _normalize_turn_error(error)
+    failure_error: dict[str, object] = {**normalized, **error}
+    if (sanitized := sanitize_router_error_fields(failure_error)) is not None:
+        failure_error = sanitized
     payload: _JsonObject = {
         "type": "response.failed",
         "source": source,
@@ -2062,7 +2069,15 @@ def _normalize_turn_error(error: Mapping[str, object]) -> dict[str, str]:
         if isinstance(raw_code, str) and raw_code:
             code = raw_code
             break
+    if (
+        sanitized := sanitize_router_error_fields({**error, "code": code, "message": message})
+    ) is not None:
+        return {"code": str(sanitized["code"]), "message": str(sanitized["message"])}
     return {"code": code, "message": message}
+
+
+def _sanitize_router_refusal_text(text: str) -> str:
+    return format_router_refusal_message(text) or text
 
 
 def _harness_error_response_error(response: object) -> dict[str, str]:
@@ -9110,12 +9125,18 @@ def create_runner_app(
                     output=None,
                 )
         elif error is not None:
+            sanitized_err = sanitize_router_error_fields(error)
+            wake_message = (
+                str(sanitized_err["message"])
+                if sanitized_err is not None
+                else _sanitize_router_refusal_text(str(error.get("message", "unknown")))
+            )
             _mark_subagent_terminal_and_wake(
                 conv_id,
                 terminal_data=terminal_data,
                 error=error,
                 status="failed",
-                output=f"Error: sub-agent turn failed: {error.get('message', 'unknown')}",
+                output=f"Error: sub-agent turn failed: {wake_message}",
             )
         elif not _is_native_harness(conv_id) and not has_buffered:
             _mark_subagent_terminal_and_wake(
@@ -16064,7 +16085,11 @@ def create_runner_app(
                 if terminal_status == "cancelled":
                     output = output or "[System: sub-agent interrupted]"
                 elif terminal_status == "failed":
-                    output = output or "Error: native sub-agent turn failed"
+                    output = (
+                        _sanitize_router_refusal_text(output)
+                        if isinstance(output, str) and output.strip()
+                        else "Error: native sub-agent turn failed"
+                    )
                 delivery_ack = _mark_subagent_terminal_and_wake(
                     conversation_id,
                     status=terminal_status,
@@ -16149,7 +16174,11 @@ def create_runner_app(
                     delivery_ack = _mark_subagent_terminal_and_wake(
                         conversation_id,
                         status="failed",
-                        output=output or "Error: native sub-agent turn failed",
+                        output=(
+                            _sanitize_router_refusal_text(output)
+                            if isinstance(output, str) and output.strip()
+                            else "Error: native sub-agent turn failed"
+                        ),
                         result_key=result_key,
                         reported_by_server=True,
                         terminal_data=data if isinstance(data, dict) else None,

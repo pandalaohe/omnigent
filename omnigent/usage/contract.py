@@ -331,7 +331,7 @@ class PoolAdmissionObservation(BaseModel):
     host: Annotated[str, Field(min_length=1, max_length=128)]
     pool: Literal["gemini", "claude-gpt", "gemini-hds", "claude-gpt-hds"]
     admission: Literal["unavailable", "ready"]
-    reason: Literal["agrouter-exhausted"]
+    reason: Literal["agrouter-exhausted"] | None = None
     observed_at: AwareDatetime
     valid_until: AwareDatetime
     retry_at: AwareDatetime | None
