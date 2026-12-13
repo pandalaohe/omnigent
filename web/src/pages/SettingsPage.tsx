@@ -4289,6 +4289,10 @@ function readArchivedViewPreferences(): ArchivedViewPreferences {
     return {
       ...DEFAULT_ARCHIVED_VIEW,
       ...stored,
+      searchQuery: typeof stored.searchQuery === "string" ? stored.searchQuery : "",
+      project: typeof stored.project === "string" ? stored.project : undefined,
+      hostId: typeof stored.hostId === "string" ? stored.hostId : undefined,
+      agentName: typeof stored.agentName === "string" ? stored.agentName : undefined,
       searchScope: stored.searchScope === "content" ? "content" : "title",
       dateField,
       dateRange,
