@@ -24,7 +24,7 @@ from collections.abc import Mapping, Sequence
 from itertools import batched
 from typing import Any, TypeVar
 
-from sqlalchemy import Select, delete, func, select, tuple_, update
+from sqlalchemy import Select, delete, or_, select, tuple_, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -335,6 +335,35 @@ class SessionJournalStore:
         return (
             first is not None and first.scheduled_task_run_id is None and first.workflow_id is None
         )
+
+    @staticmethod
+    def _run_end_row(
+        session: Session, conversation_id: str, *, position: int, run_id: str | None
+    ) -> SqlSessionJournalEntry | None:
+        """The entry that ends the run a plan at *position* belongs to.
+
+        The session's next run begins at its next boundary, and a run serving a
+        session that keeps its own plan writes none, so the first entry the
+        session stamps with another run ends the plan's run too.
+        """
+        entries = SqlSessionJournalEntry
+        return session.execute(
+            _using(
+                select(entries)
+                .where(
+                    entries.workspace_id == current_workspace_id(),
+                    entries.conversation_id == conversation_id,
+                    entries.position > position,
+                    or_(
+                        entries.kind == _PLAN_STATUS_KIND,
+                        entries.scheduled_task_run_id.is_distinct_from(run_id),
+                    ),
+                )
+                .order_by(entries.position)
+                .limit(1),
+                "PRIMARY",
+            )
+        ).scalar_one_or_none()
 
     @staticmethod
     def _default_step(steps: list[dict[str, Any]] | None) -> str:
@@ -731,7 +760,7 @@ class SessionJournalStore:
         return None if row is None else self._entries([row])[0]
 
     def run_latest_plans(self, plans: Sequence[JournalEntry]) -> list[JournalEntry]:
-        """Each run's latest plan before the next invocation, in input order.
+        """Each run's latest plan before the next run starts, in input order.
 
         One indexed lookup per run keeps replans while isolating later runs.
         The starting entries still identify the runs and guard their actions.
@@ -740,19 +769,13 @@ class SessionJournalStore:
         rows: list[SqlSessionJournalEntry | None] = []
         with self._session("read_run_latest_plans") as session:
             for plan in plans:
-                next_boundary = (
-                    _using(
-                        select(func.min(entries.position)).where(
-                            entries.workspace_id == current_workspace_id(),
-                            entries.conversation_id == plan.conversation_id,
-                            entries.kind == _PLAN_STATUS_KIND,
-                            entries.position > plan.position,
-                        ),
-                        "ix_session_journal_entries_kind",
-                    )
-                    .correlate(None)
-                    .scalar_subquery()
+                end = self._run_end_row(
+                    session,
+                    plan.conversation_id,
+                    position=plan.position,
+                    run_id=plan.scheduled_task_run_id,
                 )
+                end_position = end.position if end is not None else JOURNAL_MAX_ENTRIES
                 row = session.execute(
                     _using(
                         select(entries)
@@ -762,7 +785,7 @@ class SessionJournalStore:
                             entries.conversation_id == plan.conversation_id,
                             entries.kind == _PLAN_KIND,
                             entries.position >= plan.position,
-                            entries.position < func.coalesce(next_boundary, JOURNAL_MAX_ENTRIES),
+                            entries.position < end_position,
                         )
                         .order_by(entries.position.desc())
                         .limit(1),
@@ -829,18 +852,19 @@ class SessionJournalStore:
     def current_run_plan_ids(self, plans: Sequence[JournalEntry]) -> set[str]:
         """Which plans belong to their session's latest run, including its replans.
 
-        Uses one indexed run-boundary lookup per distinct session in the page.
+        One indexed run-end lookup per plan in the page.
         """
         with self._session("read_current_run_plans") as session:
-            boundaries = {
-                conversation_id: self._newest_kind_row(session, conversation_id, _PLAN_STATUS_KIND)
-                for conversation_id in dict.fromkeys(plan.conversation_id for plan in plans)
-            }
             return {
                 plan.id
                 for plan in plans
-                if (boundary := boundaries[plan.conversation_id]) is None
-                or plan.position > boundary.position
+                if self._run_end_row(
+                    session,
+                    plan.conversation_id,
+                    position=plan.position,
+                    run_id=plan.scheduled_task_run_id,
+                )
+                is None
             }
 
     def is_current_run(
@@ -871,8 +895,15 @@ class SessionJournalStore:
                 or plan.scheduled_task_run_id != scheduled_task_run_id
             ):
                 return False
-            boundary = self._newest_kind_row(session, conversation_id, _PLAN_STATUS_KIND)
-            return boundary is None or plan.position > boundary.position
+            return (
+                self._run_end_row(
+                    session,
+                    conversation_id,
+                    position=plan.position,
+                    run_id=plan.scheduled_task_run_id,
+                )
+                is None
+            )
 
     def list_workflow_runs(
         self, workflow_id: str, *, limit: int = 20, before: str | None = None
@@ -963,17 +994,21 @@ class SessionJournalStore:
         One single-row index read per plan, e.g. for a page of workflow runs.
 
         :param plans: Plans that started runs.
-        :returns: Unix epoch seconds of the first run boundary after each plan,
-            in order, or ``None`` while the plan's run is its session's latest.
+        :returns: Unix epoch seconds when each plan's run ended, in order: its
+            session's next boundary or its next entry under another run, or
+            ``None`` while the plan's run is its session's latest.
         """
         with self._session("read_next_run_starts") as session:
-            boundaries = [
-                self._oldest_kind_row(
-                    session, plan.conversation_id, _PLAN_STATUS_KIND, after_position=plan.position
+            ends = [
+                self._run_end_row(
+                    session,
+                    plan.conversation_id,
+                    position=plan.position,
+                    run_id=plan.scheduled_task_run_id,
                 )
                 for plan in plans
             ]
-        return [None if boundary is None else boundary.created_at for boundary in boundaries]
+        return [None if end is None else end.created_at for end in ends]
 
     def first_workflow_runs(self, conversation_ids: Sequence[str]) -> dict[str, JournalEntry]:
         """The workflow run each session began with: its first plan, if that named a workflow.
@@ -995,7 +1030,8 @@ class SessionJournalStore:
     def current_workflow_run(self, conversation_id: str) -> JournalEntry | None:
         """The plan that began the session's current run, if that run follows a saved workflow.
 
-        Reads the newest run boundary, then the first plan after it.
+        Reads the newest run boundary, then the first plan after it, while no
+        later entry starts another run.
 
         :param conversation_id: The session, e.g. one whose Tasks tab is open.
         """
@@ -1007,6 +1043,13 @@ class SessionJournalStore:
                 _PLAN_KIND,
                 after_position=None if boundary is None else boundary.position,
             )
+            if row is not None and self._run_end_row(
+                session,
+                conversation_id,
+                position=row.position,
+                run_id=row.scheduled_task_run_id,
+            ):
+                row = None
         if row is None or row.workflow_id is None:
             return None
         return self._entries([row])[0]
@@ -1044,43 +1087,35 @@ class SessionJournalStore:
         return [None if row is None else next(found) for row in rows]
 
     def plan_step_statuses(self, plans: Sequence[JournalEntry]) -> list[dict[str, JournalEntry]]:
-        """For each plan, its steps' newest statuses before the next run starts.
+        """For each plan, its steps' newest statuses before its run ends.
 
-        Two kind lookups per plan and one kind-and-step lookup per step keep
-        runs with reused step IDs separate while retaining progress through replans.
+        One run-end and one run-start lookup per plan and one kind-and-step lookup
+        per step keep runs with reused step IDs separate while retaining progress
+        through replans.
 
         :param plans: Plan entries, e.g. a page of a workflow's runs.
         :returns: One ``{step: entry}`` per plan, in order, e.g. the ``done``
             status of ``"tests"``; a step with no status yet is left out.
         """
         found: list[tuple[int, str, SqlSessionJournalEntry]] = []
-        entries = SqlSessionJournalEntry
         with self._session("read_plan_step_statuses") as session:
             for index, plan in enumerate(plans):
                 boundary = self._newest_kind_row(
                     session, plan.conversation_id, _PLAN_STATUS_KIND, before_position=plan.position
                 )
-                next_position = session.execute(
-                    _using(
-                        select(entries.position)
-                        .where(
-                            entries.workspace_id == current_workspace_id(),
-                            entries.conversation_id == plan.conversation_id,
-                            entries.kind == _PLAN_STATUS_KIND,
-                            entries.position > plan.position,
-                        )
-                        .order_by(entries.position)
-                        .limit(1),
-                        "ix_session_journal_entries_kind",
-                    )
-                ).scalar_one_or_none()
+                end = self._run_end_row(
+                    session,
+                    plan.conversation_id,
+                    position=plan.position,
+                    run_id=plan.scheduled_task_run_id,
+                )
                 for step in plan.content.get("steps", []):
                     row = self._newest_status_row(
                         session,
                         plan.conversation_id,
                         step["id"],
                         start_position=boundary.position if boundary is not None else None,
-                        end_position=next_position,
+                        end_position=None if end is None else end.position,
                     )
                     if row is not None:
                         found.append((index, step["id"], row))
