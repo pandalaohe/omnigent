@@ -356,6 +356,7 @@ def create_session_choice_router(
                     now,
                     include_running=body.include_running,
                     pool_override=choice.pool,
+                    raw_pool_override=choice.raw_pool,
                 )
             )
         if not body.include_running:
@@ -376,10 +377,12 @@ def create_session_choice_router(
         from omnigent.entities import Conversation
         from omnigent.server.session_choice import (
             Link,
+            WorkType,
+            _evaluate_candidate_limits,
             _pool_limits_for,
-            cxrouter_pool_candidates,
             pool_limits,
             pool_of_session,
+            resolve_work_type,
         )
         from omnigent.server.session_choice_preview import read_preview_settings
         from omnigent.server.session_choice_runtime import context_request, inputs
@@ -440,32 +443,40 @@ def create_session_choice_router(
             return {"notice": None}
         now = time.time()
         readings, _, floors = await asyncio.to_thread(inputs, request.app, settings, context, now)
-        candidates = cxrouter_pool_candidates(
-            settings, Link(agent=agent_id, model=model, meter=pool), context
+        work, _ = (
+            resolve_work_type(settings, None)
+            if settings.work_types
+            else (WorkType(id="work", label="Work"), ())
         )
-        selected = (pool, None, readings.get(pool), None)
-        for index, (candidate_pool, raw_candidate) in enumerate(candidates):
-            candidate_reading = readings.get(candidate_pool)
-            candidate_limits = _pool_limits_for(
-                settings,
-                Link(agent=agent_id, model=model, meter=candidate_pool),
-                context.products.get(agent_id),
-                context.provider_groups,
-                pool=candidate_pool,
-                raw_pool=raw_candidate,
+        _, pool, raw_pool, lines = _evaluate_candidate_limits(
+            settings,
+            work,
+            Link(agent=agent_id, model=model, meter=pool),
+            context,
+            readings,
+            {},
+            floors,
+            {},
+            now,
+            check_running=False,
+            include_admission_and_cooldown=False,
+        )
+        reading = readings.get(pool)
+        limits, line = (
+            lines[0]
+            if lines
+            else (
+                _pool_limits_for(
+                    settings,
+                    Link(agent=agent_id, model=model, meter=pool),
+                    context.products.get(agent_id),
+                    context.provider_groups,
+                    pool=pool,
+                    raw_pool=raw_pool,
+                ),
+                None,
             )
-            candidate_line = tile_line(
-                candidate_limits, candidate_reading, floors.get(candidate_pool), now
-            )
-            selected = (candidate_pool, candidate_limits, candidate_reading, candidate_line)
-            if index + 1 < len(candidates) and candidate_line.state in {
-                "stop",
-                "exhausted",
-                "warn",
-            }:
-                continue
-            break
-        pool, limits, reading, line = selected
+        )
         if reading is None or reading.freshness != "fresh":
             return {"notice": None}
         if limits is None:

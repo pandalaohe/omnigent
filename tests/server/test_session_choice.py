@@ -4266,18 +4266,300 @@ def test_cxrouter_live_route_meters_on_official_and_falls_back_to_krill():
     assert cooled.pool == "codex-pro"
     assert [(s.why, s.pool) for s in cooled.skipped] == [("cooldown", "codex-pro")]
 
-    # 6. Balance strategy evaluates official reading when admitted on official.
-    balanced_settings = settings.model_copy(update={"strategy": "balance"})
-    balanced_pick = choose(
+    # 6. Balance strategy ranks official's reading against competing candidates instead of krill's.
+    balanced_raw = deepcopy(choice_document(settings))
+    balanced_raw["hosts"]["host-a"]["debug"].append(
+        [{"links": [{"agent": "claude", "model": "claude-sonnet"}]}]
+    )
+    balanced_raw["limits"]["codex-pro"] = {"reserve": {"mode": "total", "window": "7d", "pct": 5}}
+    balanced_settings = parse_session_choice({**balanced_raw, "strategy": "balance"})
+    official_low = UsageAccountView(
+        id="codex-pro",
+        kind="account",
+        display_name="Official",
+        freshness="fresh",
+        state="low",
+        windows=[
+            UsageWindowView(
+                id="7d",
+                kind="weekly",
+                remaining_pct=15.0,
+                window_minutes=7 * 1440,
+                resets_at=NOW + 6 * 86400,
+                state="low",
+            ),
+        ],
+    )
+    claude_ok = UsageAccountView(
+        id="claude",
+        kind="account",
+        display_name="Claude",
+        freshness="fresh",
+        state="ok",
+        windows=[
+            UsageWindowView(
+                id="7d",
+                kind="weekly",
+                remaining_pct=90.0,
+                window_minutes=7 * 1440,
+                resets_at=NOW + 6 * 86400,
+                state="ok",
+            ),
+        ],
+    )
+    claude_tight = UsageAccountView(
+        id="claude",
+        kind="account",
+        display_name="Claude",
+        freshness="fresh",
+        state="tight",
+        windows=[
+            UsageWindowView(
+                id="7d",
+                kind="weekly",
+                remaining_pct=60.0,
+                window_minutes=7 * 1440,
+                resets_at=NOW + 6 * 86400,
+                state="tight",
+            ),
+        ],
+    )
+    krill_low_reading = UsageAccountView(
+        id="krill",
+        kind="account",
+        display_name="Krill",
+        freshness="fresh",
+        state="low",
+        windows=[
+            UsageWindowView(
+                id="card",
+                kind="other",
+                remaining_pct=15.0,
+                window_minutes=7 * 1440,
+                resets_at=NOW + 6 * 86400,
+                state="low",
+            ),
+        ],
+    )
+    bal_req = replace(
+        base_req,
+        products={"codex-native": "codex", "claude": "claude"},
+        harnesses={"codex-native": "codex-native", "claude": "claude-code"},
+    )
+    prefers_claude = choose(
         balanced_settings,
         "debug",
-        base_req,
-        {"krill": krill_below, "codex-pro": official_ok},
+        bal_req,
+        {"krill": krill_ok, "codex-pro": official_low, "claude": claude_ok},
         {},
         {},
         {},
         {},
         now=NOW,
     )
-    assert (balanced_pick.outcome, balanced_pick.pool) == ("pick", "codex-pro")
-    assert balanced_pick.warnings == ()
+    assert prefers_claude.link is not None
+    assert (prefers_claude.outcome, prefers_claude.link.agent_id, prefers_claude.pool) == (
+        "pick",
+        "claude",
+        "claude",
+    )
+
+    prefers_official = choose(
+        balanced_settings,
+        "debug",
+        bal_req,
+        {"krill": krill_low_reading, "codex-pro": official_ok, "claude": claude_tight},
+        {},
+        {},
+        {},
+        {},
+        now=NOW,
+    )
+    assert prefers_official.link is not None
+    assert (prefers_official.outcome, prefers_official.link.agent_id, prefers_official.pool) == (
+        "pick",
+        "codex-native",
+        "codex-pro",
+    )
+
+
+def test_unmetered_non_codex_link_keeps_link_max_running_over_derived_pool_cap():
+    settings = parse_session_choice(
+        {
+            "defaultWorkType": "work",
+            "workTypes": [{"id": "work", "label": "Work", "ifFull": "queue"}],
+            "limits": {"claude": {"maxRunning": 3}},
+            "hosts": {
+                "host-a": {
+                    "work": [
+                        [
+                            {
+                                "links": [
+                                    {
+                                        "agent": "claude-agent",
+                                        "model": "claude-sonnet",
+                                        "maxRunning": 1,
+                                    }
+                                ]
+                            }
+                        ]
+                    ]
+                }
+            },
+        }
+    )
+    req = ChoiceRequest(
+        OWNER,
+        "host-a",
+        products={"claude-agent": "claude"},
+        harnesses={"claude-agent": "claude-code"},
+    )
+    held = choose(settings, "work", req, {}, {"claude": ("child-1",)}, {}, {}, {}, now=NOW)
+    assert held.outcome == "hold"
+    assert [(s.why, s.running) for s in held.skipped] == [("busy", ("child-1",))]
+
+
+def test_drain_lock_continuing_on_fallback_refreshes_pool_and_route():
+    from omnigent.host.cxrouter_live_route import LiveRoute
+
+    raw: dict[str, Any] = {
+        "defaultWorkType": "debug",
+        "workTypes": [{"id": "debug", "label": "Debug", "ifFull": "queue"}],
+        "codexRoutePools": {"cxrouter": "krill", "official": "codex-pro"},
+        "limits": {
+            "codex-pro": {"reserve": {"mode": "daily", "window": "7d", "pct": 14}},
+            "krill": {"reserve": {"mode": "total", "window": "card", "pct": 4}},
+        },
+        "hosts": {
+            "host-a": {
+                "debug": [
+                    [
+                        {
+                            "links": [
+                                {"agent": "claude", "model": "claude-opus"},
+                                {
+                                    "agent": "codex-native",
+                                    "model": "cxrouter/gpt-6.2-sol",
+                                    "fallbackMode": "drain",
+                                },
+                            ]
+                        }
+                    ]
+                ]
+            }
+        },
+    }
+    revision = "rev-drain"
+    req = ChoiceRequest(
+        OWNER,
+        "host-a",
+        products={"claude": "claude", "codex-native": "codex"},
+        harnesses={"claude": "claude-code", "codex-native": "codex-native"},
+        codex_relay_route=LiveRoute("official", ("official", "krill"), NOW),
+    )
+    claude_low = UsageAccountView(
+        id="claude",
+        kind="account",
+        display_name="Claude",
+        freshness="fresh",
+        state="warn",
+        windows=[
+            UsageWindowView(
+                id="7d", kind="weekly", remaining_pct=1.0, resets_at=NOW + 4 * 86400, state="warn"
+            ),
+        ],
+    )
+    settings_with_claude = parse_session_choice(
+        {
+            **raw,
+            "limits": {
+                **raw["limits"],
+                "claude": {"reserve": {"mode": "total", "window": "7d", "pct": 10}},
+            },
+        }
+    )
+    official_ok = UsageAccountView(
+        id="codex-pro",
+        kind="account",
+        display_name="Official",
+        freshness="fresh",
+        state="ok",
+        windows=[
+            UsageWindowView(
+                id="7d",
+                kind="weekly",
+                remaining_pct=90.0,
+                window_minutes=7 * 1440,
+                resets_at=NOW + 4 * 86400,
+                state="ok",
+            ),
+        ],
+    )
+    official_reserved = UsageAccountView(
+        id="codex-pro",
+        kind="account",
+        display_name="Official",
+        freshness="fresh",
+        state="warn",
+        windows=[
+            UsageWindowView(
+                id="7d",
+                kind="weekly",
+                remaining_pct=10.0,
+                window_minutes=7 * 1440,
+                resets_at=NOW + 86400,
+                state="warn",
+            ),
+        ],
+    )
+    krill_ok = UsageAccountView(
+        id="krill",
+        kind="account",
+        display_name="Krill",
+        freshness="fresh",
+        state="ok",
+        windows=[
+            UsageWindowView(
+                id="card", kind="other", remaining_pct=80.0, resets_at=NOW + 4 * 86400, state="ok"
+            ),
+        ],
+    )
+    started = plan_choice(
+        settings_with_claude,
+        "debug",
+        req,
+        {"claude": claude_low, "codex-pro": official_ok, "krill": krill_ok},
+        {},
+        {},
+        {},
+        {},
+        now=NOW,
+        drain_locks={},
+        settings_revision=revision,
+    )
+    assert started.choice.pool == "codex-pro"
+    assert started.lock is not None
+    assert started.replacing_lock is None
+    assert started.lock.pool == "codex-pro"
+    assert started.lock.route == '["host-a", "codex-native", "codex-pro"]'
+
+    continued = plan_choice(
+        settings_with_claude,
+        "debug",
+        req,
+        {"claude": claude_low, "codex-pro": official_reserved, "krill": krill_ok},
+        {},
+        {},
+        {},
+        {},
+        now=NOW + 10,
+        drain_locks={started.lock.key: started.lock},
+        settings_revision=revision,
+    )
+    assert continued.choice.pool == "krill"
+    assert "Continuing to drain" in continued.choice.reason
+    assert continued.replacing_lock == started.lock
+    assert continued.lock is not None
+    assert continued.lock.since == started.lock.since
+    assert continued.lock.pool == "krill"
+    assert continued.lock.route == '["host-a", "codex-native", "krill"]'

@@ -805,6 +805,7 @@ async def scoped_choice_diagnostics(
                 running,
                 now,
                 pool_override=choice.pool,
+                raw_pool_override=choice.raw_pool,
             )
             selection.update(selected_receipt)
             resolved_row = {
@@ -835,17 +836,22 @@ async def scoped_choice_diagnostics(
                     running,
                     now,
                     pool_override=item.pool,
+                    raw_pool_override=item.raw_pool,
                 ),
                 "lines": [
                     asdict(line)
-                    for _, line in candidate_lines(
-                        settings,
-                        item.link,
-                        choice_request,
-                        readings,
-                        floors,
-                        now,
-                        pool_override=item.pool,
+                    for _, line in (
+                        item.lines
+                        or candidate_lines(
+                            settings,
+                            item.link,
+                            choice_request,
+                            readings,
+                            floors,
+                            now,
+                            pool_override=item.pool,
+                            raw_pool_override=item.raw_pool,
+                        )
                     )
                 ],
             }

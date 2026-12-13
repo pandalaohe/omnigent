@@ -1627,6 +1627,7 @@ async def test_cxrouter_live_route_diagnostics_and_candidate_preview_name_judged
     assert body_fb["available"] is False
     skipped_fb = body_fb["selection"]["skipped"][0]
     assert skipped_fb["why"] == "reserve"
+    assert skipped_fb["pool"] == "krill"
     assert skipped_fb["legacyChecks"]["pool"] == "krill"
     assert skipped_fb["lines"][0]["window"] == "card"
     assert skipped_fb["lines"][0]["state"] == "warn"
@@ -1655,3 +1656,54 @@ async def test_cxrouter_live_route_diagnostics_and_candidate_preview_name_judged
     assert notice_fb.status_code == 200, notice_fb.text
     assert notice_fb.json()["pool"] == "krill"
     assert "warn" in (notice_fb.json()["notice"] or "")
+
+    # 3. Default work type reserve-exempt on official -> v1 /notice stays on codex-pro.
+    from omnigent.models.model_reference import provider_groups
+    from omnigent.server.session_choice import state_for
+
+    exempt_doc = (await env.client.get(URL)).json()
+    exempt_settings = exempt_doc["settings"]
+    exempt_settings["limits"]["codex-pro"]["reserveExempt"] = ["debug"]
+    save_exempt = await env.client.put(
+        URL,
+        json={"settings": exempt_settings, "expected_revision": exempt_doc["revision"]},
+    )
+    assert save_exempt.status_code == 200, save_exempt.text
+    notice_exempt = await env.client.get(
+        URL + "/notice",
+        params={"host_id": HOST, "agent_id": env.agent, "model": "cxrouter/gpt-6.2-sol"},
+    )
+    assert notice_exempt.status_code == 200, notice_exempt.text
+    assert notice_exempt.json()["pool"] == "codex-pro"
+    assert "7d" in (notice_exempt.json()["notice"] or "")
+
+    # 4. Cooldown keeps skipped[].pool on codex-pro; aliased limits match legacyChecks & lines.
+    groups = provider_groups([("codex-pro", "official-alias")])
+    monkeypatch.setattr(
+        "omnigent.server.session_choice_runtime.read_provider_groups", lambda *a: groups
+    )
+    state_for(env.app).cooldowns[(OWNER, "codex-pro")] = now + 300
+    alias_doc = (await env.client.get(URL)).json()
+    alias_settings = alias_doc["settings"]
+    alias_settings["codexRoutePools"] = {"cxrouter": "krill", "official": "official-alias"}
+    alias_settings["limits"] = {
+        "official-alias": {
+            "reserve": {"mode": "daily", "window": "7d", "pct": 30},
+            "reserveExempt": ["debug"],
+        },
+        "codex-pro": {"reserve": {"mode": "total", "window": "7d", "pct": 1}},
+        "krill": {"reserve": {"mode": "total", "window": "card", "pct": 4}},
+    }
+    save_alias = await env.client.put(
+        URL,
+        json={"settings": alias_settings, "expected_revision": alias_doc["revision"]},
+    )
+    assert save_alias.status_code == 200, save_alias.text
+    # With 10% left and 1 day remaining, official-alias daily pct=30% is warn (exempt -> cooldown),
+    # whereas canonical codex-pro total pct=1% would report ok.
+    scoped_cooled = await env.client.get(URL, params={"target_host": HOST, "profile": "debug"})
+    assert scoped_cooled.status_code == 200, scoped_cooled.text
+    cooled_skipped = scoped_cooled.json()["selection"]["skipped"][0]
+    assert (cooled_skipped["why"], cooled_skipped["pool"]) == ("cooldown", "codex-pro")
+    assert cooled_skipped["legacyChecks"]["limits"]["reserve"]["pct"] == 30
+    assert cooled_skipped["lines"][0]["state"] == "warn"

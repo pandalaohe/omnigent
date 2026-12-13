@@ -6494,3 +6494,565 @@ async def test_cxrouter_create_admits_on_official_and_falls_back_to_krill_when_a
     assert named_ok.status_code == 201, named_ok.text
     assert named_ok.json()["session_choice"]["pool"] == "codex-pro"
     assert named_ok.json()["session_choice"]["legacyChecks"]["pool"] == "codex-pro"
+
+    env.app.state.agent_quota_service.report_account(
+        owner,
+        "codex-pro",
+        usage_report(
+            account_product="codex",
+            observed_at=now + 4,
+            windows=[
+                {
+                    "id": "7d",
+                    "kind": "weekly",
+                    "percent_used": 90.0,
+                    "window_minutes": 7 * 1440,
+                    "resets_at": now + 86400,
+                }
+            ],
+        ),
+        now=now + 4,
+    )
+    env.app.state.agent_quota_service.report_account(
+        owner,
+        "krill",
+        usage_report(
+            account_product="codex",
+            observed_at=now + 4,
+            windows=[
+                {
+                    "id": "card",
+                    "kind": "other",
+                    "percent_used": 20.0,
+                    "resets_at": now + 4 * 86400,
+                }
+            ],
+        ),
+        now=now + 4,
+    )
+    named_fallback = await create(
+        env,
+        agent_id=codex["id"],
+        model_override="cxrouter/gpt-6.2-sol",
+        choice_reason="need sol fallback",
+    )
+    assert named_fallback.status_code == 201, named_fallback.text
+    assert named_fallback.json()["session_choice"]["pool"] == "krill"
+    assert named_fallback.json()["session_choice"]["legacyChecks"]["pool"] == "krill"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("schema_version", [1, 2])
+async def test_cxrouter_stop_enforcement_uses_admitted_live_pool(
+    choice_env, monkeypatch, schema_version
+):
+    from omnigent.host.cxrouter_live_route import LiveRoute
+    from omnigent.server.session_choice_runtime import refuse_if_stopped, stopped_line
+    from tests.server.test_agent_quota import usage_report
+
+    env = choice_env
+    owner = RESERVED_USER_LOCAL
+    now = time.time()
+    codex = await create_test_agent(
+        env.client,
+        name=f"stop-codex-v{schema_version}",
+        executor={"type": "omnigent", "config": {"harness": "codex-native"}},
+        include_llm=False,
+    )
+    env.settings["schemaVersion"] = schema_version
+    env.settings["codexRoutePools"] = {"cxrouter": "krill", "official": "codex-pro"}
+    env.settings["limits"] = {
+        "krill": {"reserve": {"mode": "total", "window": "card", "pct": 4.0, "stopPct": 2.0}},
+        "codex-pro": {"reserve": {"mode": "daily", "window": "7d", "pct": 14.0, "stopPct": 5.0}},
+    }
+    if schema_version == 2:
+        env.settings["limitRules"] = [
+            {
+                "id": "codex-stop",
+                "agent": codex["id"],
+                "reserve": {"mode": "total", "window": "7d", "stopPct": 5.0},
+            }
+        ]
+    link = {"agent": codex["id"], "model": "cxrouter/gpt-6.2-sol"}
+    env.settings["presets"][0]["links"] = [link]
+    env.settings["hosts"][HOST]["work"] = [[{"links": [link]}]]
+    env.prefs.replace_session_choice(
+        owner, env.settings, env.prefs.session_choice(owner)["revision"]
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.helpers._resolve_harness_impl",
+        lambda *args, **kwargs: "codex-native",
+    )
+    monkeypatch.setattr(
+        env.app.state,
+        "host_registry",
+        SimpleNamespace(
+            get=lambda hid: (
+                SimpleNamespace(
+                    hello=SimpleNamespace(configured_harnesses=None),
+                    owner=owner,
+                    codex_relay_route=(
+                        time.monotonic(),
+                        LiveRoute("official", ("official", "krill"), now),
+                    ),
+                )
+                if hid == HOST
+                else None
+            )
+        ),
+    )
+    env.app.state.agent_quota_service.report_account(
+        owner,
+        "codex-pro",
+        usage_report(
+            account_product="codex",
+            observed_at=now,
+            windows=[
+                {
+                    "id": "7d",
+                    "kind": "weekly",
+                    "percent_used": 10.0,
+                    "window_minutes": 7 * 1440,
+                    "resets_at": now + 6 * 86400,
+                }
+            ],
+        ),
+        now=now,
+    )
+    env.app.state.agent_quota_service.report_account(
+        owner,
+        "krill",
+        usage_report(
+            account_product="codex",
+            observed_at=now,
+            windows=[
+                {"id": "card", "kind": "other", "percent_used": 99.0, "resets_at": now + 86400}
+            ],
+        ),
+        now=now,
+    )
+    created = await create(env)
+    assert created.status_code == 201, created.text
+    assert created.json()["session_choice"]["pool"] == "codex-pro"
+    session = env.store.get_conversation(created.json()["id"])
+    assert session is not None
+
+    # Krill below stop (1% <= 2%) must NOT stop a session admitted on healthy codex-pro.
+    assert stopped_line(env.app, session) is None
+    refuse_if_stopped(env.app, session)
+
+    # Once codex-pro crosses its own stop line, enforcement triggers on codex-pro.
+    env.app.state.agent_quota_service.report_account(
+        owner,
+        "codex-pro",
+        usage_report(
+            account_product="codex",
+            observed_at=now + 1,
+            windows=[
+                {
+                    "id": "7d",
+                    "kind": "weekly",
+                    "percent_used": 96.0,
+                    "window_minutes": 7 * 1440,
+                    "resets_at": now + 6 * 86400,
+                }
+            ],
+        ),
+        now=now + 1,
+    )
+    line = stopped_line(env.app, session)
+    assert line is not None and line.state == "stop"
+
+
+@pytest.mark.asyncio
+async def test_cxrouter_release_uses_bound_pool_when_fallback_paused_and_relay_stale(
+    choice_env, monkeypatch
+):
+    from omnigent.host.cxrouter_live_route import LiveRoute
+    from tests.server.test_agent_quota import usage_report
+
+    env = choice_env
+    owner = RESERVED_USER_LOCAL
+    now = time.time()
+    codex = await create_test_agent(
+        env.client,
+        name="release-codex",
+        executor={"type": "omnigent", "config": {"harness": "codex-native"}},
+        include_llm=False,
+    )
+    env.settings["codexRoutePools"] = {"cxrouter": "krill", "official": "codex-pro"}
+    env.settings["limits"] = {
+        "codex-pro": {"maxRunning": 1, "reserve": {"mode": "daily", "window": "7d", "pct": 14.0}},
+        "krill": {"maxRunning": 0, "reserve": {"mode": "total", "window": "card", "pct": 4.0}},
+    }
+    link = {"agent": codex["id"], "model": "cxrouter/gpt-6.2-sol"}
+    env.settings["presets"][0]["links"] = [link]
+    env.settings["hosts"][HOST]["work"] = [[{"links": [link]}]]
+    env.prefs.replace_session_choice(
+        owner, env.settings, env.prefs.session_choice(owner)["revision"]
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.helpers._resolve_harness_impl",
+        lambda *args, **kwargs: "codex-native",
+    )
+    relay_box: list[LiveRoute | None] = [LiveRoute("official", ("official", "krill"), now)]
+    monkeypatch.setattr(
+        env.app.state,
+        "host_registry",
+        SimpleNamespace(
+            get=lambda hid: (
+                SimpleNamespace(
+                    hello=SimpleNamespace(configured_harnesses=None),
+                    owner=owner,
+                    codex_relay_route=(
+                        (time.monotonic(), relay_box[0]) if relay_box[0] is not None else None
+                    ),
+                )
+                if hid == HOST
+                else None
+            )
+        ),
+    )
+    env.app.state.agent_quota_service.report_account(
+        owner,
+        "codex-pro",
+        usage_report(
+            account_product="codex",
+            observed_at=now,
+            windows=[
+                {
+                    "id": "7d",
+                    "kind": "weekly",
+                    "percent_used": 0.0,
+                    "window_minutes": 7 * 1440,
+                    "resets_at": now + 6 * 86400,
+                }
+            ],
+        ),
+        now=now,
+    )
+    first = await create(env)
+    assert first.status_code == 201, first.text
+    first_id = first.json()["id"]
+    env.store.set_runner_id(first_id, "8" * 32)
+    env.store.touch_runner_liveness(["8" * 32], int(now))
+    env.store.set_session_live_status(first_id, "running")
+
+    queued = await create(env)
+    assert queued.status_code == 201, queued.text
+    queued_id = queued.json()["id"]
+    assert queued.json()["session_choice"]["outcome"] == "hold"
+    assert queued.json()["session_choice"]["pool"] == "codex-pro"
+    assert queued.json()["session_choice"]["skipped"][0]["pool"] == "codex-pro"
+
+    # Free codex-pro's slot AND expire the live relay sample while krill remains paused.
+    env.store.set_session_live_status(first_id, "idle")
+    relay_box[0] = None
+    queue = HostLoadQueue(env.store)
+    start_mock = AsyncMock()
+    monkeypatch.setattr(queue, "_start", start_mock)
+    monkeypatch.setattr(env.app.state.host_load_inputs, "deliver_session", AsyncMock())
+    assert await queue.release(env.app, queued_id, HOST)
+    start_mock.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_cxrouter_choice_reason_respects_per_pool_caps_cooldown_and_admission_blocks(
+    choice_env, monkeypatch
+):
+    from datetime import UTC, datetime
+
+    from omnigent.host.cxrouter_live_route import LiveRoute
+    from omnigent.server.session_choice import state_for
+    from tests.server.test_agent_quota import usage_report
+
+    env = choice_env
+    owner = RESERVED_USER_LOCAL
+    now = time.time()
+    codex = await create_test_agent(
+        env.client,
+        name="reason-codex",
+        executor={"type": "omnigent", "config": {"harness": "codex-native"}},
+        include_llm=False,
+    )
+    env.settings["codexRoutePools"] = {"cxrouter": "krill", "official": "codex-pro"}
+    env.settings["limits"] = {
+        "krill": {"maxRunning": 0, "reserve": {"mode": "total", "window": "card", "pct": 4.0}},
+        "codex-pro": {"reserve": {"mode": "daily", "window": "7d", "pct": 14.0}},
+    }
+    link = {"agent": codex["id"], "model": "cxrouter/gpt-6.2-sol"}
+    env.settings["presets"][0]["links"] = [link]
+    env.settings["hosts"][HOST]["work"] = [[{"links": [link]}]]
+    env.prefs.replace_session_choice(
+        owner, env.settings, env.prefs.session_choice(owner)["revision"]
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.helpers._resolve_harness_impl",
+        lambda *args, **kwargs: "codex-native",
+    )
+    monkeypatch.setattr(
+        env.app.state,
+        "host_registry",
+        SimpleNamespace(
+            get=lambda hid: (
+                SimpleNamespace(
+                    hello=SimpleNamespace(configured_harnesses=None),
+                    owner=owner,
+                    codex_relay_route=(
+                        time.monotonic(),
+                        LiveRoute("official", ("official", "krill"), now),
+                    ),
+                )
+                if hid == HOST
+                else None
+            )
+        ),
+    )
+    env.app.state.agent_quota_service.report_account(
+        owner,
+        "codex-pro",
+        usage_report(
+            account_product="codex",
+            observed_at=now,
+            windows=[
+                {
+                    "id": "7d",
+                    "kind": "weekly",
+                    "percent_used": 0.0,
+                    "window_minutes": 7 * 1440,
+                    "resets_at": now + 6 * 86400,
+                }
+            ],
+        ),
+        now=now,
+    )
+    env.app.state.agent_quota_service.report_account(
+        owner,
+        "krill",
+        usage_report(
+            account_product="codex",
+            observed_at=now,
+            windows=[
+                {"id": "card", "kind": "other", "percent_used": 10.0, "resets_at": now + 86400}
+            ],
+        ),
+        now=now,
+    )
+
+    # 1. Krill maxRunning=0 must NOT block healthy official on choice_reason.
+    admitted = await create(env, agent_id=codex["id"], choice_reason="Need codex")
+    assert admitted.status_code == 201, admitted.text
+    assert admitted.json()["session_choice"]["pool"] == "codex-pro"
+
+    # 2. Cooldown on official blocks choice_reason instead of admitting or bypassing to krill.
+    state = state_for(env.app)
+    state.cooldowns[(owner, "codex-pro")] = now + 300
+    cooled = await create(
+        env, agent_id=codex["id"], model_override="cxrouter/gpt-6.2-sol", choice_reason="Need sol"
+    )
+    assert cooled.status_code == 409
+    assert cooled.json()["detail"]["code"] == "cooldown"
+    assert cooled.json()["detail"]["legacyChecks"]["pool"] == "codex-pro"
+    state.cooldowns.clear()
+
+    # 3. Pool admission block on official blocks choice_reason.
+    orig_active = state.pool_admission.active
+    monkeypatch.setattr(
+        state.pool_admission,
+        "active",
+        lambda *_args, **_kwargs: [
+            SimpleNamespace(
+                pool="codex-pro",
+                admission="unavailable",
+                valid_until=datetime.fromtimestamp(now + 300, UTC),
+            )
+        ],
+    )
+    blocked = await create(
+        env, agent_id=codex["id"], model_override="cxrouter/gpt-6.2-sol", choice_reason="Need sol"
+    )
+    assert blocked.status_code == 409
+    assert blocked.json()["detail"]["code"] == "pool_unavailable"
+    assert blocked.json()["detail"]["legacyChecks"]["pool"] == "codex-pro"
+    monkeypatch.setattr(state.pool_admission, "active", orig_active)
+
+    # 4. Official at reserve + krill on cooldown blocks choice_reason on krill.
+    env.settings["limits"]["krill"].pop("maxRunning", None)
+    env.prefs.replace_session_choice(
+        owner, env.settings, env.prefs.session_choice(owner)["revision"]
+    )
+    env.app.state.agent_quota_service.report_account(
+        owner,
+        "codex-pro",
+        usage_report(
+            account_product="codex",
+            observed_at=now + 1,
+            windows=[
+                {
+                    "id": "7d",
+                    "kind": "weekly",
+                    "percent_used": 90.0,
+                    "window_minutes": 7 * 1440,
+                    "resets_at": now + 86400,
+                }
+            ],
+        ),
+        now=now + 1,
+    )
+    state.cooldowns[(owner, "krill")] = now + 300
+    krill_cooled = await create(
+        env, agent_id=codex["id"], model_override="cxrouter/gpt-6.2-sol", choice_reason="Need sol"
+    )
+    assert krill_cooled.status_code == 409
+    assert krill_cooled.json()["detail"]["code"] == "cooldown"
+    assert krill_cooled.json()["detail"]["legacyChecks"]["pool"] == "krill"
+
+
+@pytest.mark.asyncio
+async def test_drain_lock_continuing_on_krill_updates_pool_and_closes_on_krill_refusal(
+    choice_env, monkeypatch
+):
+    from omnigent.host.cxrouter_live_route import LiveRoute
+    from omnigent.server.session_choice_runtime import _close_drain_locks
+    from tests.server.test_agent_quota import usage_report
+
+    env = choice_env
+    owner = RESERVED_USER_LOCAL
+    now = time.time()
+    claude = env.agents[0]["id"]
+    codex = await create_test_agent(
+        env.client,
+        name="drain-codex",
+        executor={"type": "omnigent", "config": {"harness": "codex-native"}},
+        include_llm=False,
+    )
+    env.settings["codexRoutePools"] = {"cxrouter": "krill", "official": "codex-pro"}
+    env.settings["limits"] = {
+        "claude:test-model": {"reserve": {"mode": "total", "window": "7d", "pct": 10.0}},
+        "codex-pro": {"reserve": {"mode": "daily", "window": "7d", "pct": 14.0}},
+        "krill": {"reserve": {"mode": "total", "window": "card", "pct": 4.0}},
+    }
+    env.settings["hosts"][HOST]["work"] = [
+        [
+            {
+                "links": [
+                    {"agent": claude, "model": "test-model"},
+                    {
+                        "agent": codex["id"],
+                        "model": "cxrouter/gpt-6.2-sol",
+                        "fallbackMode": "drain",
+                    },
+                ]
+            }
+        ]
+    ]
+    env.prefs.replace_session_choice(
+        owner, env.settings, env.prefs.session_choice(owner)["revision"]
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.helpers._resolve_harness_impl",
+        lambda *args, **kwargs: "codex-native",
+    )
+    monkeypatch.setattr(
+        env.app.state,
+        "host_registry",
+        SimpleNamespace(
+            get=lambda hid: (
+                SimpleNamespace(
+                    hello=SimpleNamespace(configured_harnesses=None),
+                    owner=owner,
+                    codex_relay_route=(
+                        time.monotonic(),
+                        LiveRoute("official", ("official", "krill"), now),
+                    ),
+                )
+                if hid == HOST
+                else None
+            )
+        ),
+    )
+    env.app.state.agent_quota_service.report_account(
+        owner,
+        "claude:test-model",
+        usage_report(
+            account_product="claude",
+            observed_at=now,
+            windows=[
+                {"id": "7d", "kind": "weekly", "percent_used": 95.0, "resets_at": now + 86400}
+            ],
+        ),
+        now=now,
+    )
+    env.app.state.agent_quota_service.report_account(
+        owner,
+        "codex-pro",
+        usage_report(
+            account_product="codex",
+            observed_at=now,
+            windows=[
+                {
+                    "id": "7d",
+                    "kind": "weekly",
+                    "percent_used": 0.0,
+                    "window_minutes": 7 * 1440,
+                    "resets_at": now + 6 * 86400,
+                }
+            ],
+        ),
+        now=now,
+    )
+    env.app.state.agent_quota_service.report_account(
+        owner,
+        "krill",
+        usage_report(
+            account_product="codex",
+            observed_at=now,
+            windows=[
+                {"id": "card", "kind": "other", "percent_used": 10.0, "resets_at": now + 86400}
+            ],
+        ),
+        now=now,
+    )
+
+    first = await create(env)
+    assert first.status_code == 201, first.text
+    assert first.json()["session_choice"]["pool"] == "codex-pro"
+    locks_after_first = list(env.prefs.session_choice_snapshot(owner).locks.values())
+    assert len(locks_after_first) == 1
+    assert locks_after_first[0].pool == "codex-pro"
+
+    # Official hits reserve -> continuing drain picks krill and refreshes the lock's pool/route.
+    env.app.state.agent_quota_service.report_account(
+        owner,
+        "codex-pro",
+        usage_report(
+            account_product="codex",
+            observed_at=now + 1,
+            windows=[
+                {
+                    "id": "7d",
+                    "kind": "weekly",
+                    "percent_used": 90.0,
+                    "window_minutes": 7 * 1440,
+                    "resets_at": now + 86400,
+                }
+            ],
+        ),
+        now=now + 1,
+    )
+    second = await create(env)
+    assert second.status_code == 201, second.text
+    assert second.json()["session_choice"]["pool"] == "krill"
+    locks_after_second = list(env.prefs.session_choice_snapshot(owner).locks.values())
+    assert len(locks_after_second) == 1
+    assert locks_after_second[0].pool == "krill"
+    assert locks_after_second[0].route == f'["{HOST}", "{codex["id"]}", "krill"]'
+
+    # A krill refusal closes the refreshed lock cleanly.
+    await _close_drain_locks(
+        env.app,
+        owner,
+        pools=("krill",),
+        route=f'["{HOST}", "{codex["id"]}", "krill"]',
+    )
+    assert env.prefs.session_choice_snapshot(owner).locks == {}

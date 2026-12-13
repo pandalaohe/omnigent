@@ -1490,13 +1490,20 @@ def candidate_lines(
             dict.fromkeys((json.dumps([request.host, link.agent_id, pool]), default_route))
         )
         readings = readings.for_routes(routes)
+    configured_pool = pool_of(settings, link, product, request.provider_groups)
     limits = [
         _pool_limits_for(
             settings,
             link,
             product,
             request.provider_groups,
-            pool=pool if pool_override is not None else None,
+            pool=pool
+            if pool_override is not None
+            and (
+                raw_pool_override is not None
+                or canonical_pool(pool_override, request.provider_groups) != configured_pool
+            )
+            else None,
             raw_pool=raw_pool_override,
         )
     ]
@@ -1540,19 +1547,24 @@ def _legacy_max_running(
     pool_override: str | None = None,
     raw_pool_override: str | None = None,
 ) -> int | None:
+    configured_pool = pool_of(settings, link, product, groups)
+    overridden_pool = (
+        pool_override is not None
+        and canonical_pool(pool_override, groups or {}) != configured_pool
+    )
     legacy = _pool_limits_for(
         settings,
         link,
         product,
         groups or {},
-        pool=pool_override,
+        pool=pool_override if (overridden_pool or raw_pool_override is not None) else None,
         raw_pool=raw_pool_override,
     )
     cap = legacy.max_running if link.meter else link.max_running
     if (
         link._bound_pool is not None
         or codex_route_pool(settings, link.model, product, groups)
-        or pool_override is not None
+        or overridden_pool
     ) and legacy.max_running is not None:
         cap = legacy.max_running
     return cap
@@ -1810,17 +1822,26 @@ def _evaluate_pool_candidate(
     user_named: bool = False,
     include_admission_and_cooldown: bool = True,
     check_running: bool = True,
+    pool_caps: Mapping[str, int] | None = None,
 ) -> tuple[Skipped | None, tuple[tuple[TileLimits, TileLine], ...]]:
     product = request.products.get(link.agent_id, link.agent_id)
     if include_admission_and_cooldown:
         if (valid_until := request.pool_admission_blocks.get(pool, 0)) > now:
-            return Skipped(link, "pool_unavailable", valid_until, pool=pool), ()
+            return Skipped(link, "pool_unavailable", valid_until, pool=pool, raw_pool=raw_pool), ()
         if pool in {canonical_pool(value, request.provider_groups) for value in request.exclude}:
-            return Skipped(link, "excluded", now + POOL_COOLDOWN_SECONDS, pool=pool), ()
+            skipped = Skipped(
+                link, "excluded", now + POOL_COOLDOWN_SECONDS, pool=pool, raw_pool=raw_pool
+            )
+            return skipped, ()
+    limit_link = (
+        link.model_copy(update={"max_running": pool_caps[pool]})
+        if link.max_running is None and not link.meter and pool_caps and pool in pool_caps
+        else link
+    )
     if (
         _legacy_max_running(
             settings,
-            link,
+            limit_link,
             product,
             request.provider_groups,
             pool_override=pool,
@@ -1828,7 +1849,7 @@ def _evaluate_pool_candidate(
         )
         == 0
     ):
-        return Skipped(link, "paused", pool=pool), ()
+        return Skipped(link, "paused", pool=pool, raw_pool=raw_pool), ()
     lines = candidate_lines(
         settings,
         link,
@@ -1839,13 +1860,15 @@ def _evaluate_pool_candidate(
         pool_override=pool,
         raw_pool_override=raw_pool,
     )
-    failure = _quota_failure_from_lines(link, work_type, lines, user_named=user_named, pool=pool)
+    failure = _quota_failure_from_lines(
+        link, work_type, lines, user_named=user_named, pool=pool, raw_pool=raw_pool
+    )
     if failure is not None:
         return failure, lines
     if check_running and not user_named:
         cap = _legacy_max_running(
             settings,
-            link,
+            limit_link,
             product,
             request.provider_groups,
             pool_override=pool,
@@ -1863,7 +1886,10 @@ def _evaluate_pool_candidate(
                     for row in running.identities
                 )
             ):
-                return Skipped(link, "count_unavailable", pool=pool), lines
+                return (
+                    Skipped(link, "count_unavailable", pool=pool, raw_pool=raw_pool, lines=lines),
+                    lines,
+                )
             ids = tuple(
                 sorted(
                     {
@@ -1875,11 +1901,17 @@ def _evaluate_pool_candidate(
                 )
             )
             if len(ids) >= cap:
-                return Skipped(link, "busy", now, ids, pool=pool), lines
+                return (
+                    Skipped(link, "busy", now, ids, pool=pool, raw_pool=raw_pool, lines=lines),
+                    lines,
+                )
     if include_admission_and_cooldown:
         until = _pool_cooldown(pool, request, cooldowns)
         if until > now:
-            return Skipped(link, "cooldown", until, pool=pool), lines
+            return (
+                Skipped(link, "cooldown", until, pool=pool, raw_pool=raw_pool, lines=lines),
+                lines,
+            )
     return None, lines
 
 
@@ -1898,17 +1930,28 @@ def _evaluate_candidate_limits(
     include_admission_and_cooldown: bool = False,
     check_running: bool = True,
     candidates: tuple[tuple[str, str | None], ...] | None = None,
+    pool_caps: Mapping[str, int] | None = None,
 ) -> tuple[Skipped | None, str, str | None, tuple[tuple[TileLimits, TileLine], ...]]:
     product = request.products.get(link.agent_id, link.agent_id)
     if candidates is None:
         candidates = cxrouter_pool_candidates(settings, link, request)
     primary_pool, primary_raw = candidates[0]
     if (until := (request.link_exclusions or {}).get(link.agent_id, 0)) > now:
-        return Skipped(link, "excluded", until, pool=primary_pool), primary_pool, primary_raw, ()
+        return (
+            Skipped(link, "excluded", until, pool=primary_pool, raw_pool=primary_raw),
+            primary_pool,
+            primary_raw,
+            (),
+        )
     # Paused caps (0) precede quota/busy/user_named so they neither queue nor bypass.
     paused_v2 = _paused_skip_v2(settings, link, request, running)
     if paused_v2 is not None:
-        return replace(paused_v2, pool=primary_pool), primary_pool, primary_raw, ()
+        return (
+            replace(paused_v2, pool=primary_pool, raw_pool=primary_raw),
+            primary_pool,
+            primary_raw,
+            (),
+        )
     if (
         len(candidates) == 1
         and _legacy_max_running(
@@ -1921,7 +1964,12 @@ def _evaluate_candidate_limits(
         )
         == 0
     ):
-        return Skipped(link, "paused", pool=primary_pool), primary_pool, primary_raw, ()
+        return (
+            Skipped(link, "paused", pool=primary_pool, raw_pool=primary_raw),
+            primary_pool,
+            primary_raw,
+            (),
+        )
     if (
         settings.schema_version == 2
         and link.model is None
@@ -1945,7 +1993,7 @@ def _evaluate_candidate_limits(
         )
     ):
         return (
-            Skipped(link, "identity_unavailable", pool=primary_pool),
+            Skipped(link, "identity_unavailable", pool=primary_pool, raw_pool=primary_raw),
             primary_pool,
             primary_raw,
             (),
@@ -1966,6 +2014,7 @@ def _evaluate_candidate_limits(
             user_named=user_named,
             include_admission_and_cooldown=include_admission_and_cooldown,
             check_running=check_running,
+            pool_caps=pool_caps,
         )
         if failure is None:
             if check_running and not user_named and settings.schema_version == 2:
@@ -1988,6 +2037,8 @@ def _evaluate_candidate_limits(
                                 tightest.running_ids or (),
                                 rule_id=tightest.cap.rule_id,
                                 pool=pool,
+                                raw_pool=raw_pool,
+                                lines=lines,
                             ),
                             pool,
                             raw_pool,
@@ -2000,6 +2051,8 @@ def _evaluate_candidate_limits(
                                 "count_unavailable",
                                 rule_id=tightest.cap.rule_id,
                                 pool=pool,
+                                raw_pool=raw_pool,
+                                lines=lines,
                             ),
                             pool,
                             raw_pool,
@@ -2013,7 +2066,19 @@ def _evaluate_candidate_limits(
 
 
 def evaluate_candidate_limits(
-    settings, work_type, link, request, readings, running, floor_off, now, *, user_named=False
+    settings,
+    work_type,
+    link,
+    request,
+    readings,
+    running,
+    floor_off,
+    now,
+    *,
+    user_named=False,
+    cooldowns: Mapping[str, float] | None = None,
+    include_admission_and_cooldown: bool = False,
+    pool_caps: Mapping[str, int] | None = None,
 ) -> tuple[Skipped | None, str, str | None, tuple[tuple[TileLimits, TileLine], ...]]:
     link = _candidate_link(settings, link, request)
     return _evaluate_candidate_limits(
@@ -2024,10 +2089,11 @@ def evaluate_candidate_limits(
         readings,
         running,
         floor_off,
-        {},
+        cooldowns or {},
         now,
         user_named=user_named,
-        include_admission_and_cooldown=False,
+        include_admission_and_cooldown=include_admission_and_cooldown,
+        pool_caps=pool_caps,
     )
 
 
@@ -2054,16 +2120,20 @@ def _quota_failure_from_lines(
     *,
     user_named: bool = False,
     pool: str | None = None,
+    raw_pool: str | None = None,
 ) -> Skipped | None:
-    if any(line.reason == "silent_account" for _, line in lines):
-        return Skipped(link, "paused", pool=pool)
+    line_tuple = tuple(lines)
+    if any(line.reason == "silent_account" for _, line in line_tuple):
+        return Skipped(link, "paused", pool=pool, raw_pool=raw_pool, lines=line_tuple)
     states = (("stop", "stop"), ("exhausted", "exhausted"), ("warn", "reserve"))
     for state, reason in states[:1] if user_named else states:
-        for limits, line in lines:
+        for limits, line in line_tuple:
             if line.state == state and (
                 state != "warn" or work_type.id not in limits.reserve_exempt
             ):
-                return Skipped(link, reason, line.clears_at, pool=pool)
+                return Skipped(
+                    link, reason, line.clears_at, pool=pool, raw_pool=raw_pool, lines=line_tuple
+                )
     return None
 
 
@@ -2275,6 +2345,8 @@ class Skipped:
     model_was_omitted: bool = field(default=False, compare=False)
     preset: str | None = field(default=None, compare=False)
     pool: str | None = field(default=None, compare=False)
+    raw_pool: str | None = field(default=None, compare=False)
+    lines: tuple[tuple[TileLimits, TileLine], ...] = field(default=(), compare=False)
 
     def payload(self) -> dict[str, Any]:
         return {
@@ -2282,6 +2354,7 @@ class Skipped:
             "why": self.why,
             "until": self.until,
             "running": list(self.running),
+            **({"pool": self.pool} if self.pool is not None else {}),
             **({"ruleId": self.rule_id} if self.rule_id is not None else {}),
         }
 
@@ -2310,6 +2383,7 @@ class Choice:
     ) = None
     model_was_omitted: bool = field(default=False, compare=False)
     preset: str | None = field(default=None, compare=False)
+    raw_pool: str | None = field(default=None, compare=False)
 
     def payload(self) -> dict[str, Any]:
         link_payload = (
@@ -2503,9 +2577,14 @@ def evaluate_candidate_link(
     from omnigent.project_agent_blocks import normalize_block_id
 
     if link.agent_id in request.blocked or normalize_block_id(link.agent_id) in request.blocked:
-        return Skipped(link, "blocked_for_project", pool=pool), pool, raw_pool, ()
+        return (
+            Skipped(link, "blocked_for_project", pool=pool, raw_pool=raw_pool),
+            pool,
+            raw_pool,
+            (),
+        )
     if link.agent_id in request.unavailable:
-        return Skipped(link, "unavailable", pool=pool), pool, raw_pool, ()
+        return Skipped(link, "unavailable", pool=pool, raw_pool=raw_pool), pool, raw_pool, ()
     if link.agent_id in request.routing_host_unready:
         catalog = (request.managed_models or {}).get(link.agent_id)
         resolution = link._model_resolution
@@ -2515,49 +2594,69 @@ def evaluate_candidate_link(
             and resolution.outcome == "mapped"
             and resolution.model in catalog
         ):
-            return Skipped(link, "unavailable", pool=pool), pool, raw_pool, ()
+            return Skipped(link, "unavailable", pool=pool, raw_pool=raw_pool), pool, raw_pool, ()
     required_model = request.required_model
     if required_model is not None:
         resolved = _resolve_required_model(link, required_model, request)
         if resolved.target is not None and resolved.outcome in {"missing", "unverified"}:
-            return Skipped(link, "model_unavailable", pool=pool), pool, raw_pool, ()
+            return (
+                Skipped(link, "model_unavailable", pool=pool, raw_pool=raw_pool),
+                pool,
+                raw_pool,
+                (),
+            )
         required_route = codex_route_pool(
             settings, resolved.target or required_model, product, request.provider_groups
         )
         if resolved.model != link.model or required_route != codex_route_pool(
             settings, link.model, product, request.provider_groups
         ):
-            return Skipped(link, "model_mismatch", pool=pool), pool, raw_pool, ()
+            return (
+                Skipped(link, "model_mismatch", pool=pool, raw_pool=raw_pool),
+                pool,
+                raw_pool,
+                (),
+            )
     if (
         link._model_resolution is not None
         and link._model_resolution.target is not None
         and link._model_resolution.outcome in {"missing", "unverified"}
     ):
-        return Skipped(link, "model_unavailable", pool=pool), pool, raw_pool, ()
+        return Skipped(link, "model_unavailable", pool=pool, raw_pool=raw_pool), pool, raw_pool, ()
     if (
         link._model_resolution is not None
         and link._model_resolution is request.calling_models.get(link.agent_id)
         and link._model_resolution.outcome == "missing"
     ):
-        return Skipped(link, "model_unavailable", pool=pool), pool, raw_pool, ()
+        return Skipped(link, "model_unavailable", pool=pool, raw_pool=raw_pool), pool, raw_pool, ()
     if _launcher_refuses(settings, link, request):
-        return Skipped(link, "launcher_not_ready", pool=pool), pool, raw_pool, ()
+        return (
+            Skipped(link, "launcher_not_ready", pool=pool, raw_pool=raw_pool),
+            pool,
+            raw_pool,
+            (),
+        )
     if len(candidates) == 1 and (valid_until := request.pool_admission_blocks.get(pool, 0)) > now:
-        return Skipped(link, "pool_unavailable", valid_until, pool=pool), pool, raw_pool, ()
+        return (
+            Skipped(link, "pool_unavailable", valid_until, pool=pool, raw_pool=raw_pool),
+            pool,
+            raw_pool,
+            (),
+        )
     caller_level = _ability(settings, request.caller_product, request.caller_model, request)
     level = _ability(settings, product, link.model, request)
     if caller_level is not None and level is not None and level < caller_level:
-        return Skipped(link, "above_caller", pool=pool), pool, raw_pool, ()
+        return Skipped(link, "above_caller", pool=pool, raw_pool=raw_pool), pool, raw_pool, ()
     if (
         request.differ_family
         and model_family(link.model or product or link.agent_id) == request.differ_family
     ):
-        return Skipped(link, "same_family", pool=pool), pool, raw_pool, ()
+        return Skipped(link, "same_family", pool=pool, raw_pool=raw_pool), pool, raw_pool, ()
     if len(candidates) == 1 and pool in {
         canonical_pool(value, request.provider_groups) for value in request.exclude
     }:
         return (
-            Skipped(link, "excluded", now + POOL_COOLDOWN_SECONDS, pool=pool),
+            Skipped(link, "excluded", now + POOL_COOLDOWN_SECONDS, pool=pool, raw_pool=raw_pool),
             pool,
             raw_pool,
             (),
@@ -2566,8 +2665,8 @@ def evaluate_candidate_link(
         if (request.link_exclusions or {}).get(link.agent_id, 0) <= now:
             paused = _paused_skip(settings, link, request, running)
             if paused is not None:
-                return replace(paused, pool=pool), pool, raw_pool, ()
-        return Skipped(link, "model_unavailable", pool=pool), pool, raw_pool, ()
+                return replace(paused, pool=pool, raw_pool=raw_pool), pool, raw_pool, ()
+        return Skipped(link, "model_unavailable", pool=pool, raw_pool=raw_pool), pool, raw_pool, ()
     return _evaluate_candidate_limits(
         settings,
         work_type,
@@ -2648,6 +2747,24 @@ class ChoicePlan:
     credits: Mapping[CounterKey, float] = field(default_factory=dict)
     drops: tuple[DrainLock, ...] = ()
     lock: DrainLock | None = None
+    replacing_lock: DrainLock | None = None
+
+
+def _drain_lock_route(
+    settings: SessionChoice, link: Link, request: ChoiceRequest, pool: str
+) -> str:
+    product = request.products.get(link.agent_id, link.agent_id)
+    configured_pool = pool_of(settings, link, product, request.provider_groups)
+    if pool != configured_pool:
+        return json.dumps([request.host, link.agent_id, pool])
+    return provider_route(
+        request.host,
+        link.agent_id,
+        link.model,
+        route_pools=settings.codex_route_pools,
+        product=product,
+        groups=request.provider_groups,
+    )
 
 
 def plan_choice(
@@ -2678,6 +2795,7 @@ def plan_choice(
 
     drops = []
     locked_positions = {}
+    locked_locks: dict[DrainLockKey, DrainLock] = {}
     if drain_locks:
         scoped = (
             lock
@@ -2692,6 +2810,7 @@ def plan_choice(
                 drops.append(lock)
             else:
                 locked_positions[key] = slot
+                locked_locks[key] = lock
 
     drop_note = "".join(
         f". Drain target {lock.saved_link.model or lock.saved_link.agent_id}"
@@ -2843,9 +2962,20 @@ def plan_choice(
         row = tiers[key[2]][key[3]]
         saved_link = row.links[slot]
         new_lock = None
+        replacing_lock = None
         reason = "First eligible tier, weighted choice" + drop_note
         if locked_positions.get(key) == slot:
             reason += f". Continuing to drain {link.model or link.agent_id}"
+            existing_lock = locked_locks.get(key)
+            if existing_lock is not None:
+                lock_route = _drain_lock_route(settings, link, request, pool)
+                if existing_lock.pool != pool or existing_lock.route != lock_route:
+                    proposed = existing_lock.model_copy(update={"pool": pool, "route": lock_route})
+                    new_lock = revalidate_drain_locks(
+                        settings, (proposed,), settings_revision
+                    ).get(key)
+                    if new_lock is not None:
+                        replacing_lock = existing_lock
         elif (
             drain_locks is not None
             and key not in locked_positions
@@ -2853,20 +2983,7 @@ def plan_choice(
             and saved_link.fallback_mode == "drain"
             and all(closed(earlier) for earlier in row.links[:slot])
         ):
-            product = request.products.get(link.agent_id, link.agent_id)
-            configured_pool = pool_of(settings, link, product, request.provider_groups)
-            lock_route = (
-                json.dumps([request.host, link.agent_id, pool])
-                if pool != configured_pool
-                else provider_route(
-                    request.host,
-                    link.agent_id,
-                    link.model,
-                    route_pools=settings.codex_route_pools,
-                    product=product,
-                    groups=request.provider_groups,
-                )
-            )
+            lock_route = _drain_lock_route(settings, link, request, pool)
             proposed = DrainLock(
                 host_id=request.host,
                 work_type=work.id,
@@ -2895,10 +3012,12 @@ def plan_choice(
                 work_types=tuple(w.id for w in settings.work_types),
                 model_was_omitted=saved_link.model is None,
                 preset=row.preset,
+                raw_pool=raw_pool,
             ),
             credits,
             tuple(drops),
             new_lock,
+            replacing_lock,
         )
     holdable = [
         item
@@ -2936,6 +3055,7 @@ def plan_choice(
                 work_types=tuple(w.id for w in settings.work_types),
                 model_was_omitted=first.model_was_omitted,
                 preset=first.preset,
+                raw_pool=first.raw_pool,
             ),
             drops=tuple(drops),
         )
