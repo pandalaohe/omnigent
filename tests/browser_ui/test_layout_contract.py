@@ -4494,6 +4494,12 @@ def test_tasks_tab_rendering_layout(
                         "depends_on": ["fetch"],
                     },
                     {
+                        "id": "hold",
+                        "name": "Wait for child session slot",
+                        "goal": "Hold until worker slot clears",
+                        "depends_on": ["fetch"],
+                    },
+                    {
                         "id": "pack",
                         "name": "Verify Chinese UI pack keys",
                         "goal": "Check missing keys",
@@ -4563,6 +4569,16 @@ def test_tasks_tab_rendering_layout(
             "kind": "status",
             "content": {"status": "failed", "text": "Registry timed out on upload"},
         },
+        {
+            "id": "j5",
+            "position": 5,
+            "created_at": now_epoch - 180,
+            "scheduled_task_run_id": None,
+            "step": "hold",
+            "author": {"type": "agent"},
+            "kind": "status",
+            "content": {"status": "queued", "text": "Waiting for child session slot"},
+        },
     ]
     newest_first = list(reversed(entries))
     chat.contract.json(
@@ -4588,13 +4604,15 @@ def test_tasks_tab_rendering_layout(
         rail = page.locator('aside[aria-label="Workspace"]')
         expect(rail).to_have_attribute("data-state", "open")
         rail.evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
-    expect(panel.get_by_text("1 / 7 completed")).to_be_visible()
+    expect(panel.get_by_text("1 / 8 completed")).to_be_visible()
+    expect(panel.get_by_text("1 queued")).to_be_visible()
     expect(panel.get_by_text("Ready to start")).to_be_visible()
     expect(panel.get_by_text("Waiting for Build state icons and legend to finish")).to_be_visible()
     expect(panel.get_by_text("Can't start · Publish preview build failed")).to_be_visible()
     # Every row detail stays clamped to one line (line-clamp-1, ~20px line height).
     for detail_text in (
         "Pick whether to ship tonight or tomorrow",
+        "Waiting for child session slot",
         "Updating row detail lines and state legend",
         "Waiting for Build state icons and legend to finish",
     ):
@@ -4611,6 +4629,7 @@ def test_tasks_tab_rendering_layout(
     for state_label in (
         "In progress",
         "Waiting for you",
+        "Queued",
         "Ready",
         "Not started",
         "Paused",

@@ -212,6 +212,7 @@ def _progress(plan: JournalEntry, statuses: dict[str, JournalEntry]) -> Workflow
     return WorkflowRunProgress(
         total=len(steps),
         started=counts["started"],
+        queued=counts["queued"],
         done=counts["done"],
         needs_input=counts["needs_input"],
         failed=counts["failed"],

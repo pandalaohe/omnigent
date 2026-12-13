@@ -235,6 +235,7 @@ describe("stepProgress", () => {
       ready: 1,
       running: 0,
       stopped: 1,
+      queued: 0,
       needs_input: 0,
       done: 2,
       failed: 0,
@@ -510,8 +511,21 @@ describe("pausedLabel", () => {
     );
   });
 
-  it("says nothing once only tasks waiting for the user are left", () => {
+  it("says nothing once only tasks waiting for the user or queued are left", () => {
     expect(label([chain, status(1, "a", "done"), status(2, "b", "needs_input")])).toBeNull();
+    expect(
+      label([
+        chain,
+        status(1, "a", "done"),
+        status(2, "b", "queued", { content: { status: "queued", text: "Wait for slot" } }),
+      ]),
+    ).toBeNull();
+    expect(
+      label([
+        chain,
+        status(1, "a", "queued", { content: { status: "queued", text: "Wait for slot" } }),
+      ]),
+    ).toBeNull();
     expect(label([chain, status(1, "a", "done"), status(2, "b", "done")])).toBeNull();
   });
 
@@ -669,6 +683,24 @@ describe("taskPreviewText", () => {
     const failed = stepProgress(planSteps(plan(0, ["a"])), [status(1, "a", "failed")], false);
     expect(taskPreviewText(failed)).toBe("Finished, 1 failed");
     expect(taskPreviewLead(failed)).toEqual({ state: "failed", blocked: false });
+    // A queued step ranks after needs_input, running and stopped, and before ready.
+    const queued = stepProgress(
+      planSteps(plan(0, ["hold"], ["next"])),
+      [status(1, "hold", "queued", { content: { status: "queued", text: "Wait for slot" } })],
+      false,
+    );
+    expect(taskPreviewText(queued)).toBe("Queued: hold");
+    expect(taskPreviewLead(queued)).toEqual({ state: "queued", blocked: false });
+    const stoppedBeforeQueued = stepProgress(
+      planSteps(plan(0, ["work"], ["hold"])),
+      [
+        status(1, "work", "started"),
+        status(2, "hold", "queued", { content: { status: "queued", text: "Wait for slot" } }),
+      ],
+      false,
+    );
+    expect(taskPreviewText(stoppedBeforeQueued)).toBe("Paused: work");
+    expect(taskPreviewLead(stoppedBeforeQueued)).toEqual({ state: "stopped", blocked: false });
   });
 
   it("names the failure when only tasks that can't start because of it are left", () => {

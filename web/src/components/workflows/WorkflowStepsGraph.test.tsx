@@ -330,4 +330,23 @@ describe("WorkflowGraphOverlay", () => {
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onClose).toHaveBeenCalledOnce();
   });
+
+  it("renders a queued step with amber tint and Start now action", async () => {
+    const onTaskAction = vi.fn();
+    render(
+      <WorkflowGraphOverlay
+        title="Triage flaky tests"
+        steps={STEPS}
+        progress={progress("queued", "waiting")}
+        menuActionFor={(item) => taskMenuAction(item, onTaskAction, undefined)}
+        onClose={vi.fn()}
+      />,
+    );
+    const [explore] = screen.getAllByTestId("workflow-step-node");
+    expect(explore).toHaveAttribute("data-state", "queued");
+    expect(explore).toHaveClass("border-amber-500/60");
+    fireEvent.pointerDown(within(explore!).getByTestId("workflow-step-node-menu"), { button: 0 });
+    fireEvent.click(screen.getByTestId("workflow-step-node-recheck"));
+    expect(onTaskAction).toHaveBeenCalledWith("recheck", "Explore the failures");
+  });
 });

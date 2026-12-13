@@ -50,6 +50,7 @@ const NODE_TINT: Record<StepState, string> = {
   ready: "border-session-active/50",
   running: "border-session-active bg-session-active/[0.06] ring-4 ring-session-active/10",
   stopped: "border-dashed border-status-gray",
+  queued: "border-amber-500/60 bg-amber-500/[0.06]",
   needs_input: "border-brand-accent bg-brand-accent/[0.06] ring-4 ring-brand-accent/10",
   done: "border-success/60 bg-success/[0.06]",
   failed: "border-destructive/60 bg-destructive/[0.06]",

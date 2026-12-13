@@ -254,7 +254,11 @@ class SysJournalWriteStatusTool(Tool):
             "Pending CI, jobs and workers stay started while you monitor "
             "or recover them; they do not need human input just because they are slow. To ask, "
             "call sys_workflow_request_input instead, which writes it for you; 'failed' when its "
-            "own work failed. text says why in a few words, and is required except for "
+            "own work failed. 'queued' when its prerequisites are done but it waits its turn — "
+            "a free slot, a time window, another session, or the user later; text names what it "
+            "waits for. Re-check queued steps on each wake and write their next status. A gate "
+            "the user cannot act on yet is queued, not needs_input; an unattended run never "
+            "queues on the user. text says why in a few words, and is required except for "
             "started. Writing started on a done step reopens it. Every status needs "
             "every step this one depends on to be done first; otherwise the write fails "
             "with step_not_ready, naming them. A user stopping you isn't a failure: leave "
@@ -279,7 +283,8 @@ class SysJournalWriteStatusTool(Tool):
                 "text": {
                     "type": "string",
                     "description": (
-                        "Why, e.g. 'p95 430 ms', 'Waiting for CI to finish' or "
+                        "Why, e.g. 'p95 430 ms', 'Waiting for CI to finish', "
+                        "'Waiting for a child session slot' or "
                         "'AGENTS.md requires owner approval before deploy'."
                     ),
                 },

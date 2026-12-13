@@ -4243,6 +4243,7 @@ class WorkflowRunProgress(BaseModel):
 
     :param total: Steps in that plan, e.g. ``5``.
     :param started: Steps in progress.
+    :param queued: Steps queued for their turn.
     :param done: Steps done.
     :param needs_input: Steps waiting for the user.
     :param failed: Steps that failed.
@@ -4250,6 +4251,7 @@ class WorkflowRunProgress(BaseModel):
 
     total: int
     started: int = 0
+    queued: int = 0
     done: int = 0
     needs_input: int = 0
     failed: int = 0

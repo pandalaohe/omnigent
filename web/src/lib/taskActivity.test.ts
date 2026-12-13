@@ -52,6 +52,22 @@ describe("readTaskActivity", () => {
       "e9",
     );
     expect(readTaskActivity(cleared)).toMatchObject({ kind: "plan", change: "cleared", tasks: 0 });
+    const queued = marker("session.journal.task", {
+      name: "Release batch",
+      status: "queued",
+      text: "Wait for slot",
+      entry_id: "e2",
+      native: false,
+    });
+    expect(readTaskActivity(queued)).toEqual({
+      kind: "task",
+      stepId: "deploy",
+      name: "Release batch",
+      status: "queued",
+      text: "Wait for slot",
+      entryId: "e2",
+      native: false,
+    });
     expect(readTaskActivity(marker("session.journal.task", { status: "running" }))).toBeNull();
     const subagent = {
       type: "resource_event",
@@ -98,8 +114,10 @@ describe("planChangeText", () => {
 
   it("leads a marker with what happened to the task", () => {
     expect(
-      ["started", "done", "failed", "needs_input"].map((s) => taskMarkerLabel(s as never)),
-    ).toEqual(["Started", "Completed", "Failed", "Waiting for you on"]);
+      ["started", "queued", "done", "failed", "needs_input"].map((s) =>
+        taskMarkerLabel(s as never),
+      ),
+    ).toEqual(["Started", "Queued", "Completed", "Failed", "Waiting for you on"]);
   });
 });
 

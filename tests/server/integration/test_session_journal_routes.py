@@ -760,6 +760,10 @@ async def test_the_agents_tools_write_and_read_through_the_runner(
     assert early["error"].startswith("step_not_ready: ship waits on nightly, not done yet")
     await run(
         "sys_journal_write_status",
+        {"status": "queued", "step": "nightly", "text": "Waiting for child slot"},
+    )
+    await run(
+        "sys_journal_write_status",
         {"status": "needs_input", "step": "nightly", "text": "CI is down: retry later?"},
     )
 
@@ -770,14 +774,15 @@ async def test_the_agents_tools_write_and_read_through_the_runner(
         "status [nightly] ▶ started",
         "note [nightly]: Retry the flaky e2e first\n    then bump the image",
         'plan v2 "Green nightly, then ship" (agent): added ship',
+        "status [nightly] ⏳ queued: Waiting for child slot",
         "status [nightly] ✋ needs_input: CI is down: retry later?",
     ]
     assert lines[0].startswith("#0 ") and read["page"] == {"has_more": False, "next_cursor": None}
 
     newest = await run("sys_journal_read", {"limit": 2})
-    assert [line.split(" ", 1)[0] for line in newest["entries"]] == ["#3", "#4"]
+    assert [line.split(" ", 1)[0] for line in newest["entries"]] == ["#4", "#5"]
     older = await run("sys_journal_read", {"limit": 2, "cursor": newest["page"]["next_cursor"]})
-    assert [line.split(" ", 1)[0] for line in older["entries"]] == ["#1", "#2"]
+    assert [line.split(" ", 1)[0] for line in older["entries"]] == ["#2", "#3"]
     mismatched = await run(
         "sys_journal_read", {"kind": "note", "cursor": newest["page"]["next_cursor"]}
     )
@@ -1105,6 +1110,17 @@ async def test_a_human_turn_after_a_continued_automation_restores_interactive_at
         f"{journal}/input-requests", json=question, headers=_runner(session_id)
     )
     assert refused.status_code == 409 and "unattended_input_not_allowed" in refused.text
+    # Queued is allowed in unattended automation runs (for a slot, time or session hold).
+    queued_ok = await client.post(
+        journal,
+        json=_write(
+            "status", {"status": "queued", "text": "Waiting for worker slot"}, "queued-ok"
+        ),
+        headers=_runner(session_id),
+    )
+    assert queued_ok.status_code == 200, queued_ok.text
+    assert queued_ok.json()["content"]["status"] == "queued"
+    assert queued_ok.json()["content"]["text"] == "Waiting for worker slot"
 
     workers = []
     for ancestry in (
@@ -1385,7 +1401,14 @@ async def test_saving_a_workflow_names_the_sessions_plan_after_it(
     )
     runs_url = f"/v1/workflows/{saved['id']}/runs"
     progress = (await client.get(runs_url)).json()["data"][0]["progress"]
-    assert progress == {"total": 2, "started": 1, "done": 1, "needs_input": 0, "failed": 0}
+    assert progress == {
+        "total": 2,
+        "started": 1,
+        "queued": 0,
+        "done": 1,
+        "needs_input": 0,
+        "failed": 0,
+    }
 
     url = f"/v1/sessions/{session_id}/journal"
     plans = (await client.get(url, params={"kind": "plan"})).json()["data"]
@@ -1476,6 +1499,7 @@ async def test_a_workflows_runs_list_the_sessions_that_ran_it(
     assert by_session[first]["progress"] == {
         "total": 2,
         "started": 0,
+        "queued": 0,
         "done": 1,
         "needs_input": 0,
         "failed": 0,
@@ -1591,6 +1615,7 @@ async def test_a_workflows_runs_list_the_sessions_that_ran_it(
     assert original["progress"] == {
         "total": 3,
         "started": 1,
+        "queued": 0,
         "done": 2,
         "needs_input": 0,
         "failed": 0,
@@ -2019,3 +2044,89 @@ async def test_explicit_plan_clear_route_and_markers(
     assert post_append_cleared is True
     assert post_ask.status_code == 400 and "the session has no plan" in post_ask.text
     assert not any(ev.get("type") == "response.elicitation_request" for ev in published_events)
+
+
+async def test_queued_status_contract_and_workflow_run_counts(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    steps = [
+        {"id": "explore", "name": "Explore", "depends_on": []},
+        {"id": "deploy", "name": "Deploy", "depends_on": ["explore"]},
+    ]
+    saved = await client.post(
+        "/v1/workflows",
+        json={"name": "Queued workflow", "description": "Tests queued count.", "steps": steps},
+        headers=_headers(ALICE),
+    )
+    workflow_id = saved.json()["id"]
+    session_id = _session(db_uri, title="Queued run")
+    url = f"/v1/sessions/{session_id}/journal"
+    assert (
+        await client.post(
+            url,
+            json=_write(
+                "plan", {"name": "Queued plan", "steps": steps}, "plan-1", workflow_id=workflow_id
+            ),
+            headers=_runner(session_id),
+        )
+    ).status_code == 200
+
+    # Refused without text.
+    missing_text = await client.post(
+        url,
+        json=_write("status", {"status": "queued"}, "q-no-text", step="explore"),
+        headers=_runner(session_id),
+    )
+    assert missing_text.status_code == 400
+    assert "text is required for a queued status" in missing_text.text
+
+    # Refused with unfinished prerequisite.
+    not_ready = await client.post(
+        url,
+        json=_write(
+            "status",
+            {"status": "queued", "text": "Waiting for slot"},
+            "q-not-ready",
+            step="deploy",
+        ),
+        headers=_runner(session_id),
+    )
+    assert not_ready.status_code == 409
+    assert "step_not_ready" in not_ready.text and "explore" in not_ready.text
+
+    # Accepted with text once prerequisites are done, writes marker, and counts in workflow runs.
+    queued = await client.post(
+        url,
+        json=_write(
+            "status",
+            {"status": "queued", "text": "Waiting for deploy window"},
+            "q-ok",
+            step="explore",
+        ),
+        headers=_runner(session_id),
+    )
+    assert queued.status_code == 200, queued.text
+    assert queued.json()["content"]["status"] == "queued"
+    assert queued.json()["content"]["text"] == "Waiting for deploy window"
+
+    runs = (await client.get(f"/v1/workflows/{workflow_id}/runs", headers=_headers(ALICE))).json()[
+        "data"
+    ]
+    assert runs[0]["progress"] == {
+        "total": 2,
+        "started": 0,
+        "queued": 1,
+        "done": 0,
+        "needs_input": 0,
+        "failed": 0,
+    }
+
+    items = SqlAlchemyConversationStore(db_uri).list_items(session_id, limit=50).data
+    task_markers = [
+        item.data.resource
+        for item in items
+        if item.type == "resource_event" and item.data.event_type == "session.journal.task"
+    ]
+    assert [(m.get("status"), m.get("text")) for m in task_markers] == [
+        ("queued", "Waiting for deploy window")
+    ]
