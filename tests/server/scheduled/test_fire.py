@@ -466,6 +466,9 @@ class FakeConversationStore:
     def get_conversation(self, conversation_id: str) -> _FakeConversation | None:
         return _FakeConversation(id=conversation_id, agent_id="ag_1")
 
+    def list_conversations(self, **_: Any) -> SimpleNamespace:
+        return SimpleNamespace(data=[], has_more=False, last_id=None)
+
 
 class FakePermissionStore:
     def __init__(
@@ -3529,7 +3532,12 @@ class _ExistingConversationStore(FakeConversationStore):
     def get_conversation(self, conversation_id: str) -> _FakeConversation | None:
         return self.existing.get(conversation_id)
 
-    def list_conversations(self, *, root_conversation_id: str, **_: Any) -> SimpleNamespace:
+    def list_conversations(
+        self, *, root_conversation_id: str | None = None, **kwargs: Any
+    ) -> SimpleNamespace:
+        if root_conversation_id is None:
+            # These fixtures have no discoverable leads. Placement tests use the SQL store.
+            return super().list_conversations(**kwargs)
         tree = [
             c for c in self.existing.values() if c.root_conversation_id == root_conversation_id
         ]
