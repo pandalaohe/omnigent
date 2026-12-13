@@ -85,7 +85,7 @@ def test_quota_lines_save_and_preview(
     page.set_viewport_size({"width": width, "height": 900})
     page.goto(f"{appearance_url}/settings/general#session-choice")
     section = page.get_by_role("region", name="Session routing settings")
-    section.get_by_text("Limits", exact=True).click()
+    section.locator("summary", has_text="Legacy pool limits and current readings").click()
     expect(section.get_by_text("Warn: 12%", exact=True)).to_be_visible()
     stop = section.get_by_role("spinbutton", name="Coding plan stop percent")
     stop.fill("2")
