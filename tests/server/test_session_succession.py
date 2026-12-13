@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import tempfile
 import time
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
@@ -1337,6 +1338,7 @@ async def test_late_claude_clear_delivers_note_and_resets_rotation(
     runner: _FakeRunnerClient,
     wake: AsyncMock,
     tmp_path: Path,
+    request: pytest.FixtureRequest,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from omnigent.entities import CompactionData
@@ -1384,9 +1386,10 @@ async def test_late_claude_clear_delivers_note_and_resets_rotation(
         )
     assert auto_rotation_for(store.get_conversation(old), store).rotation_pending
     assert auto_rotation_for(store.get_conversation(old), store).compactions == 4
-    monkeypatch.setattr(
-        "omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "bridges"
-    )
+    # A worker's pytest basetemp can be outside the runtime's trusted temp directory.
+    bridges = tempfile.TemporaryDirectory(prefix="succession-")
+    request.addfinalizer(bridges.cleanup)
+    monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", Path(bridges.name))
     bridge_dir = prepare_bridge_dir(old, bridge_id="bridge_shared", workspace=tmp_path)
     state = await forwarder._ensure_hook_state(bridge_dir, start_at_end=False, session_id=old)
     assert (
