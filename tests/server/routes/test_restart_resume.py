@@ -264,3 +264,38 @@ def test_a_client_cannot_write_the_restart_resume_marker() -> None:
 
     with pytest.raises(OmnigentError):
         _reject_server_reserved_label_seed({restart_resume.RESTART_RESUME_LABEL: "{}"})
+
+
+def test_the_marker_never_reaches_a_client_snapshot() -> None:
+    labels = orchestration._labels_for_viewer(
+        {restart_resume.RESTART_RESUME_LABEL: "{}", "omni_project": "x"}, None
+    )
+    assert restart_resume.RESTART_RESUME_LABEL not in labels
+    assert labels["omni_project"] == "x"
+
+
+async def test_a_session_that_moved_hosts_is_not_marked(
+    store: SqlAlchemyConversationStore,
+) -> None:
+    moved = store.create_conversation(  # a row now on another host
+        host_id=_OTHER_HOST, workspace="/tmp/ws"
+    )
+    store.set_runner_id(moved.id, _OTHER_RUNNER)
+    store.set_session_live_status(moved.id, "running")
+    sessions._session_status_cache[moved.id] = "running"
+    snapshot = _RelayStatusSnapshot(
+        live_status="running",
+        kind="default",
+        parent_conversation_id=None,
+        runner_id=_RUNNER,
+        host_id=_HOST,
+        updated_at=now_epoch(),
+    )
+
+    await orchestration._runner_disconnect_requires_failure(
+        moved.id,
+        store,
+        origin="runner_disconnected_mid_turn",
+        snapshot=snapshot,
+    )
+    assert restart_resume.restart_resume_pending(_reload(store, moved)) is None

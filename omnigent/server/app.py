@@ -8174,6 +8174,15 @@ def create_app(
                         return
                     if fresh.pending_elicitation_count:
                         return
+                    if _session_status_cache.get(fresh.id, fresh.live_status) in (
+                        "running",
+                        "waiting",
+                    ):
+                        # A newer turn already owns the session; the episode is stale.
+                        await asyncio.to_thread(
+                            clear_restart_resume, conversation_store, fresh.id, expected=resume
+                        )
+                        return
                     # A queued user input is the newer intent and resumes the turn itself.
                     queued = await asyncio.to_thread(
                         conversation_store.list_pending_inputs, fresh.id
@@ -8195,15 +8204,18 @@ def create_app(
                         trigger="host_restart_resume",
                     )
                     response.raise_for_status()
-                    # Consume only after a successful dispatch: a failed attempt
-                    # keeps the marker for the next connect (bounded by attempts).
-                    await asyncio.to_thread(
-                        clear_restart_resume, conversation_store, fresh.id, expected=resume
-                    )
+                    recovery_turn = response.json().get("recovery_turn")
+                    started = recovery_turn in {"recovery_prompt", "history_resume"}
+                    if started:
+                        # Consume only a continuation that actually started: a
+                        # deferral keeps the episode for the next connect.
+                        await asyncio.to_thread(
+                            clear_restart_resume, conversation_store, fresh.id, expected=resume
+                        )
                     _logger.info(
-                        "Resumed session %s after its host restarted (recovery=%s)",
+                        "Resume after host restart for session %s: recovery=%s",
                         fresh.id,
-                        response.json().get("recovery_turn"),
+                        recovery_turn,
                     )
                 except Exception:  # one session cannot abort the reconnect
                     _logger.warning(

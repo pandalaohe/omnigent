@@ -3011,6 +3011,7 @@ def _labels_for_viewer(labels: dict[str, str], user_id: str | None) -> dict[str,
         canonical bare keys, and server-secret keys removed.
     """
     labels = drop_server_secret_labels(labels)
+    from omnigent.server.restart_resume import RESTART_RESUME_LABEL
     from omnigent.stores.conversation_store import (
         FAMILY_PIN_LABEL_PREFIX,
         LOOP_TIMER_LABEL_PREFIX,
@@ -3033,6 +3034,8 @@ def _labels_for_viewer(labels: dict[str, str], user_id: str | None) -> dict[str,
         and not k.startswith(f"{MUTED_LABEL_KEY}.")
         and k != MANAGED_REPO_LABEL_KEY
         and not k.startswith(f"{MANAGED_REPO_LABEL_KEY}.")
+        # Server-owned: an older client copies snapshot labels into a create.
+        and k != RESTART_RESUME_LABEL
     }
     if my_pin is not None:
         cleaned[PINNED_LABEL_KEY] = my_pin
@@ -14940,7 +14943,16 @@ async def _runner_disconnect_requires_failure(
                 else await asyncio.to_thread(conversation_store.get_conversation, session_id)
             )
             if isinstance(row, Conversation):
-                host_id = row.host_id
+                # The outage host, not a host the session may have moved to
+                # during the disconnect grace.
+                outage_host_id = conv.host_id if isinstance(conv, _RelayStatusSnapshot) else None
+                if (
+                    outage_host_id is not None
+                    and row.host_id is not None
+                    and row.host_id != outage_host_id
+                ):
+                    return decision in ("failed_mid_turn", "failed_before_start")
+                host_id = outage_host_id or row.host_id
                 if host_id is None:
                     host_id = await asyncio.to_thread(effective_host_id, conversation_store, row)
                 await asyncio.to_thread(
