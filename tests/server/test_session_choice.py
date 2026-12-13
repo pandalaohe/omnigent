@@ -4043,3 +4043,241 @@ async def test_r2_3_scoped_get_reports_pinned_refusal_matching_strict_admission(
             assert body["project"]["override"] == {"pin": "p-b"}
             assert body["selection"] is None
             assert body["resolvedRow"] is None
+
+
+def test_cxrouter_live_route_meters_on_official_and_falls_back_to_krill():
+    from omnigent.host.cxrouter_live_route import LiveRoute
+    from omnigent.server.session_choice import link_closed
+
+    settings = parse_session_choice(
+        {
+            "schemaVersion": 2,
+            "enabled": True,
+            "workTypes": [{"id": "debug", "label": "Debug"}],
+            "codexRoutePools": {
+                "cxrouter": "krill",
+                "krill": "krill",
+                "official": "codex-pro",
+            },
+            "limits": {
+                "krill": {"reserve": {"mode": "total", "window": "card", "pct": 4.0}},
+                "codex-pro": {"reserve": {"mode": "daily", "window": "7d", "pct": 14.0}},
+            },
+            "presets": [
+                {
+                    "id": "p-sol",
+                    "name": "Sol",
+                    "links": [{"agent": "codex-native", "model": "cxrouter/gpt-6.2-sol"}],
+                }
+            ],
+            "hosts": {
+                "host-a": {
+                    "debug": [
+                        [
+                            {
+                                "preset": "p-sol",
+                                "links": [
+                                    {"agent": "codex-native", "model": "cxrouter/gpt-6.2-sol"}
+                                ],
+                            }
+                        ]
+                    ]
+                }
+            },
+            "limitRules": [],
+        }
+    )
+    krill_below = UsageAccountView(
+        id="krill",
+        kind="account",
+        display_name="Krill",
+        state="ok",
+        freshness="fresh",
+        windows=[
+            UsageWindowView(
+                id="card",
+                kind="other",
+                remaining_pct=1.14,
+                resets_at=NOW + 4 * 86400,
+                state="ok",
+            )
+        ],
+    )
+    krill_ok = UsageAccountView(
+        id="krill",
+        kind="account",
+        display_name="Krill",
+        state="ok",
+        freshness="fresh",
+        windows=[
+            UsageWindowView(
+                id="card",
+                kind="other",
+                remaining_pct=50.0,
+                resets_at=NOW + 4 * 86400,
+                state="ok",
+            )
+        ],
+    )
+    official_ok = UsageAccountView(
+        id="codex-pro",
+        kind="account",
+        display_name="Official",
+        state="ok",
+        freshness="fresh",
+        windows=[
+            UsageWindowView(
+                id="7d",
+                kind="weekly",
+                remaining_pct=95.0,
+                window_minutes=7 * 1440,
+                resets_at=NOW + 6 * 86400,
+                state="ok",
+            )
+        ],
+    )
+    official_at_line = UsageAccountView(
+        id="codex-pro",
+        kind="account",
+        display_name="Official",
+        state="ok",
+        freshness="fresh",
+        windows=[
+            UsageWindowView(
+                id="7d",
+                kind="weekly",
+                remaining_pct=10.0,
+                window_minutes=7 * 1440,
+                resets_at=NOW + 86400,
+                state="ok",
+            )
+        ],
+    )
+    live = LiveRoute("official", ("official", "krill"), NOW)
+    base_req = ChoiceRequest(
+        OWNER,
+        "host-a",
+        products={"codex-native": "codex"},
+        harnesses={"codex-native": "codex-native"},
+        codex_relay_route=live,
+    )
+    link = Link(agent="codex-native", model="cxrouter/gpt-6.2-sol")
+    work = settings.work_types[0]
+
+    # 1. Official fresh + ok -> admitted on codex-pro while krill is below 4%.
+    picked = choose(
+        settings,
+        "debug",
+        base_req,
+        {"krill": krill_below, "codex-pro": official_ok},
+        {},
+        {},
+        {},
+        {},
+        now=NOW,
+    )
+    assert (picked.outcome, picked.pool) == ("pick", "codex-pro")
+    assert not link_closed(
+        settings,
+        work,
+        link,
+        base_req,
+        {"krill": krill_below, "codex-pro": official_ok},
+        {},
+        {},
+        NOW,
+    )
+
+    # 2. Official at line + krill below line -> falls back to krill and skips reserve.
+    both_reserved = choose(
+        settings,
+        "debug",
+        base_req,
+        {"krill": krill_below, "codex-pro": official_at_line},
+        {},
+        {},
+        {},
+        {},
+        now=NOW,
+    )
+    assert both_reserved.outcome == "hold"
+    assert both_reserved.pool == "krill"
+    assert [(s.why, s.pool, s.until) for s in both_reserved.skipped] == [
+        ("reserve", "krill", NOW + 4 * 86400)
+    ]
+    assert link_closed(
+        settings,
+        work,
+        link,
+        base_req,
+        {"krill": krill_below, "codex-pro": official_at_line},
+        {},
+        {},
+        NOW,
+    )
+
+    # 3. Official at line + krill ok -> falls back and admits on krill.
+    fallback_admit = choose(
+        settings,
+        "debug",
+        base_req,
+        {"krill": krill_ok, "codex-pro": official_at_line},
+        {},
+        {},
+        {},
+        {},
+        now=NOW,
+    )
+    assert (fallback_admit.outcome, fallback_admit.pool) == ("pick", "krill")
+
+    # 4. Stale/unknown or unmapped live route -> today's behaviour (judges krill).
+    for req in (
+        replace(base_req, codex_relay_route=None),
+        replace(base_req, codex_relay_route=LiveRoute("unmapped", ("unmapped", "krill"), NOW)),
+    ):
+        unchanged = choose(
+            settings,
+            "debug",
+            req,
+            {"krill": krill_below, "codex-pro": official_ok},
+            {},
+            {},
+            {},
+            {},
+            now=NOW,
+        )
+        assert unchanged.outcome == "hold"
+        assert unchanged.pool == "krill"
+        assert [(s.why, s.pool) for s in unchanged.skipped] == [("reserve", "krill")]
+
+    # 5. Live pool ok on quota but on cooldown -> skipped on codex-pro without bypassing.
+    cooled = choose(
+        settings,
+        "debug",
+        base_req,
+        {"krill": krill_ok, "codex-pro": official_ok},
+        {},
+        {},
+        {"codex-pro": NOW + 300},
+        {},
+        now=NOW,
+    )
+    assert cooled.outcome == "hold"
+    assert cooled.pool == "codex-pro"
+    assert [(s.why, s.pool) for s in cooled.skipped] == [("cooldown", "codex-pro")]
+
+    # 6. Balance strategy evaluates official reading when admitted on official.
+    balanced_settings = settings.model_copy(update={"strategy": "balance"})
+    balanced_pick = choose(
+        balanced_settings,
+        "debug",
+        base_req,
+        {"krill": krill_below, "codex-pro": official_ok},
+        {},
+        {},
+        {},
+        {},
+        now=NOW,
+    )
+    assert (balanced_pick.outcome, balanced_pick.pool) == ("pick", "codex-pro")
+    assert balanced_pick.warnings == ()

@@ -1863,17 +1863,17 @@ async def test_capacity_report_does_not_consume_the_same_turns_quota_receipt(quo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("model", "host_owner", "age", "expected_label"),
+    ("model", "host_owner", "age", "expected_pool"),
     [
-        ("test-model", RESERVED_USER_LOCAL, 0, None),
+        ("test-model", RESERVED_USER_LOCAL, 0, "pool-0"),
         ("cxrouter/test-model", RESERVED_USER_LOCAL, 0, "pool-1"),
-        ("krill/test-model", RESERVED_USER_LOCAL, 0, None),
-        ("cxrouter/test-model", "another-owner", 0, None),
-        ("cxrouter/test-model", RESERVED_USER_LOCAL, 151, None),
+        ("krill/test-model", RESERVED_USER_LOCAL, 0, "pool-0"),
+        ("cxrouter/test-model", "another-owner", 0, "pool-0"),
+        ("cxrouter/test-model", RESERVED_USER_LOCAL, 151, "pool-0"),
     ],
 )
 async def test_pool_label_follows_the_relay_live_route(
-    choice_env, monkeypatch, model, host_owner, age, expected_label
+    choice_env, monkeypatch, model, host_owner, age, expected_pool
 ):
     from omnigent.host.cxrouter_live_route import LiveRoute
 
@@ -1922,9 +1922,8 @@ async def test_pool_label_follows_the_relay_live_route(
     created = await create(env)
     assert created.status_code == 201, created.text
     choice = created.json()["session_choice"]
-    # Selection and limits keep the document's pool; only the label follows the relay.
-    assert choice["pool"] == "pool-0"
-    assert choice.get("poolLabel") == expected_label
+    assert choice["pool"] == expected_pool
+    assert "poolLabel" not in choice
 
 
 @pytest.mark.asyncio
@@ -6290,3 +6289,208 @@ async def test_r2_5_empty_choice_reason_admitted_automatically_reports_session_c
     )
     assert named.status_code == 201, named.text
     assert named.json()["choice_source"] == "explicit_agent"
+
+
+@pytest.mark.asyncio
+async def test_cxrouter_create_admits_on_official_and_falls_back_to_krill_when_at_line(
+    choice_env, monkeypatch
+):
+    from omnigent.host.cxrouter_live_route import LiveRoute
+    from tests.server.test_agent_quota import usage_report
+
+    env = choice_env
+    owner = RESERVED_USER_LOCAL
+    now = time.time()
+    codex = await create_test_agent(
+        env.client,
+        name="cxrouter-codex",
+        executor={"type": "omnigent", "config": {"harness": "codex-native"}},
+        include_llm=False,
+    )
+    env.settings["codexRoutePools"] = {
+        "cxrouter": "krill",
+        "krill": "krill",
+        "official": "codex-pro",
+    }
+    env.settings["limits"] = {
+        "krill": {"reserve": {"mode": "total", "window": "card", "pct": 4.0}},
+        "codex-pro": {"reserve": {"mode": "daily", "window": "7d", "pct": 14.0}},
+    }
+    link = {"agent": codex["id"], "model": "cxrouter/gpt-6.2-sol"}
+    env.settings["presets"][0]["links"] = [link]
+    env.settings["hosts"][HOST]["work"] = [[{"links": [link]}]]
+    saved = env.prefs.replace_session_choice(
+        owner, env.settings, env.prefs.session_choice(owner)["revision"]
+    )
+    assert saved is not None
+
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.helpers._resolve_harness_impl",
+        lambda *args, **kwargs: "codex-native",
+    )
+    env.app.state.agent_quota_service.report_account(
+        owner,
+        "krill",
+        usage_report(
+            account_product="codex",
+            observed_at=now,
+            windows=[
+                {
+                    "id": "card",
+                    "kind": "other",
+                    "percent_used": 98.86,
+                    "resets_at": now + 4 * 86400,
+                }
+            ],
+        ),
+        now=now,
+    )
+    env.app.state.agent_quota_service.report_account(
+        owner,
+        "codex-pro",
+        usage_report(
+            account_product="codex",
+            observed_at=now,
+            windows=[
+                {
+                    "id": "7d",
+                    "kind": "weekly",
+                    "percent_used": 0.0,
+                    "window_minutes": 7 * 1440,
+                    "resets_at": now + 6 * 86400,
+                }
+            ],
+        ),
+        now=now,
+    )
+    monkeypatch.setattr(
+        env.app.state,
+        "host_registry",
+        SimpleNamespace(
+            get=lambda hid: (
+                SimpleNamespace(
+                    hello=SimpleNamespace(configured_harnesses=None),
+                    owner=owner,
+                    codex_relay_route=(
+                        time.monotonic(),
+                        LiveRoute("official", ("official", "krill"), now),
+                    ),
+                )
+                if hid == HOST
+                else None
+            )
+        ),
+    )
+
+    admitted = await create(env)
+    assert admitted.status_code == 201, admitted.text
+    choice = admitted.json()["session_choice"]
+    assert choice["outcome"] == "pick"
+    assert choice["pool"] == "codex-pro"
+    assert choice["legacyChecks"]["pool"] == "codex-pro"
+    assert "poolLabel" not in choice
+    created_row = env.store.get_conversation(admitted.json()["id"])
+    assert created_row is not None
+    assert choice_record(created_row)["pool"] == "codex-pro"
+    assert created_row.labels[SLOT_LABEL].startswith(f"admitted@{HOST}@codex-pro@")
+
+    # Official hits reserve while krill is also below 4% -> held on krill reserve.
+    env.app.state.agent_quota_service.report_account(
+        owner,
+        "codex-pro",
+        usage_report(
+            account_product="codex",
+            observed_at=now + 1,
+            windows=[
+                {
+                    "id": "7d",
+                    "kind": "weekly",
+                    "percent_used": 90.0,
+                    "window_minutes": 7 * 1440,
+                    "resets_at": now + 86400,
+                }
+            ],
+        ),
+        now=now + 1,
+    )
+    held = await create(env)
+    assert held.status_code == 201, held.text
+    held_choice = held.json()["session_choice"]
+    assert held_choice["outcome"] == "hold"
+    assert held_choice["pool"] == "krill"
+    assert held_choice["reason"] == "reserve"
+    assert held_choice["legacyChecks"]["pool"] == "krill"
+    assert "poolLabel" not in held_choice
+    assert held_choice["skipped"][0]["why"] == "reserve"
+
+    # Official at reserve while krill is healthy -> admitted on krill without poolLabel.
+    env.app.state.agent_quota_service.report_account(
+        owner,
+        "krill",
+        usage_report(
+            account_product="codex",
+            observed_at=now + 2,
+            windows=[
+                {
+                    "id": "card",
+                    "kind": "other",
+                    "percent_used": 20.0,
+                    "resets_at": now + 4 * 86400,
+                }
+            ],
+        ),
+        now=now + 2,
+    )
+    krill_admitted = await create(env)
+    assert krill_admitted.status_code == 201, krill_admitted.text
+    krill_choice = krill_admitted.json()["session_choice"]
+    assert krill_choice["outcome"] == "pick"
+    assert krill_choice["pool"] == "krill"
+    assert krill_choice["legacyChecks"]["pool"] == "krill"
+    assert "poolLabel" not in krill_choice
+
+    # Named choice also respects live route first and falls back when official is at reserve.
+    env.app.state.agent_quota_service.report_account(
+        owner,
+        "codex-pro",
+        usage_report(
+            account_product="codex",
+            observed_at=now + 3,
+            windows=[
+                {
+                    "id": "7d",
+                    "kind": "weekly",
+                    "percent_used": 0.0,
+                    "window_minutes": 7 * 1440,
+                    "resets_at": now + 6 * 86400,
+                }
+            ],
+        ),
+        now=now + 3,
+    )
+    env.app.state.agent_quota_service.report_account(
+        owner,
+        "krill",
+        usage_report(
+            account_product="codex",
+            observed_at=now + 3,
+            windows=[
+                {
+                    "id": "card",
+                    "kind": "other",
+                    "percent_used": 98.86,
+                    "resets_at": now + 4 * 86400,
+                }
+            ],
+        ),
+        now=now + 3,
+    )
+    named_ok = await create(
+        env,
+        agent_id=codex["id"],
+        model_override="cxrouter/gpt-6.2-sol",
+        choice_reason="need sol",
+    )
+    assert named_ok.status_code == 201, named_ok.text
+    assert named_ok.json()["session_choice"]["pool"] == "codex-pro"
+    assert named_ok.json()["session_choice"]["legacyChecks"]["pool"] == "codex-pro"

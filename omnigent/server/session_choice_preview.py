@@ -18,17 +18,17 @@ from omnigent.server.session_choice import (
     SessionChoice,
     WorkType,
     _candidate_link,
-    _filter_link,
+    _pool_limits_for,
     active_on,
     candidate_lines,
     evaluate_binding_caps,
+    evaluate_candidate_link,
     floor_off_active,
     needs_route_model,
     ordered_links,
     parse_session_choice,
     paused_summary,
     peek_state_for,
-    pool_limits,
     pool_of,
     resolve_binding_caps,
     resolve_work_type,
@@ -359,12 +359,22 @@ async def candidate_preview(
     cooldowns = {
         pool: until for (user, pool), until in state_for(app).cooldowns.items() if user == owner
     }
-    failure = _filter_link(
+    failure, judged_pool, judged_raw_pool, lines = evaluate_candidate_link(
         settings, work, link, context, readings, running, floors, cooldowns, now
     )
     host_row = await asyncio.to_thread(app.state.host_store.get_host, host)
     offline = host_row is None or not host_is_live(host_row)
-    lines = candidate_lines(settings, link, context, readings, floors, now)
+    if not lines:
+        lines = candidate_lines(
+            settings,
+            link,
+            context,
+            readings,
+            floors,
+            now,
+            pool_override=judged_pool,
+            raw_pool_override=judged_raw_pool,
+        )
     unknown = any(line.state == "unknown" for _, line in lines) or (
         link._model_resolution is not None
         and link._model_resolution.outcome in {"missing", "unverified"}
@@ -419,11 +429,14 @@ async def candidate_preview(
             now=now,
         ),
         "legacyChecks": {
-            "pool": pool_of(
-                settings, link, context.products.get(agent_id), context.provider_groups
-            ),
-            "limits": pool_limits(
-                settings, link, context.products.get(agent_id), context.provider_groups
+            "pool": judged_pool,
+            "limits": _pool_limits_for(
+                settings,
+                link,
+                context.products.get(agent_id),
+                context.provider_groups,
+                pool=judged_pool,
+                raw_pool=judged_raw_pool,
             ),
             "linkMaxRunning": link.max_running,
         },
@@ -791,6 +804,7 @@ async def scoped_choice_diagnostics(
                 choice_request,
                 running,
                 now,
+                pool_override=choice.pool,
             )
             selection.update(selected_receipt)
             resolved_row = {
@@ -820,11 +834,18 @@ async def scoped_choice_diagnostics(
                     choice_request,
                     running,
                     now,
+                    pool_override=item.pool,
                 ),
                 "lines": [
                     asdict(line)
                     for _, line in candidate_lines(
-                        settings, item.link, choice_request, readings, floors, now
+                        settings,
+                        item.link,
+                        choice_request,
+                        readings,
+                        floors,
+                        now,
+                        pool_override=item.pool,
                     )
                 ],
             }
