@@ -972,6 +972,15 @@ def create_sessions_router(
             raise OmnigentError("Peer messaging is not configured", code=ErrorCode.INTERNAL_ERROR)
         return await peer_routes.send(**kwargs)
 
+    from omnigent.server.routes.sessions.routes_search import register_search_routes
+
+    register_search_routes(
+        router,
+        conversation_store=conversation_store,
+        auth_provider=auth_provider,
+        permission_store=permission_store,
+    )
+
     clear_session_into_fresh_session = register_core_routes(
         router,
         conversation_store=conversation_store,

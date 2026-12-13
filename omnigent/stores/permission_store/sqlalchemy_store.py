@@ -31,6 +31,7 @@ from omnigent.db.db_models import (
     SqlScheduledTask,
     SqlScheduledTaskShare,
     SqlSessionPermission,
+    SqlSessionSearchIndex,
     SqlUser,
     SqlWorkflow,
     SqlWorkflowShare,
@@ -109,6 +110,29 @@ _RESOLVE_ACCESS_CACHE_TTL_ENV = "OMNIGENT_ACL_RESOLVE_CACHE_TTL_S"
 _DEFAULT_RESOLVE_ACCESS_CACHE_TTL_S = 5.0
 _RESOLVE_ACCESS_CACHE_MAX_ENTRIES_ENV = "OMNIGENT_ACL_RESOLVE_CACHE_MAX_ENTRIES"
 _DEFAULT_RESOLVE_ACCESS_CACHE_MAX_ENTRIES = 50_000
+
+
+def _sync_search_index_owner_after_revoke(session: Session, conversation_id: str) -> None:
+    workspace_id = current_workspace_id()
+    next_owner = session.scalar(
+        select(SqlSessionPermission.user_id)
+        .where(
+            SqlSessionPermission.workspace_id == workspace_id,
+            SqlSessionPermission.conversation_id == conversation_id,
+            SqlSessionPermission.level >= LEVEL_OWNER,
+        )
+        .order_by(SqlSessionPermission.user_id.asc())
+        .limit(1)
+    )
+    owner_val = None if next_owner in (None, RESERVED_USER_LOCAL) else next_owner
+    session.execute(
+        update(SqlSessionSearchIndex)
+        .where(
+            SqlSessionSearchIndex.workspace_id == workspace_id,
+            SqlSessionSearchIndex.session_id == conversation_id,
+        )
+        .values(owner_id=owner_val)
+    )
 
 
 def _resolve_access_cache_ttl_s() -> float:
@@ -771,6 +795,16 @@ class SqlAlchemyPermissionStore(PermissionStore):
                 ).scalar_one()
             if granted_level < 2:
                 _clear_annotation_receiver(session, user_id, conversation_id)
+            if granted_level >= LEVEL_OWNER and user_id != RESERVED_USER_PUBLIC:
+                owner_val = None if user_id == RESERVED_USER_LOCAL else user_id
+                session.execute(
+                    update(SqlSessionSearchIndex)
+                    .where(
+                        SqlSessionSearchIndex.workspace_id == current_workspace_id(),
+                        SqlSessionSearchIndex.session_id == conversation_id,
+                    )
+                    .values(owner_id=owner_val)
+                )
             return granted_level
 
         granted_level = run_write_transaction(
@@ -820,9 +854,21 @@ class SqlAlchemyPermissionStore(PermissionStore):
             if dialect in ("postgresql", "cockroachdb"):
                 # ON CONFLICT DO NOTHING returns no row when a concurrent grant won.
                 inserted = session.execute(insert.returning(SqlSessionPermission.user_id))
-                return inserted.first() is not None
-            session.execute(insert)
-            return True
+                did_insert = inserted.first() is not None
+            else:
+                session.execute(insert)
+                did_insert = True
+            if did_insert and level >= LEVEL_OWNER and user_id != RESERVED_USER_PUBLIC:
+                owner_val = None if user_id == RESERVED_USER_LOCAL else user_id
+                session.execute(
+                    update(SqlSessionSearchIndex)
+                    .where(
+                        SqlSessionSearchIndex.workspace_id == current_workspace_id(),
+                        SqlSessionSearchIndex.session_id == conversation_id,
+                    )
+                    .values(owner_id=owner_val)
+                )
+            return did_insert
 
         written = run_write_transaction(
             self._session_immediate, "grant_permission_if_absent", write
@@ -847,6 +893,7 @@ class SqlAlchemyPermissionStore(PermissionStore):
             )
             if result.rowcount > 0:
                 _clear_annotation_receiver(session, user_id, conversation_id)
+                _sync_search_index_owner_after_revoke(session, conversation_id)
             return result.rowcount > 0
 
         deleted = run_write_transaction(
@@ -874,7 +921,11 @@ class SqlAlchemyPermissionStore(PermissionStore):
                     )
                 ),
             )
-            return result.rowcount > 0
+            if result.rowcount > 0:
+                if level >= LEVEL_OWNER:
+                    _sync_search_index_owner_after_revoke(session, conversation_id)
+                return True
+            return False
 
         deleted = run_write_transaction(
             self._session_immediate, "revoke_permission_at_level", write
@@ -985,6 +1036,17 @@ class SqlAlchemyPermissionStore(PermissionStore):
             )
             for conversation_id in conversation_ids:
                 _clear_annotation_receiver(session, from_user_id, conversation_id)
+            old_owner_val = None if from_user_id == RESERVED_USER_LOCAL else from_user_id
+            new_owner_val = None if to_user_id == RESERVED_USER_LOCAL else to_user_id
+            session.execute(
+                update(SqlSessionSearchIndex)
+                .where(
+                    SqlSessionSearchIndex.workspace_id == current_workspace_id(),
+                    SqlSessionSearchIndex.session_id.in_(conversation_ids),
+                    SqlSessionSearchIndex.owner_id == old_owner_val,
+                )
+                .values(owner_id=new_owner_val)
+            )
             return len(reassign_ids), True
 
         moved, changed = run_write_transaction(

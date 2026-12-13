@@ -3377,6 +3377,7 @@ async def test_agy_catalog_fitter_preserves_required_tools_for_real_catalog(
         "read_skill_file",
         "sys_session_send",
         "sys_session_list",
+        "sys_session_search",
         "sys_session_get_info",
         "sys_session_get_history",
         "sys_session_create",
@@ -3501,9 +3502,10 @@ async def test_agy_catalog_fitter_preserves_required_tools_for_real_catalog(
     baseline_child = _fit_agy_mcp_catalog(child_headless)
     assert len(child_fitted) == len(baseline_child)
     assert {tool["name"] for tool in child_fitted} == {tool["name"] for tool in baseline_child}
-    # The child headless catalog still fits with room to spare, so the keep-warm tools
-    # survive there; only the full catalog sits at the budget and drops them (above).
-    assert {"sys_keep_warm_read", "sys_keep_warm_update"} <= set(child_by_name)
+    # Adding core sys_session_search fills the 52 KB child headless catalog to capacity too,
+    # so optional settings tools (sys_keep_warm_*) are dropped while core tools survive.
+    assert not child_by_name.keys() & {"sys_keep_warm_read", "sys_keep_warm_update"}
+    assert "sys_session_search" in child_by_name
     assert "sys_agent_list" in child_by_name
     assert "sys_child_checkin" in child_by_name
     assert child_by_name["sys_os_read"]["description"] == ""

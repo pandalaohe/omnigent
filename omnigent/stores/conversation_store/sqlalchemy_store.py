@@ -1643,6 +1643,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             else cast(ColumnElement[Any], SqlConversation.id)
         )
         ensure_fts_table(self._conv_engine)
+        from omnigent.stores.conversation_store.search_index import SessionSearchStore
+
+        self.search_index = SessionSearchStore(self)
 
     @contextmanager
     def _host_admission_lease(self, host_id: str | None) -> Any:
@@ -1995,6 +1998,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                             level=grant.level,
                         )
                     )
+                session.flush()
+                self.search_index.sync_metadata_in_tx(
+                    session, current_workspace_id(), successor_id
+                )
 
         with self._host_admission_lease(source.host_id):
             successor_id = run_write_transaction(
@@ -2356,6 +2363,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                 meta_sess.flush()
                 if self._conv_engine is self._engine:
                     created = insert_conversation(meta_sess)
+                    meta_sess.flush()
+                    self.search_index.sync_metadata_in_tx(
+                        meta_sess,
+                        current_workspace_id(),
+                        new_id,
+                        fallback_owner_id=project_owner_user_id,
+                    )
                 else:
                     if ap_committed is None:
                         ap_committed = run_write_transaction(
@@ -3053,6 +3067,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                         session, conversation_id, replace(recovery, phase="stopped")
                     )
             _upsert_labels(session, conversation_id, stable_updates, stamp)
+            if self._conv_engine is self._engine:
+                self.search_index.sync_metadata_in_tx(
+                    session, current_workspace_id(), conversation_id
+                )
 
         if project_name and self._conv_engine is not self._engine:
 
@@ -7617,6 +7635,29 @@ class SqlAlchemyConversationStore(ConversationStore):
             if conv_row is not None:
                 conv_row.next_position = next_pos
 
+            if row_values and self._conv_engine is self._engine:
+                visible_msgs: list[tuple[str, str]] = []
+                max_vis_pos: int | None = None
+                for pos, fresh_item in fresh_items:
+                    if fresh_item.type == "message" and isinstance(fresh_item.data, MessageData):
+                        if fresh_item.data.is_meta:
+                            continue
+                        vis_text = extract_search_text(fresh_item)
+                        if vis_text.strip():
+                            visible_msgs.append((fresh_item.data.role, vis_text))
+                            max_vis_pos = pos if max_vis_pos is None else max(max_vis_pos, pos)
+                self.search_index.record_append_in_tx(
+                    session,
+                    workspace_id,
+                    conversation_id,
+                    item_delta=len(row_values),
+                    max_visible_position=max_vis_pos,
+                    initial_visible_messages=visible_msgs,
+                    updated_at=now
+                    if has_new_conversation_activity and not items[0].native_recovery
+                    else None,
+                )
+
             return persisted
 
         return run_write_transaction(
@@ -10096,6 +10137,22 @@ class SqlAlchemyConversationStore(ConversationStore):
                 ap_changed = True
             if ap_changed:
                 row.updated_at = now
+            if self._conv_engine is self._engine and (
+                ap_changed
+                or title is not None
+                or archived is not None
+                or set_labels
+                or remove_labels
+                or label_updates
+                or move_to_project is not None
+            ):
+                synced_ids: set[str] = {conversation_id}
+                for target in archive_targets:
+                    synced_ids.add(target.id)
+                ap_sess.flush()
+                ws_id = current_workspace_id()
+                for sid in sorted(synced_ids):
+                    self.search_index.sync_metadata_in_tx(ap_sess, ws_id, sid)
             labels = _fetch_labels(ap_sess, conversation_id)
             return (
                 row,
@@ -10611,6 +10668,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             _transfer_checkin_labels(ap_sess, old_id, new_id, now)
             if self._conv_engine is self._engine:
                 self._retarget_succession_tasks(ap_sess, old_id, new_id)
+                ap_sess.flush()
+                for moved_sid in moved_ids:
+                    self.search_index.sync_metadata_in_tx(ap_sess, workspace_id, moved_sid)
             ap_sess.add(
                 SqlSessionSuccession(
                     id=receipt_id,
@@ -11914,6 +11974,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             meta.git_branch = None
             if not keep_runner:
                 _bind_runner(meta, None)
+            if self._conv_engine is self._engine:
+                session.flush()
+                self.search_index.sync_metadata_in_tx(
+                    session, current_workspace_id(), conversation_id
+                )
             return meta
 
         meta = run_write_transaction(self._session_immediate, "clear_host_binding", write)
@@ -12233,6 +12298,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             if runner_id is not None:
                 _bind_runner(meta, runner_id)
                 meta.runner_last_seen = None
+            if self._conv_engine is self._engine:
+                session.flush()
+                self.search_index.sync_metadata_in_tx(
+                    session, current_workspace_id(), conversation_id
+                )
             return previous
 
         return run_write_transaction(self._session_immediate, "bind_profiled_host", write)
@@ -12497,6 +12567,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                 meta.git_branch = git_branch
             if worktree is not None or binding_changed:
                 meta.worktree = worktree
+            if self._conv_engine is self._engine:
+                session.flush()
+                self.search_index.sync_metadata_in_tx(
+                    session, current_workspace_id(), conversation_id
+                )
             return meta
 
         meta = run_write_transaction(self._session_immediate, "set_host_id", write)
@@ -12539,6 +12614,11 @@ class SqlAlchemyConversationStore(ConversationStore):
                     f"conversation {conversation_id!r} does not exist",
                 )
             meta.worktree = worktree
+            if self._conv_engine is self._engine:
+                session.flush()
+                self.search_index.sync_metadata_in_tx(
+                    session, current_workspace_id(), conversation_id
+                )
             return meta
 
         meta = run_write_transaction(self._session_immediate, "set_worktree", write)
@@ -13779,6 +13859,13 @@ class SqlAlchemyConversationStore(ConversationStore):
             meta_sess.flush()
             if self._conv_engine is self._engine:
                 new_conv = insert_ap(meta_sess)
+                meta_sess.flush()
+                self.search_index.sync_metadata_in_tx(
+                    meta_sess,
+                    current_workspace_id(),
+                    new_conv_id,
+                    fallback_owner_id=created_by,
+                )
             else:
                 if ap_committed is None:
                     ap_committed = run_write_transaction(
@@ -14231,6 +14318,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 expected_owned_counts=verified_counts,
                 allowed_row_hashes=allowed_hashes,
             )
+            if self._conv_engine is self._engine and retention_guard is None:
+                self.search_index.delete_sessions_in_tx(ap_sess, workspace_id, subtree_ids)
             cleaned_omnigent_atomically = False
             if retention_guard is not None and verified_counts is not None:
                 # Capture host_ids BEFORE deleting omnigent_conversation_metadata so
@@ -14358,6 +14447,21 @@ class SqlAlchemyConversationStore(ConversationStore):
                     ap_sess.flush()
                     for host in ap_hosts:
                         delete_unused_host_in_session(ap_sess, host)
+
+                if self.search_index.enabled:
+                    snap = retention_guard.member_index_snapshot
+                    expected_cold_ids = {uuid_to_bytes(sid).hex() for sid in subtree_ids}
+                    if (
+                        snap is None
+                        or getattr(snap, "workspace_id", None) != workspace_id
+                        or uuid_to_bytes(str(getattr(snap, "session_id", ""))).hex()
+                        not in expected_cold_ids
+                    ):
+                        raise RetentionGuardError(
+                            "missing_index_snapshot",
+                            "Cold search index snapshot missing or mismatched for guarded delete",
+                        )
+                    self.search_index.mark_member_cold_in_tx(ap_sess, snap)
 
                 cleaned_omnigent_atomically = True
             return subtree_ids, retained_tasks, cleaned_omnigent_atomically

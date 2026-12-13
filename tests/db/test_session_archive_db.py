@@ -240,6 +240,7 @@ async def test_db_archive_identity_pack_delete_shared_and_restore(
     from omnigent.server.session_archive_tables import RetentionDeleteGuard
 
     cutoff = _utc(2026, 10, 1)
+    _, _, snapshots = archive.load_pack_digests_and_snapshots(record)
     for remaining in ([child.id, root.id], [root.id]):
         target_id = remaining[0]
         norm_target = normalize_root_id(target_id)
@@ -253,6 +254,7 @@ async def test_db_archive_identity_pack_delete_shared_and_restore(
             expected_owned_digest=record.member_owned_digests[norm_target],
             packed_row_hashes=record.packed_row_hashes,
             io_lock_factory=archive.io_lock,
+            member_index_snapshot=snapshots[norm_target],
         )
         assert await store.delete_conversation(target_id, retention_guard=guard)
         for bkey in guard.deleted_blob_keys:

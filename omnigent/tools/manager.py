@@ -54,6 +54,7 @@ from omnigent.tools.builtins import (
     SysSessionListTool,
     SysSessionOpenTool,
     SysSessionRenameTool,
+    SysSessionSearchTool,
     SysSessionSendTool,
     SysSessionShareTool,
     SysSessionUnarchiveTool,
@@ -668,6 +669,7 @@ class ToolManager:
             self._tools[SysSessionMessageTool.name()] = SysSessionMessageTool()
         # Read-only discovery tools: always available.
         self._tools[SysSessionListTool.name()] = SysSessionListTool()
+        self._tools[SysSessionSearchTool.name()] = SysSessionSearchTool()
         self._tools[SysSessionGetHistoryTool.name()] = SysSessionGetHistoryTool()
         self._tools[SysSessionGetInfoTool.name()] = SysSessionGetInfoTool()
         self._tools[SysSessionGetStartupObservationV1Tool.name()] = (

@@ -281,6 +281,7 @@ from omnigent.stores.conversation_store import (
     SessionConnectivity,
     runner_seen_is_fresh,
 )
+from omnigent.stores.conversation_store.search_index import SessionSearchRefresher
 from omnigent.stores.global_instructions_store import GlobalInstructionsStore
 from omnigent.stores.host_model_catalog_cache_store import HostModelCatalogCacheStore
 from omnigent.stores.host_store import HostStore
@@ -3471,6 +3472,10 @@ def create_app(
         if session_retention is not None:
             await session_retention.start()
 
+        session_search_refresher = getattr(app_inst.state, "session_search_refresher", None)
+        if session_search_refresher is not None:
+            await session_search_refresher.start()
+
         peer_sweeper = getattr(app_inst.state, "peer_sweeper", None)
         if peer_sweeper is not None:
             await peer_sweeper.start(app_inst)
@@ -3668,6 +3673,9 @@ def create_app(
             await attachment_archive_cleanup.shutdown()
             if session_retention is not None:
                 await session_retention.shutdown()
+            session_search_refresher = getattr(app_inst.state, "session_search_refresher", None)
+            if session_search_refresher is not None:
+                await session_search_refresher.shutdown()
             metrics_publish_task.cancel()
             with suppress(asyncio.CancelledError):
                 await metrics_publish_task
@@ -6923,6 +6931,7 @@ def create_app(
             artifact_store=artifact_store,
         )
         app.state.session_retention = session_retention
+        app.state.session_search_refresher = SessionSearchRefresher(conversation_store)
         app.include_router(
             create_session_archive_router(
                 session_retention,

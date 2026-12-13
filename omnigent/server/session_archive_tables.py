@@ -68,6 +68,7 @@ class RetentionDeleteGuard:
     packed_row_hashes: frozenset[str]
     deleted_blob_keys: set[str] = field(default_factory=set)
     io_lock_factory: Callable[[], AbstractContextManager[None]] | None = None
+    member_index_snapshot: Any | None = None
 
 
 @dataclass(frozen=True)
@@ -252,6 +253,7 @@ SESSION_TABLES: dict[str, TableRule] = {
     ),
     # ── OmnigentBase (stays — aggregates, task board, memories) ───────────
     "memories": TableRule(selectors=(), disposition="stays", base="omnigent"),
+    "session_search_index": TableRule(selectors=(), disposition="stays", base="omnigent"),
     "task_board_sources": TableRule(selectors=(), disposition="stays", base="omnigent"),
     "task_board_items": TableRule(selectors=(), disposition="stays", base="omnigent"),
     "task_board_history": TableRule(selectors=(), disposition="stays", base="omnigent"),

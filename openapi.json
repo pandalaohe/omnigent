@@ -4713,6 +4713,143 @@
         "title": "CodexPermissionObservation",
         "type": "object"
       },
+      "ColdSessionDetailResponse": {
+        "description": "Preserved cold-archive index summary returned by `GET /v1/sessions/cold/{root_id}`.",
+        "properties": {
+          "agent_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Name"
+          },
+          "archive_month": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Archive Month"
+          },
+          "archived_at": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Archived At"
+          },
+          "created_at": {
+            "format": "int64",
+            "title": "Created At",
+            "type": "integer"
+          },
+          "digest_text": {
+            "default": "",
+            "title": "Digest Text",
+            "type": "string"
+          },
+          "git_branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Git Branch"
+          },
+          "host_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host Id"
+          },
+          "labels_text": {
+            "default": "",
+            "title": "Labels Text",
+            "type": "string"
+          },
+          "member_count": {
+            "default": 1,
+            "format": "int64",
+            "title": "Member Count",
+            "type": "integer"
+          },
+          "object": {
+            "const": "cold_session_detail",
+            "default": "cold_session_detail",
+            "title": "Object",
+            "type": "string"
+          },
+          "packed_at": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Packed At"
+          },
+          "project": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project"
+          },
+          "root_id": {
+            "title": "Root Id",
+            "type": "string"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "int64",
+            "title": "Updated At",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "session_id",
+          "root_id",
+          "title",
+          "created_at",
+          "updated_at"
+        ],
+        "title": "ColdSessionDetailResponse",
+        "type": "object"
+      },
       "CommentBody": {
         "additionalProperties": false,
         "properties": {
@@ -11321,7 +11458,7 @@
       "PreviewSessionArchiveRequest": {
         "description": "Optional body for `POST /v1/session-archive/preview`.",
         "properties": {
-          "months": {
+          "days": {
             "anyOf": [
               {
                 "format": "int64",
@@ -11331,8 +11468,8 @@
                 "type": "null"
               }
             ],
-            "description": "Optional override month window for a dry preview.",
-            "title": "Months"
+            "description": "Optional override rolling day window for a dry preview.",
+            "title": "Days"
           }
         },
         "title": "PreviewSessionArchiveRequest",
@@ -22588,6 +22725,159 @@
         "title": "SessionSandboxStatusEvent",
         "type": "object"
       },
+      "SessionSearchHitModel": {
+        "description": "Single hit in `GET /v1/sessions/search`.",
+        "properties": {
+          "agent_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Agent Name"
+          },
+          "archive_month": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Archive Month"
+          },
+          "archived": {
+            "title": "Archived",
+            "type": "boolean"
+          },
+          "archived_at": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Archived At"
+          },
+          "created_at": {
+            "format": "int64",
+            "title": "Created At",
+            "type": "integer"
+          },
+          "digest_text": {
+            "default": "",
+            "title": "Digest Text",
+            "type": "string"
+          },
+          "git_branch": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Git Branch"
+          },
+          "host_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Host Id"
+          },
+          "next_action": {
+            "enum": [
+              "open_or_history",
+              "read_digest_or_restore_cold"
+            ],
+            "title": "Next Action",
+            "type": "string"
+          },
+          "project": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Project"
+          },
+          "root_id": {
+            "title": "Root Id",
+            "type": "string"
+          },
+          "score": {
+            "format": "double",
+            "title": "Score",
+            "type": "number"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "snippet": {
+            "title": "Snippet",
+            "type": "string"
+          },
+          "storage_tier": {
+            "enum": [
+              "hot",
+              "cold"
+            ],
+            "title": "Storage Tier",
+            "type": "string"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          },
+          "updated_at": {
+            "format": "int64",
+            "title": "Updated At",
+            "type": "integer"
+          },
+          "url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Url"
+          }
+        },
+        "required": [
+          "session_id",
+          "root_id",
+          "title",
+          "storage_tier",
+          "archived",
+          "created_at",
+          "updated_at",
+          "score",
+          "snippet",
+          "next_action"
+        ],
+        "title": "SessionSearchHitModel",
+        "type": "object"
+      },
       "SessionSearchMatch": {
         "description": "Stable archive-library locator for one content-search hit.",
         "properties": {
@@ -22616,6 +22906,94 @@
           "snippet"
         ],
         "title": "SessionSearchMatch",
+        "type": "object"
+      },
+      "SessionSearchResponse": {
+        "description": "Paginated response returned by `GET /v1/sessions/search`.",
+        "properties": {
+          "cold_included": {
+            "title": "Cold Included",
+            "type": "boolean"
+          },
+          "has_more": {
+            "title": "Has More",
+            "type": "boolean"
+          },
+          "hint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hint"
+          },
+          "hot_content_bounded_after": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Hot Content Bounded After"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Next Cursor"
+          },
+          "object": {
+            "const": "list",
+            "default": "list",
+            "title": "Object",
+            "type": "string"
+          },
+          "results": {
+            "items": {
+              "$ref": "#/components/schemas/SessionSearchHitModel"
+            },
+            "title": "Results",
+            "type": "array"
+          },
+          "search_mode": {
+            "enum": [
+              "native_fts",
+              "index_like_fallback",
+              "hot_content"
+            ],
+            "title": "Search Mode",
+            "type": "string"
+          },
+          "timed_out": {
+            "default": false,
+            "title": "Timed Out",
+            "type": "boolean"
+          },
+          "total_returned": {
+            "format": "int64",
+            "title": "Total Returned",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "results",
+          "total_returned",
+          "has_more",
+          "search_mode",
+          "cold_included"
+        ],
+        "title": "SessionSearchResponse",
         "type": "object"
       },
       "SessionSlashCommandItem": {
@@ -23736,15 +24114,15 @@
       "SetSessionArchiveRequest": {
         "description": "Body for `PUT /v1/session-archive`.",
         "properties": {
-          "retention_months": {
-            "description": "Whole UTC months to retain in the live database besides the current month (0 disables).",
+          "retention_days": {
+            "description": "Rolling days to retain archived sessions in the live database before packing to cold storage (0 disables).",
             "format": "int64",
-            "title": "Retention Months",
+            "title": "Retention Days",
             "type": "integer"
           }
         },
         "required": [
-          "retention_months"
+          "retention_days"
         ],
         "title": "SetSessionArchiveRequest",
         "type": "object"
@@ -49883,7 +50261,7 @@
         ]
       },
       "put": {
-        "description": "Update the admin override for whole UTC retention months (0 = off).",
+        "description": "Update the admin override for rolling retention days (0 = off).",
         "operationId": "put_session_archive_v1_session_archive_put",
         "requestBody": {
           "content": {
@@ -50040,6 +50418,28 @@
           }
         },
         "summary": "Preview Session Archive",
+        "tags": [
+          "session_archive"
+        ]
+      }
+    },
+    "/v1/session-archive/reconcile-index": {
+      "post": {
+        "description": "Retire cold search index rows whose pack folders no longer exist on disk.",
+        "operationId": "reconcile_session_archive_index_v1_session_archive_reconcile_index_post",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "title": "Response Reconcile Session Archive Index V1 Session Archive Reconcile Index Post"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Reconcile Session Archive Index",
         "tags": [
           "session_archive"
         ]
@@ -51052,6 +51452,48 @@
         ]
       }
     },
+    "/v1/sessions/cold/{root_id}": {
+      "get": {
+        "operationId": "get_cold_session_detail_v1_sessions_cold__root_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "root_id",
+            "required": true,
+            "schema": {
+              "title": "Root Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ColdSessionDetailResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Cold Session Detail",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
     "/v1/sessions/projects": {
       "get": {
         "description": "Return the caller's project summaries in their preferred display order.\n\nDual-reads both project representations and unions them by name:\n- **First-class projects** (`project_store`) \u2014 carry an `id` and\n  appear even when empty (the whole point of the first-class entity).\n- **Legacy label-projects** (implicit `omni_project` label) \u2014 exist\n  while at least one owned session carries the label; `id` is\n  `None` until such a project is promoted to first-class.\n\nA name present in both sources collapses to one entry that keeps the\nfirst-class `id`. Filing is owner-only, so both halves are scoped to\nthe caller (label-projects to their owned sessions, first-class to\ntheir owned rows) \u2014 a project shared to them but owned by another user\ndoes not surface as one of their own folders.\n\n**Returns:** Project summaries in custom order, or alphabetical order by default.",
@@ -51112,6 +51554,290 @@
           }
         },
         "summary": "List Session Projects",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v1/sessions/search": {
+      "get": {
+        "operationId": "search_sessions_v1_sessions_search_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "query",
+            "required": true,
+            "schema": {
+              "maxLength": 500,
+              "minLength": 1,
+              "title": "Query",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "scope",
+            "required": false,
+            "schema": {
+              "default": "index",
+              "enum": [
+                "index",
+                "hot_content",
+                "title"
+              ],
+              "title": "Scope",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "tier",
+            "required": false,
+            "schema": {
+              "default": "all",
+              "enum": [
+                "all",
+                "hot",
+                "cold"
+              ],
+              "title": "Tier",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include_archived",
+            "required": false,
+            "schema": {
+              "default": true,
+              "title": "Include Archived",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "archived_only",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Archived Only",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "visibility",
+            "required": false,
+            "schema": {
+              "default": "mine",
+              "enum": [
+                "mine",
+                "shared",
+                "all"
+              ],
+              "title": "Visibility",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "project",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Project"
+            }
+          },
+          {
+            "in": "query",
+            "name": "agent_name",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Agent Name"
+            }
+          },
+          {
+            "in": "query",
+            "name": "host_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Host Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "After"
+            }
+          },
+          {
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Before"
+            }
+          },
+          {
+            "in": "query",
+            "name": "date_field",
+            "required": false,
+            "schema": {
+              "default": "updated_at",
+              "enum": [
+                "updated_at",
+                "created_at",
+                "archived_at"
+              ],
+              "title": "Date Field",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "sort",
+            "required": false,
+            "schema": {
+              "default": "relevance",
+              "enum": [
+                "relevance",
+                "recent"
+              ],
+              "title": "Sort",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "sort_field",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "enum": [
+                    "relevance",
+                    "updated_at",
+                    "created_at",
+                    "archived_at",
+                    "active_at",
+                    "title"
+                  ],
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Sort Field"
+            }
+          },
+          {
+            "in": "query",
+            "name": "sort_order",
+            "required": false,
+            "schema": {
+              "default": "desc",
+              "enum": [
+                "asc",
+                "desc"
+              ],
+              "title": "Sort Order",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 10,
+              "maximum": 50,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "cursor",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Cursor"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionSearchResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Search Sessions",
         "tags": [
           "sessions"
         ]

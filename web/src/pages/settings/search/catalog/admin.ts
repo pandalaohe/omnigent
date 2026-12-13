@@ -59,8 +59,8 @@ export const SESSION_ARCHIVE_RETENTION_ENTRY = settingsEntry({
   section: "admin",
   label: "Cold archive retention",
   description:
-    "Whole UTC months kept in the live database besides the current month before archived trees are packed to cold storage (0 disables).",
-  keywords: ["retention", "cold archive", "archive", "months", "storage", "restore", "pack"],
+    "Rolling days to keep archived sessions in the live database before packing to cold storage (0 disables).",
+  keywords: ["retention", "cold archive", "archive", "days", "storage", "restore", "pack"],
   parts: {
     save: "Save",
     preview: "Preview",
