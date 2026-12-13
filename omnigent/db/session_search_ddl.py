@@ -26,6 +26,11 @@ _PG_TSV_EXPR = (
     "setweight(to_tsvector('simple', COALESCE(meta_tokens, '')), 'B') || "
     "setweight(to_tsvector('simple', COALESCE(body_tokens, '')), 'C')"
 )
+# CockroachDB 23.2 supports to_tsvector('simple', ...) + GIN(TSVECTOR) without setweight().
+_CRDB_TSV_EXPR = (
+    "to_tsvector('simple', COALESCE(title_tokens, '') || ' ' || "
+    "COALESCE(meta_tokens, '') || ' ' || COALESCE(body_tokens, ''))"
+)
 
 _SQLITE_TRIGGERS = (
     "session_search_index_ai",
@@ -45,10 +50,11 @@ def ensure_session_search_fts(
         inspector = inspect(connection)
         cols = {col["name"] for col in inspector.get_columns(_TABLE)}
         if _PG_TSV_COL not in cols:
+            tsv_expr = _CRDB_TSV_EXPR if dialect == "cockroachdb" else _PG_TSV_EXPR
             connection.execute(
                 text(
                     f"ALTER TABLE {_TABLE} ADD COLUMN {_PG_TSV_COL} "
-                    f"TSVECTOR GENERATED ALWAYS AS ({_PG_TSV_EXPR}) STORED"
+                    f"TSVECTOR GENERATED ALWAYS AS ({tsv_expr}) STORED"
                 )
             )
             if flush_crdb is not None:

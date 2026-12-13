@@ -1490,17 +1490,23 @@ class SessionSearchStore:
                             ).all()
                         )
                 elif is_postgresql_family(dialect):
-                    tsq = func.plainto_tsquery("simple", " ".join(fts_terms))
+                    # Use literal 'simple' regconfig in SQL because SQLAlchemy's
+                    # func.to_tsvector/plainto_tsquery emit ::REGCONFIG bind casts,
+                    # which CockroachDB 23.2 rejects (type "regconfig" does not exist).
                     if scope == "title":
-                        title_vec = func.to_tsvector(
-                            "simple", func.coalesce(SqlSessionSearchIndex.title_tokens, "")
+                        filters.append(
+                            text(
+                                "to_tsvector('simple', COALESCE(title_tokens, '')) "
+                                "@@ plainto_tsquery('simple', :pg_q)"
+                            )
                         )
-                        filters.append(title_vec.op("@@")(tsq))
                     else:
                         filters.append(text("search_tsv @@ plainto_tsquery('simple', :pg_q)"))
-                    stmt = select(SqlSessionSearchIndex).where(*filters)
-                    if scope != "title":
-                        stmt = stmt.params(pg_q=" ".join(fts_terms))
+                    stmt = (
+                        select(SqlSessionSearchIndex)
+                        .where(*filters)
+                        .params(pg_q=" ".join(fts_terms))
+                    )
                     rows = list(
                         sess.scalars(
                             stmt.order_by(
