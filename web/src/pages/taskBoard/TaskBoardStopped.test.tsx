@@ -4,7 +4,11 @@ import type { PropsWithChildren } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import type * as SessionsApi from "@/lib/sessionsApi";
 import { useBoardSessionActions } from "./TaskBoardStopped";
-import { sessionActivityState, useSessionHoldClock } from "./taskBoardLiveness";
+import {
+  sessionActivityState,
+  splitStoppedSessions,
+  useSessionHoldClock,
+} from "./taskBoardLiveness";
 import type { BoardSession } from "./taskBoardNative";
 
 const { send, notify, dismiss, success, error, info } = vi.hoisted(() => ({
@@ -26,6 +30,40 @@ vi.mock("sonner", () => ({
 afterEach(() => {
   vi.useRealTimers();
   vi.clearAllMocks();
+});
+
+it("separates visible actions from ordinary history without counting mirrors or shared sessions", () => {
+  const idle: BoardSession = {
+    id: "idle",
+    status: "idle",
+    liveness: "stopped",
+    updated_at: 100,
+    viewer_unread: true,
+  };
+  const failure: BoardSession = {
+    ...idle,
+    id: "failure",
+    liveness: "failed",
+    status: "failed",
+    viewer_unread: false,
+  };
+  const reply: BoardSession = { ...idle, id: "reply", reply_state: "needs_reply" };
+  const rows = [
+    idle,
+    failure,
+    reply,
+    { ...failure, id: "seen", viewer_last_seen: 101 },
+    { ...failure, id: "shared", owner: "other" },
+    { ...failure, id: "hidden", labels: { "omnigent.wrapper": "codex-native-ui-subagent" } },
+    { ...failure, id: "acp", labels: { "omnigent.acp.subagent_id": "agent" } },
+    { ...reply, id: "side", labels: { "omnigent.side_chat": "1" } },
+    { ...reply, id: "archived", archived: true },
+    { ...reply, id: "child", parent_session_id: "idle" },
+    reply,
+  ];
+  const { attention, history } = splitStoppedSessions(rows, 200000, "viewer");
+  expect(attention.map((row) => row.id)).toEqual(["failure", "reply"]);
+  expect(history.map((row) => row.id)).toEqual(["idle", "seen", "child"]);
 });
 
 it("holds a single Continue for four seconds and Undo cancels the actual send", async () => {

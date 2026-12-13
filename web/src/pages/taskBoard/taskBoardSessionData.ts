@@ -6,7 +6,7 @@ import { sessionHostId, sessionTree, type BoardSession } from "./taskBoardNative
 import type { SourceCache } from "./taskBoardSnapshotData";
 import { boardColors } from "./taskBoardVisual";
 import { MAX_DISPLAY_COLUMNS, clipDisplayWidth } from "./taskBoardWidth";
-import { isMovingState, isStoppedState, sessionActivityState } from "./taskBoardLiveness";
+import { isMovingState, visibleStoppedSession, sessionActivityState } from "./taskBoardLiveness";
 
 export type SessionScope = "move" | "stop" | "all" | "archived";
 type LegacySessionScope = "run" | "alive" | "me";
@@ -433,7 +433,9 @@ export function sessionFamilyView(
       : onlineIds.has(row.session.id) && row.session.status === "running";
   };
   const stopped = (row: SessionRow) =>
-    belongsToViewer(row) && isStoppedState(activity.get(row.session.id));
+    belongsToViewer(row) &&
+    !!row.native &&
+    visibleStoppedSession(row.native, options.now ?? Date.now());
   const archived = (row: SessionRow) => !unarchivedIds.has(row.session.id);
   const replyTierEnabled = options.replyTierEnabled ?? true;
   const waitingById = new Map(

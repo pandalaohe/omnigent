@@ -9,7 +9,7 @@ import { isEditorLevel, isOwnerLevel } from "@/lib/permissionsApi";
 import { useArchiveConversation } from "@/hooks/useConversations";
 import { isConversationUnread, useReadStateSnapshot } from "@/hooks/useUnseenConversations";
 import type { BoardSession } from "./taskBoardNative";
-import { isStoppedState, sessionActivityState, STOPPED_QUERY_KEY } from "./taskBoardLiveness";
+import { isStoppedState, sessionActivityState } from "./taskBoardLiveness";
 import { boardSessionLink } from "./TaskBoardActions";
 import { activityAgentName, boardDuration } from "./taskBoardPresentation";
 import { formatNumber, t } from "./taskBoardText";
@@ -60,8 +60,8 @@ export function useBoardSessionActions(sessions: ReadonlyMap<string, BoardSessio
 
   async function invalidateSessions() {
     await Promise.all([
-      client.invalidateQueries({ queryKey: STOPPED_QUERY_KEY }),
       client.invalidateQueries({ queryKey: ["taskBoard", "archivedSessions"] }),
+      client.invalidateQueries({ queryKey: ["taskBoard", "stoppedSessions"] }),
       client.invalidateQueries({ queryKey: ["taskBoard", "overview"] }),
       client.invalidateQueries({ queryKey: ["taskBoard", "sessions"] }),
       client.invalidateQueries({ queryKey: ["taskBoard", "session"] }),
@@ -223,6 +223,9 @@ export function StoppedSessionTags({ row }: { row: BoardSession }) {
   const failed = row.liveness === "failed" || row.status === "failed";
   return (
     <span className="tb-stopped-tags">
+      {row.reply_state === "needs_reply" && (
+        <span data-tone="warning">{t("sessions.badge.reply")}</span>
+      )}
       {failed && <span data-tone="failed">{t("stopped.failed")}</span>}
       {context >= 90 && (
         <span data-tone="warning">{t("stopped.context", { percent: formatNumber(context) })}</span>
@@ -244,8 +247,7 @@ export interface StoppedListProps {
   loading: boolean;
   failed: boolean;
   retry: () => void;
-  loadMore?: () => void;
-  loadingMore?: boolean;
+  history: BoardSession[];
   now: number;
   actions: SessionActions;
   projectNames: ReadonlyMap<string, string>;
@@ -262,8 +264,7 @@ export function TaskBoardStoppedList({
   loading,
   failed,
   retry,
-  loadMore,
-  loadingMore,
+  history,
   now,
   actions,
   projectNames,
@@ -273,6 +274,8 @@ export function TaskBoardStoppedList({
   onSelectTask,
   onOpenSessions,
 }: StoppedListProps) {
+  const [showHistory, setShowHistory] = useState(false);
+  const [limit, setLimit] = useState(50);
   const groups = new Map<string, BoardSession[]>();
   for (const row of rows) {
     if (actions.pending.has(row.id)) continue;
@@ -333,12 +336,43 @@ export function TaskBoardStoppedList({
           </div>
         ))
       )}
-      {loadMore && (
-        <div className="tb-ov-sect-body">
-          <button type="button" className="tb-ov-btn" disabled={loadingMore} onClick={loadMore}>
-            {t("stopped.loadMore")}
-          </button>
-        </div>
+      {history.length > 0 && (
+        <details
+          className="tb-stopped-history"
+          open={showHistory}
+          onToggle={(e) => setShowHistory(e.currentTarget.open)}
+        >
+          <summary>
+            {t("stopped.history")} · {history.length}
+          </summary>
+          {showHistory && (
+            <>
+              <ul>
+                {history.slice(0, limit).map((row) => (
+                  <StoppedRow
+                    key={row.id}
+                    row={row}
+                    actions={actions}
+                    now={now}
+                    host={hostNames.get(row.effective_host_id ?? row.host_id ?? "")}
+                    askPrefixes={askPrefixes}
+                    onSelectSession={onSelectSession}
+                    onSelectTask={onSelectTask}
+                  />
+                ))}
+              </ul>
+              {limit < history.length && (
+                <button
+                  type="button"
+                  className="tb-ov-btn"
+                  onClick={() => setLimit((value) => value + 50)}
+                >
+                  {t("stopped.loadMore")}
+                </button>
+              )}
+            </>
+          )}
+        </details>
       )}
     </section>
   );
