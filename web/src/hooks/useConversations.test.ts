@@ -806,6 +806,8 @@ describe("useArchivedConversations", () => {
     expect(url.searchParams.get("include_archived")).toBe("true");
     expect(url.searchParams.get("archived_only")).toBe("true");
     expect(url.searchParams.get("date_field")).toBe("archived_at");
+    expect(url.searchParams.get("sort_field")).toBe("created_at");
+    expect(url.searchParams.get("sort_order")).toBe("asc");
     expect(url.searchParams.get("project")).toBe("Core");
     expect(url.searchParams.get("host_id")).toBe("host-win");
     expect(url.searchParams.get("agent_name")).toBe("codex-native");

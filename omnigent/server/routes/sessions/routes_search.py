@@ -97,8 +97,14 @@ def _parse_epoch_param(raw: str | None, *, name: str) -> int | None:
     stripped = raw.strip()
     if not stripped:
         return None
-    if stripped.lstrip("-").isdigit():
-        val = int(stripped)
+    if (stripped.startswith(("+", "-")) and stripped[1:].isdigit()) or stripped.isdigit():
+        try:
+            val = int(stripped)
+        except ValueError as exc:
+            raise OmnigentError(
+                f"Invalid {name} timestamp: {raw!r}",
+                code=ErrorCode.INVALID_INPUT,
+            ) from exc
     else:
         iso = stripped[:-1] + "+00:00" if stripped.endswith("Z") else stripped
         try:
@@ -161,6 +167,11 @@ def register_search_routes(
             default="updated_at"
         ),
         sort: Literal["relevance", "recent"] = Query(default="relevance"),
+        sort_field: (
+            Literal["relevance", "updated_at", "created_at", "archived_at", "active_at", "title"]
+            | None
+        ) = Query(default=None),
+        sort_order: Literal["asc", "desc"] = Query(default="desc"),
         limit: int = Query(default=10, ge=1, le=50),
         cursor: str | None = Query(default=None),
     ) -> Any:
@@ -192,6 +203,8 @@ def register_search_routes(
                 before=before_epoch,
                 date_field=date_field,
                 sort=sort,
+                sort_field=sort_field,
+                sort_order=sort_order,
                 limit=limit,
                 cursor=cursor,
                 retention_days=retention_days,

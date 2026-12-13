@@ -1194,6 +1194,7 @@ async function fetchArchivedConversationsPage(
         : filters.dateField === "archived_at"
           ? "archived_at"
           : "updated_at";
+    const searchSortField = filters.sortField;
     const searchParams = new URLSearchParams({
       query: trimmedQuery,
       scope: filters.searchScope === "title" ? "title" : "index",
@@ -1203,6 +1204,8 @@ async function fetchArchivedConversationsPage(
       visibility: "all",
       date_field: searchDateField,
       sort: filters.sortField === "title" ? "relevance" : "recent",
+      sort_field: searchSortField,
+      sort_order: filters.order,
       limit: String(ARCHIVED_PAGE_SIZE),
     });
     if (after) searchParams.set("cursor", after);
@@ -1271,12 +1274,6 @@ async function fetchArchivedConversationsPage(
             cold_url: hit.url ?? null,
           };
         });
-      if (filters.sortField === "title") {
-        mapped.sort((a, b) => {
-          const cmp = (a.title ?? "").localeCompare(b.title ?? "");
-          return filters.order === "asc" ? cmp : -cmp;
-        });
-      }
       const page: ConversationsPage = {
         data: mapped,
         first_id: mapped.at(0)?.id ?? null,

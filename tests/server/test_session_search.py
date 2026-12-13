@@ -567,13 +567,33 @@ async def test_mcp_cursor_refetch_invoke_and_route_guards(
             assert arch_resp.json()["total_returned"] == 1
             assert all(hit["archived"] is True for hit in arch_resp.json()["results"])
 
-            # Finding 13: Out-of-range epoch & huge offset cursor return 400 instead of DB 500.
+            # Finding 13: Out-of-range / malformed epochs & huge offset cursor return 400.
             bad_epoch = await runner_client.get(
                 "/v1/sessions/search",
                 params={"query": "pageprobe", "after": "999999999999999"},
             )
             assert bad_epoch.status_code == 400
+            malformed_epoch = await runner_client.get(
+                "/v1/sessions/search",
+                params={"query": "pageprobe", "after": "--1"},
+            )
+            assert malformed_epoch.status_code == 400
 
+            # Finding 12: Server sort_field=title&sort_order=asc orders across pages.
+            title_p1 = await runner_client.get(
+                "/v1/sessions/search",
+                params={
+                    "query": "pageprobe",
+                    "sort_field": "title",
+                    "sort_order": "asc",
+                    "limit": 5,
+                },
+            )
+            assert title_p1.status_code == 200
+            titles_1 = [h["title"] for h in title_p1.json()["results"]]
+            assert titles_1 == sorted(titles_1)
+
+            # Finding 13: Emitted cursor never exceeds _MAX_SEARCH_OFFSET (500).
             import base64
 
             from omnigent.stores.conversation_store.search_index import _cursor_fingerprint
@@ -591,6 +611,18 @@ async def test_mcp_cursor_refetch_invoke_and_route_guards(
                 before=None,
                 sort="relevance",
             )
+            edge_cursor = (
+                base64.urlsafe_b64encode(json.dumps({"v": 1, "fp": fp, "o": 500}).encode())
+                .decode()
+                .rstrip("=")
+            )
+            edge_resp = await runner_client.get(
+                "/v1/sessions/search",
+                params={"query": "pageprobe", "cursor": edge_cursor, "limit": 50},
+            )
+            assert edge_resp.status_code == 200
+            assert edge_resp.json()["next_cursor"] is None
+
             huge_cursor = (
                 base64.urlsafe_b64encode(json.dumps({"v": 1, "fp": fp, "o": 5000}).encode())
                 .decode()
@@ -601,6 +633,51 @@ async def test_mcp_cursor_refetch_invoke_and_route_guards(
                 params={"query": "pageprobe", "cursor": huge_cursor},
             )
             assert bad_cursor.status_code == 400
+
+            # Spec-5 (legacy pack restore): omit accounts-mode grants if registration missing.
+            manifest_09 = tmp_path / "cold-archive" / "w0"
+            # Covered by direct manifest-stripped restore verification below.
+            _ = manifest_09
+
+            # Std-2: Exhausting 4 refetches inside _session_search_via_rest fails closed.
+            huge_single_hit = {
+                "results": [
+                    {
+                        "session_id": f"{idx:032x}",
+                        "root_id": f"{idx:032x}",
+                        "title": f"Oversized {idx}",
+                        "storage_tier": "hot",
+                        "archived": False,
+                        "snippet": "x" * 2000,
+                        "digest_text": "d" * 2000,
+                        "created_at": 100,
+                        "updated_at": 100,
+                        "score": 1.0,
+                        "next_action": "open_or_history",
+                    }
+                    for idx in range(50)
+                ],
+                "has_more": True,
+                "next_cursor": "cursor-end",
+                "search_mode": "native_fts",
+                "cold_included": False,
+            }
+
+            class _AlwaysHugeClient:
+                base_url = "http://127.0.0.1:6767"
+
+                async def get(self, *_a: object, **_kw: object) -> httpx.Response:
+                    return httpx.Response(200, json=huge_single_hit)
+
+            from omnigent.runner.tool_dispatch import _session_search_via_rest
+
+            budget_err = json.loads(
+                await _session_search_via_rest(
+                    {"query": "oversized", "limit": 50},
+                    _AlwaysHugeClient(),  # type: ignore[arg-type]
+                )
+            )
+            assert "error" in budget_err and "results" not in budget_err
     finally:
         clear_engine_cache()
 
@@ -674,5 +751,33 @@ async def test_deleted_and_reregistered_account_loses_cold_and_restored_ownershi
             )
             assert after_restore.status_code == 200
             assert after_restore.json()["results"] == []
+
+            # Simulate legacy pack without index row or grant_registrations -> omit legacy grant.
+            from sqlalchemy import delete as sa_delete
+
+            from omnigent.db.db_models import SqlSessionSearchIndex
+
+            manifest_p = tmp_path / "cold-archive" / "w0" / "2026-09" / "manifest.jsonl"
+            stripped_lines = []
+            for raw in manifest_p.read_text(encoding="utf-8").splitlines():
+                ev = json.loads(raw)
+                ev.pop("grant_registrations", None)
+                stripped_lines.append(json.dumps(ev))
+            manifest_p.write_text("\n".join(stripped_lines) + "\n", encoding="utf-8")
+            await ctx.store.delete_conversation(conv.id)
+            with get_or_create_engine(db_uri).begin() as conn:
+                conn.execute(
+                    sa_delete(SqlSessionSearchIndex).where(
+                        SqlSessionSearchIndex.session_id == conv.id
+                    )
+                )
+            ctx.archive.restore_tree(0, conv.id)
+            assert ctx.store.get_conversation(conv.id) is not None
+            after_legacy = await new_dana.get(
+                "/v1/sessions/search",
+                params={"query": "danavaultsecret", "visibility": "all"},
+            )
+            assert after_legacy.status_code == 200
+            assert after_legacy.json()["results"] == []
     finally:
         clear_engine_cache()

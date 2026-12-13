@@ -14385,7 +14385,7 @@ async def _session_search_via_rest(
         }
 
     req_limit = limit
-    for _ in range(4):
+    for attempt in range(4):
         params = dict(base_params)
         params["limit"] = req_limit
         try:
@@ -14417,12 +14417,21 @@ async def _session_search_via_rest(
 
         payload = _build_payload(resp.json())
         encoded, kept, dropped = _fit_session_search_payload(payload)
-        if not dropped or kept < 1 or kept >= req_limit:
+        if not dropped:
             return encoded
+        if kept < 1 or kept >= req_limit or attempt == 3:
+            return json.dumps(
+                {
+                    "error": (
+                        "sys_session_search result exceeds 30000-byte limit after refetch; "
+                        "narrow query filters or pass a smaller limit"
+                    )
+                }
+            )
         # Refetch at the kept page size so the server issues a matching next_cursor.
         req_limit = kept
 
-    return encoded
+    return json.dumps({"error": "sys_session_search result exceeds 30000-byte limit"})
 
 
 async def _fetch_close_target(

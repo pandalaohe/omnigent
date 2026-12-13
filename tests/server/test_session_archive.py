@@ -1464,6 +1464,7 @@ async def test_restore_racing_blob_cleanup_preserves_restored_attachment(
     rows = env.archive.extract_tree_rows(0, root, [child, root])
     record = env.archive.write_pack(0, rows, packed_at=_utc(2026, 12, 7))
     norm_child = normalize_root_id(child)
+    _, _, snapshots = env.archive.load_pack_digests_and_snapshots(record)
     guard = RetentionDeleteGuard(
         root_id=root,
         expected_subtree_ids=frozenset({norm_child}),
@@ -1474,6 +1475,7 @@ async def test_restore_racing_blob_cleanup_preserves_restored_attachment(
         expected_owned_digest=record.member_owned_digests[norm_child],
         packed_row_hashes=record.packed_row_hashes,
         io_lock_factory=env.archive.io_lock,
+        member_index_snapshot=snapshots[norm_child],
     )
     # Guarded delete removes child AND its SqlFile row atomically inside one DB transaction.
     assert await env.store.delete_conversation(child, retention_guard=guard)
@@ -1922,7 +1924,6 @@ async def test_manual_delete_atomic_single_snapshot_and_reconcile_generation(
         packed_row_hashes=record.packed_row_hashes,
         io_lock_factory=env.archive.io_lock,
         member_index_snapshot=None,
-        require_search_index_snapshot=True,
     )
     with pytest.raises(RetentionGuardError):
         await env.store.delete_conversation(child, retention_guard=bad_guard)
@@ -1979,9 +1980,16 @@ async def test_manual_delete_atomic_single_snapshot_and_reconcile_generation(
             is None
         )
 
-    # Finding 7b: Unreadable manifest fails closed and retains surviving cold rows.
+    # Finding 7b: Corrupt manifest line AND unreadable manifest fail closed & keep cold rows.
     manifest_path = env.archive_dir / "w0" / "2026-09" / "manifest.jsonl"
     assert manifest_path.exists()
+    orig_manifest = manifest_path.read_bytes()
+    manifest_path.write_bytes(b"{corrupt-manifest-line\n")
+    corrupt_resp = await client.post("/v1/session-archive/reconcile-index")
+    assert corrupt_resp.status_code == 409
+    assert corrupt_resp.json()["reason"] == "manifest_read_error"
+    manifest_path.write_bytes(orig_manifest)
+
     monkeypatch.setattr(
         "omnigent.server.session_archive._open_nofollow",
         lambda *_a, **_kw: (_ for _ in ()).throw(OSError(errno.EACCES, "unreadable manifest")),

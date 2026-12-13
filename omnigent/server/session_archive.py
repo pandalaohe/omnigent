@@ -38,6 +38,7 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.types import JSON as SQLAlchemyJSON
 
+from omnigent.db.account_authority import account_registration
 from omnigent.db.bounded_binary import BoundedBinary
 from omnigent.db.compression import CompressedText
 from omnigent.db.db_models import (
@@ -134,6 +135,7 @@ class TreeRows:
     member_owned_digests: dict[str, str] = field(default_factory=dict)
     packed_row_hashes: frozenset[str] = field(default_factory=frozenset)
     member_index_snapshots: dict[str, Any] = field(default_factory=dict)
+    grant_registrations: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -163,6 +165,7 @@ class PackRecord:
     member_owned_digests: dict[str, str] = field(default_factory=dict)
     packed_row_hashes: frozenset[str] = field(default_factory=frozenset)
     member_index_snapshots: dict[str, Any] = field(default_factory=dict)
+    grant_registrations: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1001,6 +1004,25 @@ class ColdArchive:
                     )
                 ):
                     agent_names[normalize_root_id(str(aid))] = str(aname)
+            perm_uids = sorted(
+                {
+                    str(row.get("user_id"))
+                    for row in raw_rows_by_table.get("session_permissions", ())
+                    if row.get("user_id")
+                }
+            )
+            grant_registrations: dict[str, str] = {}
+            if perm_uids:
+                for uid, created_at in session.execute(
+                    select(SqlUser.id, SqlUser.created_at).where(
+                        SqlUser.workspace_id == workspace_id,
+                        SqlUser.id.in_(perm_uids),
+                        SqlUser.created_at.is_not(None),
+                    )
+                ):
+                    reg = account_registration(created_at)
+                    if reg is not None:
+                        grant_registrations[str(uid)] = reg
 
         from omnigent.stores.conversation_store.search_index import (
             build_member_index_snapshots_from_raw_rows,
@@ -1056,6 +1078,7 @@ class ColdArchive:
             member_owned_digests=member_owned_digests,
             packed_row_hashes=packed_row_hashes,
             member_index_snapshots=member_index_snapshots,
+            grant_registrations=grant_registrations,
         )
 
     def _safe_ws_dir(self, workspace_id: int) -> Path | None:
@@ -1259,6 +1282,7 @@ class ColdArchive:
                         sid: replace(snap, archive_month=month, packed_at=now_ts)
                         for sid, snap in rows.member_index_snapshots.items()
                     },
+                    grant_registrations=dict(rows.grant_registrations),
                 )
                 self._append_event_locked(record, "packed", {})
                 return record
@@ -1340,6 +1364,7 @@ class ColdArchive:
                         for sid, (pos, rev) in record.member_fences.items()
                     },
                     "member_owned_digests": dict(record.member_owned_digests),
+                    "grant_registrations": dict(record.grant_registrations),
                     "last_activity": record.last_activity,
                     "archived_at": record.archived_at,
                     "packed_at": record.packed_at,
@@ -1445,9 +1470,9 @@ class ColdArchive:
             }
         live_cold_members: set[tuple[str, str]] = set()
         live_roots: set[str] = set()
-        scan_started_at = now_epoch()
         try:
             with self._publish_lock():
+                scan_started_at = now_epoch()
                 for month, month_dir in self._iter_month_dirs(workspace_id, strict_errors=True):
                     for rec in self._read_manifest_records(
                         workspace_id, month, month_dir, strict_errors=True
@@ -1458,6 +1483,11 @@ class ColdArchive:
                             live_roots.add(rec.root_id)
                             for mid in rec.member_ids:
                                 live_cold_members.add((normalize_root_id(mid), rec.month))
+                retired = self._store.search_index.reconcile_cold_rows(
+                    workspace_id,
+                    frozenset(live_cold_members),
+                    max_packed_at=scan_started_at,
+                )
         except (OSError, ColdArchiveError) as exc:
             return {
                 "status": "blocked",
@@ -1465,11 +1495,6 @@ class ColdArchive:
                 "detail": str(exc),
                 "retired_count": 0,
             }
-        retired = self._store.search_index.reconcile_cold_rows(
-            workspace_id,
-            frozenset(live_cold_members),
-            max_packed_at=scan_started_at,
-        )
         return {
             "status": "ok",
             "retired_count": retired,
@@ -1559,17 +1584,29 @@ class ColdArchive:
                 continue
             try:
                 ev = json.loads(stripped.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                if strict_errors:
+                    raise ColdArchiveError(f"Corrupt manifest line in {manifest_path}") from exc
                 _logger.warning("Skipping corrupt manifest line in %s", manifest_path)
                 continue
             if not isinstance(ev, dict):
+                if strict_errors:
+                    raise ColdArchiveError(f"Invalid manifest record object in {manifest_path}")
                 continue
             # Reject records whose embedded scope does not match the directory scope.
             ev_ws = ev.get("workspace_id")
             if isinstance(ev_ws, bool) or not isinstance(ev_ws, int) or ev_ws != workspace_id:
+                if strict_errors:
+                    raise ColdArchiveError(
+                        f"Manifest record workspace mismatch in {manifest_path}: {ev_ws!r}"
+                    )
                 continue
             ev_month = ev.get("month")
             if ev_month is not None and ev_month != month:
+                if strict_errors:
+                    raise ColdArchiveError(
+                        f"Manifest record month mismatch in {manifest_path}: {ev_month!r}"
+                    )
                 continue
             kind = ev.get("event")
             gen = ev.get("generation")
@@ -1581,12 +1618,22 @@ class ColdArchive:
                     or gen in (".", "..")
                     or Path(gen).name != gen
                 ):
+                    if strict_errors:
+                        raise ColdArchiveError(
+                            f"Invalid generation path in manifest {manifest_path}: {gen!r}"
+                        )
                     continue
             if kind == "packed" and isinstance(gen, str):
                 gen_path = month_dir / gen
                 if gen_path.is_symlink():
+                    if strict_errors:
+                        raise ColdArchiveError(f"Symlink pack path in {manifest_path}: {gen_path}")
                     continue
                 if gen_path.exists() and not gen_path.resolve().is_relative_to(month_resolved):
+                    if strict_errors:
+                        raise ColdArchiveError(
+                            f"Pack path escapes month dir in {manifest_path}: {gen_path}"
+                        )
                     continue
                 fences_raw = ev.get("member_fences") or {}
                 fences: dict[str, tuple[int | None, int]] = {}
@@ -1601,6 +1648,12 @@ class ColdArchive:
                 digests: dict[str, str] = (
                     {str(k): str(v) for k, v in digests_raw.items() if isinstance(v, str)}
                     if isinstance(digests_raw, dict)
+                    else {}
+                )
+                grant_regs_raw = ev.get("grant_registrations") or {}
+                grant_regs: dict[str, str] = (
+                    {str(k): str(v) for k, v in grant_regs_raw.items() if isinstance(v, str)}
+                    if isinstance(grant_regs_raw, dict)
                     else {}
                 )
                 by_gen[gen] = {
@@ -1626,6 +1679,7 @@ class ColdArchive:
                     "surviving_member_ids": (),
                     "member_owned_digests": digests,
                     "packed_row_hashes": frozenset(),
+                    "grant_registrations": grant_regs,
                 }
                 if gen not in order:
                     order.append(gen)
@@ -1985,16 +2039,18 @@ class ColdArchive:
                     }
                 )
                 deleted_users: set[str] = set()
+                active_user_created_at: dict[str, int] = {}
                 if perm_uids:
-                    deleted_users = set(
-                        session.scalars(
-                            select(SqlUser.id).where(
-                                SqlUser.workspace_id == workspace_id,
-                                SqlUser.id.in_(perm_uids),
-                                SqlUser.deleted_at.is_not(None),
-                            )
-                        ).all()
-                    )
+                    for uid, u_created, u_deleted in session.execute(
+                        select(SqlUser.id, SqlUser.created_at, SqlUser.deleted_at).where(
+                            SqlUser.workspace_id == workspace_id,
+                            SqlUser.id.in_(perm_uids),
+                        )
+                    ).all():
+                        if u_deleted is not None:
+                            deleted_users.add(str(uid))
+                        elif u_created is not None:
+                            active_user_created_at[str(uid)] = int(u_created)
 
                 for rec, typed_rows, _blobs in parsed_generations:
                     supplied_now = {
@@ -2034,6 +2090,13 @@ class ColdArchive:
                                 perm_level = int(row_to_insert.get("level") or 0)
                                 if perm_uid in deleted_users:
                                     continue
+                                if perm_uid in active_user_created_at:
+                                    expected_reg = rec.grant_registrations.get(perm_uid)
+                                    actual_reg = account_registration(
+                                        active_user_created_at[perm_uid]
+                                    )
+                                    if expected_reg is None or expected_reg != actual_reg:
+                                        continue
                                 if (
                                     perm_level >= LEVEL_OWNER
                                     and perm_sid in existing_cold_owners

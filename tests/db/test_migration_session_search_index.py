@@ -101,6 +101,33 @@ def test_session_search_index_migration_roundtrip_sqlite(tmp_path: Path) -> None
         inspector = sa.inspect(engine)
         assert "session_search_index" in inspector.get_table_names()
         assert "session_search_index_fts" in inspector.get_table_names()
+
+        # Spec-10: Missing FTS5 module falls back, while unrelated SQLite DDL errors re-raise.
+        from unittest.mock import MagicMock
+
+        from sqlalchemy.exc import OperationalError
+
+        from omnigent.db.session_search_ddl import ensure_session_search_fts
+
+        class _NoFts5Conn:
+            dialect = MagicMock(name="sqlite")
+
+            def __init__(self, msg: str) -> None:
+                self.dialect.name = "sqlite"
+                self._msg = msg
+
+            def execute(self, *_a: object, **_kw: object) -> None:
+                raise OperationalError(
+                    "CREATE VIRTUAL TABLE session_search_index_fts USING fts5(...)",
+                    {},
+                    Exception(self._msg),
+                )
+
+        ensure_session_search_fts(_NoFts5Conn("no such module: fts5"))
+        import pytest
+
+        with pytest.raises(OperationalError):
+            ensure_session_search_fts(_NoFts5Conn("disk I/O error"))
     finally:
         clear_engine_cache()
 

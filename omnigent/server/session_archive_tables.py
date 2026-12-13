@@ -69,7 +69,6 @@ class RetentionDeleteGuard:
     deleted_blob_keys: set[str] = field(default_factory=set)
     io_lock_factory: Callable[[], AbstractContextManager[None]] | None = None
     member_index_snapshot: Any | None = None
-    require_search_index_snapshot: bool = False
 
 
 @dataclass(frozen=True)

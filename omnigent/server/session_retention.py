@@ -562,7 +562,6 @@ class SessionRetention:
                 packed_row_hashes=record.packed_row_hashes,
                 io_lock_factory=archive.io_lock,
                 member_index_snapshot=member_snapshot,
-                require_search_index_snapshot=index_enabled,
             )
             try:
                 delete_fn: Any = self._delete_session

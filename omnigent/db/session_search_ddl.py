@@ -83,7 +83,12 @@ def ensure_session_search_fts(
                 )
             )
         except OperationalError as exc:
-            if "fts5" in str(exc).lower() or "no such module" in str(exc).lower():
+            orig_msg = (
+                str(exc.orig).lower()
+                if getattr(exc, "orig", None) is not None
+                else str(exc).lower()
+            )
+            if "no such module: fts5" in orig_msg or "no such module" in orig_msg:
                 _logger.warning(
                     "SQLite FTS5 unavailable (%s); falling back to index LIKE search", exc
                 )

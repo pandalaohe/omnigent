@@ -14327,15 +14327,20 @@ class SqlAlchemyConversationStore(ConversationStore):
                     for host in ap_hosts:
                         delete_unused_host_in_session(ap_sess, host)
 
-                if retention_guard.member_index_snapshot is not None:
-                    self.search_index.mark_member_cold_in_tx(
-                        ap_sess, retention_guard.member_index_snapshot
-                    )
-                elif retention_guard.require_search_index_snapshot and self.search_index.enabled:
-                    raise RetentionGuardError(
-                        "missing_index_snapshot",
-                        "Cold search index snapshot missing for guarded retention delete",
-                    )
+                if self.search_index.enabled:
+                    snap = retention_guard.member_index_snapshot
+                    expected_cold_ids = {uuid_to_bytes(sid).hex() for sid in subtree_ids}
+                    if (
+                        snap is None
+                        or getattr(snap, "workspace_id", None) != workspace_id
+                        or uuid_to_bytes(str(getattr(snap, "session_id", ""))).hex()
+                        not in expected_cold_ids
+                    ):
+                        raise RetentionGuardError(
+                            "missing_index_snapshot",
+                            "Cold search index snapshot missing or mismatched for guarded delete",
+                        )
+                    self.search_index.mark_member_cold_in_tx(ap_sess, snap)
 
                 cleaned_omnigent_atomically = True
             return subtree_ids, retained_tasks, cleaned_omnigent_atomically
@@ -14402,10 +14407,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                     root_conversation_id=conversation_id,
                     preserve_host_binding=preserve_host_binding,
                 )
-                if self._conv_engine is self._engine:
-                    self.search_index.delete_sessions_in_tx(
-                        session, current_workspace_id(), batch_ids
-                    )
 
             for host in hosts:
                 task_id = retained_tasks.get(host.host_id)

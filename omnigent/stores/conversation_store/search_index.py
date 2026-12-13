@@ -1347,6 +1347,11 @@ class SessionSearchStore:
         before: int | None = None,
         date_field: Literal["updated_at", "created_at", "archived_at"] = "updated_at",
         sort: Literal["relevance", "recent"] = "relevance",
+        sort_field: (
+            Literal["relevance", "updated_at", "created_at", "archived_at", "active_at", "title"]
+            | None
+        ) = None,
+        sort_order: Literal["asc", "desc"] = "desc",
         limit: int = 10,
         cursor: str | None = None,
         retention_days: int = 0,
@@ -1362,6 +1367,7 @@ class SessionSearchStore:
         effective_visibility = (
             "all" if caller is None and visibility in ("mine", "shared") else visibility
         )
+        effective_sort_field = "updated_at" if sort_field == "active_at" else sort_field
         current_ts = now_epoch() if now is None else now
         offset = _decode_search_cursor(
             cursor,
@@ -1378,6 +1384,8 @@ class SessionSearchStore:
             before=before,
             date_field=date_field,
             sort=sort,
+            sort_field=effective_sort_field,
+            sort_order=sort_order,
         )
 
         if scope == "hot_content":
@@ -1396,6 +1404,8 @@ class SessionSearchStore:
                 before=before,
                 date_field=date_field,
                 sort=sort,
+                sort_field=effective_sort_field,
+                sort_order=sort_order,
                 limit=limit,
                 offset=offset,
                 retention_days=retention_days,
@@ -1418,6 +1428,8 @@ class SessionSearchStore:
             before=before,
             date_field=date_field,
             sort=sort,
+            sort_field=effective_sort_field,
+            sort_order=sort_order,
             limit=limit,
             offset=offset,
             current_ts=current_ts,
@@ -1441,6 +1453,9 @@ class SessionSearchStore:
         before: int | None,
         date_field: Literal["updated_at", "created_at", "archived_at"],
         sort: Literal["relevance", "recent"],
+        sort_field: Literal["relevance", "updated_at", "created_at", "archived_at", "title"]
+        | None,
+        sort_order: Literal["asc", "desc"],
         limit: int,
         offset: int,
         current_ts: int,
@@ -1572,6 +1587,9 @@ class SessionSearchStore:
             candidate_cap = min(max(500, offset + limit + 50), _MAX_SEARCH_CANDIDATES)
             rows: list[SqlSessionSearchIndex]
             search_mode: Literal["native_fts", "index_like_fallback"]
+            explicit_order_cols = _index_explicit_order_cols(
+                sort=sort, sort_field=sort_field, sort_order=sort_order
+            )
 
             if use_literal:
                 search_mode = "index_like_fallback"
@@ -1590,14 +1608,15 @@ class SessionSearchStore:
                             ),
                         )
                     )
+                fallback_order = explicit_order_cols or (
+                    SqlSessionSearchIndex.updated_at.desc(),
+                    SqlSessionSearchIndex.session_id.asc(),
+                )
                 rows = list(
                     sess.scalars(
                         select(SqlSessionSearchIndex)
                         .where(*filters)
-                        .order_by(
-                            SqlSessionSearchIndex.updated_at.desc(),
-                            SqlSessionSearchIndex.session_id.asc(),
-                        )
+                        .order_by(*fallback_order)
                         .limit(candidate_cap)
                     ).all()
                 )
@@ -1609,18 +1628,11 @@ class SessionSearchStore:
                         table("session_search_index_fts"),
                         text("session_search_index.rowid = session_search_index_fts.rowid"),
                     )
-                    order_cols: tuple[Any, ...]
-                    if sort == "recent":
-                        order_cols = (
-                            SqlSessionSearchIndex.updated_at.desc(),
-                            SqlSessionSearchIndex.session_id.asc(),
-                        )
-                    else:
-                        order_cols = (
-                            literal_column("bm25(session_search_index_fts, 3.0, 2.0, 1.0)"),
-                            SqlSessionSearchIndex.updated_at.desc(),
-                            SqlSessionSearchIndex.session_id.asc(),
-                        )
+                    order_cols: tuple[Any, ...] = explicit_order_cols or (
+                        literal_column("bm25(session_search_index_fts, 3.0, 2.0, 1.0)"),
+                        SqlSessionSearchIndex.updated_at.desc(),
+                        SqlSessionSearchIndex.session_id.asc(),
+                    )
                     fts_query = (
                         select(SqlSessionSearchIndex)
                         .select_from(joined_from)
@@ -1648,20 +1660,13 @@ class SessionSearchStore:
                         )
                     )
                     stmt = select(SqlSessionSearchIndex).where(*filters)
-                    pg_order: tuple[Any, ...]
-                    if sort == "recent":
-                        pg_order = (
-                            SqlSessionSearchIndex.updated_at.desc(),
-                            SqlSessionSearchIndex.session_id.asc(),
-                        )
-                    else:
-                        pg_order = (
-                            text(
-                                f"ts_rank({tsv_expr}, plainto_tsquery('simple', :pg_q_rank)) DESC"
-                            ).bindparams(pg_q_rank=pg_q_val),
-                            SqlSessionSearchIndex.updated_at.desc(),
-                            SqlSessionSearchIndex.session_id.asc(),
-                        )
+                    pg_order: tuple[Any, ...] = explicit_order_cols or (
+                        text(
+                            f"ts_rank({tsv_expr}, plainto_tsquery('simple', :pg_q_rank)) DESC"
+                        ).bindparams(pg_q_rank=pg_q_val),
+                        SqlSessionSearchIndex.updated_at.desc(),
+                        SqlSessionSearchIndex.session_id.asc(),
+                    )
                     rows = list(sess.scalars(stmt.order_by(*pg_order).limit(candidate_cap)).all())
                 elif dialect == "mysql":
                     cols_sql = "title" if scope == "title" else "title, meta_text, digest_text"
@@ -1687,18 +1692,11 @@ class SessionSearchStore:
                                     ),
                                 )
                             )
-                    mysql_order: tuple[Any, ...]
-                    if sort == "recent":
-                        mysql_order = (
-                            SqlSessionSearchIndex.updated_at.desc(),
-                            SqlSessionSearchIndex.session_id.asc(),
-                        )
-                    else:
-                        mysql_order = (
-                            text(f"{match_expr} DESC").bindparams(mysql_q=mysql_bool_query),
-                            SqlSessionSearchIndex.updated_at.desc(),
-                            SqlSessionSearchIndex.session_id.asc(),
-                        )
+                    mysql_order: tuple[Any, ...] = explicit_order_cols or (
+                        text(f"{match_expr} DESC").bindparams(mysql_q=mysql_bool_query),
+                        SqlSessionSearchIndex.updated_at.desc(),
+                        SqlSessionSearchIndex.session_id.asc(),
+                    )
                     raw_rows = list(
                         sess.scalars(
                             select(SqlSessionSearchIndex)
@@ -1752,13 +1750,32 @@ class SessionSearchStore:
             )
             scored.append((score, row.updated_at, row.session_id, hit))
 
-        if sort == "recent":
+        if sort_field in ("updated_at", "created_at", "archived_at"):
+            field_name = sort_field
+            scored.sort(
+                key=lambda item: (
+                    int(getattr(item[3], field_name) or item[3].updated_at),
+                    item[2],
+                ),
+            )
+            if sort_order == "desc":
+                scored.sort(
+                    key=lambda item: (
+                        -int(getattr(item[3], field_name) or item[3].updated_at),
+                        item[2],
+                    )
+                )
+        elif sort_field == "title":
+            scored.sort(key=lambda item: item[2])
+            scored.sort(key=lambda item: item[3].title.lower(), reverse=(sort_order == "desc"))
+        elif sort == "recent":
             scored.sort(key=lambda item: (-item[1], item[2]))
         else:
             scored.sort(key=lambda item: (-item[0], -item[1], item[2]))
 
-        page_items = [item[3] for item in scored[offset : offset + limit]]
-        has_more = len(scored) > offset + limit
+        next_offset = offset + limit
+        page_items = [item[3] for item in scored[offset:next_offset]]
+        has_more = len(scored) > next_offset and next_offset <= _MAX_SEARCH_OFFSET
         next_cursor = (
             _encode_search_cursor(
                 query=query,
@@ -1774,7 +1791,9 @@ class SessionSearchStore:
                 before=before,
                 date_field=date_field,
                 sort=sort,
-                offset=offset + limit,
+                sort_field=sort_field,
+                sort_order=sort_order,
+                offset=next_offset,
             )
             if has_more
             else None
@@ -1807,6 +1826,9 @@ class SessionSearchStore:
         before: int | None,
         date_field: Literal["updated_at", "created_at", "archived_at"],
         sort: Literal["relevance", "recent"],
+        sort_field: Literal["relevance", "updated_at", "created_at", "archived_at", "title"]
+        | None,
+        sort_order: Literal["asc", "desc"],
         limit: int,
         offset: int,
         retention_days: int,
@@ -2027,20 +2049,19 @@ class SessionSearchStore:
                 )
                 conditions.append(item_exists)
 
+                hot_order = _hot_explicit_order_cols(sort_field=sort_field, sort_order=sort_order)
                 convs = list(
                     sess.scalars(
                         select(SqlConversation)
                         .where(*conditions)
-                        .order_by(
-                            SqlConversation.updated_at.desc(),
-                            SqlConversation.id.asc(),
-                        )
+                        .order_by(*hot_order)
                         .limit(offset + limit + 1)
                     ).all()
                 )
 
-                has_more = len(convs) > offset + limit
-                sliced = convs[offset : offset + limit]
+                next_offset = offset + limit
+                has_more = len(convs) > next_offset and next_offset <= _MAX_SEARCH_OFFSET
+                sliced = convs[offset:next_offset]
                 snippets_by_id: dict[str, str] = {}
                 for conv in sliced:
                     matched_text = sess.execute(
@@ -2150,7 +2171,9 @@ class SessionSearchStore:
                 before=before,
                 date_field=date_field,
                 sort=sort,
-                offset=offset + limit,
+                sort_field=sort_field,
+                sort_order=sort_order,
+                offset=next_offset,
             )
             if has_more
             else None
@@ -2388,6 +2411,57 @@ def _score_and_snippet(
     return score, snippet
 
 
+def _index_explicit_order_cols(
+    *,
+    sort: Literal["relevance", "recent"],
+    sort_field: Literal["relevance", "updated_at", "created_at", "archived_at", "title"] | None,
+    sort_order: Literal["asc", "desc"],
+) -> tuple[Any, ...] | None:
+    if sort_field in ("updated_at", "created_at", "archived_at"):
+        col: Any = (
+            SqlSessionSearchIndex.created_at
+            if sort_field == "created_at"
+            else func.coalesce(SqlSessionSearchIndex.archived_at, SqlSessionSearchIndex.updated_at)
+            if sort_field == "archived_at"
+            else SqlSessionSearchIndex.updated_at
+        )
+        return (
+            col.asc() if sort_order == "asc" else col.desc(),
+            SqlSessionSearchIndex.session_id.asc(),
+        )
+    if sort_field == "title":
+        title_col: Any = func.lower(SqlSessionSearchIndex.title)
+        return (
+            title_col.asc() if sort_order == "asc" else title_col.desc(),
+            SqlSessionSearchIndex.session_id.asc(),
+        )
+    if sort == "recent":
+        return (
+            SqlSessionSearchIndex.updated_at.desc(),
+            SqlSessionSearchIndex.session_id.asc(),
+        )
+    return None
+
+
+def _hot_explicit_order_cols(
+    *,
+    sort_field: Literal["relevance", "updated_at", "created_at", "archived_at", "title"] | None,
+    sort_order: Literal["asc", "desc"],
+) -> tuple[Any, ...]:
+    if sort_field == "created_at":
+        col: Any = SqlConversation.created_at
+    elif sort_field == "archived_at":
+        col = func.coalesce(SqlConversation.archived_at, SqlConversation.updated_at)
+    elif sort_field == "title":
+        col = func.lower(SqlConversation.title)
+    else:
+        col = SqlConversation.updated_at
+    return (
+        col.asc() if sort_order == "asc" else col.desc(),
+        SqlConversation.id.asc(),
+    )
+
+
 def _cursor_fingerprint(
     *,
     query: str,
@@ -2403,6 +2477,8 @@ def _cursor_fingerprint(
     before: int | None,
     date_field: str = "updated_at",
     sort: str,
+    sort_field: str | None = None,
+    sort_order: str = "desc",
 ) -> str:
     payload = json.dumps(
         [
@@ -2419,6 +2495,8 @@ def _cursor_fingerprint(
             before,
             date_field,
             sort,
+            sort_field,
+            sort_order,
         ],
         sort_keys=True,
     ).encode("utf-8")
