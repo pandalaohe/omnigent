@@ -17,6 +17,7 @@ from functools import partial
 from importlib import import_module
 from itertools import batched, groupby
 from pathlib import Path
+from threading import Event
 from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 import httpx
@@ -27,7 +28,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from sqlalchemy.exc import StatementError
+from sqlalchemy.exc import DBAPIError, StatementError
 from sqlalchemy.orm import Session
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware
@@ -3009,10 +3010,6 @@ def create_app(
         from anyio import to_thread as _to_thread
 
         _to_thread.current_default_thread_limiter().total_tokens = 200
-        liveness = getattr(app_inst.state, "session_liveness_store", None)
-        if liveness is not None:
-            await asyncio.to_thread(liveness.seed_existing_sessions)
-
         # Apply OMNIGENT_LOG_LEVEL to the omnigent namespace after
         # uvicorn's dictConfig runs (dictConfig resets existing handlers,
         # making a pre-run basicConfig call ineffective).
@@ -3557,9 +3554,43 @@ def create_app(
                 except Exception:
                     _logger.exception("Could not expire stale runner work reports")
 
+        liveness = getattr(app_inst.state, "session_liveness_store", None)
+        liveness_seed_stop = Event()
+
+        async def seed_session_liveness(seed: Callable[[], None]) -> None:
+            await asyncio.sleep(0)
+            try:
+                for attempt in range(3):
+                    try:
+                        await asyncio.to_thread(seed)
+                        return
+                    except DBAPIError:
+                        if attempt == 2:
+                            raise
+                        _logger.warning(
+                            "Retrying session liveness seed after database error", exc_info=True
+                        )
+                        # Rows committed in a previous attempt are already marked seeded.
+                        if await asyncio.to_thread(liveness_seed_stop.wait, 2**attempt):
+                            return
+            except Exception:
+                _logger.exception("Could not seed existing session liveness")
+
         runner_work_expiry = (
             asyncio.create_task(
                 expire_runner_reports(liveness.expire_runner_reports), name="runner-work-expiry"
+            )
+            if liveness is not None
+            else None
+        )
+        # Let ASGI report readiness before the upgrade backfill runs. Status
+        # edges can seed individual sessions while the background pass runs.
+        liveness_seed = (
+            asyncio.create_task(
+                seed_session_liveness(
+                    partial(liveness.seed_existing_sessions, stop=liveness_seed_stop)
+                ),
+                name="session-liveness-seed",
             )
             if liveness is not None
             else None
@@ -3568,6 +3599,9 @@ def create_app(
             with monitor_event_loop(on_delay=server_metrics.record_loop_delay):
                 yield
         finally:
+            if liveness_seed is not None:
+                liveness_seed_stop.set()
+                await liveness_seed
             if runner_work_expiry is not None:
                 runner_work_expiry.cancel()
                 with suppress(asyncio.CancelledError):

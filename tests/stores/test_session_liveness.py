@@ -22,6 +22,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from omnigent.stores.session_liveness_store import SessionLivenessStore
+from tests._helpers.statements import recorded_statements
 
 NOW = 100_000.0
 
@@ -271,13 +272,72 @@ def test_schedule_and_reminder_edges_update_the_earliest_wake(db_uri):
         session_live_state.configure(None)
 
 
-def test_split_database_startup_seeds_existing_timers_and_children(split_db_conversation_store):
-    conversations = split_db_conversation_store
+def test_seed_backfills_archived_rows_in_one_update_and_keeps_live_edges(db_uri, monkeypatch):
+    store = SessionLivenessStore(SqlAlchemyConversationStore(db_uri))
+    root = _seed(db_uri)
+    archived = [_seed(db_uri, parent=root, root=root) for _ in range(2)]
+    idle = _seed(db_uri)
+    edge = _seed(db_uri)
+    owner = "owner@example.test"
+    engine = get_or_create_engine(db_uri)
+    with engine.begin() as db:
+        db.execute(
+            update(SqlConversation).where(SqlConversation.id.in_(archived)).values(archived=True)
+        )
+        db.execute(
+            update(SqlConversationMetadata)
+            .where(SqlConversationMetadata.id.in_(archived))
+            .values(next_wake_at=NOW + 500)
+        )
+        db.execute(
+            insert(SqlSessionPermission),
+            {"conversation_id": root, "user_id": owner, "level": LEVEL_OWNER},
+        )
+    store.refresh(edge, shells=1, now=NOW)
+
+    refreshed = []
+    refresh = store.refresh
+
+    def record_refresh(session_id, **kwargs):
+        refreshed.append(session_id)
+        return refresh(session_id, **kwargs)
+
+    monkeypatch.setattr(store, "refresh", record_refresh)
+    with recorded_statements(engines=[store._writes.engine]) as statements:
+        store.seed_existing_sessions()
+    assert set(refreshed) == {root, idle}
+    bulk_updates = [
+        sql for sql in statements if sql.startswith("UPDATE") and "conversations" in sql
+    ]
+    assert len(bulk_updates) == 1
+    assert store.get_many(owner, archived, (), now=NOW) == dict.fromkeys(archived, "archived")
+    assert store.get_many(RESERVED_USER_LOCAL, [idle, edge], (), now=NOW) == {
+        idle: "stopped",
+        edge: "background",
+    }
+    with Session(engine) as db:
+        for session_id in archived:
+            row = db.get(SqlConversationMetadata, (0, session_id))
+            assert row.liveness_seeded and row.liveness_archived
+            assert row.liveness_root_id == root and row.next_wake_at is None
+
+    refreshed.clear()
+    store.seed_existing_sessions()
+    assert refreshed == []
+
+
+def test_split_database_startup_seeds_existing_timers_and_children(db_uri, tmp_path, monkeypatch):
+    conversations = SqlAlchemyConversationStore(db_uri, f"sqlite:///{tmp_path}/conversations.db")
     store = SessionLivenessStore(conversations)
     agent = uuid4().hex
     parent = conversations.create_conversation(agent_id=agent)
     child = conversations.create_conversation(agent_id=agent, parent_conversation_id=parent.id)
     scheduled = conversations.create_conversation(agent_id=agent)
+    archived = {conversations.create_conversation(agent_id=agent).id for _ in range(2)}
+    with conversations._conv_session("archive_test_fixture") as db:
+        db.execute(
+            update(SqlConversation).where(SqlConversation.id.in_(archived)).values(archived=True)
+        )
     now = time.time()
     owner = RESERVED_USER_LOCAL
     conversations.set_session_live_status(child.id, "running")
@@ -289,13 +349,21 @@ def test_split_database_startup_seeds_existing_timers_and_children(split_db_conv
         when={"at": now + 600},
         now=now,
     )
-    ids = {parent.id, child.id, scheduled.id}
+    ids = {parent.id, child.id, scheduled.id, *archived}
     assert store.get_many(owner, ids, (), now=now) == {}
+    refresh = store.refresh
+
+    def refresh_live(session_id, **kwargs):
+        assert session_id not in archived
+        return refresh(session_id, **kwargs)
+
+    monkeypatch.setattr(store, "refresh", refresh_live)
     store.seed_existing_sessions()
     assert store.get_many(owner, ids, (), now=now) == {
         parent.id: "children",
         child.id: "running",
         scheduled.id: "timer",
+        **dict.fromkeys(archived, "archived"),
     }
 
 
