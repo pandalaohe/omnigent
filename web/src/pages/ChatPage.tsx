@@ -5866,13 +5866,11 @@ function ComposerImpl(
             (disabled ? "This session can't take messages right now." : null));
   const workflowBlockedReason = blockedReasonFor("run a workflow");
   taskActionRef.current = (action, taskName) => {
-    const actionPhrase =
-      action === "proceed"
-        ? "continue the task"
-        : action === "recheck"
-          ? "recheck the task"
-          : `${action} the task`;
-    const reason = blockedReasonFor(actionPhrase);
+    const reason = blockedReasonFor(
+      action === "recheck"
+        ? "recheck the task"
+        : `${action === "proceed" ? "continue" : action} the task`,
+    );
     if (reason) toast.error(reason);
     else sendWorkflowMessage(taskActionMessage(action, taskName));
   };
