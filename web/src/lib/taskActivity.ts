@@ -7,8 +7,8 @@ import { WAITING_FOR_YOU, type StepProgress, type StepStatus } from "@/lib/sessi
 import { splitToolName } from "@/lib/toolTitle";
 import { parseToolOutput, toolErrorMessage } from "@/lib/toolValue";
 
-/** A plan-change line's kind: the first plan, a new one, a new name, or any other change. */
-export type PlanChange = "made" | "replaced" | "renamed" | "updated";
+/** A plan-change line's kind: the first plan, a new one, a new name, an update, or a clear. */
+export type PlanChange = "made" | "replaced" | "renamed" | "updated" | "cleared";
 
 export type TaskActivity =
   | {
@@ -33,7 +33,7 @@ export type TaskActivity =
     };
 
 const STATUSES: readonly string[] = ["started", "done", "needs_input", "failed"];
-const CHANGES: readonly string[] = ["made", "replaced", "renamed", "updated"];
+const CHANGES: readonly string[] = ["made", "replaced", "renamed", "updated", "cleared"];
 // Past this many names, a plan line counts them instead.
 const NAMES_IN_A_LINE = 3;
 
@@ -113,6 +113,8 @@ export function planChangeText(activity: Extract<TaskActivity, { kind: "plan" }>
       return `Replaced the plan with ${activity.name} · ${count}`;
     case "renamed":
       return `Renamed the plan to ${activity.name}`;
+    case "cleared":
+      return "Cleared the plan";
     case "updated": {
       const changes = [
         changedTasks(activity.added, "added"),

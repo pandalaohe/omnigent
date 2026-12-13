@@ -16,7 +16,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from omnigent.entities import NewConversationItem, ResourceEventData
-from omnigent.entities.session_journal import JournalEntry
+from omnigent.entities.session_journal import JournalEntry, is_cleared_plan
 from omnigent.runtime import session_stream
 from omnigent.server.schemas import OutputItemDoneEvent
 from omnigent.stores import ConversationStore
@@ -47,7 +47,17 @@ def plan_change(
     steps = list(plan.get("steps") or [])
     name = plan.get("name")
     change: dict[str, Any] = {"name": name, "tasks": len(steps), "added": [], "removed": []}
-    if previous is None:
+    if is_cleared_plan(plan):
+        if previous is None or is_cleared_plan(previous):
+            return None
+        return {
+            "change": "cleared",
+            "name": previous.get("name") or "",
+            "tasks": 0,
+            "added": [],
+            "removed": [step["name"] for step in previous.get("steps") or []],
+        }
+    if previous is None or is_cleared_plan(previous):
         return {**change, "change": "made"}
     before = {step["id"]: step for step in previous.get("steps") or []}
     after = {step["id"]: step for step in steps}

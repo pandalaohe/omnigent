@@ -59,6 +59,7 @@ from omnigent.entities.session_journal import (
     JournalPage,
     StepNotReadyError,
     WorkflowRunPage,
+    is_cleared_plan,
     normalize_content,
     normalize_step_id,
 )
@@ -412,6 +413,7 @@ class SessionJournalStore:
         scheduled_task_run_id: str | None = None,
         workflow_id: str | None = None,
         start_run: bool = True,
+        require_plan_id: str | None = None,
     ) -> JournalAppend:
         """Append an entry to the session's journal.
 
@@ -452,15 +454,20 @@ class SessionJournalStore:
             if kind == "plan":
                 raise InvalidJournalEntryError("a plan names no step; its steps are in the graph")
             step = normalize_step_id(step)
+        clearing = kind == "plan" and is_cleared_plan(fields)
         if workflow_id is not None:
             if kind != "plan":
                 raise InvalidJournalEntryError("only a plan names a workflow")
+            if clearing:
+                raise InvalidJournalEntryError("a cleared plan cannot name a workflow")
             workflow_id = _workflow_id(workflow_id)
         # Plan and status revision metadata is known only under the lock.
         stored = None if kind in ("plan", "status") else self._stored_contents([fields])[0]
         code = encode_journal_entry_kind(kind)
 
-        def write(session: Session) -> tuple[SqlSessionJournalEntry, bool, dict[str, Any] | None]:
+        def write(
+            session: Session,
+        ) -> tuple[SqlSessionJournalEntry, bool, dict[str, Any] | None, bool]:
             position = self._lock_head(session, conversation_id)
             if not self._session_exists(session, conversation_id):
                 raise JournalSessionNotFoundError(f"session {conversation_id!r} not found")
@@ -482,37 +489,64 @@ class SessionJournalStore:
                     raise InvalidJournalEntryError(
                         "idempotency_key was already used for a different kind of entry"
                     )
-                return earlier, False, None
+                return earlier, False, None, False
             entry_text, entry_content = stored, fields
             run_started_text = None
             copied_plan_text = None
             previous = self._newest_kind_row(session, conversation_id, _PLAN_KIND)
             boundary = self._newest_kind_row(session, conversation_id, _PLAN_STATUS_KIND)
-            starts_run = (kind == "plan" or previous is not None) and (
-                (kind == "plan" and workflow_id is not None and start_run)
-                or (boundary.scheduled_task_run_id if boundary else None) != scheduled_task_run_id
-            )
             previous_content = (
-                self._entries([previous])[0].content
-                if previous is not None and (kind != "note" or starts_run)
-                else None
+                self._entries([previous])[0].content if previous is not None else None
+            )
+            has_active_plan = previous_content is not None and not is_cleared_plan(
+                previous_content
+            )
+            if clearing and has_active_plan and previous is not None:
+                run_origin = self._oldest_kind_row(
+                    session,
+                    conversation_id,
+                    _PLAN_KIND,
+                    after_position=None if boundary is None else boundary.position,
+                )
+                if previous.workflow_id is not None or (
+                    run_origin is not None and run_origin.workflow_id is not None
+                ):
+                    raise InvalidJournalEntryError("cannot clear a saved workflow run")
+            if require_plan_id is not None:
+                if not has_active_plan or previous is None or previous_content is None:
+                    raise InvalidJournalEntryError("the session has no plan; write one first")
+                if previous.id != require_plan_id:
+                    raise InvalidJournalEntryError(
+                        "the current plan changed before input was requested"
+                    )
+                if step is not None and not any(
+                    item["id"] == step for item in previous_content["steps"]
+                ):
+                    raise InvalidJournalEntryError(f"step {step!r} isn't in the current plan")
+            run_changed = (
+                boundary.scheduled_task_run_id if boundary else None
+            ) != scheduled_task_run_id
+            starts_run = clearing or (
+                (kind == "plan" or has_active_plan)
+                and ((kind == "plan" and workflow_id is not None and start_run) or run_changed)
             )
             graph_revision = (
                 uuid.uuid4().hex
                 if starts_run
                 else previous_content.get("graph_revision")
-                if previous_content
+                if has_active_plan and previous_content is not None
                 else None
             )
             if kind == "plan":
                 version = 1 if previous_content is None else previous_content["version"] + 1
                 graph_revision = uuid.uuid4().hex
-                if previous_content is not None and not starts_run:
+                if has_active_plan and previous_content is not None and not starts_run:
                     if _plan_graph(fields) == _plan_graph(previous_content):
                         graph_revision = previous_content.get("graph_revision")
                 entry_content = {"version": version, **fields, "graph_revision": graph_revision}
+                boundary_status = {"status": "cleared"} if clearing else {"status": "started"}
                 encoded = self._stored_contents(
-                    [entry_content, *([{"status": "started"}] if starts_run else [])]
+                    [entry_content, *([boundary_status] if starts_run else [])]
                 )
                 entry_text = encoded[0]
                 run_started_text = encoded[1] if starts_run else None
@@ -530,10 +564,18 @@ class SessionJournalStore:
                 )
             entry_step = step
             entry_workflow_id = (
-                workflow_id if kind == "plan" else previous.workflow_id if previous else None
+                workflow_id
+                if kind == "plan"
+                else previous.workflow_id
+                if previous is not None and has_active_plan
+                else None
             )
             if kind == "status":
-                steps = previous_content["steps"] if previous_content is not None else None
+                steps = (
+                    previous_content["steps"]
+                    if has_active_plan and previous_content is not None
+                    else None
+                )
                 if entry_step is None:
                     entry_step = self._default_step(steps)
                 waiting = self._unfinished_dependencies(
@@ -606,9 +648,12 @@ class SessionJournalStore:
             )
             session.add(row)
             _set_next_position(session, conversation_id, position + 1)
-            return row, True, entry_content
+            cleared_todos = (
+                self._clear_session_todos(session, conversation_id) if clearing else False
+            )
+            return row, True, entry_content, cleared_todos
 
-        row, created, entry_content = run_write_transaction(
+        row, created, entry_content, cleared_todos = run_write_transaction(
             self._session_immediate, "append", write
         )
         if entry_content is None:
@@ -624,7 +669,28 @@ class SessionJournalStore:
             content=entry_content,
             workflow_id=row.workflow_id,
         )
-        return JournalAppend(entry=entry, created=created)
+        return JournalAppend(entry=entry, created=created, cleared_todos=cleared_todos)
+
+    def _clear_session_todos(self, session: Session, conversation_id: str) -> bool:
+        """Drop any persisted native todo snapshot atomically inside a plan clear."""
+        query = select(SqlConversationMetadata).where(
+            SqlConversationMetadata.workspace_id == current_workspace_id(),
+            SqlConversationMetadata.id == conversation_id,
+        )
+        if self._dialect != "sqlite":
+            query = query.with_for_update()
+        meta = session.scalars(query).first()
+        if meta is None or not meta.session_state:
+            return False
+        state = json.loads(meta.session_state)
+        if not isinstance(state, dict):
+            return False
+        # Matches sqlalchemy_store._SESSION_TODOS_STATE_KEY without circular import.
+        previous = state.pop("_omnigent_native_plan_snapshot_v1", None)
+        if not previous:
+            return False
+        meta.session_state = json.dumps(state, separators=(",", ":"))
+        return True
 
     # ── Reads ─────────────────────────────────────────
 

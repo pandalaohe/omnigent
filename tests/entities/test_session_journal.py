@@ -12,6 +12,7 @@ from omnigent.entities.session_journal import (
     PLAN_NAME_MAX_CHARS,
     InvalidJournalEntryError,
     JournalEntryTooLargeError,
+    is_cleared_plan,
     normalize_content,
     normalize_note,
     normalize_plan,
@@ -186,3 +187,24 @@ def test_contents_only_for_kinds_with_a_writer() -> None:
         normalize_content("dispatch", {})
     with pytest.raises(InvalidJournalEntryError, match="kind must be one of"):
         normalize_content("objective", {})
+
+
+def test_explicit_plan_clear_and_validation() -> None:
+    cleared = normalize_content("plan", {"clear": True})
+    assert cleared == {"name": "", "source": "agent", "steps": [], "cleared": True}
+    assert is_cleared_plan(cleared) is True
+    assert is_cleared_plan(normalize_plan([_step("a")], name="The plan")) is False
+
+    # Normal writes and saved workflows still reject an empty plan.
+    with pytest.raises(InvalidJournalEntryError, match="at least one step"):
+        normalize_content("plan", {"name": "Empty", "steps": [], "clear": False})
+    with pytest.raises(InvalidJournalEntryError, match="only an agent plan can be cleared"):
+        normalize_content("plan", {"clear": True, "source": "workflow"})
+    with pytest.raises(InvalidJournalEntryError, match="takes only clear=true"):
+        normalize_content("plan", {"clear": True, "name": "Nope"})
+    with pytest.raises(InvalidJournalEntryError, match="takes only clear=true"):
+        normalize_content("plan", {"clear": True, "steps": [_step("a")]})
+    with pytest.raises(InvalidJournalEntryError, match="clear must be a boolean"):
+        normalize_content("plan", {"clear": "true"})
+    with pytest.raises(InvalidJournalEntryError, match="use clear=true"):
+        normalize_content("plan", {"cleared": True, "name": "", "steps": []})

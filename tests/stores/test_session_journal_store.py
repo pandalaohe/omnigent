@@ -1128,3 +1128,113 @@ def test_a_full_journal_refuses_new_entries_but_returns_retried_ones(
     )
     assert next_run.entry.position == 5
     assert retry.entry == next_run.entry and not retry.created
+
+
+def test_explicit_plan_clear_preserves_history_and_resets_reused_step_ids(
+    journal: SessionJournalStore,
+) -> None:
+    dependent_plan = {
+        "name": "The plan",
+        "steps": [
+            {"id": "a", "name": "A"},
+            {"id": "b", "name": "B", "depends_on": ["a"]},
+        ],
+    }
+    first = journal.append(
+        SESSION,
+        "plan",
+        dependent_plan,
+        idempotency_key="p1",
+    ).entry
+    journal.append(
+        SESSION, "status", {"status": "done", "text": "Finished a"}, idempotency_key="s1", step="a"
+    )
+    with pytest.raises(InvalidJournalEntryError, match="cannot name a workflow"):
+        journal.append(
+            SESSION, "plan", {"clear": True}, idempotency_key="bad-clear", workflow_id=WORKFLOW
+        )
+
+    cleared = journal.append(SESSION, "plan", {"clear": True}, idempotency_key="clear-1")
+    assert cleared.created is True
+    assert cleared.entry.content["cleared"] is True
+    assert cleared.entry.content["steps"] == []
+    assert cleared.entry.content["version"] == 2
+    assert (
+        journal.append(SESSION, "plan", {"clear": True}, idempotency_key="clear-1").created
+        is False
+    )
+
+    # Earlier revision stays intact in history, while the current run ends.
+    assert journal.current_plan(SESSION) == cleared.entry
+    assert journal.is_current_run(SESSION, first.id, None) is False
+    assert {
+        step: entry.content["status"]
+        for step, entry in journal.plan_step_statuses([first])[0].items()
+    } == {"a": "done"}
+    with pytest.raises(InvalidJournalEntryError, match="the session has no plan"):
+        journal.append(SESSION, "status", {"status": "started"}, idempotency_key="s-no-step")
+    with pytest.raises(InvalidJournalEntryError, match="the session has no plan"):
+        journal.append(
+            SESSION,
+            "status",
+            {"status": "needs_input", "text": "Proceed?"},
+            idempotency_key="s-stale-wait",
+            step="a",
+            require_plan_id=first.id,
+        )
+
+    # A later plan reusing step ID "a" does not inherit the pre-clear "done" status.
+    reused = journal.append(SESSION, "plan", dependent_plan, idempotency_key="p2").entry
+    assert reused.content["version"] == 3
+    assert journal.plan_step_statuses([reused]) == [{}]
+    with pytest.raises(StepNotReadyError) as exc:
+        journal.append(SESSION, "status", {"status": "started"}, idempotency_key="s2", step="b")
+    assert exc.value.waiting == ["a"]
+
+
+def test_explicit_plan_clear_rejects_active_saved_workflow_run(
+    journal: SessionJournalStore,
+) -> None:
+    journal.append(
+        SESSION,
+        "plan",
+        _plan("a", "b"),
+        idempotency_key="wf-p1",
+        workflow_id=WORKFLOW,
+    )
+    with pytest.raises(InvalidJournalEntryError, match="cannot clear a saved workflow run"):
+        journal.append(SESSION, "plan", {"clear": True}, idempotency_key="wf-clear-1")
+    # Even after an agent replan that omits workflow_id, the run is still a saved workflow run.
+    journal.append(SESSION, "plan", _plan("a", "b", "c"), idempotency_key="wf-replan")
+    with pytest.raises(InvalidJournalEntryError, match="cannot clear a saved workflow run"):
+        journal.append(SESSION, "plan", {"clear": True}, idempotency_key="wf-clear-2")
+    assert journal.current_workflow_run(SESSION) is not None
+
+
+def test_explicit_plan_clear_atomically_resets_persisted_native_todos(
+    journal: SessionJournalStore, db_uri: str
+) -> None:
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.set_session_todos(
+        SESSION,
+        [{"content": "Old native todo", "status": "in_progress", "activeForm": "Working"}],
+    )
+    journal.append(SESSION, "plan", _plan("a"), idempotency_key="p-todos")
+    cleared = journal.append(SESSION, "plan", {"clear": True}, idempotency_key="clear-todos")
+    assert cleared.created is True
+    assert cleared.cleared_todos is True
+    assert conversations.get_conversation(SESSION).session_todos == []
+
+    # Fresh native todos written afterwards survive an idempotent clear replay.
+    conversations.set_session_todos(
+        SESSION,
+        [{"content": "Fresh native todo", "status": "pending", "activeForm": "Starting"}],
+    )
+    replay = journal.append(SESSION, "plan", {"clear": True}, idempotency_key="clear-todos")
+    assert replay.created is False
+    assert replay.cleared_todos is False
+    assert [t["content"] for t in conversations.get_conversation(SESSION).session_todos] == [
+        "Fresh native todo"
+    ]

@@ -5,10 +5,12 @@ import {
   finishedTaskCount,
   planGraphRevision,
   planName,
+  taskPreviewLead,
   taskPreviewText,
   WAITING_FOR_YOU,
 } from "@/lib/sessionJournal";
 import { cn } from "@/lib/utils";
+import { StepGlyph } from "@/shell/TasksPanel";
 import { openTasksTab } from "@/store/sessionTasksActions";
 
 /** Whether the chat shows its task preview: the session has tasks to show. */
@@ -38,7 +40,9 @@ export function ChatTasksPreview({
   if (!hasTaskPreview(tasks)) return null;
   const { progress } = tasks;
   const finished = finishedTaskCount(progress);
-  const text = taskPreviewText(progress, tasks.paused, planGraphRevision(tasks.journal.entries));
+  const revision = planGraphRevision(tasks.journal.entries);
+  const text = taskPreviewText(progress, tasks.paused, revision);
+  const lead = taskPreviewLead(progress, revision);
   const waiting = text?.startsWith(`${WAITING_FOR_YOU}:`) ?? false;
   const name = planName(tasks.plan);
   const button = (
@@ -52,7 +56,11 @@ export function ChatTasksPreview({
         "hover:border-accent-foreground/35 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50",
       )}
     >
-      <ListTodoIcon aria-hidden className="size-4 shrink-0" />
+      {lead ? (
+        <StepGlyph state={lead.state} blocked={lead.blocked} decorative />
+      ) : (
+        <ListTodoIcon aria-hidden className="size-4 shrink-0" />
+      )}
       <span className="shrink-0 font-medium">Tasks</span>
       <span className="shrink-0 tabular-nums opacity-70">
         {finished}/{progress.length}

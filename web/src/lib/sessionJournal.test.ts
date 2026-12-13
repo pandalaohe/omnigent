@@ -7,6 +7,7 @@ import {
   currentPlan,
   failedUpstream,
   finishedTaskCount,
+  isClearedPlan,
   isPlanComplete,
   isRestart,
   latestStatusText,
@@ -22,6 +23,7 @@ import {
   stepProgress,
   stepsWithoutPlan,
   stepStatusLabel,
+  taskPreviewLead,
   taskPreviewText,
   type JournalEntry,
   type NativeTask,
@@ -90,13 +92,13 @@ describe("stepStatusLabel", () => {
   const now = (1_762_534_860 + 3 * 3600) * 1000;
 
   it("shows a started step running only while the session works", () => {
-    expect(stepStatusLabel("started", 1_762_534_860, true, now)).toBe("Running");
+    expect(stepStatusLabel("started", 1_762_534_860, true, now)).toBe("In progress");
     expect(stepStatusLabel("started", 1_762_534_860, false, now)).toBe("Started 3h ago");
     expect(stepStatusLabel("started", now / 1000 - 5, false, now)).toBe("Started just now");
   });
 
   it("labels finished statuses whatever the session does", () => {
-    expect(stepStatusLabel("done", 0, true, now)).toBe("Done");
+    expect(stepStatusLabel("done", 0, true, now)).toBe("Completed");
     expect(stepStatusLabel("failed", 0, false, now)).toBe("Failed");
   });
 });
@@ -392,13 +394,13 @@ describe("isPlanComplete", () => {
     ];
     const insertedProgress = stepProgress(planSteps(inserted), insertedEntries, false);
     expect(isPlanComplete(insertedProgress, inserted.position)).toBe(false);
-    expect(pausedLabel(insertedProgress, insertedEntries, false)).toBe("Stopped");
+    expect(pausedLabel(insertedProgress, insertedEntries, false)).toBe("Paused");
     expect(taskPreviewText(insertedProgress, null, inserted.position)).toBe("Next: review");
     const legacyEntries = [
       ...insertedEntries,
       { ...inserted, position: 5, content: { ...inserted.content, graph_revision: null } },
     ];
-    expect(pausedLabel(insertedProgress, legacyEntries, false)).toBe("Stopped");
+    expect(pausedLabel(insertedProgress, legacyEntries, false)).toBe("Paused");
 
     for (const stableRevision of [true, false]) {
       const independent = plan(0, ["review"], ["report"]);
@@ -414,8 +416,8 @@ describe("isPlanComplete", () => {
       const revision = planGraphRevision(dependencyEntries);
       const dependencyProgress = stepProgress(planSteps(dependent), dependencyEntries, false);
       expect(isPlanComplete(dependencyProgress, revision)).toBe(false);
-      expect(pausedLabel(dependencyProgress, dependencyEntries, false)).toBe("Stopped");
-      expect(taskPreviewText(dependencyProgress, null, revision)).toBe("Stopped: review");
+      expect(pausedLabel(dependencyProgress, dependencyEntries, false)).toBe("Paused");
+      expect(taskPreviewText(dependencyProgress, null, revision)).toBe("Paused: review");
       expect(
         isPlanComplete(stepProgress(planSteps(dependent), dependencyEntries, true), revision),
       ).toBe(false);
@@ -499,9 +501,9 @@ describe("pausedLabel", () => {
   const label = (entries: JournalEntry[], working = false) =>
     pausedLabel(stepProgress(planSteps(chain), entries, working), entries, working);
 
-  it("says an idle list stopped while the agent could run a task and none waits for you", () => {
+  it("says an idle list paused while the agent could run a task and none waits for you", () => {
     const entries = [chain, status(1, "a", "done")];
-    expect(label(entries)).toBe("Stopped");
+    expect(label(entries)).toBe("Paused");
     expect(label(entries, true)).toBeNull();
     expect(label([chain, status(1, "a", "done", { scheduled_task_run_id: RUN })])).toBe(
       "Run ended",
@@ -562,6 +564,51 @@ describe("sessionTaskList", () => {
     expect(statusesOnly.native).toBe(false);
     expect(statusesOnly.progress.map((item) => item.step.id)).toEqual(["objective"]);
   });
+
+  it("treats an explicit clear as a boundary and restores only on new plan, status, or fresh native todos", () => {
+    const cleared = journalEntry(3, {
+      kind: "plan",
+      content: { name: "", version: 2, source: "agent", steps: [], cleared: true },
+    });
+    expect(isClearedPlan(cleared)).toBe(true);
+    expect(isClearedPlan(plan(0, ["a"]))).toBe(false);
+
+    // Server wipes pre-clear native todos on clear, so Tasks shows empty without fallback to old statuses.
+    const afterClear = sessionTaskList([plan(0, ["a"]), status(1, "a", "done"), cleared], [], true);
+    expect(afterClear).toEqual({ plan: null, progress: [], native: false });
+
+    // Fresh native todos published after the clear restore the native list.
+    const freshNative = sessionTaskList(
+      [plan(0, ["a"]), status(1, "a", "done"), cleared],
+      TODOS,
+      true,
+    );
+    expect(freshNative.native).toBe(true);
+    expect(freshNative.plan).toBeNull();
+    expect(freshNative.progress).toHaveLength(3);
+
+    // A later plan reusing the same step ID does not inherit old statuses from before the clear.
+    const nextPlan = plan(4, ["a"]);
+    const reused = sessionTaskList(
+      [plan(0, ["a"]), status(1, "a", "done"), cleared, nextPlan],
+      TODOS,
+      false,
+    );
+    expect(reused.plan).toBe(nextPlan);
+    expect(reused.progress.map((item) => item.state)).toEqual(["ready"]);
+    expect(reused.progress[0].status).toBeNull();
+
+    // A new standalone status after the clear appears without resurrecting pre-clear statuses.
+    const postClearStatus = sessionTaskList(
+      [plan(0, ["a"]), status(1, "a", "done"), cleared, status(4, "b", "started")],
+      TODOS,
+      true,
+    );
+    expect(postClearStatus.native).toBe(false);
+    expect(postClearStatus.progress.map((item) => [item.step.id, item.state])).toEqual([
+      ["b", "running"],
+    ]);
+  });
 });
 
 describe("taskPreviewText", () => {
@@ -591,7 +638,7 @@ describe("taskPreviewText", () => {
       false,
     );
     expect(taskPreviewText(next)).toBe("Next: ship");
-    expect(taskPreviewText(next, "Stopped")).toBe("Stopped · Next: ship");
+    expect(taskPreviewText(next, "Paused")).toBe("Paused · Next: ship");
     // A task waiting for the user comes first, even while another one runs.
     const asking = stepProgress(
       planSteps(plan(0, ["deploy"], ["approve"])),
@@ -599,6 +646,7 @@ describe("taskPreviewText", () => {
       true,
     );
     expect(taskPreviewText(asking)).toBe("Waiting for you: approve");
+    expect(taskPreviewLead(asking)).toEqual({ state: "needs_input", blocked: false });
     const followUp = stepProgress(
       planSteps(plan(0, ["deploy"], ["report", ["deploy"]])),
       [status(1, "deploy", "started"), status(2, "report", "done")],
@@ -612,12 +660,15 @@ describe("taskPreviewText", () => {
       [status(1, "deploy", "started")],
       false,
     );
-    expect(taskPreviewText(stopped)).toBe("Stopped: deploy");
-    expect(taskPreviewText(nativeTaskProgress(TODOS, false))).toBe("Stopped: Document it");
+    expect(taskPreviewText(stopped)).toBe("Paused: deploy");
+    expect(taskPreviewLead(stopped)).toEqual({ state: "stopped", blocked: false });
+    expect(taskPreviewText(nativeTaskProgress(TODOS, false))).toBe("Paused: Document it");
     const done = nativeTaskProgress([{ ...TODOS[0] }], false);
     expect(taskPreviewText(done)).toBe("All done");
+    expect(taskPreviewLead(done)).toEqual({ state: "done", blocked: false });
     const failed = stepProgress(planSteps(plan(0, ["a"])), [status(1, "a", "failed")], false);
     expect(taskPreviewText(failed)).toBe("Finished, 1 failed");
+    expect(taskPreviewLead(failed)).toEqual({ state: "failed", blocked: false });
   });
 
   it("names the failure when only tasks that can't start because of it are left", () => {

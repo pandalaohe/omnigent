@@ -4408,3 +4408,231 @@ def test_task_board_documents_layout(
         docs_root.get_by_role("button", name="Back").click()
         assert_layout(docs_root, f"task-board-documents-list-{width}", shots)
         page.screenshot(path=str(shots / f"task-board-documents-list-{width}.png"), full_page=True)
+
+
+@pytest.mark.parametrize(("width", "height"), _VIEWPORTS)
+def test_tasks_tab_rendering_layout(
+    page: Page,
+    chat_session_contract: ChatSessionContract,
+    output_path: str,
+    width: int,
+    height: int,
+) -> None:
+    """Tasks tab state icons, one-line reasons, summary, and ? legend fit desktop and phone."""
+    chat = chat_session_contract
+    sid = chat.session_id
+    shots = Path(output_path)
+    now_epoch = int(time.time())
+    chat.seed_transcript(1)
+    chat.update_session(status="running")
+    chat.contract.json(
+        "/v1/info",
+        {
+            "accounts_enabled": False,
+            "single_user": True,
+            "login_url": None,
+            "needs_setup": False,
+            "databricks_features": False,
+            "managed_sandboxes_enabled": False,
+            "sandbox_provider": None,
+            "sandbox_providers": [],
+            "sandbox_provider_capabilities": {},
+            "enabled_connections": [],
+            "sharing_mode": "off",
+            "public_sharing_enabled": False,
+            "server_version": "browser-chat-contract",
+            "smart_routing_enabled": False,
+            "smart_routing_sources": {"external": False, "oss": False},
+            "session_journal": True,
+            "features": {"workflows": True},
+            "harness_install_enabled": False,
+            "installable_harnesses": [],
+            "dictation_available": False,
+            "branding": {
+                "app_name": None,
+                "heading": None,
+                "logos": {"main": None, "loading": None, "favicon": None},
+                "powered_by": True,
+            },
+        },
+    )
+    chat.contract.json(f"/v1/sessions/{sid}/policies", list_payload([]))
+    chat.contract.json("/v1/policy-registry", list_payload([]))
+    chat.contract.json(f"/v1/sessions/{sid}/owner", {"owner": None})
+    chat.contract.json("/v1/workflows", list_payload([]))
+
+    entries = [
+        {
+            "id": "j0",
+            "position": 0,
+            "created_at": now_epoch - 600,
+            "scheduled_task_run_id": None,
+            "step": None,
+            "author": {"type": "agent"},
+            "kind": "plan",
+            "content": {
+                "name": "Ship Tasks tab P1a rendering",
+                "version": 1,
+                "source": "agent",
+                "steps": [
+                    {
+                        "id": "fetch",
+                        "name": "Fetch upstream diff",
+                        "goal": "Check fork drift",
+                        "depends_on": [],
+                    },
+                    {
+                        "id": "review",
+                        "name": "Confirm rollout window",
+                        "goal": "Pick deploy slot",
+                        "depends_on": ["fetch"],
+                    },
+                    {
+                        "id": "render",
+                        "name": "Build state icons and legend",
+                        "goal": "Replace numbered circles",
+                        "depends_on": ["fetch"],
+                    },
+                    {
+                        "id": "pack",
+                        "name": "Verify Chinese UI pack keys",
+                        "goal": "Check missing keys",
+                        "depends_on": ["fetch"],
+                    },
+                    {
+                        "id": "smoke",
+                        "name": "Run mobile layout check",
+                        "goal": "Verify 390px viewport",
+                        "depends_on": ["render"],
+                    },
+                    {
+                        "id": "deploy",
+                        "name": "Publish preview build",
+                        "goal": "Upload preview bundle",
+                        "depends_on": ["fetch"],
+                    },
+                    {
+                        "id": "notify",
+                        "name": "Send release summary",
+                        "goal": "Post rollout receipt",
+                        "depends_on": ["deploy"],
+                    },
+                ],
+            },
+        },
+        {
+            "id": "j1",
+            "position": 1,
+            "created_at": now_epoch - 540,
+            "scheduled_task_run_id": None,
+            "step": "fetch",
+            "author": {"type": "agent"},
+            "kind": "status",
+            "content": {"status": "done", "text": "Checked 14 changed files"},
+        },
+        {
+            "id": "j2",
+            "position": 2,
+            "created_at": now_epoch - 480,
+            "scheduled_task_run_id": None,
+            "step": "review",
+            "author": {"type": "agent"},
+            "kind": "status",
+            "content": {
+                "status": "needs_input",
+                "text": "Pick whether to ship tonight or tomorrow",
+            },
+        },
+        {
+            "id": "j3",
+            "position": 3,
+            "created_at": now_epoch - 300,
+            "scheduled_task_run_id": None,
+            "step": "render",
+            "author": {"type": "agent"},
+            "kind": "status",
+            "content": {"status": "started", "text": "Updating row detail lines and state legend"},
+        },
+        {
+            "id": "j4",
+            "position": 4,
+            "created_at": now_epoch - 240,
+            "scheduled_task_run_id": None,
+            "step": "deploy",
+            "author": {"type": "agent"},
+            "kind": "status",
+            "content": {"status": "failed", "text": "Registry timed out on upload"},
+        },
+    ]
+    newest_first = list(reversed(entries))
+    chat.contract.json(
+        re.compile(rf"/v1/sessions/{re.escape(sid)}/journal(?:\?.*)?$"),
+        {
+            "object": "list",
+            "data": newest_first,
+            "first_id": newest_first[0]["id"],
+            "last_id": newest_first[-1]["id"],
+            "has_more": False,
+        },
+    )
+
+    open_live(page, chat, {"width": width, "height": height})
+    preview = page.get_by_test_id("tasks-preview")
+    expect(preview).to_be_visible(timeout=5_000)
+    assert_layout(preview, f"tasks-preview-{width}", shots)
+    preview.click()
+
+    panel = page.get_by_test_id("tasks-panel")
+    expect(panel).to_be_visible(timeout=5_000)
+    if width >= 768:
+        rail = page.locator('aside[aria-label="Workspace"]')
+        expect(rail).to_have_attribute("data-state", "open")
+        rail.evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
+    expect(panel.get_by_text("1 / 7 completed")).to_be_visible()
+    expect(panel.get_by_text("Ready to start")).to_be_visible()
+    expect(panel.get_by_text("Waiting for Build state icons and legend to finish")).to_be_visible()
+    expect(panel.get_by_text("Can't start · Publish preview build failed")).to_be_visible()
+    # Every row detail stays clamped to one line (line-clamp-1, ~20px line height).
+    for detail_text in (
+        "Pick whether to ship tonight or tomorrow",
+        "Updating row detail lines and state legend",
+        "Waiting for Build state icons and legend to finish",
+    ):
+        box = panel.get_by_text(detail_text).bounding_box()
+        assert box is not None and box["height"] <= 26, (detail_text, box)
+    assert_layout(panel, f"tasks-tab-active-{width}", shots)
+    page.screenshot(path=str(shots / f"tasks-tab-active-{width}.png"), full_page=False)
+
+    legend_trigger = panel.get_by_test_id("tasks-legend-trigger")
+    expect(legend_trigger).to_be_visible()
+    legend_trigger.click()
+    legend = page.get_by_test_id("tasks-legend-popover")
+    expect(legend).to_be_visible()
+    for state_label in (
+        "In progress",
+        "Waiting for you",
+        "Ready",
+        "Not started",
+        "Paused",
+        "Completed",
+        "Failed",
+        "Can't start",
+    ):
+        expect(legend.get_by_text(state_label, exact=True)).to_be_visible()
+    legend_box = legend.bounding_box()
+    assert legend_box is not None
+    assert legend_box["x"] >= 0
+    assert legend_box["x"] + legend_box["width"] <= width
+    assert legend_box["y"] >= 0
+    assert legend_box["y"] + legend_box["height"] <= height
+    page.screenshot(path=str(shots / f"tasks-tab-legend-{width}.png"), full_page=False)
+    page.keyboard.press("Escape")
+    expect(legend).to_have_count(0)
+
+    chat.emit_idle()
+    expect(panel.get_by_role("img", name="Paused")).to_be_visible(timeout=5_000)
+    expect(
+        panel.get_by_text(re.compile(r"Started .* ago · Updating row detail lines"))
+    ).to_be_visible()
+    assert_layout(panel, f"tasks-tab-paused-{width}", shots)
+    page.screenshot(path=str(shots / f"tasks-tab-paused-{width}.png"), full_page=False)

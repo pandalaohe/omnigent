@@ -340,6 +340,57 @@ async def test_invalid_arguments_never_reach_the_server() -> None:
         assert (await _run(client, "sys_workflow_request_input", no_options))["error"].startswith(
             "invalid_input: questions[0].options must list 2 to 4"
         )
+        assert (
+            "takes only clear=true"
+            in (await _run(client, "sys_journal_write_plan", {"clear": True, "name": "Nope"}))[
+                "error"
+            ]
+        )
+        assert (
+            "clear must be a boolean"
+            in (await _run(client, "sys_journal_write_plan", {"clear": "yes"}))["error"]
+        )
+
+
+async def test_write_plan_clear_posts_clear_payload_and_reads_compactly() -> None:
+    seen: list[dict[str, object]] = []
+    cleared_entry = {
+        **_ENTRY,
+        "position": 2,
+        "kind": "plan",
+        "content": {"name": "", "steps": [], "version": 2, "cleared": True, "source": "agent"},
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            seen.append(json.loads(request.content))
+            return httpx.Response(200, json=cleared_entry)
+        return httpx.Response(
+            200,
+            json={
+                "object": "list",
+                "data": [cleared_entry],
+                "first_id": cleared_entry["id"],
+                "last_id": cleared_entry["id"],
+                "has_more": False,
+            },
+        )
+
+    async with _client(handler) as client:
+        result = await _run(
+            client,
+            "sys_journal_write_plan",
+            {"clear": True},
+            call_id="toolu_clear",
+            publish_event=lambda *_: None,
+        )
+        summary = await _run(client, "sys_journal_read", {})
+        plans = await _run(client, "sys_journal_read", {"kind": "plan"})
+    assert result == {"id": cleared_entry["id"], "position": 2, "version": 2}
+    assert seen[0]["content"] == {"clear": True}
+    assert summary["entries"][0].endswith("plan v2 (agent): cleared")
+    assert plans["entries"][0]["cleared"] is True
+    assert plans["entries"][0]["steps"] == []
 
 
 async def _no_sleep(_seconds: float) -> None:

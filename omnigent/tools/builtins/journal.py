@@ -141,7 +141,9 @@ class SysJournalWritePlanTool(Tool):
             "keeps its status, so finished work stays finished; give a step a new ID only "
             "when its work changes. When the plan starts a run of one of the user's saved "
             "workflows, pass its ID as workflow_id, so the workflow's page lists the run; "
-            "leave it out when you replan. Returns the plan's version."
+            "leave it out when you replan. Pass clear=true alone when all remaining items are "
+            "cancelled to clear the current plan while keeping earlier revisions in the journal. "
+            "Returns the plan's version."
         )
 
     def get_schema(self) -> dict[str, Any]:
@@ -180,8 +182,15 @@ class SysJournalWritePlanTool(Tool):
                         "plan stores it."
                     ),
                 },
+                "clear": {
+                    "type": "boolean",
+                    "description": (
+                        "Set to true alone (without name, steps, workflow_id or description) "
+                        "when all remaining items are cancelled to clear the current plan."
+                    ),
+                },
             },
-            ["name", "steps"],
+            [],
         )
 
 
