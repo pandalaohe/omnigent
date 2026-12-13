@@ -47,6 +47,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import { showToast } from "@/components/ui/toast";
 import { SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Label } from "@/components/scheduled/Label";
 import { ScheduleFields } from "@/components/scheduled/ScheduleFields";
@@ -665,7 +666,7 @@ export function CreateScheduledTaskDialog({
   const [pickedSessionMode, setSessionMode] = useState<ScheduledTaskSessionMode>("new");
   const [startNewSession, setStartNewSession] = useState(false);
   const [pickedRunPlacement, setPickedRunPlacement] =
-    useState<ScheduledTaskRunPlacement>("separate");
+    useState<ScheduledTaskRunPlacement>("under_lead");
   const [mcpServices, setMcpServices] = useState<string[]>([]);
   const [mcpAuthorizing, setMcpAuthorizing] = useState(false);
   const [mcpMenuOpen, setMcpMenuOpen] = useState(false);
@@ -772,7 +773,7 @@ export function CreateScheduledTaskDialog({
       setCostLimit(editingTask?.maxCostUsd == null ? "" : String(editingTask.maxCostUsd));
       setMaxRetries(editingTask ? (editingTask.maxRetries ?? 0) : DEFAULT_SCHEDULED_TASK_RETRIES);
       setOverlapMode(editingTask?.overlapMode ?? "allow");
-      setPickedRunPlacement(editingTask?.runPlacement ?? "separate");
+      setPickedRunPlacement(editingTask?.runPlacement ?? "under_lead");
       if (editingTask) {
         const parsedSchedule = savedSchedule;
         setName(editingTask.name);
@@ -1965,8 +1966,8 @@ export function CreateScheduledTaskDialog({
         ...(!sandboxMode && hostId !== "" ? { hostId } : {}),
         ...workspacePatch,
         ...((editingTask?.sessionMode ?? "new") !== sessionMode ? { sessionMode } : {}),
-        ...(runPlacementSupported &&
-        (editingTask === null || runPlacement !== (editingTask.runPlacement ?? "separate"))
+        ...(runPlacementShown &&
+        (editingTask === null || runPlacement !== (editingTask.runPlacement ?? "under_lead"))
           ? { runPlacement }
           : {}),
         ...scheduledWorkflowInput(),
@@ -2045,6 +2046,7 @@ export function CreateScheduledTaskDialog({
             throw new Error(KEPT_SESSION_MUTE_FAILED);
           }
         }
+        for (const warning of updated.warnings ?? []) showToast(warning);
       } else {
         if (effectiveAgentId === null) return;
         const scheduleTemplateId = initialTrigger ? undefined : initialTemplateId;
@@ -2067,6 +2069,7 @@ export function CreateScheduledTaskDialog({
           ...(mcpPickerShown && mcpServicesChanged ? { mcpServices: offeredMcpServices } : {}),
         });
         onCreated?.(created);
+        for (const warning of created.warnings ?? []) showToast(warning);
       }
       if (isCurrentOpening()) handleOpenChange(false);
     } catch (err) {

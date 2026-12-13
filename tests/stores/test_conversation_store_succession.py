@@ -22,7 +22,10 @@ from omnigent.child_checkin import (
     decode_followup,
     encode_followup,
 )
+from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ
+from omnigent.server.permissions import check_session_access
 from omnigent.stores.conversation_store import (
+    SCHEDULED_TASK_PLACEMENT_LABEL_KEY,
     SUCCEEDED_BY_LABEL_KEY,
     SUCCEEDS_LABEL_KEY,
     SuccessionRefusedError,
@@ -30,6 +33,7 @@ from omnigent.stores.conversation_store import (
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 
 
 def _child(store: SqlAlchemyConversationStore, parent_id: str, title: str) -> str:
@@ -90,6 +94,29 @@ def test_move_takes_live_children_and_their_subtrees(
     assert receipt.dropped is None
     assert receipt.questions is None
     assert receipt.error is None
+
+
+@pytest.mark.parametrize("shared_successor", [False, True])
+def test_succession_preserves_the_scheduled_child_audience(db_uri, shared_successor):
+    store = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    owner, reader = "owner@example.test", "reader@example.test"
+    permissions.ensure_user(owner)
+    permissions.ensure_user(reader)
+    old = store.create_conversation(title="Old")
+    successor = store.create_conversation(title="Successor")
+    child = store.create_conversation(
+        parent_conversation_id=old.id,
+        labels={SCHEDULED_TASK_PLACEMENT_LABEL_KEY: "under_lead"},
+    )
+    permissions.grant(owner, old.id, LEVEL_OWNER)
+    permissions.grant(owner, successor.id, LEVEL_OWNER)
+    if shared_successor:
+        permissions.grant(reader, successor.id, LEVEL_READ)
+    direct, _ = store.reassign_live_children(old.id, successor.id, "receipt", allow_empty=True)
+    assert direct == ([] if shared_successor else [child.id])
+    assert not check_session_access(reader, child.id, LEVEL_READ, permissions, store)
+    assert check_session_access(owner, child.id, LEVEL_READ, permissions, store)
 
 
 def test_move_without_live_children_writes_nothing(

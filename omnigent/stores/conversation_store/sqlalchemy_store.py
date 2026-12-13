@@ -129,7 +129,13 @@ from omnigent.entities import (
     SlashCommandData,
     parse_item_data,
 )
-from omnigent.errors import ErrorCode, OmnigentError, ProjectArchivedError, StaleCursorError
+from omnigent.errors import (
+    ErrorCode,
+    OmnigentError,
+    ProjectArchivedError,
+    SessionSupersededError,
+    StaleCursorError,
+)
 from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper_label
 from omnigent.native.session_todos import validate_session_todos
 from omnigent.sdk_permission_modes import ACP_SESSION_MODE_SELECTION_LABEL_KEY
@@ -198,6 +204,7 @@ from omnigent.stores.conversation_store import (
     SUBTREE_CANCEL_TERMINAL_STATES,
     SUCCEEDED_BY_LABEL_KEY,
     SUCCEEDS_LABEL_KEY,
+    SUCCESSION_PARENT_HISTORY_LABEL_KEY,
     TOUCHED_LABEL_KEY,
     ArchiveCloseClaimResult,
     ArchivedConversationFacets,
@@ -2204,21 +2211,25 @@ class SqlAlchemyConversationStore(ConversationStore):
                                 raise ConversationArchiveClosingError(
                                     f"ancestor conversation {locked_ancestor_id!r} is archived"
                                 )
-                            if prepared_labels.get(
-                                SCHEDULED_TASK_PLACEMENT_LABEL_KEY
-                            ) == "under_lead" and (
-                                ancestor.archived
-                                or ancestor.parent_conversation_id is not None
-                                or is_session_closed(
-                                    _fetch_labels(
-                                        ap_sess, locked_ancestor_id, keys=(CLOSED_LABEL_KEY,)
-                                    ),
-                                    ancestor.title,
-                                )
+                            if (
+                                prepared_labels.get(SCHEDULED_TASK_PLACEMENT_LABEL_KEY)
+                                == "under_lead"
                             ):
-                                raise ConversationArchiveClosingError(
-                                    "scheduled run's lead is no longer open"
+                                ancestor_labels = _fetch_labels(
+                                    ap_sess,
+                                    locked_ancestor_id,
+                                    keys=(CLOSED_LABEL_KEY, SUCCEEDED_BY_LABEL_KEY),
                                 )
+                                if successor_id := ancestor_labels.get(SUCCEEDED_BY_LABEL_KEY):
+                                    raise SessionSupersededError(successor_id)
+                                if (
+                                    ancestor.archived
+                                    or ancestor.parent_conversation_id is not None
+                                    or is_session_closed(ancestor_labels, ancestor.title)
+                                ):
+                                    raise ConversationArchiveClosingError(
+                                        "scheduled run's lead is no longer open"
+                                    )
                             if ancestor.cancel_fenced_generation is not None:
                                 raise ConversationSubtreeCancelError(
                                     f"ancestor conversation {locked_ancestor_id!r} "
@@ -8558,7 +8569,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         exclude_labels: Mapping[str, Sequence[str]] | None = None,
         touched_label_key: str | None = None,
         project_id: str | None = None,
-        has_children: bool = False,
+        has_child_history: bool = False,
     ) -> PagedList[Conversation]:
         """
         List conversations with cursor-based pagination.
@@ -8916,8 +8927,17 @@ class SqlAlchemyConversationStore(ConversationStore):
                 stmt = stmt.where(SqlConversation.parent_conversation_id.is_not(None))
             elif kind_requires_parent is False:
                 stmt = stmt.where(SqlConversation.parent_conversation_id.is_(None))
-            if has_children:
+            if has_child_history:
                 child = aliased(SqlConversation)
+                had_children = (
+                    select(SqlConversationLabel.conversation_id)
+                    .where(
+                        SqlConversationLabel.workspace_id == SqlConversation.workspace_id,
+                        SqlConversationLabel.conversation_id == SqlConversation.id,
+                        SqlConversationLabel.key == SUCCESSION_PARENT_HISTORY_LABEL_KEY,
+                    )
+                    .exists()
+                )
                 stmt = stmt.where(
                     select(child.id)
                     .where(
@@ -8925,6 +8945,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                         child.parent_conversation_id == SqlConversation.id,
                     )
                     .exists()
+                    | had_children
                 )
 
             # archived lives on the AP conversations table, so exclude it inline
@@ -10416,7 +10437,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             if existing is not None:
                 return json.loads(existing.direct_ids), json.loads(existing.moved_ids)
-            successor_id = _fetch_labels(ap_sess, old_id).get(SUCCEEDED_BY_LABEL_KEY)
+            old_labels = _fetch_labels(ap_sess, old_id)
+            successor_id = old_labels.get(SUCCEEDED_BY_LABEL_KEY)
             competing = ap_sess.scalar(
                 select(SqlSessionSuccession.new_id)
                 .where(
@@ -10467,15 +10489,31 @@ class SqlAlchemyConversationStore(ConversationStore):
                 )
             )
             kept: list[SqlConversation] = []
+            can_move_scheduled_children: bool | None = None
             for candidate in candidates:
                 # The lock serializes against an archive transition; the
                 # re-read then sees whatever that transition committed.
                 self._lock_conversation(ap_sess, candidate.id)
                 ap_sess.refresh(candidate)
-                if not candidate.archived and not is_parent_owned_subagent_labels(
-                    _fetch_labels(ap_sess, candidate.id)
-                ):
-                    kept.append(candidate)
+                if candidate.archived:
+                    continue
+                child_labels = _fetch_labels(ap_sess, candidate.id)
+                if is_parent_owned_subagent_labels(child_labels):
+                    continue
+                if child_labels.get(SCHEDULED_TASK_PLACEMENT_LABEL_KEY) == "under_lead":
+                    if can_move_scheduled_children is None:
+                        if self._conv_engine is self._engine:
+                            can_move_scheduled_children = self._same_private_owner(
+                                ap_sess, old_id, new_id
+                            )
+                        else:
+                            with self._session("check_scheduled_child_successor") as session:
+                                can_move_scheduled_children = self._same_private_owner(
+                                    session, old_id, new_id
+                                )
+                    if not can_move_scheduled_children:
+                        continue
+                kept.append(candidate)
             if not kept and not allow_empty:
                 return ([], [])
 
@@ -10566,7 +10604,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                     )
                 )
             _upsert_labels(ap_sess, old_id, {SUCCEEDED_BY_LABEL_KEY: new_id}, now)
-            _upsert_labels(ap_sess, new_id, {SUCCEEDS_LABEL_KEY: old_id}, now)
+            successor_labels = {SUCCEEDS_LABEL_KEY: old_id}
+            if candidates or SUCCESSION_PARENT_HISTORY_LABEL_KEY in old_labels:
+                successor_labels[SUCCESSION_PARENT_HISTORY_LABEL_KEY] = "1"
+            _upsert_labels(ap_sess, new_id, successor_labels, now)
             _transfer_checkin_labels(ap_sess, old_id, new_id, now)
             if self._conv_engine is self._engine:
                 self._retarget_succession_tasks(ap_sess, old_id, new_id)
@@ -10599,6 +10640,39 @@ class SqlAlchemyConversationStore(ConversationStore):
             note_liveness_edge(old_id)
             note_liveness_edge(new_id)
         return direct_ids, moved_ids
+
+    def _same_private_owner(self, session: Session, old_id: str, new_id: str) -> bool:
+        """Scheduled children inherit the new parent's grants after the move."""
+        from omnigent.server.auth import LEVEL_OWNER
+
+        projects = dict(
+            session.execute(
+                select(SqlConversationMetadata.id, SqlConversationMetadata.project_id).where(
+                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.id.in_((old_id, new_id)),
+                )
+            )
+            .tuples()
+            .all()
+        )
+        if projects.get(new_id) != projects.get(old_id):
+            return False
+        owner = self._session_owner_authority(session, old_id, owner_only=True)
+        grants = session.execute(
+            select(SqlSessionPermission.user_id, SqlSessionPermission.level)
+            .where(
+                SqlSessionPermission.workspace_id == current_workspace_id(),
+                SqlSessionPermission.conversation_id == new_id,
+            )
+            .limit(2)
+        ).all()
+        if owner is None:
+            return not grants  # Local sessions have no explicit owner grants.
+        return (
+            len(grants) == 1
+            and grants[0].user_id == owner.user_id
+            and grants[0].level >= LEVEL_OWNER
+        )
 
     def _retarget_succession_tasks(self, session: Session, old_id: str, new_id: str) -> None:
         from omnigent.server.auth import RESERVED_USER_LOCAL

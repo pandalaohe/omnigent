@@ -537,21 +537,24 @@ function render(
     info?: Partial<typeof SERVER_INFO_OFFLINE_FALLBACK>;
   } = {},
 ) {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const view = renderBase(ui, {
     wrapper: ({ children }) => (
-      <CapabilitiesProvider
-        info={{
-          ...SERVER_INFO_OFFLINE_FALLBACK,
-          features: { automations_v2: true },
-          scheduled_task_harness_settings: true,
-          scheduled_task_approval_skipping_modes: true,
-          scheduled_task_worktrees: true,
-          scheduled_task_trigger_headers: true,
-          ...info,
-        }}
-      >
-        {children}
-      </CapabilitiesProvider>
+      <QueryClientProvider client={client}>
+        <CapabilitiesProvider
+          info={{
+            ...SERVER_INFO_OFFLINE_FALLBACK,
+            features: { automations_v2: true },
+            scheduled_task_harness_settings: true,
+            scheduled_task_approval_skipping_modes: true,
+            scheduled_task_worktrees: true,
+            scheduled_task_trigger_headers: true,
+            ...info,
+          }}
+        >
+          {children}
+        </CapabilitiesProvider>
+      </QueryClientProvider>
     ),
   });
   function expand() {
@@ -4254,18 +4257,8 @@ describe("CreateScheduledTaskDialog run placement", () => {
     fireEvent.keyDown(screen.getByTestId("task-run-placement-trigger"), { key: "Enter" });
   }
 
-  function renderPlacement(
-    ui: React.ReactElement,
-    infoOverrides: Partial<typeof SERVER_INFO_OFFLINE_FALLBACK> = info,
-  ) {
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    return render(<QueryClientProvider client={client}>{ui}</QueryClientProvider>, {
-      info: infoOverrides,
-    });
-  }
-
-  it("creates a task under the project's lead when selected", async () => {
-    renderPlacement(
+  it("creates a task under the project's lead by default", async () => {
+    render(
       <CreateScheduledTaskDialog
         open
         onOpenChange={vi.fn()}
@@ -4273,11 +4266,7 @@ describe("CreateScheduledTaskDialog run placement", () => {
         initialName="Morning brief"
         initialPrompt="Summarize activity."
       />,
-    );
-    expect(screen.getByText("Each run opens as its own session.")).toBeVisible();
-    openPlacement();
-    fireEvent.click(
-      screen.getByRole("menuitemradio", { name: "Under the project's lead session" }),
+      { info },
     );
     expect(screen.getByText(/With no eligible lead, it opens on its own/)).toBeVisible();
     const submit = screen.getByTestId("create-scheduled-task-submit");
@@ -4290,13 +4279,43 @@ describe("CreateScheduledTaskDialog run placement", () => {
     );
   });
 
-  it("saves separate when an under-lead task switches to one continued session", async () => {
-    renderPlacement(
+  it("shows the save warning when the owner opts out of the lead", async () => {
+    const warning =
+      "This automation will open a separate session even though the project has a lead session.";
+    updateMutateAsync.mockResolvedValueOnce(scheduledTask({ warnings: [warning] }));
+    const events = vi.spyOn(window, "dispatchEvent");
+    try {
+      render(
+        <CreateScheduledTaskDialog
+          open
+          onOpenChange={vi.fn()}
+          editingTask={scheduledTask({ projectId: "ops", runPlacement: "under_lead" })}
+        />,
+        { info },
+      );
+      expect(screen.getByTestId("task-run-placement-trigger")).toHaveTextContent("lead session");
+      openPlacement();
+      fireEvent.click(screen.getByRole("menuitemradio", { name: "Separate session" }));
+      fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+      await waitFor(() =>
+        expect(events).toHaveBeenCalledWith(
+          expect.objectContaining({ type: "omnigent:toast", detail: { content: warning } }),
+        ),
+      );
+      expect(updateMutateAsync.mock.calls[0][0].input).toMatchObject({ runPlacement: "separate" });
+    } finally {
+      events.mockRestore();
+    }
+  });
+
+  it("leaves placement to the server when a task switches to one continued session", async () => {
+    render(
       <CreateScheduledTaskDialog
         open
         onOpenChange={vi.fn()}
         editingTask={scheduledTask({ projectId: "ops", runPlacement: "under_lead" })}
       />,
+      { info },
     );
     expect(screen.getByTestId("task-run-placement-trigger")).toHaveTextContent("lead session");
     closeTopLevelPopovers();
@@ -4307,8 +4326,8 @@ describe("CreateScheduledTaskDialog run placement", () => {
     await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
     expect(updateMutateAsync.mock.calls[0][0].input).toMatchObject({
       sessionMode: "continue",
-      runPlacement: "separate",
     });
+    expect(updateMutateAsync.mock.calls[0][0].input).not.toHaveProperty("runPlacement");
   });
 
   it.each([
@@ -4319,7 +4338,7 @@ describe("CreateScheduledTaskDialog run placement", () => {
   ] satisfies [string, Partial<ScheduledTasksApiModule.ScheduledTask>][])(
     "hides the row for %s",
     (_reason, overrides) => {
-      renderPlacement(
+      render(
         <MemoryRouter>
           <CreateScheduledTaskDialog
             open
@@ -4327,20 +4346,20 @@ describe("CreateScheduledTaskDialog run placement", () => {
             editingTask={scheduledTask({ projectId: "ops", ...overrides })}
           />
         </MemoryRouter>,
-        { ...info, managed_sandboxes_enabled: true },
+        { info: { ...info, managed_sandboxes_enabled: true } },
       );
       expect(screen.queryByTestId("task-run-placement-field")).not.toBeInTheDocument();
     },
   );
 
   it("omits the field on an older server", async () => {
-    renderPlacement(
+    render(
       <CreateScheduledTaskDialog
         open
         onOpenChange={vi.fn()}
         editingTask={scheduledTask({ projectId: "ops" })}
       />,
-      { ...info, scheduled_task_run_placement: false },
+      { info: { ...info, scheduled_task_run_placement: false } },
     );
     expect(screen.queryByTestId("task-run-placement-field")).not.toBeInTheDocument();
     fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));

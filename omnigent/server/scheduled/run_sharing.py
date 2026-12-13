@@ -39,7 +39,7 @@ from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_LOCAL
 from omnigent.server.routes._sessions.helpers import _announce_session_added
 from omnigent.server.session_sharing import require_sharing_mode_allows_grant
-from omnigent.server.sharing_settings import host_is_managed_sandbox
+from omnigent.server.sharing_settings import host_is_managed_sandbox, new_session_starts_public
 from omnigent.stores import permission_store as permission_store_module
 from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
@@ -75,6 +75,27 @@ def is_managed_run_session(
     return task.execution_target == "managed_sandbox" or host_is_managed_sandbox(
         host_registry, host_id
     )
+
+
+def run_would_be_shared(
+    task: ScheduledTask,
+    permission_store: PermissionStore | None,
+    app_state: Any | None,
+    host_registry: Any | None,
+) -> bool:
+    """Whether a new top-level run of this automation would have a wider audience."""
+    if permission_store is None:
+        return False
+    if app_state is not None and new_session_starts_public(
+        app_state,
+        managed=is_managed_run_session(task, task.host_id, host_registry),
+        workspace=task.workspace,
+    ):
+        return True
+    if not permission_store.supports_scheduled_task_grants:
+        return False
+    grants, _ = permission_store.list_for_scheduled_task(task.id, limit=1)
+    return bool(grants)
 
 
 def _require_run_sharing_allowed(
