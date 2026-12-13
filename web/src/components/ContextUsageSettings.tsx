@@ -1,3 +1,4 @@
+import { statusText } from "@/lib/statusFormat";
 import { interfaceText } from "@/lib/interfaceText";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import {
@@ -1508,13 +1509,19 @@ function ValueSlots({
     <span className={SLOT_GRID}>
       <ValueSlot
         slot="total"
-        text={context === null ? "Auto" : contextTokenText(context)}
+        text={context === null ? statusText("Auto", "自动") : contextTokenText(context)}
         own={resolved.contextWindow.level === level}
         fromAgent={resolved.contextWindow.level === "reported"}
       />
       <ValueSlot
         slot="buffer"
-        text={buffer === null ? "Auto" : bufferPercent ? `${buffer}%` : contextTokenText(buffer)}
+        text={
+          buffer === null
+            ? statusText("Auto", "自动")
+            : bufferPercent
+              ? `${buffer}%`
+              : contextTokenText(buffer)
+        }
         own={resolved.buffer.level === level}
         fromAgent={resolved.buffer.level === "reported"}
       />

@@ -470,6 +470,32 @@ def test_read_status_hooks_validation_caps_expiry_and_no_dir_creation(tmp_path: 
     assert len(capped) == 16
 
 
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"action": {"url": "https://example.org"}},
+        {"label": "invalid\ntext"},
+        {"since": "2026-01-01T00:00:00Z"},
+        {"metrics": [{"label": "Delay", "value": float("inf"), "unit": "s"}]},
+        {"metrics": [{"label": "Delay", "value": True, "unit": "s"}]},
+        {"metrics": [{"label": "Delay", "value": 1, "unit": "unknown"}]},
+        {"metrics": [{"label": "Count", "value": 1, "unit": "count"}] * 9},
+    ],
+)
+def test_invalid_presentation_keeps_only_the_valid_base_entry(bad: dict[str, Any]) -> None:
+    now = 1_796_210_000.0
+    raw = {
+        "label": "Jobs",
+        "value": "2 queued",
+        "since": _utc_iso(now - 120),
+        "expires_at": _utc_iso(now + 60),
+        "presentation": {"state": "warn", "label": "Queue", "metrics": [], **bad},
+    }
+    entry = telemetry_mod.validate_status_hook_dict("jobs", raw, now=now)
+    assert entry and entry.presentation is None and entry.value == "2 queued"
+    assert telemetry_mod.validate_status_hook_dict("jobs", raw, now=now + 60) is None
+
+
 def test_status_hooks_fstat_reparse_candidate_cap_and_recursion_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

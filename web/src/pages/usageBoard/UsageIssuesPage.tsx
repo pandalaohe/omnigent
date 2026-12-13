@@ -1,3 +1,6 @@
+import { StatusBlock, StatusDetails, type StatusMetric } from "@/components/StatusBlock";
+import { statusText as text } from "@/lib/statusFormat";
+import { PriceFailure } from "./UsageStatus";
 import { usageAccountDetailPath, useBoardPath } from "@/lib/boardFrame";
 import { useState } from "react";
 import { Input } from "@/components/ui/input";
@@ -10,7 +13,7 @@ import { formatFullDate } from "./usageBoardFormat";
 import { t } from "./usageText";
 import { UsageName } from "./UsageName";
 
-function sourceLabel(kind: string): string {
+function sourceLabel(kind: string): string | null {
   switch (kind) {
     case "rejected":
       return t("sourceRejected");
@@ -19,7 +22,20 @@ function sourceLabel(kind: string): string {
     case "silent":
       return t("sourceSilent");
     default:
-      return kind;
+      return null;
+  }
+}
+
+function failureLabel(reason: string) {
+  switch (reason) {
+    case "timeout":
+      return text("Timeout", "超时");
+    case "rate_limit_exceeded":
+      return text("Rate limited", "触发限流");
+    case "connection_error":
+      return text("Connection failed", "连接失败");
+    default:
+      return text("Other", "其他");
   }
 }
 
@@ -42,7 +58,9 @@ export function UsageIssuesPage({ accountId }: { accountId?: string } = {}) {
   const matches = (value: string) => value.toLowerCase().includes(search.trim().toLowerCase());
   const shownFailures = failures.filter((item) =>
     matches(
-      `${item.account} ${names.get(item.account) ?? ""} ${Object.keys(item.reasons).join(" ")}`,
+      `${item.account} ${names.get(item.account) ?? ""} ${Object.keys(item.reasons)
+        .flatMap((key) => [key, failureLabel(key)])
+        .join(" ")}`,
     ),
   );
   const shownUnpriced = unpriced.filter((item) =>
@@ -50,7 +68,7 @@ export function UsageIssuesPage({ accountId }: { accountId?: string } = {}) {
   );
   const shownReports = reports.filter((item) =>
     matches(
-      `${item.account} ${names.get(item.account) ?? ""} ${item.kind} ${sourceLabel(item.kind)}`,
+      `${item.account} ${names.get(item.account) ?? ""} ${item.kind} ${sourceLabel(item.kind) ?? text("Source issue", "来源异常")}`,
     ),
   );
   const priceSources = accountId ? [] : (query.data?.price_source ?? []);
@@ -94,24 +112,32 @@ export function UsageIssuesPage({ accountId }: { accountId?: string } = {}) {
               ) : (
                 shownFailures.map((item) => (
                   <div key={item.account} className="mb-3 text-xs last:mb-0">
-                    {accountLink(item.account)}
-                    <p className="my-1 tabular-nums">
-                      {t("requestsFraction", {
-                        failed: item.failed ?? 0,
-                        requests: item.requests ?? 0,
-                        pct: (item.failure_pct ?? 0).toFixed(1),
-                      })}
-                    </p>
-                    <dl className="text-muted-foreground">
-                      {Object.entries(item.reasons).map(([reason, count]) => (
-                        <div key={reason} className="flex gap-3">
-                          <dt className="min-w-0 flex-1">
-                            <UsageName>{reason}</UsageName>
-                          </dt>
-                          <dd>{count}</dd>
-                        </div>
-                      ))}
-                    </dl>
+                    <StatusBlock
+                      state="warn"
+                      title={accountLink(item.account)}
+                      metrics={[
+                        [text("Requests", "总请求"), item.requests ?? 0],
+                        [
+                          text("Failed", "失败"),
+                          (item.failed ?? 0) + " · " + (item.failure_pct ?? 0).toFixed(1) + "%",
+                        ],
+                        ...Object.entries(item.reasons).map(([key, count]): StatusMetric => [
+                          failureLabel(key),
+                          count,
+                        ]),
+                      ]}
+                    >
+                      {Object.keys(item.reasons).length > 0 && (
+                        <StatusDetails>
+                          {Object.entries(item.reasons).map(([reason, count]) => (
+                            <div key={reason} className="flex justify-between gap-2">
+                              <span>{reason}</span>
+                              <span>{count}</span>
+                            </div>
+                          ))}
+                        </StatusDetails>
+                      )}
+                    </StatusBlock>
                   </div>
                 ))
               )}
@@ -153,7 +179,7 @@ export function UsageIssuesPage({ accountId }: { accountId?: string } = {}) {
               })}
             </p>
             <div className="max-h-96 overflow-auto">
-              {!reports.length ? (
+              {!reports.length && !priceSources.length ? (
                 <p className="text-xs text-muted-foreground">{t("noSourceIssues")}</p>
               ) : (
                 shownReports.map((item) => (
@@ -161,16 +187,21 @@ export function UsageIssuesPage({ accountId }: { accountId?: string } = {}) {
                     key={`${item.account}:${item.at}:${item.kind}`}
                     className="mb-3 text-xs last:mb-0"
                   >
-                    {accountLink(item.account)}
-                    <UsageName className="my-1">{sourceLabel(item.kind)}</UsageName>
-                    <p className="text-muted-foreground">{formatFullDate(item.at)}</p>
+                    <StatusBlock
+                      title={accountLink(item.account)}
+                      state="warn"
+                      label={sourceLabel(item.kind) ?? text("Source issue", "来源异常")}
+                      age={formatFullDate(item.at)}
+                      metrics={[]}
+                    >
+                      {!sourceLabel(item.kind) && <StatusDetails>{item.kind}</StatusDetails>}
+                    </StatusBlock>
                   </div>
                 ))
               )}
               {shownPrices.map((item) => (
                 <div key={`price:${item.at}:${item.error}`} className="mt-3 text-xs">
-                  <p className="font-medium">{t("priceSourceTitle")}</p>
-                  <p className="my-1">{item.error}</p>
+                  <PriceFailure reason={item.error} />
                   <p className="text-muted-foreground">{formatFullDate(item.at)}</p>
                 </div>
               ))}

@@ -1,3 +1,4 @@
+import { statusText as text } from "@/lib/statusFormat";
 import { interfaceText } from "@/lib/interfaceText";
 import {
   useEffect,
@@ -246,7 +247,7 @@ function ownPartText(field: KeepWarmLayerField, value: unknown): string {
 
 function coldChipText(value: unknown): string {
   if (value === 0) return "∞";
-  return typeof value === "number" ? `${minutesText(value)}m` : "auto";
+  return typeof value === "number" ? minutesText(value) + text("m", " 分钟") : text("auto", "自动");
 }
 
 interface LevelGlyph {
@@ -269,15 +270,18 @@ function LevelGlyphMarks({ glyph, stacked }: { glyph: LevelGlyph; stacked?: bool
       )}
     >
       <span className="inline-flex items-center gap-2">
-        <LayeredSwitch letter="M" on={glyph.main} own={own("main")} />
-        <LayeredSwitch letter="C" on={glyph.child} own={own("child")} />
+        <LayeredSwitch letter={text("M", "主")} on={glyph.main} own={own("main")} />
+        <LayeredSwitch letter={text("C", "子")} on={glyph.child} own={own("child")} />
       </span>
       <span className="inline-flex flex-wrap items-center gap-1">
         <LayeredChip tone="first" own={own("intervalSeconds")}>
-          {glyph.intervalSeconds === null ? "–" : `${minutesText(glyph.intervalSeconds)}m`}
+          {glyph.intervalSeconds === null
+            ? "–"
+            : minutesText(glyph.intervalSeconds) + text("m", " 分钟")}
         </LayeredChip>
         <LayeredChip tone="second" own={own("maxSeconds")}>
-          {hoursText(glyph.maxSeconds)}h
+          {hoursText(glyph.maxSeconds)}
+          {text("h", " 小时")}
         </LayeredChip>
         {glyph.cold !== undefined && (
           <LayeredChip own={own("coldAfterSeconds")}>
