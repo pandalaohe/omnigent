@@ -1657,55 +1657,10 @@ async def test_cxrouter_live_route_diagnostics_and_candidate_preview_name_judged
     assert notice_fb.json()["pool"] == "krill"
     assert "warn" in (notice_fb.json()["notice"] or "")
 
-    # 3. Default work type reserve-exempt on official -> schema v1 /notice stays on codex-pro
-    # and resolves control model mappings before enumerating candidate pools.
+    # 3. Cooldown keeps skipped[].pool canonical; aliased raw limits match legacyChecks & lines.
     from omnigent.models.model_reference import provider_groups
     from omnigent.server.session_choice import state_for
 
-    exempt_doc = (await env.client.get(URL)).json()
-    exempt_settings = exempt_doc["settings"]
-    exempt_settings["schemaVersion"] = 1
-    exempt_settings["defaultWorkType"] = "debug"
-    exempt_settings.pop("limitRules", None)
-    exempt_settings["limits"]["codex-pro"]["reserveExempt"] = ["debug"]
-    save_exempt = await env.client.put(
-        URL,
-        json={"settings": exempt_settings, "expected_revision": exempt_doc["revision"]},
-    )
-    assert save_exempt.status_code == 200, save_exempt.text
-    notice_exempt = await env.client.get(
-        URL + "/notice",
-        params={"host_id": HOST, "agent_id": env.agent, "model": "cxrouter/gpt-6.2-sol"},
-    )
-    assert notice_exempt.status_code == 200, notice_exempt.text
-    assert notice_exempt.json()["pool"] == "codex-pro"
-    assert "7d" in (notice_exempt.json()["notice"] or "")
-
-    orig_read_controls = env.prefs.read_agent_controls
-    monkeypatch.setattr(
-        env.prefs,
-        "read_agent_controls",
-        lambda *_args: (
-            {
-                "version": 1,
-                "agents": {
-                    "codex-native": {
-                        "model": {"map": {"krill/gpt-6.2-sol": "cxrouter/gpt-6.2-sol"}}
-                    }
-                },
-            },
-            False,
-        ),
-    )
-    notice_mapped = await env.client.get(
-        URL + "/notice",
-        params={"host_id": HOST, "agent_id": env.agent, "model": "krill/gpt-6.2-sol"},
-    )
-    assert notice_mapped.status_code == 200, notice_mapped.text
-    assert notice_mapped.json()["pool"] == "codex-pro"
-    monkeypatch.setattr(env.prefs, "read_agent_controls", orig_read_controls)
-
-    # 4. Cooldown keeps skipped[].pool canonical; aliased raw limits match legacyChecks & lines.
     groups = provider_groups([("codex-pro", "official-alias")])
     monkeypatch.setattr(
         "omnigent.server.session_choice_runtime.read_provider_groups", lambda *a: groups
@@ -1755,3 +1710,151 @@ async def test_cxrouter_live_route_diagnostics_and_candidate_preview_name_judged
     assert (cooled_skipped["why"], cooled_skipped["pool"]) == ("cooldown", "codex:codex-pro")
     assert cooled_skipped["legacyChecks"]["limits"]["reserve"]["pct"] == 30
     assert cooled_skipped["lines"][0]["state"] == "warn"
+
+
+@pytest.mark.asyncio
+async def test_cxrouter_v1_notice_respects_reserve_exempt_and_control_model_map(
+    preview_env, monkeypatch
+):
+    from omnigent.host.cxrouter_live_route import LiveRoute
+
+    env = preview_env
+    now = time.time()
+    service = env.app.state.agent_quota_service
+    prefs = env.app.state.user_preferences_store
+    env.catalogs.upsert(
+        HOST,
+        "codex-native",
+        [{"id": "cxrouter/gpt-6.2-sol", "isDefault": True}],
+        int(now),
+    )
+    monkeypatch.setattr(
+        "omnigent.server.routes._sessions.helpers._resolve_harness_impl",
+        lambda *a, **kw: "codex-native",
+    )
+    settings = {
+        "schemaVersion": 1,
+        "enabled": True,
+        "defaultWorkType": "debug",
+        "workTypes": [{"id": "debug", "label": "Debug", "ifFull": "ask"}],
+        "codexRoutePools": {
+            "cxrouter": "krill",
+            "krill": "krill",
+            "official": "codex-pro",
+        },
+        "limits": {
+            "krill": {"reserve": {"mode": "total", "window": "card", "pct": 4.0}},
+            "codex-pro": {
+                "reserve": {"mode": "daily", "window": "7d", "pct": 14.0},
+                "reserveExempt": ["debug"],
+            },
+        },
+        "presets": [
+            {
+                "id": "p-sol",
+                "name": "Sol",
+                "links": [{"agent": env.agent, "model": "cxrouter/gpt-6.2-sol"}],
+            }
+        ],
+        "hosts": {
+            HOST: {
+                "debug": [
+                    [
+                        {
+                            "preset": "p-sol",
+                            "links": [{"agent": env.agent, "model": "cxrouter/gpt-6.2-sol"}],
+                        }
+                    ]
+                ]
+            }
+        },
+    }
+    saved = await env.client.put(
+        URL, json={"settings": settings, "expected_revision": env.saved["revision"]}
+    )
+    assert saved.status_code == 200, saved.text
+    service.report_account(
+        OWNER,
+        "krill",
+        usage_report(
+            account_product="codex",
+            observed_at=now,
+            windows=[
+                {
+                    "id": "card",
+                    "kind": "other",
+                    "percent_used": 98.86,
+                    "resets_at": now + 4 * 86400,
+                }
+            ],
+        ),
+        now=now,
+    )
+    service.report_account(
+        OWNER,
+        "codex-pro",
+        usage_report(
+            account_product="codex",
+            observed_at=now,
+            windows=[
+                {
+                    "id": "7d",
+                    "kind": "weekly",
+                    "percent_used": 90.0,
+                    "window_minutes": 7 * 1440,
+                    "resets_at": now + 86400,
+                }
+            ],
+        ),
+        now=now,
+    )
+    monkeypatch.setattr(
+        env.app.state,
+        "host_registry",
+        SimpleNamespace(
+            get=lambda hid: (
+                SimpleNamespace(
+                    hello=SimpleNamespace(configured_harnesses=None, capabilities=()),
+                    owner=OWNER,
+                    codex_relay_route=(
+                        time.monotonic(),
+                        LiveRoute("official", ("official", "krill"), now),
+                    ),
+                )
+                if hid == HOST
+                else None
+            )
+        ),
+    )
+
+    # Default work type is reserve-exempt on official -> schema v1 /notice stays on codex-pro.
+    notice_exempt = await env.client.get(
+        URL + "/notice",
+        params={"host_id": HOST, "agent_id": env.agent, "model": "cxrouter/gpt-6.2-sol"},
+    )
+    assert notice_exempt.status_code == 200, notice_exempt.text
+    assert notice_exempt.json()["pool"] == "codex-pro"
+    assert "7d" in (notice_exempt.json()["notice"] or "")
+
+    # Agent controls model map is resolved before enumerating pools in v1 /notice.
+    monkeypatch.setattr(
+        prefs,
+        "read_agent_controls",
+        lambda *_args: (
+            {
+                "version": 1,
+                "agents": {
+                    "codex-native": {
+                        "model": {"map": {"krill/gpt-6.2-sol": "cxrouter/gpt-6.2-sol"}}
+                    }
+                },
+            },
+            False,
+        ),
+    )
+    notice_mapped = await env.client.get(
+        URL + "/notice",
+        params={"host_id": HOST, "agent_id": env.agent, "model": "krill/gpt-6.2-sol"},
+    )
+    assert notice_mapped.status_code == 200, notice_mapped.text
+    assert notice_mapped.json()["pool"] == "codex-pro"
