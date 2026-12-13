@@ -281,11 +281,17 @@ function attemptStart(statuses: readonly JournalEntry[]): JournalEntry | null {
 
 /**
  * Whether a status restarts its step: a start after the step was done or
- * failed. A start after waiting, a block or an earlier start resumes it.
+ * failed. A start after waiting, a block, a queued pause or an earlier start
+ * resumes it.
  */
 export function isRestart(entry: JournalEntry, earlier: readonly JournalEntry[]): boolean {
   if (statusOf(entry) !== "started") return false;
-  const previous = earlier.findLast((other) => other.step === entry.step && statusOf(other));
+  // A queued pause between a terminal status and a retry stays part of the retry check.
+  const previous = earlier.findLast((other) => {
+    if (other.step !== entry.step) return false;
+    const status = statusOf(other);
+    return status !== null && status !== "queued";
+  });
   const status = previous ? statusOf(previous) : null;
   return status === "done" || status === "failed";
 }

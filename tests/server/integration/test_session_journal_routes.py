@@ -2130,3 +2130,49 @@ async def test_queued_status_contract_and_workflow_run_counts(
     assert [(m.get("status"), m.get("text")) for m in task_markers] == [
         ("queued", "Waiting for deploy window")
     ]
+
+    # Dependent step stays blocked while its prerequisite is queued, then unlocks on done.
+    still_blocked = await client.post(
+        url,
+        json=_write("status", {"status": "started"}, "s-still-blocked", step="deploy"),
+        headers=_runner(session_id),
+    )
+    assert still_blocked.status_code == 409
+    assert "step_not_ready" in still_blocked.text and "explore" in still_blocked.text
+
+    finished = await client.post(
+        url,
+        json=_write(
+            "status",
+            {"status": "done", "text": "Explore complete"},
+            "done-explore",
+            step="explore",
+        ),
+        headers=_runner(session_id),
+    )
+    assert finished.status_code == 200
+
+    unlocked = await client.post(
+        url,
+        json=_write(
+            "status",
+            {"status": "queued", "text": "Waiting for deploy approval"},
+            "q-deploy",
+            step="deploy",
+        ),
+        headers=_runner(session_id),
+    )
+    assert unlocked.status_code == 200, unlocked.text
+    assert unlocked.json()["content"]["status"] == "queued"
+
+    runs_after = (
+        await client.get(f"/v1/workflows/{workflow_id}/runs", headers=_headers(ALICE))
+    ).json()["data"]
+    assert runs_after[0]["progress"] == {
+        "total": 2,
+        "started": 0,
+        "queued": 1,
+        "done": 1,
+        "needs_input": 0,
+        "failed": 0,
+    }

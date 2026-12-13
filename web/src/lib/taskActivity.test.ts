@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { journalEntry, journalPlan } from "@/test/journalFixtures";
-import { nativeTaskProgress, planSteps, stepProgress } from "./sessionJournal";
+import { nativeTaskProgress, planSteps, stepProgress, type StepStatus } from "./sessionJournal";
 import {
   planChangeText,
   readTaskActivity,
@@ -113,11 +113,14 @@ describe("planChangeText", () => {
   });
 
   it("leads a marker with what happened to the task", () => {
-    expect(
-      ["started", "queued", "done", "failed", "needs_input"].map((s) =>
-        taskMarkerLabel(s as never),
-      ),
-    ).toEqual(["Started", "Queued", "Completed", "Failed", "Waiting for you on"]);
+    const statuses: StepStatus[] = ["started", "queued", "done", "failed", "needs_input"];
+    expect(statuses.map(taskMarkerLabel)).toEqual([
+      "Started",
+      "Queued",
+      "Completed",
+      "Failed",
+      "Waiting for you on",
+    ]);
   });
 });
 

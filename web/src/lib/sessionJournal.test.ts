@@ -205,12 +205,24 @@ describe("stepProgress", () => {
     expect(isRestart(failed, [first])).toBe(false);
     expect(isRestart(status(3, "a", "started"), [first, failed])).toBe(true);
     expect(isRestart(status(4, "b", "started"), [first, failed])).toBe(false);
-    // Starting again after waiting for the user or a stop resumes the attempt.
+    // Starting again after waiting for the user, a queued pause, or a stop resumes the attempt.
     expect(isRestart(status(3, "a", "started"), [first, status(2, "a", "needs_input")])).toBe(
       false,
     );
+    expect(isRestart(status(3, "a", "started"), [first, status(2, "a", "queued")])).toBe(false);
     expect(isRestart(status(3, "a", "started"), [first])).toBe(false);
     expect(isRestart(status(3, "a", "started"), [first, status(2, "a", "done")])).toBe(true);
+    // Retrying through a queued step after done or failed is still a restart.
+    expect(isRestart(status(4, "a", "started"), [first, failed, status(3, "a", "queued")])).toBe(
+      true,
+    );
+    expect(
+      isRestart(status(4, "a", "started"), [
+        first,
+        status(2, "a", "done"),
+        status(3, "a", "queued"),
+      ]),
+    ).toBe(true);
   });
 
   it("waits for the user on needs_input, or while a prompt waits on a running task", () => {

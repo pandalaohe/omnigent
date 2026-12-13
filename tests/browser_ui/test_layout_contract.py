@@ -4600,10 +4600,11 @@ def test_tasks_tab_rendering_layout(
 
     panel = page.get_by_test_id("tasks-panel")
     expect(panel).to_be_visible(timeout=5_000)
-    if width >= 768:
-        rail = page.locator('aside[aria-label="Workspace"]')
-        expect(rail).to_have_attribute("data-state", "open")
-        rail.evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
+    drawer = page.locator(
+        'aside[aria-label="Workspace"]' if width >= 768 else '[data-testid="tasks-panel-drawer"]'
+    )
+    expect(drawer).to_have_attribute("data-state", "open")
+    drawer.evaluate("el => Promise.all(el.getAnimations().map(a => a.finished))")
     expect(panel.get_by_text("1 / 8 completed")).to_be_visible()
     expect(panel.get_by_text("1 queued")).to_be_visible()
     expect(panel.get_by_text("Ready to start")).to_be_visible()
