@@ -103,6 +103,7 @@ from omnigent.runner.launch_failure import (
     diagnose_codex_provider_auth_failure,
     diagnose_content_policy_refusal,
     diagnose_model_unavailable,
+    diagnose_router_quota_refusal,
     turn_error_display_message,
 )
 from omnigent.runner.routing import RunnerRouter, routing_host_id
@@ -5284,7 +5285,9 @@ def register_events_routes(
                 classified_code = classify_native_turn_error(error_code, output)
                 # Claude Code's refusal text identifies the cause, so the card can name the fix.
                 diagnosis = None
-                if classified_code == "client_update_required":
+                if classified_code == "router_quota_exhausted":
+                    diagnosis = diagnose_router_quota_refusal(output)
+                elif classified_code == "client_update_required":
                     diagnosis = diagnose_client_update_required(output)
                 elif classified_code == "content_policy_refusal":
                     diagnosis = diagnose_content_policy_refusal(output)
@@ -5332,6 +5335,8 @@ def register_events_routes(
                     cause=diagnosis.cause if diagnosis else None,
                     remediation=diagnosis.remediation if diagnosis else None,
                 )
+                if classified_code == "router_quota_exhausted" and isinstance(data, dict):
+                    data = {**data, "output": status_error.message}
             public_status = "idle" if status in {"completed", "stopped", "killed"} else status
             # A confirmed turn completion after a failure means a later turn
             # succeeded, so the earlier failure must not outlive it.

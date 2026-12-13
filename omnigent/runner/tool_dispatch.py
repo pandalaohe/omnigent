@@ -430,6 +430,8 @@ _KNOWN_CHOICE_409_CODES = frozenset(
         "agent_stopped",
         "agent_reserved",
         "agent_excluded",
+        "pool_unavailable",
+        "cooldown",
         "work_type_required",
         "unknown_work_type",
         "work_type_unavailable",

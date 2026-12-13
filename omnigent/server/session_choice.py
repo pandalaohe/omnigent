@@ -35,6 +35,11 @@ from omnigent.models.model_reference import (
     canonical_pool_values,
 )
 from omnigent.quota_pace import AgentQuota, QuotaTiers, Window, agent_quota
+from omnigent.router_refusal import (
+    RouterRefusalInfo,
+    format_pool_recovery_message,
+    parse_router_refusal,
+)
 from omnigent.server.session_choice_external import (
     ExternalAdmission,
     ExternalAdmissionState,
@@ -73,6 +78,11 @@ _QUOTA_PROTECTION_RESET = re.compile(
 
 def quota_reset_at(message: str, now: float) -> float | None:
     """Recognize an explicit provider quota rejection with a bounded reset."""
+    if (refusal := parse_router_refusal(message, now=now)) is not None and (
+        refusal.clears_at is not None
+    ):
+        if 0 < refusal.clears_at - now <= 366 * 86400:
+            return refusal.clears_at
     if message.startswith("[antigravity: ") and message.endswith("]"):
         message = message[len("[antigravity: ") : -1]
     message = re.split(r"terminal output:", message, maxsplit=1, flags=re.IGNORECASE)[0]
@@ -1299,6 +1309,8 @@ class ChoiceRequest:
     )
     calling_models: Mapping[str, ModelResolution] = field(default_factory=dict)
     pool_admission_blocks: Mapping[str, float] = field(default_factory=dict)
+    pool_admission_retry_at: Mapping[str, float] = field(default_factory=dict)
+    pool_refusals: Mapping[str, RouterRefusalInfo] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1792,6 +1804,24 @@ def _quota_failure(
             if line.state == state and (
                 state != "warn" or work_type.id not in limits.reserve_exempt
             ):
+                if reason == "exhausted":
+                    pool = pool_of(
+                        settings,
+                        link,
+                        request.products.get(link.agent_id, link.agent_id),
+                        request.provider_groups,
+                    )
+                    refusal = request.pool_refusals.get(pool)
+                    display_pool = (refusal.pool if refusal and refusal.pool else None) or pool
+                    account = refusal.earliest_candidate if refusal is not None else None
+                    return _pool_recovery_skip(
+                        reason,
+                        link,
+                        display_pool,
+                        until=line.clears_at,
+                        clears_at=line.clears_at,
+                        earliest_candidate=account,
+                    )
                 return Skipped(link, reason, line.clears_at)
     return None
 
@@ -1986,6 +2016,10 @@ class Skipped:
     until: float | None = None
     running: tuple[str, ...] = ()
     rule_id: str | None = None
+    clears_at: float | None = field(default=None, compare=False)
+    pool: str | None = field(default=None, compare=False)
+    recovery_account: str | None = field(default=None, compare=False)
+    message: str | None = field(default=None, compare=False)
     model_was_omitted: bool = field(default=False, compare=False)
     preset: str | None = field(default=None, compare=False)
 
@@ -1996,7 +2030,39 @@ class Skipped:
             "until": self.until,
             "running": list(self.running),
             **({"ruleId": self.rule_id} if self.rule_id is not None else {}),
+            **({"clears_at": self.clears_at} if self.clears_at is not None else {}),
+            **({"pool": self.pool} if self.pool is not None else {}),
+            **(
+                {"recoveryAccount": self.recovery_account}
+                if self.recovery_account is not None
+                else {}
+            ),
+            **({"message": self.message} if self.message is not None else {}),
         }
+
+
+def _pool_recovery_skip(
+    why: str,
+    link: Link,
+    pool: str,
+    *,
+    until: float | None,
+    clears_at: float | None,
+    earliest_candidate: str | None = None,
+) -> Skipped:
+    return Skipped(
+        link,
+        why,
+        until,
+        clears_at=clears_at,
+        pool=pool,
+        recovery_account=earliest_candidate,
+        message=format_pool_recovery_message(
+            pool=pool,
+            clears_at=clears_at,
+            earliest_candidate=earliest_candidate,
+        ),
+    )
 
 
 @dataclass(frozen=True)
@@ -2255,7 +2321,19 @@ def _filter_link(
     if _launcher_refuses(settings, link, request):
         return Skipped(link, "launcher_not_ready")
     if (valid_until := request.pool_admission_blocks.get(pool, 0)) > now:
-        return Skipped(link, "pool_unavailable", valid_until)
+        refusal = request.pool_refusals.get(pool)
+        retry_at = request.pool_admission_retry_at.get(pool)
+        if retry_at is None and refusal is not None:
+            retry_at = refusal.clears_at
+        account = refusal.earliest_candidate if refusal is not None else None
+        return _pool_recovery_skip(
+            "pool_unavailable",
+            link,
+            pool,
+            until=valid_until,
+            clears_at=retry_at,
+            earliest_candidate=account,
+        )
     caller_level = _ability(settings, request.caller_product, request.caller_model, request)
     level = _ability(settings, product, link.model, request)
     if caller_level is not None and level is not None and level < caller_level:
@@ -2280,6 +2358,16 @@ def _filter_link(
         return failure
     until = _pool_cooldown(pool, request, cooldowns)
     if until > now:
+        if (refusal := request.pool_refusals.get(pool)) is not None:
+            display_pool = refusal.pool or pool
+            return _pool_recovery_skip(
+                "cooldown",
+                link,
+                display_pool,
+                until=until,
+                clears_at=refusal.clears_at,
+                earliest_candidate=refusal.earliest_candidate,
+            )
         return Skipped(link, "cooldown", until)
     return None
 
@@ -2617,13 +2705,30 @@ def plan_choice(
     )
     post_filter = [item for item in skipped if item.why not in _PRE_LIMIT_SKIPS]
     all_paused = bool(post_filter) and all(item.why == "paused" for item in post_filter)
+    quota_skips = [
+        item
+        for item in post_filter
+        if item.why in {"pool_unavailable", "exhausted", "cooldown"} and item.message is not None
+    ]
+    all_quota_blocked = bool(quota_skips) and all(
+        item.why in {"pool_unavailable", "exhausted", "cooldown", "paused"} for item in post_filter
+    )
     reason = "No eligible link"
+    ask_clears_at: float | None = None
     if all_paused:
         reason = (
             f"{PAUSED_REASON} for requested model {request.required_model!r}"
             if request.required_model is not None
             else PAUSED_REASON
         )
+    elif all_quota_blocked:
+        dated = [item for item in quota_skips if item.clears_at is not None]
+        lead_skip = (
+            min(dated, key=lambda item: float(item.clears_at or 0.0)) if dated else quota_skips[0]
+        )
+        ask_clears_at = lead_skip.clears_at
+        assert lead_skip.message is not None
+        reason = lead_skip.message
     elif request.required_model is not None:
         reason = f"No eligible link for requested model {request.required_model!r}"
         if warnings:
@@ -2641,6 +2746,7 @@ def plan_choice(
             tuple(skipped),
             flags,
             warnings,
+            clears_at=ask_clears_at,
             work_types=tuple(w.id for w in settings.work_types),
         ),
         drops=tuple(drops),
@@ -2731,6 +2837,13 @@ class EffectiveQuotaReadings(dict):
         )
 
 
+@dataclass(frozen=True)
+class StoredRouterRefusal:
+    info: RouterRefusalInfo
+    observed_at: float
+    expires_at: float
+
+
 class ChoiceState:
     """A workspace's owner-scoped counters and exclusions, discarded at restart."""
 
@@ -2740,6 +2853,7 @@ class ChoiceState:
         self.capacity_rejections: set[tuple[str, str]] = set()
         self.exhausted: dict[tuple[str, str], float] = {}
         self.quota_rejections: set[tuple[str, str]] = set()
+        self.router_refusals: dict[tuple[str, str], StoredRouterRefusal] = {}
         self.pending_drain_closures: dict[
             str, list[tuple[tuple[str, str] | None, Callable[[DrainLock], bool]]]
         ] = {}
@@ -2749,6 +2863,119 @@ class ChoiceState:
         self.tiers: dict[tuple[str, str, str, int], tuple[Row, ...]] = {}
         self.external_admission = ExternalAdmissionState()
         self.pool_admission = PoolAdmissionState()
+
+    def record_router_refusal(
+        self,
+        owner: str,
+        pool: str,
+        info: RouterRefusalInfo,
+        *,
+        observed_at: float,
+        expires_at: float,
+    ) -> None:
+        key = (owner, pool)
+        existing = self.router_refusals.get(key)
+        merged_clears = (
+            info.clears_at
+            if info.clears_at is not None
+            else (existing.info.clears_at if existing is not None else None)
+        )
+        merged_account = info.earliest_candidate or (
+            existing.info.earliest_candidate if existing is not None else None
+        )
+        merged_pool = info.pool or (existing.info.pool if existing is not None else None) or pool
+        merged = RouterRefusalInfo(
+            pool=merged_pool,
+            engine=info.engine or (existing.info.engine if existing is not None else None),
+            model=info.model or (existing.info.model if existing is not None else None),
+            reason=info.reason or (existing.info.reason if existing is not None else None),
+            quota_windows=info.quota_windows
+            or (existing.info.quota_windows if existing is not None else ()),
+            clears_at=merged_clears,
+            clears_at_local=info.clears_at_local
+            or (existing.info.clears_at_local if existing is not None else None),
+            earliest_candidate=merged_account,
+        )
+        self.router_refusals[key] = StoredRouterRefusal(
+            info=merged,
+            observed_at=max(observed_at, existing.observed_at if existing is not None else 0.0),
+            expires_at=max(expires_at, existing.expires_at if existing is not None else 0.0),
+        )
+
+    def _ready_admission_times(
+        self,
+        owner: str,
+        now: float,
+        *,
+        host: str | None = None,
+        groups: ProviderGroups | None = None,
+    ) -> dict[str, float]:
+        times: dict[str, float] = {}
+        for observation in self.pool_admission.active(owner, now, host=host):
+            if observation.admission != "ready":
+                continue
+            observed = observation.observed_at.timestamp()
+            canonical = canonical_pool(observation.pool, groups or {})
+            for name in (observation.pool, canonical):
+                times[name] = max(times.get(name, 0.0), observed)
+        return times
+
+    def _is_refusal_cleared(
+        self,
+        pool: str,
+        stored: StoredRouterRefusal,
+        ready_times: Mapping[str, float],
+        groups: ProviderGroups | None,
+    ) -> bool:
+        if not ready_times:
+            return False
+        canonical = canonical_pool(pool, groups or {})
+        reported = stored.info.pool or ""
+        reported_canonical = canonical_pool(reported, groups or {}) if reported else ""
+        ready_at = max(
+            ready_times.get(pool, 0.0),
+            ready_times.get(canonical, 0.0),
+            ready_times.get(reported, 0.0),
+            ready_times.get(reported_canonical, 0.0),
+        )
+        return ready_at >= stored.observed_at
+
+    def active_router_refusals(
+        self,
+        owner: str,
+        now: float,
+        *,
+        host: str | None = None,
+        groups: ProviderGroups | None = None,
+    ) -> dict[str, RouterRefusalInfo]:
+        ready_times = self._ready_admission_times(owner, now, host=host, groups=groups)
+        active: dict[str, RouterRefusalInfo] = {}
+        for (user, pool), stored in tuple(self.router_refusals.items()):
+            if user != owner or stored.expires_at <= now:
+                continue
+            if self._is_refusal_cleared(pool, stored, ready_times, groups):
+                continue
+            active[canonical_pool(pool, groups or {})] = stored.info
+        return active
+
+    def cooldowns_for(
+        self,
+        owner: str,
+        now: float,
+        *,
+        host: str | None = None,
+        groups: ProviderGroups | None = None,
+    ) -> dict[str, float]:
+        ready_times = self._ready_admission_times(owner, now, host=host, groups=groups)
+        active: dict[str, float] = {}
+        for (user, pool), until in self.cooldowns.items():
+            if user != owner or until <= now:
+                continue
+            stored = self.router_refusals.get((user, pool))
+            if stored is not None and self._is_refusal_cleared(pool, stored, ready_times, groups):
+                continue
+            active[pool] = until
+        return active
 
     def quota_readings(
         self,
@@ -2770,7 +2997,12 @@ class ChoiceState:
         }
         result = EffectiveQuotaReadings(readings, self, owner, now, groups)
         exhausted: dict[tuple[str, str], float] = {}
+        ready_times = self._ready_admission_times(owner, now, groups=groups)
         for (user, key), until in tuple(self.exhausted.items()):
+            stored = self.router_refusals.get((user, key))
+            if stored is not None and user == owner:
+                if self._is_refusal_cleared(key, stored, ready_times, groups):
+                    continue
             identity = (user, canonical_pool(key, groups or {}))
             exhausted[identity] = max(exhausted.get(identity, 0), until)
         for (user, pool), until in exhausted.items():
@@ -2917,15 +3149,18 @@ class ChoiceState:
             self.saved(request.owner, settings)
             self.cooldowns = {key: until for key, until in self.cooldowns.items() if until > now}
             self.exhausted = {key: until for key, until in self.exhausted.items() if until > now}
+            self.router_refusals = {
+                key: stored
+                for key, stored in self.router_refusals.items()
+                if stored.expires_at > now
+            }
             for pool in request.exclude:
                 self.cooldowns[(request.owner, canonical_pool(pool, request.provider_groups))] = (
                     now + POOL_COOLDOWN_SECONDS
                 )
-        cooldowns = {
-            pool: until
-            for (owner, pool), until in self.cooldowns.items()
-            if owner == request.owner
-        }
+        cooldowns = self.cooldowns_for(
+            request.owner, now, host=request.host, groups=request.provider_groups
+        )
         plan = plan_choice(
             settings,
             work_type,

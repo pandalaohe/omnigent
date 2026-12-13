@@ -394,14 +394,17 @@ def create_session_choice_router(
                 ),
                 None,
             )
+            check_message = result["check"].get("message")
             return {
-                "notice": (
+                "notice": check_message
+                or (
                     f"{line['window'] or 'Quota'}: {line['state']} "
                     f"({line['remaining_pct']}% left)."
-                )
-                if line
-                else None,
-                "pool": result["legacyChecks"]["pool"],
+                    if line
+                    else None
+                ),
+                "pool": result["check"].get("pool") or result["legacyChecks"]["pool"],
+                "clears_at": result["check"].get("clearsAt"),
                 "effectiveLimits": result["effectiveLimits"],
                 "legacyChecks": result["legacyChecks"],
                 "lines": result["lines"],
@@ -512,15 +515,7 @@ def create_session_choice_router(
             # the saved document: it clears itself when the selector prunes it.
             state = peek_state_for(request.app)
             now = time.time()
-            cooldowns = (
-                {
-                    pool: until
-                    for (user, pool), until in state.cooldowns.items()
-                    if user == owner and until > now
-                }
-                if state is not None
-                else {}
-            )
+            cooldowns = state.cooldowns_for(owner, now) if state is not None else {}
             return {
                 **result,
                 "cooldowns": cooldowns,

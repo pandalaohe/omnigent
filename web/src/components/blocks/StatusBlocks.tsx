@@ -33,6 +33,7 @@ import { CodeBlock, CodeBlockHeader, CodeBlockTitle } from "@/components/ai-elem
 import { DatabricksIcon } from "@/components/icons/DatabricksIcon";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { ROUTER_QUOTA_EXHAUSTED_CODE, sanitizeRouterRefusalMessage } from "@/lib/poolRecoveryText";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -112,6 +113,8 @@ const FAILURE_CODE_DESCRIPTIONS: Record<string, string> = {
     "The model service hit a temporary error mid-response; retrying usually continues the turn.",
   budget_exhausted:
     "The AI gateway refused this turn because a spending budget or usage limit is exhausted. Contact an admin to raise it, or use a different budget.",
+  [ROUTER_QUOTA_EXHAUSTED_CODE]:
+    "This pool's quota is used up. Wait for recovery or choose another pool or model.",
   codex_compaction_model_failed:
     "Codex couldn't compact the conversation on the previous model, so this turn didn't run.",
   codex_provider_auth_failed:
@@ -127,7 +130,11 @@ const FAILURE_CODE_DESCRIPTIONS: Record<string, string> = {
 const SESSION_ROTATION_FAILED_CODE = "session_rotation_failed";
 const COMPACTION_MODEL_FAILED_CODE = "codex_compaction_model_failed";
 // A spent budget, and the compaction it blocks, is an account limit rather than a failure.
-const NEUTRAL_TONE_CODES = new Set(["budget_exhausted", COMPACTION_MODEL_FAILED_CODE]);
+const NEUTRAL_TONE_CODES = new Set([
+  "budget_exhausted",
+  ROUTER_QUOTA_EXHAUSTED_CODE,
+  COMPACTION_MODEL_FAILED_CODE,
+]);
 
 const RETRYABLE_ERROR_CODES = new Set([
   "required_terminal_exited",
@@ -379,11 +386,17 @@ export function ErrorBanner({
       (error) => error.level === "warning" || error.level === "info",
     ) &&
     [{ level }, ...relatedErrors].some((error) => error.level === "warning");
+  const sanitizedRouterMessage = useMemo(
+    () =>
+      sanitizeRouterRefusalMessage(message) ?? (cause ? sanitizeRouterRefusalMessage(cause) : null),
+    [cause, message],
+  );
   const neutral =
     !warning &&
-    [{ code, level }, ...relatedErrors].every(
-      (error) => error.level === "info" || NEUTRAL_TONE_CODES.has(error.code),
-    );
+    (sanitizedRouterMessage !== null ||
+      [{ code, level }, ...relatedErrors].every(
+        (error) => error.level === "info" || NEUTRAL_TONE_CODES.has(error.code),
+      ));
   const tone = warning
     ? "var(--warning)"
     : neutral
@@ -391,7 +404,9 @@ export function ErrorBanner({
       : "var(--destructive)";
   const headline = deliveryUnconfirmed
     ? "Message delivery is unconfirmed"
-    : errorHeadline({ message, source: "", code, title, cause, remediation, level });
+    : !title && (code === ROUTER_QUOTA_EXHAUSTED_CODE || sanitizedRouterMessage !== null)
+      ? (sanitizedRouterMessage ?? FAILURE_CODE_DESCRIPTIONS[ROUTER_QUOTA_EXHAUSTED_CODE])
+      : errorHeadline({ message, source: "", code, title, cause, remediation, level });
   const relatedDetails = useMemo(
     () =>
       relatedErrors.map((error) => ({
@@ -407,14 +422,25 @@ export function ErrorBanner({
     (error) => error.code === COMPACTION_MODEL_FAILED_CODE,
   );
   const messageText = useMemo(() => {
+    const cleanCause = sanitizedRouterMessage && cause ? sanitizedRouterMessage : cause;
+    const cleanBody =
+      sanitizedRouterMessage ?? sanitizeRouterRefusalMessage(parsed.message) ?? parsed.message;
     const parts: string[] = [];
-    if (cause) parts.push(cause);
+    if (cleanCause) parts.push(cleanCause);
     if (remediation) parts.push(`Try this: ${remediation}`);
     if (deliveryUnconfirmed) parts.push("Check the transcript before sending this message again.");
-    if (!cause && parsed.message && parsed.message !== headline) parts.push(parsed.message);
-    if (parts.length === 0) parts.push(parsed.message || code || headline);
+    if (!cleanCause && cleanBody && cleanBody !== headline) parts.push(cleanBody);
+    if (parts.length === 0) parts.push(cleanBody || code || headline);
     return parts.join("\n\n");
-  }, [cause, code, deliveryUnconfirmed, headline, parsed.message, remediation]);
+  }, [
+    cause,
+    code,
+    deliveryUnconfirmed,
+    headline,
+    parsed.message,
+    remediation,
+    sanitizedRouterMessage,
+  ]);
   const signIn = SIGN_IN_PENDING_CODES.has(code);
   const signInComplete = notice && SIGN_IN_COMPLETED_CODES.has(code);
   const diagnostics = useMemo(

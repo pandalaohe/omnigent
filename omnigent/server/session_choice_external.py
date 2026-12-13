@@ -71,12 +71,18 @@ class PoolAdmissionState:
         ]
 
     def payload(self, owner: str, now: float, *, host: str | None = None) -> list[dict]:
-        return [
-            observation.model_dump(mode="json", by_alias=True)
-            for observation in sorted(
-                self.active(owner, now, host=host), key=lambda item: (item.host, item.pool)
+        rows: list[dict] = []
+        for observation in sorted(
+            self.active(owner, now, host=host), key=lambda item: (item.host, item.pool)
+        ):
+            # Ready admission supersedes exhaustion; ignore any stale reason.
+            sanitized = (
+                observation.model_copy(update={"reason": None})
+                if observation.admission == "ready" and observation.reason is not None
+                else observation
             )
-        ]
+            rows.append(sanitized.model_dump(mode="json", by_alias=True))
+        return rows
 
 
 class ExternalAdmission(BaseModel):

@@ -1,0 +1,65 @@
+import { describe, expect, it } from "vitest";
+import {
+  formatLocalRecoveryTime,
+  formatPoolQuotaRecoveryText,
+  sanitizeRouterRefusalMessage,
+} from "./poolRecoveryText";
+
+describe("poolRecoveryText", () => {
+  it("formats local recovery time and localizes pool quota exhaustion", () => {
+    const clearsAt = Date.UTC(2026, 11, 16, 3, 46, 43) / 1000;
+    const expectedLocal = formatLocalRecoveryTime(clearsAt);
+
+    const en = formatPoolQuotaRecoveryText({
+      pool: "claude-gpt",
+      clearsAt,
+      recoveryAccount: "acc-early",
+      lang: "en",
+    });
+    expect(en).toContain("claude-gpt");
+    expect(en).toContain("quota is used up");
+    expect(en).toContain(expectedLocal);
+    expect(en).toContain("acc-early");
+
+    const zh = formatPoolQuotaRecoveryText({
+      pool: "claude-gpt",
+      clearsAt,
+      recoveryAccount: "acc-early",
+      lang: "zh-CN",
+    });
+    expect(zh).toContain("claude-gpt");
+    expect(zh).toContain("额度已用完");
+    expect(zh).toContain(expectedLocal);
+    expect(zh).toContain("acc-early");
+  });
+
+  it("sanitizes kit JSON, agrouter text, and legacy forbid:7d strings without leaking forbid", () => {
+    const rawForbid = "agrouter: no AG account ready (acc-1:forbid:7d acc-2:forbid:7d)";
+    const enForbid = sanitizeRouterRefusalMessage(rawForbid, "en");
+    expect(enForbid).not.toBeNull();
+    expect(enForbid?.toLowerCase()).toContain("quota is used up");
+    expect(enForbid).not.toContain("forbid:7d");
+
+    const zhForbid = sanitizeRouterRefusalMessage(rawForbid, "zh-CN");
+    expect(zhForbid).toContain("额度已用完");
+    expect(zhForbid).not.toContain("forbid:7d");
+
+    const rawJson = `unexpected status 403 Forbidden: ${JSON.stringify({
+      error: {
+        code: "quota_exhausted",
+        clears_at: 1797392803,
+        refusal: {
+          engine: "codex",
+          pool: "claude-gpt-hds",
+          clears_at: "2026-12-16T03:46:43Z",
+          earliest_candidate: "acc-alpha",
+          quota_windows: ["7d"],
+        },
+      },
+    })}`;
+    const parsed = sanitizeRouterRefusalMessage(rawJson, "zh-CN");
+    expect(parsed).toContain("claude-gpt-hds");
+    expect(parsed).toContain("acc-alpha");
+    expect(parsed).toContain("恢复");
+  });
+});

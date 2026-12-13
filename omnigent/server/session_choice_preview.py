@@ -356,9 +356,7 @@ async def candidate_preview(
     from omnigent.server.session_choice import state_for
     from omnigent.stores.host_store import host_is_live
 
-    cooldowns = {
-        pool: until for (user, pool), until in state_for(app).cooldowns.items() if user == owner
-    }
+    cooldowns = state_for(app).cooldowns_for(owner, now, host=host, groups=context.provider_groups)
     failure = _filter_link(
         settings, work, link, context, readings, running, floors, cooldowns, now
     )
@@ -443,6 +441,20 @@ async def candidate_preview(
             else "reading_unknown"
             if unknown
             else None,
+            **(
+                {
+                    **({"pool": failure.pool} if failure.pool is not None else {}),
+                    **({"clearsAt": failure.clears_at} if failure.clears_at is not None else {}),
+                    **(
+                        {"recoveryAccount": failure.recovery_account}
+                        if failure.recovery_account is not None
+                        else {}
+                    ),
+                    **({"message": failure.message} if failure.message is not None else {}),
+                }
+                if failure is not None
+                else {}
+            ),
         },
         "admission": False,
     }
