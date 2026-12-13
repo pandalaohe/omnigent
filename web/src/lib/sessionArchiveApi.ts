@@ -34,6 +34,73 @@ export interface SessionArchiveLastRun {
   ran_at?: number | null;
 }
 
+/** One idle auto-archive sweep, as the status JSON records it. */
+export interface SessionAutoArchiveLastRun {
+  mode: string;
+  days?: number;
+  child_days?: number;
+  archived?: number;
+  would_archive?: number;
+  top_level_archived?: number;
+  child_archived?: number;
+  skipped?: number;
+  errors?: number;
+  capped?: boolean;
+  orphaned_under_archived?: number;
+  excluded_counts?: Record<string, number>;
+  top_level_cutoff?: number | null;
+  child_cutoff?: number | null;
+  ran_at?: number | null;
+}
+
+/**
+ * The idle auto-archive windows. ``0`` turns a tier off; a positive window
+ * archives unarchived sessions idle past it, unless a protection holds them.
+ */
+export interface SessionArchiveAutoArchive {
+  days: number;
+  days_config_default: number;
+  days_override: number | null;
+  child_days: number;
+  child_days_config_default: number;
+  child_days_override: number | null;
+  max_days: number;
+  dry_run: boolean;
+  state: "off" | "dry-run" | "running" | "unavailable";
+  last_run: SessionAutoArchiveLastRun | null;
+}
+
+export interface SessionAutoArchiveCandidate {
+  id: string;
+  title: string;
+  tier: "top_level" | "child";
+  parent_id: string | null;
+  root_id: string;
+  updated_at: number;
+  idle_seconds: number;
+  parent_archived: boolean;
+}
+
+export interface SessionAutoArchivePreview {
+  workspace_id: number;
+  days: number;
+  child_days: number;
+  top_level_cutoff: number | null;
+  top_level_cutoff_iso: string | null;
+  child_cutoff: number | null;
+  child_cutoff_iso: string | null;
+  top_level_count: number;
+  child_count: number;
+  total_count: number;
+  truncated: boolean;
+  excluded_counts: Record<string, number>;
+  orphaned_under_archived: number;
+  candidates: SessionAutoArchiveCandidate[];
+  dry_run: boolean;
+  state: string;
+  ran_at: number;
+}
+
 export interface SessionArchiveState {
   object: "session_archive";
   archive_dir: string | null;
@@ -52,6 +119,7 @@ export interface SessionArchiveState {
   cutoff: number | null;
   cutoff_iso: string | null;
   last_run: SessionArchiveLastRun | null;
+  auto_archive: SessionArchiveAutoArchive;
   months: SessionArchiveMonthSummary[];
 }
 
@@ -130,6 +198,38 @@ export async function updateSessionArchiveMonths(
   return (await res.json()) as SessionArchiveState;
 }
 
+export async function updateSessionAutoArchiveDays(update: {
+  days?: number;
+  childDays?: number;
+}): Promise<SessionArchiveState> {
+  const res = await authenticatedFetch("/v1/session-archive", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      ...(update.days === undefined ? {} : { auto_archive_days: update.days }),
+      ...(update.childDays === undefined ? {} : { auto_archive_child_days: update.childDays }),
+    }),
+  });
+  if (!res.ok) throw new Error(await readErrorMessage(res));
+  return (await res.json()) as SessionArchiveState;
+}
+
+export async function previewSessionAutoArchive(
+  params: { days?: number; childDays?: number; limit?: number } = {},
+): Promise<SessionAutoArchivePreview> {
+  const res = await authenticatedFetch("/v1/session-archive/auto-archive-preview", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      ...(params.days === undefined ? {} : { days: params.days }),
+      ...(params.childDays === undefined ? {} : { child_days: params.childDays }),
+      ...(params.limit === undefined ? {} : { limit: params.limit }),
+    }),
+  });
+  if (!res.ok) throw new Error(await readErrorMessage(res));
+  return (await res.json()) as SessionAutoArchivePreview;
+}
+
 export async function initializeSessionArchive(): Promise<SessionArchiveState> {
   const res = await authenticatedFetch("/v1/session-archive/init", {
     method: "POST",
@@ -184,6 +284,24 @@ export function useUpdateSessionArchiveMonths() {
     onSuccess: (next) => {
       queryClient.setQueryData(SESSION_ARCHIVE_QUERY_KEY, next);
     },
+  });
+}
+
+export function useUpdateSessionAutoArchiveDays() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (update: { days?: number; childDays?: number }) =>
+      updateSessionAutoArchiveDays(update),
+    onSuccess: (next) => {
+      queryClient.setQueryData(SESSION_ARCHIVE_QUERY_KEY, next);
+    },
+  });
+}
+
+export function usePreviewSessionAutoArchive() {
+  return useMutation({
+    mutationFn: (params: { days?: number; childDays?: number; limit?: number }) =>
+      previewSessionAutoArchive(params),
   });
 }
 

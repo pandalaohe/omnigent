@@ -8,8 +8,10 @@ import type * as SessionArchiveApi from "@/lib/sessionArchiveApi";
 import {
   useInitializeSessionArchive,
   usePreviewSessionArchive,
+  usePreviewSessionAutoArchive,
   useSessionArchive,
   useUpdateSessionArchiveMonths,
+  useUpdateSessionAutoArchiveDays,
 } from "@/lib/sessionArchiveApi";
 import { AdminGeneralPage } from "./AdminGeneralPage";
 
@@ -45,6 +47,8 @@ vi.mock("@/lib/sessionArchiveApi", async (importOriginal) => {
     useUpdateSessionArchiveMonths: vi.fn(),
     useInitializeSessionArchive: vi.fn(),
     usePreviewSessionArchive: vi.fn(),
+    useUpdateSessionAutoArchiveDays: vi.fn(),
+    usePreviewSessionAutoArchive: vi.fn(),
   };
 });
 vi.mock("@/hooks/useProactiveAgentSettings", () => ({
@@ -65,6 +69,8 @@ const mutate = vi.fn();
 const mutateMonths = vi.fn();
 const mutateInit = vi.fn();
 const mutatePreview = vi.fn();
+const mutateAutoDays = vi.fn();
+const mutateAutoPreview = vi.fn();
 
 function renderPage() {
   return render(
@@ -111,6 +117,14 @@ beforeEach(() => {
   } as never);
   vi.mocked(usePreviewSessionArchive).mockReturnValue({
     mutate: mutatePreview,
+    isPending: false,
+  } as never);
+  vi.mocked(useUpdateSessionAutoArchiveDays).mockReturnValue({
+    mutate: mutateAutoDays,
+    isPending: false,
+  } as never);
+  vi.mocked(usePreviewSessionAutoArchive).mockReturnValue({
+    mutate: mutateAutoPreview,
     isPending: false,
   } as never);
 });
@@ -295,6 +309,18 @@ describe("AdminGeneralPage", () => {
         cutoff: 1790812800,
         cutoff_iso: "2026-10-01T00:00:00Z",
         last_run: { mode: "dry-run", trees_packed: 0, sessions_deleted: 0, errors: 0 },
+        auto_archive: {
+          days: 7,
+          days_config_default: 7,
+          days_override: null,
+          child_days: 7,
+          child_days_config_default: 7,
+          child_days_override: null,
+          max_days: 3650,
+          dry_run: false,
+          state: "running",
+          last_run: null,
+        },
         months: [
           {
             month: "2026-09",
@@ -343,6 +369,99 @@ describe("AdminGeneralPage", () => {
     expect(screen.getByRole("link", { name: /Browse cold archive/ })).toHaveAttribute(
       "href",
       "/settings/cold-archive",
+    );
+  });
+
+  it("saves and previews the idle auto-archive windows beside their labels", () => {
+    mocks.nestedAgents = false;
+    mocks.advisorAvailable = false;
+    mocks.attachmentOversizeToFilesystem = false;
+    mocks.sessionArchiveAvailable = true;
+    vi.mocked(useSessionArchive).mockReturnValue({
+      data: {
+        object: "session_archive",
+        archive_dir: null,
+        retention_months: 0,
+        retention_months_config_default: 0,
+        retention_months_override: null,
+        retention_months_max: 120,
+        dry_run: true,
+        state: "off",
+        folder_ready: false,
+        blocked_reason: null,
+        blocked_detail: null,
+        archive_id: null,
+        free_bytes: null,
+        can_initialize: false,
+        cutoff: null,
+        cutoff_iso: null,
+        last_run: null,
+        auto_archive: {
+          days: 7,
+          days_config_default: 7,
+          days_override: null,
+          child_days: 7,
+          child_days_config_default: 7,
+          child_days_override: null,
+          max_days: 3650,
+          dry_run: false,
+          state: "running",
+          last_run: null,
+        },
+        months: [],
+      },
+      isLoading: false,
+    } as never);
+    mutateAutoDays.mockImplementationOnce((_value, { onSuccess }) => onSuccess());
+    mutateAutoPreview.mockImplementationOnce((_value, { onSuccess }) =>
+      onSuccess({
+        workspace_id: 0,
+        days: 7,
+        child_days: 7,
+        top_level_cutoff: 1790000000,
+        top_level_cutoff_iso: "2026-11-01T00:00:00Z",
+        child_cutoff: 1790000000,
+        child_cutoff_iso: "2026-11-01T00:00:00Z",
+        top_level_count: 2,
+        child_count: 10,
+        total_count: 12,
+        truncated: false,
+        excluded_counts: {
+          busy: 3,
+          pending_prompt: 0,
+          scheduled_or_timer: 1,
+          keep_warm: 0,
+          pinned: 0,
+          active_descendant: 0,
+        },
+        orphaned_under_archived: 4,
+        candidates: [],
+        dry_run: false,
+        state: "running",
+        ran_at: 1790604800,
+      }),
+    );
+
+    renderPage();
+    const topInput = screen.getByRole("spinbutton", { name: "Top-level idle days" });
+    const childInput = screen.getByRole("spinbutton", { name: "Child idle days" });
+    expect(topInput).toHaveValue(7);
+    expect(childInput).toHaveValue(7);
+
+    fireEvent.change(topInput, { target: { value: "3" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save idle windows" }));
+    expect(mutateAutoDays).toHaveBeenCalledWith({ days: 3, childDays: 7 }, expect.anything());
+    expect(screen.getByText("Saved")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Preview idle archive" }));
+    expect(screen.getByTestId("session-auto-archive-preview-result")).toHaveTextContent(
+      "Would archive 12 sessions (2 top-level, 10 child).",
+    );
+    expect(screen.getByTestId("session-auto-archive-preview-result")).toHaveTextContent(
+      "Saves 3 running, 1 scheduled.",
+    );
+    expect(screen.getByTestId("session-auto-archive-preview-result")).toHaveTextContent(
+      "4 of them sit under an already archived parent.",
     );
   });
 });
