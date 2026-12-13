@@ -167,3 +167,35 @@ async def test_failure_keeps_the_marker_until_the_budget_runs_out(
             break
         resume = updated
     assert restart_resume.restart_resume_pending(_reload(store, conv)) is None
+
+
+def test_a_stale_failure_or_clear_cannot_clobber_a_newer_episode(
+    store: SqlAlchemyConversationStore,
+) -> None:
+    conv = _session(store, "running")
+    first = restart_resume.mark_restart_resume(store, conv)
+    assert first is not None
+
+    # The session moved to a replacement runner and was interrupted again.
+    store.replace_runner_id(conv.id, _OTHER_RUNNER, expected_runner_id=_RUNNER)
+    second = restart_resume.mark_restart_resume(
+        store, _reload(store, conv), interrupted_at=first.interrupted_at + 60
+    )
+    assert second is not None and second.runner_id == _OTHER_RUNNER
+
+    restart_resume.note_restart_resume_failure(store, conv.id, first)
+    restart_resume.clear_restart_resume(store, conv.id, expected=first)
+
+    stored = restart_resume.RestartResume.parse(
+        (_reload(store, conv).labels or {}).get(restart_resume.RESTART_RESUME_LABEL)
+    )
+    assert stored == second
+
+
+def test_clear_without_an_expectation_consumes_whatever_is_stored(
+    store: SqlAlchemyConversationStore,
+) -> None:
+    conv = _session(store, "running")
+    assert restart_resume.mark_restart_resume(store, conv) is not None
+    restart_resume.clear_restart_resume(store, conv.id)
+    assert restart_resume.restart_resume_pending(_reload(store, conv)) is None

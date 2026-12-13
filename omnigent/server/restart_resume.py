@@ -169,17 +169,35 @@ def mark_restart_resume(
     return resume
 
 
+def _current_marker(store: ConversationStore, session_id: str) -> RestartResume | None:
+    conv = store.get_conversation(session_id)
+    return RestartResume.parse((conv.labels or {}).get(RESTART_RESUME_LABEL)) if conv else None
+
+
 def note_restart_resume_failure(
     store: ConversationStore, session_id: str, resume: RestartResume
 ) -> None:
     """Keep the marker with one more failed attempt, until the budget runs out."""
+    current = _current_marker(store, session_id)
+    if current != resume:
+        # Another replica or a newer interruption owns the marker now.
+        return
     failed = resume.failed_attempt(resume.last_error or "initialization failed")
     if failed.exhausted():
-        clear_restart_resume(store, session_id)
+        store.set_labels(session_id, {RESTART_RESUME_LABEL: ""})
         return
     store.set_labels(session_id, {RESTART_RESUME_LABEL: failed.dump()})
 
 
-def clear_restart_resume(store: ConversationStore, session_id: str) -> None:
-    """Consume the marker; a later runner loss writes a fresh one."""
+def clear_restart_resume(
+    store: ConversationStore, session_id: str, *, expected: RestartResume | None = None
+) -> None:
+    """
+    Consume the marker; a later runner loss writes a fresh one.
+
+    :param expected: Only clear this episode. ``None`` clears whatever is
+        stored, for a caller that just decided a queued input supersedes it.
+    """
+    if expected is not None and _current_marker(store, session_id) != expected:
+        return
     store.set_labels(session_id, {RESTART_RESUME_LABEL: ""})

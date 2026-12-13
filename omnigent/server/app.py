@@ -8168,10 +8168,14 @@ def create_app(
                         conversation_store.list_pending_inputs, fresh.id
                     )
                     if any(item.status != "failed" for item in queued):
-                        await asyncio.to_thread(clear_restart_resume, conversation_store, fresh.id)
+                        await asyncio.to_thread(
+                            clear_restart_resume, conversation_store, fresh.id, expected=resume
+                        )
                         return
                     # Consume first: one dispatch per episode, even across replicas.
-                    await asyncio.to_thread(clear_restart_resume, conversation_store, fresh.id)
+                    await asyncio.to_thread(
+                        clear_restart_resume, conversation_store, fresh.id, expected=resume
+                    )
                     response = await runner_session_initializer.initialize(
                         fresh,
                         client,
