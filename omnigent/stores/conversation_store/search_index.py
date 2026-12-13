@@ -1637,16 +1637,17 @@ class SessionSearchStore:
                     # Use literal 'simple' regconfig in SQL because SQLAlchemy's
                     # func.to_tsvector/plainto_tsquery emit ::REGCONFIG bind casts,
                     # which CockroachDB 23.2 rejects (type "regconfig" does not exist).
+                    pg_q_val = " ".join(fts_terms)
                     if scope == "title":
                         tsv_expr = "to_tsvector('simple', COALESCE(title_tokens, ''))"
                     else:
                         tsv_expr = "search_tsv"
-                    filters.append(text(f"{tsv_expr} @@ plainto_tsquery('simple', :pg_q)"))
-                    stmt = (
-                        select(SqlSessionSearchIndex)
-                        .where(*filters)
-                        .params(pg_q=" ".join(fts_terms))
+                    filters.append(
+                        text(f"{tsv_expr} @@ plainto_tsquery('simple', :pg_q)").bindparams(
+                            pg_q=pg_q_val
+                        )
                     )
+                    stmt = select(SqlSessionSearchIndex).where(*filters)
                     pg_order: tuple[Any, ...]
                     if sort == "recent":
                         pg_order = (
@@ -1655,7 +1656,9 @@ class SessionSearchStore:
                         )
                     else:
                         pg_order = (
-                            text(f"ts_rank({tsv_expr}, plainto_tsquery('simple', :pg_q)) DESC"),
+                            text(
+                                f"ts_rank({tsv_expr}, plainto_tsquery('simple', :pg_q_rank)) DESC"
+                            ).bindparams(pg_q_rank=pg_q_val),
                             SqlSessionSearchIndex.updated_at.desc(),
                             SqlSessionSearchIndex.session_id.asc(),
                         )
