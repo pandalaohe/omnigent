@@ -3594,33 +3594,49 @@ def _iso(timestamp: float) -> str:
     return datetime.fromtimestamp(timestamp, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+@pytest.mark.parametrize(
+    ("use_series_group", "worker_has_project", "stall_after_minutes"),
+    [
+        pytest.param(False, False, 60, id="legacy-project-group"),
+        pytest.param(True, True, 60, id="external-series-with-project"),
+        pytest.param(True, False, 120, id="external-series-without-project"),
+    ],
+)
 def test_stall_fires_for_a_task_linked_only_through_a_work_span(
-    db_uri: str, tmp_path: Path
+    db_uri: str,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    use_series_group: bool,
+    worker_has_project: bool,
+    stall_after_minutes: int,
 ) -> None:
     project_id = "cccc0000000000000000000000000081"
     app = _linked_task_app(db_uri, tmp_path, project_id)
     conv_store: SqlAlchemyConversationStore = app.state.conversation_store
     worker = "88888888888888888888888888888881"
-    _make_conv(conv_store, worker, project_id=project_id)
+    _make_conv(conv_store, worker, project_id=project_id if worker_has_project else None)
     conv_store.set_session_live_status(worker, "idle")
+    source = "kit-example" if use_series_group else "span-src"
+    uid = "EXM-001@example" if use_series_group else "span-1"
     _write_linked_task(
         app.state.task_board_store,
-        "span-src",
+        source,
         {
             "@type": "Task",
-            "uid": "span-1",
+            "uid": uid,
             "title": "Worked by a session, owned by nobody",
             "progress": "in-process",
             "updated": "2026-06-10T09:00:00Z",
-            "omnigent.ai:group": {"id": project_id},
+            "omnigent.ai:group": {"id": "EXM" if use_series_group else project_id},
             "omnigent.ai:workedBy": [{"session": worker, "from": "2026-06-10T09:00:00Z"}],
         },
     )
 
     base_now = time.time()
-    assert _stall_count(app, base_now + 30 * 60) == 0
-    assert _stall_count(app, base_now + 65 * 60) == 1
-    assert _stall_targets(app, "span-src/span-1") == [f"session:{worker}"]
+    assert _stall_count(app, base_now + (stall_after_minutes - 30) * 60) == 0
+    assert _stall_count(app, base_now + (stall_after_minutes + 5) * 60) == 1
+    assert _stall_targets(app, f"{source}/{uid}") == [f"session:{worker}"]
+    assert "Could not evaluate stall nudge" not in caplog.text
 
 
 def test_stall_waits_while_any_linked_session_works(db_uri: str, tmp_path: Path) -> None:

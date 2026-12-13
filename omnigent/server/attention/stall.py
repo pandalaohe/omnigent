@@ -48,6 +48,7 @@ from omnigent.stores.project_store import ProjectStore
 from omnigent.stores.task_board_attention_store import AttentionStore
 from omnigent.stores.task_board_snapshots import source_pin
 from omnigent.stores.task_board_store import TaskBoardStore
+from omnigent.util.uuid import parse_uuid
 
 _logger = logging.getLogger(__name__)
 
@@ -218,12 +219,12 @@ def _item_project_id(
     successor_cache: dict[str, str | None] | None = None,
     conv_cache: dict[str, Any] | None = None,
 ) -> str | None:
-    raw_project = item.get("omnigent.ai:project")
-    if isinstance(raw_project, str) and raw_project and not raw_project.startswith("src:"):
-        return raw_project
+    # Board metadata can contain external keys as well as Omnigent project IDs.
     group = item.get("omnigent.ai:group")
-    if isinstance(group, Mapping) and isinstance(group.get("id"), str) and group["id"]:
-        return group["id"]
+    group_id = group.get("id") if isinstance(group, Mapping) else None
+    for candidate in (item.get("omnigent.ai:project"), group_id):
+        if isinstance(candidate, str) and (project_id := parse_uuid(candidate)) is not None:
+            return project_id
     for sid in _span_sessions_newest_first(item):
         live = _resolve_live_session(
             conversation_store,
