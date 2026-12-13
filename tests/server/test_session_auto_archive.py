@@ -285,7 +285,7 @@ async def test_future_wake_blocks_archive(env: SimpleNamespace, wake_field: str)
 
 
 async def test_scheduled_task_bind_blocks_archive(env: SimpleNamespace) -> None:
-    """Continue-mode and template-source binds both keep the session."""
+    """A continue-mode target is a bind; a template source is not."""
     by_session = env.store.create_conversation(title="continue target")
     by_source = env.store.create_conversation(title="template source")
     _idle(env, by_session.id, by_source.id)
@@ -327,9 +327,11 @@ async def test_scheduled_task_bind_blocks_archive(env: SimpleNamespace) -> None:
         env.store.archive_conversation_if_idle(by_session.id, idle_before=_NOW, now=_NOW)
         == "scheduled_or_timer"
     )
+    # Firing copies from the source row without caring about its archived flag,
+    # so archiving a template source breaks nothing and its lookup has no index.
     assert (
         env.store.archive_conversation_if_idle(by_source.id, idle_before=_NOW, now=_NOW)
-        == "scheduled_or_timer"
+        == "archived"
     )
 
 
@@ -411,14 +413,6 @@ async def test_unarchived_descendant_blocks_parent(env: SimpleNamespace) -> None
     _idle(env, root.id, child.id, grandchild.id)
 
     assert (
-        env.store.archive_conversation_if_idle(root.id, idle_before=_NOW, now=_NOW)
-        == "active_descendant"
-    )
-    assert (
-        env.store.archive_conversation_if_idle(child.id, idle_before=_NOW, now=_NOW)
-        == "active_descendant"
-    )
-    assert (
         env.store.archive_conversation_if_idle(grandchild.id, idle_before=_NOW, now=_NOW)
         == "archived"
     )
@@ -430,21 +424,24 @@ async def test_unarchived_descendant_blocks_parent(env: SimpleNamespace) -> None
     )
 
 
-async def test_descendant_check_can_be_waived(env: SimpleNamespace) -> None:
-    """Archiving a whole tree in one pass is an explicit opt-out, not the default."""
+async def test_subtree_check_reaches_past_an_archived_child(env: SimpleNamespace) -> None:
+    """The check walks the whole subtree, not just the direct children.
+
+    The intermediate child is archived out of band, as a retention-era row would
+    be, while its own child is still live: a direct-children query would report
+    the root free and hide a live grandchild.
+    """
     root = env.store.create_conversation(title="root")
     child = env.store.create_conversation(parent_conversation_id=root.id)
-    _idle(env, root.id, child.id)
+    grandchild = env.store.create_conversation(parent_conversation_id=child.id)
+    _idle(env, root.id, child.id, grandchild.id)
+    _age(env, child.id, archived=True, archived_at=_OLD)
 
     assert (
-        env.store.archive_conversation_if_idle(
-            root.id,
-            idle_before=_NOW,
-            now=_NOW,
-            require_no_unarchived_descendants=False,
-        )
-        == "archived"
+        env.store.archive_conversation_if_idle(root.id, idle_before=_NOW, now=_NOW)
+        == "active_descendant"
     )
+    assert _conversation(env, root.id).archived is False
 
 
 # -- store: candidate scan ------------------------------------------------
@@ -473,9 +470,12 @@ async def test_candidates_seek_by_tier_and_keyset(env: SimpleNamespace) -> None:
     )
     assert [candidate.id for candidate in page_two] == [orphan.id]
 
-    # An archived parent makes the orphan a row no sidebar view reaches.
+    # An archived parent makes the orphan a row no sidebar view reaches. That
+    # flag is only read when the caller asks for it: it costs a join.
     _age(env, child.id, archived=True, archived_at=_OLD)
-    refreshed = env.store.list_idle_archive_candidates(updated_before=_NOW, tier="child", limit=10)
+    refreshed = env.store.list_idle_archive_candidates(
+        updated_before=_NOW, tier="child", limit=10, with_parent_state=True
+    )
     assert [candidate.id for candidate in refreshed] == [orphan.id]
     assert [candidate.parent_archived for candidate in refreshed] == [True]
 
@@ -796,7 +796,12 @@ async def test_unarchive_clears_auto_archive_provenance(
     assert _ARCHIVE_REASON_LABEL_KEY not in conversation.labels
     assert _ARCHIVED_BY_LABEL_KEY not in conversation.labels
     # A fresh full window: the next sweep does not immediately re-archive it.
-    assert conversation.updated_at > _OLD + 7 * _DAY
+    # Fresh past the archive stamp: nothing at the sweep's own clock re-archives it.
+    assert conversation.updated_at > _NOW
+    assert (
+        env.store.archive_conversation_if_idle(session.id, idle_before=_NOW, now=_NOW)
+        == "not_idle"
+    )
 
 
 async def test_unarchive_keeps_other_archive_provenance(

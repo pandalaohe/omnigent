@@ -51,37 +51,72 @@ def _idle(engine, *session_ids: str, **values: object) -> None:
             )
 
 
-def test_db_candidate_scan_seeks_the_archived_updated_index(db_uri: str) -> None:
-    """The scan must stay an index range, never a whole-table walk.
+def _explain(engine, sql: str) -> str:
+    """Return one statement's plan text on whichever backend is under test."""
+    dialect = engine.dialect.name
+    with engine.connect() as connection:
+        if dialect == "sqlite":
+            return "\n".join(
+                str(row[-1])
+                for row in connection.exec_driver_sql(f"EXPLAIN QUERY PLAN {sql}").all()
+            )
+        if dialect == "mysql":
+            return str(connection.exec_driver_sql(f"EXPLAIN FORMAT=JSON {sql}").scalar())
+        return "\n".join(str(row[0]) for row in connection.exec_driver_sql(f"EXPLAIN {sql}").all())
+
+
+def _assert_no_full_scan(engine, plan: str) -> None:
+    """Fail when the plan walks the conversations table instead of the index."""
+    print(f"plan on {engine.dialect.name}:\n{plan}")
+    assert "ix_conversations_archived_updated" in plan
+    if engine.dialect.name == "sqlite":
+        for line in plan.splitlines():
+            if "SCAN conversations" in line:
+                assert "USING" in line, f"heap scan without an index: {line}"
+    elif engine.dialect.name == "mysql":
+        assert '"type": "ALL"' not in plan, plan
+    else:
+        assert "Seq Scan on conversations" not in plan, plan
+        assert "full scan" not in plan.lower(), plan
+
+
+def test_db_idle_scans_stay_index_seeks(db_uri: str) -> None:
+    """Both sweep scans must stay index reads, never whole-table walks.
 
     Upstream reverted its first auto-archive attempt (#17285 -> #17501) for
-    per-replica full-table scans; this is the guard that keeps ours an index
-    seek on every supported backend.
+    per-replica full-table scans and a backfill; this guards the candidate page
+    and the cross-workspace discovery on every supported backend. The
+    discriminator is the scan *shape*: a plan naming the index could still be a
+    full index walk, and a heap scan never names the index at all.
     """
     store = SqlAlchemyConversationStore(db_uri)
     engine = get_or_create_engine(db_uri)
     seeded = [store.create_conversation(title=f"idle-{index}") for index in range(300)]
     _idle(engine, *[session.id for session in seeded])
     dialect = engine.dialect.name
-    query = store._idle_archive_candidates_stmt(updated_before=_NOW, tier="top_level", limit=200)
-    sql = str(query.compile(dialect=engine.dialect, compile_kwargs={"literal_binds": True}))
+    statements = {
+        "candidates": store._idle_archive_candidates_stmt(
+            updated_before=_NOW, tier="top_level", limit=200
+        ),
+        "discovery": store._idle_archive_workspaces_stmt(updated_before=_NOW),
+    }
+    compiled = {
+        name: str(stmt.compile(dialect=engine.dialect, compile_kwargs={"literal_binds": True}))
+        for name, stmt in statements.items()
+    }
+    # Statistics first, in its own transaction: CockroachDB refuses a multi-statement
+    # transaction that mixes a schema change (ANALYZE) with a read.
     with engine.begin() as connection:
         if dialect == "sqlite":
             connection.exec_driver_sql("ANALYZE")
-            plan = "\n".join(
-                str(row[-1])
-                for row in connection.exec_driver_sql(f"EXPLAIN QUERY PLAN {sql}").all()
-            )
         elif dialect == "mysql":
             connection.exec_driver_sql("ANALYZE TABLE conversations").all()
-            plan = str(connection.exec_driver_sql(f"EXPLAIN FORMAT=JSON {sql}").scalar())
         else:
             connection.exec_driver_sql("ANALYZE conversations")
-            plan = "\n".join(
-                str(row[0]) for row in connection.exec_driver_sql(f"EXPLAIN {sql}").all()
-            )
-    print(f"candidate scan plan on {dialect}:\n{plan}")
-    assert "ix_conversations_archived_updated" in plan
+    for name, sql in compiled.items():
+        plan = _explain(engine, sql)
+        print(f"{name} plan on {dialect}:\n{plan}")
+        _assert_no_full_scan(engine, plan)
 
 
 def test_db_conditional_archive_and_exclusions(db_uri: str) -> None:

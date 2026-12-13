@@ -1772,6 +1772,22 @@ def test_settings_layout(
             "cutoff": 1790812800,
             "cutoff_iso": "2026-10-01T00:00:00Z",
             "last_run": {"mode": "dry-run", "trees_packed": 0, "sessions_deleted": 0, "errors": 0},
+            "auto_archive": {
+                "days": 7,
+                "days_config_default": 7,
+                "days_override": None,
+                "child_days": 7,
+                "child_days_config_default": 7,
+                "child_days_override": None,
+                "max_days": 3650,
+                "dry_run": True,
+                "state": "dry-run",
+                "last_run": {
+                    "mode": "dry-run",
+                    "would_archive": 12,
+                    "excluded_counts": {"busy": 2, "pinned": 1},
+                },
+            },
             "months": [
                 {
                     "month": "2026-09",
@@ -1921,6 +1937,15 @@ def test_settings_layout(
         fold.click()
         expect(fold).to_have_attribute("aria-expanded", "true")
         expect(table.get_by_text("Claude Code", exact=True)).to_be_visible()
+    if section == "admin":
+        # The idle auto-archive row sits beside the cold-archive row; its two day
+        # inputs and both buttons must stay inside the card at phone width.
+        auto = main.get_by_test_id("settings-group-admin-session-archive")
+        for name in ("Top-level idle days", "Child idle days"):
+            expect(auto.get_by_role("spinbutton", name=name)).to_be_in_viewport(ratio=1)
+        for name in ("Save idle windows", "Preview idle archive"):
+            expect(auto.get_by_role("button", name=name)).to_be_in_viewport(ratio=1)
+        page.screenshot(path=str(Path(output_path) / f"session-auto-archive-{width}.png"))
     assert_layout(main, f"settings-{section}", Path(output_path))
     if section == "mcp":
         main.get_by_role("button", name="Add service").click()

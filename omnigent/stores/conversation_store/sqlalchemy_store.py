@@ -316,7 +316,25 @@ _IDLE_ARCHIVE_CHUNK = 500
 # ``"s":"w"`` marks a session the keep-warm sweeper is actively warming, which
 # must not be archived out from under it.
 _KEEP_WARM_LABEL_KEY = "omnigent.keep_warm"
-_KEEP_WARM_ACTIVE_MARKER = '"s":"w"'
+
+
+def _keep_warm_label_active(raw: str | None) -> bool:
+    """Whether a keep-warm episode label says the session is being warmed now.
+
+    The label is the keep-warm sweeper's compact JSON (``s`` = episode state,
+    ``a`` = in-flight ping attempt). A warming episode or any outstanding
+    attempt counts: either way a ping is in flight or about to be.
+    """
+    if not raw:
+        return False
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return False
+    if not isinstance(data, dict):
+        return False
+    return data.get("s") == "w" or data.get("a") is not None
+
 
 _BindingWrite = TypeVar("_BindingWrite", bound=Callable[..., Any])
 _UsageUpdateResult = TypeVar("_UsageUpdateResult")
@@ -3629,6 +3647,24 @@ class SqlAlchemyConversationStore(ConversationStore):
                 stack.extend((child, False) for child in sorted(children.get(session_id, [])))
         return ordered
 
+    @staticmethod
+    def _idle_archive_workspaces_stmt(*, updated_before: int) -> Select:
+        """Build the cross-workspace discovery query (shared with the plan test).
+
+        A distinct walk of ``ix_conversations_archived_updated``: the index
+        carries ``workspace_id`` first, so this reads index entries only, one per
+        idle row in the eligible range, and never a conversation row.
+        """
+        return (
+            select(SqlConversation.workspace_id)
+            .where(
+                SqlConversation.archived.is_(False),
+                SqlConversation.updated_at < updated_before,
+            )
+            .distinct()
+            .order_by(SqlConversation.workspace_id)
+        )
+
     def list_workspace_ids_with_unarchived_before(self, *, updated_before: int) -> list[int]:
         """Find every tenant partition holding an unarchived session idle before a cutoff.
 
@@ -3640,18 +3676,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         :param updated_before: Exclusive epoch-seconds cutoff on ``updated_at``.
         :returns: Workspace ids in ascending order.
         """
+        query = self._idle_archive_workspaces_stmt(updated_before=updated_before)
         with self._conv_session("list_idle_unarchived_workspace_ids") as session:
-            return list(
-                session.scalars(
-                    select(SqlConversation.workspace_id)
-                    .where(
-                        SqlConversation.archived.is_(False),
-                        SqlConversation.updated_at < updated_before,
-                    )
-                    .distinct()
-                    .order_by(SqlConversation.workspace_id)
-                )
-            )
+            return list(session.scalars(query))
 
     @staticmethod
     def _idle_archive_candidates_stmt(
@@ -3660,27 +3687,26 @@ class SqlAlchemyConversationStore(ConversationStore):
         tier: Literal["top_level", "child"],
         limit: int,
         after: tuple[int, str] | None = None,
+        with_parent_state: bool = False,
     ) -> Select:
-        """Build the candidate page query (shared with the plan-coverage test)."""
-        parent = aliased(SqlConversation)
-        query = (
-            select(
+        """Build the candidate page query (shared with the plan-coverage test).
+
+        Without ``with_parent_state`` the statement is a plain index range so
+        the engine can walk ``ix_conversations_archived_updated`` in
+        ``(updated_at, id)`` order and stop at ``limit``. The parent join exists
+        only for the preview and the dry run, which report how many candidates
+        hang off an already archived parent; it would otherwise cost the sweep
+        an index-order-preserving plan.
+        """
+        if not with_parent_state:
+            query = select(
                 SqlConversation.id,
                 SqlConversation.title,
                 SqlConversation.parent_conversation_id,
                 SqlConversation.root_conversation_id,
                 SqlConversation.updated_at,
-                func.coalesce(parent.archived, False),
-            )
-            .select_from(SqlConversation)
-            .outerjoin(
-                parent,
-                and_(
-                    parent.workspace_id == SqlConversation.workspace_id,
-                    parent.id == SqlConversation.parent_conversation_id,
-                ),
-            )
-            .where(
+                literal(False),
+            ).where(
                 SqlConversation.workspace_id == current_workspace_id(),
                 SqlConversation.archived.is_(False),
                 SqlConversation.updated_at < updated_before,
@@ -3688,7 +3714,34 @@ class SqlAlchemyConversationStore(ConversationStore):
                 if tier == "top_level"
                 else SqlConversation.parent_conversation_id.is_not(None),
             )
-        )
+        else:
+            parent = aliased(SqlConversation)
+            query = (
+                select(
+                    SqlConversation.id,
+                    SqlConversation.title,
+                    SqlConversation.parent_conversation_id,
+                    SqlConversation.root_conversation_id,
+                    SqlConversation.updated_at,
+                    func.coalesce(parent.archived, False),
+                )
+                .select_from(SqlConversation)
+                .outerjoin(
+                    parent,
+                    and_(
+                        parent.workspace_id == SqlConversation.workspace_id,
+                        parent.id == SqlConversation.parent_conversation_id,
+                    ),
+                )
+                .where(
+                    SqlConversation.workspace_id == current_workspace_id(),
+                    SqlConversation.archived.is_(False),
+                    SqlConversation.updated_at < updated_before,
+                    SqlConversation.parent_conversation_id.is_(None)
+                    if tier == "top_level"
+                    else SqlConversation.parent_conversation_id.is_not(None),
+                )
+            )
         if after is not None:
             query = query.where(tuple_(SqlConversation.updated_at, SqlConversation.id) > after)
         return query.order_by(SqlConversation.updated_at, SqlConversation.id).limit(limit)
@@ -3700,21 +3753,27 @@ class SqlAlchemyConversationStore(ConversationStore):
         tier: Literal["top_level", "child"],
         limit: int,
         after: tuple[int, str] | None = None,
+        with_parent_state: bool = False,
     ) -> list[IdleArchiveCandidate]:
         """Page unarchived sessions of one tier idle before a cutoff, oldest first.
 
         Seeks ``ix_conversations_archived_updated`` in ``(updated_at, id)``
-        order so the scan walks only idle rows; the parent flag costs one
-        primary-key lookup per candidate.
+        order so the scan walks only idle rows and stops at ``limit``.
 
         :param updated_before: Exclusive epoch-seconds cutoff on ``updated_at``.
         :param tier: ``top_level`` (no parent) or ``child`` rows only.
         :param limit: Page size.
         :param after: Keyset cursor ``(updated_at, id)`` of the previous page.
+        :param with_parent_state: Also report whether each row's parent is
+            archived (preview and dry run only; costs a join).
         :returns: Candidate rows in ascending ``(updated_at, id)`` order.
         """
         query = self._idle_archive_candidates_stmt(
-            updated_before=updated_before, tier=tier, limit=limit, after=after
+            updated_before=updated_before,
+            tier=tier,
+            limit=limit,
+            after=after,
+            with_parent_state=with_parent_state,
         )
         with self._conv_session("list_idle_archive_candidates") as session:
             rows = session.execute(query).all()
@@ -3830,17 +3889,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                 bound.update(
                     session_id
                     for session_id in session.scalars(
-                        select(SqlScheduledTask.source_session_id).where(
-                            SqlScheduledTask.workspace_id == workspace_id,
-                            SqlScheduledTask.state.in_(task_states),
-                            SqlScheduledTask.source_session_id.in_(chunk),
-                        )
-                    )
-                    if session_id is not None
-                )
-                bound.update(
-                    session_id
-                    for session_id in session.scalars(
                         select(SqlScheduledTaskRun.conversation_id).where(
                             SqlScheduledTaskRun.workspace_id == workspace_id,
                             SqlScheduledTaskRun.conversation_id.in_(chunk),
@@ -3876,7 +3924,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     if session_id in reasons:
                         continue
                     if key == _KEEP_WARM_LABEL_KEY:
-                        if _KEEP_WARM_ACTIVE_MARKER in (value or ""):
+                        if _keep_warm_label_active(value):
                             reasons[session_id] = "keep_warm"
                     else:
                         reasons[session_id] = "pinned"
@@ -3960,7 +4008,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         pinned = False
         for key, value in rows:
             if key == _KEEP_WARM_LABEL_KEY:
-                if _KEEP_WARM_ACTIVE_MARKER in (value or ""):
+                if _keep_warm_label_active(value):
                     return "keep_warm"
             else:
                 pinned = True
@@ -4011,19 +4059,21 @@ class SqlAlchemyConversationStore(ConversationStore):
                 meta.liveness_pending_wake_at is not None and meta.liveness_pending_wake_at > now
             ):
                 return "scheduled_or_timer"
+        # Only a ``continue`` task's own target session is a bind: archiving it
+        # would hide the session its next firing writes into. A task's template
+        # source is not one — the fire path copies from a row that may be
+        # archived (its source-session check fails only on a missing or foreign
+        # source), and that predicate has no index on this table.
         bound = session.execute(
             select(SqlScheduledTask.id)
             .where(
                 SqlScheduledTask.workspace_id == workspace_id,
+                SqlScheduledTask.session_id == conversation_id,
                 SqlScheduledTask.state.in_(
                     (
                         encode_scheduled_task_state("active"),
                         encode_scheduled_task_state("paused"),
                     )
-                ),
-                or_(
-                    SqlScheduledTask.session_id == conversation_id,
-                    SqlScheduledTask.source_session_id == conversation_id,
                 ),
             )
             .limit(1)
@@ -4114,22 +4164,22 @@ class SqlAlchemyConversationStore(ConversationStore):
         *,
         idle_before: int,
         now: int | None = None,
-        require_no_unarchived_descendants: bool = True,
         provenance: Mapping[str, str] | None = None,
     ) -> IdleArchiveOutcome:
         """Archive one idle session, or return the protection that kept it.
 
         Every exclusion is rechecked inside the write transaction: metadata and
         scheduled tasks first (Omnigent database), then the conversation row,
-        its labels and its subtree (conversation database), in the store's
+        its labels and its whole subtree (conversation database), in the store's
         usual lock order. A message, pin, scheduled-task bind or starting child
         that lands after the sweep's scan therefore wins over the archive.
+
+        A session is never archived while any descendant is unarchived: a sweep
+        retires a tree leaf by leaf instead of hiding live children.
 
         :param conversation_id: Session to archive.
         :param idle_before: Epoch seconds the row's ``updated_at`` must be below.
         :param now: Archive timestamp, default: the current epoch second.
-        :param require_no_unarchived_descendants: Skip while any non-archived
-            descendant remains.
         :param provenance: Extra labels to write with the transition.
         :returns: ``archived``, or the reason it was left alone.
         """
@@ -4142,6 +4192,13 @@ class SqlAlchemyConversationStore(ConversationStore):
             return "archived" if blocker is None else blocker
 
         def write(ap_sess: Session) -> tuple[IdleArchiveOutcome, str | None]:
+            if self._conv_engine is self._engine:
+                # Unified database: take the metadata lock first, then the row
+                # lock, matching every other archive writer's order so the two
+                # can never deadlock. The split path already proved this.
+                blocker = self._idle_archive_metadata_blocker(ap_sess, conversation_id, now_ts)
+                if blocker is not None:
+                    return blocker, None
             query = select(SqlConversation).where(
                 SqlConversation.workspace_id == workspace_id,
                 SqlConversation.id == conversation_id,
@@ -4160,16 +4217,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                 return blocker, None
             if self._idle_archive_prompt_blocker(ap_sess, conversation_id):
                 return "pending_prompt", None
-            if require_no_unarchived_descendants and self._idle_archive_tree_blocker(
-                ap_sess, conversation_id
-            ):
+            if self._idle_archive_tree_blocker(ap_sess, conversation_id):
                 return "active_descendant", None
-            if self._conv_engine is self._engine:
-                # Unified database: every exclusion is rechecked in this commit.
-                blocker = self._idle_archive_metadata_blocker(ap_sess, conversation_id, now_ts)
-                if blocker is not None:
-                    return blocker, None
             self._apply_idle_archive(ap_sess, row, now_ts, labels)
+            if self._conv_engine is self._engine and self._task_board_archive_hook is not None:
+                # Same transaction as the ordinary archive: a span close that
+                # fails rolls the archive back instead of leaving it stale.
+                self._task_board_archive_hook(ap_sess, [row], None)
             return "archived", row.root_conversation_id
 
         root_id: str | None = None
@@ -4195,7 +4249,12 @@ class SqlAlchemyConversationStore(ConversationStore):
         from omnigent.server.session_live_state import note_liveness_edge
 
         note_liveness_edge(conversation_id)
-        self._close_idle_archive_work_spans(conversation_id, root_id or conversation_id, now_ts)
+        if self._conv_engine is not self._engine:
+            # Split databases cannot share the archive's transaction, so the
+            # task board's own store closes its spans afterwards.
+            self._close_idle_archive_work_spans(
+                conversation_id, root_id or conversation_id, now_ts
+            )
         if self._post_archive_hook is not None:
             try:
                 self._post_archive_hook([conversation_id])

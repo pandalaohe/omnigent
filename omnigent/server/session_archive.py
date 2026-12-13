@@ -33,7 +33,17 @@ except ImportError:  # pragma: no cover - Windows
     _fcntl = None
 
 import zstandard
-from sqlalchemy import LargeBinary, MetaData, Table, and_, insert, select, text
+from sqlalchemy import (
+    LargeBinary,
+    MetaData,
+    Table,
+    and_,
+    delete,
+    insert,
+    select,
+    text,
+    update,
+)
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.types import JSON as SQLAlchemyJSON
@@ -42,6 +52,7 @@ from omnigent.db.bounded_binary import BoundedBinary
 from omnigent.db.compression import CompressedText
 from omnigent.db.db_models import (
     SqlConversation,
+    SqlConversationLabel,
     SqlPreference,
     Uuid16,
     uuid_to_bytes,
@@ -591,6 +602,14 @@ def _parse_pack_file(
                     f"trailer={expected}, actual={actual_count}"
                 )
     return header, table_rows, blobs, trailer
+
+
+# Provenance the idle auto-archive stamps on the rows it retires. A cold restore
+# of such a root is an unarchive, so the restore clears it and restarts the idle
+# clock instead of re-archiving the restored session on the next sweep.
+_AUTO_ARCHIVE_REASON_KEY = "omnigent.archive_reason"
+_AUTO_ARCHIVE_ARCHIVED_BY_KEY = "omnigent.archived_by"
+_AUTO_ARCHIVE_REASON = "idle_auto_archive"
 
 
 class ColdArchive:
@@ -1727,6 +1746,7 @@ class ColdArchive:
         missing_blobs: set[str] = set()
         written_blobs: set[str] = set()
         inserted_members: list[str] = []
+        restored_auto_archive = False
         fts_rows: list[tuple[str, str, str]] = []
         skipped_live_members: list[str] = []
 
@@ -1818,6 +1838,14 @@ class ColdArchive:
                                         int(row_to_insert.get("archive_revision") or 0) + 1
                                     )
                                 inserted_members.append(sid)
+                            elif table_name == "conversation_labels":
+                                if (
+                                    normalize_root_id(str(row_to_insert["conversation_id"]))
+                                    == norm_root
+                                    and row_to_insert.get("key") == _AUTO_ARCHIVE_REASON_KEY
+                                    and row_to_insert.get("value") == _AUTO_ARCHIVE_REASON
+                                ):
+                                    restored_auto_archive = True
                             session.execute(insert(table).values(row_to_insert))
                             if table_name == "conversation_items":
                                 search_text = row_to_insert.get("search_text")
@@ -1833,6 +1861,27 @@ class ColdArchive:
                                     )
                 if fts_rows:
                     insert_fts_bulk(session, fts_rows)
+                if restored_auto_archive:
+                    # Restoring an idle-archived root is an unarchive: drop the
+                    # provenance and restart its idle clock, or the next sweep
+                    # would immediately archive it again.
+                    session.execute(
+                        delete(SqlConversationLabel).where(
+                            SqlConversationLabel.workspace_id == workspace_id,
+                            SqlConversationLabel.conversation_id == norm_root,
+                            SqlConversationLabel.key.in_(
+                                (_AUTO_ARCHIVE_REASON_KEY, _AUTO_ARCHIVE_ARCHIVED_BY_KEY)
+                            ),
+                        )
+                    )
+                    session.execute(
+                        update(SqlConversation)
+                        .where(
+                            SqlConversation.workspace_id == workspace_id,
+                            SqlConversation.id == norm_root,
+                        )
+                        .values(updated_at=now_epoch())
+                    )
 
         used_gens = [rec.generation for rec, _, _ in parsed_generations]
         latest_record = selected_gens[0]

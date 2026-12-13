@@ -144,6 +144,51 @@ def _make_tree(
     return root.id, child.id
 
 
+# ── Idle auto-archive provenance survives a restore as a fresh window ─────────
+
+
+async def test_restore_of_an_idle_archived_root_restarts_its_idle_clock(
+    env: SimpleNamespace,
+) -> None:
+    """A restore is an unarchive: no auto-archive provenance, fresh idle clock.
+
+    The packed rows carry the root's last activity, which for an idle-archived
+    tree is already past the idle window. Restoring it unchanged would hand the
+    next sweep a row it archives again immediately.
+    """
+    env.archive.initialize()
+    root, child = _make_tree(
+        env,
+        title="Idle archived",
+        activity_ts=_utc(2026, 9, 20, 10, 0),
+        archived_ts=_utc(2026, 9, 21, 10, 0),
+    )
+    env.store.set_labels(
+        root,
+        {
+            "omnigent.archive_reason": "idle_auto_archive",
+            "omnigent.archived_by": "auto_archive",
+        },
+    )
+
+    summary = await env.job.sweep_once(now=_utc(2026, 12, 7, 12, 0))
+    assert summary.trees_deleted == 1 and summary.errors == 0
+
+    restored = env.archive.restore_tree(0, root)
+
+    assert normalize_root_id(root) in restored.inserted
+    conversation = env.store.get_conversation(root)
+    assert conversation is not None
+    assert conversation.archived is False
+    assert "omnigent.archive_reason" not in conversation.labels
+    assert "omnigent.archived_by" not in conversation.labels
+    assert conversation.updated_at > _utc(2026, 9, 20, 10, 0)
+    # The child keeps its packed clock: only the restored root gets the window.
+    child_conversation = env.store.get_conversation(child)
+    assert child_conversation is not None
+    assert child_conversation.updated_at == _utc(2026, 9, 20, 10, 0)
+
+
 # ── Scenario 17: Ownership registry all-tables guard ──────────────────────────
 
 

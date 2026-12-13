@@ -88,6 +88,10 @@ _logger = logging.getLogger(__name__)
 SECONDS_PER_DAY = 86_400
 FIRST_SWEEP_DELAY_S = 300
 SWEEP_INTERVAL_S = 3_600
+# Bound on the rows one sweep examines, so an all-protected backlog cannot grow
+# the hourly cost past the archive cap. Progress is resumable in the sense that
+# archives shrink the backlog; an untouched backlog re-examines the same rows.
+EXAMINED_CAP = 2_000
 # Most sessions one sweep archives; the rest wait for the next hour.
 SESSION_CAP = 500
 _PAGE_SIZE = 200
@@ -123,6 +127,10 @@ EXCLUSION_REASONS: tuple[str, ...] = (
     "active_descendant",
 )
 
+# A row that moved between the page read and its check (a new message, another
+# archive, a delete): not a protection, just no longer a candidate.
+REFRESHED_REASON = "refreshed"
+
 Tier = Literal["top_level", "child"]
 
 
@@ -143,6 +151,8 @@ class AutoArchiveSummary:
     archived: int = 0
     would_archive: int = 0
     skipped: int = 0
+    refreshed: int = 0
+    examined: int = 0
     errors: int = 0
     capped: bool = False
     orphaned_under_archived: int = 0
@@ -160,11 +170,35 @@ def _iso(epoch: int | None) -> str | None:
     return datetime.fromtimestamp(epoch, tz=UTC).isoformat().replace("+00:00", "Z")
 
 
-def _candidate_payload(candidate: IdleArchiveCandidate, now: int) -> dict[str, Any]:
+def _local_session_busy(session_id: str) -> bool:
+    """Whether this replica's live caches say the session is working right now.
+
+    The relay status cache and the background-work caches update before their
+    best-effort row writes, so on the replica that owns a session's tunnel they
+    are fresher than ``omnigent_conversation_metadata``. A replica that does not
+    own the tunnel reads the row value instead; both are checked.
+    """
+    from omnigent.server.routes._sessions.orchestration import (
+        _session_background_agents_cache,
+        _session_background_task_count_cache,
+        _session_status_cache,
+    )
+
+    if _session_status_cache.get(session_id) in ("running", "waiting"):
+        return True
+    if _session_background_task_count_cache.get(session_id):
+        return True
+    return bool(_session_background_agents_cache.get(session_id))
+
+
+def _candidate_payload(
+    candidate: IdleArchiveCandidate, now: int, *, workspace_id: int
+) -> dict[str, Any]:
     """Describe one candidate the way the preview and dry-run samples show it."""
     return {
         "id": candidate.id,
         "title": candidate.title,
+        "workspace_id": workspace_id,
         "tier": candidate.tier,
         "parent_id": candidate.parent_conversation_id,
         "root_id": candidate.root_conversation_id,
@@ -184,11 +218,13 @@ class SessionAutoArchive:
         data_dir: Path | Callable[[], Path],
         clock: Callable[[], int] = now_epoch,
         pending_prompt_count: Callable[[str], int] = pending_elicitations.count_for,
+        local_busy: Callable[[str], bool] = _local_session_busy,
     ) -> None:
         self._store = conversation_store
         self._data_dir = data_dir
         self._clock = clock
         self._pending_prompt_count = pending_prompt_count
+        self._local_busy = local_busy
         self._task: asyncio.Task[None] | None = None
         self._sweep_lock = asyncio.Lock()
 
@@ -300,6 +336,7 @@ class SessionAutoArchive:
             listed: list[dict[str, Any]] = []
             truncated = False
             orphaned = 0
+            refreshed = 0
             with workspace_scope(workspace_id):
                 for tier, cutoff in (("child", child_cutoff), ("top_level", top_cutoff)):
                     if cutoff is None:
@@ -312,6 +349,7 @@ class SessionAutoArchive:
                             tier=tier,
                             limit=min(_PAGE_SIZE, PREVIEW_SCAN_CAP - scanned),
                             after=page_cursor,
+                            with_parent_state=True,
                         )
                         if not page:
                             break
@@ -320,11 +358,18 @@ class SessionAutoArchive:
                             if candidate.parent_archived:
                                 orphaned += 1
                             if reason is not None:
-                                excluded[reason] += 1
+                                if reason == REFRESHED_REASON:
+                                    refreshed += 1
+                                else:
+                                    excluded[reason] += 1
                                 continue
                             counts[tier] += 1
                             if len(listed) < limit:
-                                listed.append(_candidate_payload(candidate, reference))
+                                listed.append(
+                                    _candidate_payload(
+                                        candidate, reference, workspace_id=workspace_id
+                                    )
+                                )
                         if len(page) < _PAGE_SIZE:
                             break
                         page_cursor = (page[-1].updated_at, page[-1].id)
@@ -343,6 +388,7 @@ class SessionAutoArchive:
                 "total_count": counts["top_level"] + counts["child"],
                 "truncated": truncated,
                 "excluded_counts": excluded,
+                "refreshed_count": refreshed,
                 "orphaned_under_archived": orphaned,
                 "candidates": listed,
                 "dry_run": session_auto_archive_dry_run(),
@@ -358,11 +404,11 @@ class SessionAutoArchive:
         cutoff: int,
         now: int,
     ) -> list[tuple[IdleArchiveCandidate, str | None]]:
-        """Attach each candidate's exclusion reason, if it has one.
+        """Attach each candidate's reason for not being archived, if it has one.
 
         Blocking (run in a worker thread): the database-visible protections in
-        one bulk read, then the in-memory prompt count and the child check per
-        row that survived.
+        one bulk read, then this replica's live state, the in-memory prompt
+        count and the child check for rows that survived.
         """
         reasons = self._store.idle_archive_blockers(
             [candidate.id for candidate in page], idle_before=cutoff, now=now
@@ -373,6 +419,9 @@ class SessionAutoArchive:
             reason = reasons.get(candidate.id)
             if reason is not None:
                 classified.append((candidate, _exclusion_reason(reason)))
+                continue
+            if self._local_busy(candidate.id):
+                classified.append((candidate, "busy"))
                 continue
             if self._pending_prompt_count(candidate.id) > 0:
                 classified.append((candidate, "pending_prompt"))
@@ -451,7 +500,9 @@ class SessionAutoArchive:
                     for tier, cutoff in (("child", child_cutoff), ("top_level", top_cutoff)):
                         if cutoff is None:
                             continue
-                        await self._sweep_tier(tier, cutoff, dry, summary, cap, ran_at, settled)
+                        await self._sweep_tier(
+                            tier, cutoff, dry, summary, cap, ran_at, settled, workspace_id
+                        )
                         if summary.capped:
                             break
             except Exception:
@@ -473,6 +524,7 @@ class SessionAutoArchive:
         cap: int,
         now: int,
         settled: set[str],
+        workspace_id: int,
     ) -> None:
         """Walk one tier's idle rows once, repeating only to pick up freed parents."""
         for pass_index in range(_MAX_PASSES):
@@ -485,6 +537,10 @@ class SessionAutoArchive:
                     tier=tier,
                     limit=_PAGE_SIZE,
                     after=cursor,
+                    # Only the dry run reports the parent-archived bucket; the
+                    # sweep's write path never reads it, so it keeps the plain
+                    # index-ordered statement.
+                    with_parent_state=dry_run,
                 )
                 if not page:
                     break
@@ -501,6 +557,10 @@ class SessionAutoArchive:
                 for candidate in page:
                     if candidate.id in settled:
                         continue
+                    summary.examined += 1
+                    if summary.examined > EXAMINED_CAP:
+                        summary.capped = True
+                        return
                     if summary.archived + summary.would_archive >= cap:
                         summary.capped = True
                         return
@@ -510,22 +570,25 @@ class SessionAutoArchive:
                             summary.orphaned_under_archived += 1
                         if reason is not None:
                             if pass_index == 0:
-                                summary.skipped += 1
-                                summary.excluded_counts[reason] = (
-                                    summary.excluded_counts.get(reason, 0) + 1
-                                )
+                                _count_reason(summary, reason)
+                            settled.add(candidate.id)
                             continue
                         summary.would_archive += 1
                         progressed += 1
                         if len(summary.samples) < _SAMPLE_CAP:
-                            summary.samples.append(_candidate_payload(candidate, now))
+                            summary.samples.append(
+                                _candidate_payload(candidate, now, workspace_id=workspace_id)
+                            )
                         continue
-                    if self._pending_prompt_count(candidate.id) > 0:
-                        # A card this replica holds in memory may not have reached
-                        # the metadata row yet; the store cannot see it.
+                    if self._local_busy(candidate.id) or self._pending_prompt_count(candidate.id):
+                        # A card or a running turn this replica holds in memory may
+                        # not have reached the metadata row yet; the store cannot
+                        # see it.
                         if pass_index == 0:
-                            summary.skipped += 1
-                            summary.excluded_counts["pending_prompt"] += 1
+                            _count_reason(
+                                summary,
+                                "busy" if self._local_busy(candidate.id) else "pending_prompt",
+                            )
                         settled.add(candidate.id)
                         continue
                     outcome = await asyncio.to_thread(
@@ -533,7 +596,6 @@ class SessionAutoArchive:
                         candidate.id,
                         idle_before=cutoff,
                         now=now,
-                        require_no_unarchived_descendants=True,
                         provenance=PROVENANCE_LABELS,
                     )
                     if outcome != "archived":
@@ -541,10 +603,7 @@ class SessionAutoArchive:
                         if reason is not None and pass_index == 0:
                             # Later passes re-see a persisted protection; count
                             # each candidate once per sweep.
-                            summary.skipped += 1
-                            summary.excluded_counts[reason] = (
-                                summary.excluded_counts.get(reason, 0) + 1
-                            )
+                            _count_reason(summary, reason)
                         if outcome != "active_descendant":
                             # Only a freed child can make this row eligible again.
                             settled.add(candidate.id)
@@ -561,7 +620,15 @@ class SessionAutoArchive:
                 if len(page) < _PAGE_SIZE:
                     break
                 cursor = (page[-1].updated_at, page[-1].id)
-            if dry_run or progressed == 0 or (summary.archived + summary.would_archive >= cap):
+            if summary.archived + summary.would_archive >= cap:
+                # The cap can be reached on the last row of a page; stop the
+                # whole sweep instead of asking the next tier for a page.
+                summary.capped = True
+                return
+            if dry_run or progressed == 0:
+                return
+            if summary.examined >= EXAMINED_CAP:
+                summary.capped = True
                 return
 
     @staticmethod
@@ -597,8 +664,19 @@ def _max_days() -> int:
     return MAX_SESSION_AUTO_ARCHIVE_DAYS
 
 
+def _count_reason(summary: AutoArchiveSummary, reason: str) -> None:
+    """Record one candidate's outcome, in its exclusion bucket or as refreshed."""
+    if reason == REFRESHED_REASON:
+        summary.refreshed += 1
+        return
+    summary.skipped += 1
+    summary.excluded_counts[reason] = summary.excluded_counts.get(reason, 0) + 1
+
+
 def _exclusion_reason(outcome: IdleArchiveOutcome) -> str | None:
     """Map a store outcome onto the preview's exclusion buckets."""
+    if outcome == "not_idle":
+        return REFRESHED_REASON
     if outcome in EXCLUSION_REASONS:
         return outcome
     return None

@@ -2433,6 +2433,7 @@ class ConversationStore(ABC):
         tier: Literal["top_level", "child"],
         limit: int,
         after: tuple[int, str] | None = None,
+        with_parent_state: bool = False,
     ) -> list[IdleArchiveCandidate]:
         """Page unarchived sessions of one tier idle before a cutoff, oldest first.
 
@@ -2444,6 +2445,8 @@ class ConversationStore(ABC):
         :param tier: ``top_level`` (no parent) or ``child`` rows only.
         :param limit: Page size.
         :param after: Keyset cursor ``(updated_at, id)`` of the previous page.
+        :param with_parent_state: Also report whether each row's parent is
+            archived; the preview and dry run ask for it, the sweep does not.
         :returns: Candidate rows in ascending ``(updated_at, id)`` order.
         """
         ...
@@ -2487,7 +2490,6 @@ class ConversationStore(ABC):
         *,
         idle_before: int,
         now: int | None = None,
-        require_no_unarchived_descendants: bool = True,
         provenance: Mapping[str, str] | None = None,
     ) -> IdleArchiveOutcome:
         """Archive one idle session, or return the protection that kept it.
@@ -2504,8 +2506,6 @@ class ConversationStore(ABC):
         :param conversation_id: Session to archive.
         :param idle_before: Epoch seconds the row's ``updated_at`` must be below.
         :param now: Archive timestamp, default: the current epoch second.
-        :param require_no_unarchived_descendants: Skip while any non-archived
-            descendant remains (the default; bottom-up sweeps retire leaves first).
         :param provenance: Extra labels to write with the transition.
         :returns: ``archived``, or the reason it was left alone.
         """

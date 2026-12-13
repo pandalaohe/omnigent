@@ -280,20 +280,23 @@ export function AdminGeneralPage() {
       setAutoError(`Enter between 0 and ${maxAutoDays} days.`);
       return;
     }
+    // Save only the windows the admin changed, so an untouched tier keeps
+    // following its config default instead of freezing today's value.
+    const update: { days?: number; childDays?: number } = {};
+    if (top !== String(autoArchive.days)) update.days = days;
+    if (child !== String(autoArchive.child_days)) update.childDays = childDays;
+    if (update.days === undefined && update.childDays === undefined) return;
     setAutoError(null);
     setAutoSaved(false);
     setAutoPreview(null);
-    updateAutoArchiveDays.mutate(
-      { days, childDays },
-      {
-        onSuccess: () => {
-          setDraftAutoTopDays(null);
-          setDraftAutoChildDays(null);
-          setAutoSaved(true);
-        },
-        onError: (error) => setAutoError(error.message),
+    updateAutoArchiveDays.mutate(update, {
+      onSuccess: () => {
+        setDraftAutoTopDays(null);
+        setDraftAutoChildDays(null);
+        setAutoSaved(true);
       },
-    );
+      onError: (error) => setAutoError(error.message),
+    });
   }
 
   function handlePreviewAutoArchive() {

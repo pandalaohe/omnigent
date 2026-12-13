@@ -450,7 +450,8 @@ describe("AdminGeneralPage", () => {
 
     fireEvent.change(topInput, { target: { value: "3" } });
     fireEvent.click(screen.getByRole("button", { name: "Save idle windows" }));
-    expect(mutateAutoDays).toHaveBeenCalledWith({ days: 3, childDays: 7 }, expect.anything());
+    // Only the edited tier is sent; the untouched one keeps its config default.
+    expect(mutateAutoDays).toHaveBeenCalledWith({ days: 3 }, expect.anything());
     expect(screen.getByText("Saved")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Preview idle archive" }));

@@ -111,11 +111,30 @@ class RestoreSessionArchiveRequest(BaseModel):
     root_id: str = Field(..., min_length=1, description="Root session id of the tree to restore.")
 
 
-def _auto_archive_payload(auto_archive: SessionAutoArchive | None) -> dict[str, Any]:
-    """The ``auto_archive`` block: effective windows, dry-run state, last sweep."""
+def _auto_archive_payload(
+    auto_archive: SessionAutoArchive | None, workspace_id: int
+) -> dict[str, Any]:
+    """The ``auto_archive`` block: effective windows, dry-run state, last sweep.
+
+    The sweep runs across workspaces, so its status file carries every
+    workspace's sample sessions; an admin of one workspace gets the totals plus
+    only its own samples, never another tenant's ids or titles.
+    """
     if auto_archive is None:
         return {"state": "unavailable", "last_run": None}
-    return {**auto_archive.settings_payload(), "last_run": auto_archive.read_last_status()}
+    last_run = auto_archive.read_last_status()
+    if last_run is not None:
+        samples = last_run.get("samples")
+        if isinstance(samples, list):
+            last_run = {
+                **last_run,
+                "samples": [
+                    sample
+                    for sample in samples
+                    if isinstance(sample, dict) and sample.get("workspace_id") == workspace_id
+                ],
+            }
+    return {**auto_archive.settings_payload(), "last_run": last_run}
 
 
 def _state_payload(
@@ -170,7 +189,7 @@ def _state_payload(
         "cutoff": cutoff,
         "cutoff_iso": cutoff_iso,
         "last_run": retention.read_last_status(),
-        "auto_archive": _auto_archive_payload(auto_archive),
+        "auto_archive": _auto_archive_payload(auto_archive, workspace_id),
         "months": month_summaries,
     }
 
